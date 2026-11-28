@@ -2,7 +2,17 @@
 use super::*;
 use cbc::cipher::BlockModeEncrypt;
 
-pub fn encrypt2(key: &SymKey, iv: [u8; 16], plain: &[u8]) -> String {
+/// Type 2 encryption under `key`, with a fresh random IV, as the vault
+/// writes it.
+pub fn encrypt2(key: &SymKey, plain: &[u8]) -> String {
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut iv).expect("the OS random generator failed in a test");
+    encrypt2_with_iv(key, iv, plain)
+}
+
+/// [`encrypt2`] with a given IV: for the known-answer tests only, whose IVs
+/// come from the vector file.
+pub fn encrypt2_with_iv(key: &SymKey, iv: [u8; 16], plain: &[u8]) -> String {
     let mut ct = plain.to_vec();
     ct.resize(plain.len() + AES_BLOCK, 0);
     let len = cbc::Encryptor::<Aes256>::new(&(*key.enc).into(), &iv.into())

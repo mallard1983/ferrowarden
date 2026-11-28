@@ -43,20 +43,20 @@ fn hkdf_expand_matches_rfc_5869_test_case_1() {
 fn user_key_must_be_exactly_64_bytes() {
     let wrapping = key(1);
     for len in [0usize, 16, 32, 48, 63, 65, 96] {
-        let wrapped = encrypt2(&wrapping, [7; 16], &vec![9u8; len]);
+        let wrapped = encrypt2(&wrapping, &vec![9u8; len]);
         assert_eq!(
             unwrap_sym_key(&wrapping, &wrapped).unwrap_err(),
             EncError::KeyLength,
             "{len} bytes"
         );
     }
-    let ok = encrypt2(&wrapping, [7; 16], &[9u8; 64]);
+    let ok = encrypt2(&wrapping, &[9u8; 64]);
     assert!(unwrap_sym_key(&wrapping, &ok).is_ok());
 }
 
 #[test]
 fn unwrapping_with_the_wrong_key_is_a_mac_failure() {
-    let wrapped = encrypt2(&key(1), [7; 16], &[9u8; 64]);
+    let wrapped = encrypt2(&key(1), &[9u8; 64]);
     assert_eq!(
         unwrap_sym_key(&key(2), &wrapped).unwrap_err(),
         EncError::MacFailure
@@ -71,7 +71,7 @@ fn user_key_derivation_round_trip_and_wrong_password() {
     let email = "Admin@Example.test ";
     let master = master_key(b"correct horse", email, kdf).unwrap();
     let user_key_bytes = [0x5au8; 64];
-    let wrapped = encrypt2(&stretch(&master).unwrap(), [3; 16], &user_key_bytes);
+    let wrapped = encrypt2(&stretch(&master).unwrap(), &user_key_bytes);
 
     let uk = derive_user_key("correct horse", email, kdf, &wrapped).unwrap();
     assert_eq!(&uk.enc[..], &user_key_bytes[..32]);
@@ -186,7 +186,7 @@ fn private_key_loads_from_a_type_2_wrapped_pkcs8() {
         .decode(v["pkcs8_der_b64"].as_str().unwrap())
         .unwrap();
     let uk = key(5);
-    let wrapped = encrypt2(&uk, [1; 16], &der);
+    let wrapped = encrypt2(&uk, &der);
     assert!(load_rsa_key(&uk, &wrapped).is_ok());
     // Wrong user key: a MAC failure, never a parse attempt on garbage.
     assert_eq!(

@@ -556,16 +556,20 @@ fn a_value_over_16_kib_is_not_stored_but_is_hidden() {
 #[test]
 fn a_value_that_holds_a_card_number_is_never_stored_but_is_hidden() {
     let pan = crate::test_values::random_card_number();
-    for value in [pan.clone(), format!("tok {pan} end")] {
+    for (case, value) in [
+        ("alone", pan.clone()),
+        ("in text", format!("tok {pan} end")),
+    ] {
         let r = up(
             serde_json::json!({ "t": value }).to_string().as_bytes(),
             &[],
         );
         let out = run("json:/t", None, &r).0;
-        assert_eq!(status(&out), CaptureStatus::CardNumber, "{value}");
-        assert_eq!(
-            out.unstored.as_deref().map(String::as_str),
-            Some(value.as_str())
+        // The case name only: a failure must not print the number.
+        assert_eq!(status(&out), CaptureStatus::CardNumber, "{case}");
+        assert!(
+            out.unstored.as_deref().map(String::as_str) == Some(value.as_str()),
+            "{case}: the value is returned for scrubbing"
         );
         assert!(out.result.expires_at.is_none());
     }

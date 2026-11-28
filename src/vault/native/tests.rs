@@ -61,12 +61,12 @@ fn account_with(kdf: Kdf) -> Account {
         .map(|i| i.wrapping_mul(3).wrapping_add(17))
         .collect();
     let user = SymKey::from_slice(&user_bytes).unwrap();
-    let profile_key = encrypt2(&stretch(&master).unwrap(), [1; 16], &user_bytes);
+    let profile_key = encrypt2(&stretch(&master).unwrap(), &user_bytes);
     let der = STANDARD
         .decode(vectors["rsa"]["pkcs8_der_b64"].as_str().unwrap())
         .unwrap();
     Account {
-        private_key: encrypt2(&user, [2; 16], &der),
+        private_key: encrypt2(&user, &der),
         // The organisation key is the RSA-OAEP(SHA-1) payload of the vectors.
         org: SymKey::from_slice(&unhex(vectors["rsa"]["payload"].as_str().unwrap())).unwrap(),
         org_key: vectors["rsa"]["sha1"].as_str().unwrap().to_string(),
@@ -76,7 +76,7 @@ fn account_with(kdf: Kdf) -> Account {
 }
 
 fn enc(k: &SymKey, s: &str) -> Value {
-    json!(encrypt2(k, [9; 16], s.as_bytes()))
+    json!(encrypt2(k, s.as_bytes()))
 }
 
 fn login_item(id: &str, k: &SymKey, name: &str, extra: Value) -> Value {
@@ -108,14 +108,14 @@ fn default_ciphers(a: &Account) -> Vec<Value> {
             "c2",
             &ik,
             "withkey",
-            json!({ "key": encrypt2(&a.user, [3; 16], &item_key_bytes) }),
+            json!({ "key": encrypt2(&a.user, &item_key_bytes) }),
         ),
         login_item("c3", &a.org, "orgitem", json!({ "organizationId": "org1" })),
         login_item(
             "c4",
             &oik,
             "orgwithkey",
-            json!({ "organizationId": "org1", "key": encrypt2(&a.org, [3; 16], &org_item_key_bytes) }),
+            json!({ "organizationId": "org1", "key": encrypt2(&a.org, &org_item_key_bytes) }),
         ),
         login_item(
             "c5",
@@ -745,7 +745,7 @@ async fn a_changed_user_key_locks() {
         let bytes: Vec<u8> = (0..64u8)
             .map(|i| i.wrapping_mul(3).wrapping_add(17))
             .collect();
-        m.profile_key = encrypt2(&stretch(&master).unwrap(), [4; 16], &bytes);
+        m.profile_key = encrypt2(&stretch(&master).unwrap(), &bytes);
     }
     assert!(matches!(h.vault.sync().await, Err(FerroError::VaultLocked)));
     assert_eq!(h.vault.lock_cause(), "vault_key_changed");
@@ -838,7 +838,7 @@ async fn unreadable_items_are_excluded_with_counts_by_reason_and_the_rest_still_
         // org without a key
         items.push(login_item("x3", &a.org, "noorg", json!({"organizationId": "ghost-org"})));
         // 32-byte item key
-        items.push(login_item("x4", &a.user, "shortkey", json!({"key": encrypt2(&a.user, [3; 16], &[1u8; 32])})));
+        items.push(login_item("x4", &a.user, "shortkey", json!({"key": encrypt2(&a.user, &[1u8; 32])})));
         // garbage and an unknown future type
         items.push(json!({"id": "x5", "type": 1, "name": "garbage"}));
         items.push(json!({"id": "x6", "type": 1, "name": "7.AAAA"}));

@@ -68,7 +68,7 @@ fn push_credential(out: &mut String, entry: &Value) {
     if obj.get("approval").and_then(Value::as_str) == Some("every_use") {
         let _ = writeln!(
             out,
-            "    approval: a human must approve every single use of this card (expect approval_pending; retry the identical request)"
+            "    approval: a human must approve every single use of this card (if the answer is approval_pending, ask the user to approve it and retry the identical request once; any other answer means the request ran: do not send it again)"
         );
     }
     for (label, key) in [

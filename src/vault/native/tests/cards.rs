@@ -196,7 +196,8 @@ async fn with_cards_on_a_bound_card_is_listed_and_its_values_are_read_one_at_a_t
 #[tokio::test]
 async fn a_card_with_its_own_item_key_is_read_too() {
     let card = Card::new();
-    let key_bytes = [0x31u8; 64];
+    let mut key_bytes = [0u8; 64];
+    getrandom::fill(&mut key_bytes).expect("the OS random generator failed in a test");
     let ik = SymKey::from_slice(&key_bytes).unwrap();
     let h = with_cards(true, |a| {
         vec![card_item(
@@ -204,7 +205,7 @@ async fn a_card_with_its_own_item_key_is_read_too() {
             &ik,
             "visa",
             &card,
-            json!({ "key": encrypt2(&a.user, [3; 16], &key_bytes) }),
+            json!({ "key": encrypt2(&a.user, &key_bytes) }),
         )]
     })
     .await;
