@@ -119,8 +119,10 @@ async fn setup_with(
     tweak: impl FnOnce(&mut Config),
     respond: impl Fn(&str, &HashMap<String, String>) -> String + Send + Sync + 'static,
 ) -> Setup {
-    let up = upstream(respond).await;
+    // A card is only sent over https.
+    let (up, ca_file) = upstream_tls(respond).await;
     let (app, state) = local_app(|c| {
+        c.forward_ca_file = ca_file;
         c.approval.wait_secs = 1;
         c.approval.pending_ttl_secs = 30;
         c.vault.allow_cards = true;
@@ -217,7 +219,7 @@ async fn a_request_that_uses_a_card_is_held_whatever_the_policy_and_no_value_is_
     assert_eq!(item["method"], "POST");
     assert_eq!(
         item["origin"]["host"],
-        s.up.base().trim_start_matches("http://")
+        s.up.base().trim_start_matches("https://")
     );
     assert_eq!(item["path"], "/pay");
     assert_eq!(item["card_use"]["credentials"][0]["credential"], "Visa");
@@ -912,4 +914,94 @@ async fn the_startup_event_records_whether_cards_are_on() {
     config.vault.allow_cards = true;
     let e = serde_json::to_value(crate::startup_event(&config, 0, 0)).unwrap();
     assert_eq!(e["ferrowarden"]["details"]["cards_enabled"], true);
+}
+
+// ── Sessions and the wait ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_request_that_uses_a_card_cannot_capture_a_session() {
+    let s = setup(|_| {}).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let mut payload = s.pay();
+    payload["capture"] = json!([{"from": "json:/ok", "as": "after_pay"}]);
+    let (st, resp) = fwd(&s.app, &token, payload).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(
+        resp["error"].as_str().unwrap().contains("cannot capture"),
+        "{resp}"
+    );
+    assert!(s.pending().is_empty(), "refused before anyone is asked");
+    assert_eq!(s.up.hits(), 0);
+    assert_eq!(fake(&s.state).value_reads(), 0);
+}
+
+#[tokio::test]
+async fn a_binding_removed_while_the_approval_waits_stops_the_request_before_a_value_is_read() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let held = spawn_forward(&s, &token, s.pay());
+    let open = s.wait_for_pending(1).await;
+
+    // The card is now bound to another host only.
+    s.state.credentials.write().await.insert(
+        "Visa".into(),
+        vec![CredentialEntry::card("c1", &["https://elsewhere.example"])],
+    );
+    let (st, _) = s.approve(&open[0].id).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(s.up.hits(), 0, "nothing was sent");
+    assert_eq!(fake(&s.state).value_reads(), 0, "no value was read");
+}
+
+#[tokio::test]
+async fn an_item_that_became_a_card_while_a_forward_waited_is_not_sent() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let base = s.up.base();
+    // A login that needs an ordinary approval, used through its notes.
+    let mut login = CredentialEntry::login("s9", &[&base]);
+    login.approval_required = true;
+    login.has_notes = true;
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert("swapped".into(), vec![login]);
+    let payload = json!({"request": {
+        "method": "POST",
+        "url": format!("{base}/login"),
+        "body": {"n": "{{vault:swapped:notes}}"}
+    }});
+    let held = spawn_forward(&s, &token, payload);
+    let open = s.wait_for_pending(1).await;
+    assert_eq!(open[0].kind, ApprovalKind::Forward);
+
+    // While it waits, the name now holds a card (with notes): approving the
+    // forward never approved a card.
+    let mut card = CredentialEntry::card("c9", &[&base]);
+    card.has_notes = true;
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert("swapped".into(), vec![card]);
+    let (st, body) = s
+        .decide(&open[0].id, "approve", Some(r#"{"minutes":5}"#))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(
+        resp["error"]
+            .as_str()
+            .unwrap()
+            .contains("payment cards changed"),
+        "{resp}"
+    );
+    assert_eq!(s.up.hits(), 0, "nothing was sent");
+    assert_eq!(fake(&s.state).value_reads(), 0, "no value was read");
 }

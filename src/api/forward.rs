@@ -303,6 +303,43 @@ pub(crate) async fn check_only(
     })
 }
 
+/// [`prepare`] once more after the approval gate let a request through.
+///
+/// A card use was approved for exactly the cards it named when it was held:
+/// the plan now must name the same ones (`approved_card_use` is the
+/// fingerprint the human approved). A request that was not a card use must
+/// still not be one: an item that became a card while the request waited
+/// was never approved as a card.
+async fn recheck_after_approval(
+    state: &Arc<AppState>,
+    agent: &AgentKey,
+    req: &ProxyRequest,
+    used: &Collected,
+    capture_specs: Option<&[CaptureSpec]>,
+    approved_card_use: Option<&str>,
+) -> FerroResult<CredentialPlan> {
+    let (_, plan) = prepare(state, req, &used.vault, false).await?;
+    let card_uses = plan.card_uses();
+    let now = if card_uses.is_empty() {
+        None
+    } else {
+        let detail = CardDetail::new(&card_uses, &plan.other_items());
+        Some(crate::card_use::fingerprint(
+            &agent.id,
+            req,
+            capture_specs,
+            &detail,
+        )?)
+    };
+    if now.as_deref() != approved_card_use {
+        return Err(FerroError::InvalidRequest(
+            "the request's payment cards changed while it waited for approval: send it again"
+                .to_string(),
+        ));
+    }
+    Ok(plan)
+}
+
 async fn run_forward(
     state: &Arc<AppState>,
     agent: &AgentKey,
@@ -337,6 +374,14 @@ async fn run_forward(
     // or for any other item it uses), and is used up by it.
     let card_uses = plan.card_uses();
     let card_forward = !card_uses.is_empty();
+    // A session value is sent later without any approval, so a request that
+    // uses a card may not create one.
+    if card_forward && !captures.is_empty() {
+        return Err(FerroError::InvalidRequest(
+            "a request that uses a payment card cannot capture a session".to_string(),
+        ));
+    }
+    let mut approved_card_use = None;
     if card_forward {
         let detail = CardDetail::new(&card_uses, &plan.other_items());
         let fingerprint = crate::card_use::fingerprint(&agent.id, req, capture_specs, &detail)?;
@@ -355,6 +400,7 @@ async fn run_forward(
         )
         .await?;
         gate.passed = Some(GateResult::CardUse);
+        approved_card_use = Some(fingerprint);
     } else {
         let required = approvals::required_items(&agent.policy, &plan.approval_fields());
         if !required.is_empty() {
@@ -372,6 +418,24 @@ async fn run_forward(
             );
         }
     }
+
+    // The wait for a human can be long, and the vault, the target policy and
+    // the host bindings may have changed meanwhile: run every check again on
+    // them as they are now, and fetch from that plan. A request that the
+    // checks now refuse is refused before any value is read.
+    let plan = if gate.passed.is_some() {
+        recheck_after_approval(
+            state,
+            agent,
+            req,
+            used,
+            capture_specs,
+            approved_card_use.as_deref(),
+        )
+        .await?
+    } else {
+        plan
+    };
 
     let values = fetch_credentials(&plan, &*state.vault).await?;
 
@@ -422,6 +486,7 @@ async fn run_forward(
     let limits = ForwardLimits {
         timeout: Duration::from_secs(state.config.forward_timeout_secs),
         max_response_bytes: state.config.max_response_bytes,
+        roots: state.forward_roots.clone(),
     };
 
     let up = send_request(

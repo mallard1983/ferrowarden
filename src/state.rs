@@ -4,7 +4,7 @@ use tokio::sync::RwLock;
 
 use crate::approvals::ApprovalStore;
 use crate::config::Config;
-use crate::error::FerroResult;
+use crate::error::{FerroError, FerroResult};
 use crate::events::{Action, EventLog, SecurityEvent};
 use crate::keys::hash_token;
 use crate::net::TargetPolicy;
@@ -72,6 +72,10 @@ pub struct AppState {
     /// Outbound target policy (SSRF protection), built once from config.
     pub target_policy: Arc<TargetPolicy>,
 
+    /// The extra CA certificates forwarded requests trust (`forward_ca_file`),
+    /// read once at startup.
+    pub forward_roots: Arc<Vec<reqwest::Certificate>>,
+
     /// Security event stream (ring buffer + sinks) — the one emitter, also
     /// read by the admin audit endpoint.
     pub events: Arc<EventLog>,
@@ -100,6 +104,26 @@ pub struct AppState {
     pub create_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// The certificates of `forward_ca_file`, or none when it is not set. The
+/// error never holds file content.
+fn forward_roots(config: &Config) -> FerroResult<Vec<reqwest::Certificate>> {
+    let path = config.forward_ca_file.trim();
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pem = std::fs::read(path)
+        .map_err(|e| FerroError::Config(format!("cannot read forward_ca_file ({:?})", e.kind())))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| {
+        FerroError::Config("forward_ca_file is not a PEM certificate bundle".to_string())
+    })?;
+    if certs.is_empty() {
+        return Err(FerroError::Config(
+            "forward_ca_file contains no certificate".to_string(),
+        ));
+    }
+    Ok(certs)
+}
+
 impl AppState {
     /// The state for tests that do not need a real vault: backed by the
     /// in-memory [`FakeVault`](crate::vault::fake::FakeVault), which never
@@ -108,17 +132,24 @@ impl AppState {
     #[cfg(test)]
     pub fn new(config: Config, events: Arc<EventLog>) -> Self {
         let vault = ActiveVault::Fake(Default::default());
-        Self::with_vault(config, events, vault)
+        let roots = forward_roots(&config).expect("the test's forward_ca_file is usable");
+        Self::with_vault(config, events, vault, roots)
     }
 
     /// Build the state, including the configured vault backend. Fails when the
     /// native backend's settings are unusable (unreadable CA file, no API key).
     pub fn try_new(config: Config, events: Arc<EventLog>) -> FerroResult<Self> {
         let vault = ActiveVault::from_config(&config)?;
-        Ok(Self::with_vault(config, events, vault))
+        let roots = forward_roots(&config)?;
+        Ok(Self::with_vault(config, events, vault, roots))
     }
 
-    fn with_vault(config: Config, events: Arc<EventLog>, vault: ActiveVault) -> Self {
+    fn with_vault(
+        config: Config,
+        events: Arc<EventLog>,
+        vault: ActiveVault,
+        forward_roots: Vec<reqwest::Certificate>,
+    ) -> Self {
         let vault = Arc::new(vault);
         // Start locked regardless of unlock mode — unlock happens during
         // startup (file mode) or on first POST /v1/unlock (manual mode).
@@ -133,6 +164,7 @@ impl AppState {
             keys_file_lock: Arc::new(tokio::sync::Mutex::new(())),
             unlock_lock: Arc::new(tokio::sync::Mutex::new(())),
             target_policy,
+            forward_roots: Arc::new(forward_roots),
             events,
             notify,
             sync_stats: Arc::new(SyncStats::default()),

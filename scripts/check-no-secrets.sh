@@ -253,11 +253,13 @@ grep -qF -e "$canary" -- "$work/canary.txt" || fail "self-test failed: a known s
 # or a pattern that never matches would make the gate pass vacuously.
 if [ -s "$code_patterns" ]; then
     IFS=$'\t' read -r _ code_pattern < "$code_patterns"
-    printf '{"cvv":"%s"}\ncode=%s&x=1\n' "$card_code" "$card_code" > "$work/code-canary.txt"
-    [ "$(grep -cE -e "$code_pattern" -- "$work/code-canary.txt")" = "2" ] \
+    # Labels in any case: a target may write CVV or securityCode.
+    printf '{"cvv":"%s"}\ncode=%s&x=1\n{"CVV":"%s"}\n{"securityCode":"%s"}\n' \
+        "$card_code" "$card_code" "$card_code" "$card_code" > "$work/code-canary.txt"
+    [ "$(grep -ciE -e "$code_pattern" -- "$work/code-canary.txt")" = "4" ] \
         || fail "self-test failed: a security code next to its name was not detected"
     printf 'port 3000 build %s id %s0\n' "$card_code" "$card_code" > "$work/code-calm.txt"
-    ! grep -qE -e "$code_pattern" -- "$work/code-calm.txt" \
+    ! grep -qiE -e "$code_pattern" -- "$work/code-calm.txt" \
         || fail "self-test failed: the code pattern matches ordinary text"
 fi
 
@@ -318,7 +320,7 @@ for file in "${scan_files[@]}"; do
     done < "$secrets"
     while IFS=$'\t' read -r label pattern; do
         [ -n "$pattern" ] || continue
-        if grep -qE -e "$pattern" -- "$file"; then
+        if grep -qiE -e "$pattern" -- "$file"; then
             echo "LEAK: secret '$label' appears in $shown" >&2
             hits=$((hits + 1))
         fi

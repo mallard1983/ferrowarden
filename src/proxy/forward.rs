@@ -82,6 +82,9 @@ pub struct ProxyResponse {
 pub struct ForwardLimits {
     pub timeout: Duration,
     pub max_response_bytes: usize,
+    /// Extra CA certificates to trust (`forward_ca_file`), beside the public
+    /// roots.
+    pub roots: Arc<Vec<reqwest::Certificate>>,
 }
 
 /// What the target answered, before anything is removed from it. Held only
@@ -113,7 +116,11 @@ pub async fn send_request(
         .port_or_known_default()
         .ok_or_else(|| FerroError::InvalidTargetUrl("Target URL has no port".to_string()))?;
 
-    let client = Client::builder()
+    let mut builder = Client::builder();
+    for root in limits.roots.iter() {
+        builder = builder.add_root_certificate(root.clone());
+    }
+    let client = builder
         .timeout(limits.timeout)
         // Do not follow redirects — the agent should see the real response,
         // and a redirect must not carry credentials to another host.
@@ -178,6 +185,11 @@ pub async fn send_request(
 /// `card` is set when the request used a payment card: the answer is then
 /// also scrubbed of the shapes a card's security code and number come back
 /// in (`proxy::scrub::cards`), which exact-value scrubbing cannot cover.
+/// The body returned in place of a non-text response to a request that used
+/// a payment card.
+pub const CARD_BINARY_WITHHELD: &str =
+    "[WITHHELD: a response that is not text is not returned for a request that used a payment card]";
+
 pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool) -> ProxyResponse {
     // Collect response headers — filter out transfer-encoding and similar
     // hop-by-hop headers that shouldn't be proxied — and scrub every value.
@@ -225,15 +237,14 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool
                 "utf8",
             )
         }
-        Err(_) => {
-            let scrubbed = scrub_bytes_with(&up.body, secrets);
-            let scrubbed = if card {
-                cards::scrub_bytes(&scrubbed)
-            } else {
-                scrubbed
-            };
-            (STANDARD.encode(scrubbed), "base64")
-        }
+        // A body that is not text can't be checked for a security code or a
+        // card number in every encoding it might use: in answer to a request
+        // that used a card, it is withheld.
+        Err(_) if card => (CARD_BINARY_WITHHELD.to_string(), "utf8"),
+        Err(_) => (
+            STANDARD.encode(scrub_bytes_with(&up.body, secrets)),
+            "base64",
+        ),
     };
 
     ProxyResponse {

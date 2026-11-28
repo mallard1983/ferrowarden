@@ -17,6 +17,7 @@ fn base_config(mode: UnlockMode) -> Config {
         refresh_interval_secs: 300,
         max_response_bytes: 1024,
         forward_timeout_secs: 30,
+        forward_ca_file: String::new(),
         trusted_proxies: String::new(),
         api_prefix: String::new(),
         agent_rate_limit_per_minute: 120,

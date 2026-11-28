@@ -270,6 +270,17 @@ pub fn check_credentials(
             return Err(FerroError::RepromptRequired(p.item.clone()));
         }
         let (fetch, scrub) = plan(p, entry)?;
+        let card = entry.kind == ItemKind::Card;
+        // A card value crosses the network only encrypted, whatever the
+        // binding says (one without a scheme matches `http` too) and even
+        // with host enforcement off.
+        if card && target.scheme() != "https" {
+            return Err(FerroError::CredentialHostNotAllowed {
+                name: p.label(),
+                host: target.host_str().unwrap_or_default().to_string(),
+                reason: "a payment card is only sent over https".to_string(),
+            });
+        }
         if enforce_hosts {
             credential_allows(&entry.uris, target).map_err(|reason| {
                 FerroError::CredentialHostNotAllowed {
@@ -284,7 +295,7 @@ pub fn check_credentials(
             id: entry.id.clone(),
             fetch,
             scrub,
-            card: entry.kind == ItemKind::Card,
+            card,
             approval_field: entry.approval_required,
         });
     }

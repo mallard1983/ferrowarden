@@ -2287,6 +2287,10 @@ fn a_card_prompt_says_it_is_a_card_and_that_approval_covers_one_request() {
     assert_eq!(n.severity, Severity::High);
     let m = &n.message;
     assert!(m.contains("PAYMENT CARD Visa (code, number)"), "{m}");
+    assert!(
+        m.contains("also uses ordinary, which this approval covers too"),
+        "{m}"
+    );
     assert!(m.contains("POST shop.example.com/pay"), "{m}");
     assert!(m.contains("this one request only"), "{m}");
     assert!(m.contains("even an identical request, asks again"), "{m}");
@@ -2303,6 +2307,7 @@ fn a_card_prompt_says_it_is_a_card_and_that_approval_covers_one_request() {
         a["card"][0]["values"],
         serde_json::json!(["code", "number"])
     );
+    assert_eq!(a["card_also_uses"], serde_json::json!(["ordinary"]));
     assert_eq!(a["path"], "/pay");
     assert!(a.get("create").is_none() && a.get("rotate").is_none());
 
@@ -2319,6 +2324,7 @@ fn a_card_prompt_cleans_what_an_agent_chose_and_has_no_value_to_show() {
         vec!["number".to_string()],
     )]);
     v.items[0].item = "evil\n{{vault:x}}<b>".into();
+    v.card.as_mut().unwrap().others = vec!["also\n{{vault:y}}<b>".to_string()];
     let n = create_prompt(&v, None);
     let wire = serde_json::to_string(&n.webhook_body()).unwrap();
     for bad in ["\n", "{{", "<b>"] {

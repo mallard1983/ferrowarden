@@ -240,13 +240,16 @@ async function seed() {
       // own key and URIs without one (an earlier version of this seeder wrote
       // them) is rewritten below.
       const checksums = ((c.login && c.login.uris) || []).filter((u) => u.uri).every((u) => u.uriChecksum);
-      // A card's number: the seeded one is generated at setup time, so an
-      // item left from an earlier setup must be rewritten when it differs.
-      const cardNumber = c.card && c.card.number
-        ? decryptCipherString(k, c.card.number).toString('utf8')
+      // A card's number and security code: the seeded ones are generated at
+      // setup time, so an item left from an earlier setup must be rewritten
+      // when either differs.
+      const cardPart = (part) => c.card && c.card[part]
+        ? decryptCipherString(k, c.card[part]).toString('utf8')
         : null;
+      const cardNumber = cardPart('number');
+      const cardCode = cardPart('code');
       if (!existingAll.has(name)) existingAll.set(name, []);
-      existingAll.get(name).push({ id: c.id, uris, orgId: c.organizationId || null, stale: !!c.key && !checksums, cardNumber });
+      existingAll.get(name).push({ id: c.id, uris, orgId: c.organizationId || null, stale: !!c.key && !checksums, cardNumber, cardCode });
     } catch (_) { /* skip undecryptable items */ }
   }
 
@@ -301,7 +304,9 @@ async function seed() {
         continue;
       }
     }
-    const cardChanged = type === 'card' && !!current && current.cardNumber !== (cardValues.number || null);
+    const cardChanged = type === 'card' && !!current && (
+      current.cardNumber !== (cardValues.number || null)
+      || current.cardCode !== (cardValues.code || null));
 
     if (current && sameUris(current.uris, uris) && !current.stale && !cardChanged) {
       console.log(`  skip (exists): ${name}`);

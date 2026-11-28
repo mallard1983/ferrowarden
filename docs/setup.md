@@ -326,6 +326,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `refresh_interval_secs` | `FERROWARDEN_REFRESH_INTERVAL_SECS` | `300` — sync/refresh interval; `0` disables |
 | `max_response_bytes` | `FERROWARDEN_MAX_RESPONSE_BYTES` | `10485760` (10 MiB) |
 | `forward_timeout_secs` | `FERROWARDEN_FORWARD_TIMEOUT_SECS` | `30` |
+| `forward_ca_file` | `FERROWARDEN_FORWARD_CA_FILE` | *(empty: public roots only)* — a PEM file of extra CA certificates that forwarded requests trust, for targets behind a private CA. Read at startup; an unreadable file or one with no certificate stops the start. TLS verification is never switched off |
 | `api_prefix` | `FERROWARDEN_API_PREFIX` | *(empty)* — path prefix for all API routes except `/health`, e.g. `/k7f3q9` |
 | `agent_rate_limit_per_minute` | `FERROWARDEN_AGENT_RATE_LIMIT_PER_MINUTE` | `120` — sustained agent requests per minute per client IP |
 | `agent_rate_limit_burst` | `FERROWARDEN_AGENT_RATE_LIMIT_BURST` | `20` — back-to-back agent requests allowed before the rate applies |

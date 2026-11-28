@@ -105,6 +105,13 @@ pub struct Config {
     #[serde(default = "default_forward_timeout_secs")]
     pub forward_timeout_secs: u64,
 
+    /// A PEM file of extra CA certificates that forwarded requests trust, in
+    /// addition to the public roots: for targets behind a private CA. Empty
+    /// (the default): the public roots only. Read at startup; a file that
+    /// can't be read or holds no certificate stops the start.
+    #[serde(default)]
+    pub forward_ca_file: String,
+
     /// Comma-separated CIDRs/IPs of reverse proxies in front of ferrowarden.
     /// When a request arrives from one of these, the client IP used for rate
     /// limiting is taken from `X-Forwarded-For`. Leave empty when clients

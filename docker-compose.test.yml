@@ -45,6 +45,9 @@ services:
       - internal-ca-public:/ca-public
     environment:
       VW_HOSTNAME: "vaultwarden"
+      # The mock API serves the card tests over TLS with the same certificate
+      # (a card is only sent over https). Test stack only.
+      VW_EXTRA_SANS: "mock-api"
     restart: "no"
 
   # ── Vaultwarden (test override) ──────────────────────────────────────────────
@@ -230,6 +233,9 @@ services:
       FERROWARDEN_VAULT__CA_FILE: "/ca-public/ca.crt"
       # The one setting this instance exists for.
       FERROWARDEN_VAULT__ALLOW_CARDS: "true"
+      # A card is only sent over https: the mock API's TLS port has a
+      # certificate from the internal CA, so forwarded requests trust it too.
+      FERROWARDEN_FORWARD_CA_FILE: "/ca-public/ca.crt"
       FERROWARDEN_VAULT_CLIENT_ID_FILE: "/run/secrets/bw_client_id"
       FERROWARDEN_VAULT_CLIENT_SECRET_FILE: "/run/secrets/bw_client_secret"
       FERROWARDEN_UNLOCK_MODE: "file"
@@ -292,6 +298,16 @@ services:
     restart: unless-stopped
     environment:
       MOCK_API_PORT: "7777"
+      # HTTPS for the card tests, with the internal certificate (its SANs
+      # include mock-api). The test stack's throwaway PKI, read-only.
+      MOCK_API_TLS_PORT: "7443"
+      MOCK_API_TLS_CERT: "/pki/vaultwarden.crt"
+      MOCK_API_TLS_KEY: "/pki/vaultwarden.key"
+    volumes:
+      - internal-pki:/pki:ro
+    depends_on:
+      internal-certs:
+        condition: service_completed_successfully
     networks:
       vault-internal:   # Ferrowarden forwards to it on the internal network
         aliases:

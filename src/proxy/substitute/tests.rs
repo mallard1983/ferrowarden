@@ -608,3 +608,37 @@ async fn a_card_value_is_fetched_with_its_scrub_class() {
     let text = format!("{n:?}{c:?}");
     assert!(!text.contains(&number) && !text.contains(&code));
 }
+
+#[test]
+fn a_card_is_only_sent_over_https_whatever_its_binding_says() {
+    use crate::vault::model::CardValue;
+    // A binding without a scheme matches http too; for a card it does not.
+    let mut creds = CredentialMap::new();
+    let mut card = CredentialEntry::card("c1", &["shop.example"]);
+    card.has_notes = true;
+    creds.insert("Visa".into(), vec![card]);
+    let mut login = CredentialEntry::login("l1", &["shop.example"]);
+    login.has_notes = true;
+    creds.insert("login".into(), vec![login]);
+    let check = |item: &str, selector: Selector, target: &str, enforce: bool| {
+        check_credentials(
+            &BTreeSet::from([ph(item, selector)]),
+            &creds,
+            &url(target),
+            enforce,
+        )
+    };
+    for enforce in [true, false] {
+        for selector in [Selector::Card(CardValue::Number), Selector::Notes] {
+            match check("Visa", selector.clone(), "http://shop.example/pay", enforce) {
+                Err(FerroError::CredentialHostNotAllowed { reason, .. }) => {
+                    assert!(reason.contains("only sent over https"), "{reason}")
+                }
+                other => panic!("{selector:?}, enforce {enforce}: {other:?}"),
+            }
+            assert!(check("Visa", selector, "https://shop.example/pay", enforce).is_ok());
+        }
+    }
+    // Other items keep their binding's rules.
+    assert!(check("login", Selector::Notes, "http://shop.example/", true).is_ok());
+}

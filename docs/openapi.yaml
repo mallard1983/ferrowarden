@@ -1387,7 +1387,7 @@ paths:
         - adminBearer: []
       requestBody:
         required: false
-        description: "`{ \"minutes\": N }` for a `forward` approval; nothing (or `{}`) for a `create` approval."
+        description: "`{ \"minutes\": N }` for a `forward` approval; nothing (or `{}`) for a `create`, `rotate` or `card_use` approval."
         content:
           application/json:
             schema:
@@ -1906,7 +1906,7 @@ components:
           type: string
         status:
           type: string
-          enum: [captured, not_found, not_a_string, ambiguous, too_short, too_long, expired, limit_reached]
+          enum: [captured, not_found, not_a_string, ambiguous, too_short, too_long, expired, limit_reached, card_number]
           description: |
             `captured`: stored. `not_found`: nothing at the source. `not_a_string`: the JSON pointer points to something that is not a string, or the body is not JSON. `ambiguous`: more than one header or cookie of that name (or a JSON body that repeats a key). `too_short`: shorter than 4 characters. `too_long`: longer than 16384 bytes. `expired`: already past its own expiry. `limit_reached`: the key already holds the most live sessions the operator allows (`sessions.max_per_key`).
         expires_at:
@@ -2564,8 +2564,7 @@ components:
     ApproveRequest:
       type: object
       additionalProperties: false
-      required: [minutes]
-      description: The body of `approveApproval` for a `forward` approval. There is no default length. A `create`, `rotate` or `card_use` approval takes no body (an empty body or `{}`); a `minutes` there is a `400`.
+      description: The body of `approveApproval`. A `forward` approval needs `minutes` (there is no default length; without it the answer is `400`). A `create`, `rotate` or `card_use` approval takes no body, or `{}`; a `minutes` there is a `400`.
       properties:
         minutes:
           type: integer

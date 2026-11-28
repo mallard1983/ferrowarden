@@ -131,6 +131,11 @@ pub struct ApprovalFields {
     /// names only, never a value or a digit. Empty for the other kinds.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub card: Vec<CardUseFields>,
+    /// The other credentials a `card_use` request uses (names): the one
+    /// approval covers them too, for this request, so the human is told.
+    /// Empty for the other kinds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub card_also_uses: Vec<String>,
     /// RFC 3339, UTC.
     pub expires_at: String,
     /// `<ui.public_url>/approvals/<id>`, when `ui.public_url` is set.
@@ -147,6 +152,18 @@ pub struct CardUseFields {
 }
 
 impl CardUseFields {
+    /// The names of the other credentials the request uses, cleaned.
+    fn also_uses(d: &Value) -> Vec<String> {
+        d.get("also_uses")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(MAX_CREDENTIALS)
+            .map(|v| clean_name(v, MAX_NAME))
+            .collect()
+    }
+
     fn from_detail(d: &Value) -> Vec<Self> {
         d.get("credentials")
             .and_then(Value::as_array)
@@ -253,6 +270,7 @@ impl ApprovalFields {
                 create: Some(CreateFields::from_detail(details.get("create")?)?),
                 rotate: None,
                 card: Vec::new(),
+                card_also_uses: Vec::new(),
                 expires_at: clean_time(text("expires_at")?),
                 link: text("link").and_then(clean_link),
             });
@@ -267,15 +285,20 @@ impl ApprovalFields {
                 create: None,
                 rotate: Some(RotateFields::from_detail(details.get("rotate")?)?),
                 card: Vec::new(),
+                card_also_uses: Vec::new(),
                 expires_at: clean_time(text("expires_at")?),
                 link: text("link").and_then(clean_link),
             });
         }
         let card_use = text("kind") == Some("card_use");
-        let card = if card_use {
-            CardUseFields::from_detail(details.get("card_use")?)
+        let (card, card_also_uses) = if card_use {
+            let detail = details.get("card_use")?;
+            (
+                CardUseFields::from_detail(detail),
+                CardUseFields::also_uses(detail),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         Some(Self {
             id: clean_token(text("approval_id")?, 64),
@@ -283,6 +306,7 @@ impl ApprovalFields {
             create: None,
             rotate: None,
             card,
+            card_also_uses,
             method: clean_id(
                 &event
                     .http
@@ -869,8 +893,16 @@ fn card_message(who: &str, a: &ApprovalFields) -> String {
     } else {
         list(&cards)
     };
+    let also = if a.card_also_uses.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The request also uses {}, which this approval covers too.",
+            list(&a.card_also_uses)
+        )
+    };
     format!(
-        "{who} wants to use the PAYMENT CARD {cards} for {} {}{}. Approving covers this one request only: the next use of the card, even an identical request, asks again. {decide} Approval {}, open until {expires}.",
+        "{who} wants to use the PAYMENT CARD {cards} for {} {}{}.{also} Approving covers this one request only: the next use of the card, even an identical request, asks again. {decide} Approval {}, open until {expires}.",
         a.method, a.target, a.path, a.id
     )
 }

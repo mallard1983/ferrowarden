@@ -313,9 +313,10 @@ pub fn scrub_text(text: &str) -> String {
     out
 }
 
-/// A non-text body scrubbed of card-number-like sequences.
-pub fn scrub_bytes(body: &[u8]) -> Vec<u8> {
-    redact_pans(body).unwrap_or_else(|| body.to_vec())
+/// Does the text hold a card-number-like sequence: one the card scrub would
+/// redact?
+pub fn contains_card_number(text: &str) -> bool {
+    redact_pans(text.as_bytes()).is_some()
 }
 
 /// Does the object have a member that holds a card number?
@@ -326,9 +327,12 @@ fn has_number_member(map: &serde_json::Map<String, Value>) -> bool {
             return true;
         }
         // A bare `number` counts only when its value is the length of a
-        // card number: `{"number": 7, "code": 404}` is not a card.
+        // card number: `{"number": 7, "code": 404}` is not a card. One
+        // already replaced by the exact-value scrub (which runs first) still
+        // counts, so the object's `code` is still removed.
         name == "number" && {
             let text = match value {
+                Value::String(s) if s == REDACTED => return true,
                 Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
                 _ => String::new(),

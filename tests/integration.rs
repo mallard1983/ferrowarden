@@ -9443,7 +9443,15 @@ impl TestEnv {
         })
     }
 
-    /// A forward with a JSON body, as `token`, to `path` of the mock API.
+    /// The mock API's TLS port as Ferrowarden reaches it: a card is only sent
+    /// over https.
+    fn mock_tls_url_via_ferrowarden(&self) -> String {
+        env::var("MOCK_API_INTERNAL_TLS_URL")
+            .unwrap_or_else(|_| "https://mock-api:7443".to_string())
+    }
+
+    /// A forward with a JSON body, as `token`, to `path` of the mock API's
+    /// TLS port.
     async fn forward_json_as(
         &self,
         token: &str,
@@ -9451,7 +9459,7 @@ impl TestEnv {
         headers: Value,
         body: Value,
     ) -> reqwest::Response {
-        let url = format!("{}/mock-api{}", self.mock_url_via_ferrowarden(), path);
+        let url = format!("{}/mock-api{}", self.mock_tls_url_via_ferrowarden(), path);
         self.client
             .post(format!("{}/v1/forward", self.fw_url))
             .header("X-Agent-Key", token)
@@ -9588,7 +9596,7 @@ async fn test_cards_instance_offers_only_the_bound_card() {
         .expect("the bound card is offered");
     assert_eq!(card["type"], "card");
     assert_eq!(card["approval"], "every_use");
-    assert_eq!(card["bound_to"], json!(["http://mock-api:7777"]));
+    assert_eq!(card["bound_to"], json!(["https://mock-api:7443"]));
     assert_eq!(card["card"]["number"], "{{vault:test_card:number}}");
     assert_eq!(card["card"]["code"], "{{vault:test_card:code}}");
     assert_eq!(card["card"]["exp_month"], "{{vault:test_card:exp_month}}");
@@ -9599,10 +9607,21 @@ async fn test_cards_instance_offers_only_the_bound_card() {
         !text.contains(&format!("\"{code}\"")),
         "no code in the listing"
     );
-    assert!(
-        !text.contains(&number[number.len() - 4..]),
-        "not even the last four digits"
-    );
+    // Not even the last four digits, in any member that could carry card
+    // data (the bindings are URLs, whose port could end in the same digits).
+    let last_four = &number[number.len() - 4..];
+    for entry in list.iter() {
+        let mut entry = entry.clone();
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("bound_to");
+        }
+        let text = serde_json::to_string(&entry).unwrap();
+        assert!(
+            !text.contains(last_four),
+            "not even the last four digits: {}",
+            entry["name"]
+        );
+    }
 
     // The unbound card and the password selector are unknown placeholders.
     for placeholder in ["{{vault:fx_card:number}}", "{{vault:test_card}}"] {
@@ -9616,6 +9635,40 @@ async fn test_cards_instance_offers_only_the_bound_card() {
             .await;
         assert_eq!(resp.status(), 422, "{placeholder}");
     }
+
+    // Over plain http the card is refused before anyone is asked, even to
+    // the same host and port.
+    let url = env
+        .mock_tls_url_via_ferrowarden()
+        .replacen("https://", "http://", 1);
+    let resp = env
+        .client
+        .post(format!("{}/v1/forward", env.fw_url))
+        .header("X-Agent-Key", &env.agent_key)
+        .json(&json!({ "request": {
+            "method": "POST",
+            "url": format!("{url}/mock-api/card-http"),
+            "body": card_payload()
+        }}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("only sent over https"),
+        "{body}"
+    );
+    assert!(
+        env.all_captured_requests()
+            .await
+            .iter()
+            .all(|r| !r["path"].as_str().unwrap_or_default().contains("card-http")),
+        "nothing was sent"
+    );
 }
 
 /// A card is approved for one request, once. The held request goes through
@@ -9646,7 +9699,7 @@ async fn test_card_use_needs_a_human_every_single_time() {
         json!(["code", "number"])
     );
     assert_eq!(pending["method"], "POST");
-    assert_eq!(pending["origin"]["host"], "mock-api:7777");
+    assert_eq!(pending["origin"]["host"], "mock-api:7443");
     assert_eq!(pending["path"], "/mock-api/card-pay");
     assert!(pending.get("url").is_none());
     assert!(!pending.to_string().contains(&number));

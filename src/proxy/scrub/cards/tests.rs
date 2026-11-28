@@ -267,20 +267,6 @@ fn a_security_code_written_as_a_parameter_is_redacted() {
     assert_eq!(scrub_text(kept), kept);
 }
 
-#[test]
-fn a_binary_body_is_scrubbed_of_card_numbers_and_nothing_else() {
-    let pan = random_card_number();
-    let mut body = vec![0xff, 0xfe, 0x00];
-    body.extend_from_slice(pan.as_bytes());
-    body.extend_from_slice(&[0x80, 0x81]);
-    let out = scrub_bytes(&body);
-    assert_eq!(&out[..3], &[0xff, 0xfe, 0x00]);
-    assert_eq!(&out[3..13], b"[REDACTED]");
-    assert_eq!(&out[13..], &[0x80, 0x81]);
-    let plain = vec![0xff, 0x00, b'1', b'2', b'3'];
-    assert_eq!(scrub_bytes(&plain), plain);
-}
-
 // ── JSON ─────────────────────────────────────────────────────────────────────
 
 fn scrub_json(value: serde_json::Value) -> serde_json::Value {

@@ -18,6 +18,7 @@ fn policy(allowed: &str) -> Arc<TargetPolicy> {
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 5,
+        forward_ca_file: String::new(),
         trusted_proxies: String::new(),
         api_prefix: String::new(),
         agent_rate_limit_per_minute: 120,
@@ -38,6 +39,7 @@ fn limits() -> ForwardLimits {
     ForwardLimits {
         timeout: Duration::from_secs(5),
         max_response_bytes: 1024,
+        roots: Default::default(),
     }
 }
 
@@ -177,7 +179,7 @@ fn answer(body: &[u8], headers: &[(&str, &str)]) -> UpstreamResponse {
 }
 
 #[test]
-fn a_card_forward_scrubs_card_shapes_from_headers_text_json_and_binary() {
+fn a_card_forward_scrubs_card_shapes_from_headers_and_text_and_withholds_binary() {
     let pan = crate::test_values::random_card_number();
     let json = serde_json::json!({"cvv": "123", "n": pan, "ok": true}).to_string();
     let up = answer(json.as_bytes(), &[("x-card", &pan)]);
@@ -194,16 +196,30 @@ fn a_card_forward_scrubs_card_shapes_from_headers_text_json_and_binary() {
     assert_eq!(body["n"], "[REDACTED]");
     assert_eq!(body["ok"], true);
 
-    // A body that is not valid UTF-8 is scrubbed as bytes.
+    // A body that is not valid UTF-8 is withheld whole: a security code in
+    // it could be written in any encoding.
     let mut binary = vec![0xff, 0xfe];
     binary.extend_from_slice(pan.as_bytes());
+    binary.extend_from_slice(b"\"cvv\":\"123\"");
     let up = answer(&binary, &[]);
-    let scrubbed = render_response(&up, &[], true);
-    assert_eq!(scrubbed.body_encoding, "base64");
-    let decoded = STANDARD.decode(&scrubbed.body).unwrap();
-    assert!(!String::from_utf8_lossy(&decoded).contains(&pan));
+    let withheld = render_response(&up, &[], true);
+    assert_eq!(withheld.body_encoding, "utf8");
+    assert_eq!(withheld.body, CARD_BINARY_WITHHELD);
+    assert_eq!(withheld.upstream_bytes, binary.len());
     let untouched = render_response(&up, &[], false);
     assert_eq!(STANDARD.decode(&untouched.body).unwrap(), binary);
+
+    // The exact-value scrub runs first and replaces a stored card number
+    // under a bare `number`; the object is still a card, so its bare `code`
+    // goes too.
+    let code = crate::test_values::random_digits(3);
+    let echoed = serde_json::json!({"card": {"number": pan, "code": code}}).to_string();
+    let up = answer(echoed.as_bytes(), &[]);
+    let scrubbed = render_response(&up, &[Secret::redacted(&pan)], true);
+    let body: serde_json::Value = serde_json::from_str(&scrubbed.body).unwrap();
+    assert_eq!(body["card"]["number"], "[REDACTED]");
+    assert_eq!(body["card"]["code"], "[REDACTED]");
+    assert!(!scrubbed.body.contains(&code));
 
     // A body with nothing in it keeps its exact bytes.
     let calm = "{ \"a\" : 1,  \"id\": 1700000000000 }";

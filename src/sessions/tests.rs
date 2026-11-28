@@ -554,6 +554,31 @@ fn a_value_over_16_kib_is_not_stored_but_is_hidden() {
 }
 
 #[test]
+fn a_value_that_holds_a_card_number_is_never_stored_but_is_hidden() {
+    let pan = crate::test_values::random_card_number();
+    for value in [pan.clone(), format!("tok {pan} end")] {
+        let r = up(
+            serde_json::json!({ "t": value }).to_string().as_bytes(),
+            &[],
+        );
+        let out = run("json:/t", None, &r).0;
+        assert_eq!(status(&out), CaptureStatus::CardNumber, "{value}");
+        assert_eq!(
+            out.unstored.as_deref().map(String::as_str),
+            Some(value.as_str())
+        );
+        assert!(out.result.expires_at.is_none());
+    }
+    // An ordinary token is stored.
+    let token = crate::test_values::random_secret();
+    let r = up(
+        serde_json::json!({ "t": token }).to_string().as_bytes(),
+        &[],
+    );
+    assert_eq!(status(&run("json:/t", None, &r).0), CaptureStatus::Captured);
+}
+
+#[test]
 fn the_key_limit_counts_live_sessions_and_replacing_is_not_new() {
     let store = SessionStore::default();
     let o = origin("https://a.example.com");
