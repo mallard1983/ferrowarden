@@ -86,7 +86,7 @@ Ask Ferrowarden to create a credential with a generated password. You get the na
 |---|---|---|
 | 403 `credential_create_out_of_scope` | Your key may not create that name | Tell the user; do not try other names |
 | 403 `credential_create_disabled` | Creating is not configured | Tell the user |
-| 403 `approval_pending` | Not decided yet (`approval_id`) | Ask the user to approve it, then retry the **identical** request |
+| 403 `approval_pending` | Not decided yet (`approval_id`) | Ask the user to approve it, then retry the **identical** request. For a **payment card** this happens on every use: the approval covers that one request only |
 | 403 `approval_denied` | A human refused | Stop; tell the user |
 | 409 `credential_exists` | The name is taken | Choose another name |
 | 429 `approval_limit_reached` | Too many open approvals | Do not retry now |

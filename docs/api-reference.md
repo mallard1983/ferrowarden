@@ -314,6 +314,8 @@ The answers the agent can get, besides the target's own response:
   "code": "approval_pending", "approval_id": "2m3x8Qk0Zr1YtV5pUa9bLw" }
 ```
 
+A request that uses a **payment card** (only when `vault.allow_cards` is on) needs a human's approval of that exact request **every single time**, whatever the key's policy says: the approval is of the `card_use` kind, is bound to the request as sent, is used up by it, and never becomes a grant ([approvals.md](approvals.md#cards-every-use)). In the detailed listing a card has `type: "card"`, a `card` object of placeholders (`number`, `code`, `exp_month`, `exp_year`, `cardholder`, `brand`) and `approval: "every_use"`, never a value. Approving a `card_use` takes no body (a `minutes` is a `400`).
+
 The same holds for a request to [create a credential](#post-v1credentials) and for the start of a [rotation](#post-v1credentialsnamerotate-commit-and-abort): the approval is of the `create` or `rotate` kind and covers that one operation once, not a timed grant. (Committing or aborting a rotation needs no second approval.)
 
 `403 approval_pending` means nobody decided in time: the approval stays open, so after a person approves it **retrying the same request** passes. `403 approval_denied` means stop. `429 approval_limit_reached` means do not retry now. A client needs a read timeout above `approval.wait_secs` (up to 300 seconds) plus the forward time. See [approvals.md](approvals.md).
@@ -573,7 +575,7 @@ Show what a draft policy would allow for an existing key, **without saving anyth
 
 - `credentials`: what the key would reach under the draft, in the same format as `GET /v1/credentials?detail=true`. Names, ready-made placeholders and bound hosts only; never values.
 - `gained` / `lost`: credential names reachable under the draft but not the saved policy, and the reverse.
-- `approval_required`: the credentials the draft reaches that would need a human's approval, each with its `reasons` (`vault_field`, `key_policy`). With a `request`, `request_check.approval` lists the request's credentials that would need one. A preview never creates an approval request.
+- `approval_required`: the credentials the draft reaches that would need a human's approval, each with its `reasons` (`vault_field`, `key_policy`, and `every_use` for a payment card). With a `request`, `request_check.approval` lists the request's credentials that would need one. A preview never creates an approval request.
 - `request_check` (only when `request` is given): runs every check `/v1/forward` would run, in the same order and with the same status codes, reasons and messages: request validation, placeholder parsing, method policy, credential scope, the outbound target policy, then unknown / ambiguous / re-prompt / missing value or field / host binding. It never fetches a value or connects. `allowed: true` carries no reason. **The target check is by name and IP literal only**: the private-address check on a resolved DNS name happens only when a request is really forwarded. `{{session:name}}` placeholders are checked for syntax (and for sessions being switched on), but **not** against the session store: sessions are runtime state of an agent key, so the preview answers the same for a name nobody has captured. The preview takes a `request` only, so it does not check `capture` entries ([sessions.md](sessions.md#policy)).
 - With the vault locked, the answer comes from the cached credential list; with no cache it is `503`.
 
@@ -700,6 +702,8 @@ Current operational status.
 ```
 
 `managed_collection` says whether `vault.managed.collection` is set (`configured`) and whether it can be written to now (`usable`), with its `name`, `id` and the number of readable `items` in it when it can. When it cannot, `setting` is what the operator configured and `reason` says why (`not_found`, `read_only`, `hides_passwords`, `ambiguous_name`, `no_organization_key`, or `vault_locked`), with a `message`. No secrets. See [managed-credentials.md](managed-credentials.md).
+
+`cards_enabled` is `vault.allow_cards` (read at startup only): `false` by default, when cards are never offered and no card value is read.
 
 `vault_backend` is always `native` (`vault.backend`, [native-vault.md](native-vault.md)); the field stays so that dashboards and SIEM rules keep working.
 

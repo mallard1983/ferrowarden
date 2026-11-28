@@ -10,14 +10,14 @@ use zeroize::Zeroizing;
 
 use crate::api::credentials::authenticate_agent;
 use crate::api::strict_json::StrictJson;
-use crate::approvals::{self, ApprovalNeed, GateResult};
+use crate::approvals::{self, ApprovalNeed, CardDetail, GateResult, GateTrace};
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::policy::KeyPolicy;
 use crate::proxy::forward::{ProxyRequest, ProxyResponse, ZeroizingHeaders};
 use crate::proxy::placeholder::{self, Collected, Placeholder};
-use crate::proxy::scrub::Secret;
+use crate::proxy::scrub::{cards, Secret};
 use crate::proxy::{
     check_credentials, fetch_credentials, render_response, send_request, substitute_json,
     substitute_str, zeroize_json, CredentialPlan, ForwardLimits,
@@ -52,6 +52,10 @@ pub struct ForwardPayload {
 /// key's policy does) is not fetched, and nothing is sent, until a human has
 /// decided: the request is held for up to `approval.wait_secs`, then answered
 /// `approval_pending` for the agent to retry (docs/approvals.md).
+///
+/// A request that uses a **payment card** (only when `vault.allow_cards` is
+/// on) needs a human's approval of that exact request every single time: see
+/// [`approvals::gate_card_use`]. No grant covers it and none is made.
 pub async fn forward(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
@@ -93,7 +97,7 @@ pub async fn forward(
     // it came from, and the method policy applies as it does to any request.
     // What the approval gate did, if it ran: set by `run_forward` when the
     // request got through it; a refusal is read from the error.
-    let mut gate_passed: Option<GateResult> = None;
+    let mut gate = GateTrace::default();
     let mut result = match checked.and_then(|()| {
         agent
             .policy
@@ -106,8 +110,8 @@ pub async fn forward(
                 &ctx,
                 &req,
                 &used,
-                &captures,
-                &mut gate_passed,
+                (&captures, payload.capture.as_deref()),
+                &mut gate,
             )
             .await
         }
@@ -123,15 +127,15 @@ pub async fn forward(
         // before anything is sent to the target.
         state.set_locked("forward_vault_locked").await;
         if reunlock_if_possible(&state).await {
-            gate_passed = None;
+            gate = GateTrace::default();
             result = run_forward(
                 &state,
                 &agent,
                 &ctx,
                 &req,
                 &used,
-                &captures,
-                &mut gate_passed,
+                (&captures, payload.capture.as_deref()),
+                &mut gate,
             )
             .await;
         }
@@ -177,14 +181,22 @@ pub async fn forward(
         .sessions(&session_names)
         .items(used.vault.iter().map(|p| p.item.as_str()))
         .duration(ctx.started.elapsed());
-    // Whether the approval gate ran, and how it ended.
+    // Whether the approval gate ran, and how it ended. A request that got
+    // through the gate and failed later (the target could not be reached)
+    // still records how it got through.
     let approval = match &result {
-        Ok(_) => gate_passed.map(GateResult::as_str),
-        Err(e) => approvals::refusal_result(e),
+        Ok(_) => gate.passed.map(GateResult::as_str),
+        Err(e) => approvals::refusal_result(e).or(gate.passed.map(GateResult::as_str)),
     };
     let event = match approval {
         Some(result) => event.detail("approval", result),
         None => event,
+    };
+    // A card was used: the gate was a card's, whatever its outcome.
+    let event = if gate.card {
+        event.detail("card_use", true)
+    } else {
+        event
     };
     state.events.emit(match &result {
         Ok(resp) => event
@@ -281,10 +293,14 @@ pub(crate) async fn check_only(
     let (_, used) = check_request(state, req, None)?;
     policy.check_request(&req.normalized_method(), &used.vault)?;
     let (_, plan) = prepare(state, req, &used.vault, true).await?;
-    Ok(approvals::needs(&approvals::required_items(
-        policy,
-        &plan.approval_fields(),
-    )))
+    let required = approvals::required_items(policy, &plan.approval_fields());
+    let card_uses = plan.card_uses();
+    // A card needs approval on every use, whatever the policy says.
+    Ok(if card_uses.is_empty() {
+        approvals::needs(&required)
+    } else {
+        approvals::needs_with_cards(&required, &CardDetail::new(&card_uses, &plan.other_items()))
+    })
 }
 
 async fn run_forward(
@@ -293,9 +309,12 @@ async fn run_forward(
     ctx: &RequestContext,
     req: &ProxyRequest,
     used: &Collected,
-    captures: &[Capture],
-    gate_passed: &mut Option<GateResult>,
+    captures: (&[Capture], Option<&[CaptureSpec]>),
+    gate: &mut GateTrace,
 ) -> FerroResult<ProxyResponse> {
+    // The parsed `capture` entries, and the entries as the agent sent them
+    // (the card approval is bound to those).
+    let (captures, capture_specs) = captures;
     let (target, plan) = prepare(state, req, &used.vault, false).await?;
 
     // Sessions: every name must be this key's own, live, and captured from the
@@ -311,20 +330,47 @@ async fn run_forward(
     // about a request that would be refused anyway) and before any value is
     // fetched or any connection is opened. A request that needs approval is
     // held here, or refused with `approval_pending` / `approval_denied`.
-    let required = approvals::required_items(&agent.policy, &plan.approval_fields());
-    if !required.is_empty() {
-        *gate_passed = Some(
-            approvals::gate(
-                state,
-                agent,
-                ctx,
-                &req.normalized_method(),
-                &req.url,
-                &origin,
-                &required,
-            )
-            .await?,
-        );
+    //
+    // A request that uses a payment card needs a human's approval of this
+    // exact request, whatever the key's policy or the item's fields say. That
+    // one approval decides the whole request (it makes no grant, for the card
+    // or for any other item it uses), and is used up by it.
+    let card_uses = plan.card_uses();
+    let card_forward = !card_uses.is_empty();
+    if card_forward {
+        let detail = CardDetail::new(&card_uses, &plan.other_items());
+        let fingerprint = crate::card_use::fingerprint(&agent.id, req, capture_specs, &detail)?;
+        gate.card = true;
+        approvals::gate_card_use(
+            state,
+            agent,
+            ctx,
+            &approvals::CardRequest {
+                fingerprint: &fingerprint,
+                detail: &detail,
+                method: &req.normalized_method(),
+                url: &req.url,
+                origin: &origin,
+            },
+        )
+        .await?;
+        gate.passed = Some(GateResult::CardUse);
+    } else {
+        let required = approvals::required_items(&agent.policy, &plan.approval_fields());
+        if !required.is_empty() {
+            gate.passed = Some(
+                approvals::gate(
+                    state,
+                    agent,
+                    ctx,
+                    &req.normalized_method(),
+                    &req.url,
+                    &origin,
+                    &required,
+                )
+                .await?,
+            );
+        }
     }
 
     let values = fetch_credentials(&plan, &*state.vault).await?;
@@ -439,8 +485,16 @@ async fn run_forward(
             .map(|r| Secret::redacted(r.value.as_str())),
     );
     secrets.extend(unstored.iter().map(|v| Secret::redacted(v.as_str())));
+    // A card number is also scrubbed in the other ways it is written (digits
+    // only, in groups with spaces or dashes).
+    let card_forms: Vec<Zeroizing<String>> = values
+        .values()
+        .filter(|r| r.card_number)
+        .flat_map(|r| cards::card_number_forms(r.value.as_str()))
+        .collect();
+    secrets.extend(card_forms.iter().map(|v| Secret::redacted(v.as_str())));
 
-    let mut response = render_response(&up, &secrets);
+    let mut response = render_response(&up, &secrets, card_forward);
     if !captures.is_empty() {
         response.captures = Some(results);
     }

@@ -271,5 +271,7 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> 
     out
 }
 
+pub mod cards;
+
 #[cfg(test)]
 mod tests;

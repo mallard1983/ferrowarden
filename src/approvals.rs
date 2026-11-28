@@ -39,6 +39,15 @@
 //!   covers starting the rotation; committing or aborting it needs no second
 //!   approval.
 //!
+//! * `card_use`: a forward request that uses a **payment card** (only possible
+//!   when `vault.allow_cards` is on). **Every single use** of a card needs a
+//!   human's approval of that exact request, whatever the key's policy or the
+//!   item's fields say, and nothing can switch that off. The approval is
+//!   identified by a fingerprint of the request exactly as the agent sent it
+//!   (key, method, URL, headers, body, the card items) and is consumed by the
+//!   first request that matches: it never becomes a grant, and a second
+//!   identical request needs a new approval. Grants never cover a card.
+//!
 //! Decisions (approve, deny, revoke a grant) are made by
 //! `api::approval_service`, which only the admin API and the admin UI call.
 //! No agent route reaches them.
@@ -103,14 +112,17 @@ pub struct Reasons {
     pub vault_field: bool,
     /// The agent key's `approval` patterns match the item name.
     pub key_policy: bool,
+    /// The item is a payment card: every single use needs approval, and
+    /// nothing can switch that off.
+    pub every_use: bool,
 }
 
 impl Reasons {
     pub fn any(self) -> bool {
-        self.vault_field || self.key_policy
+        self.vault_field || self.key_policy || self.every_use
     }
 
-    /// The fixed codes: `vault_field`, `key_policy`.
+    /// The fixed codes: `vault_field`, `key_policy`, `every_use`.
     pub fn names(self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.vault_field {
@@ -118,6 +130,9 @@ impl Reasons {
         }
         if self.key_policy {
             out.push("key_policy");
+        }
+        if self.every_use {
+            out.push("every_use");
         }
         out
     }
@@ -151,10 +166,21 @@ pub fn required_items(policy: &KeyPolicy, vault_field: &BTreeMap<String, bool>) 
             let reasons = Reasons {
                 vault_field: *field,
                 key_policy: policy.requires_approval(item),
+                every_use: false,
             };
             reasons.any().then(|| (item.clone(), reasons))
         })
         .collect()
+}
+
+/// `needs` with the card items of a request added: each needs approval on
+/// **every use**, whatever else is said about it.
+pub fn needs_with_cards(required: &Required, cards: &CardDetail) -> Vec<ApprovalNeed> {
+    let mut all: Required = required.clone();
+    for item in cards.uses.keys() {
+        all.entry(item.clone()).or_default().every_use = true;
+    }
+    needs(&all)
 }
 
 /// [`Required`] as a sorted list.
@@ -180,17 +206,62 @@ pub enum ApprovalKind {
     /// Starting the rotation of a credential's password; approving allows
     /// exactly one operation.
     Rotate,
+    /// One forward request that uses a payment card; approving allows exactly
+    /// that request, once.
+    CardUse,
 }
 
 impl ApprovalKind {
     /// The value of `kind` in events and the admin API: `forward`, `create`,
-    /// `rotate`.
+    /// `rotate`, `card_use`.
     pub fn as_str(self) -> &'static str {
         match self {
             ApprovalKind::Forward => "forward",
             ApprovalKind::Create => "create",
             ApprovalKind::Rotate => "rotate",
+            ApprovalKind::CardUse => "card_use",
         }
+    }
+}
+
+/// What a `card_use` approval is asked for: which card items the request
+/// uses, and which of their values. Names of values (`number`, `code`, ...),
+/// never a value, and never a digit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardDetail {
+    /// Card item name -> the values the request uses, sorted.
+    pub uses: BTreeMap<String, Vec<String>>,
+    /// The other credentials the request uses (names, sorted). The one
+    /// approval decides the whole request, so the human is told of them; they
+    /// get no approval or grant of their own.
+    pub others: Vec<String>,
+}
+
+impl CardDetail {
+    /// Built from the plan's `card_uses` and the names of its other items.
+    pub fn new(
+        uses: &BTreeMap<String, std::collections::BTreeSet<String>>,
+        others: &std::collections::BTreeSet<String>,
+    ) -> Self {
+        Self {
+            uses: uses
+                .iter()
+                .map(|(item, values)| (item.clone(), values.iter().cloned().collect()))
+                .collect(),
+            others: others.iter().cloned().collect(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "credentials": self
+                .uses
+                .iter()
+                .map(|(item, values)| json!({ "credential": item, "values": values }))
+                .collect::<Vec<_>>(),
+            "also_uses": self.others,
+            "covers": "this one request",
+        })
     }
 }
 
@@ -271,6 +342,8 @@ pub struct PendingView {
     pub create: Option<CreateDetail>,
     /// What a `rotate` approval is for (`None` otherwise).
     pub rotate: Option<RotateDetail>,
+    /// What a `card_use` approval is for (`None` otherwise).
+    pub card: Option<CardDetail>,
     pub method: String,
     pub scheme: String,
     /// Host, with `:port` when it is not the scheme's default.
@@ -304,12 +377,21 @@ impl PendingView {
             "created_at": rfc3339(self.created),
             "expires_at": rfc3339(self.expires),
         });
-        match (&self.create, &self.rotate) {
+        match (&self.create, &self.rotate, &self.card) {
             // A create or a rotation has no method, origin or URL: it is not
             // a request to a target.
-            (Some(create), _) => body["create"] = create.to_json(),
-            (None, Some(rotate)) => body["rotate"] = rotate.to_json(),
-            (None, None) => {
+            (Some(create), _, _) => body["create"] = create.to_json(),
+            (None, Some(rotate), _) => body["rotate"] = rotate.to_json(),
+            // A card use shows the target's host and path, not the query (a
+            // query can hold anything the agent put there).
+            (None, None, Some(card)) => {
+                body["card_use"] = card.to_json();
+                body["method"] = json!(self.method);
+                body["origin"] =
+                    json!({ "scheme": self.scheme, "host": self.host, "port": self.port });
+                body["path"] = json!(self.path());
+            }
+            (None, None, None) => {
                 body["method"] = json!(self.method);
                 body["origin"] =
                     json!({ "scheme": self.scheme, "host": self.host, "port": self.port });
@@ -369,7 +451,8 @@ struct Pending {
     view: PendingView,
     /// The target origin of a forward (`None` for a create).
     origin: Option<Origin>,
-    /// The fingerprint of the one operation a create approval covers.
+    /// The fingerprint of the one operation a create, rotate or card-use
+    /// approval covers.
     fingerprint: Option<String>,
     tx: watch::Sender<Decision>,
 }
@@ -471,16 +554,44 @@ pub struct RotateAsk<'a> {
     pub detail: &'a RotateDetail,
 }
 
-/// What either one-shot kind (create, rotate) is asked for.
+/// The request a card-use gate decides on.
+pub struct CardRequest<'a> {
+    /// Identifies this one request (see `card_use::fingerprint`).
+    pub fingerprint: &'a str,
+    pub detail: &'a CardDetail,
+    pub method: &'a str,
+    /// The URL as the agent sent it.
+    pub url: &'a str,
+    pub origin: &'a Origin,
+}
+
+/// The card-use request an approval is asked for.
+pub struct CardAsk<'a> {
+    pub key_id: &'a str,
+    pub key_name: &'a str,
+    pub request_id: &'a str,
+    /// Identifies this one request (see `card_use::fingerprint`).
+    pub fingerprint: &'a str,
+    pub origin: &'a Origin,
+    pub method: &'a str,
+    /// The URL as the agent sent it (placeholders, never values).
+    pub url: &'a str,
+    pub detail: &'a CardDetail,
+}
+
+/// What a one-shot kind (create, rotate, card use) is asked for.
 struct OneShot<'a> {
     key_id: &'a str,
     key_name: &'a str,
     request_id: &'a str,
     fingerprint: &'a str,
     kind: ApprovalKind,
-    name: &'a str,
+    items: Vec<ApprovalNeed>,
     create: Option<CreateDetail>,
     rotate: Option<RotateDetail>,
+    card: Option<CardDetail>,
+    /// The request a card use is for: method, origin and URL.
+    target: Option<(&'a str, &'a Origin, &'a str)>,
 }
 
 /// A held request counts against its key's `max_waiters_per_key` until this
@@ -584,7 +695,8 @@ impl ApprovalStore {
             .pending
             .values()
             .find(|p| {
-                p.view.key_id == ask.key_id
+                p.view.kind == ApprovalKind::Forward
+                    && p.view.key_id == ask.key_id
                     && p.origin.as_ref() == Some(ask.origin)
                     && p.view.expires > now
                     && p.view.items.len() == needed.len()
@@ -624,6 +736,7 @@ impl ApprovalStore {
                         .collect(),
                     create: None,
                     rotate: None,
+                    card: None,
                     method: truncate(ask.method, MAX_METHOD_CHARS),
                     scheme: ask.origin.scheme().to_string(),
                     host: ask.origin.host_label(),
@@ -665,9 +778,14 @@ impl ApprovalStore {
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
             kind: ApprovalKind::Create,
-            name: &ask.detail.name,
+            items: vec![ApprovalNeed {
+                item: ask.detail.name.clone(),
+                reasons: Reasons::default(),
+            }],
             create: Some(ask.detail.clone()),
             rotate: None,
+            card: None,
+            target: None,
         };
         self.check_one_shot(&one, cfg, now)
     }
@@ -686,9 +804,50 @@ impl ApprovalStore {
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
             kind: ApprovalKind::Rotate,
-            name: &ask.detail.name,
+            items: vec![ApprovalNeed {
+                item: ask.detail.name.clone(),
+                reasons: Reasons::default(),
+            }],
             create: None,
             rotate: Some(ask.detail.clone()),
+            card: None,
+            target: None,
+        };
+        self.check_one_shot(&one, cfg, now)
+    }
+
+    /// The same for **one forward request that uses a card**: the same
+    /// one-shot approval, the same limits and the same denial cooldown. An
+    /// approved request is used up by the first request that matches; no
+    /// grant is ever made, and no existing grant is looked at.
+    pub fn check_card_use(
+        self: &Arc<Self>,
+        ask: &CardAsk<'_>,
+        cfg: &ApprovalConfig,
+        now: DateTime<Utc>,
+    ) -> FerroResult<Check> {
+        let one = OneShot {
+            key_id: ask.key_id,
+            key_name: ask.key_name,
+            request_id: ask.request_id,
+            fingerprint: ask.fingerprint,
+            kind: ApprovalKind::CardUse,
+            items: ask
+                .detail
+                .uses
+                .keys()
+                .map(|item| ApprovalNeed {
+                    item: item.clone(),
+                    reasons: Reasons {
+                        every_use: true,
+                        ..Reasons::default()
+                    },
+                })
+                .collect(),
+            create: None,
+            rotate: None,
+            card: Some(ask.detail.clone()),
+            target: Some((ask.method, ask.origin, ask.url)),
         };
         self.check_one_shot(&one, cfg, now)
     }
@@ -716,7 +875,8 @@ impl ApprovalStore {
             .pending
             .values()
             .find(|p| {
-                p.view.key_id == ask.key_id
+                p.view.kind == ask.kind
+                    && p.view.key_id == ask.key_id
                     && p.fingerprint.as_deref() == Some(ask.fingerprint)
                     && p.view.expires > now
             })
@@ -741,17 +901,27 @@ impl ApprovalStore {
                     kind: ask.kind,
                     key_id: ask.key_id.to_string(),
                     key_name: ask.key_name.to_string(),
-                    items: vec![ApprovalNeed {
-                        item: ask.name.to_string(),
-                        reasons: Reasons::default(),
-                    }],
+                    items: ask.items.clone(),
                     create: ask.create.clone(),
                     rotate: ask.rotate.clone(),
-                    method: String::new(),
-                    scheme: String::new(),
-                    host: String::new(),
-                    port: 0,
-                    url: String::new(),
+                    card: ask.card.clone(),
+                    method: ask
+                        .target
+                        .map(|(m, _, _)| truncate(m, MAX_METHOD_CHARS))
+                        .unwrap_or_default(),
+                    scheme: ask
+                        .target
+                        .map(|(_, o, _)| o.scheme().to_string())
+                        .unwrap_or_default(),
+                    host: ask
+                        .target
+                        .map(|(_, o, _)| o.host_label())
+                        .unwrap_or_default(),
+                    port: ask.target.map(|(_, o, _)| o.port()).unwrap_or(0),
+                    url: ask
+                        .target
+                        .map(|(_, _, u)| truncate(u, MAX_URL_CHARS))
+                        .unwrap_or_default(),
                     request_id: truncate(ask.request_id, 64),
                     created: now,
                     expires: now + ttl,
@@ -881,7 +1051,7 @@ impl ApprovalStore {
         Ok((pending.view, grant))
     }
 
-    /// Approve the create or rotate approval `id`: **one** operation, the one it was
+    /// Approve the create, rotate or card-use approval `id`: **one** operation, the one it was
     /// opened for, may now proceed. It replaces any denial of it, wakes the
     /// held requests, and is kept for `ttl` for a retry to use; the first
     /// request that matches uses it up. It never becomes a grant.
@@ -894,7 +1064,10 @@ impl ApprovalStore {
         let mut inner = self.lock();
         if !inner.pending.get(id).is_some_and(|p| {
             p.view.expires > now
-                && matches!(p.view.kind, ApprovalKind::Create | ApprovalKind::Rotate)
+                && matches!(
+                    p.view.kind,
+                    ApprovalKind::Create | ApprovalKind::Rotate | ApprovalKind::CardUse
+                )
                 && p.fingerprint.is_some()
         }) {
             return Err(NotPending);
@@ -1186,6 +1359,9 @@ pub enum GateResult {
     GrantedByGrant,
     /// The request was held and approved while it waited.
     ApprovedWhileWaiting,
+    /// The request used a payment card, and a human approved this exact
+    /// request (it was held, or retried after the approval). Used up.
+    CardUse,
 }
 
 impl GateResult {
@@ -1195,8 +1371,19 @@ impl GateResult {
         match self {
             GateResult::GrantedByGrant => "granted_by_grant",
             GateResult::ApprovedWhileWaiting => "approved_while_waiting",
+            GateResult::CardUse => "card_use",
         }
     }
+}
+
+/// What the approval gate did for one forward request, for its `forward`
+/// event: how the request got through it (`None`: it did not, or it did not
+/// run), and whether the request used a payment card (so the gate was a
+/// card's).
+#[derive(Debug, Default)]
+pub struct GateTrace {
+    pub passed: Option<GateResult>,
+    pub card: bool,
 }
 
 /// The `approval` detail of a `forward` event that was stopped by the gate, or
@@ -1356,6 +1543,39 @@ pub async fn gate_rotate(
     gate_one_shot(state, agent, ctx, fingerprint, check).await
 }
 
+/// The approval gate of a forward request that uses a payment card. Runs
+/// after every other check and **before any value is fetched or any
+/// connection is opened**: the request is held, and only a human's approval of
+/// exactly this request lets it go on. No grant is made or consulted: the
+/// approval is used up by the request it was given for.
+///
+/// Returns `Ok(())` when the request was approved (and the approval is used
+/// up), or the refusal: `approval_denied`, `approval_pending` (with the id to
+/// approve) or `approval_limit_reached`. No lock is held while the request
+/// waits.
+pub async fn gate_card_use(
+    state: &Arc<AppState>,
+    agent: &AgentKey,
+    ctx: &RequestContext,
+    request: &CardRequest<'_>,
+) -> FerroResult<()> {
+    let fingerprint = request.fingerprint;
+    let ask = CardAsk {
+        key_id: &agent.id,
+        key_name: &agent.name,
+        request_id: &ctx.request_id,
+        fingerprint,
+        origin: request.origin,
+        method: request.method,
+        url: request.url,
+        detail: request.detail,
+    };
+    let check = state
+        .approvals
+        .check_card_use(&ask, &state.config.approval, Utc::now())?;
+    gate_one_shot(state, agent, ctx, fingerprint, check).await
+}
+
 /// What happens after the store has decided for a one-shot operation.
 async fn gate_one_shot(
     state: &Arc<AppState>,
@@ -1452,11 +1672,18 @@ pub fn requested_event(
         .detail("kind", v.kind.as_str())
         .detail("approval_id", v.id.as_str())
         .detail("expires_at", rfc3339(v.expires));
-    event = match (&v.create, &v.rotate) {
+    event = match (&v.create, &v.rotate, &v.card) {
         // A create asks about what will be made: no request to a target.
-        (Some(create), _) => event.detail("create", create.to_json()),
-        (None, Some(rotate)) => event.detail("rotate", rotate.to_json()),
-        (None, None) => event
+        (Some(create), _, _) => event.detail("create", create.to_json()),
+        (None, Some(rotate), _) => event.detail("rotate", rotate.to_json()),
+        // A card use: the card items and which of their values, the target's
+        // host and path (no query). Names only: never a value or a digit.
+        (None, None, Some(card)) => event
+            .method(&v.method)
+            .detail("card_use", card.to_json())
+            .detail("host", v.host.as_str())
+            .detail("path", v.path()),
+        (None, None, None) => event
             .method(&v.method)
             .url(&v.url)
             .detail("reasons", reasons_json(&v.items))

@@ -14,9 +14,11 @@
 #      bw_client_id + bw_client_secret to secrets/
 #   4. Disables Vaultwarden signups
 #   5. Runs vault-seeder: populates the vault with test credentials
-#   6. Starts the full test stack: mock-api and Ferrowarden (the native vault
-#      backend, docs/native-vault.md; API on port 3000)
-#   7. Creates a test agent key and writes it to secrets/
+#   6. Starts the full test stack: mock-api and two Ferrowarden instances (the
+#      native vault backend, docs/native-vault.md): the default one on port
+#      3000, and one with vault.allow_cards = true on port 3002 for the card
+#      tests (docs/approvals.md, "Cards: every use")
+#   7. Creates a test agent key on each and writes them to secrets/
 #   8. Writes .env.test with ready-to-use environment variable exports
 #
 # Usage:
@@ -30,7 +32,7 @@
 #
 # To reset and start over:
 #   docker compose -f docker-compose.test.yml down -v
-#   rm -f secrets/bw_client_id secrets/bw_client_secret secrets/test_agent_key
+#   rm -f secrets/bw_client_id secrets/bw_client_secret secrets/test_agent_key secrets/test_cards_agent_key
 #   ./scripts/dev-setup.sh
 
 # Windows users: run scripts\dev-setup.ps1 instead (PowerShell 7+).
@@ -49,6 +51,10 @@ export HOST_UID HOST_GID
 FERROWARDEN_URL="${FERROWARDEN_URL:-http://localhost:3000}"
 FERROWARDEN_UI_URL="${FERROWARDEN_UI_URL:-http://localhost:3001}"
 FERROWARDEN_METRICS_URL="${FERROWARDEN_METRICS_URL:-http://localhost:9095}"
+# The second instance, with cards switched on.
+FERROWARDEN_CARDS_URL="${FERROWARDEN_CARDS_URL:-http://localhost:3002}"
+FERROWARDEN_CARDS_UI_URL="${FERROWARDEN_CARDS_UI_URL:-http://localhost:3003}"
+FERROWARDEN_CARDS_METRICS_URL="${FERROWARDEN_CARDS_METRICS_URL:-http://localhost:9096}"
 
 echo "=================================================="
 echo " Ferrowarden Dev Environment Setup"
@@ -142,6 +148,36 @@ else
     echo "  Skipping: metrics_token already exists"
 fi
 
+# The seeded card (tests/seed/credentials.json, `test_card`): a test card
+# number that passes the Luhn check and a security code, made here at random
+# so that no card value is a literal anywhere in the repository. Test
+# fixtures; the secret gate checks for both.
+if [ ! -s "$SECRETS_DIR/test_card_number" ] || [ ! -s "$SECRETS_DIR/test_card_code" ]; then
+    python3 -c "
+import secrets
+
+def luhn_ok(digits):
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if i % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+body = '4' + ''.join(str(secrets.randbelow(10)) for _ in range(14))
+number = next(body + str(c) for c in range(10) if luhn_ok(body + str(c)))
+code = ''.join(str(secrets.randbelow(10)) for _ in range(4))
+open('$SECRETS_DIR/test_card_number', 'w').write(number)
+open('$SECRETS_DIR/test_card_code', 'w').write(code)
+"
+    echo "  Generated: test_card_number, test_card_code"
+else
+    echo "  Skipping: test_card_number and test_card_code already exist"
+fi
+
 # TEST FIXTURES ONLY: the test stack's containers run as UID 999
 # (ferrowarden) and 1000 (the setup containers), and Compose mounts file secrets with
 # their host owner and mode, so make them readable to every UID. These
@@ -228,13 +264,16 @@ echo "  Signups disabled."
 
 echo ""
 echo "[5/7] Seeding test credentials..."
+TEST_CARD_NUMBER="$(cat "$SECRETS_DIR/test_card_number")"
+TEST_CARD_CODE="$(cat "$SECRETS_DIR/test_card_code")"
+export TEST_CARD_NUMBER TEST_CARD_CODE
 $COMPOSE run --rm vault-seeder
 
 # ── Start the full test stack ─────────────────────────────────────────────────
 
 echo ""
-echo "[6/7] Starting full test stack (ferrowarden, mock-api)..."
-$COMPOSE up -d mock-api ferrowarden
+echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, mock-api)..."
+$COMPOSE up -d mock-api ferrowarden ferrowarden-cards
 
 echo "  Waiting for ferrowarden to unlock and start accepting requests..."
 elapsed=0
@@ -242,6 +281,18 @@ until curl -sf "$FERROWARDEN_URL/v1/admin/status"         -H "X-Admin-Key: $(cat
     if [ "$elapsed" -ge 90 ]; then
         echo "  ERROR: ferrowarden did not become ready within 90s" >&2
         $COMPOSE logs ferrowarden >&2
+        exit 1
+    fi
+    sleep 3
+    elapsed=$((elapsed + 3))
+done
+
+echo "  Waiting for ferrowarden-cards (cards switched on)..."
+elapsed=0
+until curl -sf "$FERROWARDEN_CARDS_URL/v1/admin/status"         -H "X-Admin-Key: $(cat "$SECRETS_DIR/ferrowarden_admin_key")" > /dev/null 2>&1; do
+    if [ "$elapsed" -ge 90 ]; then
+        echo "  ERROR: ferrowarden-cards did not become ready within 90s" >&2
+        $COMPOSE logs ferrowarden-cards >&2
         exit 1
     fi
     sleep 3
@@ -270,6 +321,20 @@ else
     echo "  Agent key written to $SECRETS_DIR/test_agent_key"
 fi
 
+# The agent key of the instance with cards on (a key belongs to one instance).
+cards_response=$(curl -sf -X POST "$FERROWARDEN_CARDS_URL/v1/admin/keys"     -H "X-Admin-Key: $ADMIN_KEY"     -H "Content-Type: application/json"     -d '{"name": "integration-test-cards-agent", "credentials": ["*"], "methods": ["*"]}')
+cards_token=$(printf '%s' "$cards_response" | python3 -c "
+import sys, json
+print(json.load(sys.stdin).get('token', ''), end='')
+" 2>/dev/null)
+if [ -z "$cards_token" ]; then
+    echo "  WARNING: failed to create the agent key at $FERROWARDEN_CARDS_URL - check the ferrowarden-cards logs" >&2
+else
+    printf '%s' "$cards_token" > "$SECRETS_DIR/test_cards_agent_key"
+    chmod 600 "$SECRETS_DIR/test_cards_agent_key"
+    echo "  Cards agent key written to $SECRETS_DIR/test_cards_agent_key"
+fi
+
 # ── Write .env.test ───────────────────────────────────────────────────────────
 
 cat > .env.test <<EOF
@@ -288,6 +353,14 @@ FERROWARDEN_TEST_NOTIFY_TOKEN=$(cat "$SECRETS_DIR/notify_webhook_token")
 FERROWARDEN_TEST_METRICS_URL=$FERROWARDEN_METRICS_URL
 FERROWARDEN_TEST_METRICS_TOKEN=$(cat "$SECRETS_DIR/metrics_token")
 MOCK_API_URL=http://localhost:7777
+# The second instance (vault.allow_cards = true), its agent key (the admin key
+# and the metrics token are the same) and the seeded card.
+FERROWARDEN_TEST_CARDS_URL=$FERROWARDEN_CARDS_URL
+FERROWARDEN_TEST_CARDS_UI_URL=$FERROWARDEN_CARDS_UI_URL
+FERROWARDEN_TEST_CARDS_AGENT_KEY=$(cat "$SECRETS_DIR/test_cards_agent_key" 2>/dev/null || echo "")
+FERROWARDEN_TEST_CARDS_METRICS_URL=$FERROWARDEN_CARDS_METRICS_URL
+FERROWARDEN_TEST_CARD_NUMBER=$(cat "$SECRETS_DIR/test_card_number")
+FERROWARDEN_TEST_CARD_CODE=$(cat "$SECRETS_DIR/test_card_code")
 EOF
 
 echo ""
@@ -306,5 +379,5 @@ echo "  docker compose -f docker-compose.test.yml down"
 echo ""
 echo "To reset everything:"
 echo "  docker compose -f docker-compose.test.yml down -v"
-echo "  rm -f secrets/bw_client_id secrets/bw_client_secret secrets/test_agent_key"
+echo "  rm -f secrets/bw_client_id secrets/bw_client_secret secrets/test_agent_key secrets/test_cards_agent_key"
 echo "  ./scripts/dev-setup.sh"

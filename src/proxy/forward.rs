@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{FerroError, FerroResult};
 use crate::net::{BlockedTarget, TargetPolicy};
-use crate::proxy::scrub::{scrub_bytes_with, scrub_json_body, scrub_response_with, Secret};
+use crate::proxy::scrub::{cards, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret};
 
 /// A header map whose values are zeroed on drop.
 /// Zeroizing<HashMap<_,_>> is not possible because HashMap doesn't implement
@@ -174,7 +174,11 @@ pub async fn send_request(
 /// Turn the target's answer into the response the agent gets: hop-by-hop
 /// headers dropped, and `secrets` removed (every encoding of each, replaced
 /// with the text it carries) from header values, the body and any error.
-pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>]) -> ProxyResponse {
+///
+/// `card` is set when the request used a payment card: the answer is then
+/// also scrubbed of the shapes a card's security code and number come back
+/// in (`proxy::scrub::cards`), which exact-value scrubbing cannot cover.
+pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool) -> ProxyResponse {
     // Collect response headers — filter out transfer-encoding and similar
     // hop-by-hop headers that shouldn't be proxied — and scrub every value.
     let resp_headers: HashMap<String, String> = up
@@ -195,19 +199,41 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>]) -> ProxyRe
             )
         })
         .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|v| (name.to_string(), scrub_response_with(v, secrets)))
+            value.to_str().ok().map(|v| {
+                let scrubbed = scrub_response_with(v, secrets);
+                (
+                    name.to_string(),
+                    if card {
+                        cards::scrub_text(&scrubbed)
+                    } else {
+                        scrubbed
+                    },
+                )
+            })
         })
         .collect();
 
     let (body, body_encoding) = match std::str::from_utf8(&up.body) {
-        Ok(text) => (scrub_json_body(text, secrets), "utf8"),
-        Err(_) => (
-            STANDARD.encode(scrub_bytes_with(&up.body, secrets)),
-            "base64",
-        ),
+        Ok(text) => {
+            let scrubbed = scrub_json_body(text, secrets);
+            (
+                if card {
+                    cards::scrub_body(&scrubbed)
+                } else {
+                    scrubbed
+                },
+                "utf8",
+            )
+        }
+        Err(_) => {
+            let scrubbed = scrub_bytes_with(&up.body, secrets);
+            let scrubbed = if card {
+                cards::scrub_bytes(&scrubbed)
+            } else {
+                scrubbed
+            };
+            (STANDARD.encode(scrubbed), "base64")
+        }
     };
 
     ProxyResponse {

@@ -369,6 +369,16 @@ An agent key can be allowed to ask for a **new credential**, or for a **new pass
 - A rotation moves the vault and the service in two steps that Ferrowarden cannot make atomic: an agent that changes the service's password and then never commits leaves a vault that is behind the service until a person commits it by asking the agent again, or reads the pending value in Vaultwarden. The pending value is kept for exactly that reason, and a stuck rotation is shown to the operator ([managed-credentials.md](managed-credentials.md#a-rotation-that-is-stuck)).
 - An agent that may rotate `x_*` can ask for it as often as it likes; each start needs a human, and the per-key approval limits apply, but a human who approves without reading approves it.
 
+### 23. Payment Cards: Off by Default, a Human's Approval for Every Use
+
+A card value is never sent without a human's approval of that exact request.
+
+- **Off by default.** `vault.allow_cards` is `false` unless the operator sets it, at startup, in the configuration. No API, UI control or runtime toggle can change it. Off, a card item is counted (`cards_disabled`), never offered, and none of its values is decrypted.
+- **Every use asks.** Any forward that uses a card value is held until a person approves it; no key policy, item field or setting turns that off. The approval (`card_use`) is bound to a fingerprint of the request as the agent sent it (key, method, URL, headers, body, `capture` entries, the card items and values), is consumed by the first request that matches, and never becomes a grant. Grants never cover a card. One approval decides the whole request and makes no grant for the other items it uses.
+- **Bound to hosts.** A card is offered only with a `ferrowarden_uris` binding, and is sent only to those hosts, like any credential.
+- **Nothing shows a value.** The approval page, the prompt, the admin API, events (`NAME:number` labels), metrics and logs name the card and the values used (`number`, `code`) and never a value, a digit or the last four digits.
+- **Scrubbing.** The number is scrubbed like a password and in every common written form (digits, groups of four with spaces, dashes or plus signs, Amex 4-6-5). The security code and expiry are too short to scrub by value (`MIN_SCRUB_LEN` is 4), so they are marked unscrubbed like a TOTP code, and a response to a request that used a card is scrubbed of the shapes they come back in: JSON members named like a security code (`code` only beside a card-number-like member), `cvv=` parameters, and any 13 to 19 digit Luhn-valid sequence that starts like a card number (millisecond timestamps and other ids are left alone). A code that a target writes in some other way is not caught: the human's approval of the request is the protection that matters. ([approvals.md](approvals.md#cards-every-use))
+
 ### 19. The Metrics Listener
 
 The optional [Prometheus endpoint](metrics.md) (`metrics.bind`) is a third listener, off by default. It exposes counts and state, not secrets, but it is still an information source about your vault and your agents, so it is built to leak as little as possible and to be hard to misconfigure.

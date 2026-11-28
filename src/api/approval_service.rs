@@ -105,11 +105,12 @@ fn approve_inner(
         .map_err(|_| FerroError::ApprovalNotPending)
 }
 
-/// Approve the pending **create** or **rotate** approval `id`: exactly one
-/// operation, the one it was opened for, may proceed. There is no duration and no grant: the
-/// approval is used up by the first request that matches it (the held one, or
-/// a retry within `approval.pending_ttl_secs`). Wakes the held requests and
-/// emits `approval_granted` with `kind` `create` or `rotate`.
+/// Approve the pending **create**, **rotate** or **card use** approval `id`:
+/// exactly one operation, the one it was opened for, may proceed. There is no
+/// duration and no grant: the approval is used up by the first request that
+/// matches it (the held one, or a retry within `approval.pending_ttl_secs`).
+/// Wakes the held requests and emits `approval_granted` with `kind` `create`,
+/// `rotate` or `card_use`.
 pub fn approve_create(
     state: &AppState,
     caller: Caller<'_>,
@@ -231,8 +232,8 @@ pub fn revoke_grant(
 
 /// The body of `POST /v1/admin/approvals/{id}/approve`: a JSON object, or no
 /// body. `minutes` is required to approve a **forward** (it is the length of
-/// the grant) and refused for a **create** or **rotate**, which allow one
-/// operation once and have no duration. `null` is refused, like everywhere in
+/// the grant) and refused for a **create**, **rotate** or **card use**, which
+/// allow one operation once and have no duration. `null` is refused, like everywhere in
 /// the API.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -264,10 +265,11 @@ pub async fn list_approvals(
 /// * `forward`: `{ "minutes": N }`. Creates a grant for `minutes`; held
 ///   requests proceed at once, and a request retried within the grant passes.
 ///   The answer is `{ "status": "approved", "kind": "forward", "grant": {...} }`.
-/// * `create` and `rotate`: **no body** (an empty body or `{}`). Allows
-///   exactly one operation, once; there is no duration, and a `minutes` is
-///   refused (`400`). The answer is `{ "status": "approved", "kind": "create" }`
-///   (or `"rotate"`).
+/// * `create`, `rotate` and `card_use`: **no body** (an empty body or `{}`).
+///   Allows exactly one operation, once (for a card: this one request, as the
+///   agent sent it); there is no duration, and a `minutes` is refused
+///   (`400`). The answer is `{ "status": "approved", "kind": "create" }` (or
+///   `"rotate"`, `"card_use"`).
 ///
 /// Admin auth required.
 pub async fn approve_approval(
@@ -296,12 +298,23 @@ pub async fn approve_approval(
     };
     let OptionalStrictJson(body) = body.map_err(reject)?;
     match kind {
-        Some(one_shot @ (approvals::ApprovalKind::Create | approvals::ApprovalKind::Rotate)) => {
+        Some(
+            one_shot @ (approvals::ApprovalKind::Create
+            | approvals::ApprovalKind::Rotate
+            | approvals::ApprovalKind::CardUse),
+        ) => {
             if body.minutes.is_some() {
-                return Err(reject(FerroError::InvalidRequest(format!(
-                    "an approval to {} a credential has no duration: send no body, or {{}}",
-                    one_shot.as_str()
-                ))));
+                let message = if one_shot == approvals::ApprovalKind::CardUse {
+                    "an approval to use a card has no duration: it covers this one request. \
+                     Send no body, or {}"
+                        .to_string()
+                } else {
+                    format!(
+                        "an approval to {} a credential has no duration: send no body, or {{}}",
+                        one_shot.as_str()
+                    )
+                };
+                return Err(reject(FerroError::InvalidRequest(message)));
             }
             approve_create(&state, caller, &id, API_APPROVER)?;
             Ok(Json(

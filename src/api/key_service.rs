@@ -644,6 +644,10 @@ pub async fn compute_preview(
             let reasons = Reasons {
                 vault_field: entries.iter().any(|e| e.approval_required),
                 key_policy: draft.requires_approval(name),
+                // A card needs approval on every use, whatever the policy says.
+                every_use: entries
+                    .iter()
+                    .any(|e| e.kind == crate::vault::model::ItemKind::Card),
             };
             reasons.any().then(|| ApprovalNeed {
                 item: name.clone(),

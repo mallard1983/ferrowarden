@@ -51,7 +51,7 @@ async fn fwd(method: &str, url: &str, allowed: &str) -> FerroResult<ProxyRespons
         &limits(),
     )
     .await?;
-    Ok(render_response(&up, &[]))
+    Ok(render_response(&up, &[], false))
 }
 
 #[tokio::test]
@@ -157,4 +157,56 @@ async fn the_upstream_body_size_is_recorded_but_never_sent_to_the_agent() {
     // such field (the API description does not list one).
     let json = serde_json::to_value(&resp).unwrap();
     assert!(json.get("upstream_bytes").is_none(), "{json}");
+}
+
+// ── What a response to a card forward is scrubbed of ─────────────────────────
+
+fn answer(body: &[u8], headers: &[(&str, &str)]) -> UpstreamResponse {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (k, v) in headers {
+        map.insert(
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            reqwest::header::HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    UpstreamResponse {
+        status: 200,
+        headers: map,
+        body: Zeroizing::new(body.to_vec()),
+    }
+}
+
+#[test]
+fn a_card_forward_scrubs_card_shapes_from_headers_text_json_and_binary() {
+    let pan = crate::test_values::random_card_number();
+    let json = serde_json::json!({"cvv": "123", "n": pan, "ok": true}).to_string();
+    let up = answer(json.as_bytes(), &[("x-card", &pan)]);
+
+    let plain = render_response(&up, &[], false);
+    assert!(plain.body.contains(&pan), "not a card forward: untouched");
+    assert!(plain.headers["x-card"].contains(&pan));
+
+    let scrubbed = render_response(&up, &[], true);
+    assert!(!scrubbed.body.contains(&pan));
+    assert!(!scrubbed.headers["x-card"].contains(&pan));
+    let body: serde_json::Value = serde_json::from_str(&scrubbed.body).unwrap();
+    assert_eq!(body["cvv"], "[REDACTED]");
+    assert_eq!(body["n"], "[REDACTED]");
+    assert_eq!(body["ok"], true);
+
+    // A body that is not valid UTF-8 is scrubbed as bytes.
+    let mut binary = vec![0xff, 0xfe];
+    binary.extend_from_slice(pan.as_bytes());
+    let up = answer(&binary, &[]);
+    let scrubbed = render_response(&up, &[], true);
+    assert_eq!(scrubbed.body_encoding, "base64");
+    let decoded = STANDARD.decode(&scrubbed.body).unwrap();
+    assert!(!String::from_utf8_lossy(&decoded).contains(&pan));
+    let untouched = render_response(&up, &[], false);
+    assert_eq!(STANDARD.decode(&untouched.body).unwrap(), binary);
+
+    // A body with nothing in it keeps its exact bytes.
+    let calm = "{ \"a\" : 1,  \"id\": 1700000000000 }";
+    let up = answer(calm.as_bytes(), &[]);
+    assert_eq!(render_response(&up, &[], true).body, calm);
 }

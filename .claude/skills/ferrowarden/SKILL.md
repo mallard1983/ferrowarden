@@ -82,6 +82,14 @@ Some credentials need a person's yes before you can use them. Your request is he
 - An approval covers your key, that credential and that host for the minutes the person chose. Do not try other credentials, hosts or methods to get around a pending approval.
 - Do not give these requests a short timeout: they can be held for a minute or more.
 
+## Using a payment card
+
+If `GET /v1/credentials?detail=true` lists an item with `"type": "card"`, it has a `card` object of placeholders (`number`, `code`, `exp_month`, `exp_year`, `cardholder`, `brand`) and `"approval": "every_use"`. Cards exist only when the operator switched them on; if none is listed, tell the user. `{{vault:NAME}}` alone is not valid for a card.
+
+- **A person approves every single use.** Expect `403` `approval_pending` every time: tell the user what you are paying for, ask them to approve it in the Ferrowarden admin UI quoting the `approval_id`, then **retry the identical request** (any change is a different request that needs its own approval).
+- An approval covers that one request and is used up by it. Do not expect the next payment to pass. `approval_denied`: stop and tell the user.
+- You never see a card value, and a value a target echoes back is scrubbed. Do not put card details anywhere yourself.
+
 ## Rotating a credential's password
 
 To change the password of a credential in the managed collection, rotate it in two phases so the service is never locked out. You never see either password. Your key needs a `rotate` pattern for the name (`403` `credential_rotate_out_of_scope` or `credential_not_managed`: tell the user, do not try other names).

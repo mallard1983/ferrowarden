@@ -706,6 +706,7 @@ pub(super) async fn status_page(
             csrf: &view.csrf,
             notify,
             managed,
+            cards_enabled: ui.app.config.vault.allow_cards,
         }
         .render(),
     )

@@ -312,7 +312,8 @@ pub async fn get_audit(
 
 /// GET /v1/admin/status
 ///
-/// Return vault lock state, the vault backend and the credential count.
+/// Return vault lock state, the vault backend, the credential count and
+/// whether payment cards are switched on (`cards_enabled`).
 /// Admin auth required.
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
@@ -337,6 +338,9 @@ pub async fn get_status(
         "credential_count": credential_count,
         "agent_key_count": key_count,
         "managed_collection": managed_status(&state).await,
+        // `vault.allow_cards`, fixed at startup: agents can use payment cards,
+        // each use with a human's approval of that exact request.
+        "cards_enabled": state.config.vault.allow_cards,
     })))
 }
 

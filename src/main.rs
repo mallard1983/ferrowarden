@@ -1,5 +1,6 @@
 mod api;
 mod approvals;
+mod card_use;
 mod config;
 mod create;
 mod error;
@@ -47,6 +48,7 @@ fn startup_event(
             "vault_allow_hidden_passwords",
             config.vault.allow_hidden_passwords,
         )
+        .detail("cards_enabled", config.vault.allow_cards)
         .detail(
             "unlock_mode",
             match config.unlock_mode {
@@ -257,6 +259,10 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(
             "vault.allow_hidden_passwords = true: items whose collection hides passwords from this account are available to agents"
         );
+    }
+
+    for warning in config.card_warnings() {
+        tracing::warn!("{warning}");
     }
 
     let state = Arc::new(AppState::try_new(config.clone(), events.clone())?.with_notify(notify));

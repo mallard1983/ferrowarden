@@ -178,13 +178,18 @@ const ROTATE_OUTCOMES: [&str; 16] = [
     "other",
 ];
 /// The values of `ferrowarden_forward_approval_total{result}`: how a request
-/// that needed approval ended at the gate.
-const FORWARD_APPROVAL_RESULTS: [&str; 4] = [
+/// that needed approval ended at the gate (`card_use`: a request that used a
+/// payment card, approved for that one request).
+const FORWARD_APPROVAL_RESULTS: [&str; 5] = [
     "granted_by_grant",
     "approved_while_waiting",
+    "card_use",
     "pending",
     "denied",
 ];
+/// The values of `ferrowarden_card_uses_total{outcome}`: how a forward
+/// request that used a payment card ended at the card gate.
+const CARD_USE_OUTCOMES: [&str; 4] = ["approved", "denied", "pending", "limit_reached"];
 
 fn duration_histogram() -> Histogram {
     Histogram::new(DURATION_BUCKETS)
@@ -212,6 +217,7 @@ pub struct Metrics {
     ui_sessions: Gauge,
     session_captures: Family<OutcomeLabels, Counter>,
     session_uses: Family<OutcomeLabels, Counter>,
+    card_uses: Family<OutcomeLabels, Counter>,
     sessions_active: Gauge,
     approval_requests: Family<OutcomeLabels, Counter>,
     forward_approval: Family<ResultLabels, Counter>,
@@ -264,6 +270,7 @@ impl Metrics {
             ui_sessions: Gauge::default(),
             session_captures: Family::default(),
             session_uses: Family::default(),
+            card_uses: Family::default(),
             sessions_active: Gauge::default(),
             approval_requests: Family::default(),
             forward_approval: Family::default(),
@@ -364,6 +371,11 @@ impl Metrics {
             m.session_uses.clone(),
         );
         registry.register(
+            "card_uses",
+            "Forward requests that used a payment card, by how they ended at the card gate (approved: a human approved that one request; denied; pending: not decided yet, the agent retries; limit_reached: an agent key over its approval limits). No card value or name is ever exported",
+            m.card_uses.clone(),
+        );
+        registry.register(
             "sessions_active",
             "Captured sessions that are live now, across all agent keys (names and values are never exported)",
             m.sessions_active.clone(),
@@ -430,6 +442,9 @@ impl Metrics {
         }
         for outcome in SESSION_USE_OUTCOMES {
             let _ = m.session_uses.get_or_create(&OutcomeLabels { outcome });
+        }
+        for outcome in CARD_USE_OUTCOMES {
+            let _ = m.card_uses.get_or_create(&OutcomeLabels { outcome });
         }
         for outcome in APPROVAL_OUTCOMES {
             let _ = m
@@ -767,6 +782,23 @@ impl Consumer {
         if e.event.reason == Some(Reason::ApprovalLimitReached) {
             self.approval_outcome("limit_reached");
         }
+        // A request that used a payment card, by how it ended at the card
+        // gate. Only the fixed outcomes are counted.
+        if detail_bool(e, "card_use") == Some(true) {
+            let outcome = match detail_str(e, "approval") {
+                Some("card_use") => Some("approved"),
+                Some("denied") => Some("denied"),
+                Some("pending") => Some("pending"),
+                Some("limit_reached") => Some("limit_reached"),
+                _ => None,
+            };
+            if let Some(outcome) = outcome {
+                self.m
+                    .card_uses
+                    .get_or_create(&OutcomeLabels { outcome })
+                    .inc();
+            }
+        }
         let key = match &e.ferrowarden.key {
             Some(key) => self.keys.admit(&key.name),
             None => String::new(),
@@ -812,6 +844,10 @@ impl Consumer {
 
 fn detail_str<'a>(e: &'a SecurityEvent, key: &str) -> Option<&'a str> {
     e.ferrowarden.details.as_ref()?.get(key)?.as_str()
+}
+
+fn detail_bool(e: &SecurityEvent, key: &str) -> Option<bool> {
+    e.ferrowarden.details.as_ref()?.get(key)?.as_bool()
 }
 
 fn detail_u64(e: &SecurityEvent, key: &str) -> Option<u64> {

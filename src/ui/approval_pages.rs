@@ -33,8 +33,8 @@ use crate::middleware::request_context::RequestContext;
 use crate::ui::admin_pages::{begin_post, caller, fmt_time, nav};
 use crate::ui::handlers::{page, Reply};
 use crate::ui::pages::{
-    ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, CreateRow, GrantRow,
-    Preset, RotateRow, RotationRow,
+    ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, CardUseRow,
+    CreateRow, GrantRow, Preset, RotateRow, RotationRow,
 };
 use crate::ui::session::SessionView;
 use crate::ui::web::{parse_form, Transport};
@@ -58,6 +58,9 @@ fn notice_text(code: &str) -> Option<&'static str> {
         ),
         "approved_rotate" => Some(
             "Approved. Ferrowarden generates the new password and stores it on the item as a pending value now; the current password stays until the agent commits. The agent never sees either. This approval covers that one rotation only.",
+        ),
+        "approved_card" => Some(
+            "Approved. Ferrowarden sends that one request now, with the card's values filled in; the agent never sees them. This approval covers that one request only: the next use of the card asks again.",
         ),
         "rotation_aborted" => Some(
             "Rotation aborted. The pending new password was removed and the item's password is unchanged. The discarded value is kept in the item's password history in the vault.",
@@ -83,6 +86,9 @@ fn row(need: &ApprovalNeed) -> ApprovalRow {
     }
     if need.reasons.key_policy {
         why.push("key policy");
+    }
+    if need.reasons.every_use {
+        why.push("every use");
     }
     ApprovalRow {
         name: need.item.clone(),
@@ -125,12 +131,25 @@ fn rotate_row(v: &PendingView) -> RotateRow {
     }
 }
 
+/// The card items of a card use and the values it uses, for the detail page.
+fn card_rows(v: &PendingView) -> Vec<CardUseRow> {
+    v.card
+        .iter()
+        .flat_map(|c| c.uses.iter())
+        .map(|(name, values)| CardUseRow {
+            name: name.clone(),
+            values: values.join(", "),
+        })
+        .collect()
+}
+
 fn pending_row(v: &PendingView) -> ApprovalListRow {
     ApprovalListRow {
         id: v.id.clone(),
         kind: v.kind.as_str(),
         is_create: v.create.is_some(),
         is_rotate: v.rotate.is_some(),
+        is_card: v.card.is_some(),
         key_name: v.key_name.clone(),
         collection: v
             .create
@@ -353,6 +372,9 @@ fn detail_page(
                 kind: v.kind.as_str(),
                 is_create: v.create.is_some(),
                 is_rotate: v.rotate.is_some(),
+                is_card: v.card.is_some(),
+                card_uses: card_rows(v),
+                card_also: v.card.iter().flat_map(|c| c.others.clone()).collect(),
                 create: create_row(v),
                 rotate: rotate_row(v),
                 key_id: v.key_id.clone(),
@@ -455,12 +477,17 @@ pub async fn approve_post(
     if let Err(redirect) = ui.require_sudo(&view, &format!("/ui/approvals/{id}")) {
         return redirect;
     }
-    // An approval to create a credential has no duration: it allows exactly
-    // one operation, once. Approve or deny, nothing else.
+    // An approval to create a credential, to rotate one or to use a card has
+    // no duration: it allows exactly one operation, once. Approve or deny,
+    // nothing else.
     let one_shot = ui.app.approvals.kind_of(&id, Utc::now());
     if matches!(
         one_shot,
-        Some(approvals::ApprovalKind::Create | approvals::ApprovalKind::Rotate)
+        Some(
+            approvals::ApprovalKind::Create
+                | approvals::ApprovalKind::Rotate
+                | approvals::ApprovalKind::CardUse
+        )
     ) {
         if form.take("preset").is_some() || form.take("minutes").is_some() {
             let email = ui.account_email().await.unwrap_or_default();
@@ -471,7 +498,11 @@ pub async fn approve_post(
                     &email,
                     &v,
                     StatusCode::BAD_REQUEST,
-                    Some("An approval to create a credential has no duration: it covers that one credential."),
+                    Some(if one_shot == Some(approvals::ApprovalKind::CardUse) {
+                        "An approval to use a card has no duration: it covers that one request."
+                    } else {
+                        "An approval to create a credential has no duration: it covers that one credential."
+                    }),
                 ),
                 None => no_longer_pending(&ui, &view).await,
             };
@@ -484,6 +515,9 @@ pub async fn approve_post(
         ) {
             Ok(_) if one_shot == Some(approvals::ApprovalKind::Rotate) => {
                 Reply::redirect("/ui/approvals?m=approved_rotate")
+            }
+            Ok(_) if one_shot == Some(approvals::ApprovalKind::CardUse) => {
+                Reply::redirect("/ui/approvals?m=approved_card")
             }
             Ok(_) => Reply::redirect("/ui/approvals?m=approved_create"),
             Err(e) => failed(&ui, &view, &e).await,

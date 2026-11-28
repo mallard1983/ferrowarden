@@ -8,7 +8,15 @@
 #   - passwords, notes, custom field values and TOTP seeds from
 #     tests/seed/credentials.json, and the password, username and note of the
 #     item whose collection hides passwords (tests/seed/hidden.json)
-#   - the test agent key, admin key and notifier webhook token from .env.test
+#   - the seeded card (`test_card`): its number and its security code, which
+#     scripts/dev-setup.* generates at random (.env.test), and the other card
+#     values of the seed file that are literals. The number is searched as an
+#     ordinary secret. The code is only three or four digits, which would match
+#     ordinary numbers in a log, so it is searched where it would be a leak:
+#     next to a name that says it is a security code (cvv, cvc, security_code,
+#     card_code, code)
+#   - the test agent key, admin key and notifier webhook token from .env.test,
+#     and the agent key of the second instance (cards switched on)
 #   - the vault master password from secrets/bw_master_password (if present)
 #   - the Vaultwarden API key (secrets/bw_client_id, secrets/bw_client_secret):
 #     Ferrowarden holds it, so it must never reach a log or an event
@@ -46,7 +54,7 @@
 # Usage: scripts/check-no-secrets.sh [extra-file ...]
 #   FERROWARDEN_GATE_SKIP_DOCKER=1  scan only the extra files (self-test)
 #   FERROWARDEN_GATE_SERVICES="a b" the compose services to scan (default:
-#                                   "ferrowarden")
+#                                   "ferrowarden ferrowarden-cards")
 #   FERROWARDEN_GATE_METRICS_HOST   host the metrics port is published on
 #                                   (default: localhost)
 #   FERROWARDEN_GATE_MOCK_URL       where the mock API is published, for the
@@ -64,7 +72,7 @@ SEED_FILE="tests/seed/credentials.json"
 HIDDEN_FILE="tests/seed/hidden.json"
 ENV_FILE=".env.test"
 MASTER_PW_FILE="secrets/bw_master_password"
-SERVICES="${FERROWARDEN_GATE_SERVICES:-ferrowarden}"
+SERVICES="${FERROWARDEN_GATE_SERVICES:-ferrowarden ferrowarden-cards}"
 CONTAINER_EVENTS_DIR="/data/events"
 METRICS_TOKEN_FILE="secrets/metrics_token"
 METRICS_HOST="${FERROWARDEN_GATE_METRICS_HOST:-localhost}"
@@ -74,6 +82,7 @@ MOCK_URL="${FERROWARDEN_GATE_MOCK_URL:-http://localhost:7777}"
 metrics_port_for() {
     case "$1" in
         ferrowarden) echo 9095 ;;
+        ferrowarden-cards) echo 9096 ;;
         *) echo "" ;;
     esac
 }
@@ -126,6 +135,13 @@ for item in items:
     emit(f"{name}: value", item.get("value"))
     emit(f"{name}: note", item.get("note"))
     emit(f"{name}: totp", item.get("totp"))
+    # A card's values. A value written as ${NAME} is generated at setup time
+    # and comes from .env.test below, not from this file.
+    card = item.get("card") or {}
+    for prop, label in (("number", "card number"), ("cardholderName", "cardholder")):
+        v = card.get(prop)
+        if isinstance(v, str) and not v.startswith("${"):
+            emit(f"{name}: {label}", v)
     for field in item.get("fields") or []:
         # Metadata (the item's allowed hosts), not a secret: a URL that
         # legitimately appears in events.
@@ -142,11 +158,21 @@ emit(f"{hidden.get('name', '?')}: username", hidden.get("username"))
 PY
 
 env_value() { sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1 | tr -d '\r'; }
-for var in FERROWARDEN_TEST_AGENT_KEY FERROWARDEN_TEST_ADMIN_KEY FERROWARDEN_TEST_NOTIFY_TOKEN; do
+for var in FERROWARDEN_TEST_AGENT_KEY FERROWARDEN_TEST_CARDS_AGENT_KEY FERROWARDEN_TEST_ADMIN_KEY FERROWARDEN_TEST_NOTIFY_TOKEN FERROWARDEN_TEST_CARD_NUMBER; do
     v="$(env_value "$var")"
     [ -n "$v" ] || fail "$var is not set in $ENV_FILE"
     printf '%s\t%s\n' "$var" "$v" >> "$secrets"
 done
+# The seeded card's security code: searched next to a name that says it is one
+# (see the header). The code is digits; anything else is searched as it is.
+card_code="$(env_value FERROWARDEN_TEST_CARD_CODE)"
+[ -n "$card_code" ] || fail "FERROWARDEN_TEST_CARD_CODE is not set in $ENV_FILE"
+code_patterns="$work/code-patterns.tsv"
+: > "$code_patterns"
+case "$card_code" in
+    *[!0-9]*) printf 'FERROWARDEN_TEST_CARD_CODE\t%s\n' "$card_code" >> "$secrets" ;;
+    *) printf 'FERROWARDEN_TEST_CARD_CODE\t(cvv|cvc|security[_-]?code|card[_-]?code|code)[^0-9A-Za-z]{0,8}%s([^0-9]|$)\n' "$card_code" >> "$code_patterns" ;;
+esac
 if [ -f "$MASTER_PW_FILE" ]; then
     v="$(tr -d '\r\n' < "$MASTER_PW_FILE")"
     [ -z "$v" ] || printf 'bw_master_password\t%s\n' "$v" >> "$secrets"
@@ -223,6 +249,18 @@ IFS=$'\t' read -r _ canary < "$secrets"
 printf 'prefix %s suffix\n' "$canary" > "$work/canary.txt"
 grep -qF -e "$canary" -- "$work/canary.txt" || fail "self-test failed: a known secret was not detected"
 
+# The pattern search must find the code where it is a leak (and not elsewhere),
+# or a pattern that never matches would make the gate pass vacuously.
+if [ -s "$code_patterns" ]; then
+    IFS=$'\t' read -r _ code_pattern < "$code_patterns"
+    printf '{"cvv":"%s"}\ncode=%s&x=1\n' "$card_code" "$card_code" > "$work/code-canary.txt"
+    [ "$(grep -cE -e "$code_pattern" -- "$work/code-canary.txt")" = "2" ] \
+        || fail "self-test failed: a security code next to its name was not detected"
+    printf 'port 3000 build %s id %s0\n' "$card_code" "$card_code" > "$work/code-calm.txt"
+    ! grep -qE -e "$code_pattern" -- "$work/code-calm.txt" \
+        || fail "self-test failed: the code pattern matches ordinary text"
+fi
+
 # ── 2. Collect the output to scan ────────────────────────────────────────────
 scan_files=()
 if [ "${FERROWARDEN_GATE_SKIP_DOCKER:-}" != "1" ]; then
@@ -278,6 +316,13 @@ for file in "${scan_files[@]}"; do
             hits=$((hits + 1))
         fi
     done < "$secrets"
+    while IFS=$'\t' read -r label pattern; do
+        [ -n "$pattern" ] || continue
+        if grep -qE -e "$pattern" -- "$file"; then
+            echo "LEAK: secret '$label' appears in $shown" >&2
+            hits=$((hits + 1))
+        fi
+    done < "$code_patterns"
     echo "scanned $shown ($(wc -l < "$file" | tr -d ' ') lines)"
 done
 

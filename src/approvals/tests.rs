@@ -28,6 +28,7 @@ fn req(items: &[&str]) -> Required {
                 Reasons {
                     vault_field: true,
                     key_policy: false,
+                    every_use: false,
                 },
             )
         })
@@ -998,4 +999,221 @@ fn rotate_approvals_count_towards_the_same_limits_as_the_other_kinds() {
         check_rotate(&s, "k1", "fp-3", &c, t0()),
         Check::LimitReached
     ));
+}
+
+// ── Card-use approvals: one request, once ─────────────────────────────────────
+
+fn card_detail() -> CardDetail {
+    CardDetail {
+        uses: BTreeMap::from([(
+            "Visa".to_string(),
+            vec!["code".to_string(), "number".to_string()],
+        )]),
+        others: vec!["ordinary".to_string()],
+    }
+}
+
+/// A card-use ask for `key`, whose request is identified by `fp`.
+fn check_card(
+    s: &Arc<ApprovalStore>,
+    key: &str,
+    fp: &str,
+    cfg: &ApprovalConfig,
+    now: DateTime<Utc>,
+) -> Check {
+    let d = card_detail();
+    let o = origin("https://shop.example.com/pay");
+    let ask = CardAsk {
+        key_id: key,
+        key_name: "agent",
+        request_id: "req-7",
+        fingerprint: fp,
+        origin: &o,
+        method: "POST",
+        url: "https://shop.example.com/pay?order=5#frag",
+        detail: &d,
+    };
+    s.check_card_use(&ask, cfg, now).unwrap()
+}
+
+#[test]
+fn a_card_use_opens_an_approval_of_its_own_kind_that_shows_no_query() {
+    let s = store();
+    let (id, created, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0()));
+    assert!(created);
+    let view = s.get(&id, t0()).unwrap();
+    assert_eq!(view.kind, ApprovalKind::CardUse);
+    assert_eq!(view.kind.as_str(), "card_use");
+    assert_eq!(view.items.len(), 1);
+    assert_eq!(view.items[0].item, "Visa");
+    assert!(view.items[0].reasons.every_use);
+    assert_eq!(view.method, "POST");
+    assert_eq!(view.host, "shop.example.com");
+    assert_eq!(view.path(), "/pay");
+    assert_eq!(s.kind_of(&id, t0()), Some(ApprovalKind::CardUse));
+
+    let json = view.to_json();
+    assert_eq!(json["kind"], "card_use");
+    assert_eq!(json["path"], "/pay");
+    assert_eq!(json["origin"]["host"], "shop.example.com");
+    assert_eq!(json["credentials"][0]["reasons"], json!(["every_use"]));
+    assert_eq!(
+        json["card_use"]["credentials"][0]["values"],
+        json!(["code", "number"])
+    );
+    assert_eq!(json["card_use"]["also_uses"], json!(["ordinary"]));
+    assert_eq!(json["card_use"]["covers"], "this one request");
+    assert!(json.get("url").is_none(), "no query, no full URL");
+    assert!(!json.to_string().contains("order=5"));
+
+    // The same request from the same key: the same approval. Another request
+    // or another key: its own.
+    let (again, created, _g2) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0()));
+    assert_eq!((again.as_str(), created), (id.as_str(), false));
+    let (other, created, _g3) = pending_id(check_card(&s, "k1", "fp-b", &cfg(), t0()));
+    assert!(created && other != id);
+    let (other, created, _g4) = pending_id(check_card(&s, "k2", "fp-a", &cfg(), t0()));
+    assert!(created && other != id);
+}
+
+#[test]
+fn an_approved_card_use_is_used_up_by_the_first_matching_request_and_is_never_a_grant() {
+    let s = store();
+    let (id, _, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0()));
+    // The approval of a forward makes a grant: it does not apply to this one.
+    assert!(s
+        .approve(&id, "g1".into(), 15, "me", t0() + secs(5))
+        .is_err());
+    let view = approve_create(&s, &id, t0() + secs(5));
+    assert_eq!(view.kind, ApprovalKind::CardUse);
+    assert_eq!(
+        s.counts(t0() + secs(5)),
+        (0, 0),
+        "no open approval, no grant"
+    );
+    assert!(s.list(t0() + secs(5)).1.is_empty());
+    let o = origin("https://shop.example.com/pay");
+    assert!(!s.all_granted("k1", &o, &req(&["Visa"]), t0() + secs(5)));
+
+    assert!(
+        !s.consume_create("k1", "fp-b", t0() + secs(6)),
+        "another request"
+    );
+    assert!(
+        !s.consume_create("k2", "fp-a", t0() + secs(6)),
+        "another key"
+    );
+    assert!(matches!(
+        check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(7)),
+        Check::Granted
+    ));
+    let (new_id, created, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(8)));
+    assert!(created, "the second identical request is a new question");
+    assert_ne!(new_id, id);
+}
+
+#[test]
+fn an_approved_card_use_that_is_not_used_in_time_is_gone() {
+    let s = store();
+    let (id, _, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0()));
+    s.approve_create(&id, Duration::from_secs(10), t0() + secs(1))
+        .unwrap();
+    let (_, created, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(60)));
+    assert!(created, "late: asked again");
+}
+
+#[test]
+fn a_denied_card_use_stands_for_that_request_only() {
+    let s = store();
+    let (id, _, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0()));
+    s.deny(&id, Duration::from_secs(60), t0() + secs(1))
+        .unwrap();
+    assert!(matches!(
+        check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(2)),
+        Check::Denied
+    ));
+    let (_, created, _g) = pending_id(check_card(&s, "k1", "fp-b", &cfg(), t0() + secs(2)));
+    assert!(created, "another request is not denied");
+    assert!(!matches!(
+        check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(120)),
+        Check::Denied
+    ));
+}
+
+#[test]
+fn an_existing_grant_never_covers_a_card_and_a_card_use_never_matches_a_forward() {
+    let s = store();
+    // A grant for the item `Visa` (as a forward approval makes it).
+    let a = Ask::new("k1", "https://shop.example.com/pay");
+    let (id, _, _g) = pending_id(a.check(&s, &["Visa"], &cfg(), t0()));
+    s.approve(&id, "g1".into(), 30, "me", t0() + secs(1))
+        .unwrap();
+    assert!(matches!(
+        a.check(&s, &["Visa"], &cfg(), t0() + secs(2)),
+        Check::Granted
+    ));
+    // The card-use gate does not look at it.
+    let (_, created, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(3)));
+    assert!(created);
+    // And an open card use is not found by a forward ask for the same item.
+    let b = Ask::new("k2", "https://shop.example.com/pay");
+    let (card_id, _, _g) = pending_id(check_card(&s, "k2", "fp-a", &cfg(), t0() + secs(3)));
+    let (fwd_id, created, _g) = pending_id(b.check(&s, &["Visa"], &cfg(), t0() + secs(3)));
+    assert!(created);
+    assert_ne!(card_id, fwd_id);
+    assert_eq!(
+        s.kind_of(&fwd_id, t0() + secs(3)),
+        Some(ApprovalKind::Forward)
+    );
+}
+
+#[test]
+fn card_uses_count_against_the_same_limits() {
+    let s = store();
+    let mut limited = cfg();
+    limited.max_pending_per_key = 2;
+    let _a = pending_id(check_card(&s, "k1", "fp-a", &limited, t0()));
+    let _b = pending_id(check_card(&s, "k1", "fp-b", &limited, t0()));
+    assert!(matches!(
+        check_card(&s, "k1", "fp-c", &limited, t0()),
+        Check::LimitReached
+    ));
+    // Another key is not affected.
+    assert!(!matches!(
+        check_card(&s, "k2", "fp-c", &limited, t0()),
+        Check::LimitReached
+    ));
+}
+
+#[test]
+fn clearing_a_key_removes_its_card_approvals_pending_and_approved() {
+    let s = store();
+    let (id_a, _, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0()));
+    let (id_b, _, _g) = pending_id(check_card(&s, "k1", "fp-b", &cfg(), t0()));
+    approve_create(&s, &id_b, t0() + secs(1));
+    let cleared = s.clear_key("k1");
+    assert_eq!(cleared.pending.len(), 1);
+    assert_eq!(cleared.pending[0].id, id_a);
+    assert!(
+        !s.consume_create("k1", "fp-b", t0() + secs(2)),
+        "the approved one is gone too"
+    );
+    assert!(s.get(&id_a, t0() + secs(2)).is_none());
+}
+
+#[test]
+fn needs_with_cards_adds_every_use_to_card_items_and_keeps_the_rest() {
+    let mut required = req(&["Visa", "other"]);
+    required.get_mut("other").unwrap().vault_field = false;
+    required.get_mut("other").unwrap().key_policy = true;
+    let needs = needs_with_cards(&required, &card_detail());
+    let by_name: BTreeMap<&str, Reasons> =
+        needs.iter().map(|n| (n.item.as_str(), n.reasons)).collect();
+    assert!(by_name["Visa"].every_use && by_name["Visa"].vault_field);
+    assert!(by_name["other"].key_policy && !by_name["other"].every_use);
+    assert_eq!(by_name["Visa"].names(), ["vault_field", "every_use"]);
+    // A card alone, with nothing else that needs approval.
+    let only = needs_with_cards(&Required::new(), &card_detail());
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0].to_json()["reasons"], json!(["every_use"]));
 }

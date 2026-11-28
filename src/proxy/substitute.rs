@@ -5,15 +5,19 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{FerroError, FerroResult};
 use crate::proxy::placeholder::{scan, Placeholder, Selector, Token};
-use crate::vault::model::{CredentialEntry, FieldKind, FieldLookup, ItemKind};
+use crate::vault::model::{CardValue, CredentialEntry, FieldKind, FieldLookup, ItemKind};
 use crate::vault::{Builtin, CredentialMap, Vault};
 
 /// A resolved placeholder value. `scrub` says whether exact-value scrubbing
-/// applies: false for usernames, TOTP codes and boolean fields, which are
-/// low-entropy or not secret and would corrupt responses if redacted.
+/// applies: false for usernames, TOTP codes, boolean fields, and a card's
+/// security code, expiry and brand, which are low-entropy or not secret and
+/// would corrupt responses if redacted (for a card, the response is scrubbed
+/// of their usual shapes instead: see `proxy::scrub`). `card_number` marks a
+/// card number, which is also scrubbed in its other written forms.
 pub struct Resolved {
     pub value: Zeroizing<String>,
     pub scrub: bool,
+    pub card_number: bool,
 }
 
 /// Never prints the value.
@@ -22,6 +26,7 @@ impl std::fmt::Debug for Resolved {
         f.debug_struct("Resolved")
             .field("value", &"<redacted>")
             .field("scrub", &self.scrub)
+            .field("card_number", &self.card_number)
             .finish()
     }
 }
@@ -79,31 +84,84 @@ fn normalize_host(h: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// What to fetch for a validated placeholder, and whether to scrub it.
+/// What to fetch for a validated placeholder.
 #[derive(Debug)]
 enum Fetch {
     Builtin(Builtin),
     Field(String),
 }
 
+/// How a response is scrubbed of a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scrub {
+    /// Exact-value scrubbing applies.
+    exact: bool,
+    /// A card number: also scrubbed in its other written forms.
+    card_number: bool,
+}
+
+impl Scrub {
+    const YES: Scrub = Scrub {
+        exact: true,
+        card_number: false,
+    };
+    const NO: Scrub = Scrub {
+        exact: false,
+        card_number: false,
+    };
+}
+
+impl From<bool> for Scrub {
+    fn from(exact: bool) -> Self {
+        if exact {
+            Scrub::YES
+        } else {
+            Scrub::NO
+        }
+    }
+}
+
 /// Validate a placeholder against the cached item metadata (no vault call).
-fn plan(p: &Placeholder, entry: &CredentialEntry) -> FerroResult<(Fetch, bool)> {
+fn plan(p: &Placeholder, entry: &CredentialEntry) -> FerroResult<(Fetch, Scrub)> {
     let unknown = || FerroError::UnknownPlaceholder(p.label());
     let login = entry.kind == ItemKind::Login;
+    let card = entry.kind == ItemKind::Card;
     match &p.selector {
         Selector::Password if login && entry.has_password => {
-            Ok((Fetch::Builtin(Builtin::Password), true))
+            Ok((Fetch::Builtin(Builtin::Password), Scrub::YES))
         }
         Selector::Username if login && entry.has_username => {
-            Ok((Fetch::Builtin(Builtin::Username), false))
+            Ok((Fetch::Builtin(Builtin::Username), Scrub::NO))
         }
-        Selector::Totp if login && entry.has_totp => Ok((Fetch::Builtin(Builtin::Totp), false)),
-        Selector::Notes if entry.has_notes => Ok((Fetch::Builtin(Builtin::Notes), true)),
+        Selector::Totp if login && entry.has_totp => Ok((Fetch::Builtin(Builtin::Totp), Scrub::NO)),
+        Selector::Notes if entry.has_notes => Ok((Fetch::Builtin(Builtin::Notes), Scrub::YES)),
+        // The values of a card, only on a card item that holds them. The
+        // number is scrubbed in every form it is written in. The code and
+        // the expiry are too short to scrub by value without shredding
+        // responses (`scrub::MIN_SCRUB_LEN`), and the brand is not secret:
+        // a forward that uses a card has its response scrubbed of their
+        // usual shapes instead. The cardholder's name is personal data: it
+        // is scrubbed like a password.
+        Selector::Card(value) if card && entry.card.has(*value) => Ok((
+            Fetch::Builtin(Builtin::Card(*value)),
+            match value {
+                CardValue::Number => Scrub {
+                    exact: true,
+                    card_number: true,
+                },
+                CardValue::Cardholder => Scrub::YES,
+                CardValue::Code | CardValue::ExpMonth | CardValue::ExpYear | CardValue::Brand => {
+                    Scrub::NO
+                }
+            },
+        )),
         // Only while a rotation is pending, and for a login: the same value
         // class as the password, so it is scrubbed like it. Host binding,
         // credential scope and approval are those of the item, checked by the
         // caller for every placeholder alike.
-        Selector::Next if login && entry.has_next => Ok((Fetch::Builtin(Builtin::Next), true)),
+        Selector::Next if login && entry.has_next => {
+            Ok((Fetch::Builtin(Builtin::Next), Scrub::YES))
+        }
         Selector::Field(name) => match entry.field(name) {
             FieldLookup::Missing => Err(unknown()),
             FieldLookup::Duplicate => Err(FerroError::AmbiguousField {
@@ -123,7 +181,7 @@ fn plan(p: &Placeholder, entry: &CredentialEntry) -> FerroResult<(Fetch, bool)> 
                 {
                     return Err(unknown());
                 }
-                Ok((Fetch::Field(name.clone()), scrub))
+                Ok((Fetch::Field(name.clone()), Scrub::from(scrub)))
             }
         },
         _ => Err(unknown()),
@@ -149,6 +207,28 @@ impl CredentialPlan {
         }
         out
     }
+
+    /// The names of the items the request uses that are not cards.
+    pub fn other_items(&self) -> BTreeSet<String> {
+        self.items
+            .iter()
+            .filter(|i| !i.card)
+            .map(|i| i.placeholder.item.clone())
+            .collect()
+    }
+
+    /// The card items the request uses, each with the values it uses (as the
+    /// placeholder writes them: `number`, `code`, `notes`, `field:X`). Empty
+    /// when no placeholder is on a card item. Names only; never a value.
+    pub fn card_uses(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for item in self.items.iter().filter(|i| i.card) {
+            out.entry(item.placeholder.item.clone())
+                .or_default()
+                .extend(item.placeholder.selector.text());
+        }
+        out
+    }
 }
 
 #[derive(Debug)]
@@ -156,7 +236,9 @@ struct PlannedItem {
     placeholder: Placeholder,
     id: String,
     fetch: Fetch,
-    scrub: bool,
+    scrub: Scrub,
+    /// The vault item is a card: every use needs a human's approval.
+    card: bool,
     /// The vault item has a `ferrowarden_approval` field.
     approval_field: bool,
 }
@@ -202,6 +284,7 @@ pub fn check_credentials(
             id: entry.id.clone(),
             fetch,
             scrub,
+            card: entry.kind == ItemKind::Card,
             approval_field: entry.approval_required,
         });
     }
@@ -224,7 +307,8 @@ pub async fn fetch_credentials<V: Vault + ?Sized>(
             item.placeholder.clone(),
             Resolved {
                 value,
-                scrub: item.scrub,
+                scrub: item.scrub.exact,
+                card_number: item.scrub.card_number,
             },
         );
     }

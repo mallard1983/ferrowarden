@@ -77,6 +77,9 @@ pub struct StatusPage<'a> {
     pub notify: NotifyView,
     /// The managed collection, as one line for the status page.
     pub managed: ManagedView,
+    /// `vault.allow_cards` is on: agents can use payment cards, each use with
+    /// a human's approval.
+    pub cards_enabled: bool,
 }
 
 /// The managed collection on the status page (docs/managed-credentials.md).
@@ -333,6 +336,8 @@ pub struct ApprovalListRow {
     pub kind: &'static str,
     pub is_create: bool,
     pub is_rotate: bool,
+    /// A payment card is used: this one request needs approval, every time.
+    pub is_card: bool,
     pub key_name: String,
     pub credentials: Vec<ApprovalRow>,
     /// For a create or a rotation: the collection involved.
@@ -385,6 +390,14 @@ pub struct ApprovalDetail {
     pub kind: &'static str,
     pub is_create: bool,
     pub is_rotate: bool,
+    /// A payment card is used: this one request needs approval, every time.
+    pub is_card: bool,
+    /// The card items a card use involves, with the values it uses (names,
+    /// never a value).
+    pub card_uses: Vec<CardUseRow>,
+    /// The other credentials a card use also uses (names): decided by the
+    /// same one approval.
+    pub card_also: Vec<String>,
     /// What a create asks for (empty strings and lists otherwise).
     pub create: CreateRow,
     /// What a rotation asks for (empty strings otherwise).
@@ -400,6 +413,13 @@ pub struct ApprovalDetail {
     pub request_id: String,
     pub created: String,
     pub expires: String,
+}
+
+/// One card item of a card use, with the values the request uses
+/// (`number, code`): names of values, never a value or a digit.
+pub struct CardUseRow {
+    pub name: String,
+    pub values: String,
 }
 
 /// What a create approval shows: everything the human decides on. There is no

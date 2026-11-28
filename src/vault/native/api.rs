@@ -227,8 +227,28 @@ pub struct RawCipher {
     pub collection_ids: Vec<String>,
     #[serde(default)]
     pub login: Option<RawLogin>,
+    /// The card of a type 3 item (ciphertext only).
+    #[serde(default)]
+    pub card: Option<RawCard>,
     #[serde(default)]
     pub fields: Option<Vec<RawField>>,
+}
+
+/// The ciphertext of a card item's values.
+#[derive(Deserialize, Clone)]
+pub struct RawCard {
+    #[serde(rename = "cardholderName", default)]
+    pub cardholder_name: Option<String>,
+    #[serde(default)]
+    pub brand: Option<String>,
+    #[serde(default)]
+    pub number: Option<String>,
+    #[serde(rename = "expMonth", default)]
+    pub exp_month: Option<String>,
+    #[serde(rename = "expYear", default)]
+    pub exp_year: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]

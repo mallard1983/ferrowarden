@@ -94,6 +94,15 @@ impl FakeVault {
             .insert((id.to_string(), "password"), value.to_string());
     }
 
+    /// Arrange one built-in value of item `id` (`number`, `code`, `notes`...),
+    /// a test value.
+    pub fn set_value(&self, id: &str, key: &'static str, value: &str) {
+        self.values
+            .lock()
+            .unwrap()
+            .insert((id.to_string(), key), value.to_string());
+    }
+
     /// Show a login in the managed collection (the one `set_managed` made
     /// usable) with a password, and return its id. Change its entry with
     /// [`FakeVault::edit_item`].
@@ -335,6 +344,7 @@ impl Vault for FakeVault {
             Builtin::Username => "username",
             Builtin::Totp => "totp",
             Builtin::Notes => "notes",
+            Builtin::Card(value) => value.as_str(),
         };
         self.values
             .lock()

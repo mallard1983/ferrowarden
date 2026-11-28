@@ -30,8 +30,8 @@ use super::totp;
 use crate::error::{FerroError, FerroResult};
 use crate::vault::model::{
     approval_field_valid, is_approval_field_name, is_next_field_name, is_rotation_field_name,
-    match_type_is_binding, split_uris, Builtin, CredentialEntry, FieldInfo, FieldKind, ItemKind,
-    RotationRecord, BINDINGS_FIELD, CREATED_BY_FIELD, NEXT_FIELD,
+    match_type_is_binding, split_uris, Builtin, CardParts, CardValue, CredentialEntry, FieldInfo,
+    FieldKind, ItemKind, RotationRecord, BINDINGS_FIELD, CREATED_BY_FIELD, NEXT_FIELD,
 };
 
 /// Every key needed to read the vault. Wiped on drop; never printed.
@@ -93,6 +93,12 @@ pub mod reason {
     /// The item's collection hides passwords from this account
     /// (`viewPassword: false`) and `vault.allow_hidden_passwords` is off.
     pub const HIDDEN_PASSWORD: &str = "hidden_password";
+    /// A card item, and `vault.allow_cards` is off (the default): nothing of
+    /// the item is read but its type.
+    pub const CARDS_DISABLED: &str = "cards_disabled";
+    /// A card item with no host binding (no `ferrowarden_uris` field): a card
+    /// has no URIs of its own, so it could be sent anywhere.
+    pub const CARD_UNBOUND: &str = "card_unbound";
 }
 
 /// Whether the server marks this item's password as hidden from the account
@@ -101,12 +107,18 @@ pub fn is_password_hidden(c: &RawCipher) -> bool {
     c.view_password == Some(false)
 }
 
-/// Items of the supported kinds: login and secure note.
+/// Items of the kinds Ferrowarden can read: login, secure note and card (a
+/// card is only kept when `vault.allow_cards` is on: see `build_all`).
 pub fn is_supported_kind(c: &RawCipher) -> bool {
     u8::try_from(c.item_type)
         .ok()
         .and_then(ItemKind::from_type)
         .is_some()
+}
+
+/// Is this a card item (type 3)?
+pub fn is_card(c: &RawCipher) -> bool {
+    c.item_type == 3
 }
 
 fn item_key<'a>(keys: &Keys<'a>, c: &RawCipher) -> Result<ItemKey<'a>, &'static str> {
@@ -223,7 +235,9 @@ pub fn build_metadata(
 
     // Login URIs. Regular-expression and "never" matches are not host
     // bindings, so they are not even decrypted.
-    let login = c.login.as_ref();
+    // A card has no login: whatever a server sent in `login` for one is not
+    // read, so a card's bindings are only ever its `ferrowarden_uris`.
+    let login = c.login.as_ref().filter(|_| kind != ItemKind::Card);
     let mut login_uris = Vec::new();
     for u in login.and_then(|l| l.uris.as_deref()).unwrap_or_default() {
         let match_type = u.match_type.and_then(|m| u8::try_from(m).ok());
@@ -243,6 +257,18 @@ pub fn build_metadata(
         }
     }
 
+    let card = match (kind, c.card.as_ref()) {
+        (ItemKind::Card, Some(card)) => CardParts {
+            number: present(&card.number),
+            code: present(&card.code),
+            exp_month: present(&card.exp_month),
+            exp_year: present(&card.exp_year),
+            cardholder: present(&card.cardholder_name),
+            brand: present(&card.brand),
+        },
+        _ => CardParts::default(),
+    };
+
     let entry = CredentialEntry {
         id: c.id.clone(),
         kind,
@@ -251,6 +277,7 @@ pub fn build_metadata(
         has_password: login.is_some_and(|l| present(&l.password)),
         has_totp: login.is_some_and(|l| present(&l.totp)),
         has_notes: present(&c.notes),
+        card,
         fields,
         reprompt: c.reprompt != 0,
         approval_required,
@@ -270,6 +297,11 @@ pub fn build_metadata(
         },
         collection_ids: c.collection_ids.clone(),
     };
+    // A card with no host binding is left out: it has no URIs, so nothing
+    // would say where it may be sent.
+    if kind == ItemKind::Card && entry.uris.is_empty() {
+        return Err(reason::CARD_UNBOUND);
+    }
     Ok((name.as_str().to_string(), entry))
 }
 
@@ -307,8 +339,21 @@ pub fn builtin_value(
     } else {
         None
     };
+    let card = if c.item_type == 3 {
+        c.card.as_ref()
+    } else {
+        None
+    };
     let ciphertext: Option<&str> = match which {
         Builtin::Next => None,
+        Builtin::Card(value) => card.and_then(|k| match value {
+            CardValue::Number => k.number.as_deref(),
+            CardValue::Code => k.code.as_deref(),
+            CardValue::ExpMonth => k.exp_month.as_deref(),
+            CardValue::ExpYear => k.exp_year.as_deref(),
+            CardValue::Cardholder => k.cardholder_name.as_deref(),
+            CardValue::Brand => k.brand.as_deref(),
+        }),
         Builtin::Password => login.and_then(|l| l.password.as_deref()),
         Builtin::Username => login.and_then(|l| l.username.as_deref()),
         Builtin::Totp => login.and_then(|l| l.totp.as_deref()),

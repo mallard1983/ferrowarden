@@ -42,6 +42,7 @@ fn login(k: &SymKey) -> RawCipher {
         archived_date: None,
         view_password: None,
         collection_ids: Vec::new(),
+        card: None,
         login: Some(RawLogin {
             username: e(k, "USER"),
             password: e(k, "PASS"),
@@ -184,14 +185,22 @@ fn secure_notes_and_presence_flags() {
 #[test]
 fn unsupported_kinds_are_not_candidates() {
     let v = vault();
-    for t in [0u32, 3, 4, 5, 6, 99, 100_000] {
+    for t in [0u32, 4, 5, 6, 99, 100_000] {
         let c = RawCipher {
             item_type: t,
             ..login(&v.user)
         };
         assert!(!is_supported_kind(&c), "type {t}");
+        assert!(!is_card(&c), "type {t}");
     }
     assert!(is_supported_kind(&login(&v.user)));
+    // A card is recognised; whether it is used is `vault.allow_cards`.
+    let card = RawCipher {
+        item_type: 3,
+        ..login(&v.user)
+    };
+    assert!(is_supported_kind(&card));
+    assert!(is_card(&card));
 }
 
 #[test]

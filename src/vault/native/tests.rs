@@ -430,6 +430,18 @@ async fn harness_full(
     kdf: Option<Value>,
     ciphers: impl FnOnce(&Account) -> Vec<Value>,
 ) -> Harness {
+    harness_all(allow_hidden_passwords, false, acct, kdf, ciphers).await
+}
+
+/// A harness with every setting a test may vary: `allow_cards` is
+/// `vault.allow_cards`.
+async fn harness_all(
+    allow_hidden_passwords: bool,
+    allow_cards: bool,
+    acct: Account,
+    kdf: Option<Value>,
+    ciphers: impl FnOnce(&Account) -> Vec<Value>,
+) -> Harness {
     let mock: Shared = Arc::new(Mutex::new(Mock {
         kdf,
         revision: 100,
@@ -459,6 +471,7 @@ async fn harness_full(
             url: format!("http://{addr}"),
             ca_file: String::new(),
             allow_hidden_passwords,
+            allow_cards,
             managed: Default::default(),
             credentials: VaultCredentials {
                 client_id: Some(Zeroizing::new(CLIENT_ID.into())),
@@ -540,7 +553,12 @@ async fn unlock_lists_metadata_and_decrypts_values_on_demand() {
         ["note", "orgitem", "orgwithkey", "plain", "withkey"],
         "trashed and card items are not offered"
     );
-    assert!(listing.excluded.is_none());
+    // Cards are off by default: the card is counted, left out, and nothing of
+    // it is read.
+    let report = listing.excluded.expect("the card is counted");
+    assert_eq!(report.total(), 1);
+    assert_eq!(report.counts["cards_disabled"], 1);
+    assert_eq!(report.ids, ["c6"]);
     let plain = &listing.map["plain"][0];
     assert_eq!(plain.id, "c1");
     assert_eq!(plain.uris, vec!["https://a.example"]);
@@ -630,6 +648,7 @@ async fn a_rejected_api_key_is_an_unlock_failure() {
         url: h.vault.api_base_for_tests(),
         ca_file: String::new(),
         allow_hidden_passwords: false,
+        allow_cards: false,
         managed: Default::default(),
         credentials: VaultCredentials {
             client_id: Some(Zeroizing::new(CLIENT_ID.into())),
@@ -833,7 +852,8 @@ async fn unreadable_items_are_excluded_with_counts_by_reason_and_the_rest_still_
         "the readable items are all still there"
     );
     let report = listing.excluded.expect("a report");
-    assert_eq!(report.total(), 6);
+    assert_eq!(report.total(), 7, "six unreadable items and the card");
+    assert_eq!(report.counts["cards_disabled"], 1);
     assert_eq!(report.counts["unsupported_encstring_type"], 2);
     assert_eq!(report.counts["mac_failure"], 1);
     assert_eq!(report.counts["missing_org_key"], 1);
@@ -939,10 +959,11 @@ async fn refresh_fills_the_credential_map_and_reports_exclusions_in_one_event() 
     assert_eq!(syncs.len(), 1, "one event for the sync");
     let d = &syncs[0]["ferrowarden"]["details"];
     assert_eq!(d["credential_count"], 5);
-    assert_eq!(d["excluded"], 2);
+    assert_eq!(d["excluded"], 3);
+    assert_eq!(d["excluded_reasons"]["cards_disabled"], 1);
     assert_eq!(d["excluded_reasons"]["unsupported_encstring_type"], 1);
     assert_eq!(d["excluded_reasons"]["malformed_encstring"], 1);
-    assert_eq!(d["excluded_ids"], json!(["bad1", "bad2"]));
+    assert_eq!(d["excluded_ids"], json!(["c6", "bad1", "bad2"]));
     // Ids and counts only: no item names and no values anywhere in the event.
     let text = syncs[0].to_string();
     for needle in ["plain", "orgitem", "PASS-", "NOTES"] {
@@ -954,7 +975,7 @@ async fn refresh_fills_the_credential_map_and_reports_exclusions_in_one_event() 
 
     // The metrics see the sync, and the exclusion count outlives the
     // one-time report.
-    assert_eq!(state.sync_stats.excluded(), 2);
+    assert_eq!(state.sync_stats.excluded(), 3);
     assert!(state.sync_stats.last_sync_unix() > 1_700_000_000);
 }
 
@@ -1175,16 +1196,31 @@ fn webvault_expected() -> Value {
 }
 
 async fn webvault_vault() -> NativeVault {
-    webvault_vault_from(
+    webvault_vault_cards(false).await
+}
+
+/// The captured web-vault account, with `vault.allow_cards` as given.
+async fn webvault_vault_cards(allow_cards: bool) -> NativeVault {
+    webvault_vault_with(
         include_str!("testdata/webvault/token.json"),
         include_str!("testdata/webvault/sync.json"),
         false,
+        allow_cards,
     )
     .await
 }
 
 /// A native vault against a mock serving a captured token and sync response.
 async fn webvault_vault_from(token: &str, sync: &str, allow_hidden_passwords: bool) -> NativeVault {
+    webvault_vault_with(token, sync, allow_hidden_passwords, false).await
+}
+
+async fn webvault_vault_with(
+    token: &str,
+    sync: &str,
+    allow_hidden_passwords: bool,
+    allow_cards: bool,
+) -> NativeVault {
     let w = Arc::new(WebVault {
         token: serde_json::from_str(token).unwrap(),
         sync: serde_json::from_str(sync).unwrap(),
@@ -1204,6 +1240,7 @@ async fn webvault_vault_from(token: &str, sync: &str, allow_hidden_passwords: bo
             url: format!("http://{addr}"),
             ca_file: String::new(),
             allow_hidden_passwords,
+            allow_cards,
             managed: Default::default(),
             credentials: VaultCredentials {
                 client_id: Some(Zeroizing::new(CLIENT_ID.into())),
@@ -1311,11 +1348,22 @@ async fn a_vault_written_by_the_web_vault_matches_the_bitwarden_cli() {
     .await
     .unwrap();
     let listing = v.list_credentials().await.unwrap();
-    assert!(
-        listing.excluded.is_none(),
-        "nothing is excluded as unreadable"
-    );
-    assert_eq!(listing.excluded_count, 0);
+    // Nothing is excluded as unreadable. The one card is counted and left out
+    // because cards are off by default; the identity and the SSH key are not
+    // supported kinds and are not counted.
+    let cards: Vec<&str> = exp["not_offered_kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["type"] == 3)
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cards.len(), 1);
+    let report = listing.excluded.expect("the card is counted");
+    assert_eq!(report.counts["cards_disabled"], 1);
+    assert_eq!(report.total(), 1);
+    assert_eq!(report.ids, cards);
+    assert_eq!(listing.excluded_count, 1);
 
     // Exactly the logins and notes are offered: not the card, identity or
     // SSH key, not the trashed or archived item.
@@ -1845,4 +1893,5 @@ async fn the_sync_reads_collections_and_collection_ids_of_the_real_shape() {
     assert!(none.collections.is_empty());
 }
 
+mod cards;
 mod rotation;

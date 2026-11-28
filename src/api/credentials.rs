@@ -14,7 +14,7 @@ use crate::middleware::request_context::RequestContext;
 use crate::policy::KeyPolicy;
 use crate::proxy::placeholder::{Placeholder, Selector};
 use crate::state::AppState;
-use crate::vault::model::{CredentialEntry, FieldKind, FieldLookup, ItemKind};
+use crate::vault::model::{CardValue, CredentialEntry, FieldKind, FieldLookup, ItemKind};
 use crate::vault::CredentialMap;
 
 /// One credential in the detailed listing: ready-made placeholders for every
@@ -23,7 +23,7 @@ use crate::vault::CredentialMap;
 #[derive(Debug, Serialize, PartialEq)]
 pub struct CredentialDetail {
     pub name: String,
-    /// "login" or "secure_note"; omitted when the name is ambiguous.
+    /// "login", "secure_note" or "card"; omitted when the name is ambiguous.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<&'static str>,
     /// Placeholder for the password.
@@ -43,6 +43,15 @@ pub struct CredentialDetail {
     /// fix the item).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation_id: Option<String>,
+    /// For a card: value name (`number`, `code`, `exp_month`, `exp_year`,
+    /// `cardholder`, `brand`) -> placeholder, for the values the card holds.
+    /// Never a value, not even the last digits.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub card: BTreeMap<&'static str, String>,
+    /// `every_use` for a card: each use needs a human's approval of that
+    /// exact request, and nothing can switch that off. Omitted for others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,6 +93,8 @@ fn detail(name: &str, entries: &[CredentialEntry]) -> CredentialDetail {
         next: None,
         rotation_pending: false,
         rotation_id: None,
+        card: BTreeMap::new(),
+        approval: None,
         username: None,
         totp: None,
         notes: None,
@@ -120,6 +131,14 @@ fn detail(name: &str, entries: &[CredentialEntry]) -> CredentialDetail {
         .render()
     };
     let login = entry.kind == ItemKind::Login;
+    if entry.kind == ItemKind::Card {
+        d.approval = Some("every_use");
+        for value in CardValue::ALL {
+            if entry.card.has(value) {
+                d.card.insert(value.as_str(), render(Selector::Card(value)));
+            }
+        }
+    }
     if login && entry.has_password {
         d.placeholder = Some(render(Selector::Password));
     }

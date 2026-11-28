@@ -2657,5 +2657,6 @@ async fn the_policy_preview_checks_session_syntax_but_not_the_store() {
 }
 
 mod approvals;
+mod cards;
 mod create;
 mod rotate;
