@@ -108,6 +108,9 @@ impl RotationRecord {
 pub enum ItemKind {
     Login,
     SecureNote,
+    /// A payment card. Only ever read when `vault.allow_cards` is on, and
+    /// every use of one needs a human's approval (docs/approvals.md).
+    Card,
 }
 
 impl ItemKind {
@@ -115,16 +118,86 @@ impl ItemKind {
         match self {
             ItemKind::Login => "login",
             ItemKind::SecureNote => "secure_note",
+            ItemKind::Card => "card",
         }
     }
 
-    /// Bitwarden's item type number: 1 login, 2 secure note. Cards (3),
-    /// identities (4), SSH keys (5) and anything newer are not offered.
+    /// Bitwarden's item type number: 1 login, 2 secure note, 3 card.
+    /// Identities (4), SSH keys (5) and anything newer are not offered. That
+    /// a card is *recognised* does not make it usable: the native backend
+    /// leaves cards out unless `vault.allow_cards` is on.
     pub fn from_type(item_type: u8) -> Option<Self> {
         match item_type {
             1 => Some(ItemKind::Login),
             2 => Some(ItemKind::SecureNote),
+            3 => Some(ItemKind::Card),
             _ => None,
+        }
+    }
+}
+
+/// One value of a card item that can be used in a request
+/// (`{{vault:NAME:number}}` and so on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CardValue {
+    Number,
+    /// The security code (CVV).
+    Code,
+    ExpMonth,
+    ExpYear,
+    Cardholder,
+    Brand,
+}
+
+impl CardValue {
+    /// Every value, in the order a listing shows them.
+    pub const ALL: [CardValue; 6] = [
+        CardValue::Number,
+        CardValue::Code,
+        CardValue::ExpMonth,
+        CardValue::ExpYear,
+        CardValue::Cardholder,
+        CardValue::Brand,
+    ];
+
+    /// The selector word of the placeholder grammar.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardValue::Number => "number",
+            CardValue::Code => "code",
+            CardValue::ExpMonth => "exp_month",
+            CardValue::ExpYear => "exp_year",
+            CardValue::Cardholder => "cardholder",
+            CardValue::Brand => "brand",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == word)
+    }
+}
+
+/// Which values a card item holds (read from the presence of the ciphertext,
+/// never from a value).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CardParts {
+    pub number: bool,
+    pub code: bool,
+    pub exp_month: bool,
+    pub exp_year: bool,
+    pub cardholder: bool,
+    pub brand: bool,
+}
+
+impl CardParts {
+    pub fn has(self, value: CardValue) -> bool {
+        match value {
+            CardValue::Number => self.number,
+            CardValue::Code => self.code,
+            CardValue::ExpMonth => self.exp_month,
+            CardValue::ExpYear => self.exp_year,
+            CardValue::Cardholder => self.cardholder,
+            CardValue::Brand => self.brand,
         }
     }
 }
@@ -178,6 +251,8 @@ pub enum Builtin {
     /// The current one-time code, not the stored secret.
     Totp,
     Notes,
+    /// One value of a card item.
+    Card(CardValue),
 }
 
 /// A custom field's metadata — never its value.
@@ -207,6 +282,8 @@ pub struct CredentialEntry {
     pub has_password: bool,
     pub has_totp: bool,
     pub has_notes: bool,
+    /// Which values a card holds (all false for other kinds).
+    pub card: CardParts,
     /// Custom fields, excluding the reserved bindings and approval fields.
     pub fields: Vec<FieldInfo>,
     /// Master password re-prompt is enabled on the item.
@@ -242,6 +319,7 @@ impl CredentialEntry {
             has_password: true,
             has_totp: false,
             has_notes: false,
+            card: CardParts::default(),
             fields: Vec::new(),
             reprompt: false,
             approval_required: false,
@@ -250,6 +328,23 @@ impl CredentialEntry {
             rotation_id: None,
             collection_ids: Vec::new(),
         }
+    }
+
+    /// A bound card holding every value (used by tests).
+    #[cfg(test)]
+    pub fn card(id: &str, uris: &[&str]) -> Self {
+        let mut entry = Self::login(id, uris);
+        entry.kind = ItemKind::Card;
+        entry.has_password = false;
+        entry.card = CardParts {
+            number: true,
+            code: true,
+            exp_month: true,
+            exp_year: true,
+            cardholder: true,
+            brand: true,
+        };
+        entry
     }
 
     pub fn field(&self, name: &str) -> FieldLookup<'_> {

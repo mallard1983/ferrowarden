@@ -9,6 +9,7 @@ This page describes what it does, how to turn it on and where it stops. For the 
 ## Contents
 
 - [Two kinds of approval](#two-kinds-of-approval)
+- [Cards: every use](#cards-every-use)
 - [Which credentials need approval](#which-credentials-need-approval)
 - [What the agent sees](#what-the-agent-sees)
 - [Deciding](#deciding)
@@ -30,12 +31,29 @@ The store, the prompt, the limits and the decision routes serve two kinds of app
 | `forward` | to use a credential that needs approval (`POST /v1/forward`) | gives a **grant** to the key, for those credentials and that origin, for the minutes the approver chose |
 | `create` | to **create** a credential (`POST /v1/credentials`, [managed-credentials.md](managed-credentials.md)) | allows **exactly one operation**, once: no duration and no grant |
 | `rotate` | to **start rotating** a credential's password (`POST /v1/credentials/{name}/rotate`, [managed-credentials.md](managed-credentials.md#rotating-a-credential)) | allows **exactly one operation**, once: no duration and no grant. Committing or aborting that rotation needs no second approval |
+| `card_use` | to use a **payment card** in a forward request (only when `vault.allow_cards` is on; [below](#cards-every-use)) | allows **that one request**, as the agent sent it, once: no duration and no grant |
 
 A `create` approval is identified by a fingerprint of the agent key, the credential `name`, the `username`, the sorted `uris`, `generate` (length and character set) and `approval_required`. It is held, approved or denied like a forward (the same `approval.wait_secs`, `pending_ttl_secs`, denial window, reuse of an open approval, and per-key limits, which count both kinds together). An approved create is **consumed** by the first request that matches it: the one that was waiting, or the agent's identical retry within `approval.pending_ttl_secs`. A `rotate` approval is the same machinery: its fingerprint is made of the agent key, the id and name of the vault item, and the generation options, so an approval for one item, key or set of options cannot be used for another. The rest of this page is about forwards unless it says otherwise; the create and rotate specifics are on [managed-credentials.md](managed-credentials.md#approval).
 
 What a create prompt shows: the key, the credential name, the username, the URIs, the character set and length, whether the new item will need approval too, and the managed collection it goes to. There is no value to show (none has been generated yet) and no method, target or URL. In the admin API the approval has `kind: "create"` and a `create` object instead of `method`, `origin` and `url`. The UI approval page has Approve and Deny only.
 
 A rotate prompt shows the key, the credential name, the managed collection it is in, and the length and character set of the new password. The admin API has `kind: "rotate"` and a `rotate` object (`name`, `collection`, `generate`) instead of `method`, `origin` and `url`; approving it takes no body, like a create, and answers `{"status": "approved", "kind": "rotate"}`. In the admin UI the Approvals page also lists the **rotations in progress** (started, not yet committed or aborted) with an **Abort rotation** button, for a rotation whose agent has gone away.
+
+## Cards: every use
+
+Payment cards are different from every other credential, and Ferrowarden treats them that way.
+
+- **Off by default.** Cards are an opt-in for people who let agents make purchases. With `vault.allow_cards` unset (or `false`) a card item is never offered, none of its values is ever read (not even decrypted: only its type is looked at), and every card placeholder is an unknown placeholder. The sync counts the cards it left out under the reason `cards_disabled`. The setting is read **at startup only**: no API, no admin UI control and no runtime switch can change it. Switching cards on means changing the configuration (`FERROWARDEN_VAULT__ALLOW_CARDS=true`) and restarting. When it is on, Ferrowarden logs a warning at startup, records `cards_enabled: true` in the `startup` event, and shows it in `GET /v1/admin/status` and on the admin UI's status page. Without a notifier it also warns that card approvals will only be visible in the admin UI.
+- **A human approves every single use.** A forward request that uses any value of a card (`{{vault:NAME:number}}`, `:code`, `:exp_month`, `:exp_year`, `:cardholder`, `:brand`, and also the card's `:notes` or `:field:X`) is held until a person approves **that exact request**. Nothing can switch this off: not the key's policy, not a `ferrowarden_approval` field, not a setting. There is no config option for it.
+- **No approval window.** A card approval is the `card_use` kind. It is identified by a fingerprint of the request exactly as the agent sent it: the agent key, the method, the full URL before substitution, the header names and values before substitution, the body before substitution, any `capture` entries and the card items and values used. Change any of them and it is another request that needs its own approval. The approval is **consumed** by the first request that matches it (the one that was held, or the agent's first retry within `approval.pending_ttl_secs`) and **never becomes a grant**. The next use, even of an identical request, asks again. An existing grant, even one for an item with the same name, never covers a card.
+- **One approval, one request.** If the request also uses other credentials that need approval, the card approval decides the whole request, and it makes no grant for the others. The approval shows the other credentials by name.
+- **What the approver sees.** The agent key's name, the card item and which of its values the request uses (names such as `number` and `code`), the method, the target host and the path (no query), and the request id. **Never** a card value, a digit or the last four digits. Approving takes no duration (`minutes` is a `400`). The prompt says plainly that this is a payment card and that approving covers this one request only.
+- **Binding.** A card has no URIs. It is usable only through a `ferrowarden_uris` field, like a secure note; a card without one is left out and counted as `card_unbound`. The bare `{{vault:NAME}}` password selector is not valid for a card.
+- **Only over https.** A card value is sent only to an `https://` URL, whatever its binding says (a binding without a scheme matches `http` too) and even with `enforce_credential_hosts` off: anything else is `403` before anyone is asked. A target behind a private CA needs `forward_ca_file`.
+- **Checked again after the wait.** When a held request is approved, every check runs again on the vault, the bindings and the target policy as they are then, before any value is read: a card whose binding changed meanwhile, or a request whose cards changed (`400`), is refused, and the approval is used up.
+- **The answer is scrubbed of card shapes.** The number is scrubbed like a password and in the other ways it is written (digits only, groups of four with spaces, dashes or plus signs, 4-6-5 for an Amex). The security code and the expiry are too short to scrub by value without shredding responses, so they are not scrubbed by value; instead a response to a request that used a card is also scrubbed of JSON members named like a security code (`cvv`, `cvc`, `cvv2`, `cvc2`, `security_code`, `card_code`, and `code` only inside an object that also has a card-number-like member), of `cvv=...` parameters, and of any 13 to 19 digit sequence that passes the Luhn check and starts like a card number. A response body that is not text is not returned at all (the body says it was withheld; the status and the scrubbed headers are). A request that uses a card cannot `capture` a session (`400`), and no request stores a captured value that holds a card number (`card_number`). See [security.md](security.md).
+
+The same hold-then-retry flow, reuse of an open approval, denial cooldown and per-key limits apply as for the other kinds. Revoking the key, changing its policy or locking the vault clears open card approvals and approved ones that were not used yet.
 
 ## Which credentials need approval
 
@@ -163,9 +181,9 @@ When Ferrowarden stops, held requests are answered `approval_pending` at once in
 
 ## Events and metrics
 
-Events (never a value): every approval event carries `kind` (`forward`, `create` or `rotate`). `approval_requested` (key, credentials, reasons, method, host, path without query, approval id, expiry, link; for a create, the `create` object instead of the request; for a rotation, the `rotate` object), `approval_granted` (approver, minutes, grant expiry), `approval_denied` (approver), `approval_expired` (with `cause`: `timeout`, `key_revoke`, `key_policy_change` or `vault_lock`), `grant_revoked` (approver, grant id) and `grant_expired`. The `forward` event has an `approval` detail when the gate ran: `granted_by_grant`, `approved_while_waiting`, `pending`, `denied` or `limit_reached`. See [events.md](events.md).
+Events (never a value): every approval event carries `kind` (`forward`, `create`, `rotate` or `card_use`; a card use has a `card_use` object with the card names and the names of the values used, and the `forward` event's `approval` detail is `card_use` once the gate let it through, with `card_use: true` on every forward that reached the card gate). `approval_requested` (key, credentials, reasons, method, host, path without query, approval id, expiry, link; for a create, the `create` object instead of the request; for a rotation, the `rotate` object), `approval_granted` (approver, minutes, grant expiry), `approval_denied` (approver), `approval_expired` (with `cause`: `timeout`, `key_revoke`, `key_policy_change` or `vault_lock`), `grant_revoked` (approver, grant id) and `grant_expired`. The `forward` event has an `approval` detail when the gate ran: `granted_by_grant`, `approved_while_waiting`, `pending`, `denied` or `limit_reached`. See [events.md](events.md).
 
-Metrics: `ferrowarden_approval_requests_total{outcome}` (`granted`, `denied`, `expired`, `limit_reached`), `ferrowarden_approvals_pending`, `ferrowarden_approval_grants_active` and `ferrowarden_forward_approval_total{result}`. See [metrics.md](metrics.md).
+Metrics: `ferrowarden_card_uses_total{outcome}` (`approved`, `denied`, `pending`, `limit_reached`; `ferrowarden_forward_approval_total{result}` also gains `card_use`), `ferrowarden_approval_requests_total{outcome}` (`granted`, `denied`, `expired`, `limit_reached`), `ferrowarden_approvals_pending`, `ferrowarden_approval_grants_active` and `ferrowarden_forward_approval_total{result}`. See [metrics.md](metrics.md).
 
 ## What ends a grant or an approval
 
@@ -173,7 +191,7 @@ Metrics: `ferrowarden_approval_requests_total{outcome}` (`granted`, `denied`, `e
 - Revoking the key, or changing its policy (any change): its open approvals and grants are cleared, with the cause.
 - The vault locking: every approval and grant is cleared.
 - A restart: nothing is written to disk.
-- For a `create` or a `rotate`: its single use, or `approval.pending_ttl_secs` after it was approved without being used.
+- For a `create`, a `rotate` or a `card_use`: its single use, or `approval.pending_ttl_secs` after it was approved without being used.
 - A person revoking a grant (UI or `DELETE /v1/admin/grants/{id}`).
 
 ## What this does not protect against

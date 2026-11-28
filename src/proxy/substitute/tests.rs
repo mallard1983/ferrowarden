@@ -18,6 +18,7 @@ fn values(pairs: &[(Placeholder, &str)]) -> ResolvedValues {
                 Resolved {
                     value: Zeroizing::new(v.to_string()),
                     scrub: true,
+                    card_number: false,
                 },
             )
         })
@@ -162,7 +163,7 @@ fn rich_login() -> CredentialEntry {
 #[test]
 fn plan_selectors_and_scrub_rules() {
     let e = rich_login();
-    let scrub = |s: Selector| plan(&ph("x", s), &e).map(|(_, scrub)| scrub);
+    let scrub = |s: Selector| plan(&ph("x", s), &e).map(|(_, scrub)| scrub.exact);
     assert!(scrub(Selector::Password).unwrap());
     assert!(!scrub(Selector::Username).unwrap());
     assert!(scrub(Selector::Notes).unwrap());
@@ -361,7 +362,7 @@ fn next_resolves_only_while_a_rotation_is_pending_and_is_scrubbed_like_the_passw
     e.has_next = true;
     let (fetch, scrub) = plan(&ph("svc", Selector::Next), &e).unwrap();
     assert!(matches!(fetch, Fetch::Builtin(Builtin::Next)));
-    assert!(scrub, "scrubbed from responses");
+    assert!(scrub.exact, "scrubbed from responses");
     // The password is still the password.
     assert!(matches!(
         plan(&ph("svc", Selector::Password), &e).unwrap().0,
@@ -432,4 +433,212 @@ async fn next_is_substituted_with_its_own_value_and_the_password_with_its() {
     );
     assert_eq!(out.as_str(), format!("old={current} new={pending}"));
     assert!(values.values().all(|r| r.scrub));
+}
+
+// ── Cards ─────────────────────────────────────────────────────────────────────
+
+fn card_credentials(name: &str, entry: CredentialEntry) -> CredentialMap {
+    CredentialMap::from([(name.to_string(), vec![entry])])
+}
+
+fn card_placeholders(selectors: &[Selector]) -> BTreeSet<Placeholder> {
+    selectors.iter().map(|s| ph("Visa", s.clone())).collect()
+}
+
+#[test]
+fn a_card_resolves_its_values_and_scrubs_the_number_in_every_form() {
+    use crate::vault::model::CardValue;
+    let e = CredentialEntry::card("c1", &["https://shop.example"]);
+    let scrub = |v: CardValue| plan(&ph("Visa", Selector::Card(v)), &e).map(|(_, s)| s);
+    let number = scrub(CardValue::Number).unwrap();
+    assert!(number.exact && number.card_number);
+    // The cardholder's name is personal: scrubbed like a password.
+    let holder = scrub(CardValue::Cardholder).unwrap();
+    assert!(holder.exact && !holder.card_number);
+    // Too short or not secret: marked unscrubbed, like a TOTP code.
+    for v in [
+        CardValue::Code,
+        CardValue::ExpMonth,
+        CardValue::ExpYear,
+        CardValue::Brand,
+    ] {
+        let s = scrub(v).unwrap();
+        assert!(!s.exact && !s.card_number, "{}", v.as_str());
+    }
+    // Every value is a built-in fetch of the card.
+    for v in CardValue::ALL {
+        let (fetch, _) = plan(&ph("Visa", Selector::Card(v)), &e).unwrap();
+        assert!(matches!(fetch, Fetch::Builtin(Builtin::Card(got)) if got == v));
+    }
+    // Notes and fields work on a card as on any item.
+    let mut with_notes = e.clone();
+    with_notes.has_notes = true;
+    assert!(plan(&ph("Visa", Selector::Notes), &with_notes).is_ok());
+}
+
+#[test]
+fn the_password_selector_and_login_selectors_are_unknown_on_a_card() {
+    let mut e = CredentialEntry::card("c1", &["https://shop.example"]);
+    // Even if the entry somehow said it has these.
+    e.has_password = true;
+    e.has_username = true;
+    e.has_totp = true;
+    e.has_next = true;
+    for s in [
+        Selector::Password,
+        Selector::Username,
+        Selector::Totp,
+        Selector::Next,
+    ] {
+        assert!(
+            matches!(
+                plan(&ph("Visa", s.clone()), &e),
+                Err(FerroError::UnknownPlaceholder(_))
+            ),
+            "{s:?}"
+        );
+    }
+    // A value the card does not hold.
+    let mut partial = CredentialEntry::card("c1", &["https://shop.example"]);
+    partial.card.code = false;
+    partial.card.brand = false;
+    use crate::vault::model::CardValue;
+    assert!(plan(&ph("Visa", Selector::Card(CardValue::Number)), &partial).is_ok());
+    for v in [CardValue::Code, CardValue::Brand] {
+        assert!(matches!(
+            plan(&ph("Visa", Selector::Card(v)), &partial),
+            Err(FerroError::UnknownPlaceholder(_))
+        ));
+    }
+    // And a card selector on a login or a note is unknown too.
+    let login = CredentialEntry::login("1", &["https://a.example"]);
+    assert!(matches!(
+        plan(&ph("x", Selector::Card(CardValue::Number)), &login),
+        Err(FerroError::UnknownPlaceholder(_))
+    ));
+}
+
+#[test]
+fn a_card_is_host_bound_like_a_note() {
+    let creds = card_credentials(
+        "Visa",
+        CredentialEntry::card("c1", &["https://shop.example"]),
+    );
+    let used = card_placeholders(&[Selector::Card(crate::vault::model::CardValue::Number)]);
+    assert!(check_credentials(&used, &creds, &url("https://shop.example/pay"), true).is_ok());
+    assert!(matches!(
+        check_credentials(&used, &creds, &url("https://other.example/pay"), true),
+        Err(FerroError::CredentialHostNotAllowed { .. })
+    ));
+    // A card with no URIs (it cannot get here from the vault) goes nowhere.
+    let unbound = card_credentials("Visa", CredentialEntry::card("c1", &[]));
+    assert!(matches!(
+        check_credentials(&used, &unbound, &url("https://shop.example/pay"), true),
+        Err(FerroError::CredentialHostNotAllowed { .. })
+    ));
+}
+
+#[test]
+fn the_plan_names_the_card_items_the_values_used_and_the_other_items() {
+    use crate::vault::model::CardValue;
+    let mut creds = card_credentials(
+        "Visa",
+        CredentialEntry::card("c1", &["https://shop.example"]),
+    );
+    creds.insert(
+        "plain".into(),
+        vec![CredentialEntry::login("l1", &["https://shop.example"])],
+    );
+    let mut used = card_placeholders(&[
+        Selector::Card(CardValue::Number),
+        Selector::Card(CardValue::Code),
+    ]);
+    used.insert(ph("plain", Selector::Password));
+    let plan = check_credentials(&used, &creds, &url("https://shop.example/pay"), true).unwrap();
+    let uses = plan.card_uses();
+    assert_eq!(uses.len(), 1);
+    assert_eq!(
+        uses["Visa"].iter().map(String::as_str).collect::<Vec<_>>(),
+        ["code", "number"]
+    );
+    assert_eq!(
+        plan.other_items().into_iter().collect::<Vec<_>>(),
+        ["plain"]
+    );
+
+    // No card: nothing.
+    let only: BTreeSet<_> = [ph("plain", Selector::Password)].into();
+    let plan = check_credentials(&only, &creds, &url("https://shop.example/pay"), true).unwrap();
+    assert!(plan.card_uses().is_empty());
+}
+
+#[tokio::test]
+async fn a_card_value_is_fetched_with_its_scrub_class() {
+    use crate::vault::fake::FakeVault;
+    use crate::vault::model::CardValue;
+    let vault = FakeVault::default();
+    let number = crate::test_values::random_card_number();
+    let code = crate::test_values::random_card_code();
+    vault.set_value("c1", "number", &number);
+    vault.set_value("c1", "code", &code);
+    let creds = card_credentials(
+        "Visa",
+        CredentialEntry::card("c1", &["https://shop.example"]),
+    );
+    let used = card_placeholders(&[
+        Selector::Card(CardValue::Number),
+        Selector::Card(CardValue::Code),
+    ]);
+    let got = resolve_credentials(
+        &used,
+        &creds,
+        &url("https://shop.example/pay"),
+        true,
+        &vault,
+    )
+    .await
+    .unwrap();
+    let n = &got[&ph("Visa", Selector::Card(CardValue::Number))];
+    assert_eq!(n.value.as_str(), number);
+    assert!(n.scrub && n.card_number);
+    let c = &got[&ph("Visa", Selector::Card(CardValue::Code))];
+    assert_eq!(c.value.as_str(), code);
+    assert!(!c.scrub && !c.card_number);
+    // The debug output of a resolved value never shows it.
+    let text = format!("{n:?}{c:?}");
+    assert!(!text.contains(&number) && !text.contains(&code));
+}
+
+#[test]
+fn a_card_is_only_sent_over_https_whatever_its_binding_says() {
+    use crate::vault::model::CardValue;
+    // A binding without a scheme matches http too; for a card it does not.
+    let mut creds = CredentialMap::new();
+    let mut card = CredentialEntry::card("c1", &["shop.example"]);
+    card.has_notes = true;
+    creds.insert("Visa".into(), vec![card]);
+    let mut login = CredentialEntry::login("l1", &["shop.example"]);
+    login.has_notes = true;
+    creds.insert("login".into(), vec![login]);
+    let check = |item: &str, selector: Selector, target: &str, enforce: bool| {
+        check_credentials(
+            &BTreeSet::from([ph(item, selector)]),
+            &creds,
+            &url(target),
+            enforce,
+        )
+    };
+    for enforce in [true, false] {
+        for selector in [Selector::Card(CardValue::Number), Selector::Notes] {
+            match check("Visa", selector.clone(), "http://shop.example/pay", enforce) {
+                Err(FerroError::CredentialHostNotAllowed { reason, .. }) => {
+                    assert!(reason.contains("only sent over https"), "{reason}")
+                }
+                other => panic!("{selector:?}, enforce {enforce}: {other:?}"),
+            }
+            assert!(check("Visa", selector, "https://shop.example/pay", enforce).is_ok());
+        }
+    }
+    // Other items keep their binding's rules.
+    assert!(check("login", Selector::Notes, "http://shop.example/", true).is_ok());
 }

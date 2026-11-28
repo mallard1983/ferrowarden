@@ -4,6 +4,8 @@
 #   - vault-setup: one-shot account creation (no manual web UI steps)
 #   - vault-seeder: seeds test credentials (runs after vault-setup)
 #   - mock-api: captures forwarded requests so tests can inspect them
+#   - ferrowarden-cards: a second Ferrowarden with vault.allow_cards = true
+#     (the first one keeps proving that cards are off by default)
 #
 # Usage:
 #   # First run (fresh environment):
@@ -43,6 +45,9 @@ services:
       - internal-ca-public:/ca-public
     environment:
       VW_HOSTNAME: "vaultwarden"
+      # The mock API serves the card tests over TLS with the same certificate
+      # (a card is only sent over https). Test stack only.
+      VW_EXTRA_SANS: "mock-api"
     restart: "no"
 
   # ── Vaultwarden (test override) ──────────────────────────────────────────────
@@ -193,6 +198,84 @@ services:
       retries: 10
       start_period: 30s
 
+  # ── Ferrowarden with cards switched on ──────────────────────────────────────
+  # A second Ferrowarden against the same vault and account, with
+  # vault.allow_cards = true (docs/approvals.md, "Cards: every use"). Cards are
+  # off by default, so the instance above keeps proving the default (it must
+  # not offer the seeded card), and this one runs the card tests: a bound card
+  # needs a human's approval of every single use. Its own key file and event
+  # file, so the two instances never share state. No notifier: it also proves
+  # the startup warning that card approvals are then only visible in the admin
+  # UI. The same admin key, so the admin API and UI work the same on both.
+  #   ports 3002 (API), 3003 (admin UI) and 9096 (metrics)
+  ferrowarden-cards:
+    image: ferrowarden:test
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    pids_limit: 256
+    mem_limit: 1g
+    secrets:
+      - ferrowarden_admin_key
+      - bw_master_password
+      - bw_client_id
+      - bw_client_secret
+      - metrics_token
+    volumes:
+      - ferrowarden-cards-keys:/data
+      - internal-ca-public:/ca-public:ro
+    environment:
+      FERROWARDEN_VAULT__URL: "https://vaultwarden"
+      FERROWARDEN_VAULT__CA_FILE: "/ca-public/ca.crt"
+      # The one setting this instance exists for.
+      FERROWARDEN_VAULT__ALLOW_CARDS: "true"
+      # A card is only sent over https: the mock API's TLS port has a
+      # certificate from the internal CA, so forwarded requests trust it too.
+      FERROWARDEN_FORWARD_CA_FILE: "/ca-public/ca.crt"
+      FERROWARDEN_VAULT_CLIENT_ID_FILE: "/run/secrets/bw_client_id"
+      FERROWARDEN_VAULT_CLIENT_SECRET_FILE: "/run/secrets/bw_client_secret"
+      FERROWARDEN_UNLOCK_MODE: "file"
+      FERROWARDEN_UNLOCK_FILE: "/run/secrets/bw_master_password"
+      FERROWARDEN_BIND_ADDR: "0.0.0.0:3000"
+      FERROWARDEN_ADMIN_KEY_FILE: "/run/secrets/ferrowarden_admin_key"
+      FERROWARDEN_KEYS_FILE: "/data/agent_keys.json"
+      FERROWARDEN_TLS_ENABLED: "false"
+      FERROWARDEN_ALLOWED_TARGETS: "mock-api,mock-alt"
+      FERROWARDEN_REFRESH_INTERVAL_SECS: "30"
+      FERROWARDEN_AGENT_RATE_LIMIT_BURST: "1000"
+      FERROWARDEN_ADMIN_RATE_LIMIT_BURST: "1000"
+      FERROWARDEN_EVENTS__FILE: "/data/events/events.jsonl"
+      FERROWARDEN_UI__BIND: "0.0.0.0:3001"
+      FERROWARDEN_UI__INSECURE_HTTP: "true"
+      FERROWARDEN_UI__PUBLIC_URL: "http://localhost:3003"
+      # Same approval timing as the instance above.
+      FERROWARDEN_APPROVAL__WAIT_SECS: "3"
+      FERROWARDEN_APPROVAL__PENDING_TTL_SECS: "15"
+      FERROWARDEN_METRICS__BIND: "0.0.0.0:9095"
+      FERROWARDEN_METRICS_TOKEN_FILE: "/run/secrets/metrics_token"
+    networks:
+      - vault-internal
+      - test-net
+    ports:
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:3002:3000"
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:3003:3001"
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:9096:9095"
+    depends_on:
+      internal-certs:
+        condition: service_completed_successfully
+      vaultwarden:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "/app/ferrowarden", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
   # ── Mock API ─────────────────────────────────────────────────────────────────
   # Accepts any HTTP request, logs the full details (method, path, headers,
   # body), and exposes a query endpoint so integration tests can verify exactly
@@ -215,6 +298,16 @@ services:
     restart: unless-stopped
     environment:
       MOCK_API_PORT: "7777"
+      # HTTPS for the card tests, with the internal certificate (its SANs
+      # include mock-api). The test stack's throwaway PKI, read-only.
+      MOCK_API_TLS_PORT: "7443"
+      MOCK_API_TLS_CERT: "/pki/vaultwarden.crt"
+      MOCK_API_TLS_KEY: "/pki/vaultwarden.key"
+    volumes:
+      - internal-pki:/pki:ro
+    depends_on:
+      internal-certs:
+        condition: service_completed_successfully
     networks:
       vault-internal:   # Ferrowarden forwards to it on the internal network
         aliases:
@@ -289,6 +382,12 @@ services:
       BW_SERVER_URL: "https://vaultwarden"
       SETUP_EMAIL: "${SETUP_EMAIL:-admin@ferrowarden.test}"
       HIDDEN_OWNER_EMAIL: "${HIDDEN_OWNER_EMAIL:-org-owner@ferrowarden.test}"
+      # The seeded card (tests/seed/credentials.json, `test_card`): a Luhn-valid
+      # number and a security code that scripts/dev-setup.* generates once
+      # (secrets/test_card_number, secrets/test_card_code), so no card value
+      # is a literal anywhere in the repository.
+      TEST_CARD_NUMBER: "${TEST_CARD_NUMBER:-}"
+      TEST_CARD_CODE: "${TEST_CARD_CODE:-}"
     networks:
       - vault-internal
     depends_on:
@@ -336,6 +435,7 @@ volumes:
   # Public CA certificate only (see internal-certs); mounted into ferrowarden.
   internal-ca-public:
   ferrowarden-keys:
+  ferrowarden-cards-keys:
 
 secrets:
   bw_client_id:

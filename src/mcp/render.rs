@@ -57,6 +57,20 @@ fn push_credential(out: &mut String, entry: &Value) {
             let _ = writeln!(out, "- {name}");
         }
     }
+    // A card: its value placeholders, and that every use needs approval.
+    if let Some(card) = obj.get("card").and_then(Value::as_object) {
+        for (label, p) in card {
+            if let Some(p) = p.as_str() {
+                let _ = writeln!(out, "    card {label}: {p}");
+            }
+        }
+    }
+    if obj.get("approval").and_then(Value::as_str) == Some("every_use") {
+        let _ = writeln!(
+            out,
+            "    approval: a human must approve every single use of this card (if the answer is approval_pending, ask the user to approve it and retry the identical request once; any other answer means the request ran: do not send it again)"
+        );
+    }
     for (label, key) in [
         ("password", "placeholder"),
         ("username", "username"),

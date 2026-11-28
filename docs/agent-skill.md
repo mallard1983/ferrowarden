@@ -154,6 +154,16 @@ POST /v1/credentials
 
 ---
 
+## Using a payment card
+
+Cards are off unless the operator switched them on (`vault.allow_cards`); if `GET /v1/credentials?detail=true` shows no card, you cannot use one: tell the user. A card appears with `"type": "card"`, `"approval": "every_use"`, a `card` object with its placeholders (`number`, `code`, `exp_month`, `exp_year`, `cardholder`, `brand`) and `bound_to` (the hosts it may be sent to). You never see a value.
+
+- Use the placeholders in a `POST /v1/forward` request, for example `{"card": "{{vault:Visa:number}}", "cvv": "{{vault:Visa:code}}"}`. `{{vault:Visa}}` alone is not valid for a card.
+- **A person approves every single use.** The request is held while they decide. If they approve in time, the request goes through and you get the target's answer: that payment is made, so **do not send it again**. Only if the answer is `403` `approval_pending` (with `approval_id`): tell the user which purchase you are making and ask them to approve it in the Ferrowarden admin UI, quoting the id, then retry the identical request once (same method, URL, headers and body; any change is a different request that needs its own approval).
+- A request that uses a card cannot `capture` a session (`400`), and is refused if its cards changed while it waited for approval: send it again only after telling the user.
+- An approval covers that one request and is used up by it. There is no approval window: do not expect the next payment to pass, and do not try to reuse an approval for a different request. `approval_denied`: stop, tell the user, do not try another way.
+- Never put a card value in a message or a file; if a response contains one it is scrubbed, and you should not try to recover it.
+
 ## Placeholder Syntax
 
 Use placeholders anywhere inside the `url` (path/query), header values, or `body` field. The simplest way to get them right: call `GET /v1/credentials?detail=true` and **copy the placeholder strings it returns** — they are already correctly quoted.
@@ -168,6 +178,7 @@ Placeholders select a value of a Vaultwarden **Login** or **Secure note** item:
 | `{{vault:NAME:totp}}` | the current TOTP code |
 | `{{vault:NAME:notes}}` | the item's notes |
 | `{{vault:NAME:field:FIELD}}` | a custom field (text, hidden, boolean, or linked to the username/password) |
+| `{{vault:NAME:number}}`, `:code`, `:exp_month`, `:exp_year`, `:cardholder`, `:brand` | a payment card's values (cards only, [every use needs approval](#using-a-payment-card)) |
 
 `NAME` and `FIELD` are either a plain word of letters, digits, `_`, `-` and `.` — or a **single-quoted string**, which allows any characters (spaces, colons, anything). Inside quotes, write `\'` for a quote and `\\` for a backslash:
 

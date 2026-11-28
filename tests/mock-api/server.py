@@ -87,6 +87,7 @@ value into a response header (X-Echo-<name>).
 import base64
 import json
 import secrets
+import ssl
 import threading
 import time
 import os
@@ -552,6 +553,21 @@ def main() -> None:
 
     server = HTTPServer((host, port), RequestHandler)
     print(f"Mock API server listening on {host}:{port}", flush=True)
+
+    # The same handler and logs over TLS, for the card tests: Ferrowarden
+    # sends a payment card only over https. The certificate is the test
+    # stack's internal one (its SANs include mock-api).
+    tls_port = os.environ.get("MOCK_API_TLS_PORT")
+    if tls_port:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(
+            os.environ["MOCK_API_TLS_CERT"], os.environ["MOCK_API_TLS_KEY"]
+        )
+        tls_server = HTTPServer((host, int(tls_port)), RequestHandler)
+        tls_server.socket = context.wrap_socket(tls_server.socket, server_side=True)
+        threading.Thread(target=tls_server.serve_forever, daemon=True).start()
+        print(f"Mock API server listening with TLS on {host}:{tls_port}", flush=True)
     print("Management endpoints:", flush=True)
     print("  GET  /__requests__       — all captured requests", flush=True)
     print("  GET  /__requests__/last  — most recent request", flush=True)

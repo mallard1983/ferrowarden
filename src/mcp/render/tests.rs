@@ -240,3 +240,24 @@ fn approval_text_says_what_to_do_in_each_case() {
     assert!(limit.contains("HTTP 429 Too Many Requests"));
     assert!(limit.contains("Do not retry now"));
 }
+
+#[test]
+fn a_card_is_listed_with_its_placeholders_and_the_every_use_rule() {
+    let entries = vec![json!({
+        "name": "Visa",
+        "type": "card",
+        "approval": "every_use",
+        "card": {
+            "number": "{{vault:Visa:number}}",
+            "code": "{{vault:Visa:code}}"
+        },
+        "bound_to": ["https://shop.example"]
+    })];
+    let text = credentials_text(&entries);
+    assert!(text.contains("- Visa (card)"));
+    assert!(text.contains("card number: {{vault:Visa:number}}"));
+    assert!(text.contains("card code: {{vault:Visa:code}}"));
+    assert!(text.contains("a human must approve every single use of this card"));
+    assert!(text.contains("retry the identical request"));
+    assert!(text.contains("bound to: https://shop.example"));
+}

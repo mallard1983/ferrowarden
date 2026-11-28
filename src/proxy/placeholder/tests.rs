@@ -288,3 +288,63 @@ fn the_next_selector_parses_renders_and_round_trips() {
     // It is a distinct placeholder from the password.
     assert_ne!(ph("svc", Selector::Next), ph("svc", Selector::Password));
 }
+
+#[test]
+fn card_selectors_parse_and_render_back() {
+    use crate::vault::model::CardValue;
+    for (text, value) in [
+        ("number", CardValue::Number),
+        ("code", CardValue::Code),
+        ("exp_month", CardValue::ExpMonth),
+        ("exp_year", CardValue::ExpYear),
+        ("cardholder", CardValue::Cardholder),
+        ("brand", CardValue::Brand),
+    ] {
+        let p = one(&format!("{{{{vault:Visa:{text}}}}}"));
+        assert_eq!(p, ph("Visa", Selector::Card(value)), "{text}");
+        assert_eq!(p.label(), format!("Visa:{text}"));
+        assert_eq!(p.render(), format!("{{{{vault:Visa:{text}}}}}"));
+        // A quoted name, too.
+        let q = one(&format!("{{{{vault:'My card (work)':{text}}}}}"));
+        assert_eq!(q.item, "My card (work)");
+        assert_eq!(scan(&q.render()).unwrap().len(), 1);
+    }
+    // Existing labels are unchanged.
+    assert_eq!(ph("x", Selector::Password).label(), "x");
+    assert_eq!(ph("x", Selector::Notes).label(), "x:notes");
+    assert_eq!(ph("x", Selector::Field("f".into())).label(), "x:field:f");
+}
+
+#[test]
+fn unknown_card_like_selectors_are_errors() {
+    for text in [
+        "{{vault:Visa:Number}}",
+        "{{vault:Visa:exp}}",
+        "{{vault:Visa:exp_month2}}",
+        "{{vault:Visa:exp-month}}",
+        "{{vault:Visa:cvv}}",
+        "{{vault:Visa:pan}}",
+        "{{vault:Visa:number:x}}",
+        "{{vault:Visa:_}}",
+    ] {
+        assert!(
+            matches!(scan(text), Err(FerroError::MalformedPlaceholder(_))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn selector_text_names_a_value_never_holds_one() {
+    use crate::vault::model::CardValue;
+    assert_eq!(Selector::Password.text(), None);
+    assert_eq!(
+        Selector::Card(CardValue::Code).text().as_deref(),
+        Some("code")
+    );
+    assert_eq!(Selector::Notes.text().as_deref(), Some("notes"));
+    assert_eq!(
+        Selector::Field("my field".into()).text().as_deref(),
+        Some("field:'my field'")
+    );
+}

@@ -18,6 +18,7 @@ fn policy(allowed: &str) -> Arc<TargetPolicy> {
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 5,
+        forward_ca_file: String::new(),
         trusted_proxies: String::new(),
         api_prefix: String::new(),
         agent_rate_limit_per_minute: 120,
@@ -38,6 +39,7 @@ fn limits() -> ForwardLimits {
     ForwardLimits {
         timeout: Duration::from_secs(5),
         max_response_bytes: 1024,
+        roots: Default::default(),
     }
 }
 
@@ -51,7 +53,7 @@ async fn fwd(method: &str, url: &str, allowed: &str) -> FerroResult<ProxyRespons
         &limits(),
     )
     .await?;
-    Ok(render_response(&up, &[]))
+    Ok(render_response(&up, &[], false))
 }
 
 #[tokio::test]
@@ -157,4 +159,70 @@ async fn the_upstream_body_size_is_recorded_but_never_sent_to_the_agent() {
     // such field (the API description does not list one).
     let json = serde_json::to_value(&resp).unwrap();
     assert!(json.get("upstream_bytes").is_none(), "{json}");
+}
+
+// ── What a response to a card forward is scrubbed of ─────────────────────────
+
+fn answer(body: &[u8], headers: &[(&str, &str)]) -> UpstreamResponse {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (k, v) in headers {
+        map.insert(
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            reqwest::header::HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    UpstreamResponse {
+        status: 200,
+        headers: map,
+        body: Zeroizing::new(body.to_vec()),
+    }
+}
+
+#[test]
+fn a_card_forward_scrubs_card_shapes_from_headers_and_text_and_withholds_binary() {
+    let pan = crate::test_values::random_card_number();
+    let json = serde_json::json!({"cvv": "123", "n": pan, "ok": true}).to_string();
+    let up = answer(json.as_bytes(), &[("x-card", &pan)]);
+
+    let plain = render_response(&up, &[], false);
+    assert!(plain.body.contains(&pan), "not a card forward: untouched");
+    assert!(plain.headers["x-card"].contains(&pan));
+
+    let scrubbed = render_response(&up, &[], true);
+    assert!(!scrubbed.body.contains(&pan));
+    assert!(!scrubbed.headers["x-card"].contains(&pan));
+    let body: serde_json::Value = serde_json::from_str(&scrubbed.body).unwrap();
+    assert_eq!(body["cvv"], "[REDACTED]");
+    assert_eq!(body["n"], "[REDACTED]");
+    assert_eq!(body["ok"], true);
+
+    // A body that is not valid UTF-8 is withheld whole: a security code in
+    // it could be written in any encoding.
+    let mut binary = vec![0xff, 0xfe];
+    binary.extend_from_slice(pan.as_bytes());
+    binary.extend_from_slice(b"\"cvv\":\"123\"");
+    let up = answer(&binary, &[]);
+    let withheld = render_response(&up, &[], true);
+    assert_eq!(withheld.body_encoding, "utf8");
+    assert_eq!(withheld.body, CARD_BINARY_WITHHELD);
+    assert_eq!(withheld.upstream_bytes, binary.len());
+    let untouched = render_response(&up, &[], false);
+    assert_eq!(STANDARD.decode(&untouched.body).unwrap(), binary);
+
+    // The exact-value scrub runs first and replaces a stored card number
+    // under a bare `number`; the object is still a card, so its bare `code`
+    // goes too.
+    let code = crate::test_values::random_digits(3);
+    let echoed = serde_json::json!({"card": {"number": pan, "code": code}}).to_string();
+    let up = answer(echoed.as_bytes(), &[]);
+    let scrubbed = render_response(&up, &[Secret::redacted(&pan)], true);
+    let body: serde_json::Value = serde_json::from_str(&scrubbed.body).unwrap();
+    assert_eq!(body["card"]["number"], "[REDACTED]");
+    assert_eq!(body["card"]["code"], "[REDACTED]");
+    assert!(!scrubbed.body.contains(&code));
+
+    // A body with nothing in it keeps its exact bytes.
+    let calm = "{ \"a\" : 1,  \"id\": 1700000000000 }";
+    let up = answer(calm.as_bytes(), &[]);
+    assert_eq!(render_response(&up, &[], true).body, calm);
 }

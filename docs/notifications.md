@@ -208,6 +208,11 @@ Still never in it: credential values (none has been read yet), the query string,
 
 In the webhook body the event object has an `approval` member with `id`, `kind`, `method`, `target`, `path`, `expires_at` and `link` (when set).
 
+A request that uses a **payment card** ([approvals.md](approvals.md#cards-every-use)) sends the same prompt, in the same category, with `kind` `card_use`. It says plainly that this is a **PAYMENT CARD**, names the card and which of its values the request uses (`number`, `code`, ...), the method, host and path (no query), and that approving covers **this one request only**: the next use, even of an identical request, asks again. It also names the other credentials the request uses, since the one approval covers them for this request. Never a value or a digit. The webhook's `approval` member has a `card` list (`name`, `values`) and, when the request uses other credentials, `card_also_uses` (their names).
+
+> **Ferrowarden: approval needed**
+> Key "shopper" (id 3f2b8c1e) wants to use the PAYMENT CARD Visa (code, number) for POST shop.example.com/pay. Approving covers this one request only: the next use of the card, even an identical request, asks again. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
+
 A request to **create a credential** ([managed-credentials.md](managed-credentials.md)) sends the same prompt, in the same category, with what the agent asked for instead of a request: the key, the credential name, the username, the URLs, the length and character set of the password, whether the new item will need approval too, and the collection it goes to. There is no method, target or path (`kind` is `create` and the `approval` member has a `create` object), and no value: none has been generated yet. The names and URLs are chosen by the agent, so they are cleaned like every other field.
 
 > **Ferrowarden: approval needed**

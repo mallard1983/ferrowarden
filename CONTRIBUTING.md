@@ -32,7 +32,9 @@ cd ferrowarden
 .\scripts\dev-setup.ps1           # Windows (PowerShell 7)
 ```
 
-To start over: `docker compose -f docker-compose.test.yml down -v`, delete `secrets/bw_client_id`, `secrets/bw_client_secret` and `secrets/test_agent_key`, and run the setup script again.
+The stack runs two Ferrowarden instances against the same vault: the default one (port 3000) and one with `vault.allow_cards = true` (port 3002, for the card tests; the default one proves cards are off by default). The seeded test card is generated at setup time, never a literal.
+
+To start over: `docker compose -f docker-compose.test.yml down -v`, delete `secrets/bw_client_id`, `secrets/bw_client_secret` `secrets/test_agent_key` and `secrets/test_cards_agent_key`, and run the setup script again.
 
 ## Checks — run these before opening a pull request
 

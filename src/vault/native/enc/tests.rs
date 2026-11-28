@@ -1,4 +1,4 @@
-use super::test_support::{encrypt2, key};
+use super::test_support::{encrypt2, encrypt2_with_iv, key};
 use super::*;
 use serde_json::Value;
 
@@ -14,7 +14,7 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 fn valid() -> String {
-    encrypt2(&key(1), [7; 16], b"hello")
+    encrypt2(&key(1), b"hello")
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn known_answer_vectors_from_an_independent_implementation() {
         let got = EncString::parse(enc).unwrap().decrypt_string(&k).unwrap();
         assert_eq!(got.as_str(), plain);
         let iv: [u8; 16] = unhex(case["iv"].as_str().unwrap()).try_into().unwrap();
-        assert_eq!(encrypt2(&k, iv, plain.as_bytes()), enc);
+        assert_eq!(encrypt2_with_iv(&k, iv, plain.as_bytes()), enc);
     }
 }
 
@@ -141,7 +141,7 @@ fn decrypt_round_trips_and_checks_the_key_kind() {
         &[2u8; 17],
         "p\u{e4}ss".as_bytes(),
     ] {
-        let s = encrypt2(&k, [3; 16], plain);
+        let s = encrypt2(&k, plain);
         let out = EncString::parse(&s).unwrap().decrypt(&k).unwrap();
         assert_eq!(&out[..], plain);
     }
@@ -206,7 +206,7 @@ fn the_mac_is_verified_before_the_cipher_runs() {
 #[test]
 fn any_tampered_byte_fails_the_mac() {
     let k = key(1);
-    let s = EncString::parse(&encrypt2(&k, [1; 16], b"a secret value that spans blocks")).unwrap();
+    let s = EncString::parse(&encrypt2(&k, b"a secret value that spans blocks")).unwrap();
     let EncString::Aes256CbcHmac { iv, ct, mac } = &s else {
         unreachable!()
     };
@@ -301,7 +301,7 @@ fn encryption_reproduces_the_node_vectors_byte_for_byte() {
         let got = encrypt_with_iv(&k, iv, plain.as_bytes()).unwrap();
         assert_eq!(got, case["enc"].as_str().unwrap(), "plain {plain:?}");
         // And the independent test helper agrees with it.
-        assert_eq!(got, encrypt2(&k, iv, plain.as_bytes()));
+        assert_eq!(got, encrypt2_with_iv(&k, iv, plain.as_bytes()));
     }
 }
 

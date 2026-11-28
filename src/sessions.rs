@@ -242,11 +242,14 @@ pub enum CaptureStatus {
     TooLong,
     Expired,
     LimitReached,
+    /// The value holds a card number: it is never stored, so a session can
+    /// never carry a card number past the card's approval.
+    CardNumber,
 }
 
 impl CaptureStatus {
     /// Every status, for the metrics series and the tests.
-    pub const ALL: [CaptureStatus; 8] = [
+    pub const ALL: [CaptureStatus; 9] = [
         CaptureStatus::Captured,
         CaptureStatus::NotFound,
         CaptureStatus::NotAString,
@@ -255,6 +258,7 @@ impl CaptureStatus {
         CaptureStatus::TooLong,
         CaptureStatus::Expired,
         CaptureStatus::LimitReached,
+        CaptureStatus::CardNumber,
     ];
 
     /// The wire name, the same text serde writes.
@@ -268,6 +272,7 @@ impl CaptureStatus {
             CaptureStatus::TooLong => "too_long",
             CaptureStatus::Expired => "expired",
             CaptureStatus::LimitReached => "limit_reached",
+            CaptureStatus::CardNumber => "card_number",
         }
     }
 }
@@ -509,6 +514,12 @@ pub fn capture(
     };
     if found.value.len() > MAX_VALUE_BYTES {
         return unstored(CaptureStatus::TooLong);
+    }
+    // A session value is sent later without any card approval, so a value
+    // that holds a card number is never stored (it is still scrubbed from
+    // this response).
+    if crate::proxy::scrub::cards::contains_card_number(&found.value) {
+        return unstored(CaptureStatus::CardNumber);
     }
     let by_ttl =
         ChronoDuration::try_seconds(i64::try_from(capture.ttl.as_secs()).unwrap_or(i64::MAX))

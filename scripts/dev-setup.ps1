@@ -13,9 +13,11 @@
 #      bw_client_id + bw_client_secret to secrets\
 #   4. Disables Vaultwarden signups
 #   5. Runs vault-seeder: populates the vault with test credentials
-#   6. Starts the full test stack: mock-api and Ferrowarden (the native vault
-#      backend, docs/native-vault.md; API on port 3000)
-#   7. Creates a test agent key, in secrets\
+#   6. Starts the full test stack: mock-api and two Ferrowarden instances (the
+#      native vault backend, docs/native-vault.md): the default one on port
+#      3000, and one with vault.allow_cards = true on port 3002 for the card
+#      tests (docs/approvals.md, "Cards: every use")
+#   7. Creates a test agent key on each, in secrets\
 #   8. Writes .env.test with ready-to-use environment variables
 #
 # Usage:
@@ -29,7 +31,7 @@
 #
 # To reset and start over:
 #   docker compose -f docker-compose.test.yml down -v
-#   Remove-Item secrets\bw_client_id, secrets\bw_client_secret, secrets\test_agent_key -ErrorAction SilentlyContinue
+#   Remove-Item secrets\bw_client_id, secrets\bw_client_secret, secrets\test_agent_key, secrets\test_cards_agent_key -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
 
 $ErrorActionPreference = 'Stop'
@@ -47,6 +49,10 @@ $secretsDir = Join-Path $repoRoot 'secrets'
 $ferroUrl   = if ($env:FERROWARDEN_URL) { $env:FERROWARDEN_URL } else { 'http://localhost:3000' }
 $uiUrl      = if ($env:FERROWARDEN_UI_URL) { $env:FERROWARDEN_UI_URL } else { 'http://localhost:3001' }
 $metricsUrl = if ($env:FERROWARDEN_METRICS_URL) { $env:FERROWARDEN_METRICS_URL } else { 'http://localhost:9095' }
+# The second instance, with cards switched on.
+$cardsUrl        = if ($env:FERROWARDEN_CARDS_URL) { $env:FERROWARDEN_CARDS_URL } else { 'http://localhost:3002' }
+$cardsUiUrl      = if ($env:FERROWARDEN_CARDS_UI_URL) { $env:FERROWARDEN_CARDS_UI_URL } else { 'http://localhost:3003' }
+$cardsMetricsUrl = if ($env:FERROWARDEN_CARDS_METRICS_URL) { $env:FERROWARDEN_CARDS_METRICS_URL } else { 'http://localhost:9096' }
 
 function Write-Step([string]$msg) { Write-Host ""; Write-Host $msg }
 function Write-Sub([string]$msg)  { Write-Host "  $msg" }
@@ -132,6 +138,37 @@ if (-not (Test-Path $metricsTokenFile)) {
     Write-Sub 'Generated: metrics_token'
 } else {
     Write-Sub 'Skipping: metrics_token already exists'
+}
+
+# The seeded card (tests/seed/credentials.json, `test_card`): a test card
+# number that passes the Luhn check and a security code, made here at random
+# so that no card value is a literal anywhere in the repository. Test
+# fixtures; the secret gate checks for both.
+function New-TestCardNumber {
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]
+    $body = '4' + (-join (1..14 | ForEach-Object { $rng::GetInt32(10) }))
+    foreach ($check in 0..9) {
+        $candidate = "$body$check"
+        $chars = $candidate.ToCharArray()
+        [array]::Reverse($chars)
+        $sum = 0
+        for ($i = 0; $i -lt $chars.Length; $i++) {
+            $d = [int][string]$chars[$i]
+            if ($i % 2 -eq 1) { $d *= 2; if ($d -gt 9) { $d -= 9 } }
+            $sum += $d
+        }
+        if ($sum % 10 -eq 0) { return $candidate }
+    }
+}
+$cardNumberFile = "$secretsDir\test_card_number"
+$cardCodeFile   = "$secretsDir\test_card_code"
+if (-not (Test-Path $cardNumberFile) -or -not (Test-Path $cardCodeFile)) {
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]
+    Write-Secret $cardNumberFile (New-TestCardNumber)
+    Write-Secret $cardCodeFile (-join (1..4 | ForEach-Object { $rng::GetInt32(10) }))
+    Write-Sub 'Generated: test_card_number, test_card_code'
+} else {
+    Write-Sub 'Skipping: test_card_number and test_card_code already exist'
 }
 
 # ── Generate self-signed TLS certificate (if not already present) ────────────
@@ -220,12 +257,15 @@ Write-Sub 'Signups disabled.'
 # ── Run vault-seeder ─────────────────────────────────────────────────────────
 
 Write-Step '[5/7] Seeding test credentials...'
+$env:TEST_CARD_NUMBER = ([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardNumberFile))).Trim()
+$env:TEST_CARD_CODE   = ([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardCodeFile))).Trim()
 Invoke-Compose run --rm vault-seeder
+Remove-Item env:TEST_CARD_NUMBER, env:TEST_CARD_CODE -ErrorAction SilentlyContinue
 
 # ── Start the full test stack ────────────────────────────────────────────────
 
-Write-Step '[6/7] Starting full test stack (ferrowarden, mock-api)...'
-Invoke-Compose up -d mock-api ferrowarden
+Write-Step '[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, mock-api)...'
+Invoke-Compose up -d mock-api ferrowarden ferrowarden-cards
 
 $adminKey = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($adminKeyFile))
 Write-Sub 'Waiting for ferrowarden to unlock and start accepting requests...'
@@ -248,18 +288,38 @@ if (-not $ready) {
     Invoke-Compose logs ferrowarden
     exit 1
 }
+Write-Sub 'Waiting for ferrowarden-cards (cards switched on)...'
+$elapsed = 0
+$ready   = $false
+while (-not $ready -and $elapsed -lt 90) {
+    try {
+        $null = Invoke-RestMethod "$cardsUrl/v1/admin/status" `
+            -Headers @{ 'X-Admin-Key' = $adminKey } `
+            -ErrorAction Stop
+        $ready = $true
+    } catch {
+        Start-Sleep 3
+        $elapsed += 3
+    }
+}
+if (-not $ready) {
+    Write-Host ''
+    Write-Error 'ferrowarden-cards did not become ready within 90s'
+    Invoke-Compose logs ferrowarden-cards
+    exit 1
+}
 Write-Sub 'Stack is healthy.'
 
 # ── Create test agent key ─────────────────────────────────────────────────────
 
 Write-Step '[7/7] Creating the test agent key...'
 
-function New-AgentKey([string]$url, [string]$file) {
+function New-AgentKey([string]$url, [string]$file, [string]$body) {
     try {
         $resp = Invoke-RestMethod "$url/v1/admin/keys" `
             -Method POST `
             -Headers @{ 'X-Admin-Key' = $adminKey; 'Content-Type' = 'application/json' } `
-            -Body '{"name":"integration-test-agent","credentials":["*"],"methods":["*"],"create":["agent_*"]}' `
+            -Body $body `
             -ErrorAction Stop
         Write-Secret $file $resp.token
         Write-Sub "Agent key written to $file"
@@ -270,7 +330,9 @@ function New-AgentKey([string]$url, [string]$file) {
         return ''
     }
 }
-$agentKeyVal = New-AgentKey $ferroUrl "$secretsDir\test_agent_key"
+$agentKeyVal = New-AgentKey $ferroUrl "$secretsDir\test_agent_key" '{"name":"integration-test-agent","credentials":["*"],"methods":["*"],"create":["agent_*"]}'
+# The agent key of the instance with cards on (a key belongs to one instance).
+$cardsKeyVal = New-AgentKey $cardsUrl "$secretsDir\test_cards_agent_key" '{"name":"integration-test-cards-agent","credentials":["*"],"methods":["*"]}'
 
 # ── Write .env.test ───────────────────────────────────────────────────────────
 
@@ -293,6 +355,14 @@ FERROWARDEN_TEST_NOTIFY_TOKEN=$((Get-Content -Raw $notifyTokenFile).Trim())
 FERROWARDEN_TEST_METRICS_URL=$metricsUrl
 FERROWARDEN_TEST_METRICS_TOKEN=$((Get-Content -Raw $metricsTokenFile).Trim())
 MOCK_API_URL=http://localhost:7777
+# The second instance (vault.allow_cards = true), its agent key (the admin key
+# and the metrics token are the same) and the seeded card.
+FERROWARDEN_TEST_CARDS_URL=$cardsUrl
+FERROWARDEN_TEST_CARDS_UI_URL=$cardsUiUrl
+FERROWARDEN_TEST_CARDS_AGENT_KEY=$($cardsKeyVal.Trim())
+FERROWARDEN_TEST_CARDS_METRICS_URL=$cardsMetricsUrl
+FERROWARDEN_TEST_CARD_NUMBER=$(([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardNumberFile))).Trim())
+FERROWARDEN_TEST_CARD_CODE=$(([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardCodeFile))).Trim())
 "@
 
 [System.IO.File]::WriteAllText(
@@ -320,5 +390,5 @@ Write-Host '  docker compose -f docker-compose.test.yml down'
 Write-Host ''
 Write-Host 'To reset everything:'
 Write-Host '  docker compose -f docker-compose.test.yml down -v'
-Write-Host '  Remove-Item secrets\bw_client_id, secrets\bw_client_secret, secrets\test_agent_key -ErrorAction SilentlyContinue'
+Write-Host '  Remove-Item secrets\bw_client_id, secrets\bw_client_secret, secrets\test_agent_key, secrets\test_cards_agent_key -ErrorAction SilentlyContinue'
 Write-Host '  .\scripts\dev-setup.ps1'

@@ -107,8 +107,9 @@ pub struct EventFields {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApprovalFields {
     pub id: String,
-    /// `forward` (use a credential), `create` (create one) or `rotate`
-    /// (rotate its password).
+    /// `forward` (use a credential), `create` (create one), `rotate`
+    /// (rotate its password) or `card_use` (use a payment card, for this one
+    /// request).
     pub kind: &'static str,
     /// Empty for a create.
     pub method: String,
@@ -126,11 +127,64 @@ pub struct ApprovalFields {
     /// options, never a value (there is none yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotate: Option<RotateFields>,
+    /// The cards a `card_use` asks for and which of their values it uses:
+    /// names only, never a value or a digit. Empty for the other kinds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub card: Vec<CardUseFields>,
+    /// The other credentials a `card_use` request uses (names): the one
+    /// approval covers them too, for this request, so the human is told.
+    /// Empty for the other kinds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub card_also_uses: Vec<String>,
     /// RFC 3339, UTC.
     pub expires_at: String,
     /// `<ui.public_url>/approvals/<id>`, when `ui.public_url` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+}
+
+/// One card of a card-use prompt: its name and the names of the values the
+/// request uses (`number`, `code`, ...). Cleaned like every other field.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardUseFields {
+    pub name: String,
+    pub values: Vec<String>,
+}
+
+impl CardUseFields {
+    /// The names of the other credentials the request uses, cleaned.
+    fn also_uses(d: &Value) -> Vec<String> {
+        d.get("also_uses")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(MAX_CREDENTIALS)
+            .map(|v| clean_name(v, MAX_NAME))
+            .collect()
+    }
+
+    fn from_detail(d: &Value) -> Vec<Self> {
+        d.get("credentials")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(MAX_CREDENTIALS)
+            .filter_map(|c| {
+                Some(Self {
+                    name: clean_name(c.get("credential")?.as_str()?, MAX_NAME),
+                    values: c
+                        .get("values")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .take(MAX_CREDENTIALS)
+                        .map(|v| clean_name(v, MAX_NAME))
+                        .collect(),
+                })
+            })
+            .collect()
+    }
 }
 
 /// What a create prompt shows. Cleaned like every other field.
@@ -215,6 +269,8 @@ impl ApprovalFields {
                 path: String::new(),
                 create: Some(CreateFields::from_detail(details.get("create")?)?),
                 rotate: None,
+                card: Vec::new(),
+                card_also_uses: Vec::new(),
                 expires_at: clean_time(text("expires_at")?),
                 link: text("link").and_then(clean_link),
             });
@@ -228,15 +284,29 @@ impl ApprovalFields {
                 path: String::new(),
                 create: None,
                 rotate: Some(RotateFields::from_detail(details.get("rotate")?)?),
+                card: Vec::new(),
+                card_also_uses: Vec::new(),
                 expires_at: clean_time(text("expires_at")?),
                 link: text("link").and_then(clean_link),
             });
         }
+        let card_use = text("kind") == Some("card_use");
+        let (card, card_also_uses) = if card_use {
+            let detail = details.get("card_use")?;
+            (
+                CardUseFields::from_detail(detail),
+                CardUseFields::also_uses(detail),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         Some(Self {
             id: clean_token(text("approval_id")?, 64),
-            kind: "forward",
+            kind: if card_use { "card_use" } else { "forward" },
             create: None,
             rotate: None,
+            card,
+            card_also_uses,
             method: clean_id(
                 &event
                     .http
@@ -782,6 +852,9 @@ fn approval_message(f: &EventFields) -> String {
     if let Some(r) = &a.rotate {
         return rotate_message(&who, a, r);
     }
+    if a.kind == "card_use" {
+        return card_message(&who, a);
+    }
     let expires = DateTime::parse_from_rfc3339(&a.expires_at)
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
@@ -793,6 +866,43 @@ fn approval_message(f: &EventFields) -> String {
     };
     format!(
         "{who} wants to use {what} for {} {}{}. {decide} Approval {}, open until {expires}.",
+        a.method, a.target, a.path, a.id
+    )
+}
+
+/// The prompt for a request that uses a payment card: who, which card and
+/// which of its values, and what the request is. It says plainly that this is
+/// a card and that approval covers this one request only. Never a value.
+fn card_message(who: &str, a: &ApprovalFields) -> String {
+    let expires = DateTime::parse_from_rfc3339(&a.expires_at)
+        .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
+        .unwrap_or_else(|_| a.expires_at.clone());
+    let decide = match &a.link {
+        Some(link) => format!("Approve or deny: {link}"),
+        None => {
+            "Open the Approvals page of the Ferrowarden admin UI to approve or deny.".to_string()
+        }
+    };
+    let cards = a
+        .card
+        .iter()
+        .map(|c| format!("{} ({})", c.name, c.values.join(", ")))
+        .collect::<Vec<_>>();
+    let cards = if cards.is_empty() {
+        "a payment card".to_string()
+    } else {
+        list(&cards)
+    };
+    let also = if a.card_also_uses.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The request also uses {}, which this approval covers too.",
+            list(&a.card_also_uses)
+        )
+    };
+    format!(
+        "{who} wants to use the PAYMENT CARD {cards} for {} {}{}.{also} Approving covers this one request only: the next use of the card, even an identical request, asks again. {decide} Approval {}, open until {expires}.",
         a.method, a.target, a.path, a.id
     )
 }

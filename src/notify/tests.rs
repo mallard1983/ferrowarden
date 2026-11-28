@@ -1730,6 +1730,7 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
         kind: crate::approvals::ApprovalKind::Forward,
         create: None,
         rotate: None,
+        card: None,
         key_id: "11111111-1111-1111-1111-111111111111".into(),
         key_name: "monitoring-agent".into(),
         items: vec![
@@ -1738,6 +1739,7 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
                 reasons: Reasons {
                     vault_field: true,
                     key_policy: false,
+                    every_use: false,
                 },
             },
             ApprovalNeed {
@@ -1745,6 +1747,7 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
                 reasons: Reasons {
                     vault_field: false,
                     key_policy: true,
+                    every_use: false,
                 },
             },
         ],
@@ -1996,6 +1999,7 @@ fn create_view() -> crate::approvals::PendingView {
             collection: "Ferrowarden managed".into(),
         }),
         rotate: None,
+        card: None,
         method: String::new(),
         scheme: String::new(),
         host: String::new(),
@@ -2245,4 +2249,86 @@ fn a_committed_or_aborted_rotation_is_an_opt_in_admin_notice_with_no_value() {
     let (mut e, _) = engine_with(settings(&[Category::Admin]));
     let out = e.process(Instant::now(), &by_admin);
     assert!(out[0].message.contains("an operator"), "{}", out[0].message);
+}
+
+// ── Card-use prompts ──────────────────────────────────────────────────────────
+
+fn card_view() -> crate::approvals::PendingView {
+    use crate::approvals::{ApprovalKind, ApprovalNeed, CardDetail, Reasons};
+    let mut v = pending_view("https://shop.example.com/pay?order=QUERYMARK");
+    v.id = "Y2FyZGFwcHJvdmFsMTIzNA".into();
+    v.kind = ApprovalKind::CardUse;
+    v.method = "POST".into();
+    v.host = "shop.example.com".into();
+    v.port = 443;
+    v.items = vec![ApprovalNeed {
+        item: "Visa".into(),
+        reasons: Reasons {
+            every_use: true,
+            ..Reasons::default()
+        },
+    }];
+    v.card = Some(CardDetail {
+        uses: std::collections::BTreeMap::from([(
+            "Visa".to_string(),
+            vec!["code".to_string(), "number".to_string()],
+        )]),
+        others: vec!["ordinary".to_string()],
+    });
+    v
+}
+
+#[test]
+fn a_card_prompt_says_it_is_a_card_and_that_approval_covers_one_request() {
+    let link = "https://fw.example.com/approvals/Y2FyZGFwcHJvdmFsMTIzNA";
+    let n = create_prompt(&card_view(), Some(link));
+    assert_eq!(n.category, Category::Approval);
+    assert_eq!(n.title, "Ferrowarden: approval needed");
+    assert_eq!(n.severity, Severity::High);
+    let m = &n.message;
+    assert!(m.contains("PAYMENT CARD Visa (code, number)"), "{m}");
+    assert!(
+        m.contains("also uses ordinary, which this approval covers too"),
+        "{m}"
+    );
+    assert!(m.contains("POST shop.example.com/pay"), "{m}");
+    assert!(m.contains("this one request only"), "{m}");
+    assert!(m.contains("even an identical request, asks again"), "{m}");
+    assert!(m.contains(&format!("Approve or deny: {link}")), "{m}");
+    assert!(m.contains("Approval Y2FyZGFwcHJvdmFsMTIzNA"), "{m}");
+    assert!(!m.contains("QUERYMARK"), "no query: {m}");
+    assert!(!m.contains("grant"), "no grant is offered: {m}");
+
+    let wire = n.webhook_body();
+    let a = &wire["event"]["approval"];
+    assert_eq!(a["kind"], "card_use");
+    assert_eq!(a["card"][0]["name"], "Visa");
+    assert_eq!(
+        a["card"][0]["values"],
+        serde_json::json!(["code", "number"])
+    );
+    assert_eq!(a["card_also_uses"], serde_json::json!(["ordinary"]));
+    assert_eq!(a["path"], "/pay");
+    assert!(a.get("create").is_none() && a.get("rotate").is_none());
+
+    // Without a link it points at the admin UI.
+    let n = create_prompt(&card_view(), None);
+    assert!(n.message.contains("Approvals page"), "{}", n.message);
+}
+
+#[test]
+fn a_card_prompt_cleans_what_an_agent_chose_and_has_no_value_to_show() {
+    let mut v = card_view();
+    v.card.as_mut().unwrap().uses = std::collections::BTreeMap::from([(
+        "evil\n{{vault:x}}<b>".to_string(),
+        vec!["number".to_string()],
+    )]);
+    v.items[0].item = "evil\n{{vault:x}}<b>".into();
+    v.card.as_mut().unwrap().others = vec!["also\n{{vault:y}}<b>".to_string()];
+    let n = create_prompt(&v, None);
+    let wire = serde_json::to_string(&n.webhook_body()).unwrap();
+    for bad in ["\n", "{{", "<b>"] {
+        assert!(!n.message.contains(bad), "{bad:?} in {}", n.message);
+        assert!(!wire.contains(bad), "{bad:?} in {wire}");
+    }
 }

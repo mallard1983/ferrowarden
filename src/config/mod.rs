@@ -105,6 +105,13 @@ pub struct Config {
     #[serde(default = "default_forward_timeout_secs")]
     pub forward_timeout_secs: u64,
 
+    /// A PEM file of extra CA certificates that forwarded requests trust, in
+    /// addition to the public roots: for targets behind a private CA. Empty
+    /// (the default): the public roots only. Read at startup; a file that
+    /// can't be read or holds no certificate stops the start.
+    #[serde(default)]
+    pub forward_ca_file: String,
+
     /// Comma-separated CIDRs/IPs of reverse proxies in front of ferrowarden.
     /// When a request arrives from one of these, the client IP used for rate
     /// limiting is taken from `X-Forwarded-For`. Leave empty when clients
@@ -785,6 +792,15 @@ pub struct VaultConfig {
     /// because Ferrowarden would hand the password to an agent that the
     /// collection's owner meant to keep from it. `FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS`.
     pub allow_hidden_passwords: bool,
+    /// Let agents use payment **card** items (docs/approvals.md, "Cards:
+    /// every use"). Default `false`: cards are never offered and no card
+    /// value is ever read (the sync counts them under `cards_disabled`).
+    /// Read **at startup only**: nothing at runtime (no API, no UI control)
+    /// can change it, so switching cards on takes a change of the
+    /// configuration and a restart. Switched on, every single use of a card
+    /// still needs a human's approval of that exact request.
+    /// `FERROWARDEN_VAULT__ALLOW_CARDS`.
+    pub allow_cards: bool,
     /// The one collection Ferrowarden may create items in
     /// (`[vault.managed]`, docs/managed-credentials.md).
     pub managed: ManagedConfig,
@@ -803,6 +819,7 @@ impl Default for VaultConfig {
             url: DEFAULT_VAULT_URL.to_string(),
             ca_file: String::new(),
             allow_hidden_passwords: false,
+            allow_cards: false,
             managed: ManagedConfig::default(),
             credentials: VaultCredentials::default(),
         }
@@ -1364,6 +1381,40 @@ impl Config {
     /// check works with the same environment as the server and no more.
     pub fn load_for_healthcheck() -> FerroResult<Self> {
         Self::load_settings()
+    }
+
+    /// What to tell the operator at startup when cards are switched on
+    /// (`vault.allow_cards`): always that they are, and where the approvals
+    /// they need will be seen. Empty when cards are off.
+    pub fn card_warnings(&self) -> Vec<String> {
+        if !self.vault.allow_cards {
+            return Vec::new();
+        }
+        let mut out = vec![
+            "vault.allow_cards = true: payment cards can be used by agents. Every single use of a card needs a human's approval of that exact request; there is no approval window"
+                .to_string(),
+        ];
+        if self.notify.urls().is_empty() {
+            out.push(
+                "vault.allow_cards = true and no notifier is configured: card approvals will only be visible in the admin UI (Approvals) and through the admin API"
+                    .to_string(),
+            );
+        } else if !self.notify.events.is_empty()
+            && crate::notify::CategorySet::from_names(&self.notify.events)
+                .is_ok_and(|set| !set.contains(crate::notify::Category::Approval))
+        {
+            out.push(
+                "vault.allow_cards = true and notify.events leaves out `approval`: card approvals will not be announced by the notifier"
+                    .to_string(),
+            );
+        }
+        if !self.ui.enabled() {
+            out.push(
+                "vault.allow_cards = true and the admin UI is off (ui.bind is empty): card approvals can only be decided with the admin API"
+                    .to_string(),
+            );
+        }
+        out
     }
 
     fn validate(&self) -> FerroResult<()> {

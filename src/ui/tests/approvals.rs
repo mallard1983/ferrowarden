@@ -38,6 +38,7 @@ fn open_approval(h: &Harness, key: &str, items: &[&str], url: &str) -> String {
                 Reasons {
                     vault_field: true,
                     key_policy: items.len() > 1,
+                    every_use: false,
                 },
             )
         })
@@ -1626,4 +1627,217 @@ fn old_value() -> &'static str {
 fn next_value() -> &'static str {
     static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     cached_secret(&CELL)
+}
+
+// ── Card uses ─────────────────────────────────────────────────────────────────
+
+const CARD_URL: &str = "https://shop.example.com/pay?order=QUERYMARK";
+
+/// Open a card-use approval as the gate does, without holding a request.
+fn open_card(h: &Harness, key: &str, name: &str) -> String {
+    let detail = crate::approvals::CardDetail {
+        uses: std::collections::BTreeMap::from([(
+            name.to_string(),
+            vec!["code".to_string(), "number".to_string()],
+        )]),
+        others: vec!["ordinary_login".to_string()],
+    };
+    let origin = Origin::of(&reqwest::Url::parse(CARD_URL).unwrap()).unwrap();
+    let ask = crate::approvals::CardAsk {
+        key_id: &format!("{key}-id"),
+        key_name: key,
+        request_id: "0193abcd-0000-7000-8000-000000000003",
+        fingerprint: &format!("fp-{name}"),
+        origin: &origin,
+        method: "POST",
+        url: CARD_URL,
+        detail: &detail,
+    };
+    let cfg = crate::config::ApprovalConfig {
+        max_pending_per_key: 50,
+        max_requests_per_key_per_hour: 1000,
+        ..Default::default()
+    };
+    match h
+        .app
+        .approvals
+        .check_card_use(&ask, &cfg, chrono::Utc::now())
+        .unwrap()
+    {
+        Check::Wait { view, .. } | Check::Pending { view, .. } => view.id,
+        _ => panic!("not opened"),
+    }
+}
+
+#[tokio::test]
+async fn a_card_use_is_listed_and_shown_with_the_card_and_which_values_never_the_values() {
+    let h = harness(full_opts()).await;
+    let id = open_card(&h, "agent-a", "Visa");
+    let mut b = signed_in(&h).await;
+
+    let r = b.get(&h, "/ui/approvals").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("Waiting for a decision (1)"));
+    assert!(r.body.contains("<code>card_use</code>"));
+    assert!(r.body.contains("Visa") && r.body.contains("Card"));
+    assert!(r.body.contains("https://shop.example.com") && r.body.contains("/pay"));
+    assert!(!r.body.contains("QUERYMARK"), "no query on the list");
+
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_security_headers(&r);
+    for want in [
+        "Use this card for this request?",
+        "payment card",
+        "agent-a",
+        "<code>Visa</code>",
+        "uses: code, number",
+        "<code>POST</code>",
+        "https://shop.example.com",
+        "<code>/pay</code>",
+        "0193abcd-0000-7000-8000-000000000003",
+        "Also uses",
+        "ordinary_login",
+        "There is no approval window for a card",
+        "Approve this one request",
+    ] {
+        assert!(r.body.contains(want), "missing {want:?}");
+    }
+    assert!(!r.body.contains("QUERYMARK"), "no query on the page");
+    // No duration to choose, and no full URL.
+    for absent in [
+        "name=\"preset\"",
+        "name=\"minutes\"",
+        "How long",
+        "Full URL as sent",
+    ] {
+        assert!(!r.body.contains(absent), "unexpected {absent:?}");
+    }
+    assert!(r
+        .body
+        .contains(&format!("action=\"/ui/approvals/{id}/approve\"")));
+    assert!(r
+        .body
+        .contains(&format!("action=\"/ui/approvals/{id}/deny\"")));
+}
+
+#[tokio::test]
+async fn approving_a_card_use_in_the_ui_allows_one_request_and_gives_no_grant() {
+    let h = harness(full_opts()).await;
+    let id = open_card(&h, "agent-a", "Visa");
+    let mut b = signed_in(&h).await;
+    let csrf = detail_csrf(&mut b, &h, &id).await;
+    let r = b
+        .post(
+            &h,
+            &format!("/ui/approvals/{id}/approve"),
+            &[("csrf", &csrf)],
+        )
+        .await;
+    assert_eq!(r.location(), "/ui/approvals?m=approved_card", "{}", r.body);
+    assert_eq!(counts(&h), (0, 0), "no open approval and no grant");
+    let r = b.get(&h, "/ui/approvals?m=approved_card").await;
+    assert!(r.body.contains("covers that one request only"));
+    assert!(r.body.contains("Live grants (0)"));
+    // Waiting for its one request, which uses it up.
+    assert!(h
+        .app
+        .approvals
+        .consume_create("agent-a-id", "fp-Visa", chrono::Utc::now()));
+    assert!(!h
+        .app
+        .approvals
+        .consume_create("agent-a-id", "fp-Visa", chrono::Utc::now()));
+
+    let granted = h.events_of("approval_granted");
+    assert_eq!(granted.len(), 1);
+    let d = &granted[0]["ferrowarden"]["details"];
+    assert_eq!(d["kind"], "card_use");
+    assert_eq!(d["via"], "ui");
+    assert_eq!(d["approver"], EMAIL);
+    assert!(d.get("grant_id").is_none() && d.get("minutes").is_none());
+}
+
+#[tokio::test]
+async fn a_card_use_takes_no_duration_and_can_be_denied() {
+    let h = harness(full_opts()).await;
+    let id = open_card(&h, "agent-a", "Visa");
+    let mut b = signed_in(&h).await;
+    let csrf = detail_csrf(&mut b, &h, &id).await;
+    for field in [("minutes", "30"), ("preset", "15")] {
+        let r = b
+            .post(
+                &h,
+                &format!("/ui/approvals/{id}/approve"),
+                &[("csrf", &csrf), field],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert!(r.body.contains("has no duration"));
+        assert!(r.body.contains("that one request"));
+        assert_eq!(counts(&h).0, 1, "still open");
+    }
+    let r = b
+        .post(&h, &format!("/ui/approvals/{id}/deny"), &[("csrf", &csrf)])
+        .await;
+    assert_eq!(r.location(), "/ui/approvals?m=denied", "{}", r.body);
+    assert_eq!(counts(&h), (0, 0));
+    assert!(!h
+        .app
+        .approvals
+        .consume_create("agent-a-id", "fp-Visa", chrono::Utc::now()));
+    let denied = h.events_of("approval_denied");
+    assert_eq!(denied[0]["ferrowarden"]["details"]["kind"], "card_use");
+}
+
+#[tokio::test]
+async fn deciding_a_card_use_needs_a_sign_in_and_the_session_token() {
+    let h = harness(full_opts()).await;
+    let id = open_card(&h, "agent-a", "Visa");
+    let mut anon = Browser::new();
+    let r = anon.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert_eq!(r.location(), "/ui/login");
+    let mut b = signed_in(&h).await;
+    let r = b
+        .post(
+            &h,
+            &format!("/ui/approvals/{id}/approve"),
+            &[("csrf", "not-the-token")],
+        )
+        .await;
+    assert_ne!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(counts(&h).0, 1, "still open");
+}
+
+#[tokio::test]
+async fn a_hostile_card_name_is_escaped_on_the_pages() {
+    let h = harness(full_opts()).await;
+    let id = open_card(&h, "agent-a", "<script>alert(1)</script>");
+    let mut b = signed_in(&h).await;
+    for path in ["/ui/approvals".to_string(), format!("/ui/approvals/{id}")] {
+        let r = b.get(&h, &path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        assert!(!r.body.contains("<script>alert"), "{path}");
+        assert!(r.body.contains("&#60;script&#62;") || r.body.contains("&lt;script&gt;"));
+    }
+}
+
+#[tokio::test]
+async fn the_status_page_says_whether_cards_are_on() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, "/ui/").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("Payment cards"));
+    assert!(r.body.contains("Off (the default)"));
+    assert!(!r.body.contains("Every single use needs a human"));
+
+    let mut on = full_opts();
+    on.cards = true;
+    let h = harness(on).await;
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, "/ui/").await;
+    assert!(r.body.contains("Payment cards"));
+    assert!(r.body.contains("Every single use needs a human"));
+    assert!(!r.body.contains("Off (the default)"));
 }

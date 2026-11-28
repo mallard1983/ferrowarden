@@ -136,6 +136,10 @@ pub struct NativeVault {
     /// `vault.allow_hidden_passwords`: keep items whose collection hides
     /// passwords from this account (refused by default).
     allow_hidden_passwords: bool,
+    /// `vault.allow_cards`: read card items. Fixed at construction (startup):
+    /// nothing changes it afterwards. Off, a card is counted and left out and
+    /// none of its values is ever decrypted.
+    allow_cards: bool,
     /// `vault.managed.collection`: the one collection Ferrowarden may create
     /// items in (`None`: creating is off).
     managed_setting: Option<String>,
@@ -172,6 +176,7 @@ impl NativeVault {
             client_secret: secret.clone(),
             full_sync_every,
             allow_hidden_passwords: config.vault.allow_hidden_passwords,
+            allow_cards: config.vault.allow_cards,
             managed_setting: config.vault.managed.setting().map(str::to_string),
             gate: Mutex::new(()),
             session: Mutex::new(None),
@@ -438,12 +443,20 @@ fn build_all(
     keys: &Keys<'_>,
     ciphers: Vec<RawCipher>,
     allow_hidden_passwords: bool,
+    allow_cards: bool,
 ) -> (HashMap<String, RawCipher>, CredentialMap, ExclusionReport) {
     let mut kept = HashMap::new();
     let mut meta = CredentialMap::new();
     let mut report = ExclusionReport::default();
     for c in ciphers {
         if c.deleted_date.is_some() || c.archived_date.is_some() || !cipher::is_supported_kind(&c) {
+            continue;
+        }
+        // A card is left out unless the operator switched cards on at
+        // startup. Nothing but the item's type has been looked at: not its
+        // name, not a value.
+        if cipher::is_card(&c) && !allow_cards {
+            report.add(cipher::reason::CARDS_DISABLED, &c.id);
             continue;
         }
         // The owner of the collection chose to hide passwords from this
@@ -599,7 +612,12 @@ impl Vault for NativeVault {
             );
         }
         let ring = KeyRing { user, rsa, org };
-        let (kept, meta, report) = build_all(&ring.view(), ciphers, self.allow_hidden_passwords);
+        let (kept, meta, report) = build_all(
+            &ring.view(),
+            ciphers,
+            self.allow_hidden_passwords,
+            self.allow_cards,
+        );
         let managed = managed_state(
             self.managed_setting.as_deref(),
             &collections,
@@ -681,7 +699,12 @@ impl Vault for NativeVault {
                 user: &u.ring.user,
                 org: &org,
             };
-            let (kept, meta, report) = build_all(&keys, ciphers, self.allow_hidden_passwords);
+            let (kept, meta, report) = build_all(
+                &keys,
+                ciphers,
+                self.allow_hidden_passwords,
+                self.allow_cards,
+            );
             let managed = managed_state(self.managed_setting.as_deref(), &collections, &org, &kept);
             (org, org_failed, kept, meta, report, managed)
         };
@@ -729,6 +752,11 @@ impl Vault for NativeVault {
         id: &str,
         label: &str,
     ) -> FerroResult<Zeroizing<String>> {
+        // Belt and braces: with cards off no card is ever kept, and a card
+        // value is not read even if one were.
+        if matches!(value, Builtin::Card(_)) && !self.allow_cards {
+            return Err(FerroError::CredentialNotFound(label.to_string()));
+        }
         let guard = self.state.read().await;
         let State::Unlocked(u) = &*guard else {
             return Err(FerroError::VaultLocked);

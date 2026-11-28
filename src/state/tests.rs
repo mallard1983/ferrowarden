@@ -18,6 +18,7 @@ fn test_config() -> Config {
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 30,
+        forward_ca_file: String::new(),
         trusted_proxies: String::new(),
         api_prefix: String::new(),
         agent_rate_limit_per_minute: 120,
@@ -140,4 +141,38 @@ async fn authenticate_rejects_wrong_token() {
         .insert(hash_token("correct_token"), key);
 
     assert!(state.authenticate("wrong_token").await.is_none());
+}
+
+#[test]
+fn forward_ca_file_is_read_at_start_and_a_bad_one_stops_it() {
+    // Not set: the public roots only.
+    assert!(forward_roots(&test_config()).unwrap().is_empty());
+
+    let dir = std::env::temp_dir().join(format!("ferrowarden-ca-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let with = |path: &std::path::Path| {
+        let mut c = test_config();
+        c.forward_ca_file = path.to_string_lossy().into_owned();
+        forward_roots(&c)
+    };
+
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let good = dir.join("ca.crt");
+    std::fs::write(&good, params.self_signed(&key).unwrap().pem()).unwrap();
+    assert_eq!(with(&good).unwrap().len(), 1);
+
+    let empty = dir.join("empty.pem");
+    std::fs::write(&empty, "").unwrap();
+    let missing = dir.join("missing.pem");
+    for (path, why) in [
+        (&empty, "contains no certificate"),
+        (&missing, "cannot read forward_ca_file"),
+    ] {
+        match with(path) {
+            Err(FerroError::Config(m)) => assert!(m.contains(why), "{m}"),
+            other => panic!("{path:?}: {other:?}"),
+        }
+    }
 }

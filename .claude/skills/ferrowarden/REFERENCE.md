@@ -41,7 +41,7 @@ Substitutes placeholders, forwards the request, and returns the scrubbed respons
 | `headers` | object | Response headers from the target (hop-by-hop stripped) |
 | `body` | string | Target response body; substituted values and credential patterns replaced with `[REDACTED]` |
 | `body_encoding` | string | `"utf8"`, or `"base64"` when the response was binary |
-| `captures` | array | Only when the request had `capture`: `[{ "as", "status", "expires_at" }]` per entry. `status`: `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired`, `limit_reached`. `expires_at` only for `captured`. Never a value |
+| `captures` | array | Only when the request had `capture`: `[{ "as", "status", "expires_at" }]` per entry. `status`: `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired`, `limit_reached`, `card_number`. `expires_at` only for `captured`. Never a value |
 
 ---
 
@@ -86,7 +86,7 @@ Ask Ferrowarden to create a credential with a generated password. You get the na
 |---|---|---|
 | 403 `credential_create_out_of_scope` | Your key may not create that name | Tell the user; do not try other names |
 | 403 `credential_create_disabled` | Creating is not configured | Tell the user |
-| 403 `approval_pending` | Not decided yet (`approval_id`) | Ask the user to approve it, then retry the **identical** request |
+| 403 `approval_pending` | Not decided yet (`approval_id`) | Ask the user to approve it, then retry the **identical** request. For a **payment card** this happens on every use: the approval covers that one request only |
 | 403 `approval_denied` | A human refused | Stop; tell the user |
 | 409 `credential_exists` | The name is taken | Choose another name |
 | 429 `approval_limit_reached` | Too many open approvals | Do not retry now |

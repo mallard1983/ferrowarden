@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{FerroError, FerroResult};
 use crate::net::{BlockedTarget, TargetPolicy};
-use crate::proxy::scrub::{scrub_bytes_with, scrub_json_body, scrub_response_with, Secret};
+use crate::proxy::scrub::{cards, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret};
 
 /// A header map whose values are zeroed on drop.
 /// Zeroizing<HashMap<_,_>> is not possible because HashMap doesn't implement
@@ -82,6 +82,9 @@ pub struct ProxyResponse {
 pub struct ForwardLimits {
     pub timeout: Duration,
     pub max_response_bytes: usize,
+    /// Extra CA certificates to trust (`forward_ca_file`), beside the public
+    /// roots.
+    pub roots: Arc<Vec<reqwest::Certificate>>,
 }
 
 /// What the target answered, before anything is removed from it. Held only
@@ -113,7 +116,11 @@ pub async fn send_request(
         .port_or_known_default()
         .ok_or_else(|| FerroError::InvalidTargetUrl("Target URL has no port".to_string()))?;
 
-    let client = Client::builder()
+    let mut builder = Client::builder();
+    for root in limits.roots.iter() {
+        builder = builder.add_root_certificate(root.clone());
+    }
+    let client = builder
         .timeout(limits.timeout)
         // Do not follow redirects — the agent should see the real response,
         // and a redirect must not carry credentials to another host.
@@ -174,7 +181,16 @@ pub async fn send_request(
 /// Turn the target's answer into the response the agent gets: hop-by-hop
 /// headers dropped, and `secrets` removed (every encoding of each, replaced
 /// with the text it carries) from header values, the body and any error.
-pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>]) -> ProxyResponse {
+///
+/// `card` is set when the request used a payment card: the answer is then
+/// also scrubbed of the shapes a card's security code and number come back
+/// in (`proxy::scrub::cards`), which exact-value scrubbing cannot cover.
+/// The body returned in place of a non-text response to a request that used
+/// a payment card.
+pub const CARD_BINARY_WITHHELD: &str =
+    "[WITHHELD: a response that is not text is not returned for a request that used a payment card]";
+
+pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool) -> ProxyResponse {
     // Collect response headers — filter out transfer-encoding and similar
     // hop-by-hop headers that shouldn't be proxied — and scrub every value.
     let resp_headers: HashMap<String, String> = up
@@ -195,15 +211,36 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>]) -> ProxyRe
             )
         })
         .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|v| (name.to_string(), scrub_response_with(v, secrets)))
+            value.to_str().ok().map(|v| {
+                let scrubbed = scrub_response_with(v, secrets);
+                (
+                    name.to_string(),
+                    if card {
+                        cards::scrub_text(&scrubbed)
+                    } else {
+                        scrubbed
+                    },
+                )
+            })
         })
         .collect();
 
     let (body, body_encoding) = match std::str::from_utf8(&up.body) {
-        Ok(text) => (scrub_json_body(text, secrets), "utf8"),
+        Ok(text) => {
+            let scrubbed = scrub_json_body(text, secrets);
+            (
+                if card {
+                    cards::scrub_body(&scrubbed)
+                } else {
+                    scrubbed
+                },
+                "utf8",
+            )
+        }
+        // A body that is not text can't be checked for a security code or a
+        // card number in every encoding it might use: in answer to a request
+        // that used a card, it is withheld.
+        Err(_) if card => (CARD_BINARY_WITHHELD.to_string(), "utf8"),
         Err(_) => (
             STANDARD.encode(scrub_bytes_with(&up.body, secrets)),
             "base64",

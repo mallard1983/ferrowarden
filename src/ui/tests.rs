@@ -233,6 +233,8 @@ struct Opts {
     trusted_proxies: &'static str,
     two_fa: Option<TwoFa>,
     keys_file: bool,
+    /// `vault.allow_cards`.
+    cards: bool,
     /// Notifier settings (started against whatever URLs they name).
     notify: Option<crate::config::NotifyConfig>,
 }
@@ -245,6 +247,7 @@ impl Default for Opts {
             trusted_proxies: "",
             two_fa: None,
             keys_file: false,
+            cards: false,
             notify: None,
         }
     }
@@ -292,6 +295,7 @@ async fn harness(opts: Opts) -> Harness {
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 5,
+        forward_ca_file: String::new(),
         trusted_proxies: opts.trusted_proxies.to_string(),
         api_prefix: String::new(),
         agent_rate_limit_per_minute: 120,
@@ -306,7 +310,10 @@ async fn harness(opts: Opts) -> Harness {
             ..UiConfig::default()
         },
         notify: opts.notify.clone().unwrap_or_default(),
-        vault: crate::config::VaultConfig::default(),
+        vault: crate::config::VaultConfig {
+            allow_cards: opts.cards,
+            ..crate::config::VaultConfig::default()
+        },
         metrics: Default::default(),
         sessions: Default::default(),
         approval: Default::default(),

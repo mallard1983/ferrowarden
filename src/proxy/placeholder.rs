@@ -10,6 +10,16 @@
 //! {{vault:NAME:next}}             the pending new password of a rotation
 //!                                 (only while one is pending)
 //!
+//! Card items only (docs/approvals.md, "Cards: every use"):
+//! {{vault:NAME:number}}           card number
+//! {{vault:NAME:code}}             security code
+//! {{vault:NAME:exp_month}}        expiry month
+//! {{vault:NAME:exp_year}}         expiry year
+//! {{vault:NAME:cardholder}}       cardholder name
+//! {{vault:NAME:brand}}            card brand
+//! (`notes` and `field:FIELD` work on a card as on any item; the bare
+//! `{{vault:NAME}}` password selector does not.)
+//!
 //! NAME / FIELD := plain word [A-Za-z0-9_.-]+
 //!               | 'single-quoted string'   (escapes: \' and \\)
 //! ```
@@ -26,6 +36,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::error::{FerroError, FerroResult};
+use crate::vault::model::CardValue;
 
 const PREFIX: &str = "{{vault:";
 const SESSION_PREFIX: &str = "{{session:";
@@ -45,6 +56,26 @@ pub enum Selector {
     /// The pending new password of a rotation that has started
     /// (docs/managed-credentials.md). An error for an item with none.
     Next,
+    /// One value of a card item.
+    Card(CardValue),
+}
+
+impl Selector {
+    /// How the selector reads in a placeholder after the item name:
+    /// `number`, `notes`, `field:'My field'`. `None` for the password
+    /// selector, which has no text of its own. The text names a value; it
+    /// is never one.
+    pub fn text(&self) -> Option<String> {
+        match self {
+            Selector::Password => None,
+            Selector::Username => Some("username".to_string()),
+            Selector::Totp => Some("totp".to_string()),
+            Selector::Notes => Some("notes".to_string()),
+            Selector::Next => Some("next".to_string()),
+            Selector::Card(v) => Some(v.as_str().to_string()),
+            Selector::Field(f) => Some(format!("field:{}", quote_if_needed(f))),
+        }
+    }
 }
 
 /// One parsed placeholder: an item name plus a selector.
@@ -110,6 +141,7 @@ impl Placeholder {
             Selector::Totp => format!("{item}:totp"),
             Selector::Notes => format!("{item}:notes"),
             Selector::Next => format!("{item}:next"),
+            Selector::Card(v) => format!("{item}:{}", v.as_str()),
             Selector::Field(f) => format!("{item}:field:{}", quote_if_needed(f)),
         }
     }
@@ -216,7 +248,8 @@ impl<'a> Parser<'a> {
     fn word(&mut self) -> String {
         let start = self.pos;
         while let Some(c) = self.peek() {
-            if !c.is_ascii_alphanumeric() {
+            // Letters, digits and `_` (`exp_month`).
+            if !(c.is_ascii_alphanumeric() || c == '_') {
                 break;
             }
             self.pos += 1;
@@ -227,23 +260,28 @@ impl<'a> Parser<'a> {
     fn placeholder(&mut self) -> Result<Placeholder, String> {
         let item = self.name("item name")?;
         let selector = if self.eat(":") {
-            match self.word().as_str() {
-                "password" => Selector::Password,
-                "username" => Selector::Username,
-                "totp" => Selector::Totp,
-                "notes" => Selector::Notes,
-                "next" => Selector::Next,
-                "field" => {
-                    if !self.eat(":") {
-                        return Err("expected ':' and a field name after 'field'".to_string());
+            let word = self.word();
+            if let Some(card) = CardValue::from_word(&word) {
+                Selector::Card(card)
+            } else {
+                match word.as_str() {
+                    "password" => Selector::Password,
+                    "username" => Selector::Username,
+                    "totp" => Selector::Totp,
+                    "notes" => Selector::Notes,
+                    "next" => Selector::Next,
+                    "field" => {
+                        if !self.eat(":") {
+                            return Err("expected ':' and a field name after 'field'".to_string());
+                        }
+                        Selector::Field(self.name("field name")?)
                     }
-                    Selector::Field(self.name("field name")?)
-                }
-                "" => return Err("expected a selector after ':'".to_string()),
-                other => {
-                    return Err(format!(
-                        "unknown selector '{other}' (use password, username, totp, notes, next or field:NAME)"
-                    ))
+                    "" => return Err("expected a selector after ':'".to_string()),
+                    other => {
+                        return Err(format!(
+                            "unknown selector '{other}' (use password, username, totp, notes, next, field:NAME, or for a card number, code, exp_month, exp_year, cardholder or brand)"
+                        ))
+                    }
                 }
             }
         } else {

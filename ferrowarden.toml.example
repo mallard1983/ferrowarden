@@ -41,6 +41,9 @@ bind_addr = "0.0.0.0:3000"
 # ca_file = "/ca-public/ca.crt"           # FERROWARDEN_VAULT__CA_FILE; extra CA (PEM), never the CA key
 #                                         # (replaces ui.vaultwarden_url / ui.vaultwarden_ca_file)
 # allow_hidden_passwords = false          # FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS
+# allow_cards = false                     # FERROWARDEN_VAULT__ALLOW_CARDS: off by default; read at startup only.
+#                                         # On, agents can use bound payment cards, each use with a human's
+#                                         # approval of that exact request (docs/approvals.md)
 #   An organisation collection can be shared with this account as "Hide
 #   passwords" (the server marks its items viewPassword = false). By default
 #   such items are left out (reason hidden_password in the vault_sync event);

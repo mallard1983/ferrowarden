@@ -1377,6 +1377,8 @@ paths:
 
         A `forward` approval takes `{ "minutes": N }` (1 to `approval.max_grant_minutes`). The grant covers the approval's agent key, its credentials and its target origin until it ends. Requests held on the approval proceed at once, and a request retried within the grant passes.
 
+        A `card_use` approval (one request that uses a payment card) is the same: **no body**, no duration, no grant. It allows exactly that one request, as the agent sent it. It is used up by the request it was given for, and the next use of the card, even an identical request, needs a new approval.
+
         A `create` or `rotate` approval takes **no body** (an empty body, or `{}`): it has no duration. It allows exactly one operation, the one it was opened for. The request held on it proceeds at once, or, if none is held any more, the agent's identical retry within `approval.pending_ttl_secs` uses it up. It never becomes a grant. A body with `minutes` is a `400`.
 
         The approver is recorded as `admin_api`. An agent key cannot call this: it is refused like any request without the admin key. An approval that is no longer pending (decided, expired or cleared) is `409` and nothing changes.
@@ -1385,7 +1387,7 @@ paths:
         - adminBearer: []
       requestBody:
         required: false
-        description: "`{ \"minutes\": N }` for a `forward` approval; nothing (or `{}`) for a `create` approval."
+        description: "`{ \"minutes\": N }` for a `forward` approval; nothing (or `{}`) for a `create`, `rotate` or `card_use` approval."
         content:
           application/json:
             schema:
@@ -1800,8 +1802,17 @@ components:
           $ref: "#/components/schemas/CredentialName"
         type:
           type: string
-          enum: [login, secure_note]
-          description: The kind of vault item. Absent when the name is ambiguous.
+          enum: [login, secure_note, card]
+          description: The kind of vault item. Absent when the name is ambiguous. A `card` is only ever listed when the operator switched cards on at startup (`vault.allow_cards`), and only when it is bound to hosts with a `ferrowarden_uris` field.
+        card:
+          type: object
+          description: For a card only. The placeholders of the values the card holds, keyed by `number`, `code`, `exp_month`, `exp_year`, `cardholder` and `brand`. Never a value, not even the last digits. The bare password placeholder is not valid for a card.
+          additionalProperties:
+            type: string
+        approval:
+          type: string
+          enum: [every_use]
+          description: "Present on a card only. `every_use`: a human must approve every single use of the card (the exact request), whatever the key's policy says. There is no approval window."
         placeholder:
           type: string
           description: Placeholder for the item's password.
@@ -1895,7 +1906,7 @@ components:
           type: string
         status:
           type: string
-          enum: [captured, not_found, not_a_string, ambiguous, too_short, too_long, expired, limit_reached]
+          enum: [captured, not_found, not_a_string, ambiguous, too_short, too_long, expired, limit_reached, card_number]
           description: |
             `captured`: stored. `not_found`: nothing at the source. `not_a_string`: the JSON pointer points to something that is not a string, or the body is not JSON. `ambiguous`: more than one header or cookie of that name (or a JSON body that repeats a key). `too_short`: shorter than 4 characters. `too_long`: longer than 16384 bytes. `expired`: already past its own expiry. `limit_reached`: the key already holds the most live sessions the operator allows (`sessions.max_per_key`).
         expires_at:
@@ -2295,10 +2306,10 @@ components:
           $ref: "#/components/schemas/CredentialName"
         reasons:
           type: array
-          description: "`vault_field`: the vault item carries a `ferrowarden_approval` field. `key_policy`: the key's `approval` patterns match the name. Either is enough, and a key's policy can never exempt an item that has the field."
+          description: "`vault_field`: the vault item carries a `ferrowarden_approval` field. `key_policy`: the key's `approval` patterns match the name. `every_use`: the item is a payment card, which needs approval on every single use. Any one is enough, and a key's policy can never exempt an item that has the field or is a card."
           items:
             type: string
-            enum: [vault_field, key_policy]
+            enum: [vault_field, key_policy, every_use]
     PreviewResponse:
       type: object
       required: [key, saved_policy, draft_policy, credentials, gained, lost, approval_required]
@@ -2380,15 +2391,20 @@ components:
       type: object
       required: [id, kind, key, credentials, request_id, created_at, expires_at]
       description: |
-        An approval waiting for a decision. A `forward` approval shows the request as the agent sent it (placeholders, never values), has `method`, `origin` and `url`, and approving it gives a grant. A `create` approval shows what the agent asked to have created, in `create`, has no method, origin or URL, and allows exactly one operation. A `rotate` approval shows which credential's password the agent asked to rotate, in `rotate`, and is the same kind of one-operation approval. There is never a value in any of them: a create's or a rotation's password has not been generated yet.
+        An approval waiting for a decision. A `card_use` approval is for one forward request that uses a payment card: it shows the card, which of its values the request uses (`card_use`), the `method`, the `origin` and the `path` (no query, no full URL), and approving it allows that one request, once; it never gives a grant. A `forward` approval shows the request as the agent sent it (placeholders, never values), has `method`, `origin` and `url`, and approving it gives a grant. A `create` approval shows what the agent asked to have created, in `create`, has no method, origin or URL, and allows exactly one operation. A `rotate` approval shows which credential's password the agent asked to rotate, in `rotate`, and is the same kind of one-operation approval. There is never a value in any of them: a create's or a rotation's password has not been generated yet.
       properties:
         id:
           type: string
           description: "An unguessable id. It is not a capability, so knowing it decides nothing: deciding needs the admin key here, or a signed-in session in the UI."
         kind:
           type: string
-          enum: [forward, create, rotate]
-          description: "`forward`: use credentials that need approval (approving gives a grant for a chosen duration). `create`: create a credential. `rotate`: rotate a credential's password. Approving a `create` or a `rotate` allows that one operation, once, and has no duration."
+          enum: [forward, create, rotate, card_use]
+          description: "`forward`: use credentials that need approval (approving gives a grant for a chosen duration). `create`: create a credential. `rotate`: rotate a credential's password. `card_use`: one request that uses a payment card. Approving a `create`, a `rotate` or a `card_use` allows that one operation, once, and has no duration."
+        card_use:
+          $ref: "#/components/schemas/CardUseApproval"
+        path:
+          type: string
+          description: "For a `card_use`: the path of the target URL, without query or fragment."
         create:
           $ref: "#/components/schemas/CreateApproval"
         rotate:
@@ -2413,7 +2429,7 @@ components:
                 type: array
                 items:
                   type: string
-                  enum: [vault_field, key_policy]
+                  enum: [vault_field, key_policy, every_use]
         method:
           type: string
         origin:
@@ -2431,6 +2447,33 @@ components:
           type: string
           format: date-time
           description: When the approval stops being open if nobody decides. A denial stands for the same length of time.
+    CardUseApproval:
+      type: object
+      required: [credentials, also_uses, covers]
+      description: What a `card_use` approval is for. Names only, never a card value or a digit.
+      properties:
+        credentials:
+          type: array
+          description: The card items the request uses, and which of their values.
+          items:
+            type: object
+            required: [credential, values]
+            properties:
+              credential:
+                $ref: "#/components/schemas/CredentialName"
+              values:
+                type: array
+                description: "`number`, `code`, `exp_month`, `exp_year`, `cardholder`, `brand`, `notes` or `field:NAME`."
+                items:
+                  type: string
+        also_uses:
+          type: array
+          description: Other credentials the request uses. The one approval decides the whole request; they get no approval or grant of their own.
+          items:
+            type: string
+        covers:
+          type: string
+          const: this one request
     CreateApproval:
       type: object
       required: [name, uris, generate, approval_required, collection]
@@ -2521,8 +2564,7 @@ components:
     ApproveRequest:
       type: object
       additionalProperties: false
-      required: [minutes]
-      description: The body of `approveApproval` for a `forward` approval. There is no default length. A `create` or `rotate` approval takes no body (an empty body or `{}`); a `minutes` there is a `400`.
+      description: The body of `approveApproval`. A `forward` approval needs `minutes` (there is no default length; without it the answer is `400`). A `create`, `rotate` or `card_use` approval takes no body, or `{}`; a `minutes` there is a `400`.
       properties:
         minutes:
           type: integer
@@ -2531,14 +2573,14 @@ components:
     ApproveResponse:
       type: object
       required: [status, kind]
-      description: The answer of `approveApproval`. A `forward` approval answers with its grant; a `create` or `rotate` approval has none.
+      description: The answer of `approveApproval`. A `forward` approval answers with its grant; a `create`, `rotate` or `card_use` approval has none.
       properties:
         status:
           type: string
           const: approved
         kind:
           type: string
-          enum: [forward, create, rotate]
+          enum: [forward, create, rotate, card_use]
         grant:
           $ref: "#/components/schemas/ApprovalGrant"
     DecisionResponse:
@@ -2579,7 +2621,7 @@ components:
           description: The id of the revoked key.
     Status:
       type: object
-      required: [locked, vault_backend, credential_count, agent_key_count, managed_collection]
+      required: [locked, vault_backend, credential_count, agent_key_count, managed_collection, cards_enabled]
       description: Operational status.
       properties:
         managed_collection:
@@ -2625,6 +2667,9 @@ components:
           type: integer
           minimum: 0
           description: The number of active agent keys.
+        cards_enabled:
+          type: boolean
+          description: "`vault.allow_cards`, read at startup only. `false` (the default): cards are never offered to agents and no card value is read. `true`: agents can use cards, each use with a human's approval of that exact request."
     NotifyTestResponse:
       type: object
       required: [results]

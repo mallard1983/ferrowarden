@@ -310,6 +310,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `vault.url` | `FERROWARDEN_VAULT__URL` | `https://vaultwarden` — how Ferrowarden reaches Vaultwarden (the vault connection and the admin UI sign-in) |
 | `vault.ca_file` | `FERROWARDEN_VAULT__CA_FILE` | *(empty; the Compose files set `/ca-public/ca.crt`)* — extra CA for `vault.url`, on top of the public roots |
 | `vault.allow_hidden_passwords` | `FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS` | `false` — items whose collection hides passwords from the account ("Hide passwords") are left out; `true` makes them usable by agents (warning at startup). See [native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them) |
+| `vault.allow_cards` | `FERROWARDEN_VAULT__ALLOW_CARDS` | `false` — payment cards are never offered to agents and no card value is read. `true` (an opt-in for people who let agents make purchases, read at startup only, with a warning) offers bound cards; every single use still needs a human's approval of that exact request. See [approvals.md](approvals.md#cards-every-use) |
 | `vault.managed.collection` | `FERROWARDEN_VAULT__MANAGED__COLLECTION` | *(unset: agents cannot create credentials)* — the one organisation collection (an id or a name) Ferrowarden may create credentials in; the account needs "Can edit" on it. With file unlock, Ferrowarden does not start if it is set and not usable. See [managed-credentials.md](managed-credentials.md) |
 | *(env or file only)* | `FERROWARDEN_VAULT_CLIENT_ID` / `_FILE`, `FERROWARDEN_VAULT_CLIENT_SECRET` / `_FILE` | Vaultwarden personal API key, **required** by the native backend (`secrets/bw_client_id` and `secrets/bw_client_secret` in the Compose file) |
 | `unlock_mode` | `FERROWARDEN_UNLOCK_MODE` | *(required)* |
@@ -325,6 +326,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `refresh_interval_secs` | `FERROWARDEN_REFRESH_INTERVAL_SECS` | `300` — sync/refresh interval; `0` disables |
 | `max_response_bytes` | `FERROWARDEN_MAX_RESPONSE_BYTES` | `10485760` (10 MiB) |
 | `forward_timeout_secs` | `FERROWARDEN_FORWARD_TIMEOUT_SECS` | `30` |
+| `forward_ca_file` | `FERROWARDEN_FORWARD_CA_FILE` | *(empty: public roots only)* — a PEM file of extra CA certificates that forwarded requests trust, for targets behind a private CA. Read at startup; an unreadable file or one with no certificate stops the start. TLS verification is never switched off |
 | `api_prefix` | `FERROWARDEN_API_PREFIX` | *(empty)* — path prefix for all API routes except `/health`, e.g. `/k7f3q9` |
 | `agent_rate_limit_per_minute` | `FERROWARDEN_AGENT_RATE_LIMIT_PER_MINUTE` | `120` — sustained agent requests per minute per client IP |
 | `agent_rate_limit_burst` | `FERROWARDEN_AGENT_RATE_LIMIT_BURST` | `20` — back-to-back agent requests allowed before the rate applies |

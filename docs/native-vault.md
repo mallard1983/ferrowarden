@@ -30,6 +30,7 @@ FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret
 - `vault.backend` accepts `native` only. `vault.backend = "bw-serve"` (or `FERROWARDEN_VAULT__BACKEND=bw-serve`) is a **startup error**, never a silent fallback. A leftover `bw_serve_url` (or `FERROWARDEN_BW_SERVE_URL`) is ignored, with a warning at startup.
 - `vault.url` and `vault.ca_file` are *the* setting for how Ferrowarden reaches Vaultwarden. They replace `ui.vaultwarden_url` and `ui.vaultwarden_ca_file`, which still work as deprecated aliases (a warning is logged; if both are set and differ, `vault.*` wins). `vault.url` must be `https://` (plain `http://` only for loopback hosts, for tests). Certificate verification is never switched off.
 - `vault.allow_hidden_passwords` (`FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS`, default `false`): see [Hidden passwords](#hidden-passwords-collections-that-hide-them).
+- `vault.allow_cards` (`FERROWARDEN_VAULT__ALLOW_CARDS`, default `false`, read at startup only): see [Card items](#card-items).
 - `vault.managed.collection` (`FERROWARDEN_VAULT__MANAGED__COLLECTION`, default unset): the one collection Ferrowarden may create items in, by id or by name. Unset, Ferrowarden never writes. See [The write path](#the-write-path-and-the-managed-collection).
 - The startup event, `GET /v1/admin/status`, the `ferrowarden_build_info` metric and the admin UI's status page report the backend as `vault_backend`. The value is always `native` now; the field stays so that dashboards and SIEM rules keep working.
 - In file unlock mode one process holds both the API key and the master password. Manual unlock is the hardened option: see [security.md](security.md#native-backend-one-process-holds-both-secrets).
@@ -146,6 +147,8 @@ An item is **left out** of the credential map, with a counted reason, if anythin
 | `item_key_undecryptable` | The item's own key could not be unwrapped |
 | `invalid_utf8` | Decrypted text that is not UTF-8 |
 | `hidden_password` | The item's collection hides passwords from this account and `vault.allow_hidden_passwords` is off ([below](#hidden-passwords-collections-that-hide-them)) |
+| `cards_disabled` | The item is a card and `vault.allow_cards` is off (the default). Nothing of it was read but its type ([below](#card-items)) |
+| `card_unbound` | The item is a card with no `ferrowarden_uris` field: it has no URIs of its own, so nothing says where it may be sent |
 | `decrypt_failure`, `missing_name`, `malformed_item` | Padding failure, no name, an unreadable structure |
 
 One `vault_sync` event per sync carries the counts by reason and up to 20 item **ids** (random UUIDs: never names or values). A user key whose MAC fails is not an item problem: it is an unlock failure (`vault_unlock` with reason `unlock_failed`), because it means the wrong password or an altered key.
@@ -156,6 +159,21 @@ An organisation collection can be shared with a member as **"Hide passwords"**: 
 
 - An item with `viewPassword: false` is **left out** (reason `hidden_password` in the `vault_sync` event, with the count and the item ids, never a name or a value; also counted in `ferrowarden_vault_excluded_items`). It is not listed by `/v1/credentials`, the MCP server or the policy preview, and a placeholder naming it fails like an unknown item. Only an explicit `false` counts: an item without the field (an older server) is not affected.
 - **`vault.allow_hidden_passwords = true`** (`FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS`, default `false`) is the opt-in for operators who want the account's agents to use such items anyway. Ferrowarden logs a warning at startup, and the `startup` event records `vault_allow_hidden_passwords`.
+
+## Card items
+
+Cards are off by default. With `vault.allow_cards` off, a card item is counted under `cards_disabled` and left out: its name and values are never decrypted. With it on (startup only: changing it means a restart) a card is read like any other item, one value at a time, and offered **only if it is bound** with a `ferrowarden_uris` field (a card has no URIs of its own; an unbound card is counted under `card_unbound`, and a `login` member that a server might send for a card is not read). A card in a collection that hides passwords follows `vault.allow_hidden_passwords` like any item.
+
+| Placeholder | Value |
+|---|---|
+| `{{vault:NAME:number}}` | card number |
+| `{{vault:NAME:code}}` | security code |
+| `{{vault:NAME:exp_month}}`, `{{vault:NAME:exp_year}}` | expiry |
+| `{{vault:NAME:cardholder}}` | cardholder name |
+| `{{vault:NAME:brand}}` | brand |
+| `{{vault:NAME:notes}}`, `{{vault:NAME:field:X}}` | notes and custom fields, as on any item |
+
+`{{vault:NAME}}` (the password selector) is not valid for a card, and neither are `:username`, `:totp` and `:next`. The listing shows a card with `type: "card"`, its placeholders, its bindings and `approval: "every_use"`, and never a value, not even the last four digits. Every use needs a person's approval of that exact request: [approvals.md](approvals.md#cards-every-use).
 
 ## Supported formats
 
@@ -174,7 +192,8 @@ The type number decides the algorithm; nothing is guessed from the shape of the 
 |---|---|---|
 | Login (1) | yes | username, password, TOTP, notes, custom fields |
 | Secure note (2) | yes | notes, custom fields, bindings through `ferrowarden_uris` |
-| Card (3), identity (4), SSH key (5) | no | parsed enough to know they exist |
+| Card (3) | only with `vault.allow_cards` and a `ferrowarden_uris` binding | number, code, expiry, cardholder, brand, notes, custom fields; [every use needs approval](approvals.md#cards-every-use) |
+| Identity (4), SSH key (5) | no | parsed enough to know they exist |
 | In the trash (`deletedDate`) | no | |
 | Archived (`archivedDate`) | no | |
 | Organisation items, with or without a per-item key | yes | except items whose collection hides passwords from the account (`viewPassword = false`): left out unless `vault.allow_hidden_passwords` is on, see below |

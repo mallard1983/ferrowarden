@@ -17,6 +17,7 @@ fn base_config(mode: UnlockMode) -> Config {
         refresh_interval_secs: 300,
         max_response_bytes: 1024,
         forward_timeout_secs: 30,
+        forward_ca_file: String::new(),
         trusted_proxies: String::new(),
         api_prefix: String::new(),
         agent_rate_limit_per_minute: 120,
@@ -1626,4 +1627,100 @@ fn the_managed_collection_setting_is_bounded() {
     assert!(e.to_string().contains("vault.managed.collection"), "{e}");
     assert!(check("a\u{7}b").is_err());
     assert!(check("a\nb").is_err());
+}
+
+#[test]
+fn cards_are_off_unless_the_operator_switches_them_on_at_startup() {
+    assert!(!VaultConfig::default().allow_cards);
+    assert!(
+        !serde_json::from_str::<VaultConfig>("{}")
+            .unwrap()
+            .allow_cards
+    );
+    let from_file: VaultConfig = serde_json::from_str(r#"{"allow_cards":true}"#).unwrap();
+    assert!(from_file.allow_cards);
+    // Only a real boolean: no word that could be taken for yes.
+    for bad in [r#"{"allow_cards":"yes"}"#, r#"{"allow_cards":1}"#] {
+        assert!(serde_json::from_str::<VaultConfig>(bad).is_err(), "{bad}");
+    }
+
+    let mut env = std::collections::HashMap::new();
+    env.insert("FERROWARDEN_UNLOCK_MODE".to_string(), "manual".to_string());
+    let load = |env: &std::collections::HashMap<String, String>| -> Config {
+        config::Config::builder()
+            .add_source(
+                config::Environment::with_prefix("FERROWARDEN")
+                    .prefix_separator("_")
+                    .separator("__")
+                    .ignore_empty(true)
+                    .source(Some(env.clone())),
+            )
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap()
+    };
+    assert!(!load(&env).vault.allow_cards, "unset: off");
+    env.insert(
+        "FERROWARDEN_VAULT__ALLOW_CARDS".to_string(),
+        "true".to_string(),
+    );
+    assert!(load(&env).vault.allow_cards);
+    env.insert(
+        "FERROWARDEN_VAULT__ALLOW_CARDS".to_string(),
+        "false".to_string(),
+    );
+    assert!(!load(&env).vault.allow_cards);
+}
+
+#[test]
+fn switching_cards_on_warns_off_says_nothing_and_both_are_valid() {
+    let mut cfg = base_config(UnlockMode::Manual);
+    assert!(cfg.validate().is_ok());
+    assert!(cfg.card_warnings().is_empty(), "off: nothing to say");
+
+    cfg.vault.allow_cards = true;
+    assert!(cfg.validate().is_ok(), "on is a valid choice");
+    let warnings = cfg.card_warnings();
+    assert!(
+        warnings[0].contains("Every single use of a card needs a human"),
+        "{warnings:?}"
+    );
+    // No notifier: approvals are only seen in the admin UI.
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("no notifier is configured")
+                && w.contains("only be visible in the admin UI")),
+        "{warnings:?}"
+    );
+
+    // A notifier that announces approvals: no such warning.
+    cfg.notify.webhook_url = "https://hooks.example.com/x".to_string();
+    let warnings = cfg.card_warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("no notifier")),
+        "{warnings:?}"
+    );
+    assert!(
+        !warnings.iter().any(|w| w.contains("leaves out")),
+        "{warnings:?}"
+    );
+    // One that leaves approvals out says so.
+    cfg.notify.events = vec!["blocked".to_string()];
+    assert!(
+        cfg.card_warnings()
+            .iter()
+            .any(|w| w.contains("leaves out `approval`")),
+        "{:?}",
+        cfg.card_warnings()
+    );
+    cfg.notify.events = vec!["approval".to_string()];
+    assert!(!cfg.card_warnings().iter().any(|w| w.contains("leaves out")));
+    // No admin UI: said too.
+    cfg.ui.bind = String::new();
+    assert!(cfg
+        .card_warnings()
+        .iter()
+        .any(|w| w.contains("admin UI is off")));
 }

@@ -50,6 +50,7 @@ fn build_configured(
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 5,
+        forward_ca_file: String::new(),
         trusted_proxies: String::new(),
         api_prefix: prefix.to_string(),
         agent_rate_limit_per_minute: 120,
@@ -1794,13 +1795,14 @@ const T_COOKIE: &str = "tok-cookie-QrStUv5555555555";
 /// `respond(path, headers)` returns and keeps what it was sent.
 struct Upstream {
     addr: std::net::SocketAddr,
+    scheme: &'static str,
     hits: Arc<AtomicUsize>,
     seen: Arc<Mutex<Vec<String>>>,
 }
 
 impl Upstream {
     fn base(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("{}://{}", self.scheme, self.addr)
     }
     fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
@@ -1824,34 +1826,111 @@ fn http(status: u16, headers: &[(&str, &str)], body: &str) -> String {
     out
 }
 
+/// Answer one request on `sock`: read it, count and record it, write
+/// `respond`'s answer.
+async fn answer_one<S>(
+    mut sock: S,
+    hits: &AtomicUsize,
+    seen: &Mutex<Vec<String>>,
+    respond: &(dyn Fn(&str, &HashMap<String, String>) -> String + Send + Sync),
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 16 * 1024];
+    let n = sock.read(&mut buf).await.unwrap_or(0);
+    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+    hits.fetch_add(1, Ordering::SeqCst);
+    seen.lock().unwrap().push(raw.clone());
+    let path = raw.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let headers: HashMap<String, String> = raw
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let _ = sock.write_all(respond(&path, &headers).as_bytes()).await;
+    let _ = sock.shutdown().await;
+}
+
 async fn upstream(
     respond: impl Fn(&str, &HashMap<String, String>) -> String + Send + Sync + 'static,
 ) -> Upstream {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (h, s) = (hits.clone(), seen.clone());
     tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = vec![0u8; 16 * 1024];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
-            h.fetch_add(1, Ordering::SeqCst);
-            s.lock().unwrap().push(raw.clone());
-            let path = raw.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let headers: HashMap<String, String> = raw
-                .lines()
-                .skip(1)
-                .take_while(|l| !l.is_empty())
-                .filter_map(|l| l.split_once(':'))
-                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-                .collect();
-            let _ = sock.write_all(respond(&path, &headers).as_bytes()).await;
+        while let Ok((sock, _)) = listener.accept().await {
+            answer_one(sock, &h, &s, &respond).await;
         }
     });
-    Upstream { addr, hits, seen }
+    Upstream {
+        addr,
+        scheme: "http",
+        hits,
+        seen,
+    }
+}
+
+/// [`upstream`] over TLS, with a certificate for `127.0.0.1` from a CA made
+/// for this test. Returns the upstream and the path of the CA's PEM file,
+/// for `forward_ca_file`.
+async fn upstream_tls(
+    respond: impl Fn(&str, &HashMap<String, String>) -> String + Send + Sync + 'static,
+) -> (Upstream, String) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, &ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("ferrowarden-tls-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_file = dir.join("ca.crt");
+    std::fs::write(&ca_file, ca_cert.pem()).unwrap();
+
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![leaf.der().clone()], key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (h, s) = (hits.clone(), seen.clone());
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            if let Ok(tls) = acceptor.accept(sock).await {
+                answer_one(tls, &h, &s, &respond).await;
+            }
+        }
+    });
+    (
+        Upstream {
+            addr,
+            scheme: "https",
+            hits,
+            seen,
+        },
+        ca_file.to_string_lossy().into_owned(),
+    )
 }
 
 /// A login service that issues the three tokens above and a few other
@@ -2657,5 +2736,6 @@ async fn the_policy_preview_checks_session_syntax_but_not_the_store() {
 }
 
 mod approvals;
+mod cards;
 mod create;
 mod rotate;

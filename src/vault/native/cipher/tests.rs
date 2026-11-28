@@ -26,7 +26,7 @@ fn vault() -> Vault {
 }
 
 fn e(k: &SymKey, s: &str) -> Option<String> {
-    Some(encrypt2(k, [5; 16], s.as_bytes()))
+    Some(encrypt2(k, s.as_bytes()))
 }
 
 fn login(k: &SymKey) -> RawCipher {
@@ -42,6 +42,7 @@ fn login(k: &SymKey) -> RawCipher {
         archived_date: None,
         view_password: None,
         collection_ids: Vec::new(),
+        card: None,
         login: Some(RawLogin {
             username: e(k, "USER"),
             password: e(k, "PASS"),
@@ -184,14 +185,22 @@ fn secure_notes_and_presence_flags() {
 #[test]
 fn unsupported_kinds_are_not_candidates() {
     let v = vault();
-    for t in [0u32, 3, 4, 5, 6, 99, 100_000] {
+    for t in [0u32, 4, 5, 6, 99, 100_000] {
         let c = RawCipher {
             item_type: t,
             ..login(&v.user)
         };
         assert!(!is_supported_kind(&c), "type {t}");
+        assert!(!is_card(&c), "type {t}");
     }
     assert!(is_supported_kind(&login(&v.user)));
+    // A card is recognised; whether it is used is `vault.allow_cards`.
+    let card = RawCipher {
+        item_type: 3,
+        ..login(&v.user)
+    };
+    assert!(is_supported_kind(&card));
+    assert!(is_card(&card));
 }
 
 #[test]
@@ -201,7 +210,7 @@ fn per_item_key_user_and_organisation_paths() {
     let item_key_bytes = [0x33u8; 64];
     let ik = SymKey::from_slice(&item_key_bytes).unwrap();
     let mut c = login(&ik);
-    c.key = Some(encrypt2(&v.user, [9; 16], &item_key_bytes));
+    c.key = Some(encrypt2(&v.user, &item_key_bytes));
     let (name, _) = build_metadata(&v.ring.view(), &c).unwrap();
     assert_eq!(name, "grafana");
     // Value decryption goes through the same key.
@@ -219,7 +228,7 @@ fn per_item_key_user_and_organisation_paths() {
     let oik = SymKey::from_slice(&[0x44u8; 64]).unwrap();
     let mut o2 = login(&oik);
     o2.organization_id = Some("org1".into());
-    o2.key = Some(encrypt2(&v.org, [9; 16], &[0x44u8; 64]));
+    o2.key = Some(encrypt2(&v.org, &[0x44u8; 64]));
     assert!(build_metadata(&v.ring.view(), &o2).is_ok());
     assert_eq!(
         builtin_value(&v.ring.view(), &o2, Builtin::Username, 0, "x")
@@ -264,11 +273,11 @@ fn fail_closed_reasons() {
 
     // Per-item key of the wrong length (32 bytes).
     let mut c = login(&v.user);
-    c.key = Some(encrypt2(&v.user, [9; 16], &[1u8; 32]));
+    c.key = Some(encrypt2(&v.user, &[1u8; 32]));
     assert_eq!(reason_of(&c), "bad_key_length");
     // Per-item key under the wrong wrapping key.
     let mut c = login(&v.user);
-    c.key = Some(encrypt2(&key(99), [9; 16], &[1u8; 64]));
+    c.key = Some(encrypt2(&key(99), &[1u8; 64]));
     assert_eq!(reason_of(&c), reason::ITEM_KEY);
 
     // A bad URI poisons the item, but a bad non-binding URI does not.
@@ -281,7 +290,7 @@ fn fail_closed_reasons() {
 
     // Invalid UTF-8 plaintext in the name.
     let mut c = login(&v.user);
-    c.name = Some(encrypt2(&v.user, [1; 16], &[0xff, 0xfe, 0xfd]));
+    c.name = Some(encrypt2(&v.user, &[0xff, 0xfe, 0xfd]));
     assert_eq!(reason_of(&c), "invalid_utf8");
 
     // No name at all.

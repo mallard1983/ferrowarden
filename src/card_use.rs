@@ -1,0 +1,96 @@
+//! Identifying one forward request that uses a payment card, for the human's
+//! approval of it (docs/approvals.md, "Cards: every use").
+//!
+//! A card is used with the approval of exactly one request. The approval is
+//! kept against a **fingerprint of the request exactly as the agent sent it**:
+//! so that what the human decided on is what is sent, the agent cannot swap in
+//! a different request (another URL, header, body or card) under an approval
+//! it was given for a harmless-looking one, and an approval cannot be reused
+//! for a later request that happens to look the same to a person.
+//!
+//! The fingerprint is a SHA-256 over the agent key's id, the method, the full
+//! URL before substitution, the header names and values before substitution
+//! (sorted by name), the body before substitution, the `capture` entries, and
+//! the card items the request uses with the values it uses. It is computed
+//! from the request as sent, so it holds placeholders, never a card value, and
+//! it is itself never shown: the human sees the key, the card, the method, the
+//! host and the path.
+
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::approvals::CardDetail;
+use crate::error::{FerroError, FerroResult};
+use crate::proxy::forward::ProxyRequest;
+use crate::sessions::CaptureSpec;
+
+/// What a fingerprint is made of, in a fixed order.
+#[derive(Serialize)]
+struct Canonical<'a> {
+    /// Keeps this fingerprint apart from every other kind's.
+    purpose: &'static str,
+    agent: &'a str,
+    method: &'a str,
+    url: &'a str,
+    /// Sorted by name, then value.
+    headers: Vec<(&'a str, &'a str)>,
+    body: Option<&'a Value>,
+    /// `capture` entries in the order sent: where from, as which name, for how
+    /// long.
+    capture: Vec<(&'a str, &'a str, Option<u64>)>,
+    /// Card item -> the values used.
+    cards: Vec<(&'a str, &'a [String])>,
+    /// The other items the request uses.
+    others: &'a [String],
+}
+
+/// The fingerprint of `req` as `agent_id` sent it, using the card items and
+/// values of `cards`. Any change to the key, the method, the URL, a header
+/// (name or value), the body, a capture entry or the cards gives another one.
+/// Fails (the request is then refused) rather than ever returning a
+/// fingerprint that is the same for different requests.
+pub fn fingerprint(
+    agent_id: &str,
+    req: &ProxyRequest,
+    capture: Option<&[CaptureSpec]>,
+    cards: &CardDetail,
+) -> FerroResult<String> {
+    let mut headers: Vec<(&str, &str)> = req
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    headers.sort_unstable();
+    let canonical = Canonical {
+        purpose: "card_use",
+        agent: agent_id,
+        method: &req.method,
+        url: &req.url,
+        headers,
+        body: req.body.as_ref().filter(|b| !b.is_null()),
+        capture: capture
+            .unwrap_or_default()
+            .iter()
+            .map(|c| (c.from.as_str(), c.name.as_str(), c.ttl_secs))
+            .collect(),
+        cards: cards
+            .uses
+            .iter()
+            .map(|(item, values)| (item.as_str(), values.as_slice()))
+            .collect(),
+        others: &cards.others,
+    };
+    let text = serde_json::to_string(&canonical)
+        .map_err(|_| FerroError::Internal("a card request could not be identified".to_string()))?;
+    Ok(Sha256::digest(text.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut out, b| {
+            use std::fmt::Write;
+            let _ = write!(out, "{b:02x}");
+            out
+        }))
+}
+
+#[cfg(test)]
+mod tests;

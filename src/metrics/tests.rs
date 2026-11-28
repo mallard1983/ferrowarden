@@ -164,6 +164,7 @@ fn every_family_is_registered_with_the_right_type() {
         ("ferrowarden_ui_sessions", "gauge"),
         ("ferrowarden_session_captures", "counter"),
         ("ferrowarden_session_uses", "counter"),
+        ("ferrowarden_card_uses", "counter"),
         ("ferrowarden_sessions_active", "gauge"),
         ("ferrowarden_approval_requests", "counter"),
         ("ferrowarden_forward_approval", "counter"),
@@ -1142,4 +1143,74 @@ fn credential_rotations_are_counted_by_stage_and_a_fixed_outcome() {
         ["outcome", "stage"]
     );
     assert!(!text.contains("agent_keycloak_svc"));
+}
+
+// ── Card uses ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn card_uses_are_counted_by_how_they_ended_at_the_card_gate_and_nothing_else() {
+    let m = metrics(false);
+    let text = render(&m);
+    for outcome in ["approved", "denied", "pending", "limit_reached"] {
+        let series = format!("ferrowarden_card_uses_total{{outcome=\"{outcome}\"}}");
+        assert_eq!(value(&text, &series), Some(0.0), "{series}");
+    }
+    assert_eq!(
+        value(
+            &text,
+            "ferrowarden_forward_approval_total{result=\"card_use\"}"
+        ),
+        Some(0.0)
+    );
+
+    let mut c = Consumer::new(m.clone());
+    let card = |approval: &str| {
+        forward_ok("agent-a")
+            .detail("approval", approval)
+            .detail("card_use", true)
+    };
+    for e in [
+        card("card_use"),
+        card("card_use"),
+        card("denied")
+            .outcome(Outcome::Failure)
+            .reason(Reason::ApprovalDenied),
+        card("pending")
+            .outcome(Outcome::Failure)
+            .reason(Reason::ApprovalPending),
+        card("limit_reached")
+            .outcome(Outcome::Failure)
+            .reason(Reason::ApprovalLimitReached),
+        // Not a card request: not a card use.
+        forward_ok("agent-a").detail("approval", "granted_by_grant"),
+        // A flag that is not `true` counts nothing, and neither does an
+        // unknown value.
+        forward_ok("agent-a")
+            .detail("approval", "card_use")
+            .detail("card_use", "yes"),
+        card("something-from-a-request"),
+    ] {
+        c.process(&e);
+    }
+    let text = render(&m);
+    for (series, want) in [
+        ("ferrowarden_card_uses_total{outcome=\"approved\"}", 2.0),
+        ("ferrowarden_card_uses_total{outcome=\"denied\"}", 1.0),
+        ("ferrowarden_card_uses_total{outcome=\"pending\"}", 1.0),
+        (
+            "ferrowarden_card_uses_total{outcome=\"limit_reached\"}",
+            1.0,
+        ),
+        (
+            "ferrowarden_forward_approval_total{result=\"card_use\"}",
+            3.0,
+        ),
+    ] {
+        assert_eq!(value(&text, series), Some(want), "{series}");
+    }
+    assert_eq!(
+        label_names(&text, "ferrowarden_card_uses_total"),
+        ["outcome"]
+    );
+    assert!(!text.contains("something-from-a-request"));
 }

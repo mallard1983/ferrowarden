@@ -32,6 +32,7 @@ fn interpolated_values_are_escaped() {
         events_dropped: 0,
         session_expires: "soon",
         csrf: "tok",
+        cards_enabled: false,
         managed: ManagedView {
             configured: true,
             usable: false,

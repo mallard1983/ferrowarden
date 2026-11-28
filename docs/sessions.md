@@ -133,7 +133,7 @@ This is the same idea as the host binding on vault credentials ([security.md](se
 
 Every session value of the calling key is removed from every response of that key, whether or not the request used it. The exact value, in its raw, JSON-escaped, URL-encoded and four base64 forms, is replaced with `[CAPTURED:name]`. This covers the body, the header values (including `Set-Cookie`) and error bodies. A target that echoes the token back, or an error page that quotes it, does not leak it.
 
-A value that was **found** at a capture source but could not be stored is removed too, as `[REDACTED]`: it was `too_long`, `expired`, or the key was at its `limit_reached`.
+A value that was **found** at a capture source but could not be stored is removed too, as `[REDACTED]`: it was `too_long`, `expired`, a `card_number`, or the key was at its `limit_reached`.
 
 Two cases cannot be hidden:
 
@@ -154,6 +154,7 @@ Scrubbing is exact-value matching, plus a structural pass for JSON bodies that e
 | `too_long` | Longer than 16384 bytes. | no | `[REDACTED]` |
 | `expired` | Already past its own expiry (an expired JWT, `Max-Age=0`). | no | `[REDACTED]` |
 | `limit_reached` | The key holds `sessions.max_per_key` live sessions already. Replacing a name it already has does not count as new. | no | `[REDACTED]` |
+| `card_number` | The value holds a card number. A session is sent later without any card approval, so a card number is never stored as one. | no | `[REDACTED]` |
 
 ## Listing and deleting
 
