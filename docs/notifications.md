@@ -277,7 +277,7 @@ A trailing dot (`gotify.lan.`) names the same host and is refused the same way. 
 
 ```sh
 curl -X POST https://ferrowarden.example.com:3000/v1/admin/notify/test \
-  -H "X-Admin-Key: $(cat secrets/ferrowarden_admin_key)"
+  -H "X-Admin-Key: $(sudo cat secrets/ferrowarden_admin_key)"   # macOS/Windows: drop sudo
 ```
 
 ## Limits

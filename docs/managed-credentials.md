@@ -413,7 +413,7 @@ If the vault is locked, or the sync does not reach Vaultwarden, the check emits 
 
 ```sh
 curl -X POST https://ferrowarden.example.com:3000/v1/admin/reminders/run \
-  -H "X-Admin-Key: $(cat secrets/ferrowarden_admin_key)"
+  -H "X-Admin-Key: $(sudo cat secrets/ferrowarden_admin_key)"   # macOS/Windows: drop sudo
 # {"date":"2026-11-29","gap_days":1,"tracked":4,"due":1,"overdue":1,"pending":0}
 ```
 
