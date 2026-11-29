@@ -616,18 +616,19 @@ Compose prefixes volume names with the project name, which defaults to the direc
 
 ### Backing Up
 
-Stop the stack first so the files are not written mid-copy:
+Stop the stack first so the files are not written mid-copy. The secret files go to a **separate** destination from the volume archives (`/backup-secrets` below stands for other media or an encrypted store), so that one stolen backup never holds both the encrypted vault and the master password:
 
 ```sh
 docker compose down
-sudo mkdir -p /backup/secrets
+sudo mkdir -p /backup /backup-secrets
 
 for vol in vaultwarden-data ferrowarden-keys internal-pki; do
   docker run --rm -v "ferrowarden_${vol}:/data:ro" -v /backup:/backup alpine \
     tar czpf "/backup/${vol}.tar.gz" --numeric-owner -C /data .
 done
 
-sudo cp -a secrets/. /backup/secrets/   # Linux: the files are owned by UID 999
+# Keep this copy apart from /backup (other media, or encrypt it)
+sudo cp -a secrets/. /backup-secrets/   # Linux: the files are owned by UID 999
 docker compose up -d
 ```
 
@@ -644,8 +645,8 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
     tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
 done
 
-# Restore secret files
-sudo cp -a /backup/secrets/. ./secrets/
+# Restore secret files from their separate backup
+sudo cp -a /backup-secrets/. ./secrets/
 sudo chown 999:999 secrets/*   # Linux only: the container runs as UID 999
 sudo chmod 600 secrets/*
 

@@ -128,7 +128,8 @@ docker compose up -d
 # 4. Create an agent key — the token is shown ONCE
 #    (Linux: the key file is owned by UID 999 with mode 600, so read it with sudo;
 #    on macOS/Windows Docker Desktop step 1 did not chown it, so plain cat works.
-#    Reading it into a variable keeps it out of the process list and shell history.)
+#    Reading it into a variable keeps it out of shell history; curl's -H argument
+#    still holds it, so other users on the host could see it in the process list.)
 ADMIN_KEY="$(sudo cat secrets/ferrowarden_admin_key)"   # macOS/Windows: drop sudo
 curl -s -X POST https://localhost:3000/v1/admin/keys --cacert certs/server.crt \
   -H "X-Admin-Key: $ADMIN_KEY" \
