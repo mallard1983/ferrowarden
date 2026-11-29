@@ -139,10 +139,31 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Read a UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`) as Unix seconds.
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// The days in a month of a year (`month` is 1 to 12).
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if is_leap(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 fn read_time(t: &Tlv<'_>) -> Option<i64> {
-    let text = std::str::from_utf8(t.content).ok()?;
-    let (year_digits, rest) = match t.tag {
+    time_to_unix(t.tag, t.content)
+}
+
+/// Read a UTCTime (tag 0x17, `YYMMDDHHMMSSZ`) or GeneralizedTime (tag 0x18,
+/// `YYYYMMDDHHMMSSZ`) as Unix seconds. A date that does not exist (April 31,
+/// February 29 of a year that is not a leap year) is refused, not carried over
+/// into the next month.
+pub fn time_to_unix(tag: u8, content: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(content).ok()?;
+    let (year_digits, rest) = match tag {
         UTC_TIME => (2, text),
         GENERALIZED_TIME => (4, text),
         _ => return None,
@@ -161,7 +182,7 @@ fn read_time(t: &Tlv<'_>) -> Option<i64> {
     let (month, day) = (num(o, 2)?, num(o + 2, 2)?);
     let (hour, minute, second) = (num(o + 4, 2)?, num(o + 6, 2)?, num(o + 8, 2)?);
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || !(1..=days_in_month(year, month)).contains(&day)
         || hour > 23
         || minute > 59
         || second > 60

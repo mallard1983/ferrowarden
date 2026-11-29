@@ -333,7 +333,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     match (crt_present, key_present) {
         (false, false) => {
             say(log, "[certs] Creating internal CA")?;
-            let (cert_pem, key_pem) = create_ca(now)?;
+            let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
             write_ca_pair(&paths.ca_key, &paths.ca_crt, &cert_pem, &key_pem)?;
             new_ca = true;
         }
@@ -362,7 +362,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     let expired = remaining <= 0;
     let mut next_created_now = false;
     if next.is_none() && remaining <= secs_i64(CA_RENEW_WITHIN) {
-        let (cert_pem, key_pem) = create_ca(now)?;
+        let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
         write_ca_pair(&paths.next_key, &paths.next_crt, &cert_pem, &key_pem)?;
         let created = load_ca_with(&paths.next_crt, &paths.next_key, NEXT_CA_RESTART)?;
         if expired {
@@ -400,9 +400,33 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     let switch_due = remaining <= secs_i64(CA_SWITCH_WITHIN) && (expired || !next_created_now);
     if switch_due {
         if let Some(n) = next.take() {
-            switch_ca(&paths, &ca, &n, now_s, log)?;
-            ca = load_ca(&paths.ca_crt, &paths.ca_key)?;
-            renewed = true;
+            if n.parts.not_before > now_s {
+                // A CA that is not valid yet cannot sign anything now.
+                say(
+                    log,
+                    &format!(
+                        "[certs] Not switching yet: the next CA {} is not valid until {} (is the system clock behind?). It stays in the published bundle",
+                        ca_name(&n.parts),
+                        date(n.parts.not_before)
+                    ),
+                )?;
+                next = Some(n);
+            } else if !expired && !is_published(&config.ca_public_dir, &n.der) {
+                // Nobody can trust a CA they were never offered: publish the
+                // bundle (at the end of this run) and switch on a later run.
+                say(
+                    log,
+                    &format!(
+                        "[certs] Not switching yet: the next CA {} was not in the published ca.crt. Publishing the bundle now; the switch happens on a later run, so clients can take the bundle first",
+                        ca_name(&n.parts)
+                    ),
+                )?;
+                next = Some(n);
+            } else {
+                switch_ca(&paths, &ca, &n, now_s, log)?;
+                ca = load_ca(&paths.ca_crt, &paths.ca_key)?;
+                renewed = true;
+            }
         }
     }
 
@@ -556,6 +580,28 @@ fn load_next_ca(paths: &Paths, now_s: i64) -> Result<Option<Ca>> {
             );
         }
     }
+}
+
+/// The names of the CAs a new CA will share a bundle with: the current one (if
+/// it exists) and the previous one (if there is one). Unreadable files are
+/// skipped here; the checks that need them report them.
+fn bundle_ca_names(paths: &Paths) -> Vec<String> {
+    [&paths.ca_crt, &paths.previous_crt]
+        .iter()
+        .filter_map(|p| fs::read(p).ok())
+        .filter_map(|pem| pem_to_der(&pem, "certificate").ok())
+        .filter_map(|der| der::parse_cert(&der).ok())
+        .map(|parts| ca_name(&parts))
+        .collect()
+}
+
+/// Whether the published `ca.crt` already holds `cert`.
+fn is_published(public_dir: &Path, cert: &CertificateDer<'_>) -> bool {
+    fs::read(public_dir.join(CA_CRT)).is_ok_and(|pem| {
+        CertificateDer::pem_slice_iter(&pem)
+            .filter_map(std::result::Result::ok)
+            .any(|c| c.as_ref() == cert.as_ref())
+    })
 }
 
 /// The previous CA's certificate while it has not expired; removed once it has.
@@ -755,13 +801,33 @@ fn random_serial() -> Result<SerialNumber> {
 }
 
 /// Create the CA: returns the certificate PEM and the key PEM (PKCS#8).
+#[cfg(test)]
 fn create_ca(now: SystemTime) -> Result<(String, String)> {
+    create_ca_avoiding(now, &[])
+}
+
+/// The name for a new CA: `ferrowarden-internal-ca-YYYY`, with `-2`, `-3`, ...
+/// appended until it differs from every name in `taken` (the CAs that will
+/// share its bundle: two certificates with one subject confuse path builders).
+fn unique_ca_name(year: i32, taken: &[String]) -> String {
+    let base = format!("{CA_CN_PREFIX}-{year}");
+    let mut name = base.clone();
+    let mut n = 2;
+    while taken.contains(&name) {
+        name = format!("{base}-{n}");
+        n += 1;
+    }
+    name
+}
+
+/// [`create_ca`] with a name that differs from every name in `taken`.
+fn create_ca_avoiding(now: SystemTime, taken: &[String]) -> Result<(String, String)> {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generating the CA key")?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(
         DnType::CommonName,
-        format!("{CA_CN_PREFIX}-{}", offset_time(now)?.year()),
+        unique_ca_name(offset_time(now)?.year(), taken),
     );
     params.distinguished_name = dn;
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
@@ -990,6 +1056,13 @@ fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(St
             "the CA {} expired on {}: refusing to sign a certificate under it",
             ca_name(&ca.parts),
             date(ca.parts.not_after)
+        );
+    }
+    if ca.parts.not_before > unix_secs(now)? {
+        bail!(
+            "the CA {} is not valid until {}: refusing to sign a certificate under it (is the system clock behind?)",
+            ca_name(&ca.parts),
+            date(ca.parts.not_before)
         );
     }
     let key =

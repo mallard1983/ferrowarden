@@ -343,6 +343,20 @@ fn the_ca_key_appears_nowhere_outside_the_pki_directory() {
     }
 }
 
+/// Whether any of `files` holds the key whose base64 body is `body`, whatever
+/// its line breaks: whitespace is removed from both sides before comparing, so
+/// an unchanged copy of a PEM key (with its 64-column lines) is found.
+fn any_file_holds_key<'a>(files: impl IntoIterator<Item = &'a Vec<u8>>, body: &str) -> bool {
+    let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    files.into_iter().any(|f| {
+        String::from_utf8_lossy(f)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .contains(&body)
+    })
+}
+
 /// The base64 lines of a PEM private key.
 fn key_body(pem: &[u8]) -> String {
     String::from_utf8(pem.to_vec())
@@ -729,7 +743,9 @@ fn a_ca_key_that_is_not_the_certificates_key_is_an_error() {
 fn a_certificate_that_is_not_valid_yet_is_reissued() {
     let d = dirs();
     let c = config(&d, LOCAL);
-    // Issued by a clock that was a day ahead.
+    // The CA exists; the certificate was issued by a clock that was a day ahead.
+    run_logged(&c, base()).unwrap();
+    fs::remove_file(d.pki.join("vaultwarden.crt")).unwrap();
     run_logged(&c, base() + days(1)).unwrap();
     let old = read(&d, "vaultwarden.crt");
     let log = run_logged(&c, base()).unwrap();
@@ -1388,7 +1404,8 @@ fn inside_the_renewal_window_a_next_ca_is_made_and_published_beside_the_current_
 fn inside_the_switch_window_the_next_ca_takes_over() {
     let (d, c) = after_prepare();
     let old_ca = der_of(&read(&d, "ca.crt"));
-    let old_key_body = key_body(&read(&d, "ca.key"));
+    let old_key_pem = read(&d, "ca.key");
+    let old_key_body = key_body(&old_key_pem);
     let next_der = next_ca(&d).der;
     let old_leaf = read(&d, "vaultwarden.crt");
 
@@ -1404,9 +1421,11 @@ fn inside_the_switch_window_the_next_ca_takes_over() {
     );
     assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
     assert!(
-        !snapshot(&d)
-            .values()
-            .any(|f| String::from_utf8_lossy(f).contains(&old_key_body)),
+        any_file_holds_key([&old_key_pem], &old_key_body),
+        "the check finds an unchanged copy of the old key"
+    );
+    assert!(
+        !any_file_holds_key(snapshot(&d).values(), &old_key_body),
         "the old CA key is gone from every file"
     );
 
@@ -1480,7 +1499,8 @@ fn an_expired_ca_without_a_next_ca_is_replaced_in_one_run() {
     let c = config(&d, LOCAL);
     run_logged(&c, base()).unwrap();
     let old_ca = read(&d, "ca.crt");
-    let old_key_body = key_body(&read(&d, "ca.key"));
+    let old_key_pem = read(&d, "ca.key");
+    let old_key_body = key_body(&old_key_pem);
     let old_leaf = read(&d, "vaultwarden.crt");
 
     let now = ca_end() + days(30);
@@ -1498,9 +1518,8 @@ fn an_expired_ca_without_a_next_ca_is_replaced_in_one_run() {
         "an expired CA is not kept in the bundle"
     );
     assert_ne!(read(&d, "vaultwarden.crt"), old_leaf);
-    assert!(!snapshot(&d)
-        .values()
-        .any(|f| String::from_utf8_lossy(f).contains(&old_key_body)));
+    assert!(any_file_holds_key([&old_key_pem], &old_key_body));
+    assert!(!any_file_holds_key(snapshot(&d).values(), &old_key_body));
     let bundle = fs::read(d.public.join("ca.crt")).unwrap();
     assert_eq!(pems(&bundle).len(), 1);
     assert!(verifies_with_bundle(
@@ -1989,4 +2008,138 @@ fn the_documented_early_renewal_keeps_the_old_ca_in_the_bundle() {
         "vaultwarden"
     ));
     assert!(verifies_with_bundle(&bundle, &old_leaf, now, "vaultwarden"));
+    // Made in the same year as the old CA, yet never the same name.
+    assert_eq!(ca_name(&ca.parts), "ferrowarden-internal-ca-2027-2");
+    assert_ne!(
+        ca.parts.subject_raw,
+        der::parse_cert(&old_ca).unwrap().subject_raw
+    );
+}
+
+#[test]
+fn a_new_ca_never_shares_a_name_with_a_ca_in_its_bundle() {
+    let taken = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(unique_ca_name(2027, &[]), "ferrowarden-internal-ca-2027");
+    assert_eq!(
+        unique_ca_name(2027, &taken(&["ferrowarden-internal-ca"])),
+        "ferrowarden-internal-ca-2027"
+    );
+    assert_eq!(
+        unique_ca_name(2027, &taken(&["ferrowarden-internal-ca-2027"])),
+        "ferrowarden-internal-ca-2027-2"
+    );
+    assert_eq!(
+        unique_ca_name(
+            2027,
+            &taken(&[
+                "ferrowarden-internal-ca-2027",
+                "ferrowarden-internal-ca-2027-2"
+            ])
+        ),
+        "ferrowarden-internal-ca-2027-3"
+    );
+    // A next CA made in the current CA's own year.
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    run_logged(&c, ca_end() - days(300)).unwrap();
+    let (cur, next) = (current_ca(&d), next_ca(&d));
+    assert_ne!(ca_name(&cur.parts), ca_name(&next.parts));
+    // Even when the clock puts it in the same year as the current CA.
+    let same_year = dirs();
+    let c = config(&same_year, LOCAL);
+    run_logged(&c, base()).unwrap();
+    fs::write(
+        same_year.pki.join("ca-previous.crt"),
+        read(&same_year, "ca.crt"),
+    )
+    .unwrap();
+    fs::remove_file(same_year.pki.join("ca.crt")).unwrap();
+    fs::remove_file(same_year.pki.join("ca.key")).unwrap();
+    run_logged(&c, base()).unwrap();
+    assert_ne!(
+        current_ca(&same_year).parts.subject_raw,
+        der::parse_cert(&der_of(&read(&same_year, "ca-previous.crt")))
+            .unwrap()
+            .subject_raw
+    );
+}
+
+#[test]
+fn a_next_ca_that_was_never_published_is_published_first_and_switched_to_later() {
+    let (d, c) = after_prepare();
+    let old = read(&d, "ca.crt");
+    let next = next_ca(&d).der;
+    // The published file lacks the next CA (a publish that never happened).
+    fs::write(d.public.join("ca.crt"), &old).unwrap();
+    let log = run_logged(&c, before_end(60)).unwrap();
+    assert!(log.contains("Not switching yet"), "{log}");
+    assert_eq!(read(&d, "ca.crt"), old, "no switch this run");
+    assert!(exists(&d, "ca-next.crt") && exists(&d, "ca-next.key"));
+    assert!(!exists(&d, "ca-previous.crt"));
+    let certs = published(&d);
+    assert_eq!(certs.len(), 2);
+    assert_eq!(certs[1].as_ref(), next.as_ref());
+    // The following run switches.
+    let log = run_logged(&c, before_end(59)).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
+    assert_eq!(current_ca(&d).der.as_ref(), next.as_ref());
+}
+
+#[test]
+fn an_expired_ca_is_replaced_even_though_the_next_one_was_never_published() {
+    let (d, c) = after_prepare();
+    fs::write(d.public.join("ca.crt"), read(&d, "ca.crt")).unwrap();
+    let next = next_ca(&d).der;
+    run_logged(&c, ca_end() + days(1)).unwrap();
+    assert_eq!(current_ca(&d).der.as_ref(), next.as_ref());
+}
+
+#[test]
+fn a_next_ca_that_is_not_valid_yet_is_not_switched_to() {
+    let (d, c) = after_prepare();
+    let old = read(&d, "ca.crt");
+    // A next CA that starts 50 days from the switch run.
+    let (crt, key) = create_ca(before_end(10)).unwrap();
+    fs::write(d.pki.join("ca-next.crt"), crt).unwrap();
+    fs::write(d.pki.join("ca-next.key"), key).unwrap();
+    let log = run_logged(&c, before_end(60)).unwrap();
+    assert!(log.contains("is not valid until"), "{log}");
+    assert_eq!(read(&d, "ca.crt"), old);
+    assert!(exists(&d, "ca-next.crt"));
+    assert!(!exists(&d, "ca-previous.crt"));
+}
+
+#[test]
+fn a_certificate_is_never_signed_under_a_ca_that_is_not_valid_yet() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base() + days(10)).unwrap();
+    let ca = current_ca(&d);
+    let err = issue_server_cert(&c, &ca, base()).unwrap_err().to_string();
+    assert!(
+        err.contains("ferrowarden-internal-ca-2027") && err.contains("not valid until"),
+        "{err}"
+    );
+    assert!(issue_server_cert(&c, &ca, base() + days(11)).is_ok());
+}
+
+#[test]
+fn the_der_reader_refuses_dates_that_do_not_exist() {
+    let utc = |s: &str| der::time_to_unix(0x17, s.as_bytes());
+    let gen = |s: &str| der::time_to_unix(0x18, s.as_bytes());
+    assert!(utc("270430120000Z").is_some());
+    assert!(utc("270431120000Z").is_none(), "April 31");
+    assert!(utc("270229120000Z").is_none(), "Feb 29, 2027");
+    assert!(utc("280229120000Z").is_some(), "Feb 29, 2028");
+    assert!(utc("270230120000Z").is_none());
+    assert!(utc("270631120000Z").is_none() && utc("270931120000Z").is_none());
+    assert!(utc("271131120000Z").is_none() && utc("270132120000Z").is_none());
+    assert!(utc("270100120000Z").is_none(), "day 0");
+    assert!(gen("20270431120000Z").is_none());
+    assert!(gen("21000229120000Z").is_none(), "2100 is not a leap year");
+    assert!(gen("20000229120000Z").is_some(), "2000 is");
+    assert!(gen("20280229120000Z").is_some());
+    // A known value: 2027-01-15 00:00:00 UTC.
+    assert_eq!(utc("270115000000Z"), Some(1_799_971_200));
 }

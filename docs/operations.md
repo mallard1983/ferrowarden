@@ -598,7 +598,7 @@ Current Bitwarden clients raise an account's PBKDF2 iterations (e.g. 100,000 →
 
 ### Internal CA renewal
 
-The CA itself lasts 10 years and is renewed by the same `internal-certs` run, in two phases: a next CA is made and published beside the current one when the current one has a year or less left, and it takes over when 90 days or less are left (the rules and the order of the steps are in [tls.md](tls.md#renewing-the-ca)). It needs no action from you except one: **if you imported `ca.crt` anywhere** (a browser, an operating system, the Bitwarden CLI), import the published bundle again once the first phase has run.
+The CA itself lasts 10 years and is renewed by the same `internal-certs` run, in two phases: a next CA is made and published beside the current one when the current one has a year or less left, and it takes over when 90 days or less are left (the rules and the order of the steps are in [tls.md](tls.md#renewing-the-ca)). It needs no action from you except one: **if you imported `ca.crt` anywhere** (a browser, an operating system, the Bitwarden CLI), restart Ferrowarden and import the published bundle again once the first phase has run.
 
 **Check the CA's expiry.** The published file is what Ferrowarden trusts. Its first certificate is the current CA:
 
@@ -615,7 +615,9 @@ With the stack stopped, read the volume instead: `docker run --rm -v ferrowarden
 
 | Line | Meaning |
 |---|---|
-| `The internal CA ... expires on DATE (N days left). Created the next CA (...)` | The prepare phase ran. Import the published bundle wherever you imported `ca.crt`. The switch comes when 90 days are left. |
+| `The internal CA ... expires on DATE (N days left). Created the next CA (...)` | The prepare phase ran. Restart Ferrowarden (`docker compose restart ferrowarden`; it reads the bundle only at start, and `docker compose up -d` does not restart a running container) so it trusts both CAs, and import the published bundle wherever you imported `ca.crt` ([tls.md](tls.md#importing-a-bundle-of-two-cas)). The switch comes when 90 days are left. |
+| `Not switching yet: the next CA ... was not in the published ca.crt` | The bundle was published just now; the switch happens on a later run so clients can take it first. |
+| `Not switching yet: the next CA ... is not valid until ...` | The system clock is behind the next CA's start date. Fix the clock; nothing is switched until the next CA is valid. |
 | `Switching to the next CA ...` | The switch ran: the new CA is `ca.crt`, the Vaultwarden certificate was issued again. Restart both (`docker compose restart vaultwarden ferrowarden`): Vaultwarden loads the new certificate only at start, and Ferrowarden reads the CA bundle only at start, so until it restarts it does not trust the new CA. |
 | `WARNING: the internal CA ... expired on ...` | The stack was not running through the whole window. A new CA was made and used at once; everything that imported the old `ca.crt` must import the new one. |
 | `Finishing an interrupted switch to the next CA` | An earlier run was cut short; this one completed it. |
@@ -624,7 +626,9 @@ With the stack stopped, read the volume instead: `docker run --rm -v ferrowarden
 
 **What Ferrowarden itself shows.** The `startup` event has `vault_ca_certs`, `vault_ca_not_after` and `vault_ca_renewal_due` ([events.md](events.md)). `vault_ca_renewal_due: true` means the newest CA in `vault.ca_file` ends within a year and has not been renewed, so `internal-certs` is not running or the CA is your own. Ferrowarden then logs a warning at startup and the admin UI status page shows an "Internal CA" line. Ferrowarden raises no event when `internal-certs` renews: the CA files are outside its process, and `internal-certs` logs the renewal itself. Restart Ferrowarden after a switch to refresh these values.
 
-**Force a renewal early** (the CA key was exposed, or you want a fresh CA now). This is the switch done by hand, with the old CA kept in the bundle until it expires, and no lead time: clients that imported the old `ca.crt` fail until they import the new bundle, so be ready to import it at once. The Vaultwarden certificate is issued under the new CA. `ferrowarden_internal-pki` is the volume name for Compose project `ferrowarden`; use yours (`docker volume ls`).
+**Force a renewal early.** Two different cases; pick the one that matches why you are doing it. `ferrowarden_internal-pki` is the volume name for Compose project `ferrowarden`; use yours (`docker volume ls`).
+
+*Case 1: a planned renewal (the CA key was not exposed).* This is the switch done by hand, with the old CA kept in the bundle until it expires. There is no lead time: clients that imported the old `ca.crt` fail until they import the new bundle, so be ready to import it at once. The Vaultwarden certificate is issued under the new CA.
 
 ```sh
 docker compose stop vaultwarden ferrowarden
@@ -633,7 +637,25 @@ docker compose up -d        # internal-certs makes the new CA, issues the certif
 docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt   # new CA first, then the old one
 ```
 
-If the old CA key is compromised, also remove it from the bundle (delete `ca-previous.crt` in the same `docker run`), because clients that trust it would trust whoever holds the key; then everything that trusted the old CA stops verifying, which is the point.
+*Case 2: the CA key is, or may be, compromised.* The old CA must not stay in the bundle: anything that still trusts it would trust a certificate made with the stolen key. Delete every CA file instead of keeping the old certificate, and make every client forget the old CA. Save the old bundle first so you know exactly what to remove from clients:
+
+```sh
+docker compose cp ferrowarden:/ca-public/ca.crt ./old-ca.crt        # to identify what to remove from clients
+docker compose stop vaultwarden ferrowarden
+docker run --rm -v ferrowarden_internal-pki:/pki alpine sh -c 'rm -f /pki/ca.crt /pki/ca.key /pki/ca-next.crt /pki/ca-next.key /pki/ca-previous.crt'
+docker compose up -d        # a new CA, a new certificate, and a bundle with the new CA only
+docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt
+```
+
+Then, on every client that imported the old CA (browsers, operating systems, the Bitwarden CLI, other services), **remove the old CA from the trust store** and import `vault-ca.crt`. Check the result: the bundle holds one certificate, the old CA is rejected and the new one accepted (the test stack's published vault is at `127.0.0.1:8443`; use your `VAULTWARDEN_PUBLISH` and port):
+
+```sh
+openssl crl2pkcs7 -nocrl -certfile vault-ca.crt | openssl pkcs7 -print_certs -noout | grep -c subject    # 1
+openssl s_client -connect 127.0.0.1:8443 -servername localhost -verify_hostname localhost -CAfile old-ca.crt -verify_return_error </dev/null    # must fail: unable to get local issuer certificate
+openssl s_client -connect 127.0.0.1:8443 -servername localhost -verify_hostname localhost -CAfile vault-ca.crt -verify_return_error </dev/null  # must succeed: Verification: OK
+```
+
+A certificate signed with the old key still verifies on any machine where the old CA remains trusted, so that removal is not optional.
 
 Common causes:
 - Vaultwarden is not fully started when the login is attempted — check Vaultwarden is healthy

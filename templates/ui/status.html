@@ -30,7 +30,7 @@
 <dd>{% if keys_without_policy > 0 %}<span class="badge bad">{{ keys_without_policy }}</span> These keys are deny-all until a policy is set.{% else %}0{% endif %}</dd>
 {% if let Some(ends) = ca_renewal_due %}
 <dt>Internal CA</dt>
-<dd><span class="badge bad">Ends {{ ends }}</span> The newest CA in <code>vault.ca_file</code> ends within a year and has not been renewed. Check that <code>internal-certs</code> runs (<code>docs/tls.md</code>).</dd>
+<dd><span class="badge bad">Ends {{ ends }}</span> The newest CA in <code>vault.ca_file</code> ends within a year and has not been renewed. If the CA is the generated one, check that <code>internal-certs</code> runs; if it is your own, renew it and update the configured bundle (<code>docs/tls.md</code>).</dd>
 {% endif %}
 <dt>Security events dropped</dt>
 <dd>{{ events_dropped }}</dd>

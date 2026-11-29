@@ -319,7 +319,7 @@ async fn main() -> anyhow::Result<()> {
         .is_some_and(|c| c.renewal_due)
     {
         tracing::warn!(
-            "the newest CA in vault.ca_file ends within a year: the internal CA has not been renewed.              Check that the internal-certs service runs (docs/tls.md), or renew your own CA"
+            "the newest CA in vault.ca_file ends within a year and has not been renewed. If it is the generated CA, check that the internal-certs service runs; if it is your own, renew it and update the configured bundle (docs/tls.md)"
         );
     }
 

@@ -165,13 +165,71 @@ Ferrowarden's own warning (below) is also only checked at its start. What each r
 
 A next CA made inside the 90 days (an install that was not running earlier) is switched to by the following run, so clients get one run to take the bundle. The previous CA stays in the bundle, and `ca-previous.crt` in the volume, until its own end date, so a certificate it signed keeps verifying for clients that trust the bundle; after that both are removed. A certificate is never signed under an expired CA, and the Vaultwarden certificate never outlives the CA that signed it (its end date is the earlier of 825 days and the CA's end).
 
-**What to do when the prepare line appears.** Ferrowarden and the Vaultwarden container take the change by themselves: Ferrowarden reads the published bundle (`vault.ca_file`) and trusts both CAs, and Vaultwarden loads the new certificate when it restarts. Anything **you** imported `ca.crt` into (a browser, an operating system trust store, the Bitwarden CLI or another client of the web vault) trusts only the old CA until you import the published bundle. Do it once, any time before the switch (90 days before the end at the latest):
+**What to do when the prepare line appears.** Two things, in this order:
+
+1. **Restart Ferrowarden**, so it trusts both CAs. It reads the published bundle (`vault.ca_file`) only when it starts, so it keeps trusting the old CA alone until then. Once it has restarted with the bundle, a later restart of Vaultwarden alone (which loads the new certificate after the switch) cannot break it. `docker compose up -d` does not restart containers that are already running, so use:
+
+   ```sh
+   docker compose run --rm internal-certs      # if the prepare line has not appeared yet
+   docker compose restart ferrowarden
+   ```
+
+2. **Re-import the bundle wherever you imported `ca.crt`** (a browser, an operating system trust store, the Bitwarden CLI or another client of the web vault). Those clients trust only the old CA until you import the published bundle. Do it any time before the switch (90 days before the end at the latest):
+
+   ```sh
+   docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt   # the published bundle: both CAs
+   ```
+
+   then import it as in [Importing a bundle](#importing-a-bundle-of-two-cas) below: most platforms need the file split into one certificate per file.
+
+**After the switch line appears**, restart both containers: Vaultwarden loads the new certificate only when it starts, and Ferrowarden reads the bundle only when it starts (and refreshes its `vault_ca_*` startup details):
 
 ```sh
-docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt   # the published bundle: both CAs
+docker compose restart vaultwarden ferrowarden
 ```
 
-then import `vault-ca.crt` as in [Step 4: Trust the CA on Each Connecting Machine](#step-4-trust-the-ca-on-each-connecting-machine) (an import of a file with two certificates adds both; remove the old entry afterwards if you like). After the switch the new Vaultwarden certificate is signed by the new CA, which you already trust. A client that imported the bundle keeps working across the switch and does not need to do anything again. A client that did not import it fails with a certificate error once the switch happens.
+A client that imported the bundle during the overlap keeps working across the switch and does not need to do anything again. A client that did not import it fails with a certificate error once Vaultwarden serves the new certificate.
+
+### Importing a bundle of two CAs
+
+The published `ca.crt` holds several certificates (current and next, or new and previous). Tools differ in what they do with a file that holds more than one, and several silently read only the first, so **split it into one certificate per file** and import each file. On Linux or macOS (this writes `ferrowarden-internal-ca-1.crt`, `-2.crt`, ... into a new empty directory):
+
+```sh
+mkdir vault-ca-split && cd vault-ca-split
+awk '/-----BEGIN CERTIFICATE-----/ { n++ } n > 0 { print > ("ferrowarden-internal-ca-" n ".crt") }' ../vault-ca.crt
+ls
+```
+
+Check the number of files against the number of certificates (`openssl crl2pkcs7 -nocrl -certfile ../vault-ca.crt | openssl pkcs7 -print_certs -noout | grep -c subject`). Then, on each platform:
+
+- **Debian / Ubuntu:** `update-ca-certificates` reads **one certificate per `.crt` file**, so copy the split files; a bundle in one file would add only its first certificate.
+
+  ```sh
+  sudo cp ferrowarden-internal-ca-*.crt /usr/local/share/ca-certificates/
+  sudo update-ca-certificates
+  ```
+
+  To drop the old CA later (after the previous CA has expired): `sudo rm /usr/local/share/ca-certificates/ferrowarden-internal-ca-*.crt`, copy the new split files and run `sudo update-ca-certificates --fresh`.
+- **RHEL / Fedora / CentOS / Rocky and Arch Linux:** `update-ca-trust` and `trust extract-compat` take PEM files with several certificates, but splitting is just as good: copy the split files into the `anchors` directory shown in Step 4 and run the same command.
+- **macOS:** `security add-trusted-cert` takes one certificate per call:
+
+  ```sh
+  for f in ferrowarden-internal-ca-*.crt; do
+    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$f"
+  done
+  ```
+- **Windows (PowerShell, as administrator):** `certutil -addstore` and `Import-Certificate` read the first certificate of a PEM file, so split it and import each part:
+
+  ```powershell
+  $pem = Get-Content -Raw vault-ca.crt
+  $i = 0
+  [regex]::Matches($pem, '-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----') | ForEach-Object {
+    $i++
+    Set-Content -Path "ferrowarden-internal-ca-$i.crt" -Value $_.Value -Encoding ascii
+  }
+  Get-ChildItem ferrowarden-internal-ca-*.crt | ForEach-Object { certutil -addstore -f Root $_.FullName }
+  ```
+- **Browsers:** Chrome, Edge and Safari use the operating system's store, so follow the steps above. Firefox has its own store (Settings, Privacy & Security, View Certificates, Authorities, Import): import each split file, one at a time, and tick "Trust this CA to identify websites". Do not assume that a file with two certificates imported both: open the authority list and check that both are there.
 
 **Crash safety.** The switch is a fixed order of atomic file writes: write `ca-previous.crt`; write the next key over `ca.key` (the commit point: the old key is not needed from there on, because nothing is signed under the old CA again); write the next certificate over `ca.crt`; remove `ca-next.key`, then `ca-next.crt`. Then the Vaultwarden certificate is issued again, with `vaultwarden.sans` as its own commit marker. A run that dies anywhere in this leaves a state the next run finishes, and no CA key that is still needed is ever removed.
 
@@ -328,7 +386,7 @@ The CA cert (`certs/ca.crt`) is not needed by Ferrowarden — only by the machin
 
 ### Step 4: Trust the CA on Each Connecting Machine
 
-Do this on every machine where the agent runs (and any machine you will use to call the admin API).
+Do this on every machine where the agent runs (and any machine you will use to call the admin API). These commands import one certificate, as `certs/ca.crt` is here. The published `ca.crt` of the internal CA can hold two or three: use [Importing a bundle of two CAs](#importing-a-bundle-of-two-cas) for that file.
 
 **Debian / Ubuntu:**
 ```sh
