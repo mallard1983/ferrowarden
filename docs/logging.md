@@ -139,11 +139,18 @@ logging:
     loki-external-labels: "service=ferrowarden,env=prod"
     loki-retries: "3"
     loki-batch-size: "400"
-    # Keep a local fallback in case Loki is unreachable
+    # Send timeout only (not a fallback)
     loki-timeout: "10s"
+    # Keep the same local rotation limits as the json-file block, otherwise the
+    # driver's local copy of the logs grows without bound
+    max-size: "50m"
+    max-file: "10"
+    # Optional: keep the local log files after the container stops
+    # (the driver deletes them by default)
+    keep-file: "true"
 ```
 
-Replace `<loki-host>` with the IP or hostname of your Loki instance. If Loki runs in the same Compose stack, use the Docker service name.
+Replace `<loki-host>` with the IP or hostname of your Loki instance, as reachable **from the Docker host**. The Loki driver runs in the Docker daemon on the host, not inside the Compose network, so a Compose service name such as `http://loki:3100` does not resolve. If Loki runs in the same Compose stack, publish its port on the host loopback (`ports: ["127.0.0.1:3100:3100"]` on the `loki` service) and use `loki-url: "http://127.0.0.1:3100/loki/api/v1/push"`. Alternatively, keep the default `json-file` driver and collect the logs with Grafana Alloy running inside the Compose network (see Option B).
 
 **Useful LogQL queries** (events are JSON lines; Loki's `json` parser flattens `event.dataset` to `event_dataset`):
 

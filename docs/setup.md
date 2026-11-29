@@ -64,7 +64,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
 # Ferrowarden runs as UID 999 inside its container, and Docker mounts the key
 # with its host owner and mode, so give UID 999 ownership.
 sudo chown 999:999 certs/server.key
-chmod 400 certs/server.key
+sudo chmod 400 certs/server.key
 ```
 
 **Windows (PowerShell):**
@@ -210,7 +210,9 @@ If you see `VaultLocked` or connection errors, see [Troubleshooting](operations.
 The admin key (from `secrets/ferrowarden_admin_key`) is for operator use only. Create a separate key for each agent.
 
 ```sh
-ADMIN_KEY="$(cat secrets/ferrowarden_admin_key)"
+# On Linux the file is owned by UID 999 with mode 600 (Step 1), so read it with sudo.
+# On macOS and Windows (Docker Desktop) Step 1 did not chown it: drop `sudo`.
+ADMIN_KEY="$(sudo cat secrets/ferrowarden_admin_key)"
 
 curl -s -X POST https://localhost:3000/v1/admin/keys \
   -H "X-Admin-Key: $ADMIN_KEY" \

@@ -12,5 +12,7 @@
 <localfile>
   <log_format>json</log_format>
   <location>/var/log/ferrowarden/events.jsonl</location>
-  <label key="source">ferrowarden</label>
+  <!-- "@source", not "source": Ferrowarden's own `source` is an object ({"ip": ...}),
+       and a scalar label of the same name would change its type in the index. -->
+  <label key="@source">ferrowarden</label>
 </localfile>

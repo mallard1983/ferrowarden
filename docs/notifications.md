@@ -179,7 +179,7 @@ Ferrowarden sends `POST` to the topic URL with the message as the body and the h
 | Field | Meaning |
 |---|---|
 | `schema_version` | `1`. Fields are not removed or renamed within a version; new ones may be added |
-| `category` | `blocked`, `auth_failure`, `vault`, `admin` or `system` |
+| `category` | `blocked`, `auth_failure`, `vault`, `admin`, `system` or `approval`. `approval` uses the same envelope, with an `approval` member in `event` whose shape depends on `kind` (`forward`, `card_use`, `create` or `rotate`): see [The approval prompt](#the-approval-prompt) |
 | `severity` | `high` or `normal` |
 | `event` | The [allow-listed fields](#what-a-notification-contains). Fields that do not apply are omitted. `count` is how many occurrences the notification stands for (failures in the window, events dropped) |
 | `suppressed` | Occurrences for the same subject held back by the rate limit since the previous notification (also written into `message`) |
