@@ -172,7 +172,7 @@ When `FERROWARDEN_KEYS_FILE` is configured, agent keys survive container restart
 
 **What is stored:** A JSON array of `{ id, name, token_hash, created_at }` entries. The `token_hash` is the hex-encoded SHA-256 of the plaintext token. The plaintext is gone after the create response — it is not stored anywhere, including memory.
 
-**Atomic writes:** The key file is written via a rename (write to `.tmp`, then `rename`). A crash or power loss during a write should not leave a corrupt key file — the rename is atomic on the OS filesystems Ferrowarden targets. The old file remains until the rename succeeds.
+**Atomic writes:** The key file is written via a rename: a new temporary file with a random name in the same directory (created exclusively, mode 0600, so an existing file or symlink at that name is never opened or truncated), synced, then renamed over the key file; on failure the temporary file is removed. A crash or power loss during a write should not leave a corrupt key file — the rename is atomic on the OS filesystems Ferrowarden targets. The old file remains until the rename succeeds, and the temporary file never shares a name with the key file, whatever the key file is called. **Fail closed:** only a key file that does not exist counts as an empty store (first run). One that exists but cannot be read (permissions, an unreachable directory) stops startup with an error that names it, instead of starting with no agent keys.
 
 **Key revocation** removes the entry from the file. Revoked keys are not reloaded on restart.
 

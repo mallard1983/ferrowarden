@@ -654,6 +654,25 @@ fn a_rate_limited_lock_still_leads_to_a_recovery_notice() {
 }
 
 #[test]
+fn the_recovery_notice_is_not_held_back_by_the_hourly_cap() {
+    let (mut e, _) = engine_with(Settings {
+        max_per_hour: 1,
+        ..settings(&Category::DEFAULT)
+    });
+    let t0 = Instant::now();
+    // The lock notice uses the only slot of the hour.
+    let lock = e.process(at(t0, 0), &vault(Action::VaultLock, Outcome::Success));
+    assert_eq!(lock.len(), 1);
+    // The recovery still goes out, and only once.
+    let rec = e.process(at(t0, 2), &vault(Action::VaultUnlock, Outcome::Success));
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].title, "Ferrowarden: vault unlocked");
+    assert!(e
+        .process(at(t0, 3), &vault(Action::VaultUnlock, Outcome::Success))
+        .is_empty());
+}
+
+#[test]
 fn system_notices_for_dropped_events_and_notifications() {
     let (mut e, _) = engine();
     let t0 = Instant::now();
@@ -1464,6 +1483,59 @@ async fn server_errors_are_retried_twice_then_given_up() {
     let hook = senders.iter().find(|s| s.name() == "webhook").unwrap();
     assert_eq!(hook.deliver(&Notification::test(), true).await, Ok(200));
     assert_eq!(r.requests().len(), 2);
+}
+
+/// The approval prompt the engine renders for an approval that expires at
+/// `expires_at` (RFC 3339).
+fn prompt_expiring(expires_at: &str) -> Notification {
+    let (mut e, _) = engine();
+    let mut out = e.process(
+        Instant::now(),
+        &approval_requested().detail("expires_at", expires_at),
+    );
+    assert_eq!(out.len(), 1);
+    out.remove(0)
+}
+
+#[tokio::test]
+async fn an_expired_approval_prompt_is_not_sent() {
+    let r = receiver(vec![], Duration::ZERO).await;
+    let senders = senders::build(&config_for(&r.url), &fast()).unwrap();
+    let hook = senders.iter().find(|s| s.name() == "webhook").unwrap();
+
+    let stale = prompt_expiring("2020-01-01T00:00:00Z");
+    assert_eq!(hook.deliver(&stale, true).await, Err(SendError::Expired));
+    assert!(r.requests().is_empty(), "nothing went out");
+
+    // The same prompt with a deadline ahead is sent.
+    let later = (chrono::Utc::now() + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let live = prompt_expiring(&later);
+    assert_eq!(hook.deliver(&live, true).await, Ok(200));
+    assert_eq!(r.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_prompt_that_expires_while_queued_is_skipped_not_counted_as_sent() {
+    let r = receiver(vec![], Duration::ZERO).await;
+    let senders = senders::build(&config_for(&r.url), &fast()).unwrap();
+    let hook = senders
+        .iter()
+        .find(|s| s.name() == "webhook")
+        .unwrap()
+        .clone();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let worker = tokio::spawn(senders::run_worker(hook.clone(), rx));
+    tx.send(Arc::new(prompt_expiring("2020-01-01T00:00:00Z")))
+        .await
+        .unwrap();
+    drop(tx);
+    worker.await.unwrap();
+    assert!(r.requests().is_empty());
+    let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(count(&hook.skipped), 1);
+    assert_eq!(count(&hook.sent), 0);
+    assert_eq!(count(&hook.failed), 0);
 }
 
 #[tokio::test]

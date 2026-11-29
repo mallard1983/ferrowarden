@@ -134,7 +134,12 @@ impl FerroClient {
             .timeout(config.timeout)
             .connect_timeout(Duration::from_secs(10).min(config.timeout))
             // A redirect would carry the key header to wherever it points.
-            .redirect(redirect::Policy::none());
+            .redirect(redirect::Policy::none())
+            // HTTP_PROXY / HTTPS_PROXY / ALL_PROXY from the environment must
+            // not apply: a proxy would receive the agent key (in cleartext
+            // for an http:// loopback URL). Ferrowarden is always reached
+            // directly.
+            .no_proxy();
         for cert in &config.extra_roots {
             builder = builder.add_root_certificate(cert.clone());
         }

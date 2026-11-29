@@ -523,11 +523,23 @@ async fn serve(
         None => {
             let listener = tokio::net::TcpListener::bind(addr).await?;
             tracing::info!("{name} on http://{} (plaintext)", addr);
-            axum::serve(listener, make_service)
-                .with_graceful_shutdown(async move {
-                    let _ = stop.wait_for(|stopped| *stopped).await;
-                })
-                .await?;
+            let mut deadline_stop = stop.clone();
+            let server = axum::serve(listener, make_service).with_graceful_shutdown(async move {
+                let _ = stop.wait_for(|stopped| *stopped).await;
+            });
+            // Graceful shutdown waits for every open connection; bound it with
+            // the same deadline the TLS branch has, so a stuck request cannot
+            // keep the process (and the final event flush) hanging.
+            let deadline = async move {
+                let _ = deadline_stop.wait_for(|stopped| *stopped).await;
+                tokio::time::sleep(SHUTDOWN_GRACE).await;
+            };
+            tokio::select! {
+                result = server => result?,
+                () = deadline => {
+                    tracing::warn!("{name}: open connections cut after the shutdown grace period");
+                }
+            }
         }
     }
     Ok(())

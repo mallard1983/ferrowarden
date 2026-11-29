@@ -128,11 +128,14 @@ Every file is written to a temporary file in the same directory, synced and rena
 **Renewal rules.** The CA is created once and reused. That includes a CA made by an earlier release with openssl: an existing install keeps its CA, so Ferrowarden and anything you imported `ca.crt` into keep trusting it, and a certificate issued now under that CA verifies against it. The server certificate is issued again when:
 
 - `vaultwarden.crt` or `vaultwarden.key` is missing;
-- it would not verify against the current `ca.crt` 30 days from now: it is expiring, expired, or was signed by another CA (checked with rustls-webpki, for server authentication and for every configured name);
+- it is not valid now (for example its start date is in the future because the clock was ahead when it was issued), or would not verify against the current `ca.crt` 30 days from now: it is expiring, expired, or was signed by another CA (checked with rustls-webpki, for server authentication and for every configured name; a wildcard such as `*.example.test` is checked as an entry the certificate must contain, and needs at least two labels after `*.`: `*.test` is refused, because no client matches it);
+- `vaultwarden.key` is unreadable or is not the key of `vaultwarden.crt`;
 - `vaultwarden.sans` differs from the configured names; or
 - the CA was just created.
 
 Each run says which: `[certs] Internal CA exists`, `[certs] Vaultwarden certificate is valid`, or the reason followed by `[certs] Issuing Vaultwarden certificate for ...`. Vaultwarden loads its certificate at start, so restart it after a renewal (`docker compose restart vaultwarden`).
+
+**A half-written CA.** If only one of `ca.crt` and `ca.key` exists, or `ca.key` is not the key of `ca.crt`, the command stops with an error that says which file is missing or wrong and changes nothing: it never makes a new CA beside an old file you may still need. Restore the missing file from a backup, or start over as below. A new CA is written as a pair: if the second file cannot be written, the first is removed again.
 
 **Regenerating.** Delete `ca.crt` and `ca.key` from the `internal-pki` volume (or remove the volume) and run `docker compose up -d` again: a new CA and certificate are made and the public copy follows. Ferrowarden picks up the new CA on restart. Anyone who imported the old `ca.crt` must import the new one.
 

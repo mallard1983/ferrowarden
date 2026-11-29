@@ -5,7 +5,10 @@
 //! followed, the connection and the whole request time out, and an extra CA
 //! can be trusted. A failed send is retried twice with backoff on network
 //! errors and 5xx answers, never on 4xx, and then counted and logged (at most
-//! once a minute per sender). Tokens are held in `Zeroizing` memory, set as
+//! once a minute per sender). An approval prompt whose approval has expired is
+//! never sent: the deadline is checked before every attempt, so a prompt that
+//! waited in the queue, or through retries, is skipped instead of asking the
+//! operator to decide something already closed. Tokens are held in `Zeroizing` memory, set as
 //! sensitive header values and never logged.
 
 use std::fmt;
@@ -13,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, Url};
@@ -53,6 +57,8 @@ pub enum SendError {
     Connect,
     Status(u16),
     Other,
+    /// The approval this prompt asks about has expired: skipped, not sent.
+    Expired,
 }
 
 impl SendError {
@@ -68,6 +74,7 @@ impl SendError {
     fn retryable(&self) -> bool {
         match self {
             SendError::Status(s) => *s >= 500,
+            SendError::Expired => false,
             _ => true,
         }
     }
@@ -90,6 +97,7 @@ impl fmt::Display for SendError {
             SendError::Connect => write!(f, "could not connect"),
             SendError::Status(s) => write!(f, "the notifier answered HTTP {s}"),
             SendError::Other => write!(f, "the request failed"),
+            SendError::Expired => write!(f, "the approval had expired"),
         }
     }
 }
@@ -121,6 +129,8 @@ pub struct Sender {
     retry_delays: Vec<Duration>,
     pub sent: AtomicU64,
     pub failed: AtomicU64,
+    /// Prompts not sent because their approval had expired.
+    pub skipped: AtomicU64,
     last_warn: Mutex<Option<Instant>>,
 }
 
@@ -188,6 +198,11 @@ impl Sender {
         let delays: &[Duration] = if retries { &self.retry_delays } else { &[] };
         let mut attempt = 0;
         loop {
+            // Checked before every attempt, so also after a wait in the queue
+            // and after a retry delay.
+            if expired(n, Utc::now()) {
+                return Err(SendError::Expired);
+            }
             let error = match self.build_request(n).send().await {
                 Ok(resp) if resp.status().is_success() => return Ok(resp.status().as_u16()),
                 Ok(resp) => SendError::Status(resp.status().as_u16()),
@@ -209,6 +224,13 @@ impl Sender {
             Ok(_) => {
                 self.sent.fetch_add(1, Ordering::Relaxed);
             }
+            Err(SendError::Expired) => {
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    sender = self.name(),
+                    "approval prompt not sent: the approval had expired"
+                );
+            }
             Err(e) => {
                 self.failed.fetch_add(1, Ordering::Relaxed);
                 let mut last = self.last_warn.lock().unwrap_or_else(|e| e.into_inner());
@@ -224,6 +246,19 @@ impl Sender {
             }
         }
     }
+}
+
+/// The deadline of the approval a prompt asks about, when it has one.
+fn approval_deadline(n: &Notification) -> Option<DateTime<Utc>> {
+    let approval = n.event.approval.as_ref()?;
+    DateTime::parse_from_rfc3339(&approval.expires_at)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// Whether `n` is an approval prompt whose approval has run out at `now`.
+fn expired(n: &Notification, now: DateTime<Utc>) -> bool {
+    approval_deadline(n).is_some_and(|deadline| deadline <= now)
 }
 
 /// One sender's worker: takes notifications off its queue one at a time, so a
@@ -288,6 +323,7 @@ pub fn build(cfg: &NotifyConfig, opts: &SendOptions) -> FerroResult<Vec<Arc<Send
             retry_delays: opts.retry_delays.clone(),
             sent: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
             last_warn: Mutex::new(None),
         }));
     }

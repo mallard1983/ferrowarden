@@ -61,6 +61,7 @@ pub fn load_secret(
 
 /// The process-environment version of [`load_secret`]: real variables, real
 /// files.
+#[cfg(test)]
 pub fn load_secret_from_env(name: &str, both: Both) -> FerroResult<Option<Zeroizing<String>>> {
     load_secret(
         name,

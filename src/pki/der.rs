@@ -8,6 +8,10 @@
 //!   certificate equals it (OpenSSL, which the Bitwarden CLI uses through
 //!   Node, rejects a chain whose two identifiers disagree).
 //!
+//! - the **public key** and the **DNS names** (subjectAltName) of a
+//!   certificate, to check that a key file belongs to it and that a wildcard
+//!   name is really in it.
+//!
 //! It reads only; it never validates a certificate (rustls-webpki does that),
 //! and anything it does not understand is an error, not a guess.
 
@@ -74,8 +78,13 @@ const IA5_STRING: u8 = 0x16;
 /// `[0]` (version) and `[3]` (extensions), explicit context tags.
 const CTX_0: u8 = 0xa0;
 const CTX_3: u8 = 0xa3;
+const BIT_STRING: u8 = 0x03;
+/// `[2]` dNSName inside a subjectAltName.
+const CTX_2_PRIM: u8 = 0x82;
 /// The subjectKeyIdentifier extension, 2.5.29.14.
 const OID_SKI: &[u8] = &[0x55, 0x1d, 0x0e];
+/// The subjectAltName extension, 2.5.29.17.
+const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 
 /// How a subject string is encoded, which decides how it is written again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +114,10 @@ pub struct CertParts {
     pub subject: Vec<NameEntry>,
     /// The subject key identifier, if the certificate has one.
     pub ski: Option<Vec<u8>>,
+    /// The subject public key (the BIT STRING's bytes), as `KeyPair::public_key_raw` gives it.
+    pub public_key: Vec<u8>,
+    /// The dNSName entries of the subjectAltName extension.
+    pub dns_sans: Vec<String>,
 }
 
 /// Decode an OID's content bytes into arcs.
@@ -197,12 +210,24 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
     let issuer = fields.next().ok_or_else(bad)?;
     let _validity = fields.next().ok_or_else(bad)?;
     let subject = fields.next().ok_or_else(bad)?;
-    let _spki = fields.next().ok_or_else(bad)?;
+    let spki = fields.next().ok_or_else(bad)?;
     if issuer.tag != SEQUENCE || subject.tag != SEQUENCE {
         return Err(bad());
     }
 
+    let spki_parts = children(spki.content).ok_or_else(bad)?;
+    let key_bits = spki_parts
+        .get(1)
+        .filter(|t| t.tag == BIT_STRING)
+        .ok_or_else(bad)?;
+    // The first byte of a BIT STRING counts its unused bits (zero for a key).
+    let public_key = match key_bits.content.split_first() {
+        Some((0, key)) => key.to_vec(),
+        _ => return Err(bad()),
+    };
+
     let mut ski = None;
+    let mut dns_sans = Vec::new();
     for field in fields {
         if field.tag != CTX_3 {
             continue;
@@ -220,6 +245,14 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
                 }
                 ski = Some(id.content.to_vec());
             }
+            if oid.tag == OID && oid.content == OID_SAN && value.tag == OCTET_STRING {
+                let (names, _) = read_tlv(value.content).ok_or_else(bad)?;
+                for name in children(names.content).ok_or_else(bad)? {
+                    if name.tag == CTX_2_PRIM {
+                        dns_sans.push(String::from_utf8(name.content.to_vec()).map_err(|_| bad())?);
+                    }
+                }
+            }
         }
     }
 
@@ -228,5 +261,7 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
         subject_raw: subject.full.to_vec(),
         subject: subject_entries(&subject)?,
         ski,
+        public_key,
+        dns_sans,
     })
 }

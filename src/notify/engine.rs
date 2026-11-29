@@ -385,15 +385,17 @@ impl Engine {
         }
         // An approval prompt is never held back by the hourly cap: a request
         // is waiting for it, and approvals are limited per agent key already
-        // (`approval.max_requests_per_key_per_hour`).
-        if self.hour.sent >= self.s.max_per_hour && !matches!(cand.kind, Kind::ApprovalRequest) {
+        // (`approval.max_requests_per_key_per_hour`). Neither is the vault
+        // recovery notice: it only follows a lock notice that went out, it is
+        // sent once (`lock_notified`), and without it the operator would be
+        // left believing the vault is still locked. Both count towards the cap.
+        if self.hour.sent >= self.s.max_per_hour
+            && !matches!(cand.kind, Kind::ApprovalRequest | Kind::VaultRecovered)
+        {
             self.hour.suppressed += cand.count;
             self.stats
                 .suppressed
                 .fetch_add(cand.count, Ordering::Relaxed);
-            if matches!(cand.kind, Kind::VaultRecovered) {
-                self.lock_notified = false;
-            }
             if self.hour.paused {
                 return Vec::new();
             }

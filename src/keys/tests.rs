@@ -83,12 +83,51 @@ fn save_and_load_roundtrip() {
 fn save_is_atomic_tmp_file_cleaned_up() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("keys.json");
-    let tmp = path.with_extension("tmp");
 
     save(&path, &[]).unwrap();
 
     assert!(path.exists(), "key file should exist after save");
-    assert!(!tmp.exists(), "tmp file should be gone after atomic rename");
+    let entries = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(entries, 1, "no temporary file may be left behind");
+}
+
+#[test]
+fn a_key_file_named_tmp_survives_save() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("keys.tmp");
+    save(&path, &[]).unwrap();
+    save(&path, &[]).unwrap();
+    assert!(load(&path).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_failed_save_removes_its_temporary_file() {
+    let dir = tempdir().unwrap();
+    // The rename target is a non-empty directory, so the rename fails.
+    let path = dir.path().join("keys.json");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("x"), b"x").unwrap();
+    assert!(save(&path, &[]).is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn write_private_never_opens_an_existing_entry() {
+    let dir = tempdir().unwrap();
+    let existing = dir.path().join("victim");
+    std::fs::write(&existing, b"keep").unwrap();
+    assert!(write_private(&existing, b"new").is_err());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+}
+
+#[test]
+fn an_unreadable_store_is_an_error_not_an_empty_store() {
+    let dir = tempdir().unwrap();
+    // A directory where the file should be: exists, but cannot be read.
+    let path = dir.path().join("keys.json");
+    std::fs::create_dir(&path).unwrap();
+    assert!(load(&path).is_err());
 }
 
 #[test]

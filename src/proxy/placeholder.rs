@@ -325,22 +325,18 @@ impl<'a> Parser<'a> {
 pub fn scan(input: &str) -> FerroResult<Vec<Occurrence>> {
     let mut out = Vec::new();
     let mut from = 0;
-    loop {
-        let rest = &input[from..];
-        let next = match (rest.find(PREFIX), rest.find(SESSION_PREFIX)) {
-            (None, None) => break,
-            (Some(v), None) => (v, false),
-            (None, Some(s)) => (s, true),
-            (Some(v), Some(s)) => {
-                if v < s {
-                    (v, false)
-                } else {
-                    (s, true)
-                }
-            }
-        };
-        let (rel, is_session) = next;
+    // One search for the next "{{", then a look at what follows it: the input
+    // is never rescanned for each prefix. After a token the search resumes at
+    // its end, so a prefix inside a quoted vault name stays part of that name.
+    while let Some(rel) = input[from..].find("{{") {
         let start = from + rel;
+        let here = &input[start..];
+        let is_session = here.starts_with(SESSION_PREFIX);
+        if !is_session && !here.starts_with(PREFIX) {
+            // A lone "{{": the next one may overlap this one ("{{{{vault:").
+            from = start + 1;
+            continue;
+        }
         let prefix = if is_session { SESSION_PREFIX } else { PREFIX };
         let mut p = Parser {
             s: input,

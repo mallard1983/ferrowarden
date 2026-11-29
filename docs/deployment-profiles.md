@@ -36,7 +36,7 @@ Neither profile makes a compromised Ferrowarden harmless. Ferrowarden has to dec
 
 | Path in the container | Written by | How it is mounted |
 |---|---|---|
-| `/data/agent_keys.json` and `/data/agent_keys.tmp` | The agent key store: written to the `.tmp` sibling, then renamed over the file, so both must be in the same writable directory | The `ferrowarden-keys` named volume at `/data` |
+| `/data/agent_keys.json` (and a short-lived `.agent_keys.json.<random>.tmp`) | The agent key store: written to a freshly created temporary sibling, then renamed over the file, so the directory must be writable | The `ferrowarden-keys` named volume at `/data` |
 | `/data/events/events.jsonl` and its rotated copies | The event file sink, **only if you enable it** (`FERROWARDEN_EVENTS__FILE`) | The same volume: use a path under `/data` |
 | Nothing else | | There is no `tmpfs` and no writable layer in use |
 

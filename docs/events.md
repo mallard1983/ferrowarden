@@ -138,7 +138,7 @@ Authentication happens **before** the request body is looked at. A caller withou
 
 ### Rate limiting is aggregated
 
-A flood of `429`s must not flood the event stream. For each client IP and limiter, Ferrowarden emits at most one `rate_limited` event per 60 seconds. `details.suppressed` is the number of `429`s since the previous event for that IP (0 for the first). The `429` responses themselves are not affected.
+A flood of `429`s must not flood the event stream. For each client IP and limiter, Ferrowarden emits at most one `rate_limited` event per 60 seconds. `details.suppressed` is the number of `429`s since the previous event for that IP (0 for the first). The table behind this is bounded (20,000 addresses) and pruned at most every 5 seconds; the `429`s of an address that was pruned before its next event, or that could not be tracked because the table was full, are never lost: they appear as `details.suppressed_other_clients` in the next `rate_limited` event. The `429` responses themselves are not affected.
 
 ### Examples
 
@@ -290,7 +290,7 @@ On by default. Each event is one line, written with a single `write` call, so it
 
 ### File
 
-Appends JSON lines to `file`, creating the directory and the file (mode `0640` on Unix) if needed. When a write would take the file past `file_max_bytes`, the file is rotated: `events.jsonl` becomes `events.jsonl.1`, `.1` becomes `.2`, and so on; the file beyond `file_keep` is deleted. Output is flushed after every batch of events.
+Appends JSON lines to `file`, creating the directory and the file (mode `0640` on Unix) if needed. When a write would take the file past `file_max_bytes`, the file is rotated: `events.jsonl` becomes `events.jsonl.1`, `.1` becomes `.2`, and so on; the file beyond `file_keep` is deleted. Output is flushed after every batch of events. If a flush fails (disk full), the lines stay buffered and are written by the next successful flush; a rotation never goes ahead past lines that could not be written, and the failure is logged.
 
 In Docker, put the file on a volume so it survives the container. The Ferrowarden user (UID 999) must be able to write to the directory. A Wazuh agent reads it with a `localfile` entry using `<log_format>json</log_format>`.
 
@@ -315,10 +315,11 @@ The last `buffer_size` events are kept in memory and returned by `GET /v1/admin/
 ## Delivery guarantees
 
 - **Logging never changes a response.** Emitting an event does not block and cannot fail a request.
-- Events are queued to a single writer task (up to `queue_size`). If the queue is full, the event is **dropped for the sinks** (it is still in the ring buffer), a line is written to stderr immediately, and the writer later emits an `events_dropped` event with the number of events lost.
+- Events are queued to a single writer task (up to `queue_size`). If the queue is full, the event is **dropped for the sinks** (it is still in the ring buffer) and counted. Nothing is written on the request path, not even to stderr, which could be a full pipe: the writer task later logs a warning and emits an `events_dropped` event with the number of events lost.
+- **A remote sink cannot hold up the local ones.** The syslog sink has its own bounded queue (also `queue_size`) and its own task. While it is stalled, stdout and the file keep receiving every event; the events its queue cannot take are dropped for syslog only and reported in an `events_dropped` event with `details.sink` set to `remote`.
 - A sink that fails (disk full, collector down) is reported with an application log warning, at most once a minute per sink, and delivery continues to the other sinks.
 - The [push notifier](notifications.md) is not a sink: it has its own bounded queue, fed straight from `emit`, so a stalled sink cannot delay a notification and a stalled notifier cannot delay a sink. Events that do not fit in its queue are counted and reported in the next notification.
-- On SIGTERM or Ctrl-C, Ferrowarden stops accepting connections, emits `shutdown` and flushes the sinks before it exits.
+- On SIGTERM or Ctrl-C, Ferrowarden stops accepting connections, emits `shutdown` and flushes the sinks before it exits. If the flush cannot complete (a sink failed to write, or the writer did not answer in time) an error is logged saying that events may be missing; it is not reported as a clean shutdown.
 
 ---
 

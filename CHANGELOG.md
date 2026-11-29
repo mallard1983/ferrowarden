@@ -56,10 +56,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Security
 
-- **Rotation writes can no longer overwrite a person's edit made within a second of the read.** Vaultwarden refuses a stale write only when the item changed two whole seconds or more after the revision the write names. A rotation (start, commit, abort) now writes only when the server read the item at least 3 s after its revision (the `Date` of the answer less the request's round trip); otherwise it waits 3 s and reads again (same revision: write; changed: every check again on the new copy; three reads at most, then `vault_conflict`).
-- **A rotation refuses an archived or trashed item** (`vault_conflict`): its `PUT` leaves out `archivedDate` and `deletedDate`, which the server takes as a request to restore it.
 From a full-project review (#61). Each item has tests; none needs a change to a key or an item unless it says so.
 
+- **Rotation writes can no longer overwrite a person's edit made within a second of the read.** Vaultwarden refuses a stale write only when the item changed two whole seconds or more after the revision the write names. A rotation (start, commit, abort) now writes only when the server read the item at least 3 s after its revision (the `Date` of the answer less the request's round trip); otherwise it waits 3 s and reads again (same revision: write; changed: every check again on the new copy; three reads at most, then `vault_conflict`).
+- **A rotation refuses an archived or trashed item** (`vault_conflict`): its `PUT` leaves out `archivedDate` and `deletedDate`, which the server takes as a request to restore it.
 - **Breaking: credentials are no longer sent over plain `http` by default.** A request that uses a vault credential must go to an `https://` URL. The new **`allow_http_credentials`** (`FERROWARDEN_ALLOW_HTTP_CREDENTIALS`, default `false`, read at startup, with a warning and a `startup` event field) lets them go over `http`, and even then only to a host whose vault item URI says `http://` explicitly. **Upgrading:** for a service without TLS, set `allow_http_credentials = true` and make sure the item's URI starts with `http://`.
 - **Host binding**: a URI without a scheme now means `https` (it matched `http` too), and a port written in a URI always restricts the port, even the scheme's default one (`shop.example:443` matched `:8443`). One trailing dot is ignored when matching, everywhere.
 - **The vault and notifier guards**: a trailing dot (`vaultwarden.`) no longer gets past the name check, and the deny list no longer fails open when the vault's or a notifier's host name doesn't resolve: the last addresses are kept, and forwarding is paused (`403`) until a name that never resolved does.
@@ -74,6 +74,10 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 - **Admin UI sign-in, second step**: the pending login is validated (id, address, time limit) and consumed in one step, so a code that is accepted after the pending login expired, was replaced or was already used creates no session, and a second-step success no longer clears a newer pending login.
 - **Admin UI sign-in gate**: the one-at-a-time permit now stays held until the key derivation finishes, even when the client disconnects mid-request, so repeated connect-and-disconnect cannot run several derivations at once.
 - **Admin UI sign-in**: a Vaultwarden answer whose body fails part-way or is longer than 64 KiB is an upstream error, not a rejected password and not a parsed prefix.
+- **The agent key store fails closed**: a key file that exists but cannot be read stops startup instead of being treated as empty (which started the server without its keys). A save writes an exclusively created, randomly named `0600` temporary file (never an existing file or symlink), removes it on failure, and no longer collides with a key file whose own name ends in `.tmp`.
+- **`internal-certs`**: a CA with only one of `ca.crt` and `ca.key`, or a key that is not its certificate's key, is an error with recovery steps instead of being replaced silently (a new CA would break every client that trusts the old one). The server certificate is issued again when it is not valid yet, or when `vaultwarden.key` cannot be read or is not its key.
+- **`ferrowarden-mcp` ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`**, so a proxy from the environment can no longer receive the agent key (in clear text, for a loopback `http://` URL).
+- **An approval prompt whose approval has expired is not sent**, also after a wait in the sender's queue or between retries; it is counted as skipped.
 
 ### Changed
 
@@ -90,6 +94,14 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 - **TOTP**: malformed base32 groups (1, 3 or 6 symbols past a multiple of eight), `otpauth://hotp` URIs and a `?secret=` only in the fragment give no code; no panic on a multibyte character in the URI prefix.
 - **`{{vault:NAME:field:ferrowarden_approval}}`** (and the rotation fields) read as "no such field" in the native backend, like in the credential entry.
 - **Scrubbing a JSON body when a secret starts with an escaped character:** a value written as `\/abc` was matched without its backslash, which left the response body as invalid JSON (nothing leaked). Ferrowarden now falls back to scrubbing the decoded JSON strings whenever the text pass leaves a JSON body unreadable.
+- **Security events**: a full event queue no longer writes to stderr on the request path (the writer reports the overflow instead); a stalled syslog sink no longer holds up stdout and the file sink (it has its own queue, and its drops are reported with `details.sink = "remote"`); a failed flush keeps the file sink's buffered lines, and a rotation does not go ahead past unwritten lines; shutdown logs an error when the sinks could not be flushed, when events were dropped, or when a collector discarded one since the last flush.
+- **Notifications**: the vault recovery notice is no longer lost to the hourly cap.
+- **Rate limiting**: the per-address report table is pruned at most every 5 s and has a hard cap (20,000 entries); suppressed `429` counts of pruned or untracked addresses are carried into the next `rate_limited` event (`suppressed_other_clients`); `Retry-After` is rounded up to a whole second.
+- **Placeholder scanning** takes time linear in the input: it no longer searches the rest of the input again for every token.
+- **The plain-HTTP listener** stops waiting for open requests `SHUTDOWN_GRACE` after the stop signal, like the TLS listener, so the shutdown event and flush happen on time.
+- **An explicit `vault.url` equal to the default** (`https://vaultwarden`) is no longer overridden by the deprecated `ui.vaultwarden_url`.
+- **A wildcard in `VW_EXTRA_SANS`** (for example `*.example.test`) no longer stops `internal-certs`; a wildcard over a single label (`*.test`), which no client matches, is refused with a clear message.
+- **`bind_addr`**: its documentation states the real default, `0.0.0.0:3000` (needed in a container; Compose publishes it on the host's loopback only).
 
 ### Internal
 
