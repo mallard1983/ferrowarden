@@ -3,7 +3,7 @@
  * bw-register.js
  *
  * Programmatic Bitwarden/Vaultwarden account registration.
- * Uses only Node.js built-in modules (crypto, https, http) — no extra deps.
+ * Uses only Node.js built-in modules (crypto, via bw-lib.js) — no extra deps.
  *
  * There is no Bitwarden CLI command to register an account. This script
  * performs the equivalent client-side crypto and HTTP POST to register a new
@@ -32,8 +32,6 @@
  */
 
 const crypto = require('crypto');
-const http   = require('http');
-const https  = require('https');
 const lib    = require('./bw-lib.js');
 
 const email     = process.env.SETUP_EMAIL;
@@ -45,31 +43,9 @@ if (!email || !password || !serverUrl) {
   process.exit(1);
 }
 
-function request(transport, options, body) {
-  return new Promise((resolve, reject) => {
-    const req = transport.request(options, (res) => {
-      const chunks = [];
-      res.on('data', (chunk) => chunks.push(chunk));
-      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
-    });
-    req.on('error', reject);
-    if (body) req.write(body);
-    req.end();
-  });
-}
-
-function makeOptions(url, method, body) {
-  return {
-    hostname: url.hostname,
-    port: url.port || (url.protocol === 'https:' ? 443 : 80),
-    path: url.pathname,
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      'Content-Length': body ? Buffer.byteLength(body) : 0,
-    },
-  };
-}
+// The shared client (bw-lib.js) settles on response errors and has a deadline.
+const client = lib.makeClient(serverUrl);
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 async function register() {
   const kdf        = lib.registrationKdf();
@@ -92,19 +68,16 @@ async function register() {
   });
   const encPrivKey = lib.encryptCipherString(symKeyRaw, privateKey);
 
-  const transport = serverUrl.startsWith('https:') ? https : http;
-
   // ── Step 1: request email verification token ──────────────────────────────
   // When SMTP is NOT configured (the test environment), Vaultwarden returns the
   // JWT verification token directly in the response body instead of emailing it.
-  const verifyUrl  = new URL('/identity/accounts/register/send-verification-email', serverUrl);
   const verifyBody = JSON.stringify({ email, name: 'FerrowardenAdmin' });
-  const step1 = await request(transport, makeOptions(verifyUrl, 'POST', verifyBody), verifyBody);
+  const step1 = await client.request('POST', '/identity/accounts/register/send-verification-email', verifyBody, JSON_HEADERS);
 
   if (step1.status === 404) {
     // Old Vaultwarden — try the legacy single-step endpoint
     console.log('[register] New API not found, trying legacy /api/accounts/register...');
-    return legacyRegister(transport, email, masterHash, encSymKey, publicKey, encPrivKey, kdf);
+    return legacyRegister(email, masterHash, encSymKey, publicKey, encPrivKey, kdf);
   }
 
   if (step1.status !== 200) {
@@ -125,7 +98,6 @@ async function register() {
   console.log('[register] Received verification token from Vaultwarden.');
 
   // ── Step 2: finish registration with the crypto material ──────────────────
-  const finishUrl  = new URL('/identity/accounts/register/finish', serverUrl);
   const finishBody = JSON.stringify({
     name: 'FerrowardenAdmin',
     email,
@@ -142,7 +114,7 @@ async function register() {
       encryptedPrivateKey: encPrivKey,
     },
   });
-  const step2 = await request(transport, makeOptions(finishUrl, 'POST', finishBody), finishBody);
+  const step2 = await client.request('POST', '/identity/accounts/register/finish', finishBody, JSON_HEADERS);
 
   if (step2.status === 200 || step2.status === 204) {
     console.log('[register] Account registered successfully.');
@@ -156,8 +128,7 @@ async function register() {
   return 1;
 }
 
-async function legacyRegister(transport, emailAddr, masterHash, encSymKey, publicKey, encPrivKey, kdf) {
-  const url  = new URL('/api/accounts/register', serverUrl);
+async function legacyRegister(emailAddr, masterHash, encSymKey, publicKey, encPrivKey, kdf) {
   const body = JSON.stringify({
     name: 'FerrowardenAdmin',
     email: emailAddr,
@@ -173,7 +144,7 @@ async function legacyRegister(transport, emailAddr, masterHash, encSymKey, publi
       encryptedPrivateKey: encPrivKey,
     },
   });
-  const res = await request(transport, makeOptions(url, 'POST', body), body);
+  const res = await client.request('POST', '/api/accounts/register', body, JSON_HEADERS);
   if (res.status === 200 || res.status === 204) {
     console.log('[register] Account registered via legacy endpoint.');
     return 0;

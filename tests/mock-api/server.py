@@ -364,6 +364,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 creds = json.loads(body)
             except ValueError:
                 creds = {}
+            if not isinstance(creds, dict):
+                self._send_json(422, {"message": "Invalid credentials", "details": "Unauthorized"})
+                return True
             if (creds.get("username") == LOGIN_USER
                     and creds.get("password") == LOGIN_PASSWORD):
                 token = _make_jwt()

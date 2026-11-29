@@ -29,8 +29,26 @@ const BIN: &str = env!("CARGO_BIN_EXE_ferrowarden-mcp");
 /// assertions on it never print it.
 const TEST_API_TOKEN_VALUE: &str = "test-token-abc123def456";
 
-const FAKE_KEY: &str = "fw_agent_NOTAREALKEY0123456789";
-const FAKE_PREFIX: &str = "s3cr3tpr3fixq7";
+/// Random per run, never a literal in the source: a key-shaped value and a
+/// URL-path prefix that no stream may show.
+fn random_hex(prefix: &str) -> String {
+    let mut bytes = [0u8; 12];
+    getrandom::fill(&mut bytes).expect("the operating system's random source failed");
+    format!(
+        "{prefix}{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+
+fn fake_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| random_hex("fw_agent_"))
+}
+
+fn fake_prefix() -> &'static str {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| random_hex("p"))
+}
 
 fn command() -> Command {
     let mut cmd = Command::new(BIN);
@@ -182,13 +200,25 @@ impl Session {
             }
         };
         assert!(status.success(), "exit status {status:?}");
-        while let Ok(line) = self.lines.try_recv() {
-            self.stdout_log.push(line);
+        // Child exit does not mean the readers are done: wait for each to reach
+        // EOF (the stdout reader drops its sender, the stderr reader sends its
+        // text once), and fail rather than scan incomplete output.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.stdout_log.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("the stdout reader did not reach EOF")
+                }
+            }
         }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
         let stderr = self
             .stderr
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_default();
+            .recv_timeout(left.max(Duration::from_secs(1)))
+            .expect("the stderr reader did not finish");
         (self.stdout_log.join("\n"), stderr)
     }
 }
@@ -244,8 +274,8 @@ fn unknown_argument_prints_usage_on_stderr_and_exits_two() {
 #[test]
 fn configuration_errors_exit_two_with_nothing_on_stdout() {
     // (environment, text the message must contain)
-    let url_with_prefix = format!("https://ferro.example.com/{FAKE_PREFIX}");
-    let http_url = format!("http://ferro.lan:3000/{FAKE_PREFIX}");
+    let url_with_prefix = format!("https://ferro.example.com/{}", fake_prefix());
+    let http_url = format!("http://ferro.lan:3000/{}", fake_prefix());
     let cases: Vec<(Vec<(&str, String)>, &str)> = vec![
         (vec![], "FERROWARDEN_URL is required"),
         (
@@ -255,14 +285,14 @@ fn configuration_errors_exit_two_with_nothing_on_stdout() {
         (
             vec![
                 ("FERROWARDEN_URL", http_url.clone()),
-                ("FERROWARDEN_AGENT_KEY", FAKE_KEY.to_string()),
+                ("FERROWARDEN_AGENT_KEY", fake_key().to_string()),
             ],
             "must use https://",
         ),
         (
             vec![
                 ("FERROWARDEN_URL", url_with_prefix.clone()),
-                ("FERROWARDEN_AGENT_KEY", FAKE_KEY.to_string()),
+                ("FERROWARDEN_AGENT_KEY", fake_key().to_string()),
                 ("FERROWARDEN_AGENT_KEY_FILE", "somewhere".to_string()),
             ],
             "only one of",
@@ -270,7 +300,7 @@ fn configuration_errors_exit_two_with_nothing_on_stdout() {
         (
             vec![
                 ("FERROWARDEN_URL", url_with_prefix.clone()),
-                ("FERROWARDEN_AGENT_KEY", FAKE_KEY.to_string()),
+                ("FERROWARDEN_AGENT_KEY", fake_key().to_string()),
                 ("FERROWARDEN_MCP_TIMEOUT_SECS", "0".to_string()),
             ],
             "FERROWARDEN_MCP_TIMEOUT_SECS",
@@ -278,7 +308,7 @@ fn configuration_errors_exit_two_with_nothing_on_stdout() {
         (
             vec![
                 ("FERROWARDEN_URL", url_with_prefix),
-                ("FERROWARDEN_AGENT_KEY", FAKE_KEY.to_string()),
+                ("FERROWARDEN_AGENT_KEY", fake_key().to_string()),
                 ("FERROWARDEN_CA_FILE", "no-such-file.pem".to_string()),
             ],
             "FERROWARDEN_CA_FILE",
@@ -291,8 +321,8 @@ fn configuration_errors_exit_two_with_nothing_on_stdout() {
         assert_eq!(out.code, Some(2), "{needle}");
         assert!(out.stdout.is_empty(), "{needle}: stdout must stay empty");
         assert!(out.stderr.contains(needle), "{needle}: {}", out.stderr);
-        assert!(!out.stderr.contains(FAKE_KEY), "{needle}");
-        assert!(!out.stderr.contains(FAKE_PREFIX), "{needle}");
+        assert!(!out.stderr.contains(fake_key()), "{needle}");
+        assert!(!out.stderr.contains(fake_prefix()), "{needle}");
     }
 }
 
@@ -309,9 +339,9 @@ fn stdout_is_protocol_only_and_secrets_stay_out_of_every_stream() {
     let mut cmd = command();
     cmd.env(
         "FERROWARDEN_URL",
-        format!("http://127.0.0.1:{port}/{FAKE_PREFIX}"),
+        format!("http://127.0.0.1:{port}/{}", fake_prefix()),
     )
-    .env("FERROWARDEN_AGENT_KEY", FAKE_KEY)
+    .env("FERROWARDEN_AGENT_KEY", fake_key())
     .env("FERROWARDEN_MCP_LOG", "trace");
     let mut session = Session::start(cmd);
     let init = session.initialize();
@@ -337,8 +367,8 @@ fn stdout_is_protocol_only_and_secrets_stay_out_of_every_stream() {
 
     let (stdout, stderr) = session.finish();
     for (name, text) in [("stdout", &stdout), ("stderr", &stderr)] {
-        assert!(!text.contains(FAKE_KEY), "{name} shows the agent key");
-        assert!(!text.contains(FAKE_PREFIX), "{name} shows the URL path");
+        assert!(!text.contains(fake_key()), "{name} shows the agent key");
+        assert!(!text.contains(fake_prefix()), "{name} shows the URL path");
     }
     // The trace-level stderr has our own log lines (status and timing only).
     assert!(stderr.contains("could not reach Ferrowarden") || stderr.contains("starting"));
@@ -603,9 +633,10 @@ async fn mcp_http_request_captures_and_uses_a_session() {
         })
         .and_then(|(_, v)| v.as_str())
         .expect("the mock captured the header");
-    assert_eq!(
-        auth,
-        format!("Bearer {jwt}"),
+    // assert!, not assert_eq!: a failing assert_eq! prints both operands, and
+    // one of them holds the issued token.
+    assert!(
+        auth == format!("Bearer {jwt}"),
         "the session value did not reach the target (values not printed)"
     );
 
@@ -671,7 +702,7 @@ fn unreachable_ferrowarden_does_not_crash_the_server() {
     };
     let mut cmd = command();
     cmd.env("FERROWARDEN_URL", format!("http://localhost:{port}"))
-        .env("FERROWARDEN_AGENT_KEY", FAKE_KEY);
+        .env("FERROWARDEN_AGENT_KEY", fake_key());
     let mut s = Session::start(cmd);
     s.initialize();
     let r = s.call("list_credentials", json!({}));

@@ -133,6 +133,10 @@ async function editItem(token, id, key, text, newPassword, newPending, userId) {
   }
   if (newPending !== undefined) {
     // A person replacing the value of the pending field, whatever its name's case.
+    // If another edit removed it, there is nothing to replace: fail, do not report an edit.
+    if (!(body.fields || []).some((f) => (dec(key, f.name) || '').trim().toLowerCase() === 'ferrowarden_next')) {
+      throw new Error('the item has no ferrowarden_next field to edit');
+    }
     body.fields = (body.fields || []).map((f) =>
       (dec(key, f.name) || '').trim().toLowerCase() === 'ferrowarden_next'
         ? { ...f, value: lib.encryptCipherString(key, Buffer.from(newPending, 'utf8')) }
@@ -172,7 +176,7 @@ async function main() {
     if (k) { try { collectionNames.set(c.id, dec(k, c.name)); } catch (_) { /* skip */ } }
   }
 
-  const found = [];
+  const matches = [];
   for (const c of (sync.ciphers || [])) {
     if (c.deletedDate) continue;
     const base = c.organizationId ? orgKeys.get(c.organizationId) : userKey;
@@ -185,9 +189,17 @@ async function main() {
     } catch (_) { continue; }
     if (name !== itemName) continue;
 
+    matches.push({ c, key });
+  }
+
+  // Edit only when exactly one item has the name; with more, leave the vault
+  // unchanged and report the count.
+  const found = [];
+  for (const { c, key } of matches) {
     let edited = false;
     let current = c;
-    if (editNotes !== undefined || editPassword !== undefined || editPending !== undefined) {
+    if (matches.length === 1 &&
+        (editNotes !== undefined || editPassword !== undefined || editPending !== undefined)) {
       await editItem(token, c.id, key, editNotes, editPassword, editPending, sync.profile.id);
       edited = true;
       // Read the item again: the line below shows what is stored now.
