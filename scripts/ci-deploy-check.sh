@@ -626,8 +626,10 @@ stage_fresh() {
     prepare_files
     write_headers
     setup_account
-    say "docker compose up -d (builds the image)"
-    dc up -d
+    # --build: the image tag is fixed and kept between runs, so without it a
+    # later run could start an image built from an older checkout.
+    say "docker compose up -d --build (builds the image)"
+    dc up -d --build
     load_long_running
     start_mock
     check_services
@@ -653,8 +655,11 @@ stage_upgrade() {
     prepare_files
     write_headers
     setup_account
-    say "$UPGRADE_FROM_TAG: docker compose up -d (builds its image)"
-    dc up -d
+    # --build: the last run left this tag holding the *upgraded* release;
+    # without it the baseline would start with that binary, and the upgrade
+    # would test nothing.
+    say "$UPGRADE_FROM_TAG: docker compose up -d --build (builds its image)"
+    dc up -d --build
     load_long_running
     check_services
     check_status
