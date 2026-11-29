@@ -38,6 +38,7 @@ fn cfg(allowed: &str, allow_private: bool) -> Config {
         metrics: Default::default(),
         sessions: Default::default(),
         approval: Default::default(),
+        reminders: Default::default(),
     }
 }
 

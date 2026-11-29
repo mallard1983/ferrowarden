@@ -4,7 +4,9 @@ Ferrowarden can create a credential for an agent, with a password the agent neve
 
 It can also **rotate** the password of a credential in that collection, in two phases, so that the service is never locked out and a person's edit is never overwritten ([Rotating a credential](#rotating-a-credential)).
 
-This page describes creating and rotating credentials. Reminders are a separate feature planned for a later release (they will extend this page).
+It also **reminds you to rotate**: an item that says when it is due is checked once a day, and you get one message listing what is due, overdue or stuck. That works for **any item Ferrowarden can read**, not only the managed collection ([Rotation reminders](#rotation-reminders)).
+
+This page describes creating, rotating and reminding.
 
 What the feature guarantees, and what it asks you to trust:
 
@@ -359,6 +361,84 @@ Vaultwarden compares the revision with a tolerance of a second, so Ferrowarden a
 
 `credential_rotate_start`, `credential_rotate_commit` and `credential_rotate_abort` (with `by`: `agent` or `admin`), and `ferrowarden_credential_rotations_total{stage,outcome}`. See [events](events.md) and [metrics](metrics.md). A successful commit or abort is announced to the opt-in `admin` notification category; the approval prompt of the start is a normal `approval` notification.
 
+## Rotation reminders
+
+Credentials expire: a service password every 90 days, a CA certificate on a fixed date, a licence key at the end of the term. Ferrowarden can tell you in time, and tell an agent that maintains the credential that it is time. Two reserved custom fields on a vault item say when. They work on **any item Ferrowarden can read**, in any collection and for any kind of item (a login, a secure note, a card when `vault.allow_cards` is on): a CA certificate, a licence or an API key that a person owns can be tracked too. Only items in the [managed collection](#set-it-up) can be *rotated by an agent*; the reminders are for everyone.
+
+| Field | Value | Due |
+|---|---|---|
+| `ferrowarden_rotate_days` | a whole number from 1 to 3650 | that many days after the item's **last password change** |
+| `ferrowarden_rotate_date` | `YYYY-MM-DD` | on that day, until someone edits the field |
+
+Add them in Vaultwarden as custom fields (text or hidden). The names are matched like the other reserved fields: spaces around the name and letter case do not matter. The value is trimmed.
+
+```text
+A service password, rotated every 90 days:
+  ferrowarden_rotate_days = 90
+
+A CA certificate that expires on 31 December 2026 (a fixed date stays until you change it):
+  ferrowarden_rotate_date = 2026-12-31
+```
+
+**Which date `ferrowarden_rotate_days` counts from.** For a login with a password it is Vaultwarden's own record of the **last password change** (`passwordRevisionDate`). Vaultwarden leaves that empty until the password is first changed, so for a new item Ferrowarden counts from its **creation date** instead. A rotation through Ferrowarden sets the change date, so the clock restarts. An item with no password to change (a secure note, a card, a login without a password) counts from its **last edit** (`revisionDate`), which means *any* edit of such an item restarts the clock. A fixed date does not move when you rotate: **after you renew the certificate, change the date** (or remove the field).
+
+- **Both fields:** the **earlier** due date wins.
+- **A value that cannot be read** (`0`, `3651`, `30d`, an empty value, `2026-02-30`, `11/12/2026`, `2026-1-5`, a date with a time, the same field twice, a boolean or linked field): that field is ignored and reported (see below); the other field still applies. Only ISO dates are read, because `11/12/2026` could be either month.
+- **Dates are UTC calendar days.** "Due in 3 days" means three UTC days, and the check runs at a UTC time.
+- Neither field is ever offered as a `field:` placeholder, listed under `fields`, or readable by an agent.
+
+### The daily check
+
+Once a day, at `reminders.check_at` (UTC, default `09:00`), Ferrowarden syncs the vault and looks at every item with a due date. For each one it reports:
+
+| Event | When |
+|---|---|
+| `rotation_due` | A reminder stage was reached since the last completed check: **7, 3, 1 and 0 days** before the due date (0 is the day itself). On a normal day it reports only those four days; after a missed day, a stage that fell in the gap is still reported. Never the same stage twice |
+| `rotation_overdue` | The due date has passed: **every check**, until the item is rotated (or its date is changed). An item that became overdue since the last check is reported as overdue only |
+| `rotation_pending` | A rotation was **started and never committed or aborted** ([A rotation that is stuck](#a-rotation-that-is-stuck)) and the item has not been edited for more than 24 hours. The item's last edit stands in for when the rotation started (the pending field's write set it) |
+
+An item that was rotated has a new last-change date, so it simply drops out: nothing is remembered per item. Each check also emits one `rotation_check` summary event, which is what the notifier turns into the digest ([events](events.md#actions)).
+
+If the vault is locked, or the sync does not reach Vaultwarden, the check emits **nothing**, logs why, and is not recorded as done: the next one tries again (in `manual` unlock mode the vault is locked until you unlock it, so unlock it before `check_at`).
+
+**What you receive.** One [digest](notifications.md#the-rotation-digest) per check, to every configured notifier, only when there is something to report: the due items (name, due date, days left), the overdue ones and the stuck rotations, at most ten names per section. The priority is high when anything is overdue. It is on by default (`rotation` in `notify.events`). Without a notifier you still get the events, the metrics and the listing.
+
+**What an agent sees.** The detailed credential listing (`GET /v1/credentials?detail=true`) shows `due_date` (`YYYY-MM-DD`) for an item that has one, `rotation_due: true` when the date is 7 days away or less (overdue included) and `rotation_overdue: true` when it has passed. They use the current date, not the last check. An agent that maintains a credential in the managed collection can [rotate it](#rotating-a-credential) when it sees `rotation_due`.
+
+**The sync reports unreadable fields.** When the number of items with a reminder field that cannot be used changes, the `vault_sync` event carries `warnings.rotation_field_invalid` (the count) and `rotation_field_invalid_ids` (the random item ids, never names), and a warning is logged.
+
+### Running a check now
+
+`POST /v1/admin/reminders/run` with the admin key runs the check immediately, exactly as the scheduled one does, and records the day as checked:
+
+```sh
+curl -X POST https://ferrowarden.example.com:3000/v1/admin/reminders/run \
+  -H "X-Admin-Key: $(sudo cat secrets/ferrowarden_admin_key)"   # macOS/Windows: drop sudo
+# {"date":"2026-11-29","gap_days":1,"tracked":4,"due":1,"overdue":1,"pending":0}
+```
+
+The answer has the day (`date`), how many days since the last completed check it covers (`gap_days`), how many items have a due date (`tracked`) and how many `rotation_due`, `rotation_overdue` and `rotation_pending` events it emitted. A stage is reported once per day: a second run on the same day has `gap_days` 0 and repeats the overdue and the stuck rotations but no stage. `?replay=true` covers one day whatever the record says, so you can try your notifier again. With the vault locked, or a sync that fails, the answer is `503` and nothing is emitted or recorded. See [api-reference.md](api-reference.md#post-v1adminremindersrun).
+
+### Settings and the state file
+
+```toml
+[reminders]
+enabled = true      # false: no daily check (the listing and the gauges still show due dates)
+check_at = "09:00"  # HH:MM, UTC; anything else stops Ferrowarden at startup
+```
+
+The environment variables are `FERROWARDEN_REMINDERS__ENABLED` and `FERROWARDEN_REMINDERS__CHECK_AT` ([setup.md](setup.md#configuration-reference)).
+
+The one thing Ferrowarden remembers is the date of the last completed check, in `reminders_state.json` **next to the agent key file** (`FERROWARDEN_KEYS_FILE`; in the Compose files that is the `/data` volume), written atomically with mode 0600: `{"last_check":"2026-11-29"}`. It is how a restart neither repeats nor skips a day: if Ferrowarden starts after today's check time and today's check is not recorded, it runs one right away. A missing or unreadable file counts as no record (logged once): the next check covers one day. Without a key file there is nowhere to keep it, so every start after `check_at` runs a check.
+
+### Events, metrics and the admin UI
+
+Events: `rotation_due`, `rotation_overdue`, `rotation_pending` (one per item per check: the credential name, `item_id`, `due_date`, `days_left` (negative when overdue) and `rule` (`days` or `date`); for a pending rotation `item_id` and `revision_date`; **never a value**; no key, since they are the system's own) and `rotation_check` (the summary: counts and the first ten of each list). See [events](events.md).
+
+Metrics: the gauge `ferrowarden_rotation_items{state="due"|"overdue"|"pending"}`: items with 7 days left or fewer (not yet overdue), overdue items, and stuck rotations. It is read from the credential cache at every scrape, so it follows every sync and every check, with no name in any label ([metrics](metrics.md)).
+
+The admin UI status page shows the same three counts ([admin-ui.md](admin-ui.md)).
+
 ## What you are trusting
 
 - **The Ferrowarden account has edit rights on one collection.** Before this feature the account only read the vault. Now a compromised Ferrowarden could create or change items in the managed collection (it cannot touch collections the account cannot edit, and it does not write outside the collection it was configured for). Keep that collection dedicated, and keep the account's other access as narrow as you can.
@@ -367,4 +447,4 @@ Vaultwarden compares the revision with a tolerance of a second, so Ferrowarden a
 - **A rotation edits an existing item.** That is a new kind of write (see [native vault](native-vault.md#editing-an-item-the-rotation)): Ferrowarden reads the item, changes the members it owns (a hidden field, and on a commit the password, its history and its change date), and writes the rest back as it came. It cannot touch an item outside the managed collection, and it never overwrites a change a person made in between. A person who moves an item into the collection is deliberately putting it under agent maintenance.
 - **No value in the agent's reach.** There is no read path: nothing here returns the generated value, and a placeholder only ever delivers it to the hosts the credential is bound to. The honest limit is the same as for any credential: a target that behaves badly can reveal what it was sent (see [security](security.md)).
 
-See also: [native vault](native-vault.md) (how the writes are made and verified), [approvals](approvals.md), [security](security.md), [events](events.md) (`credential_create`, `credential_rotate_*`), [metrics](metrics.md) (`ferrowarden_credential_creates_total`, `ferrowarden_credential_rotations_total`).
+See also: [native vault](native-vault.md) (how the writes are made and verified), [approvals](approvals.md), [security](security.md), [events](events.md) (`credential_create`, `credential_rotate_*`, `rotation_*`), [metrics](metrics.md) (`ferrowarden_credential_creates_total`, `ferrowarden_credential_rotations_total`, `ferrowarden_rotation_items`), [notifications](notifications.md#the-rotation-digest).

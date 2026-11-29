@@ -114,6 +114,16 @@ Rules:
 
 ---
 
+## Credentials that are due for rotation
+
+The operator can mark a credential with a due date (a `ferrowarden_rotate_days` or `ferrowarden_rotate_date` field on its vault item), and Ferrowarden tells them when it is near. You can see it too: in `GET /v1/credentials?detail=true` an entry has `"due_date": "2026-12-02"` (a UTC day), `"rotation_due": true` when that is 7 days away or less (or already past), and `"rotation_overdue": true` when it has passed. All three are absent when there is no due date, and they use today's date.
+
+- If you maintain a credential and it shows `rotation_due`, **offer to rotate it** (below) if it is in the managed collection and your key has a `rotate` pattern for it; for any other credential, **tell the user** it is due (and since when, if `rotation_overdue`). Rotating still needs the person's approval; do not rotate without being asked or without an agreed maintenance task.
+- A fixed `due_date` does not move when the password is changed: after a rotation, tell the user the date field needs updating if it is still in the past.
+- You cannot change or clear a due date. Never guess a date.
+
+---
+
 ## Rotating a credential's password
 
 When the user wants the password of a credential changed (it must be one in the managed collection, and your key needs a `rotate` pattern for its name: otherwise `403` `credential_rotate_out_of_scope` or `credential_not_managed`: tell the user, do not try other names), rotate it in **two phases**, so that the service is never locked out. You never see either password.
@@ -342,7 +352,7 @@ When you need to make an API call that requires credentials:
 4. Use the returned `status`, `headers`, and `body` as you would use any HTTP response.
 5. If the service needs a login first, add `capture` to the login request and use `{{session:name}}` afterwards.
 6. If you are setting up a new service that needs a new account, ask for the credential with `POST /v1/credentials` (a person approves it) and use the placeholder it returns: see "Creating a credential for a new service".
-7. If the user wants a credential's password changed, rotate it in two phases (start, change it at the service with `{{vault:name:next}}`, commit): see "Rotating a credential's password".
+7. If the user wants a credential's password changed, rotate it in two phases (start, change it at the service with `{{vault:name:next}}`, commit): see "Rotating a credential's password". A credential whose listing entry shows `rotation_due` or `rotation_overdue` is due for it: see "Credentials that are due for rotation".
 
 A machine-readable description of this API is available too: `GET /v1/openapi.json` with your `X-Agent-Key` returns an OpenAPI 3.1 document listing the operations you can call.
 

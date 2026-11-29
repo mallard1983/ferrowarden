@@ -347,6 +347,7 @@ async fn harness(opts: Opts) -> Harness {
         metrics: Default::default(),
         sessions: Default::default(),
         approval: Default::default(),
+        reminders: Default::default(),
     };
     let events = Arc::new(EventLog::buffer_only(1000));
     let mut app = AppState::new(config.clone(), events.clone());

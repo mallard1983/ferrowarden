@@ -55,24 +55,29 @@ pub enum Category {
     /// A request is waiting for a human to approve or deny it. Sent once per
     /// new pending approval; on whenever a notifier is configured.
     Approval,
+    /// The daily rotation reminders: one digest per check, when an item is
+    /// due, overdue or has a rotation left pending. On by default.
+    Rotation,
 }
 
 impl Category {
-    pub const ALL: [Category; 6] = [
+    pub const ALL: [Category; 7] = [
         Category::Blocked,
         Category::AuthFailure,
         Category::Vault,
         Category::Admin,
         Category::System,
         Category::Approval,
+        Category::Rotation,
     ];
     /// Enabled when `notify.events` is not set.
-    pub const DEFAULT: [Category; 5] = [
+    pub const DEFAULT: [Category; 6] = [
         Category::Blocked,
         Category::AuthFailure,
         Category::Vault,
         Category::System,
         Category::Approval,
+        Category::Rotation,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -83,6 +88,7 @@ impl Category {
             Category::Admin => "admin",
             Category::System => "system",
             Category::Approval => "approval",
+            Category::Rotation => "rotation",
         }
     }
 

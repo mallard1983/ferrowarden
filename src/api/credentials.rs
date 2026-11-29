@@ -45,6 +45,18 @@ pub struct CredentialDetail {
     /// abort it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation_id: Option<String>,
+    /// The day the credential has to be rotated (`YYYY-MM-DD`, UTC), from its
+    /// `ferrowarden_rotate_days` or `ferrowarden_rotate_date` field. Omitted
+    /// when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
+    /// The due date is seven days away or less, or already past: an agent
+    /// that maintains this credential can rotate it now.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rotation_due: bool,
+    /// The due date is past.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rotation_overdue: bool,
     /// For a card: value name (`number`, `code`, `exp_month`, `exp_year`,
     /// `cardholder`, `brand`) -> placeholder, for the values the card holds.
     /// Never a value, not even the last digits.
@@ -79,15 +91,16 @@ pub struct CredentialDetail {
 pub(crate) fn visible_details(
     credentials: &CredentialMap,
     policy: &KeyPolicy,
+    today: chrono::NaiveDate,
 ) -> Vec<CredentialDetail> {
     credentials
         .iter()
         .filter(|(name, _)| policy.allows_credential(name))
-        .map(|(name, entries)| detail(name, entries))
+        .map(|(name, entries)| detail(name, entries, today))
         .collect()
 }
 
-fn detail(name: &str, entries: &[CredentialEntry]) -> CredentialDetail {
+fn detail(name: &str, entries: &[CredentialEntry], today: chrono::NaiveDate) -> CredentialDetail {
     let mut d = CredentialDetail {
         name: name.to_string(),
         kind: None,
@@ -97,6 +110,9 @@ fn detail(name: &str, entries: &[CredentialEntry]) -> CredentialDetail {
         rotation_id: None,
         card: BTreeMap::new(),
         approval: None,
+        due_date: None,
+        rotation_due: false,
+        rotation_overdue: false,
         username: None,
         totp: None,
         notes: None,
@@ -117,6 +133,13 @@ fn detail(name: &str, entries: &[CredentialEntry]) -> CredentialDetail {
     };
     d.kind = Some(entry.kind.as_str());
     d.bound_to = entry.uris.clone();
+    if let Some(due) = entry.due {
+        // The current date, not the last daily check's.
+        let days_left = due.days_left(today);
+        d.due_date = Some(due.date.to_string());
+        d.rotation_due = days_left <= crate::reminders::SOON_DAYS;
+        d.rotation_overdue = days_left < 0;
+    }
     if entry.reprompt {
         d.unavailable = Some(
             "master password re-prompt is enabled on this item; agents cannot use it until approvals are supported"
@@ -262,7 +285,7 @@ async fn list(
 
     let credentials = state.credentials.read().await;
     let (body, count) = if detailed {
-        let list = visible_details(&credentials, policy);
+        let list = visible_details(&credentials, policy, chrono::Utc::now().date_naive());
         let count = list.len();
         (serde_json::to_value(list), count)
     } else {

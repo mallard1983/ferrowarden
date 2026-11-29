@@ -64,6 +64,7 @@ enum Op {
     DenyApproval,
     RevokeGrant,
     AdminRotateAbort,
+    RunReminders,
 }
 
 /// One route of the HTTP API.
@@ -82,7 +83,7 @@ pub struct Route {
 /// router from this table, and a unit test compares it with `docs/openapi.yaml`,
 /// so a route cannot be added without being described there.
 #[rustfmt::skip]
-pub const ROUTES: [Route; 24] = [
+pub const ROUTES: [Route; 25] = [
     Route { method: "GET", path: "/health", group: Group::Public, op: Op::Health },
     Route { method: "GET", path: "/v1/openapi.json", group: Group::Agent, op: Op::OpenApi },
     Route { method: "GET", path: "/v1/credentials", group: Group::Agent, op: Op::ListCredentials },
@@ -107,6 +108,7 @@ pub const ROUTES: [Route; 24] = [
     Route { method: "POST", path: "/v1/admin/approvals/{id}/deny", group: Group::Admin, op: Op::DenyApproval },
     Route { method: "DELETE", path: "/v1/admin/grants/{id}", group: Group::Admin, op: Op::RevokeGrant },
     Route { method: "POST", path: "/v1/admin/credentials/{name}/rotate/abort", group: Group::Admin, op: Op::AdminRotateAbort },
+    Route { method: "POST", path: "/v1/admin/reminders/run", group: Group::Admin, op: Op::RunReminders },
 ];
 
 /// The axum method filter for a table entry's method.
@@ -148,6 +150,7 @@ fn handler(route: &Route) -> MethodRouter<Arc<AppState>> {
         Op::DenyApproval => on(f, approval_service::deny_approval),
         Op::RevokeGrant => on(f, approval_service::revoke_grant_route),
         Op::AdminRotateAbort => on(f, rotate_credential::admin_abort_route),
+        Op::RunReminders => on(f, admin::run_reminders),
     }
 }
 

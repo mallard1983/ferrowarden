@@ -16,6 +16,7 @@ pub mod fake;
 pub mod model;
 pub mod native;
 pub mod refresh;
+pub mod rotation;
 pub mod unlock;
 
 use zeroize::Zeroizing;

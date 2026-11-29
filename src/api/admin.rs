@@ -448,6 +448,71 @@ fn notify_test_too_soon(wait: u64) -> Response {
         .into_response()
 }
 
+/// Query parameters of `POST /v1/admin/reminders/run`: only `replay`, at most
+/// once, `true` or `false`. Unknown or repeated parameters are rejected.
+fn parse_replay(params: &[(String, String)]) -> FerroResult<bool> {
+    let mut replay = None;
+    for (k, v) in params {
+        if k != "replay" {
+            return Err(FerroError::InvalidRequest(format!(
+                "unknown query parameter {:?}; only `replay` is allowed",
+                truncate(k, 64)
+            )));
+        }
+        if replay.replace(v).is_some() {
+            return Err(FerroError::InvalidRequest(
+                "query parameter `replay` may be given only once".to_string(),
+            ));
+        }
+    }
+    match replay.map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(FerroError::InvalidRequest(
+            "`replay` must be true or false".to_string(),
+        )),
+    }
+}
+
+/// POST /v1/admin/reminders/run
+///
+/// Run the rotation reminder check now, as the daily one does (docs/managed-credentials.md,
+/// "Rotation reminders"): sync, emit the events and the digest, and record
+/// the day as checked. Answers with the counts. `?replay=true` covers one day
+/// whatever the last check was, so a check that already ran today reports
+/// today's stages again. With the vault locked, or a sync that fails,
+/// nothing is emitted or recorded: 503. Admin auth required.
+pub async fn run_reminders(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> FerroResult<Json<crate::reminders::Summary>> {
+    const ENDPOINT: &str = "/v1/admin/reminders/run";
+    authenticate_admin(&state, &ctx, &headers, ENDPOINT)?;
+    let replay = match parse_replay(&params) {
+        Ok(replay) => replay,
+        Err(e) => {
+            emit_rejected(&state.events, &ctx, None, ENDPOINT, &e);
+            return Err(e);
+        }
+    };
+    state
+        .reminders
+        .run(
+            &state,
+            chrono::Utc::now(),
+            crate::reminders::Trigger::Api,
+            replay,
+        )
+        .await
+        .map(Json)
+        .map_err(|skipped| match skipped {
+            crate::reminders::Skipped::Locked => FerroError::VaultLocked,
+            crate::reminders::Skipped::SyncFailed => FerroError::VaultUnavailable,
+        })
+}
+
 /// Check the admin key. Accepts `X-Admin-Key: <key>` (documented) and, for
 /// backward compatibility with earlier releases of `/v1/unlock`,
 /// `Authorization: Bearer <key>`. A failure is recorded as an `admin_auth`

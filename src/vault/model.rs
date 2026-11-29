@@ -3,6 +3,8 @@
 
 use zeroize::Zeroizing;
 
+pub use super::rotation::RotationDue;
+
 /// Name of the reserved custom field that lists a credential's host bindings
 /// (comma- or newline-separated URIs). It provides bindings for secure notes
 /// and overrides a login's URIs when present. Not offered as a selectable field.
@@ -311,6 +313,17 @@ pub struct CredentialEntry {
     /// The collections the item is in (organisation items), as the sync lists
     /// them. A rotation is only ever done to an item in the managed one.
     pub collection_ids: Vec<String>,
+    /// When the item has to be rotated, from its `ferrowarden_rotate_days` or
+    /// `ferrowarden_rotate_date` field, and which of them says so
+    /// ([`super::rotation`]). `None` when it has neither, or none is usable.
+    pub due: Option<RotationDue>,
+    /// One of the two reminder fields could not be used (a value that does
+    /// not parse, a repeated field, a field of another type): the sync
+    /// reports it, and the item is not tracked by that field.
+    pub rotation_field_invalid: bool,
+    /// The item's `revisionDate`: its last edit. A pending rotation's field
+    /// write set it, so it stands in for when the rotation started.
+    pub revision_date: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl CredentialEntry {
@@ -334,6 +347,9 @@ impl CredentialEntry {
             rotation_id: None,
             next_replaced: false,
             collection_ids: Vec::new(),
+            due: None,
+            rotation_field_invalid: false,
+            revision_date: None,
         }
     }
 
@@ -442,6 +458,9 @@ pub struct SyncStats {
     /// Items whose `ferrowarden_approval` value is not `required`, as of the
     /// last listing (to report a change once, not on every refresh).
     approval_invalid: std::sync::atomic::AtomicU64,
+    /// Items with an unusable rotation reminder field, as of the last
+    /// listing (to report a change once, not on every refresh).
+    rotation_invalid: std::sync::atomic::AtomicU64,
     /// The managed collection's problem code as of the last listing, to report
     /// a change once, not on every refresh.
     managed_problem: std::sync::Mutex<Option<&'static str>>,
@@ -465,6 +484,15 @@ impl SyncStats {
     /// is not `required`; returns the number before.
     pub fn swap_approval_invalid(&self, n: usize) -> u64 {
         self.approval_invalid.swap(
+            u64::try_from(n).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        )
+    }
+
+    /// Record how many items carry an unusable rotation reminder field;
+    /// returns the number before.
+    pub fn swap_rotation_invalid(&self, n: usize) -> u64 {
+        self.rotation_invalid.swap(
             u64::try_from(n).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         )

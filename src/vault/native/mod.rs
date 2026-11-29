@@ -897,6 +897,7 @@ impl Vault for NativeVault {
         if super::model::is_approval_field_name(field)
             || super::model::is_next_field_name(field)
             || super::model::is_rotation_field_name(field)
+            || super::rotation::is_rotation_reminder_field_name(field)
         {
             return Err(FerroError::CredentialNotFound(label.to_string()));
         }

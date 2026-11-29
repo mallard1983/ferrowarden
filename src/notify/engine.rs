@@ -67,6 +67,8 @@ pub enum Class {
     CredentialRotated,
     /// A pending rotation was aborted.
     RotationAborted,
+    /// The daily rotation check found something to report.
+    RotationDigest,
 }
 
 impl Class {
@@ -87,6 +89,7 @@ impl Class {
             | Class::RotationAborted => Category::Admin,
             Class::EventsDropped => Category::System,
             Class::ApprovalRequested => Category::Approval,
+            Class::RotationDigest => Category::Rotation,
         }
     }
 }
@@ -133,6 +136,10 @@ pub fn classify(event: &SecurityEvent) -> Option<Class> {
             Some(Class::RotationAborted)
         }
         Action::EventsDropped => Some(Class::EventsDropped),
+        // One digest per check, only when the check found something.
+        Action::RotationCheck if e.outcome == Outcome::Success && rotation_items(event) > 0 => {
+            Some(Class::RotationDigest)
+        }
         Action::ApprovalRequested if e.outcome == Outcome::Success => {
             Some(Class::ApprovalRequested)
         }
@@ -290,6 +297,16 @@ impl Engine {
                 dropped_count(event),
                 false,
             ),
+            // One digest per check. It skips the per-subject limit (a check is
+            // at most a daily event) and the hourly cap (see `submit`).
+            Class::RotationDigest => (
+                "rotation".to_string(),
+                Kind::RotationDigest {
+                    overdue: detail_count(event, "overdue_count") > 0,
+                },
+                rotation_items(event),
+                true,
+            ),
             // One prompt per approval: the subject is the approval itself, so
             // the per-subject limit never holds one back.
             Class::ApprovalRequested => (
@@ -388,9 +405,15 @@ impl Engine {
         // (`approval.max_requests_per_key_per_hour`). Neither is the vault
         // recovery notice: it only follows a lock notice that went out, it is
         // sent once (`lock_notified`), and without it the operator would be
-        // left believing the vault is still locked. Both count towards the cap.
+        // left believing the vault is still locked. Nor is the rotation
+        // digest: it is one message a day however many items it lists, and a
+        // reminder that is held back is a missed rotation. All of them count
+        // towards the cap.
         if self.hour.sent >= self.s.max_per_hour
-            && !matches!(cand.kind, Kind::ApprovalRequest | Kind::VaultRecovered)
+            && !matches!(
+                cand.kind,
+                Kind::ApprovalRequest | Kind::VaultRecovered | Kind::RotationDigest { .. }
+            )
         {
             self.hour.suppressed += cand.count;
             self.stats
@@ -539,6 +562,25 @@ fn evict_oldest<K: Clone + Eq + std::hash::Hash, V>(
     for (_, k) in by_age.into_iter().take(remove) {
         map.remove(&k);
     }
+}
+
+/// A count in an event's details, 0 when it has none.
+fn detail_count(event: &SecurityEvent, key: &str) -> u64 {
+    event
+        .ferrowarden
+        .details
+        .as_ref()
+        .and_then(|d| d.get(key))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+}
+
+/// How many items a `rotation_check` event reports: due, overdue and pending.
+fn rotation_items(event: &SecurityEvent) -> u64 {
+    ["due_count", "overdue_count", "pending_count"]
+        .iter()
+        .map(|k| detail_count(event, k))
+        .sum()
 }
 
 /// The number an `events_dropped` event reports (at least 1).

@@ -102,6 +102,10 @@ pub struct AppState {
     /// write and the cache refresh of one create happen while it is held, so
     /// two approved requests for one name cannot both pass the check.
     pub create_lock: Arc<tokio::sync::Mutex<()>>,
+
+    /// The daily rotation reminder check and the record of its last run
+    /// (docs/managed-credentials.md, "Rotation reminders").
+    pub reminders: Arc<crate::reminders::Runner>,
 }
 
 /// The certificates of `forward_ca_file`, or none when it is not set. The
@@ -155,6 +159,7 @@ impl AppState {
         // startup (file mode) or on first POST /v1/unlock (manual mode).
         let target_policy = Arc::new(TargetPolicy::from_config(&config));
         let notify = Arc::new(NotifyHandle::disabled(config.notify.categories()));
+        let config_keys_file = config.keys_file.clone();
         Self {
             config,
             vault,
@@ -171,6 +176,7 @@ impl AppState {
             sessions: Arc::new(SessionStore::default()),
             approvals: Arc::new(ApprovalStore::default()),
             create_lock: Arc::new(tokio::sync::Mutex::new(())),
+            reminders: Arc::new(crate::reminders::Runner::new(config_keys_file.as_deref())),
         }
     }
 

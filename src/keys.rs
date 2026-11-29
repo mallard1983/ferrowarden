@@ -221,7 +221,15 @@ pub fn load(path: &Path) -> io::Result<Vec<StoredKey>> {
 pub fn save(path: &Path, keys: &[StoredKey]) -> io::Result<()> {
     let json = serde_json::to_string_pretty(keys)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_atomic(path, json.as_bytes())
+}
 
+/// Replace the file at `path` with `data`, atomically: the data goes to a
+/// fresh, randomly named, owner-only temporary file next to it (created
+/// exclusively, so an existing entry or symlink is never opened), is synced,
+/// and is renamed over `path`. Shared by the key store and the reminders'
+/// state file ([`crate::reminders`]).
+pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     // Create parent directories if they don't exist
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
@@ -232,14 +240,14 @@ pub fn save(path: &Path, keys: &[StoredKey]) -> io::Result<()> {
     };
     let file_name = path
         .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "key file has no name"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?;
 
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(file_name);
     tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
     let tmp = dir.join(tmp_name);
 
-    let result = write_private(&tmp, json.as_bytes()).and_then(|()| std::fs::rename(&tmp, path));
+    let result = write_private(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

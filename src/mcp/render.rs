@@ -95,6 +95,17 @@ fn push_credential(out: &mut String, entry: &Value) {
             }
         }
     }
+    // When the credential has to be rotated (its vault item says so).
+    if let Some(date) = obj.get("due_date").and_then(Value::as_str) {
+        let flag = |key: &str| obj.get(key).and_then(Value::as_bool) == Some(true);
+        let _ = if flag("rotation_overdue") {
+            writeln!(out, "    rotation: OVERDUE, it was due {date}")
+        } else if flag("rotation_due") {
+            writeln!(out, "    rotation: due {date}")
+        } else {
+            writeln!(out, "    rotation: due {date} (not yet)")
+        };
+    }
     if let Some(why) = obj.get("unavailable").and_then(Value::as_str) {
         let _ = writeln!(out, "    not available: {why}");
     }

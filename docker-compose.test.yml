@@ -180,7 +180,12 @@ services:
       FERROWARDEN_NOTIFY__WEBHOOK_URL: "http://notify-sink:7777/notify"
       FERROWARDEN_NOTIFY__ALLOW_HTTP: "true"
       FERROWARDEN_NOTIFY_WEBHOOK_TOKEN_FILE: "/run/secrets/notify_webhook_token"
-      FERROWARDEN_NOTIFY__EVENTS: "blocked,auth_failure,vault,system,approval"
+      FERROWARDEN_NOTIFY__EVENTS: "blocked,auth_failure,vault,system,approval,rotation"
+      # The daily rotation check (docs/managed-credentials.md) runs at the end
+      # of the day, so that a Ferrowarden that starts earlier has nothing to
+      # catch up and the tests decide when a check runs (POST
+      # /v1/admin/reminders/run). A check also runs if the stack is up at this time.
+      FERROWARDEN_REMINDERS__CHECK_AT: "23:59"
       FERROWARDEN_NOTIFY__MIN_INTERVAL_SECS: "2"
       FERROWARDEN_NOTIFY__MAX_PER_HOUR: "100000"
       # Prometheus metrics (docs/metrics.md) on their own port, bearer token

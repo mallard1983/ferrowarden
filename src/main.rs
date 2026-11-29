@@ -15,6 +15,7 @@ mod notify;
 mod pki;
 mod policy;
 mod proxy;
+mod reminders;
 mod rotate;
 mod sessions;
 mod state;
@@ -89,6 +90,8 @@ fn startup_event(
             config.vault.managed.setting().is_some(),
         )
         .detail("sessions_enabled", config.sessions.enabled)
+        .detail("reminders_enabled", config.reminders.enabled)
+        .detail("reminders_check_at", config.reminders.check_at.trim())
         .detail("approval_wait_secs", config.approval.wait_secs)
         .detail(
             "approval_pending_ttl_secs",
@@ -424,6 +427,9 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // The daily rotation check: stops with the servers.
+    let reminders = reminders::spawn(state.clone(), stop_rx.clone());
+
     let addr: std::net::SocketAddr = config.bind_addr.parse()?;
 
     // The same certificate serves the API and, if enabled, the UI.
@@ -482,6 +488,13 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     tokio::try_join!(api, ui, metrics_listener)?;
+    if let Some(task) = reminders {
+        // It is told to stop with the listeners; a check in the middle of a
+        // vault call gets the same grace period as an open request.
+        if tokio::time::timeout(SHUTDOWN_GRACE, task).await.is_err() {
+            tracing::warn!("The rotation check did not stop within the shutdown grace period");
+        }
+    }
 
     // Graceful stop: tell the stream, then flush the sinks before exiting.
     events.emit(

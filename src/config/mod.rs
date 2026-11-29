@@ -204,6 +204,57 @@ pub struct Config {
     /// file, `FERROWARDEN_APPROVAL__*` in the environment (docs/approvals.md).
     #[serde(default)]
     pub approval: ApprovalConfig,
+
+    /// The daily rotation reminder check (docs/managed-credentials.md,
+    /// "Rotation reminders"). `[reminders]` in the TOML file,
+    /// `FERROWARDEN_REMINDERS__*` in the environment.
+    #[serde(default)]
+    pub reminders: RemindersConfig,
+}
+
+/// Settings of the daily rotation reminder check.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct RemindersConfig {
+    /// Run the check once a day. Default true. Without a notifier the check
+    /// still emits its events and sets the gauges.
+    pub enabled: bool,
+    /// The time of day, UTC, as `HH:MM` (24 hours). Default `09:00`.
+    pub check_at: String,
+}
+
+impl Default for RemindersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_at: "09:00".to_string(),
+        }
+    }
+}
+
+impl RemindersConfig {
+    /// `check_at` as a time of day: exactly `HH:MM`, two digits each, hours
+    /// 00 to 23 and minutes 00 to 59.
+    pub fn check_time(&self) -> Option<chrono::NaiveTime> {
+        let b = self.check_at.trim().as_bytes();
+        if b.len() != 5 || b[2] != b':' {
+            return None;
+        }
+        let digit = |i: usize| b[i].is_ascii_digit().then(|| u32::from(b[i] - b'0'));
+        let hour = digit(0)? * 10 + digit(1)?;
+        let minute = digit(3)? * 10 + digit(4)?;
+        chrono::NaiveTime::from_hms_opt(hour, minute, 0)
+    }
+
+    fn validate(&self) -> FerroResult<()> {
+        if self.check_time().is_none() {
+            return Err(FerroError::Config(
+                "reminders.check_at must be a time of day in UTC as HH:MM (24 hours), for example 09:00"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Settings of human approval (see docs/approvals.md).
@@ -1049,8 +1100,8 @@ pub struct NotifyConfig {
     /// (`FERROWARDEN_NOTIFY_WEBHOOK_TOKEN`) is optional. Empty disables it.
     pub webhook_url: String,
     /// Categories to notify about: `blocked`, `auth_failure`, `vault`,
-    /// `admin`, `system`, `approval`. A TOML list, or a comma-separated
-    /// string in the environment. Default: all but `admin`.
+    /// `admin`, `system`, `approval`, `rotation`. A TOML list, or a
+    /// comma-separated string in the environment. Default: all but `admin`.
     #[serde(deserialize_with = "string_or_list")]
     pub events: Vec<String>,
     /// At most one notification per category and subject in this many
@@ -1170,7 +1221,7 @@ impl NotifyConfig {
                 .filter(|n| crate::notify::Category::parse(n).is_none())
                 .collect();
             return err(format!(
-                "notify.events has unknown categories {bad:?}; valid: blocked, auth_failure, vault, admin, system, approval"
+                "notify.events has unknown categories {bad:?}; valid: blocked, auth_failure, vault, admin, system, approval, rotation"
             ));
         }
         if self.max_per_hour == 0 || self.auth_failure_threshold == 0 {
@@ -1500,6 +1551,7 @@ impl Config {
         self.metrics.validate(&self.bind_addr, &self.ui.bind)?;
         self.sessions.validate()?;
         self.approval.validate()?;
+        self.reminders.validate()?;
         for warning in self.vault.validate(self.bw_serve_url.is_some())? {
             tracing::warn!("{warning}");
         }

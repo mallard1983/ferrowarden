@@ -80,6 +80,19 @@ pub struct StatusPage<'a> {
     /// `vault.allow_cards` is on: agents can use payment cards, each use with
     /// a human's approval.
     pub cards_enabled: bool,
+    /// Items by rotation reminder state (docs/managed-credentials.md).
+    pub rotation: RotationView,
+}
+
+/// The rotation reminders on the status page: counts only, never names.
+pub struct RotationView {
+    /// `reminders.enabled`.
+    pub enabled: bool,
+    /// The daily check time, `HH:MM` UTC.
+    pub check_at: String,
+    pub due: usize,
+    pub overdue: usize,
+    pub pending: usize,
 }
 
 /// The managed collection on the status page (docs/managed-credentials.md).

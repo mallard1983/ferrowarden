@@ -124,3 +124,92 @@ async fn not_configured_says_nothing() {
         .iter()
         .all(|e| e["ferrowarden"]["details"].get("warnings").is_none()));
 }
+
+// ── Rotation reminder fields ──────────────────────────────────────────────────
+
+/// Show an item with an unusable reminder field, and return its id.
+fn add_invalid_reminder(state: &AppState, name: &str) -> String {
+    let fake = fake(state);
+    fake.add_item(name, &["https://a.example"]);
+    let id = fake
+        .item_id(name)
+        .expect("the item that was just added is listed");
+    fake.edit_item(&id, |e| e.rotation_field_invalid = true);
+    id
+}
+
+#[tokio::test]
+async fn unusable_rotation_fields_are_reported_as_a_count_once_per_change() {
+    let state = state();
+    let first = add_invalid_reminder(&state, "svc_one");
+    refresh_credentials(&state).await.unwrap();
+    refresh_credentials(&state).await.unwrap();
+    let warned = |state: &AppState| -> Vec<serde_json::Value> {
+        // Oldest first (the buffer answers newest first).
+        let mut found: Vec<_> = syncs(state)
+            .into_iter()
+            .filter(|e| e["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"].is_u64())
+            .collect();
+        found.reverse();
+        found
+    };
+    // One event for the first listing, not one per refresh.
+    let events = warned(&state);
+    assert_eq!(events.len(), 1);
+    let details = &events[0]["ferrowarden"]["details"];
+    assert_eq!(details["warnings"]["rotation_field_invalid"], 1);
+    // The item's random id, never its name.
+    assert_eq!(
+        details["rotation_field_invalid_ids"],
+        serde_json::json!([first])
+    );
+    assert!(!events[0].to_string().contains("svc_one"));
+
+    // A second item is news again; the same count is not; fixing them is not.
+    add_invalid_reminder(&state, "svc_two");
+    refresh_credentials(&state).await.unwrap();
+    refresh_credentials(&state).await.unwrap();
+    let events = warned(&state);
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[1]["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"],
+        2
+    );
+    fake(&state).edit_item(&first, |e| e.rotation_field_invalid = false);
+    refresh_credentials(&state).await.unwrap();
+    // One left is a change (2 to 1), and it is reported with its new count.
+    assert_eq!(warned(&state).len(), 3);
+}
+
+#[tokio::test]
+async fn items_with_usable_rotation_fields_say_nothing() {
+    let state = state();
+    fake(&state).add_item("svc", &["https://a.example"]);
+    refresh_credentials(&state).await.unwrap();
+    refresh_credentials(&state).await.unwrap();
+    assert!(syncs(&state)
+        .iter()
+        .all(|e| e["ferrowarden"]["details"].get("warnings").is_none()
+            && e["ferrowarden"]["details"]
+                .get("rotation_field_invalid_ids")
+                .is_none()));
+}
+
+#[tokio::test]
+async fn refresh_synced_says_whether_the_server_was_reached() {
+    let state = state();
+    assert!(refresh_synced(&state).await.unwrap());
+    // The server cannot be reached: the cache is rebuilt from the old copy.
+    fake(&state).fail_sync(true);
+    assert!(!refresh_synced(&state).await.unwrap());
+    // refresh_credentials, as before, does not treat that as an error.
+    assert!(refresh_credentials(&state).await.is_ok());
+    fake(&state).fail_sync(false);
+    assert!(refresh_synced(&state).await.unwrap());
+    // A locked vault is an error.
+    fake(&state).set_locked(true);
+    assert!(matches!(
+        refresh_synced(&state).await,
+        Err(FerroError::VaultLocked)
+    ));
+}

@@ -676,7 +676,7 @@ pub async fn compute_preview(
     }
     let credentials = state.credentials.read().await.clone();
 
-    let details = visible_details(&credentials, &draft);
+    let details = visible_details(&credentials, &draft, chrono::Utc::now().date_naive());
     let mut gained = Vec::new();
     let mut lost = Vec::new();
     for name in credentials.keys() {

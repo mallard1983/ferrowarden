@@ -261,3 +261,24 @@ fn a_card_is_listed_with_its_placeholders_and_the_every_use_rule() {
     assert!(text.contains("retry the identical request"));
     assert!(text.contains("bound to: https://shop.example"));
 }
+
+#[test]
+fn the_listing_text_says_when_a_credential_is_due_for_rotation() {
+    let entries = vec![
+        json!({ "name": "later", "due_date": "2027-02-01" }),
+        json!({ "name": "soon", "due_date": "2026-12-02", "rotation_due": true }),
+        json!({ "name": "late", "due_date": "2026-11-20", "rotation_due": true, "rotation_overdue": true }),
+        json!({ "name": "none" }),
+    ];
+    let text = credentials_text(&entries);
+    assert!(
+        text.contains("rotation: due 2027-02-01 (not yet)"),
+        "{text}"
+    );
+    assert!(text.contains("rotation: due 2026-12-02\n"), "{text}");
+    assert!(
+        text.contains("rotation: OVERDUE, it was due 2026-11-20"),
+        "{text}"
+    );
+    assert_eq!(text.matches("rotation:").count(), 3);
+}

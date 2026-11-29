@@ -62,6 +62,8 @@ fn login(k: &SymKey) -> RawCipher {
         key: None,
         deleted_date: None,
         archived_date: None,
+        creation_date: None,
+        revision_date: None,
         view_password: None,
         collection_ids: Vec::new(),
         card: None,
@@ -87,6 +89,7 @@ fn login(k: &SymKey) -> RawCipher {
                     match_type: Some(0),
                 },
             ]),
+            password_revision_date: None,
         }),
         fields: Some(vec![
             RawField {
@@ -750,4 +753,234 @@ fn unknown_type_custom_fields_are_ignored_by_the_listing_and_the_lookup() {
         field_value(&v.ring.view(), &c, "unknown", "x"),
         Err(FerroError::CredentialNotFound(_))
     ));
+}
+
+// ── The reserved rotation reminder fields ─────────────────────────────────────
+
+/// A login created on 2026-09-01, its password changed on 2026-10-01, last
+/// edited on 2026-11-20, with the given reminder fields: (name, value,
+/// field type).
+fn with_reminder_fields(v: &Vault, fields: &[(&str, Option<&str>, u32)]) -> RawCipher {
+    let mut c = login(&v.user);
+    c.creation_date = Some("2026-09-01T10:00:00.000000Z".to_string());
+    c.revision_date = Some("2026-11-20T10:00:00.000000Z".to_string());
+    c.login.as_mut().unwrap().password_revision_date = Some("2026-10-01T10:00:00.000000Z".into());
+    for (name, value, field_type) in fields {
+        c.fields.as_mut().unwrap().push(RawField {
+            name: e(&v.user, name),
+            value: value.and_then(|text| e(&v.user, text)),
+            field_type: *field_type,
+            linked_id: None,
+        });
+    }
+    c
+}
+
+fn due_of(v: &Vault, c: &RawCipher) -> (Option<(String, &'static str)>, bool) {
+    let (_, entry) = build_metadata(&v.ring.view(), c).unwrap();
+    (
+        entry.due.map(|d| (d.date.to_string(), d.rule.as_str())),
+        entry.rotation_field_invalid,
+    )
+}
+
+fn days_due(date: &str) -> Option<(String, &'static str)> {
+    Some((date.to_string(), "days"))
+}
+
+fn date_due(date: &str) -> Option<(String, &'static str)> {
+    Some((date.to_string(), "date"))
+}
+
+#[test]
+fn an_item_without_reminder_fields_has_no_due_date() {
+    let v = vault();
+    let (_, entry) = build_metadata(&v.ring.view(), &login(&v.user)).unwrap();
+    assert_eq!(entry.due, None);
+    assert!(!entry.rotation_field_invalid);
+    assert_eq!(entry.revision_date, None);
+}
+
+#[test]
+fn rotate_days_counts_from_the_password_revision_date() {
+    let v = vault();
+    // A text field and a hidden one work alike.
+    for field_type in [0, 1] {
+        let c = with_reminder_fields(&v, &[("ferrowarden_rotate_days", Some("30"), field_type)]);
+        assert_eq!(due_of(&v, &c), (days_due("2026-10-31"), false));
+    }
+}
+
+#[test]
+fn rotate_days_counts_from_the_creation_date_while_the_password_never_changed() {
+    let v = vault();
+    let mut c = with_reminder_fields(&v, &[("ferrowarden_rotate_days", Some("30"), 0)]);
+    // Vaultwarden leaves it null until the password is first changed.
+    c.login.as_mut().unwrap().password_revision_date = None;
+    assert_eq!(due_of(&v, &c), (days_due("2026-10-01"), false));
+    // Neither date: nothing to count from, and nothing to fix in the field.
+    c.creation_date = None;
+    assert_eq!(due_of(&v, &c), (None, false));
+}
+
+#[test]
+fn rotate_days_of_an_item_without_a_password_counts_from_its_last_edit() {
+    let v = vault();
+    // A secure note.
+    let mut c = with_reminder_fields(&v, &[("ferrowarden_rotate_days", Some("10"), 0)]);
+    c.item_type = 2;
+    c.login = None;
+    assert_eq!(due_of(&v, &c), (days_due("2026-11-30"), false));
+    // A login with no password.
+    let mut c = with_reminder_fields(&v, &[("ferrowarden_rotate_days", Some("10"), 0)]);
+    c.login.as_mut().unwrap().password = None;
+    assert_eq!(due_of(&v, &c), (days_due("2026-11-30"), false));
+}
+
+#[test]
+fn rotate_date_is_the_due_date_whatever_the_item_holds() {
+    let v = vault();
+    let c = with_reminder_fields(&v, &[("ferrowarden_rotate_date", Some("2026-12-24"), 0)]);
+    assert_eq!(due_of(&v, &c), (date_due("2026-12-24"), false));
+}
+
+#[test]
+fn field_names_match_in_any_case_and_with_stray_spaces() {
+    let v = vault();
+    let c = with_reminder_fields(
+        &v,
+        &[
+            ("  Ferrowarden_Rotate_Date ", Some(" 2026-12-24 "), 0),
+            ("FERROWARDEN_ROTATE_DAYS", Some("500"), 0),
+        ],
+    );
+    // The earlier date wins: the fixed one.
+    assert_eq!(due_of(&v, &c), (date_due("2026-12-24"), false));
+}
+
+#[test]
+fn with_both_fields_the_earlier_date_wins() {
+    let v = vault();
+    let both = |days: &str, date: &str| {
+        let c = with_reminder_fields(
+            &v,
+            &[
+                ("ferrowarden_rotate_days", Some(days), 0),
+                ("ferrowarden_rotate_date", Some(date), 0),
+            ],
+        );
+        due_of(&v, &c)
+    };
+    assert_eq!(both("30", "2026-12-24"), (days_due("2026-10-31"), false));
+    assert_eq!(both("90", "2026-12-24"), (date_due("2026-12-24"), false));
+}
+
+#[test]
+fn an_invalid_value_is_flagged_and_the_other_field_still_applies() {
+    let v = vault();
+    for (i, days) in ["0", "3651", "30d", "", "-5"].into_iter().enumerate() {
+        let c = with_reminder_fields(
+            &v,
+            &[
+                ("ferrowarden_rotate_days", Some(days), 0),
+                ("ferrowarden_rotate_date", Some("2026-12-24"), 0),
+            ],
+        );
+        assert_eq!(due_of(&v, &c), (date_due("2026-12-24"), true), "case {i}");
+    }
+    for (i, date) in ["2026-02-30", "11/12/2026", "2026-1-5", "2026-12-24T09:00"]
+        .into_iter()
+        .enumerate()
+    {
+        let c = with_reminder_fields(
+            &v,
+            &[
+                ("ferrowarden_rotate_days", Some("30"), 0),
+                ("ferrowarden_rotate_date", Some(date), 0),
+            ],
+        );
+        assert_eq!(due_of(&v, &c), (days_due("2026-10-31"), true), "case {i}");
+    }
+    // A field with no value at all.
+    let c = with_reminder_fields(&v, &[("ferrowarden_rotate_date", None, 0)]);
+    assert_eq!(due_of(&v, &c), (None, true));
+}
+
+#[test]
+fn a_repeated_field_is_invalid_and_not_used() {
+    let v = vault();
+    let c = with_reminder_fields(
+        &v,
+        &[
+            ("ferrowarden_rotate_days", Some("30"), 0),
+            ("Ferrowarden_Rotate_Days", Some("60"), 0),
+        ],
+    );
+    assert_eq!(due_of(&v, &c), (None, true));
+    // The other field is not affected by it.
+    let c = with_reminder_fields(
+        &v,
+        &[
+            ("ferrowarden_rotate_days", Some("30"), 0),
+            ("ferrowarden_rotate_days", Some("30"), 0),
+            ("ferrowarden_rotate_date", Some("2026-12-24"), 0),
+        ],
+    );
+    assert_eq!(due_of(&v, &c), (date_due("2026-12-24"), true));
+}
+
+#[test]
+fn a_boolean_or_linked_reminder_field_is_invalid() {
+    let v = vault();
+    for field_type in [2u32, 3] {
+        let c = with_reminder_fields(
+            &v,
+            &[("ferrowarden_rotate_date", Some("2026-12-24"), field_type)],
+        );
+        assert_eq!(due_of(&v, &c), (None, true), "type {field_type}");
+    }
+}
+
+#[test]
+fn a_reminder_value_that_cannot_be_read_flags_the_field_not_the_item() {
+    let v = vault();
+    let mut c = with_reminder_fields(&v, &[("ferrowarden_rotate_date", Some("2026-12-24"), 0)]);
+    c.fields.as_mut().unwrap().last_mut().unwrap().value = Some("2.AAAA|BBBB|CCCC".to_string());
+    // The item is still there (an agent can use it), without a due date.
+    assert_eq!(due_of(&v, &c), (None, true));
+}
+
+#[test]
+fn the_reminder_fields_are_never_listed_as_fields() {
+    let v = vault();
+    let before = build_metadata(&v.ring.view(), &login(&v.user)).unwrap().1;
+    let c = with_reminder_fields(
+        &v,
+        &[
+            ("ferrowarden_rotate_days", Some("30"), 0),
+            ("ferrowarden_rotate_date", Some("2026-12-24"), 1),
+            ("ferrowarden_rotate_date", Some("2026-12-25"), 1),
+        ],
+    );
+    let (_, entry) = build_metadata(&v.ring.view(), &c).unwrap();
+    assert_eq!(entry.fields, before.fields);
+    assert!(matches!(
+        entry.field("ferrowarden_rotate_days"),
+        FieldLookup::Missing
+    ));
+    assert!(matches!(
+        entry.field("ferrowarden_rotate_date"),
+        FieldLookup::Missing
+    ));
+}
+
+#[test]
+fn the_entry_carries_the_items_last_edit() {
+    let v = vault();
+    let c = with_reminder_fields(&v, &[]);
+    let (_, entry) = build_metadata(&v.ring.view(), &c).unwrap();
+    assert_eq!(
+        entry.revision_date.map(|t| t.to_rfc3339()),
+        Some("2026-11-20T10:00:00+00:00".to_string())
+    );
 }
