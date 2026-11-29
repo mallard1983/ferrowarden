@@ -208,3 +208,114 @@ fn provider_ids_round_trip() {
         assert_eq!(Provider::from_id(bad), None);
     }
 }
+
+// ── reading the body of an upstream answer ──
+
+/// A one-shot server that sends `head` + `body`, then closes the connection.
+async fn raw_server(response: Vec<u8>) -> VwClient {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let response = response.clone();
+            tokio::spawn(async move {
+                // Read the request (head and the small form body), then answer.
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(&response).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    let cfg = UiConfig {
+        vaultwarden_url: base,
+        ..UiConfig::default()
+    };
+    VwClient::new(&cfg).unwrap()
+}
+
+fn answer_400(declared_length: usize, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {declared_length}\r\nconnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+async fn token_via(client: &VwClient) -> Result<LoginOutcome, VwError> {
+    client
+        .token("a@example.test", &crate::test_values::random_secret(), None)
+        .await
+}
+
+#[tokio::test]
+async fn a_body_that_fails_after_a_400_is_upstream_not_invalid_credentials() {
+    // The headers promise 100 bytes; the connection ends before any arrives.
+    let c = raw_server(answer_400(100, b"")).await;
+    assert!(matches!(token_via(&c).await, Err(VwError::Upstream)));
+    // Some arrive, not all: a parseable prefix is not a complete answer.
+    let c = raw_server(answer_400(100, br#"{"message":"x"}"#)).await;
+    assert!(matches!(token_via(&c).await, Err(VwError::Upstream)));
+}
+
+#[tokio::test]
+async fn a_429_is_rate_limiting_however_its_body_ends() {
+    // The headers promise a body that never arrives: the status alone says it.
+    let head = |len: usize| {
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    };
+    let c = raw_server(head(100)).await;
+    assert!(matches!(token_via(&c).await, Err(VwError::RateLimited)));
+    // And one far over the limit.
+    let mut big = head(MAX_ERROR_BODY + 1);
+    big.extend(std::iter::repeat_n(b' ', MAX_ERROR_BODY + 1));
+    let c = raw_server(big).await;
+    assert!(matches!(token_via(&c).await, Err(VwError::RateLimited)));
+}
+
+#[tokio::test]
+async fn an_oversized_body_is_upstream() {
+    let big = vec![b' '; MAX_ERROR_BODY + 1];
+    let c = raw_server(answer_400(big.len(), &big)).await;
+    assert!(matches!(token_via(&c).await, Err(VwError::Upstream)));
+}
+
+#[tokio::test]
+async fn a_complete_400_keeps_its_classification() {
+    let body = br#"{"error":"invalid_grant","message":"nope"}"#;
+    let c = raw_server(answer_400(body.len(), body)).await;
+    assert!(matches!(
+        token_via(&c).await,
+        Ok(LoginOutcome::InvalidCredentials)
+    ));
+    let body = br#"{"TwoFactorProviders":[0]}"#;
+    let c = raw_server(answer_400(body.len(), body)).await;
+    assert!(matches!(
+        token_via(&c).await,
+        Ok(LoginOutcome::TwoFactorRequired(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_truncated_prelogin_is_upstream() {
+    let full = br#"{"kdf":0,"kdfIterations":600000}"#;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        full.len() + 40
+    );
+    let mut resp = head.into_bytes();
+    resp.extend_from_slice(full);
+    let c = raw_server(resp).await;
+    assert!(matches!(
+        c.prelogin("a@example.test").await,
+        Err(VwError::Upstream)
+    ));
+}

@@ -61,6 +61,23 @@ pub struct PatchKeyRequest {
     pub create: Patch<Vec<String>>,
     #[serde(default, deserialize_with = "policy::patch_rotate")]
     pub rotate: Patch<Vec<String>>,
+    /// Optional: the `policy_version` of the key as the caller read it. When
+    /// present and the stored policy no longer has it, nothing is saved and
+    /// the answer is `409 policy_changed`. Absent: no check. `null` is
+    /// rejected (a client that sends one means a check, not "no check").
+    #[serde(default, deserialize_with = "base_not_null")]
+    pub base: Option<String>,
+}
+
+/// `base`: a string; `null` is an error naming the field, not another way of
+/// leaving the check out.
+fn base_not_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        Some(base) => Ok(Some(base)),
+        None => Err(serde::de::Error::custom(
+            "`base` must be the policy_version string, not null",
+        )),
+    }
 }
 
 /// `POST /v1/admin/keys/{id}/preview`
@@ -198,6 +215,15 @@ pub async fn patch_key(
         req.approval,
         req.create,
         req.rotate,
+        // A `base` in the body binds the save to the policy the caller read;
+        // without one the body replaces whatever is stored, as before.
+        match req.base.as_deref() {
+            Some(version) => key_service::SaveBase::Reviewed {
+                version,
+                confirmed: true,
+            },
+            None => key_service::SaveBase::Unchecked,
+        },
     )
     .await?;
     Ok(Json(change.summary))

@@ -70,8 +70,13 @@ fn token_in(body: &str) -> String {
 }
 
 async fn edit(b: &mut Browser, h: &Harness, id: &str, extra: &[(&str, &str)]) -> Resp {
-    let csrf = b.get(h, &format!("/ui/keys/{id}")).await.csrf();
+    let page = b.get(h, &format!("/ui/keys/{id}")).await;
+    let (csrf, base) = (page.csrf(), page.base());
     let mut fields = vec![("csrf", csrf.as_str())];
+    // The base the page carried, unless the test names one.
+    if !extra.iter().any(|(k, _)| *k == "base") {
+        fields.push(("base", base.as_str()));
+    }
     fields.extend_from_slice(extra);
     b.post(h, &format!("/ui/keys/{id}"), &fields).await
 }
@@ -1327,4 +1332,219 @@ async fn hostile_key_names_only_appear_escaped_on_every_page() {
         )
         .await;
     assert!(!r.body.contains("\" onfocus=\"x"));
+}
+
+// -- saves are bound to the policy that was reviewed ---------------------------------
+
+/// Another operator saves a policy, through the service the API and the UI share.
+async fn other_operator_sets(h: &Harness, id: &str, creds: &[&str], methods: &[&str]) {
+    let ctx = RequestContext::new("10.0.0.2".parse().unwrap());
+    let strings =
+        |v: &[&str]| crate::policy::Patch::Value(v.iter().map(|s| s.to_string()).collect());
+    key_service::patch_key(
+        &h.app,
+        Caller {
+            ctx: &ctx,
+            via: Via::Api,
+        },
+        id,
+        strings(creds),
+        strings(methods),
+        crate::policy::Patch::Absent,
+        crate::policy::Patch::Absent,
+        crate::policy::Patch::Absent,
+        key_service::SaveBase::Unchecked,
+    )
+    .await
+    .unwrap();
+}
+
+fn stored(h: &Harness, token: &str) -> crate::policy::KeyPolicy {
+    h.app
+        .agent_keys
+        .try_read()
+        .unwrap()
+        .get(&hash_token(token))
+        .unwrap()
+        .policy
+        .clone()
+}
+
+#[tokio::test]
+async fn a_narrowing_save_made_from_a_stale_page_is_refused_not_applied() {
+    let h = harness(full_opts()).await;
+    let (id, token) = api_key(&h, "agent", &["lab_*"], &["GET", "POST"]).await;
+    let mut b = signed_in(&h).await;
+    let page = b.get(&h, &format!("/ui/keys/{id}")).await;
+    let (csrf, base) = (page.csrf(), page.base());
+
+    // Another operator makes it POST-only after this page was loaded.
+    other_operator_sets(&h, &id, &["lab_*"], &["POST"]).await;
+    // This draft is GET-only: narrower than the page's policy, wider than the
+    // stored one. It must not be applied.
+    let r = b
+        .post(
+            &h,
+            &format!("/ui/keys/{id}"),
+            &[
+                ("csrf", csrf.as_str()),
+                ("base", base.as_str()),
+                ("op", "save"),
+                ("credentials", "lab_*"),
+                ("m_GET", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(r.body.contains("changed by someone else"));
+    assert_eq!(stored(&h, &token).methods, vec!["POST"], "not overwritten");
+}
+
+#[tokio::test]
+async fn a_confirmation_cannot_be_replayed_onto_a_policy_changed_after_the_preview() {
+    let h = harness(full_opts()).await;
+    seed(&h).await;
+    let (id, token) = api_key(&h, "agent", &["lab_nas"], &["GET"]).await;
+    let mut b = signed_in(&h).await;
+    let page = b.get(&h, &format!("/ui/keys/{id}")).await;
+    let csrf = page.csrf();
+    let widen = |base: &str, confirm: bool| {
+        let mut f = vec![
+            ("csrf", csrf.clone()),
+            ("base", base.to_string()),
+            ("op", "save".to_string()),
+            ("credentials", "lab_nas\nprod_db".to_string()),
+            ("m_GET", "1".to_string()),
+        ];
+        if confirm {
+            f.push(("confirm", "1".to_string()));
+        }
+        f
+    };
+    let r = super::brand::post_owned(
+        &mut b,
+        &h,
+        &format!("/ui/keys/{id}"),
+        &widen(&page.base(), false),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Confirm save"));
+    // The confirmation form carries the base it was computed against.
+    let confirm_base = r.base();
+    assert_eq!(confirm_base, page.base());
+
+    // A second operator removes lab_nas after the preview.
+    other_operator_sets(&h, &id, &["other"], &["GET"]).await;
+    let r = super::brand::post_owned(
+        &mut b,
+        &h,
+        &format!("/ui/keys/{id}"),
+        &widen(&confirm_base, true),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(r.body.contains("changed by someone else"));
+    assert_eq!(stored(&h, &token).credentials, vec!["other"]);
+
+    // A form without a base is as stale as one with an old base.
+    let mut no_base = widen(&confirm_base, true);
+    no_base.retain(|(k, _)| *k != "base");
+    let r = super::brand::post_owned(&mut b, &h, &format!("/ui/keys/{id}"), &no_base).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(stored(&h, &token).credentials, vec!["other"]);
+
+    // Reviewing the current policy and saving again works.
+    let page = b.get(&h, &format!("/ui/keys/{id}")).await;
+    let r = super::brand::post_owned(
+        &mut b,
+        &h,
+        &format!("/ui/keys/{id}"),
+        &widen(&page.base(), true),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(stored(&h, &token).credentials, vec!["lab_nas", "prod_db"]);
+}
+
+#[tokio::test]
+async fn the_service_refuses_an_unconfirmed_widening_and_a_stale_base_under_the_lock() {
+    let h = harness(full_opts()).await;
+    let (id, token) = api_key(&h, "agent", &["lab_*"], &["GET"]).await;
+    let ctx = RequestContext::new("10.0.0.3".parse().unwrap());
+    let caller = || Caller {
+        ctx: &ctx,
+        via: Via::Ui,
+    };
+    let v = |v: &[&str]| crate::policy::Patch::Value(v.iter().map(|s| s.to_string()).collect());
+    let absent = || crate::policy::Patch::<Vec<String>>::Absent;
+    let current = key_service::get_key(&h.app, &id)
+        .await
+        .unwrap()
+        .policy_version;
+
+    // Widening without a confirmation: refused, nothing written.
+    let e = key_service::patch_key(
+        &h.app,
+        caller(),
+        &id,
+        v(&["*"]),
+        absent(),
+        absent(),
+        absent(),
+        absent(),
+        key_service::SaveBase::Reviewed {
+            version: &current,
+            confirmed: false,
+        },
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(e, crate::error::FerroError::PolicyChanged));
+    assert_eq!(stored(&h, &token).credentials, vec!["lab_*"]);
+
+    // The same, confirmed, against a stale base: refused.
+    let e = key_service::patch_key(
+        &h.app,
+        caller(),
+        &id,
+        v(&["*"]),
+        absent(),
+        absent(),
+        absent(),
+        absent(),
+        key_service::SaveBase::Reviewed {
+            version: "stale",
+            confirmed: true,
+        },
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(e, crate::error::FerroError::PolicyChanged));
+
+    // Confirmed against the exact stored policy: saved.
+    key_service::patch_key(
+        &h.app,
+        caller(),
+        &id,
+        v(&["*"]),
+        absent(),
+        absent(),
+        absent(),
+        absent(),
+        key_service::SaveBase::Reviewed {
+            version: &current,
+            confirmed: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored(&h, &token).credentials, vec!["*"]);
+    let after = key_service::get_key(&h.app, &id)
+        .await
+        .unwrap()
+        .policy_version;
+    assert_ne!(after, current, "the version follows the policy");
 }

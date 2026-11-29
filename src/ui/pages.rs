@@ -297,6 +297,9 @@ pub struct KeyFacts {
     pub approval: Vec<String>,
     pub create: Vec<String>,
     pub rotate: Vec<String>,
+    /// Fingerprint of the saved policy, carried in the forms as the base a
+    /// save is bound to.
+    pub version: String,
 }
 
 #[derive(Template)]

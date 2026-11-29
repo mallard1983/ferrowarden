@@ -36,6 +36,7 @@ May rotate: {% if key.rotate.is_empty() %}<span class="muted">nothing</span>{% e
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="op" value="save">
 <input type="hidden" name="confirm" value="1">
+<input type="hidden" name="base" value="{{ key.version }}">
 <input type="hidden" name="credentials" value="{{ form.patterns }}">
 <input type="hidden" name="approval" value="{{ form.approval }}">
 <input type="hidden" name="create" value="{{ form.create }}">
@@ -130,6 +131,7 @@ May rotate: {% if key.rotate.is_empty() %}<span class="muted">nothing</span>{% e
 <h2 id="edit-h">Edit policy</h2>
 <form method="post" action="/ui/keys/{{ key.id }}">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="base" value="{{ key.version }}">
 <div class="field">
 <label for="credentials">Credential patterns</label>
 <p class="muted hint">One pattern per line. <code>*</code> matches any run of characters; a line with just <code>*</code> allows every credential. Leave empty to allow none.</p>

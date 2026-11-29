@@ -2622,8 +2622,17 @@ impl UiResp {
 
     /// The CSRF token in the page's hidden field.
     fn csrf(&self) -> String {
-        let marker = "name=\"csrf\" value=\"";
-        let start = self.body.find(marker).expect("page has a csrf field") + marker.len();
+        self.hidden("csrf")
+    }
+
+    /// The value of the page's first hidden field `name`.
+    fn hidden(&self, name: &str) -> String {
+        let marker = format!("name=\"{name}\" value=\"");
+        let start = self
+            .body
+            .find(&marker)
+            .unwrap_or_else(|| panic!("page has a {name} field"))
+            + marker.len();
         let end = self.body[start..].find('"').unwrap();
         self.body[start..start + end].to_string()
     }
@@ -3102,8 +3111,11 @@ async fn test_ui_key_lifecycle() {
     let page = b.get(&format!("/ui/keys/{id}")).await;
     assert_eq!(page.status, 200);
     let csrf = page.csrf();
+    // The policy the page shows: a save is bound to it.
+    let base = page.hidden("base");
     let draft = [
         ("csrf", csrf.as_str()),
+        ("base", base.as_str()),
         ("credentials", "test_api_token\nnas_*\nplex_token"),
         ("m_GET", "1"),
     ];

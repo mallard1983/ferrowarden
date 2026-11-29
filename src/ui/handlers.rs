@@ -483,6 +483,7 @@ impl UiState {
         headers: &HeaderMap,
         provider: Option<Provider>,
         next: Option<&str>,
+        clear_pending: bool,
     ) -> Reply {
         let now = self.now();
         let created = {
@@ -495,7 +496,12 @@ impl UiState {
         let Some((id, _csrf)) = created else {
             return self.internal_error();
         };
-        lock(&self.pending).clear();
+        // The password-only path ends any pending sign-in. The second-factor
+        // path has already consumed its own, and must not clear one that a
+        // newer password step has stored since.
+        if clear_pending {
+            lock(&self.pending).clear();
+        }
         lock(&self.lockouts).record_success(ctx.client_ip);
         self.login_event(ctx, Outcome::Success, None, provider, StatusCode::SEE_OTHER);
         let target = next
@@ -853,7 +859,7 @@ pub async fn login_post(
 
     // One verification at a time (see `UiState::login_gate`). A concurrent
     // submission is refused before any work; it is not counted as a failure.
-    let Ok(_verifying) = ui.login_gate.try_acquire() else {
+    let Ok(verifying) = ui.login_gate.clone().try_acquire_owned() else {
         ui.login_event(
             &ctx,
             Outcome::Failure,
@@ -906,16 +912,33 @@ pub async fn login_post(
 
     // Key derivation is CPU-heavy: off the async workers. The closure owns
     // the password and wipes it when it returns; only the hash comes back.
+    //
+    // The closure also owns the gate permit. A blocking task cannot be
+    // stopped, so if this request is dropped (the client went away) the
+    // derivation runs on, and the permit must stay with it: it is released
+    // when the closure's result is dropped, i.e. when the derivation is over,
+    // not when this future is. On the normal path the permit comes back with
+    // the hash, so the gate still covers the token call below.
     let derive_email = email.clone();
-    let derived =
-        tokio::task::spawn_blocking(move || crypto::auth_hash(&password, &derive_email, kdf)).await;
-    let auth_hash = match derived {
-        Ok(Ok(hash)) => hash,
+    #[cfg(test)]
+    let hook = lock(&ui.derive_hook).clone();
+    let derived = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        (crypto::auth_hash(&password, &derive_email, kdf), verifying)
+    })
+    .await;
+    let (auth_hash, _verifying) = match derived {
+        Ok((Ok(hash), permit)) => (hash, permit),
         _ => return upstream_error(StatusCode::BAD_GATEWAY),
     };
 
     match ui.vw.token(&email, &auth_hash, None).await {
-        Ok(LoginOutcome::Authenticated) => ui.start_session(&ctx, headers, None, next.as_deref()),
+        Ok(LoginOutcome::Authenticated) => {
+            ui.start_session(&ctx, headers, None, next.as_deref(), true)
+        }
         Ok(LoginOutcome::TwoFactorRequired(two_factor)) => {
             begin_two_factor(&ui, &ctx, auth_hash, email, two_factor, next)
         }
@@ -1189,11 +1212,26 @@ async fn verify_code(
 
     match result {
         Ok(LoginOutcome::Authenticated) => {
-            let next = lock(&ui.pending)
-                .peek(pending_id, ip, ui.now())
-                .ok()
-                .and_then(|p| p.next.clone());
-            ui.start_session(ctx, headers, Some(provider), next.as_deref())
+            // Validate and consume the pending login in one step: a login
+            // that expired while the code was being checked, was replaced, or
+            // was already used by a concurrent success gets no session.
+            let taken = lock(&ui.pending).take(pending_id, ip, ui.now());
+            match taken {
+                Ok(login) => {
+                    ui.start_session(ctx, headers, Some(provider), login.next.as_deref(), false)
+                }
+                Err(_) => {
+                    lock(&ui.lockouts).record_failure(ip, ui.now());
+                    ui.login_event(
+                        ctx,
+                        Outcome::Failure,
+                        Some(Reason::TwoFactorFailed),
+                        Some(provider),
+                        StatusCode::UNAUTHORIZED,
+                    );
+                    Reply::redirect("/ui/login?m=failed").clear(PENDING_COOKIE)
+                }
+            }
         }
         // Anything but a success on the second step is a rejected code (the
         // server asking for the second factor again counts as a rejection).

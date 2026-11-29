@@ -705,8 +705,13 @@ fn token_in(body: &str) -> String {
 }
 
 async fn edit(b: &mut Browser, h: &Harness, id: &str, extra: &[(&str, &str)]) -> Resp {
-    let csrf = b.get(h, &format!("/ui/keys/{id}")).await.csrf();
+    let page = b.get(h, &format!("/ui/keys/{id}")).await;
+    let (csrf, base) = (page.csrf(), page.base());
     let mut fields = vec![("csrf", csrf.as_str())];
+    // The base the page carried, unless the test names one.
+    if !extra.iter().any(|(k, _)| *k == "base") {
+        fields.push(("base", base.as_str()));
+    }
     fields.extend_from_slice(extra);
     b.post(h, &format!("/ui/keys/{id}"), &fields).await
 }
@@ -1089,8 +1094,10 @@ async fn save_create(
     create: &str,
     confirm: bool,
 ) -> Resp {
+    let base = b.get(h, &format!("/ui/keys/{id}")).await.base();
     let mut fields = vec![
         ("csrf", csrf),
+        ("base", base.as_str()),
         ("op", "save"),
         ("credentials", "*"),
         ("m_GET", "1"),
@@ -1583,8 +1590,10 @@ async fn save_rotate(
     rotate: &str,
     confirm: bool,
 ) -> Resp {
+    let base = b.get(h, &format!("/ui/keys/{id}")).await.base();
     let mut fields = vec![
         ("csrf", csrf),
+        ("base", base.as_str()),
         ("op", "save"),
         ("credentials", "*"),
         ("m_GET", "1"),

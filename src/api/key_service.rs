@@ -105,6 +105,10 @@ pub struct KeySummary {
     /// False for a key created with 0.1.0 that has no policy yet: it is
     /// deny-all until one is set with PATCH.
     pub policy_set: bool,
+    /// Fingerprint of the policy as saved ([`KeyPolicy::fingerprint`]). Send it
+    /// back as `base` in a PATCH to make the save fail with `409
+    /// policy_changed` when the policy was changed in the meantime.
+    pub policy_version: String,
 }
 
 impl KeySummary {
@@ -119,8 +123,24 @@ impl KeySummary {
             create: k.policy.create.clone(),
             rotate: k.policy.rotate.clone(),
             policy_set: k.policy_set,
+            policy_version: k.policy.fingerprint(k.policy_set),
         }
     }
+}
+
+/// What a policy save is bound to.
+#[derive(Clone, Copy)]
+pub enum SaveBase<'a> {
+    /// No base: the save replaces whatever is stored (the admin API without a
+    /// `base`). It is the caller's own judgment that the change is wanted.
+    Unchecked,
+    /// The save was reviewed against the policy with this fingerprint
+    /// ([`KeySummary::policy_version`]). Under the file lock the stored policy
+    /// must still have it, or nothing is saved (`policy_changed`). When
+    /// `confirmed` is false the save must also not widen access, checked
+    /// against the stored policy under the same lock; `confirmed` is true only
+    /// for a save the operator confirmed after seeing exactly this base.
+    Reviewed { version: &'a str, confirmed: bool },
 }
 
 /// What a policy change did, for the response and the audit event.
@@ -431,8 +451,20 @@ pub async fn patch_key(
     approval: Patch<Vec<String>>,
     create: Patch<Vec<String>>,
     rotate: Patch<Vec<String>>,
+    base: SaveBase<'_>,
 ) -> FerroResult<PolicyChange> {
-    match patch_key_inner(state, id, credentials, methods, approval, create, rotate).await {
+    match patch_key_inner(
+        state,
+        id,
+        credentials,
+        methods,
+        approval,
+        create,
+        rotate,
+        base,
+    )
+    .await
+    {
         Ok(change) => {
             state.events.emit(
                 caller
@@ -458,6 +490,7 @@ pub async fn patch_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // the id, the five policy lists and the base
 async fn patch_key_inner(
     state: &Arc<AppState>,
     id: &str,
@@ -466,6 +499,7 @@ async fn patch_key_inner(
     approval: Patch<Vec<String>>,
     create: Patch<Vec<String>>,
     rotate: Patch<Vec<String>>,
+    base: SaveBase<'_>,
 ) -> FerroResult<PolicyChange> {
     if credentials.is_absent()
         && methods.is_absent()
@@ -481,16 +515,34 @@ async fn patch_key_inner(
 
     let _guard = state.keys_file_lock.lock().await;
 
-    let (name, before) = state
+    let (name, before, before_set) = state
         .agent_keys
         .read()
         .await
         .values()
         .find(|k| k.id == id)
-        .map(|k| (k.name.clone(), k.policy.clone()))
+        .map(|k| (k.name.clone(), k.policy.clone(), k.policy_set))
         .ok_or(FerroError::AgentKeyNotFound)?;
+    // Bound to what the operator reviewed: the stored policy must be exactly
+    // the base, so a confirmation cannot be replayed onto another policy and
+    // a concurrent change is never overwritten without notice.
+    if let SaveBase::Reviewed { version, .. } = base {
+        if version != before.fingerprint(before_set) {
+            return Err(FerroError::PolicyChanged);
+        }
+    }
     // Absent fields keep the current value; on a legacy key that is deny-all.
     let after = before.patched(credentials, methods, approval, create, rotate)?;
+    // The widening test again, against the stored policy under the lock: an
+    // unconfirmed save never gives the key more access.
+    if let SaveBase::Reviewed {
+        confirmed: false, ..
+    } = base
+    {
+        if before.is_widened_by(&after) {
+            return Err(FerroError::PolicyChanged);
+        }
+    }
 
     // Persist first, so a failed write leaves memory and disk consistent. The
     // entry is saved with both fields explicit, which also marks a legacy key

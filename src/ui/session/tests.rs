@@ -210,6 +210,57 @@ fn pending_expires_after_three_minutes() {
 }
 
 #[test]
+fn take_validates_and_consumes_in_one_step() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let id = slot
+        .set(pending(t0).with_next(Some("/ui/keys".into())))
+        .unwrap();
+
+    // Another address, or another id: refused, and the login is kept.
+    assert!(matches!(
+        slot.take(&id, ip(9), t0),
+        Err(PendingCheck::WrongIp)
+    ));
+    assert!(matches!(
+        slot.take("not-the-id", ip(1), t0),
+        Err(PendingCheck::Missing)
+    ));
+    assert!(!slot.is_empty());
+
+    // The match consumes it, with its `next`; a second take finds nothing.
+    let login = slot.take(&id, ip(1), t0).unwrap();
+    assert_eq!(login.next.as_deref(), Some("/ui/keys"));
+    assert!(slot.is_empty());
+    assert!(matches!(
+        slot.take(&id, ip(1), t0),
+        Err(PendingCheck::Missing)
+    ));
+}
+
+#[test]
+fn take_refuses_an_expired_login_and_never_takes_a_replacement() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let old = slot.set(pending(t0)).unwrap();
+    assert!(matches!(
+        slot.take(&old, ip(1), t0 + secs(181)),
+        Err(PendingCheck::Expired)
+    ));
+    assert!(slot.is_empty());
+
+    // A login stored after the first one is not taken by the old id.
+    let old = slot.set(pending(t0)).unwrap();
+    let new = slot.set(pending(t0)).unwrap();
+    assert!(matches!(
+        slot.take(&old, ip(1), t0),
+        Err(PendingCheck::Missing)
+    ));
+    assert!(!slot.is_empty(), "the newer login is untouched");
+    assert!(slot.take(&new, ip(1), t0).is_ok());
+}
+
+#[test]
 fn a_new_password_step_replaces_the_older_pending_login() {
     let t0 = Instant::now();
     let mut slot = PendingSlot::new();

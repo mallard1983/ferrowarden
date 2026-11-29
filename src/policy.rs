@@ -197,6 +197,27 @@ impl KeyPolicy {
         methods_wider || patterns_wider || approval_weaker || create_wider || rotate_wider
     }
 
+    /// A stable fingerprint of this policy as saved: a SHA-256 over the five
+    /// lists in a fixed order, plus whether the key has a policy at all (a
+    /// legacy key's deny-all is not the same state as an explicit empty
+    /// policy). It names "the policy the operator reviewed": a save that
+    /// carries it is refused when the stored policy no longer has it. It
+    /// contains no secret and is safe to put in a form or an API body.
+    pub fn fingerprint(&self, policy_set: bool) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        let canonical = json!({
+            "purpose": "ferrowarden.key-policy.v1",
+            "policy_set": policy_set,
+            "policy": self.to_json(),
+        });
+        let digest = Sha256::digest(canonical.to_string().as_bytes());
+        digest.iter().fold(String::with_capacity(64), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+    }
+
     /// `{ "credentials": [...], "methods": [...], "approval": [...], "create": [...] }`, as
     /// shown in API output and events.
     pub fn to_json(&self) -> Value {

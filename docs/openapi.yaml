@@ -1059,6 +1059,8 @@ paths:
         Replaces the policy fields present in the body. A field that is left out is unchanged, a field that is present replaces the old value, and `null` is rejected. `{}` is rejected (nothing to change). To lift a restriction send `["*"]`.
 
         The change applies to the next request made with that key, and the token stays the same. It is written to the key file, when persistence is configured, before it takes effect. On a key without a policy (`policy_set: false`) a field you leave out stays deny-all, so send both fields to make it usable.
+
+        `base` (optional) is the key's `policy_version` as you read it. When it is given and the stored policy no longer has that version, nothing is saved and the answer is `409` `policy_changed`. Without it there is no check.
       security:
         - adminKey: []
         - adminBearer: []
@@ -1090,6 +1092,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/KeyNotFound"
+        "409":
+          description: "`policy_changed`: the body has a `base` and the key's policy is no longer that version. Nothing was saved."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/RateLimited"
         "500":
@@ -1757,6 +1765,7 @@ components:
             - rotation_mismatch
             - vault_conflict
             - vault_write_unknown
+            - policy_changed
         approval_id:
           type: string
           description: With `approval_pending`, the id of the approval the human has to decide. Quote it when you ask them.
@@ -2241,7 +2250,7 @@ components:
           description: Always `true` for a key created through the API.
     KeySummary:
       type: object
-      required: [id, name, created_at, credentials, methods, approval, create, rotate, policy_set]
+      required: [id, name, created_at, credentials, methods, approval, create, rotate, policy_set, policy_version]
       description: An agent key without its token.
       properties:
         id:
@@ -2264,11 +2273,20 @@ components:
         policy_set:
           type: boolean
           description: "`false` for a key created with 0.1.0 that has no policy yet. It is deny-all (`[]` and `[]`) until a policy is set with `updateKeyPolicy`."
+        policy_version:
+          type: string
+          description: A fingerprint of the saved policy. It changes with every policy change. Send it as `base` in `updateKeyPolicy` to refuse the change if the policy moved on.
     PatchKeyRequest:
       type: object
       additionalProperties: false
       minProperties: 1
-      description: The body of `updateKeyPolicy`. At least one field is required. A field that is left out is unchanged, and `null` is rejected.
+      description: The body of `updateKeyPolicy`. At least one policy field is required (`base` alone is not enough). A field that is left out is unchanged, and `null` is rejected.
+      anyOf:
+        - required: [credentials]
+        - required: [methods]
+        - required: [approval]
+        - required: [create]
+        - required: [rotate]
       properties:
         credentials:
           $ref: "#/components/schemas/CredentialPatterns"
@@ -2280,6 +2298,9 @@ components:
           $ref: "#/components/schemas/CreatePatterns"
         rotate:
           $ref: "#/components/schemas/RotatePatterns"
+        base:
+          type: string
+          description: The `policy_version` of the key as the caller read it. When it is present and the stored policy no longer has it, nothing is saved (`409` `policy_changed`). When it is left out there is no check, and `null` is rejected.
     PreviewRequest:
       type: object
       additionalProperties: false
@@ -2746,6 +2767,7 @@ components:
         - vault_write_failed
         - vault_write_unknown
         - rotation_mismatch
+        - policy_changed
     SecurityEvent:
       type: object
       description: |

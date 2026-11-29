@@ -89,7 +89,11 @@ pub struct UiState {
     /// submissions would all pass the lockout check: each would run a KDF
     /// (Argon2 can take up to 1 GiB) and spend a slot of Vaultwarden's
     /// per-IP login limit, which every Ferrowarden attempt shares.
-    pub(crate) login_gate: tokio::sync::Semaphore,
+    ///
+    /// Shared (`Arc`) so a permit can be owned: it moves into the blocking
+    /// derivation and is released only when that finishes, even if the
+    /// request that started it is dropped.
+    pub(crate) login_gate: Arc<tokio::sync::Semaphore>,
     /// The vault account's email, cached after the first successful lookup.
     email: Mutex<Option<String>>,
     pub(crate) trusted: Arc<Vec<Cidr>>,
@@ -101,6 +105,10 @@ pub struct UiState {
     /// Added to the clock so tests can move through time.
     #[cfg(test)]
     skew: Mutex<Duration>,
+    /// Runs inside the blocking key derivation, before it starts (tests make
+    /// the derivation slow with it).
+    #[cfg(test)]
+    pub(crate) derive_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Default)]
@@ -129,7 +137,7 @@ impl UiState {
             pending: Mutex::new(PendingSlot::new()),
             lockouts: Mutex::new(Lockouts::new()),
             drafts: Mutex::new(DraftStore::new()),
-            login_gate: tokio::sync::Semaphore::new(1),
+            login_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             email: Mutex::new(None),
             trusted,
             listener_tls: app.config.tls_enabled,
@@ -138,6 +146,8 @@ impl UiState {
             insecure_events: Mutex::new(InsecureThrottle::default()),
             #[cfg(test)]
             skew: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            derive_hook: Mutex::new(None),
             vw,
             app,
         }))
