@@ -665,35 +665,105 @@ fn a_certificate_signed_by_another_ca_is_reissued() {
 }
 
 #[test]
-fn a_missing_ca_key_creates_a_new_ca_and_reissues() {
-    for remove in [vec!["ca.key"], vec!["ca.crt"], vec!["ca.crt", "ca.key"]] {
+fn a_missing_ca_pair_creates_a_new_ca_and_reissues() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let (ca_crt, old_crt) = (read(&d, "ca.crt"), read(&d, "vaultwarden.crt"));
+    for f in ["ca.crt", "ca.key"] {
+        fs::remove_file(d.pki.join(f)).unwrap();
+    }
+    let log = run_logged(&c, base()).unwrap();
+    assert!(log.contains("[certs] Creating internal CA"), "{log}");
+    assert!(log.contains("Issuing Vaultwarden certificate"), "{log}");
+    assert_ne!(read(&d, "ca.crt"), ca_crt);
+    assert_ne!(read(&d, "vaultwarden.crt"), old_crt);
+    // The public copy follows the new CA.
+    assert_eq!(
+        fs::read(d.public.join("ca.crt")).unwrap(),
+        read(&d, "ca.crt")
+    );
+    let ca = load_ca(&d.pki.join("ca.crt"), &d.pki.join("ca.key")).unwrap();
+    let crt = der_of(&read(&d, "vaultwarden.crt"));
+    verify_server_cert(&ca, &crt, &c.sans, base()).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_half_written_ca_pair_is_an_error_and_changes_nothing() {
+    let files = ["ca.crt", "ca.key", "vaultwarden.crt", "vaultwarden.key"];
+    for remove in ["ca.key", "ca.crt"] {
         let d = dirs();
         let c = config(&d, LOCAL);
         run_logged(&c, base()).unwrap();
-        let (ca_crt, old_crt) = (read(&d, "ca.crt"), read(&d, "vaultwarden.crt"));
-        for f in &remove {
-            fs::remove_file(d.pki.join(f)).unwrap();
-        }
-        let log = run_logged(&c, base()).unwrap();
+        fs::remove_file(d.pki.join(remove)).unwrap();
+        let before: Vec<_> = files.iter().map(|f| fs::read(d.pki.join(f)).ok()).collect();
+        let err = run_logged(&c, base()).unwrap_err().to_string();
         assert!(
-            log.contains("[certs] Creating internal CA"),
-            "{remove:?}: {log}"
+            err.contains(remove) && err.contains("incomplete") && err.contains("remove"),
+            "{remove}: {err}"
         );
-        assert!(
-            log.contains("Issuing Vaultwarden certificate"),
-            "{remove:?}: {log}"
-        );
-        assert_ne!(read(&d, "ca.crt"), ca_crt, "{remove:?}");
-        assert_ne!(read(&d, "vaultwarden.crt"), old_crt, "{remove:?}");
-        // The public copy follows the new CA.
-        assert_eq!(
-            fs::read(d.public.join("ca.crt")).unwrap(),
-            read(&d, "ca.crt")
-        );
-        let ca = load_ca(&d.pki.join("ca.crt"), &d.pki.join("ca.key")).unwrap();
-        let crt = der_of(&read(&d, "vaultwarden.crt"));
-        verify_server_cert(&ca, &crt, &c.sans, base()).unwrap_or_else(|e| panic!("{e}"));
+        let after: Vec<_> = files.iter().map(|f| fs::read(d.pki.join(f)).ok()).collect();
+        assert_eq!(before, after, "{remove}: nothing may be written");
     }
+}
+
+#[test]
+fn a_ca_key_that_is_not_the_certificates_key_is_an_error() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let ca_crt = read(&d, "ca.crt");
+    let other = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    fs::write(d.pki.join("ca.key"), other.serialize_pem()).unwrap();
+    let err = run_logged(&c, base()).unwrap_err().to_string();
+    assert!(err.contains("is not the key of"), "{err}");
+    assert_eq!(read(&d, "ca.crt"), ca_crt);
+}
+
+#[test]
+fn a_certificate_that_is_not_valid_yet_is_reissued() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    // Issued by a clock that was a day ahead.
+    run_logged(&c, base() + days(1)).unwrap();
+    let old = read(&d, "vaultwarden.crt");
+    let log = run_logged(&c, base()).unwrap();
+    assert!(log.contains("is not valid yet"), "{log}");
+    assert_ne!(read(&d, "vaultwarden.crt"), old);
+}
+
+#[test]
+fn a_key_that_is_not_the_certificates_key_is_reissued() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let old = read(&d, "vaultwarden.key");
+    let other = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    fs::write(d.pki.join("vaultwarden.key"), other.serialize_pem()).unwrap();
+    let log = run_logged(&c, base()).unwrap();
+    assert!(log.contains("does not match its certificate"), "{log}");
+    assert_ne!(read(&d, "vaultwarden.key"), old);
+    // And an unreadable key is renewed too.
+    fs::write(d.pki.join("vaultwarden.key"), "garbage").unwrap();
+    let log = run_logged(&c, base()).unwrap();
+    assert!(log.contains("key cannot be read"), "{log}");
+    // The result is stable.
+    let log = run_logged(&c, base()).unwrap();
+    assert!(log.contains("certificate is valid"), "{log}");
+}
+
+#[test]
+fn a_wildcard_san_is_issued_and_then_kept() {
+    let d = dirs();
+    let c = config(&d, "*.example.test,localhost");
+    run_logged(&c, base()).unwrap();
+    let crt = read(&d, "vaultwarden.crt");
+    let log = run_logged(&c, base()).unwrap();
+    assert!(log.contains("certificate is valid"), "{log}");
+    assert_eq!(read(&d, "vaultwarden.crt"), crt);
+    // A wildcard the certificate lacks is a names change.
+    let log = run_logged(&config(&d, "*.other.test,localhost"), base()).unwrap();
+    assert!(log.contains("names changed"), "{log}");
 }
 
 #[test]
@@ -1084,6 +1154,7 @@ fn key_material_never_reaches_the_log_or_an_error() {
     logs.push_str(&run_logged(&c, base()).unwrap());
     logs.push_str(&run_logged(&config(&d, "localhost"), base()).unwrap());
     fs::remove_file(d.pki.join("ca.key")).unwrap();
+    fs::remove_file(d.pki.join("ca.crt")).unwrap();
     logs.push_str(&run_logged(&c, base()).unwrap());
     fs::write(
         d.pki.join("ca.key"),

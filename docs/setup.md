@@ -305,7 +305,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 
 | Config key | Environment variable | Default |
 |---|---|---|
-| `bind_addr` | `FERROWARDEN_BIND_ADDR` | `0.0.0.0:3000` |
+| `bind_addr` | `FERROWARDEN_BIND_ADDR` | `0.0.0.0:3000`: Ferrowarden normally runs in a container, where a loopback address would be unreachable from the published port. The Compose files publish it on the host's loopback only (`127.0.0.1:3000`). Running directly on a host, set `127.0.0.1:3000` unless the network is trusted |
 | `vault.backend` | `FERROWARDEN_VAULT__BACKEND` | `native`, the only value — Ferrowarden reads the vault itself ([native-vault.md](native-vault.md)). `bw-serve` was removed in 0.3.0 and is a startup error |
 | `vault.url` | `FERROWARDEN_VAULT__URL` | `https://vaultwarden` — how Ferrowarden reaches Vaultwarden (the vault connection and the admin UI sign-in) |
 | `vault.ca_file` | `FERROWARDEN_VAULT__CA_FILE` | *(empty; the Compose files set `/ca-public/ca.crt`)* — extra CA for `vault.url`, on top of the public roots |

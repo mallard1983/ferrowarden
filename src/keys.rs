@@ -6,7 +6,7 @@
 //!
 //! # File format
 //!
-//! A JSON array written atomically (write to `.tmp`, rename):
+//! A JSON array written atomically (write to a fresh temporary file, rename):
 //! ```json
 //! [
 //!   {
@@ -164,12 +164,21 @@ pub fn hash_token(token: &str) -> String {
 }
 
 /// Load all stored keys from the key file.
-/// Returns an empty vec if the file does not exist (first run).
+/// Returns an empty vec only if the file genuinely does not exist (first run).
+/// Any other failure to read it (permissions, an unreachable directory, ...)
+/// is an error: treating an unreadable store as empty would start the server
+/// without the persisted agent keys.
 pub fn load(path: &Path) -> io::Result<Vec<StoredKey>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = std::fs::read(path)?;
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("key file {}: cannot read: {e}", path.display()),
+            ));
+        }
+    };
     // Same strictness as request bodies: duplicate keys and unknown fields make
     // the file ambiguous, so startup fails closed instead of guessing.
     let mut keys: Vec<StoredKey> = crate::api::strict_json::parse_strict(&raw)
@@ -204,41 +213,52 @@ pub fn load(path: &Path) -> io::Result<Vec<StoredKey>> {
 }
 
 /// Write all keys to disk atomically.
-/// Writes to `<path>.tmp` first, then renames — a crash mid-write cannot
-/// produce a corrupted key file.
+/// Writes to a fresh, randomly named temporary file in the same directory
+/// (created exclusively, so an existing entry or symlink is never opened),
+/// syncs it, then renames it over the key file. A crash mid-write cannot
+/// produce a corrupted key file, and the temporary file never collides with
+/// the live store whatever the store is called. It is removed on failure.
 pub fn save(path: &Path, keys: &[StoredKey]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
     let json = serde_json::to_string_pretty(keys)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     // Create parent directories if they don't exist
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent)?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "key file has no name"))?;
 
-    write_private(&tmp, json.as_bytes())?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let tmp = dir.join(tmp_name);
+
+    let result = write_private(&tmp, json.as_bytes()).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
-/// Write a file readable only by the owner (0600 on Unix) and flush it to disk
-/// before the rename, so the rename never exposes a partially written file.
+/// Create a new file readable only by the owner (0600 on Unix), write it and
+/// flush it to disk before the rename, so the rename never exposes a partially
+/// written file. Fails if anything already exists at `path`.
 fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        // The mode only applies on creation; tighten a pre-existing tmp file too.
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
     f.write_all(data)?;
     f.sync_all()
 }

@@ -17,8 +17,12 @@
 //! The CA (ECDSA P-256, 10 years) is created once and reused, **including a CA
 //! an older release made with openssl**: existing installs keep their CA.
 //! The server certificate (ECDSA P-256, 825 days) is issued again when it is
-//! missing, when it would not verify against the CA 30 days from now (expiring,
-//! expired, or signed by another CA), or when the requested names changed.
+//! missing, when it is not valid now or would not verify against the CA 30 days
+//! from now (not yet valid, expiring, expired, or signed by another CA), when
+//! its key file is not the certificate's key, or when the requested names
+//! changed. A CA with only one of its two files, or whose key is not the
+//! certificate's key, is an error with recovery instructions: it is never
+//! replaced silently.
 //!
 //! Nothing here prints or logs key material. Files are written atomically
 //! (a temporary file in the same directory, synced, renamed), and a private
@@ -226,17 +230,43 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     let sans_path = pki.join(SERVER_SANS);
 
     // The CA: reuse what is there (even an openssl-made one), else create it.
+    // Exactly one of the two files is a broken pair a person may need: stop
+    // and say how to recover instead of making a new CA beside the old file.
     let mut force_issue = false;
-    if !(ca_crt_path.is_file() && ca_key_path.is_file()) {
-        say(log, "[certs] Creating internal CA")?;
-        let (cert_pem, key_pem) = create_ca(now)?;
-        // Key first: a crash between the two files leaves one of them missing,
-        // which the next run treats as "no CA" and starts over.
-        write_atomic(&ca_key_path, key_pem.as_bytes(), true)?;
-        write_atomic(&ca_crt_path, cert_pem.as_bytes(), false)?;
-        force_issue = true;
-    } else {
-        say(log, "[certs] Internal CA exists")?;
+    let crt_present = ca_crt_path
+        .try_exists()
+        .with_context(|| format!("checking {}", ca_crt_path.display()))?;
+    let key_present = ca_key_path
+        .try_exists()
+        .with_context(|| format!("checking {}", ca_key_path.display()))?;
+    match (crt_present, key_present) {
+        (false, false) => {
+            say(log, "[certs] Creating internal CA")?;
+            let (cert_pem, key_pem) = create_ca(now)?;
+            // The pair is one unit: if the second file cannot be written, the
+            // first is removed again, so a failure leaves no half pair.
+            write_atomic(&ca_key_path, key_pem.as_bytes(), true)?;
+            if let Err(e) = write_atomic(&ca_crt_path, cert_pem.as_bytes(), false) {
+                let _ = fs::remove_file(&ca_key_path);
+                return Err(e);
+            }
+            force_issue = true;
+        }
+        (true, true) => say(log, "[certs] Internal CA exists")?,
+        (true, false) | (false, true) => {
+            let (present, missing) = if crt_present {
+                (&ca_crt_path, &ca_key_path)
+            } else {
+                (&ca_key_path, &ca_crt_path)
+            };
+            bail!(
+                "{} exists but {} is missing, so the CA is incomplete and nothing was changed. Restore {} from a backup; or, to start over with a new CA (every certificate the old one signed stops being trusted), remove {} too and run again",
+                present.display(),
+                missing.display(),
+                missing.display(),
+                present.display()
+            );
+        }
     }
 
     let ca = load_ca(&ca_crt_path, &ca_key_path)?;
@@ -370,6 +400,13 @@ fn load_ca(crt_path: &Path, key_path: &Path) -> Result<Ca> {
             key_path.display()
         )
     })?;
+    if key.public_key_raw() != parts.public_key.as_slice() {
+        bail!(
+            "{} is not the key of {}; restore the matching pair from a backup, or to start over remove both files (every certificate the CA signed stops being trusted)",
+            key_path.display(),
+            crt_path.display()
+        );
+    }
     Ok(Ca { der, parts, key })
 }
 
@@ -435,12 +472,24 @@ fn verify_server_cert(
             None,
         )
         .map_err(|e| match e {
-            webpki::Error::CertExpired { .. } | webpki::Error::CertNotValidYet { .. } => {
-                VerifyFailure::Expiry
-            }
+            webpki::Error::CertNotValidYet { .. } => VerifyFailure::NotYetValid,
+            webpki::Error::CertExpired { .. } => VerifyFailure::Expiry,
             other => VerifyFailure::Chain(other.to_string()),
         })?;
+    let leaf = der::parse_cert(cert_der)
+        .map_err(|e| VerifyFailure::Other(format!("the certificate cannot be read: {e}")))?;
     for entry in sans {
+        // A wildcard is a certificate entry, not a name a client connects to:
+        // it cannot go through the client-name check, so check that the
+        // certificate carries exactly that entry.
+        if let San::Dns(name) = &entry.san {
+            if name.starts_with("*.") {
+                if leaf.dns_sans.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                return Err(VerifyFailure::Names(entry.label()));
+            }
+        }
         let name = to_server_name(&entry.san).map_err(|e| VerifyFailure::Other(e.to_string()))?;
         end_entity
             .verify_is_valid_for_subject_name(&name)
@@ -450,6 +499,7 @@ fn verify_server_cert(
 }
 
 enum VerifyFailure {
+    NotYetValid,
     Expiry,
     Chain(String),
     Names(String),
@@ -459,6 +509,7 @@ enum VerifyFailure {
 impl fmt::Display for VerifyFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotYetValid => write!(f, "Vaultwarden certificate is not valid yet"),
             Self::Expiry => write!(f, "Vaultwarden certificate expires within 30 days"),
             Self::Chain(why) => write!(
                 f,
@@ -492,8 +543,25 @@ fn server_cert_problem(
         Ok(der) => der,
         Err(why) => return Some(format!("Vaultwarden certificate cannot be read ({why})")),
     };
-    if let Err(failure) = verify_server_cert(ca, &cert_der, &config.sans, now + RENEW_WITHIN) {
-        return Some(failure.to_string());
+    // Valid now (a clock that was ahead when it was issued leaves a start date
+    // in the future) and still valid when the renewal window ends.
+    for at in [now, now + RENEW_WITHIN] {
+        if let Err(failure) = verify_server_cert(ca, &cert_der, &config.sans, at) {
+            return Some(failure.to_string());
+        }
+    }
+    // The key file must be this certificate's key (a restored one may not be).
+    let leaf = match der::parse_cert(&cert_der) {
+        Ok(leaf) => leaf,
+        Err(why) => return Some(format!("Vaultwarden certificate cannot be read ({why})")),
+    };
+    match fs::read_to_string(key_path)
+        .map_err(|e| e.to_string())
+        .and_then(|pem| KeyPair::from_pem(&pem).map_err(|e| e.to_string()))
+    {
+        Ok(key) if key.public_key_raw() == leaf.public_key.as_slice() => {}
+        Ok(_) => return Some("Vaultwarden key does not match its certificate".into()),
+        Err(_) => return Some("Vaultwarden key cannot be read".into()),
     }
     match fs::read_to_string(sans_path) {
         Ok(recorded) if recorded == config.san_string() => None,

@@ -301,64 +301,120 @@ fn short_admin_key_fails() {
     assert!(err.to_string().contains("32 characters"));
 }
 
+/// Load through [`Config::load_from`] with a private file location and the
+/// given variables only: no `ferrowarden.toml` from the working directory and
+/// no inherited `FERROWARDEN_*` variable can reach it.
+fn load_isolated(dir: &std::path::Path, vars: &[(&str, String)]) -> FerroResult<Config> {
+    let vars = vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    Config::load_from(&dir.join("ferrowarden.toml"), vars, |p| std::fs::read(p))
+}
+
+fn isolated_base_vars() -> Vec<(&'static str, String)> {
+    vec![
+        ("FERROWARDEN_TLS_ENABLED", "false".to_string()),
+        ("FERROWARDEN_VAULT_CLIENT_ID", "load-test-id".to_string()),
+        (
+            "FERROWARDEN_VAULT_CLIENT_SECRET",
+            crate::test_values::random_secret(),
+        ),
+        ("FERROWARDEN_UNLOCK_MODE", "manual".to_string()),
+    ]
+}
+
 #[test]
 fn the_admin_key_file_is_read_without_touching_the_environment() {
-    // Config::load reads the real environment; this is the only test that
-    // sets FERROWARDEN_* variables, and it removes them again.
-    let key = "k".repeat(40);
+    let key = crate::test_values::random_secret();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("admin_key");
-    std::fs::write(
-        &path,
-        format!(
-            "{key}
-"
-        ),
-    )
-    .unwrap();
-    std::env::remove_var("FERROWARDEN_ADMIN_KEY");
-    std::env::set_var("FERROWARDEN_ADMIN_KEY_FILE", &path);
-    std::env::set_var("FERROWARDEN_TLS_ENABLED", "false");
-    std::env::set_var("FERROWARDEN_VAULT_CLIENT_ID", "load-test-id");
-    std::env::set_var("FERROWARDEN_VAULT_CLIENT_SECRET", "load-test-secret");
-    std::env::set_var("FERROWARDEN_UNLOCK_MODE", "manual");
-    let loaded = Config::load();
+    std::fs::write(&path, format!("{key}\n")).unwrap();
+    let mut vars = isolated_base_vars();
+    vars.push(("FERROWARDEN_ADMIN_KEY_FILE", path.display().to_string()));
+    let loaded = load_isolated(dir.path(), &vars);
     // The key stays out of the process environment.
-    let leaked = std::env::var("FERROWARDEN_ADMIN_KEY");
-    let in_env_values = std::env::vars().any(|(_, v)| v == key);
+    assert!(std::env::var("FERROWARDEN_ADMIN_KEY").is_err());
+    assert!(!std::env::vars().any(|(_, v)| v == key));
+    assert_eq!(loaded.unwrap().admin_key.as_str(), key);
 
     // The removed backend fails the whole load, from the environment too.
-    std::env::set_var("FERROWARDEN_VAULT__BACKEND", "bw-serve");
-    let removed = Config::load().unwrap_err().to_string();
-    std::env::remove_var("FERROWARDEN_VAULT__BACKEND");
-
-    // A missing file is an error, not a silent empty key.
-    std::env::set_var("FERROWARDEN_ADMIN_KEY_FILE", dir.path().join("nope"));
-    let missing = Config::load().unwrap_err().to_string();
-    // A direct variable takes precedence over the file.
-    let direct = "d".repeat(40);
-    std::env::set_var("FERROWARDEN_ADMIN_KEY", &direct);
-    let preferred = Config::load();
-    for name in [
-        "FERROWARDEN_ADMIN_KEY",
-        "FERROWARDEN_ADMIN_KEY_FILE",
-        "FERROWARDEN_TLS_ENABLED",
-        "FERROWARDEN_VAULT_CLIENT_ID",
-        "FERROWARDEN_VAULT_CLIENT_SECRET",
-        "FERROWARDEN_UNLOCK_MODE",
-    ] {
-        std::env::remove_var(name);
-    }
-
-    assert_eq!(loaded.unwrap().admin_key.as_str(), key);
-    assert!(leaked.is_err(), "the key must not be exported");
-    assert!(!in_env_values);
+    let mut removed_vars = vars.clone();
+    removed_vars.push(("FERROWARDEN_VAULT__BACKEND", "bw-serve".to_string()));
+    let removed = load_isolated(dir.path(), &removed_vars)
+        .unwrap_err()
+        .to_string();
     assert!(
         removed.contains("removed in 0.3.0") && removed.contains("#upgrading-from-bw-serve"),
         "{removed}"
     );
+
+    // A missing file is an error, not a silent empty key.
+    let mut missing_vars = isolated_base_vars();
+    missing_vars.push((
+        "FERROWARDEN_ADMIN_KEY_FILE",
+        dir.path().join("nope").display().to_string(),
+    ));
+    let missing = load_isolated(dir.path(), &missing_vars)
+        .unwrap_err()
+        .to_string();
     assert!(missing.contains("does not exist"), "{missing}");
-    assert_eq!(preferred.unwrap().admin_key.as_str(), direct);
+
+    // A direct variable takes precedence over the file.
+    let direct = crate::test_values::random_secret();
+    let mut direct_vars = vars.clone();
+    direct_vars.push(("FERROWARDEN_ADMIN_KEY", direct.clone()));
+    assert_eq!(
+        load_isolated(dir.path(), &direct_vars)
+            .unwrap()
+            .admin_key
+            .as_str(),
+        direct
+    );
+}
+
+#[test]
+fn a_local_config_file_is_read_only_from_the_given_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ferrowarden.toml"),
+        "bind_addr = \"127.0.0.1:4999\"\n",
+    )
+    .unwrap();
+    let mut vars = isolated_base_vars();
+    vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+    assert_eq!(
+        load_isolated(dir.path(), &vars).unwrap().bind_addr,
+        "127.0.0.1:4999"
+    );
+    // Another directory has no file: the default applies.
+    let other = tempfile::tempdir().unwrap();
+    assert_eq!(
+        load_isolated(other.path(), &vars).unwrap().bind_addr,
+        "0.0.0.0:3000"
+    );
+}
+
+#[test]
+fn an_explicit_vault_url_equal_to_the_default_beats_the_deprecated_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ferrowarden.toml"),
+        "[ui]\nvaultwarden_url = \"https://old.example\"\n",
+    )
+    .unwrap();
+    let mut vars = isolated_base_vars();
+    vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+
+    // Not set: the alias is adopted.
+    let adopted = load_isolated(dir.path(), &vars).unwrap();
+    assert_eq!(adopted.vault.url, "https://old.example");
+
+    // Set to the default value: it still wins, and both places agree.
+    vars.push(("FERROWARDEN_VAULT__URL", DEFAULT_VAULT_URL.to_string()));
+    let explicit = load_isolated(dir.path(), &vars).unwrap();
+    assert_eq!(explicit.vault.url, DEFAULT_VAULT_URL);
+    assert_eq!(explicit.ui.vaultwarden_url, DEFAULT_VAULT_URL);
 }
 
 #[test]
@@ -947,7 +1003,7 @@ fn deprecated_ui_settings_are_aliases_for_the_vault_settings() {
         vaultwarden_ca_file: "/ca/old.crt".to_string(),
         ..UiConfig::default()
     };
-    let notes = vault.resolve_aliases(&mut ui);
+    let notes = vault.resolve_aliases(&mut ui, false);
     assert_eq!(vault.url, "https://old.example");
     assert_eq!(vault.ca_file, "/ca/old.crt");
     assert_eq!(notes.len(), 2);
@@ -964,7 +1020,7 @@ fn deprecated_ui_settings_are_aliases_for_the_vault_settings() {
         vaultwarden_ca_file: "/ca/old.crt".to_string(),
         ..UiConfig::default()
     };
-    let notes = vault.resolve_aliases(&mut ui);
+    let notes = vault.resolve_aliases(&mut ui, true);
     assert_eq!(vault.url, "https://new.example");
     assert_eq!(ui.vaultwarden_url, "https://new.example", "written back");
     assert_eq!(ui.vaultwarden_ca_file, "/ca/new.crt");
@@ -976,7 +1032,7 @@ fn deprecated_ui_settings_are_aliases_for_the_vault_settings() {
         ..VaultConfig::default()
     };
     let mut ui = UiConfig::default();
-    assert!(vault.resolve_aliases(&mut ui).is_empty());
+    assert!(vault.resolve_aliases(&mut ui, false).is_empty());
     assert_eq!(ui.vaultwarden_ca_file, "/ca/new.crt");
 }
 

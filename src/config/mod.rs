@@ -1,6 +1,7 @@
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 use crate::error::{FerroError, FerroResult};
@@ -24,7 +25,10 @@ pub enum UnlockMode {
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
     /// Address the ferrowarden HTTP server binds to.
-    /// Default: 127.0.0.1:3000 — change to 0.0.0.0:3000 when running in Docker.
+    /// Default: 0.0.0.0:3000. Ferrowarden normally runs in a container, where
+    /// a loopback default would be unreachable from the published port; the
+    /// Compose files publish it on the host's loopback only. When running
+    /// directly on a host, set 127.0.0.1:3000 unless the network is trusted.
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
 
@@ -754,15 +758,6 @@ impl fmt::Debug for VaultCredentials {
 }
 
 impl VaultCredentials {
-    /// Read the API key from the environment and the files it names (a
-    /// direct variable wins over its `_FILE`, like the admin key).
-    pub fn from_env() -> FerroResult<Self> {
-        Self::load(
-            |name| std::env::var(name).ok().filter(|v| !v.is_empty()),
-            |path| std::fs::read(path),
-        )
-    }
-
     pub fn load(
         get: impl Fn(&str) -> Option<String>,
         read: impl Fn(&std::path::Path) -> std::io::Result<Vec<u8>>,
@@ -903,10 +898,14 @@ impl VaultConfig {
     /// `ui.vaultwarden_url` / `ui.vaultwarden_ca_file`, and write the result
     /// back to both places so every user of Vaultwarden sees one value.
     /// Returns the deprecation notices to log.
-    pub(crate) fn resolve_aliases(&mut self, ui: &mut UiConfig) -> Vec<String> {
+    ///
+    /// `url_explicit` is whether the operator set `vault.url` at all (file or
+    /// environment), whatever its value: one that happens to equal the default
+    /// must still win over the deprecated `ui.vaultwarden_url`.
+    pub(crate) fn resolve_aliases(&mut self, ui: &mut UiConfig, url_explicit: bool) -> Vec<String> {
         let mut notes = Vec::new();
         if ui.vaultwarden_url != DEFAULT_VAULT_URL {
-            if self.url == DEFAULT_VAULT_URL {
+            if !url_explicit {
                 self.url = ui.vaultwarden_url.clone();
                 notes.push(
                     "ui.vaultwarden_url is deprecated: use vault.url (FERROWARDEN_VAULT__URL)"
@@ -1002,15 +1001,7 @@ impl fmt::Debug for NotifyTokens {
 }
 
 impl NotifyTokens {
-    /// Read the tokens from the process environment and the files it names.
-    pub fn from_env() -> FerroResult<Self> {
-        Self::load(
-            |name| std::env::var(name).ok().filter(|v| !v.is_empty()),
-            |path| std::fs::read(path),
-        )
-    }
-
-    /// [`from_env`](Self::from_env) with the lookups injected (tests). Setting
+    /// Read the tokens through the lookups given (`Config::load_from`). Setting
     /// both `NAME` and `NAME_FILE` is an error; so is an empty token file or a
     /// token that is not a valid header value. Error messages carry names and
     /// error kinds, never a value.
@@ -1243,6 +1234,16 @@ impl NotifyConfig {
     }
 }
 
+/// The config file looked for in the working directory.
+const CONFIG_FILE: &str = "ferrowarden.toml";
+
+/// The process environment as plain text pairs (non-Unicode entries are skipped).
+fn process_env() -> HashMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
 fn default_bind_addr() -> String {
     "0.0.0.0:3000".to_string()
 }
@@ -1322,13 +1323,21 @@ impl Config {
     /// The settings from `ferrowarden.toml` and `FERROWARDEN_*` variables,
     /// without secrets and without validation.
     fn load_settings() -> FerroResult<Self> {
+        Self::load_settings_from(Path::new(CONFIG_FILE), process_env()).map(|(cfg, _)| cfg)
+    }
+
+    /// [`load_settings`](Self::load_settings) with its two sources injected:
+    /// the TOML file (optional) and the variables. Also returns whether
+    /// `vault.url` was given at all.
+    fn load_settings_from(file: &Path, vars: HashMap<String, String>) -> FerroResult<(Self, bool)> {
         let settings = config::Config::builder()
             // Base config from file — ferrowarden.toml in the working directory.
             // The full file name matters: with_name("ferrowarden") also matches
             // a file named exactly "ferrowarden" (config >= 0.15), which in the
             // Docker image is the binary itself in /app.
             .add_source(
-                config::File::new("ferrowarden.toml", config::FileFormat::Toml).required(false),
+                config::File::new(&file.to_string_lossy(), config::FileFormat::Toml)
+                    .required(false),
             )
             // Environment variables override file values.
             // FERROWARDEN_BIND_ADDR, FERROWARDEN_UNLOCK_MODE, etc.
@@ -1336,49 +1345,64 @@ impl Config {
                 config::Environment::with_prefix("FERROWARDEN")
                     .prefix_separator("_") // single _ between prefix and key (FERROWARDEN_FIELD)
                     .separator("__") // double __ for nested keys (FERROWARDEN_SECTION__KEY)
-                    .ignore_empty(true),
+                    .ignore_empty(true)
+                    .source(Some(vars)),
             )
             .build()
             .map_err(|e| FerroError::Config(e.to_string()))?;
 
+        // Before the defaults fill in: was vault.url given at all?
+        let vault_url_set = settings.get_string("vault.url").is_ok();
         let mut cfg: Config = settings
             .try_deserialize()
             .map_err(|e| FerroError::Config(e.to_string()))?;
         cfg.api_prefix = normalize_api_prefix(&cfg.api_prefix)?;
-        Ok(cfg)
+        Ok((cfg, vault_url_set))
     }
 
     pub fn load() -> FerroResult<Self> {
-        let mut cfg = Self::load_settings()?;
+        Self::load_from(Path::new(CONFIG_FILE), process_env(), |path| {
+            std::fs::read(path)
+        })
+    }
+
+    /// [`load`](Self::load) with every source injected: the TOML file, the
+    /// variables and the reader for the files the `*_FILE` variables name.
+    /// Nothing is read from the process environment or the working directory.
+    pub(crate) fn load_from(
+        file: &Path,
+        vars: HashMap<String, String>,
+        read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> FerroResult<Self> {
+        let get = |name: &str| vars.get(name).filter(|v| !v.is_empty()).cloned();
+        let (mut cfg, vault_url_set) = Self::load_settings_from(file, vars.clone())?;
 
         // The admin key never comes from a config file: from the environment,
         // or from the file FERROWARDEN_ADMIN_KEY_FILE names. A direct variable
         // wins. Either way the value stays in this struct (zeroed on drop) and
         // is not exported into the process environment.
-        cfg.admin_key = secrets::load_secret_from_env("FERROWARDEN_ADMIN_KEY", Both::DirectWins)?
-            .ok_or_else(|| {
-            FerroError::Config(
-                "FERROWARDEN_ADMIN_KEY must be set (directly or via FERROWARDEN_ADMIN_KEY_FILE)"
-                    .to_string(),
-            )
-        })?;
+        cfg.admin_key =
+            secrets::load_secret("FERROWARDEN_ADMIN_KEY", Both::DirectWins, get, &read)?
+                .ok_or_else(|| {
+                    FerroError::Config(
+                    "FERROWARDEN_ADMIN_KEY must be set (directly or via FERROWARDEN_ADMIN_KEY_FILE)"
+                        .to_string(),
+                )
+                })?;
 
-        cfg.notify.tokens = NotifyTokens::from_env()?;
+        cfg.notify.tokens = NotifyTokens::load(get, &read)?;
 
         // Only when metrics are on: a stale variable must not stop a start
         // that does not use it.
         if cfg.metrics.enabled() {
-            cfg.metrics.token = MetricsToken::load(
-                |name| std::env::var(name).ok().filter(|v| !v.is_empty()),
-                |path| std::fs::read(path),
-            )?;
+            cfg.metrics.token = MetricsToken::load(get, &read)?;
         }
 
-        let notes = cfg.vault.resolve_aliases(&mut cfg.ui);
+        let notes = cfg.vault.resolve_aliases(&mut cfg.ui, vault_url_set);
         for note in &notes {
             tracing::warn!("{note}");
         }
-        cfg.vault.credentials = VaultCredentials::from_env()?;
+        cfg.vault.credentials = VaultCredentials::load(get, &read)?;
 
         cfg.validate()?;
 
