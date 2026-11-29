@@ -507,7 +507,10 @@ fn the_approval_field_is_not_a_field_and_its_value_is_not_kept() {
     assert_eq!(entry.uris, vec!["https://a.example", "b.example"]);
     let dbg = format!("{entry:?}");
     assert!(!dbg.contains("required\""), "{dbg}");
-    // It is not available as a value either: a request for it is "no such field".
+    // A name the item does not have is "no such field". (The marker's own name
+    // is refused by `NativeVault::get_field`, before this helper is reached:
+    // see `the_reserved_approval_field_is_not_a_field_to_read` in the backend's
+    // tests.)
     let err = field_value(&v.ring.view(), &c, "nope", "x").unwrap_err();
     assert!(matches!(err, FerroError::CredentialNotFound(_)));
 }
@@ -646,4 +649,79 @@ fn next_without_a_pending_value_is_not_found_and_two_of_them_are_ambiguous() {
     let mut wrong = with_next_field(&v, &[("ferrowarden_next", "x")]);
     wrong.fields.as_mut().unwrap().last_mut().unwrap().value = e(&key(99), "WRONG");
     assert!(builtin_value(&v.ring.view(), &wrong, Builtin::Next, 0, "x").is_err());
+}
+
+fn bindings_item(v: &Vault, value: Option<Option<&str>>) -> RawCipher {
+    let mut c = login(&v.user);
+    c.fields = Some(match value {
+        None => vec![],
+        // `Some(None)`: the field with no value; `Some(Some(t))`: with `t`.
+        Some(value) => vec![RawField {
+            name: e(&v.user, BINDINGS_FIELD),
+            value: value.and_then(|t| e(&v.user, t)),
+            field_type: 0,
+            linked_id: None,
+        }],
+    });
+    c
+}
+
+#[test]
+fn an_empty_bindings_override_clears_the_login_uris_and_a_missing_one_does_not() {
+    let v = vault();
+    let uris = |c: &RawCipher| build_metadata(&v.ring.view(), c).unwrap().1.uris;
+    // No field: the login's own URIs.
+    assert_eq!(
+        uris(&bindings_item(&v, None)),
+        ["https://a.example", "b.example"]
+    );
+    // The field present with a null value, an empty text, or an encrypted
+    // empty text: an empty override, all the same.
+    for value in [None, Some(""), Some("  ,\n")] {
+        let c = bindings_item(&v, Some(value));
+        assert!(uris(&c).is_empty(), "{value:?}");
+    }
+}
+
+#[test]
+fn login_uris_are_not_decoded_when_an_override_exists() {
+    let v = vault();
+    let mut c = bindings_item(&v, Some(Some("https://api.example")));
+    // An old URI that does not decrypt (wrong key).
+    c.login.as_mut().unwrap().uris = Some(vec![RawUri {
+        uri: e(&key(77), "https://old.example"),
+        match_type: None,
+    }]);
+    let (_, entry) = build_metadata(&v.ring.view(), &c).unwrap();
+    assert_eq!(entry.uris, ["https://api.example"]);
+    // Without the override the unreadable URI is still what excludes the item.
+    c.fields = Some(vec![]);
+    assert!(build_metadata(&v.ring.view(), &c).is_err());
+}
+
+#[test]
+fn unknown_type_custom_fields_are_ignored_by_the_listing_and_the_lookup() {
+    let v = vault();
+    let mut c = login(&v.user);
+    // A supported field and an unknown-type one with the same name.
+    c.fields.as_mut().unwrap().push(RawField {
+        name: e(&v.user, "api"),
+        value: e(&v.user, "other"),
+        field_type: 9,
+        linked_id: None,
+    });
+    let (_, entry) = build_metadata(&v.ring.view(), &c).unwrap();
+    assert_eq!(entry.fields.iter().filter(|f| f.name == "api").count(), 1);
+    // The listed field can be selected: no ambiguity with the unlisted one.
+    assert_eq!(
+        field_value(&v.ring.view(), &c, "api", "x")
+            .unwrap()
+            .as_str(),
+        "V"
+    );
+    // A name only the unknown-type field has is not there at all.
+    assert!(matches!(
+        field_value(&v.ring.view(), &c, "unknown", "x"),
+        Err(FerroError::CredentialNotFound(_))
+    ));
 }

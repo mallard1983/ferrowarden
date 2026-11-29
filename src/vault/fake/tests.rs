@@ -54,3 +54,63 @@ async fn a_created_item_never_reuses_an_id_either() {
     assert_ne!(first, seeded);
     assert_ne!(second, seeded);
 }
+
+#[tokio::test]
+async fn a_created_login_keeps_the_username_it_advertises() {
+    let v = FakeVault::default();
+    v.set_managed(managed());
+    let new = |username: Option<&str>| NewLogin {
+        name: "svc".to_string(),
+        username: username.map(str::to_string),
+        uris: vec![],
+        password: Zeroizing::new(random_secret()),
+        created_by: "k".to_string(),
+        approval_required: false,
+        collection_id: "coll-1".to_string(),
+    };
+    let with = v
+        .create_login(new(Some("operator")))
+        .await
+        .unwrap()
+        .unwrap();
+    let without = v.create_login(new(None)).await.unwrap().unwrap();
+    let listing = v.list_credentials().await.unwrap();
+    let has = |id: &str| {
+        listing.map["svc"]
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .has_username
+    };
+    assert!(has(&with) && !has(&without));
+    let got = v.get_value(Builtin::Username, &with, "svc").await.unwrap();
+    assert_eq!(got.as_str(), "operator");
+    assert!(v
+        .get_value(Builtin::Username, &without, "svc")
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn one_lock_flag_serves_lock_unlock_status_and_sync() {
+    let v = FakeVault::default();
+    // No account: unauthenticated, whatever the flag says.
+    assert_eq!(v.status().await.unwrap().status, "unauthenticated");
+    v.set_email(Some("a@b.test"));
+    assert_eq!(v.status().await.unwrap().status, "unlocked");
+    v.sync().await.unwrap();
+    v.lock().await;
+    assert_eq!(v.status().await.unwrap().status, "locked");
+    assert!(matches!(v.sync().await, Err(FerroError::VaultLocked)));
+    v.unlock(Zeroizing::new(random_secret())).await.unwrap();
+    assert_eq!(v.status().await.unwrap().status, "unlocked");
+    v.sync().await.unwrap();
+    // The test hook and the trait agree.
+    v.set_locked(true);
+    assert_eq!(v.status().await.unwrap().status, "locked");
+    v.unlock(Zeroizing::new(random_secret())).await.unwrap();
+    v.sync().await.unwrap();
+    v.set_email(None);
+    v.lock().await;
+    assert_eq!(v.status().await.unwrap().status, "unauthenticated");
+}

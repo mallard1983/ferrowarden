@@ -1447,6 +1447,24 @@ async fn the_approvals_page_lists_pending_rotations_and_aborts_one_after_a_sign_
 }
 
 #[tokio::test]
+async fn a_rotation_whose_pending_value_a_person_replaced_can_still_be_aborted() {
+    let h = harness(full_opts()).await;
+    let (item, rotation_id) = pending_rotation_with_id(&h, "agent_replaced").await;
+    // A person replaced the pending value: the record names another value,
+    // which a commit refuses, but the operator's abort keeps both values in
+    // the password history, so the button stays.
+    fake_vault(&h.app).edit_item(&item, |e| e.next_replaced = true);
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, "/ui/approvals").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!r.body.contains("Needs manual repair in Vaultwarden"));
+    assert_eq!(r.body.matches("Abort rotation").count(), 1);
+    assert!(r
+        .body
+        .contains(&format!("name=\"rotation_id\" value=\"{rotation_id}\"")));
+}
+
+#[tokio::test]
 async fn a_rotation_the_abort_would_refuse_has_no_button() {
     let h = harness(full_opts()).await;
     let (item, _) = pending_rotation_with_id(&h, "agent_broken").await;

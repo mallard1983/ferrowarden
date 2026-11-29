@@ -303,10 +303,13 @@ impl Vault for FakeVault {
         let email = self.email.lock().unwrap().clone();
         Ok(VaultStatus {
             user_email: email.clone(),
-            status: if email.is_some() {
-                "unlocked"
-            } else {
+            // One lock flag for lock(), unlock(), status() and sync().
+            status: if email.is_none() {
                 "unauthenticated"
+            } else if self.locked.load(Ordering::SeqCst) {
+                "locked"
+            } else {
+                "unlocked"
             }
             .to_string(),
             last_sync: email.is_some().then(|| LAST_SYNC.to_string()),
@@ -314,10 +317,13 @@ impl Vault for FakeVault {
     }
 
     async fn unlock(&self, _password: Zeroizing<String>) -> FerroResult<()> {
+        self.locked.store(false, Ordering::SeqCst);
         Ok(())
     }
 
-    async fn lock(&self) {}
+    async fn lock(&self) {
+        self.locked.store(true, Ordering::SeqCst);
+    }
 
     async fn sync(&self) -> FerroResult<()> {
         if self.locked.load(Ordering::SeqCst) {
@@ -450,6 +456,12 @@ impl Vault for FakeVault {
             .lock()
             .unwrap()
             .insert((id.clone(), "password"), new.password.to_string());
+        if let Some(username) = &new.username {
+            self.values
+                .lock()
+                .unwrap()
+                .insert((id.clone(), "username"), username.clone());
+        }
         let mut entry = CredentialEntry::login(
             &id,
             &new.uris.iter().map(String::as_str).collect::<Vec<_>>(),

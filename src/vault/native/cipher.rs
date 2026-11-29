@@ -185,9 +185,13 @@ pub fn build_metadata(
         };
         let field_name = dec(&key, enc_name)?;
         if field_name.as_str() == BINDINGS_FIELD {
-            if let Some(v) = f.value.as_deref().filter(|v| !v.is_empty()) {
-                bindings_override = Some(split_uris(&dec(&key, v)?));
-            }
+            // Present with no value (null, empty or an encrypted empty text)
+            // is an empty override, like any other empty list: it clears the
+            // login URIs' bindings rather than leaving them in force.
+            bindings_override = Some(match f.value.as_deref().filter(|v| !v.is_empty()) {
+                Some(v) => split_uris(&dec(&key, v)?),
+                None => Vec::new(),
+            });
             continue;
         }
         if field_name.as_str() == CREATED_BY_FIELD {
@@ -238,8 +242,15 @@ pub fn build_metadata(
     // A card has no login: whatever a server sent in `login` for one is not
     // read, so a card's bindings are only ever its `ferrowarden_uris`.
     let login = c.login.as_ref().filter(|_| kind != ItemKind::Card);
+    // An explicit `ferrowarden_uris` override replaces them, so they are not
+    // even decrypted then (an unreadable old URI must not hide the item).
     let mut login_uris = Vec::new();
-    for u in login.and_then(|l| l.uris.as_deref()).unwrap_or_default() {
+    let login_uri_source: &[_] = if bindings_override.is_some() {
+        &[]
+    } else {
+        login.and_then(|l| l.uris.as_deref()).unwrap_or_default()
+    };
+    for u in login_uri_source {
         let match_type = u.match_type.and_then(|m| u8::try_from(m).ok());
         if u.match_type.is_some() && match_type.is_none() {
             // A match type that does not fit the format: not understood.
@@ -269,6 +280,19 @@ pub fn build_metadata(
         _ => CardParts::default(),
     };
 
+    // One pending value with one readable record: its id, and whether a
+    // person replaced the pending value the record names since. Anything else
+    // is a state a person has to fix, and has no id.
+    let rotation = match (
+        pending_ciphertexts.as_slice(),
+        record_ciphertexts.as_slice(),
+    ) {
+        ([pending], [record]) if !pending.is_empty() && !record.is_empty() => dec(&key, record)
+            .ok()
+            .and_then(|text| RotationRecord::parse(&text))
+            .map(|r| (r.id, r.next != *pending)),
+        _ => None,
+    };
     let entry = CredentialEntry {
         id: c.id.clone(),
         kind,
@@ -283,18 +307,8 @@ pub fn build_metadata(
         approval_required,
         approval_field_invalid,
         has_next,
-        rotation_id: match (
-            pending_ciphertexts.as_slice(),
-            record_ciphertexts.as_slice(),
-        ) {
-            // One pending value with one readable record: its id. Anything
-            // else is a state a person has to fix, and has no id.
-            ([pending], [record]) if !pending.is_empty() && !record.is_empty() => dec(&key, record)
-                .ok()
-                .and_then(|text| RotationRecord::parse(&text))
-                .map(|r| r.id),
-            _ => None,
-        },
+        rotation_id: rotation.as_ref().map(|(id, _)| id.clone()),
+        next_replaced: rotation.as_ref().is_some_and(|(_, replaced)| *replaced),
         collection_ids: c.collection_ids.clone(),
     };
     // A card with no host binding is left out: it has no URIs, so nothing
@@ -425,7 +439,13 @@ pub fn field_value(
             continue;
         };
         let name = dec_value(&key, enc_name)?;
-        if name.as_str() == field {
+        // A field of a type Ferrowarden does not know is not listed, so it
+        // does not count here either (the listing and the lookup agree).
+        let known = u8::try_from(f.field_type)
+            .ok()
+            .and_then(|t| FieldKind::from_wire(t, f.linked_id))
+            .is_some();
+        if known && name.as_str() == field {
             matches.push(f);
         }
     }

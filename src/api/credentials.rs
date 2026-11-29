@@ -40,7 +40,9 @@ pub struct CredentialDetail {
     /// from anything): what a commit or an abort must name. Shown so that an
     /// agent that lost the answer of a start can still finish the rotation it
     /// means. Omitted when the pending field cannot be named (a person has to
-    /// fix the item).
+    /// fix the item), and when a person replaced the pending value the
+    /// rotation recorded (a commit would be refused; the admin UI can still
+    /// abort it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation_id: Option<String>,
     /// For a card: value name (`number`, `code`, `exp_month`, `exp_year`,
@@ -145,7 +147,9 @@ fn detail(name: &str, entries: &[CredentialEntry]) -> CredentialDetail {
     if login && entry.has_next {
         d.next = Some(render(Selector::Next));
         d.rotation_pending = true;
-        d.rotation_id = entry.rotation_id.clone();
+        // The id of a record whose pending value a person replaced names
+        // another value: not one to commit (the operator can still abort).
+        d.rotation_id = entry.rotation_id.clone().filter(|_| !entry.next_replaced);
     }
     if login && entry.has_username {
         d.username = Some(render(Selector::Username));

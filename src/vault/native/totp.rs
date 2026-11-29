@@ -30,10 +30,12 @@ fn base32_decode(s: &str) -> Option<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::with_capacity(s.len() * 5 / 8));
     let mut bits: u32 = 0;
     let mut have = 0u32;
+    let mut symbols = 0usize;
     for c in s.chars() {
         if c.is_whitespace() || c == '=' || c == '-' {
             continue;
         }
+        symbols += 1;
         let v = match c.to_ascii_uppercase() {
             c @ 'A'..='Z' => c as u32 - 'A' as u32,
             c @ '2'..='7' => c as u32 - '2' as u32 + 26,
@@ -46,6 +48,11 @@ fn base32_decode(s: &str) -> Option<Zeroizing<Vec<u8>>> {
             out.push((bits >> have) as u8);
             bits &= (1 << have) - 1;
         }
+    }
+    // Whole bytes only: 1, 3 and 6 symbols past a multiple of eight cannot
+    // come from encoding bytes (RFC 4648), so the secret is malformed.
+    if matches!(symbols % 8, 1 | 3 | 6) {
+        return None;
     }
     (!out.is_empty()).then_some(out)
 }
@@ -100,9 +107,20 @@ fn parse(spec: &str) -> Option<Spec> {
             steam: true,
         });
     }
-    if spec.len() >= 10 && spec[..10].eq_ignore_ascii_case("otpauth://") {
-        let query = spec.split_once('?')?.1;
-        let query = query.split_once('#').map_or(query, |(q, _)| q);
+    if let Some(rest) = spec
+        .get(..10)
+        .filter(|p| p.eq_ignore_ascii_case("otpauth://"))
+        .map(|_| &spec[10..])
+    {
+        // Before the fragment: `type/label?query`. Only `totp` is supported
+        // (an `hotp` URI has a counter, not a clock), and the secret must be
+        // in a real query, not in the fragment.
+        let before_fragment = rest.split_once('#').map_or(rest, |(b, _)| b);
+        let (path, query) = before_fragment.split_once('?')?;
+        let kind = path.split_once('/').map_or(path, |(k, _)| k);
+        if !kind.eq_ignore_ascii_case("totp") {
+            return None;
+        }
         let mut secret = None;
         let (mut alg, mut digits, mut period) = (Algorithm::Sha1, 6u32, 30u64);
         for pair in query.split('&') {

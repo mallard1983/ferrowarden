@@ -620,21 +620,24 @@ async fn a_finish_naming_another_pending_value_writes_nothing() {
 #[tokio::test]
 async fn a_person_replacing_the_pending_value_is_not_finished_by_the_old_id() {
     let h = unlocked_managed().await;
+    let replacement = crate::test_values::random_secret();
     let rid = h.vault.rotate_start("c3", "orgitem", next()).await.unwrap();
     // A person replaces the pending value (a new ciphertext, a new revision).
     {
         let mut m = h.mock.lock().unwrap();
         let c = m.ciphers.iter_mut().find(|c| c["id"] == "c3").unwrap();
-        c["fields"][1]["value"] = enc(&h.acct.org, "PERSON-CHOSE-THIS");
+        c["fields"][1]["value"] = enc(&h.acct.org, &replacement);
         c["revisionDate"] = json!("2026-11-26T11:30:00.000000Z");
         m.revision += 1;
     }
     h.vault.sync().await.unwrap();
-    // The listing still has the rotation's id (it is the record's).
-    let listed = h.vault.list_credentials().await.unwrap().map["orgitem"][0]
-        .rotation_id
-        .clone();
-    assert_eq!(listed.as_deref(), Some(rid.as_str()));
+    // The listing shows a pending field whose record names another value
+    // than the one on the item now: the id is kept (an operator can still
+    // abort with it), marked as replaced, and the agent listing leaves it out.
+    let listed = h.vault.list_credentials().await.unwrap().map["orgitem"][0].clone();
+    assert!(listed.has_next);
+    assert!(listed.next_replaced);
+    assert_eq!(listed.rotation_id.as_deref(), Some(rid.as_str()));
     // The commit is refused, however often it is asked.
     for _ in 0..2 {
         let e = h
@@ -646,15 +649,19 @@ async fn a_person_replacing_the_pending_value_is_not_finished_by_the_old_id() {
     }
     assert_eq!(puts(&h), 1, "only the start was ever written");
     assert_eq!(password_of(&h, "c3").await, "PASS-orgitem");
-    // The abort the id names still works: the replaced value goes to the
-    // password history, and the reserved fields are gone.
+    // The abort the id names still works: both the replacement and the value
+    // the rotation recorded (what the service may use) go to the password
+    // history, and the reserved fields are gone.
     h.vault.rotate_abort("c3", "orgitem", &rid).await.unwrap();
     let after = cipher(&h, "c3");
     assert_eq!(after["fields"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        open(&h.acct.org, &after["passwordHistory"][0]["password"]),
-        "PERSON-CHOSE-THIS"
+    let history = after["passwordHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(
+        open(&h.acct.org, &history[0]["password"]) == *replacement,
+        "the replacement is not first in the history (not printed)"
     );
+    assert_eq!(open(&h.acct.org, &history[1]["password"]), next_value());
 }
 
 #[tokio::test]
@@ -794,4 +801,237 @@ async fn an_item_deleted_since_the_sync_is_a_conflict_that_says_so() {
         .await
         .unwrap_err();
     assert!(matches!(e, FerroError::VaultWriteUnknown), "{e}");
+}
+
+// ── The write race: an edit within a second of the read ───────────────────────
+
+const OLD_REVISION: &str = "2026-11-26T10:00:00.000000Z";
+
+/// The managed item at `OLD_REVISION`, and the server's clock saying `clock`.
+fn at_revision(h: &Harness, clock: &str) {
+    let mut m = h.mock.lock().unwrap();
+    for c in &mut m.ciphers {
+        if c["id"] == "c3" {
+            c["revisionDate"] = json!(OLD_REVISION);
+        }
+    }
+    m.clock = Some(clock.to_string());
+}
+
+fn person_edit(notes: &str, revision: &str, clock: &str) -> PersonEdit {
+    PersonEdit {
+        notes: notes.to_string(),
+        revision: revision.to_string(),
+        clock: clock.to_string(),
+        archived: false,
+    }
+}
+
+#[test]
+fn a_revision_is_safe_to_write_on_only_when_the_server_read_it_three_seconds_past() {
+    let at = |s: &str| {
+        Some(
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        )
+    };
+    let r = "2026-11-26T10:00:00.250000Z";
+    assert!(!settled(r, None), "no Date header");
+    assert!(!settled(r, at("2026-11-26T10:00:00Z")));
+    assert!(
+        !settled(r, at("2026-11-26T10:00:03Z")),
+        "Date is rounded down"
+    );
+    assert!(settled(r, at("2026-11-26T10:00:04Z")));
+    assert!(settled(r, at("2026-11-27T10:00:00Z")));
+    assert!(!settled("not a date", at("2030-01-01T00:00:00Z")));
+    assert!(!settled("", at("2030-01-01T00:00:00Z")));
+    // The answer's Date is not when the item was read: a slow request counts
+    // against it, so an answer 3.5 s past the revision after a 1 s round trip
+    // is not enough.
+    let slow = earliest_read(
+        at("2026-11-26T10:00:04Z"),
+        std::time::Duration::from_secs(1),
+    );
+    assert!(!settled(r, slow));
+    let quick = earliest_read(
+        at("2026-11-26T10:00:05Z"),
+        std::time::Duration::from_millis(100),
+    );
+    assert!(settled(r, quick));
+    assert_eq!(earliest_read(None, std::time::Duration::ZERO), None);
+}
+
+#[tokio::test]
+async fn an_item_not_edited_lately_is_written_at_once_without_a_second_read() {
+    let h = unlocked_managed().await;
+    at_revision(&h, "2026-11-26T10:00:05Z");
+    h.vault.rotate_start("c3", "orgitem", next()).await.unwrap();
+    // Read once, written once, no pause.
+    assert_eq!(h.mock.lock().unwrap().gets, ["c3"]);
+    assert_eq!(puts(&h), 1);
+    assert_eq!(
+        h.vault
+            .settle_waits
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let (_, body) = h.mock.lock().unwrap().puts[0].clone();
+    assert_eq!(body["lastKnownRevisionDate"], OLD_REVISION);
+}
+
+#[tokio::test]
+async fn a_recent_revision_is_read_again_after_a_pause_and_the_same_one_is_written() {
+    let h = unlocked_managed().await;
+    // The server's clock is within a second of the revision, and nothing
+    // changes: the second read finds the same revision.
+    at_revision(&h, "2026-11-26T10:00:00Z");
+    h.vault.rotate_start("c3", "orgitem", next()).await.unwrap();
+    assert_eq!(h.mock.lock().unwrap().gets, ["c3", "c3"]);
+    assert_eq!(puts(&h), 1);
+    // The same for a server that sends no usable Date at all is covered by
+    // `settled`; and a commit and an abort go through the same path.
+    let (_, body) = h.mock.lock().unwrap().puts[0].clone();
+    assert_eq!(body["lastKnownRevisionDate"], OLD_REVISION);
+}
+
+#[tokio::test]
+async fn a_person_editing_within_a_second_of_the_read_is_never_overwritten() {
+    for finish in ["start", "commit", "abort"] {
+        let h = unlocked_managed().await;
+        let rid = if finish == "start" {
+            String::new()
+        } else {
+            h.vault.rotate_start("c3", "orgitem", next()).await.unwrap()
+        };
+        h.vault.sync().await.unwrap();
+        let before = puts(&h);
+        let gets_before = h.mock.lock().unwrap().gets.len();
+        at_revision(&h, "2026-11-26T10:00:00Z");
+        // 0.5 s after the revision that was read, a person saves new notes.
+        // The server read the item again more than three seconds after the
+        // new revision.
+        let edited = "2026-11-26T10:00:00.500000Z";
+        h.mock
+            .lock()
+            .unwrap()
+            .edits_after_get
+            .push_back(person_edit("PERSON-NOTES", edited, "2026-11-26T10:00:04Z"));
+        match finish {
+            "start" => {
+                h.vault.rotate_start("c3", "orgitem", next()).await.unwrap();
+            }
+            "commit" => h.vault.rotate_commit("c3", "orgitem", &rid).await.unwrap(),
+            _ => h.vault.rotate_abort("c3", "orgitem", &rid).await.unwrap(),
+        }
+        let m = h.mock.lock().unwrap();
+        assert_eq!(m.gets.len() - gets_before, 2, "{finish}: read again");
+        // The one write names the revision of the person's edit and carries
+        // the person's notes: the edit is not lost.
+        assert_eq!(m.puts.len() - before, 1, "{finish}");
+        let (_, body) = m.puts.last().unwrap();
+        assert_eq!(body["lastKnownRevisionDate"], edited, "{finish}");
+        assert_eq!(body["notes"], "PERSON-NOTES", "{finish}");
+        let stored = m.ciphers.iter().find(|c| c["id"] == "c3").unwrap();
+        assert_eq!(stored["notes"], "PERSON-NOTES", "{finish}");
+    }
+}
+
+#[tokio::test]
+async fn an_item_that_keeps_changing_is_a_conflict_and_nothing_is_written() {
+    let h = unlocked_managed().await;
+    at_revision(&h, "2026-11-26T10:00:00Z");
+    {
+        let mut m = h.mock.lock().unwrap();
+        // Edits right after the first and the second read, each leaving the
+        // server's clock within a second of the new revision.
+        m.edits_after_get.push_back(person_edit(
+            "EDIT-1",
+            "2026-11-26T10:00:00.400000Z",
+            "2026-11-26T10:00:00Z",
+        ));
+        m.edits_after_get.push_back(person_edit(
+            "EDIT-2",
+            "2026-11-26T10:00:00.800000Z",
+            "2026-11-26T10:00:00Z",
+        ));
+    }
+    let e = h
+        .vault
+        .rotate_start("c3", "orgitem", next())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, FerroError::VaultConflict), "{e}");
+    let m = h.mock.lock().unwrap();
+    assert_eq!(m.gets.len(), 3, "three reads at most");
+    assert_eq!(m.put_calls, 0, "nothing was sent");
+    let stored = m.ciphers.iter().find(|c| c["id"] == "c3").unwrap();
+    assert_eq!(stored["notes"], "EDIT-2");
+}
+
+#[tokio::test]
+async fn every_check_runs_again_on_the_item_read_after_the_pause() {
+    let h = unlocked_managed().await;
+    at_revision(&h, "2026-11-26T10:00:00Z");
+    // A person archives the item right after the first read: the second read
+    // (after the pause, with the clock far enough along) must still refuse it.
+    let mut edit = person_edit("N", "2026-11-26T10:00:00.500000Z", "2026-11-26T10:00:03Z");
+    edit.archived = true;
+    h.mock.lock().unwrap().edits_after_get.push_back(edit);
+    let e = h
+        .vault
+        .rotate_start("c3", "orgitem", next())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, FerroError::VaultConflict), "{e}");
+    assert_eq!(h.mock.lock().unwrap().gets.len(), 2);
+    assert_eq!(h.mock.lock().unwrap().put_calls, 0);
+}
+
+#[tokio::test]
+async fn an_item_archived_or_trashed_since_the_sync_is_refused_before_any_write() {
+    for member in ["archivedDate", "deletedDate"] {
+        let h = unlocked_managed().await;
+        let rid = h.vault.rotate_start("c3", "orgitem", next()).await.unwrap();
+        let writes = h.mock.lock().unwrap().put_calls;
+        {
+            let mut m = h.mock.lock().unwrap();
+            for c in &mut m.ciphers {
+                if c["id"] == "c3" {
+                    c[member] = json!("2026-11-27T08:00:00.000000Z");
+                }
+            }
+        }
+        // The cached copy (from the unlock) is still active.
+        for e in [
+            h.vault
+                .rotate_commit("c3", "orgitem", &rid)
+                .await
+                .unwrap_err(),
+            h.vault
+                .rotate_abort("c3", "orgitem", &rid)
+                .await
+                .unwrap_err(),
+            h.vault
+                .rotate_start("c3", "orgitem", next())
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(e, FerroError::VaultConflict), "{member}: {e}");
+        }
+        assert_eq!(h.mock.lock().unwrap().put_calls, writes, "{member}");
+    }
+}
+
+#[tokio::test]
+async fn a_blank_new_password_is_refused_before_anything_is_read_back_or_written() {
+    let h = unlocked_managed().await;
+    let e = h
+        .vault
+        .rotate_start("c3", "orgitem", Zeroizing::new("   ".to_string()))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, FerroError::InvalidRequest(_)), "{e}");
+    assert_eq!(h.mock.lock().unwrap().put_calls, 0);
 }

@@ -138,3 +138,24 @@ fn detail_shows_the_next_placeholder_and_the_flag_only_while_a_rotation_is_pendi
     e.kind = ItemKind::SecureNote;
     assert_eq!(detail("svc", &[e]).next, None);
 }
+
+#[test]
+fn a_rotation_id_whose_pending_value_a_person_replaced_is_not_listed() {
+    let mut e = CredentialEntry::login("1", &["https://a.example"]);
+    e.has_next = true;
+    e.rotation_id = Some("r1".to_string());
+    assert_eq!(
+        detail("svc", &[e.clone()]).rotation_id.as_deref(),
+        Some("r1")
+    );
+    // The record names another value than the one on the item: still
+    // pending, but no id to commit with.
+    e.next_replaced = true;
+    let d = detail("svc", &[e]);
+    assert!(d.rotation_pending);
+    assert_eq!(d.rotation_id, None);
+    assert!(serde_json::to_value(&d)
+        .unwrap()
+        .get("rotation_id")
+        .is_none());
+}

@@ -290,7 +290,7 @@ The answer is `202`, and **never a value**:
   "rotation_id": "6WnQ3xZk0m1YtV5pUa9bLw" }
 ```
 
-A commit (`200 { "name", "placeholder" }`) and an abort (`200`, the same shape) run the same policy and item checks, under the lock, and answer `409 no_rotation_pending` when none was started. **Keep the `rotation_id`.** If the answer of a start is lost, the detailed listing (`GET /v1/credentials?detail=true`) shows `rotation_id` next to `rotation_pending: true`, so the rotation can still be finished or aborted.
+A commit (`200 { "name", "placeholder" }`) and an abort (`200`, the same shape) run the same policy and item checks, under the lock, and answer `409 no_rotation_pending` when none was started. **Keep the `rotation_id`.** If the answer of a start is lost, the detailed listing (`GET /v1/credentials?detail=true`) shows `rotation_id` next to `rotation_pending: true`, so the rotation can still be finished or aborted. If a person replaced the pending value in Vaultwarden after the start, the listing shows `rotation_pending: true` without an id: the id names the value the rotation recorded, and a commit with it is refused (`409 rotation_mismatch`). The admin UI's **Abort rotation** still works then, and keeps both values in the password history.
 
 | Status and `code` | Meaning |
 |---|---|
@@ -345,7 +345,7 @@ A rotation stays pending until it is committed or aborted, by design, so that an
 - **The admin API**: `POST /v1/admin/credentials/{name}/rotate/abort` with the admin key (`{name}` URL-encoded) and the body `{ "rotation_id": "..." }` (the id is in the detailed listing). It removes the pending value and changes nothing else. Only items in the managed collection are accepted.
 - Or a person deletes the `ferrowarden_next` field in Vaultwarden.
 
-**Before aborting, check which password the service accepts.** If the agent changed it at the service and then lost the answer (or died before the commit), the service may already use the pending value, and aborting would leave the vault with the old one. An abort therefore **keeps the discarded value in the item's password history** (newest entry, five are kept): if the service had switched, a person can still recover it there. The pending value is the only copy until it is committed or kept in the history.
+**Before aborting, check which password the service accepts.** If the agent changed it at the service and then lost the answer (or died before the commit), the service may already use the pending value, and aborting would leave the vault with the old one. An abort therefore **keeps the discarded value in the item's password history** (newest entry, five are kept): if the service had switched, a person can still recover it there. If a person replaced the pending field after the start, the history gets both: the value the rotation recorded (the one the service may use) and, as a separate newer entry, the replacement when it is readable. The pending value is the only copy until it is committed or kept in the history.
 
 ### Conflicts: a person edited the item
 
