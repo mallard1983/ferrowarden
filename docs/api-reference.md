@@ -76,6 +76,13 @@ Only credentials the agent key's [policy](#key-policy) allows are listed; the re
 
 Each key is present only when that value exists on the item. `bound_to` lists the hosts the credential may be sent to. Copy placeholders verbatim rather than constructing them.
 
+**Rotation reminders.** An item whose vault entry says when it has to be rotated (a `ferrowarden_rotate_days` or `ferrowarden_rotate_date` field, [managed-credentials.md](managed-credentials.md#rotation-reminders)) also shows `due_date` (`YYYY-MM-DD`, UTC). `rotation_due: true` is present when the date is 7 days away or less, overdue included, and `rotation_overdue: true` when it has passed; both are absent otherwise, and all three are absent for an item with no due date. They use the current date, not the last daily check. An agent that maintains a credential can take `rotation_due` as its cue to [rotate it](#post-v1credentialsnamerotate-commit-and-abort).
+
+```json
+{ "name": "agent_keycloak_admin", "type": "login", "placeholder": "{{vault:agent_keycloak_admin}}",
+  "due_date": "2026-12-02", "rotation_due": true, "bound_to": ["https://keycloak.example.com"] }
+```
+
 **Errors**
 | Status | Condition |
 |---|---|
@@ -679,6 +686,30 @@ Send one test [push notification](notifications.md) to every enabled sender (Got
 | `429 Too Many Requests` | The admin rate limit, or a test was sent less than 10 seconds ago (`Retry-After` says when) |
 
 Emits a `notify_test` event.
+
+---
+
+### `POST /v1/admin/reminders/run`
+
+Run the daily [rotation reminder check](managed-credentials.md#rotation-reminders) now, exactly as the scheduled one does: sync the vault, emit `rotation_due`, `rotation_overdue` and `rotation_pending` events and the `rotation_check` summary, send the [digest](notifications.md#the-rotation-digest) when there is something to report, and record today as checked (so a restart later today does not repeat it). There is no request body.
+
+| Query | Meaning |
+|---|---|
+| `replay=true` | Cover one day whatever the last check was, so a check that already ran today reports today's stages again. `false` is the default. Any other value, a repeated `replay` or another parameter is `400` |
+
+**Response `200 OK`**
+```json
+{ "date": "2026-11-29", "gap_days": 1, "tracked": 4, "due": 1, "overdue": 1, "pending": 0 }
+```
+
+`date` is the UTC day, `gap_days` the days since the last completed check that this one covers (1 with no record or with `replay`, 0 when a check already ran today, at most 7), `tracked` the items with a due date, and `due`, `overdue` and `pending` how many events of each kind were emitted. A stage reminder is reported once, so a second run on the same day has `due: 0`.
+
+| Status | Condition |
+|---|---|
+| `400 Bad Request` | A query parameter other than `replay`, `replay` repeated, or not `true` or `false` |
+| `401 Unauthorized` | Missing or invalid admin key |
+| `429 Too Many Requests` | The admin rate limit |
+| `503 Service Unavailable` | The vault is locked, or the sync did not reach Vaultwarden. Nothing was emitted or recorded |
 
 ---
 

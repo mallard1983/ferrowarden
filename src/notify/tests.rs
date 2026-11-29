@@ -868,6 +868,14 @@ fn hostile_events() -> Vec<SecurityEvent> {
         ),
         hostile(ui_login(Outcome::Success, None, "203.0.113.9")),
         hostile(approval_requested()),
+        hostile(rotation_check(
+            &[
+                ("grafana_service_account", 2),
+                ("evil {{vault:inner}}/../x?y=z", 0),
+            ],
+            &[("overdue_service", -3)],
+            &["evil {{vault:inner}}/../x?y=z"],
+        )),
     ];
     events.push(hostile(
         SecurityEvent::new(Action::EventsDropped)
@@ -1038,7 +1046,12 @@ fn the_webhook_event_carries_exactly_the_allow_listed_keys() {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(top, TOP.into_iter().collect(), "{}", n.title);
+        // Only a rotation digest has a `rotation` member.
+        let mut want: BTreeSet<&str> = TOP.into_iter().collect();
+        if n.event.rotation.is_some() {
+            want.insert("rotation");
+        }
+        assert_eq!(top, want, "{}", n.title);
         assert_eq!(body["source"], "ferrowarden");
         assert_eq!(body["schema_version"], 1);
         assert_eq!(body["category"], n.category.as_str());
@@ -1677,7 +1690,14 @@ async fn an_emitted_event_reaches_every_sender_and_is_counted() {
     assert_eq!(snap.failed(), 0);
     assert_eq!(
         snap.categories,
-        ["blocked", "auth_failure", "vault", "system", "approval"]
+        [
+            "blocked",
+            "auth_failure",
+            "vault",
+            "system",
+            "approval",
+            "rotation"
+        ]
     );
     assert_eq!(
         snap.senders
@@ -2403,4 +2423,274 @@ fn a_card_prompt_cleans_what_an_agent_chose_and_has_no_value_to_show() {
         assert!(!n.message.contains(bad), "{bad:?} in {}", n.message);
         assert!(!wire.contains(bad), "{bad:?} in {wire}");
     }
+}
+
+// ── The rotation digest ───────────────────────────────────────────────────────
+
+/// A `rotation_check` event as the daily check records it: counts, and the
+/// first items of each section.
+fn rotation_check(due: &[(&str, i64)], overdue: &[(&str, i64)], pending: &[&str]) -> SecurityEvent {
+    rotation_check_totals(
+        due,
+        overdue,
+        pending,
+        due.len(),
+        overdue.len(),
+        pending.len(),
+    )
+}
+
+fn rotation_check_totals(
+    due: &[(&str, i64)],
+    overdue: &[(&str, i64)],
+    pending: &[&str],
+    due_total: usize,
+    overdue_total: usize,
+    pending_total: usize,
+) -> SecurityEvent {
+    let items = |list: &[(&str, i64)]| -> Vec<Value> {
+        list.iter()
+            .map(|(name, days_left)| {
+                let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap()
+                    + chrono::Duration::days(*days_left);
+                serde_json::json!({
+                    "credential": name,
+                    "due_date": date.to_string(),
+                    "days_left": days_left,
+                })
+            })
+            .collect()
+    };
+    SecurityEvent::new(Action::RotationCheck)
+        .detail("trigger", "schedule")
+        .detail("date", "2026-11-29")
+        .detail("gap_days", 1)
+        .detail("tracked", due_total + overdue_total)
+        .detail("due_count", due_total)
+        .detail("overdue_count", overdue_total)
+        .detail("pending_count", pending_total)
+        .detail("due", items(due))
+        .detail("overdue", items(overdue))
+        .detail(
+            "pending",
+            pending
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "credential": name,
+                        "revision_date": "2026-11-20T08:15:00.000Z",
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+}
+
+fn one_digest(event: &SecurityEvent) -> Notification {
+    let (mut e, _) = engine();
+    let mut out = e.process(Instant::now(), event);
+    assert_eq!(out.len(), 1, "one digest per check");
+    out.remove(0)
+}
+
+#[test]
+fn rotation_is_a_default_category() {
+    assert!(Category::DEFAULT.contains(&Category::Rotation));
+    assert!(CategorySet::of(&Category::DEFAULT).contains(Category::Rotation));
+    assert_eq!(Category::parse("rotation"), Some(Category::Rotation));
+    assert_eq!(Category::Rotation.as_str(), "rotation");
+    assert_eq!(
+        CategorySet::from_names(&["rotation".to_string()]).map(|s| s.names()),
+        Ok(vec!["rotation"])
+    );
+}
+
+#[test]
+fn a_check_with_something_to_report_is_a_rotation_digest() {
+    let event = rotation_check(&[("agent_db", 3)], &[], &[]);
+    assert_eq!(classify(&event), Some(Class::RotationDigest));
+    assert_eq!(Class::RotationDigest.category(), Category::Rotation);
+    // Each section on its own counts.
+    for event in [
+        rotation_check(&[], &[("old", -2)], &[]),
+        rotation_check(&[], &[], &["stuck"]),
+    ] {
+        assert_eq!(classify(&event), Some(Class::RotationDigest));
+    }
+}
+
+#[test]
+fn a_check_with_nothing_to_report_sends_nothing() {
+    let event = rotation_check(&[], &[], &[]);
+    assert_eq!(classify(&event), None);
+    let (mut e, _) = engine();
+    assert!(e.process(Instant::now(), &event).is_empty());
+    // The per-item events never notify: the digest says it all.
+    for action in [
+        Action::RotationDue,
+        Action::RotationOverdue,
+        Action::RotationPending,
+    ] {
+        assert_eq!(classify(&SecurityEvent::new(action)), None, "{action:?}");
+    }
+}
+
+#[test]
+fn the_digest_lists_due_overdue_and_pending_items() {
+    let n = one_digest(&rotation_check(
+        &[("agent_db", 3), ("licence", 0), ("api_key", 1)],
+        &[("old_ca", -9)],
+        &["svc_admin"],
+    ));
+    assert_eq!(n.category, Category::Rotation);
+    assert_eq!(n.title, "Ferrowarden: rotation reminders");
+    assert_eq!(
+        n.message,
+        "4 credentials need rotating: 1 overdue, 3 due soon. 1 rotation was started and never finished.\n\
+         \n\
+         Overdue:\n\
+         - old_ca: due 2026-11-20 (9 days ago)\n\
+         \n\
+         Due soon:\n\
+         - agent_db: due 2026-12-02 (in 3 days)\n\
+         - licence: due 2026-11-29 (today)\n\
+         - api_key: due 2026-11-30 (tomorrow)\n\
+         \n\
+         Started, not committed or aborted:\n\
+         - svc_admin: pending since 2026-11-20"
+    );
+}
+
+#[test]
+fn the_digest_is_high_when_anything_is_overdue_and_normal_otherwise() {
+    let overdue = one_digest(&rotation_check(&[], &[("old_ca", -1)], &[]));
+    assert_eq!(overdue.severity, Severity::High);
+    assert!(overdue.message.contains("(1 day ago)"));
+    assert_eq!(overdue.tags, "rotating_light,calendar");
+    for event in [
+        rotation_check(&[("agent_db", 7)], &[], &[]),
+        rotation_check(&[], &[], &["stuck"]),
+    ] {
+        let n = one_digest(&event);
+        assert_eq!(n.severity, Severity::Normal);
+        assert_eq!(n.tags, "calendar");
+    }
+    assert_eq!(Severity::High.ntfy_priority(), "high");
+    assert_eq!(Severity::High.gotify_priority(), 8);
+}
+
+#[test]
+fn the_digest_names_at_most_ten_items_per_section_and_counts_the_rest() {
+    let names: Vec<String> = (0..10).map(|i| format!("svc_{i:02}")).collect();
+    let due: Vec<(&str, i64)> = names.iter().map(|n| (n.as_str(), 2)).collect();
+    let n = one_digest(&rotation_check_totals(&due, &[], &[], 14, 0, 0));
+    let listed = n
+        .message
+        .lines()
+        .filter(|l| l.starts_with("- svc_"))
+        .count();
+    assert_eq!(listed, 10);
+    assert!(n.message.contains("\n- and 4 more"), "{}", n.message);
+    assert!(n
+        .message
+        .starts_with("14 credentials need rotating: 14 due soon."));
+    let rotation = n.event.rotation.as_ref().unwrap();
+    assert_eq!((rotation.due.len(), rotation.due_total), (10, 14));
+}
+
+#[test]
+fn a_single_item_reads_in_the_singular() {
+    let n = one_digest(&rotation_check(&[("agent_db", 3)], &[], &[]));
+    assert!(n
+        .message
+        .starts_with("1 credential needs rotating: 1 due soon."));
+    let n = one_digest(&rotation_check(&[], &[], &["a", "b"]));
+    assert_eq!(
+        n.message.lines().next(),
+        Some("2 rotations were started and never finished.")
+    );
+}
+
+#[test]
+fn the_digest_is_exempt_from_the_hourly_cap_but_counts_towards_it() {
+    let (mut e, stats) = engine_with(Settings {
+        max_per_hour: 1,
+        ..settings(&Category::DEFAULT)
+    });
+    let t0 = Instant::now();
+    // The cap is used up by an ordinary notification.
+    assert_eq!(
+        e.process(t0, &hostile(blocked(Reason::TargetBlocked)))
+            .len(),
+        1
+    );
+    // A second ordinary one (another key, so the per-subject limit is not
+    // what stops it) is held back by the cap, and the pause notice goes out.
+    let other = agent("other-agent", "22222222-2222-2222-2222-222222222222");
+    let held = e.process(at(t0, 1), &blocked(Reason::MethodNotAllowed).key(&other));
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].category, Category::System);
+    // The digest still goes out, and so does the next day's.
+    let digest = e.process(at(t0, 2), &rotation_check(&[("agent_db", 1)], &[], &[]));
+    assert_eq!(digest.len(), 1);
+    assert_eq!(digest[0].category, Category::Rotation);
+    let again = e.process(at(t0, 3), &rotation_check(&[("agent_db", 0)], &[], &[]));
+    assert_eq!(again.len(), 1, "no per-subject interval either");
+    assert!(stats.suppressed.load(Ordering::Relaxed) >= 1);
+}
+
+#[test]
+fn the_digest_goes_out_when_its_category_is_on_only() {
+    let off: Vec<Category> = Category::DEFAULT
+        .iter()
+        .copied()
+        .filter(|c| *c != Category::Rotation)
+        .collect();
+    let (mut e, _) = engine_with(settings(&off));
+    assert!(e
+        .process(Instant::now(), &rotation_check(&[("a", 1)], &[], &[]))
+        .is_empty());
+}
+
+#[test]
+fn the_webhook_carries_the_same_lists_as_a_rotation_member() {
+    let n = one_digest(&rotation_check(
+        &[("agent_db", 3)],
+        &[("old_ca", -9)],
+        &["svc_admin"],
+    ));
+    let body = n.webhook_body();
+    assert_eq!(body["category"], "rotation");
+    assert_eq!(body["severity"], "high");
+    assert_eq!(
+        body["rotation"],
+        serde_json::json!({
+            "due": [{ "name": "agent_db", "due_date": "2026-12-02", "days_left": 3 }],
+            "overdue": [{ "name": "old_ca", "due_date": "2026-11-20", "days_left": -9 }],
+            "pending": [{ "name": "svc_admin", "since": "2026-11-20" }],
+            "due_total": 1,
+            "overdue_total": 1,
+            "pending_total": 1,
+        })
+    );
+    // It is a member of its own, not part of `event`.
+    assert!(body["event"].get("rotation").is_none());
+    // Other notifications have no such member.
+    let other = Notification::test().webhook_body();
+    assert!(other.get("rotation").is_none());
+}
+
+#[test]
+fn hostile_names_in_a_digest_are_cleaned() {
+    let n = one_digest(&rotation_check(
+        &[("evil {{vault:inner}}/../x?y=z\nInjected: line", 2)],
+        &[],
+        &[],
+    ));
+    assert!(!n.message.contains("{{"), "{}", n.message);
+    assert!(!n.message.contains("Injected: line\n"));
+    assert_eq!(
+        n.message.lines().filter(|l| l.starts_with("- ")).count(),
+        1,
+        "a newline in a name cannot add a line"
+    );
 }

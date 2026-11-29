@@ -597,6 +597,7 @@ fn test_config() -> Config {
         metrics: Default::default(),
         sessions: Default::default(),
         approval: Default::default(),
+        reminders: Default::default(),
     }
 }
 

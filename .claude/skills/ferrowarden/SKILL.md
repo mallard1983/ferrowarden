@@ -91,6 +91,14 @@ If `GET /v1/credentials?detail=true` lists an item with `"type": "card"`, it has
 - An approval covers that one request and is used up by it. Do not expect the next payment to pass. `approval_denied`: stop and tell the user.
 - You never see a card value, and a value a target echoes back is scrubbed. Do not put card details anywhere yourself.
 
+## Credentials that are due for rotation
+
+The operator can give a credential a due date. In `GET /v1/credentials?detail=true` an entry then has `due_date` (a UTC day, `YYYY-MM-DD`), `rotation_due: true` when it is 7 days away or less (or past) and `rotation_overdue: true` when it has passed. All three are absent without a due date. They use today's date.
+
+- If you maintain the credential and it shows `rotation_due`, offer to rotate it (below) when it is in the managed collection and your key has a `rotate` pattern for it; otherwise tell the user it is due (and since when, if `rotation_overdue`). A rotation still needs the person's approval: do not rotate without being asked or without an agreed maintenance task.
+- A fixed `due_date` does not move when the password changes: after a rotation, tell the user if it is still in the past.
+- You cannot change or clear a due date, and you never guess one.
+
 ## Rotating a credential's password
 
 To change the password of a credential in the managed collection, rotate it in two phases so the service is never locked out. You never see either password. Your key needs a `rotate` pattern for the name (`403` `credential_rotate_out_of_scope` or `credential_not_managed`: tell the user, do not try other names).

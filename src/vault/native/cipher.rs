@@ -33,6 +33,10 @@ use crate::vault::model::{
     match_type_is_binding, split_uris, Builtin, CardParts, CardValue, CredentialEntry, FieldInfo,
     FieldKind, ItemKind, RotationRecord, BINDINGS_FIELD, CREATED_BY_FIELD, NEXT_FIELD,
 };
+use crate::vault::rotation::{
+    is_rotate_days_field_name, is_rotation_reminder_field_name, last_change_date, parse_timestamp,
+    resolve, FieldValue,
+};
 
 /// Every key needed to read the vault. Wiped on drop; never printed.
 pub struct KeyRing {
@@ -176,6 +180,8 @@ pub fn build_metadata(
     let mut approval_required = false;
     let mut approval_field_invalid = false;
     let mut has_next = false;
+    let mut rotate_days = FieldValue::Absent;
+    let mut rotate_date = FieldValue::Absent;
     let mut pending_ciphertexts: Vec<&str> = Vec::new();
     let mut record_ciphertexts: Vec<&str> = Vec::new();
     let mut fields = Vec::new();
@@ -197,6 +203,18 @@ pub fn build_metadata(
         if field_name.as_str() == CREATED_BY_FIELD {
             // Written by Ferrowarden itself (the agent key that created the
             // item): not offered as a field.
+            continue;
+        }
+        if is_rotation_reminder_field_name(&field_name) {
+            // `ferrowarden_rotate_days` and `ferrowarden_rotate_date`: when
+            // the item is due for rotation. Metadata, never offered as a
+            // field; one that cannot be used is flagged, not fatal.
+            let slot = if is_rotate_days_field_name(&field_name) {
+                &mut rotate_days
+            } else {
+                &mut rotate_date
+            };
+            *slot = reminder_value(&key, f, slot);
             continue;
         }
         if is_rotation_field_name(&field_name) {
@@ -293,6 +311,18 @@ pub fn build_metadata(
             .map(|r| (r.id, r.next != *pending)),
         _ => None,
     };
+    // When the item is due for rotation. A card or a note has no password to
+    // change, so its last edit counts as the last change.
+    let (due, rotation_field_invalid) = resolve(
+        &rotate_days,
+        &rotate_date,
+        last_change_date(
+            login.is_some_and(|l| present(&l.password)),
+            login.and_then(|l| l.password_revision_date.as_deref()),
+            c.creation_date.as_deref(),
+            c.revision_date.as_deref(),
+        ),
+    );
     let entry = CredentialEntry {
         id: c.id.clone(),
         kind,
@@ -310,6 +340,9 @@ pub fn build_metadata(
         rotation_id: rotation.as_ref().map(|(id, _)| id.clone()),
         next_replaced: rotation.as_ref().is_some_and(|(_, replaced)| *replaced),
         collection_ids: c.collection_ids.clone(),
+        due,
+        rotation_field_invalid,
+        revision_date: parse_timestamp(c.revision_date.as_deref()),
     };
     // A card with no host binding is left out: it has no URIs, so nothing
     // would say where it may be sent.
@@ -317,6 +350,22 @@ pub fn build_metadata(
         return Err(reason::CARD_UNBOUND);
     }
     Ok((name.as_str().to_string(), entry))
+}
+
+/// What a rotation reminder field holds. A second field of the same name, a
+/// field that is not text or hidden, and a value that cannot be decrypted are
+/// all [`FieldValue::Invalid`]: the reminder is not worth hiding the item for.
+fn reminder_value(key: &SymKey, f: &RawField, current: &FieldValue) -> FieldValue {
+    if *current != FieldValue::Absent || !matches!(f.field_type, 0 | 1) {
+        return FieldValue::Invalid;
+    }
+    match f.value.as_deref().filter(|v| !v.is_empty()) {
+        None => FieldValue::Text(String::new()),
+        Some(v) => match dec(key, v) {
+            Ok(text) => FieldValue::Text(text.as_str().to_string()),
+            Err(_) => FieldValue::Invalid,
+        },
+    }
 }
 
 fn not_found(label: &str) -> FerroError {

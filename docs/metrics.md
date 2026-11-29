@@ -128,6 +128,7 @@ Every name starts with `ferrowarden_`. Types are as exposed (the counter `events
 | `ferrowarden_approval_grants_active` | gauge | none | Grants that are live now, all agent keys together |
 | `ferrowarden_forward_approval_total` | counter | `result` | Forward requests that needed approval, by how they ended at the gate: `granted_by_grant`, `approved_while_waiting`, `card_use` (a payment card, approved for that one request), `pending` (answered `approval_pending`) or `denied` |
 | `ferrowarden_card_uses_total` | counter | `outcome` | Forward requests that used a payment card, by how they ended at the card gate: `approved`, `denied`, `pending` or `limit_reached`. No card value or name is ever exported |
+| `ferrowarden_rotation_items` | gauge | `state` | Items with a [rotation reminder](managed-credentials.md#rotation-reminders) (`ferrowarden_rotate_days` or `ferrowarden_rotate_date`) by `state`: `due` (7 days left or fewer, not yet overdue), `overdue`, and `pending` (a rotation started and not finished for over a day). Computed from the credential cache and today's UTC date at every scrape, so it follows every sync and every check; counts only, no item name is ever a label. All three series exist from the start |
 | `ferrowarden_forward_credential_uses_total` | counter | `credential` | Only with [`metrics.credential_labels`](#credential-names-as-labels-opt-in) |
 
 Not exported: process metrics (CPU, memory, file descriptors). `prometheus-client` does not provide them for Linux without extra dependencies, and the container runtime or node exporter already does.
@@ -136,7 +137,7 @@ Not exported: process metrics (CPU, memory, file descriptors). `prometheus-clien
 
 Label values come from two places only:
 
-1. **Fixed sets in the code:** `action`, `outcome`, `reason` (and the capture and session-use outcomes), `limiter`, `kind`, `policy_set`, notification `sender` and `result`, the version and the vault backend. A value from a request that is not in the set (for example an unknown limiter name) becomes `other`.
+1. **Fixed sets in the code:** `action`, `outcome`, `reason` (and the capture and session-use outcomes), `limiter`, `kind`, `policy_set`, `state` (the rotation reminder states), notification `sender` and `result`, the version and the vault backend. A value from a request that is not in the set (for example an unknown limiter name) becomes `other`.
 2. **Names an administrator chose:** the agent key name in `key` (set when the key was created) and, if you opt in, vault item names.
 
 Never a label, and never anywhere in the output: URLs, paths, query strings, hosts, IP addresses, header names or values, placeholders (`{{vault:...}}`), request or response bodies, credential values, tokens, the `api_prefix`. The code has no field to hold them: the label types are built from `&'static str` enums plus the two names above, and the consumer ignores the free-form parts of an event. Tests feed it hostile events with every one of those and check that none reaches a scrape; the integration suite makes real requests with recognisable paths, queries, headers and secrets and checks a scrape of both instances, and the [secret gate](cicd.md) scans a scrape after every CI run.

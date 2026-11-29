@@ -1548,3 +1548,41 @@ async fn the_service_refuses_an_unconfirmed_widening_and_a_stale_base_under_the_
         .policy_version;
     assert_ne!(after, current, "the version follows the policy");
 }
+
+#[tokio::test]
+async fn the_status_page_counts_items_by_rotation_state_and_never_names_them() {
+    use crate::vault::model::CredentialEntry;
+    use crate::vault::rotation::{RotationDue, RotationRule};
+    let h = harness(Opts::default()).await;
+    let mut b = signed_in(&h).await;
+    // Nothing tracked: one line that says so, and when the check runs.
+    let page = b.get(&h, "/ui/").await;
+    assert!(
+        page.body.contains("<dt>Rotation reminders</dt>"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("Nothing is due, overdue or pending."));
+    assert!(page.body.contains("daily check at 09:00 UTC"));
+
+    let today = chrono::Utc::now().date_naive();
+    let item = |days: i64| {
+        let mut e = CredentialEntry::login("id", &["https://a.example"]);
+        e.due = Some(RotationDue {
+            date: today + chrono::Duration::days(days),
+            rule: RotationRule::Date,
+        });
+        e
+    };
+    {
+        let mut cache = h.app.credentials.write().await;
+        cache.insert("name_that_stays_private_1".into(), vec![item(2)]);
+        cache.insert("name_that_stays_private_2".into(), vec![item(7)]);
+        cache.insert("name_that_stays_private_3".into(), vec![item(-4)]);
+        cache.insert("name_that_stays_private_4".into(), vec![item(40)]);
+    }
+    let page = b.get(&h, "/ui/").await;
+    assert!(page.body.contains("1 overdue"), "{}", page.body);
+    assert!(page.body.contains("2 due within 7 days"), "{}", page.body);
+    assert!(!page.body.contains("name_that_stays_private"));
+}

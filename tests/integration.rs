@@ -6040,6 +6040,8 @@ fn seed_expectation(item: &Value) -> Option<SeedItem> {
         // The reserved fields are metadata, not fields an agent can use.
         if fname == "ferrowarden_uris"
             || fname == "ferrowarden_approval"
+            || fname == "ferrowarden_rotate_days"
+            || fname == "ferrowarden_rotate_date"
             || offered.contains_key(fname)
             || unavailable.contains_key(fname)
         {
@@ -6098,6 +6100,13 @@ fn seed_expectation(item: &Value) -> Option<SeedItem> {
 /// A listing entry with its free-text reasons shortened to the codes
 /// `seed_expectation` uses, so the comparison does not depend on wording.
 fn seed_normalize(mut entry: Value) -> Value {
+    // What the rotation reminder fields add depends on the date: the rotation
+    // test sets them and checks them (`test_rotation_reminders_...`).
+    if let Some(map) = entry.as_object_mut() {
+        for key in ["due_date", "rotation_due", "rotation_overdue"] {
+            map.remove(key);
+        }
+    }
     let short = |reason: &str| {
         if reason.contains("re-prompt") {
             "re-prompt"
@@ -7653,7 +7662,7 @@ impl TestEnv {
     /// Like [`Self::read_item_with`], first replacing the value of the item's
     /// pending `ferrowarden_next` field, as a person editing it would.
     fn read_item_replacing_pending(&self, name: &str, stdin_text: &str, pending: &str) -> Value {
-        self.read_item_all(name, stdin_text, None, None, Some(pending))
+        self.read_item_all(name, stdin_text, None, None, Some(pending), None)
     }
 
     /// Restart the Ferrowarden container and wait until it is healthy again
@@ -7702,7 +7711,14 @@ impl TestEnv {
         edit_notes: Option<&str>,
         edit_password: Option<&str>,
     ) -> Value {
-        self.read_item_all(name, stdin_text, edit_notes, edit_password, None)
+        self.read_item_all(name, stdin_text, edit_notes, edit_password, None, None)
+    }
+
+    /// Set, change or remove custom fields of the item as a person editing it
+    /// would (`fields` maps a name to its text, or to `null` to remove it),
+    /// and read it again.
+    fn read_item_setting_fields(&self, name: &str, fields: &Value) -> Value {
+        self.read_item_all(name, "", None, None, None, Some(fields))
     }
 
     fn read_item_all(
@@ -7712,6 +7728,7 @@ impl TestEnv {
         edit_notes: Option<&str>,
         edit_password: Option<&str>,
         edit_pending: Option<&str>,
+        edit_fields: Option<&Value>,
     ) -> Value {
         use std::io::Write;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -7738,30 +7755,47 @@ impl TestEnv {
             args.push("-e".to_string());
             args.push(format!("EDIT_PENDING={pending}"));
         }
+        if let Some(fields) = edit_fields {
+            args.push("-e".to_string());
+            args.push(format!("EDIT_FIELDS={fields}"));
+        }
         args.push("vault-reader".to_string());
         let expected = stdin_text;
-        let mut child = std::process::Command::new("docker")
-            .current_dir(root)
-            .args(&args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("could not run docker compose for the independent reader");
-        child
-            .stdin
-            .take()
-            .expect("the reader's stdin")
-            .write_all(expected.as_bytes())
-            .expect("could not give the reader the expected value");
-        let out = child
-            .wait_with_output()
-            .expect("the independent reader did not finish");
-        assert!(
-            out.status.success(),
-            "the independent reader failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        // Vaultwarden may answer the reader's first request (the prelogin)
+        // with 429 when many readers ran back to back: nothing was read or
+        // edited by then, so wait and run it again.
+        let mut attempt = 0;
+        let out = loop {
+            attempt += 1;
+            let mut child = std::process::Command::new("docker")
+                .current_dir(root)
+                .args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("could not run docker compose for the independent reader");
+            child
+                .stdin
+                .take()
+                .expect("the reader's stdin")
+                .write_all(expected.as_bytes())
+                .expect("could not give the reader the expected value");
+            let out = child
+                .wait_with_output()
+                .expect("the independent reader did not finish");
+            let throttled = String::from_utf8_lossy(&out.stderr).contains("prelogin failed (429)");
+            if throttled && attempt < 8 {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                continue;
+            }
+            assert!(
+                out.status.success(),
+                "the independent reader failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            break out;
+        };
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text
             .lines()
@@ -9991,4 +10025,324 @@ async fn test_a_card_echoed_by_the_target_is_scrubbed() {
 
     // The temporary key does not stay on the card-enabled instance.
     env.revoke_key(&id).await;
+}
+
+// ── Rotation reminders (docs/managed-credentials.md, "Rotation reminders") ────
+//
+// Five seeded items (tests/seed/credentials.json) carry `ferrowarden_rotate_date`
+// or `ferrowarden_rotate_days` with a date far in the future. The test sets
+// them relative to today through the vault editor (docker/bw-read-item.js,
+// `EDIT_FIELDS`: a person editing the item), runs the check now
+// (`POST /v1/admin/reminders/run`) and looks at everything it produced: the
+// events, the one digest at the notifier, the gauges, the agent listing and the
+// sync warning for the unreadable date. It puts the far dates back at the end.
+
+/// The UTC day `offset` days from today, `YYYY-MM-DD`.
+fn rotation_day(offset: i64) -> String {
+    (chrono::Utc::now().date_naive() + chrono::Duration::days(offset)).to_string()
+}
+
+const ROTATION_FAR_DATE: &str = "2099-12-31";
+const ROTATION_ITEMS: [&str; 5] = [
+    "test_rotation_due",
+    "test_rotation_overdue",
+    "test_rotation_later",
+    "test_rotation_days",
+    "test_rotation_invalid",
+];
+
+impl TestEnv {
+    /// The events with this action recorded at or after `since`, newest first.
+    async fn events_since(&self, since: chrono::DateTime<chrono::Utc>, action: &str) -> Vec<Value> {
+        self.events(1000)
+            .await
+            .into_iter()
+            .filter(|e| e["event"]["action"] == action)
+            .filter(|e| {
+                e["@timestamp"]
+                    .as_str()
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                    .is_some_and(|t| t >= since)
+            })
+            .collect()
+    }
+
+    /// Put the five items' reminder fields back to their seeded, far-off values.
+    fn restore_rotation_items(&self) {
+        for name in ROTATION_ITEMS {
+            let fields = if name == "test_rotation_days" {
+                json!({ "ferrowarden_rotate_days": "3650" })
+            } else {
+                json!({ "ferrowarden_rotate_date": ROTATION_FAR_DATE })
+            };
+            self.read_item_setting_fields(name, &fields);
+        }
+    }
+}
+
+/// The first event that names `credential`.
+fn event_naming<'a>(events: &'a [Value], credential: &str) -> Option<&'a Value> {
+    events
+        .iter()
+        .find(|e| e["ferrowarden"]["credentials"][0] == credential)
+}
+
+#[tokio::test]
+async fn test_rotation_reminders_report_what_is_due_overdue_and_unreadable() {
+    let Some(env) = TestEnv::load() else { return };
+    let spec = Spec::load();
+    let m = metrics_env();
+    let test_started = chrono::Utc::now() - chrono::Duration::seconds(2);
+
+    // The check is an operator's call.
+    let url = format!("{}/v1/admin/reminders/run", env.fw_url);
+    for (index, header) in [
+        None,
+        Some(("X-Admin-Key", random_secret("wrong-"))),
+        Some(("X-Agent-Key", env.agent_key.clone())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut req = env.client.post(&url);
+        if let Some((name, value)) = header {
+            req = req.header(name, value);
+        }
+        let resp = req.send().await.expect("the request failed");
+        assert_eq!(resp.status(), 401, "unauthenticated case {index}");
+    }
+
+    // Set the five items relative to today. The interval counts from the
+    // item's last password change (its creation while it never changed).
+    let first = env.read_item("test_rotation_days", "");
+    assert_eq!(first["found"], true, "the seeded item is there");
+    let base = first["passwordRevisionDate"]
+        .as_str()
+        .or(first["creationDate"].as_str())
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .expect("the item has a creation date")
+        .with_timezone(&chrono::Utc)
+        .date_naive();
+    let age = (chrono::Utc::now().date_naive() - base).num_days();
+    let days = age + 1;
+    assert!(
+        (1..=3650).contains(&days),
+        "the seeded item is not that old"
+    );
+    for (name, fields) in [
+        (
+            "test_rotation_due",
+            json!({ "ferrowarden_rotate_date": rotation_day(3) }),
+        ),
+        (
+            "test_rotation_overdue",
+            json!({ "ferrowarden_rotate_date": rotation_day(-2) }),
+        ),
+        (
+            "test_rotation_later",
+            json!({ "ferrowarden_rotate_date": rotation_day(60) }),
+        ),
+        (
+            "test_rotation_days",
+            json!({ "ferrowarden_rotate_days": days.to_string() }),
+        ),
+        (
+            "test_rotation_invalid",
+            json!({ "ferrowarden_rotate_date": "11/12/2026" }),
+        ),
+    ] {
+        let item = env.read_item_setting_fields(name, &fields);
+        assert_eq!(item["edited"], true, "{name} was edited");
+        if name == "test_rotation_days" {
+            assert_eq!(item["rotateDays"], days.to_string());
+            assert_eq!(
+                (&item["passwordRevisionDate"], &item["creationDate"]),
+                (&first["passwordRevisionDate"], &first["creationDate"]),
+                "editing the field does not move what the interval counts from"
+            );
+        }
+    }
+
+    // Run the check. `replay` makes it independent of a check that already
+    // ran today.
+    env.reset_notifications().await;
+    let started = chrono::Utc::now() - chrono::Duration::seconds(2);
+    let resp = env
+        .admin_call("POST", "/v1/admin/reminders/run?replay=true", None)
+        .await;
+    let (status, run) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
+    assert_eq!(status, 200, "the check ran");
+    assert_eq!(run["date"], rotation_day(0));
+    assert_eq!(run["gap_days"], 1);
+    assert!(run["tracked"].as_u64().unwrap() >= 4, "tracked items");
+    assert!(run["due"].as_u64().unwrap() >= 2, "due items");
+    assert!(run["overdue"].as_u64().unwrap() >= 1, "overdue items");
+
+    // The events: one per item, with the date and the rule, never a value.
+    let due = env.events_since(started, "rotation_due").await;
+    let overdue = env.events_since(started, "rotation_overdue").await;
+    let by_date = event_naming(&due, "test_rotation_due").expect("rotation_due for the dated item");
+    let d = &by_date["ferrowarden"]["details"];
+    assert_eq!(d["due_date"], rotation_day(3));
+    assert_eq!(d["days_left"], 3);
+    assert_eq!(d["rule"], "date");
+    assert!(d["item_id"].as_str().is_some_and(|id| !id.is_empty()));
+    let by_days =
+        event_naming(&due, "test_rotation_days").expect("rotation_due for the interval item");
+    let d = &by_days["ferrowarden"]["details"];
+    assert_eq!(d["due_date"], rotation_day(1));
+    assert_eq!(d["days_left"], 1);
+    assert_eq!(d["rule"], "days");
+    let late = event_naming(&overdue, "test_rotation_overdue").expect("rotation_overdue");
+    let d = &late["ferrowarden"]["details"];
+    assert_eq!(d["due_date"], rotation_day(-2));
+    assert_eq!(d["days_left"], -2);
+    assert_eq!(d["rule"], "date");
+    for e in [by_date, by_days, late] {
+        // The system's own events: no agent key, no request.
+        assert!(e["ferrowarden"].get("key").is_none());
+        assert_eq!(e["event"]["category"], json!(["iam"]));
+        assert_eq!(e["event"]["outcome"], "success");
+    }
+    // Not due and not readable: nothing reported for them.
+    for name in ["test_rotation_later", "test_rotation_invalid"] {
+        for events in [&due, &overdue] {
+            assert!(event_naming(events, name).is_none(), "{name}");
+        }
+    }
+    let checks = env.events_since(started, "rotation_check").await;
+    assert_eq!(checks.len(), 1, "one summary per check");
+    let c = &checks[0]["ferrowarden"]["details"];
+    assert_eq!(c["trigger"], "api");
+    assert_eq!(c["due_count"], run["due"]);
+    assert_eq!(c["overdue_count"], run["overdue"]);
+
+    // The digest: one, to the notifier, severity high (something is overdue).
+    let digest = env
+        .wait_for_notification("the rotation digest", |b| b["category"] == "rotation")
+        .await;
+    assert!(has_notifier_bearer(&digest));
+    let body = notification_json(&digest);
+    assert_eq!(body["severity"], "high");
+    assert_eq!(body["title"], "Ferrowarden: rotation reminders");
+    let listed = |section: &str| -> Vec<String> {
+        body["rotation"][section]
+            .as_array()
+            .unwrap_or_else(|| panic!("the digest has no `{section}` list"))
+            .iter()
+            .map(|i| i["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(listed("due").contains(&"test_rotation_due".to_string()));
+    assert!(listed("due").contains(&"test_rotation_days".to_string()));
+    assert!(listed("overdue").contains(&"test_rotation_overdue".to_string()));
+    let item = body["rotation"]["overdue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "test_rotation_overdue")
+        .unwrap();
+    assert_eq!(item["days_left"], -2);
+    assert_eq!(item["due_date"], rotation_day(-2));
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("test_rotation_overdue") && message.contains("Overdue:"));
+    for name in ["test_rotation_later", "test_rotation_invalid"] {
+        assert!(!message.contains(name), "{name} is not in the digest");
+    }
+    // Names and dates only: not the vault item ids of the events.
+    for e in [by_date, by_days, late] {
+        let id = e["ferrowarden"]["details"]["item_id"].as_str().unwrap();
+        assert!(!digest["body"].as_str().unwrap().contains(id));
+    }
+    let digests = env
+        .notifications()
+        .await
+        .iter()
+        .filter(|n| notification_json(n)["category"] == "rotation")
+        .count();
+    assert_eq!(digests, 1, "one digest per check, not one per item");
+
+    // The gauges count states, with no name anywhere.
+    let scrape = m.scrape(&env).await;
+    assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "due")]) >= 2.0);
+    assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "overdue")]) >= 1.0);
+    let series = scrape.series("ferrowarden_rotation_items");
+    let mut states: Vec<&str> = series.iter().map(|(labels, _)| labels.as_str()).collect();
+    states.sort_unstable();
+    assert_eq!(
+        states,
+        ["state=\"due\"", "state=\"overdue\"", "state=\"pending\""]
+    );
+    assert_scrape_is_clean(&env, &m, &scrape);
+
+    // The listing an agent sees.
+    let listing = env.agent_get_json("/v1/credentials?detail=true").await;
+    let entry = |name: &str| -> Value {
+        listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} is not listed"))
+    };
+    let (due_item, late_item) = (entry("test_rotation_due"), entry("test_rotation_overdue"));
+    assert_eq!(due_item["due_date"], rotation_day(3));
+    assert_eq!(due_item["rotation_due"], true);
+    assert!(due_item.get("rotation_overdue").is_none());
+    assert_eq!(late_item["due_date"], rotation_day(-2));
+    assert_eq!(late_item["rotation_due"], true);
+    assert_eq!(late_item["rotation_overdue"], true);
+    let later = entry("test_rotation_later");
+    assert_eq!(later["due_date"], rotation_day(60));
+    assert!(later.get("rotation_due").is_none() && later.get("rotation_overdue").is_none());
+    let by_interval = entry("test_rotation_days");
+    assert_eq!(by_interval["due_date"], rotation_day(1));
+    assert_eq!(by_interval["rotation_due"], true);
+    // The unreadable date: not tracked, and not offered as a field either.
+    let invalid = entry("test_rotation_invalid");
+    for key in ["due_date", "rotation_due", "rotation_overdue", "fields"] {
+        assert!(invalid.get(key).is_none(), "{key}");
+    }
+    assert!(entry("test_login_full").get("due_date").is_none());
+
+    // The sync reported the unreadable field: a count and the random item
+    // ids, never a name.
+    let syncs = env.events_since(test_started, "vault_sync").await;
+    let warned = syncs
+        .iter()
+        .find(|e| {
+            e["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"]
+                .as_u64()
+                .is_some_and(|n| n >= 1)
+        })
+        .expect("a vault_sync event warns about the unreadable rotation field");
+    assert!(
+        warned["ferrowarden"]["details"]["rotation_field_invalid_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+    );
+    assert!(!warned.to_string().contains("test_rotation_invalid"));
+
+    // Today is recorded: the same check again repeats no stage but still
+    // reports what is overdue.
+    let resp = env
+        .admin_call("POST", "/v1/admin/reminders/run", None)
+        .await;
+    let (status, again) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
+    assert_eq!(status, 200, "the second check ran");
+    assert_eq!(again["gap_days"], 0, "today is recorded");
+    assert_eq!(again["due"], 0);
+    assert!(again["overdue"].as_u64().unwrap() >= 1);
+
+    // A query the endpoint does not know is refused.
+    for query in ["?replay=maybe", "?replay=true&replay=true", "?other=1"] {
+        let resp = env
+            .admin_call("POST", &format!("/v1/admin/reminders/run{query}"), None)
+            .await;
+        let (status, _) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
+        assert_eq!(status, 400, "{query}");
+    }
+
+    env.restore_rotation_items();
 }

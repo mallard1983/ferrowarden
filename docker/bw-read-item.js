@@ -27,7 +27,11 @@
  *     "historyFirstMatches": true,  // the newest history entry equals the second line of stdin
  *     "historySecondMatches": true, // the one after it equals the fourth line of stdin
  *     "passwordRevisionDate": "2026-11-26T12:30:00.000Z" | null,
- *     "revisionDate": "..."         // the item's revision, to see that it moved
+ *     "revisionDate": "...",        // the item's revision, to see that it moved
+ *     "creationDate": "...",
+ *     // The rotation reminder tests (docs/managed-credentials.md):
+ *     "rotateDays": "90" | null,    // the value of ferrowarden_rotate_days
+ *     "rotateDate": "2026-12-31" | null
  *   }
  *
  * No password is ever printed. The test writes the values it expects to stdin
@@ -43,6 +47,11 @@
  * correct PUT (the revision it read as lastKnownRevisionDate), then prints its
  * line (with "edited": true; "notes" then shows the new text). The conflict
  * test of a rotation uses it.
+ *
+ * The reminder tests set the item's reserved reminder fields the same way: when
+ * EDIT_FIELDS is set (a JSON object of field name to text, or to null to remove
+ * the field) the editor adds or changes those custom fields (matched trimmed and
+ * case-insensitively, written as text fields) and keeps everything else.
  *
  * Environment:
  *   BW_SERVER_URL          Vaultwarden base URL
@@ -74,6 +83,7 @@ const itemName  = process.env.ITEM_NAME;
 const editNotes = process.env.EDIT_NOTES;
 const editPassword = process.env.EDIT_PASSWORD;
 const editPending = process.env.EDIT_PENDING;
+const editFields = process.env.EDIT_FIELDS;
 // What the test expects, from stdin (never printed).
 let expected = '';
 let expectedPrevious = '';
@@ -117,7 +127,7 @@ const RESPONSE_ONLY = [
  * read it as the server holds it now, change the notes, send it back with the
  * revision that was read as lastKnownRevisionDate.
  */
-async function editItem(token, id, key, text, newPassword, newPending, userId) {
+async function editItem(token, id, key, text, newPassword, newPending, userId, newFields) {
   const auth = { Authorization: `Bearer ${token}`, ...CLIENT_HEADERS };
   const got = await request('GET', `/api/ciphers/${id}`, null, auth);
   if (got.status !== 200) throw new Error(`could not read the item to edit it (${got.status})`);
@@ -141,6 +151,30 @@ async function editItem(token, id, key, text, newPassword, newPending, userId) {
       (dec(key, f.name) || '').trim().toLowerCase() === 'ferrowarden_next'
         ? { ...f, value: lib.encryptCipherString(key, Buffer.from(newPending, 'utf8')) }
         : f);
+  }
+  if (newFields !== undefined) {
+    // A person adding, changing or removing custom fields in a client.
+    let fields = body.fields || [];
+    for (const [name, value] of Object.entries(JSON.parse(newFields))) {
+      const wanted = name.trim().toLowerCase();
+      const at = fields.findIndex((f) => (dec(key, f.name) || '').trim().toLowerCase() === wanted);
+      if (value === null) {
+        if (at >= 0) fields = fields.filter((_, i) => i !== at);
+        continue;
+      }
+      const encrypted = lib.encryptCipherString(key, Buffer.from(String(value), 'utf8'));
+      if (at >= 0) {
+        fields[at] = { ...fields[at], value: encrypted };
+      } else {
+        fields.push({
+          name: lib.encryptCipherString(key, Buffer.from(name, 'utf8')),
+          value: encrypted,
+          type: 0,
+          linkedId: null,
+        });
+      }
+    }
+    body.fields = fields;
   }
   // Vaultwarden 1.37 refuses a PUT without it (clients send their own id).
   body.encryptedFor = userId;
@@ -199,8 +233,9 @@ async function main() {
     let edited = false;
     let current = c;
     if (matches.length === 1 &&
-        (editNotes !== undefined || editPassword !== undefined || editPending !== undefined)) {
-      await editItem(token, c.id, key, editNotes, editPassword, editPending, sync.profile.id);
+        (editNotes !== undefined || editPassword !== undefined || editPending !== undefined ||
+         editFields !== undefined)) {
+      await editItem(token, c.id, key, editNotes, editPassword, editPending, sync.profile.id, editFields);
       edited = true;
       // Read the item again: the line below shows what is stored now.
       const again = await request('GET', `/api/ciphers/${c.id}`, null,
@@ -242,6 +277,9 @@ async function main() {
       historySecondMatches: history.length > 1 && sameText(history[1], expectedSecond),
       passwordRevisionDate: l.passwordRevisionDate || null,
       revisionDate: current.revisionDate || null,
+      creationDate: current.creationDate || null,
+      rotateDays: field('ferrowarden_rotate_days'),
+      rotateDate: field('ferrowarden_rotate_date'),
       edited,
     });
   }

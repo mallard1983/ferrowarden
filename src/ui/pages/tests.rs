@@ -33,6 +33,13 @@ fn interpolated_values_are_escaped() {
         session_expires: "soon",
         csrf: "tok",
         cards_enabled: false,
+        rotation: RotationView {
+            enabled: true,
+            check_at: "<b>09:00</b>".to_string(),
+            due: 1,
+            overdue: 2,
+            pending: 0,
+        },
         managed: ManagedView {
             configured: true,
             usable: false,

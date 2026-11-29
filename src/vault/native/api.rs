@@ -228,6 +228,13 @@ pub struct RawCipher {
     pub deleted_date: Option<String>,
     #[serde(rename = "archivedDate", default)]
     pub archived_date: Option<String>,
+    /// When the item was created (RFC 3339): where a reminder interval counts
+    /// from while the password has never been changed.
+    #[serde(rename = "creationDate", default)]
+    pub creation_date: Option<String>,
+    /// The item's last edit (RFC 3339).
+    #[serde(rename = "revisionDate", default)]
+    pub revision_date: Option<String>,
     /// `false` when the item's collection hides passwords from this member
     /// ("Hide passwords"). Absent (an older server) counts as visible.
     #[serde(rename = "viewPassword", default)]
@@ -271,6 +278,9 @@ pub struct RawLogin {
     pub totp: Option<String>,
     #[serde(default)]
     pub uris: Option<Vec<RawUri>>,
+    /// When the password last changed (RFC 3339); null until it first does.
+    #[serde(rename = "passwordRevisionDate", default)]
+    pub password_revision_date: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]

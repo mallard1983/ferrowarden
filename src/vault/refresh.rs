@@ -13,7 +13,7 @@ use crate::config::UnlockMode;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{Action, Outcome, Reason, SecurityEvent};
 use crate::state::AppState;
-use crate::vault::model::ManagedState;
+use crate::vault::model::{ExclusionReport, ManagedState};
 use crate::vault::{read_password_file, Vault};
 
 /// Sync the vault backend with Vaultwarden and reload the credential cache.
@@ -25,6 +25,13 @@ use crate::vault::{read_password_file, Vault};
 /// count changed or the sync left items out (the native backend, with counts
 /// by reason).
 pub async fn refresh_credentials(state: &AppState) -> FerroResult<()> {
+    refresh_synced(state).await.map(|_| ())
+}
+
+/// [`refresh_credentials`], also saying whether the sync with the server
+/// worked (`false`: the cache was rebuilt from the backend's older copy). The
+/// daily rotation check wants a fresh vault, or none.
+pub async fn refresh_synced(state: &AppState) -> FerroResult<bool> {
     let vault = &*state.vault;
 
     let mut synced = true;
@@ -60,11 +67,30 @@ pub async fn refresh_credentials(state: &AppState) -> FerroResult<()> {
             let warn_approval = state.sync_stats.swap_approval_invalid(approval_invalid)
                 != approval_invalid as u64
                 && approval_invalid > 0;
+            // Items with a rotation reminder field that cannot be used (a
+            // value that does not parse, a repeated field): reported when the
+            // number changes, so the operator can fix it. The item is simply
+            // not tracked by that field.
+            let rotation_invalid_ids: Vec<&str> = map
+                .values()
+                .flatten()
+                .filter(|e| e.rotation_field_invalid)
+                .map(|e| e.id.as_str())
+                .collect();
+            let rotation_invalid = rotation_invalid_ids.len();
+            let warn_rotation = state.sync_stats.swap_rotation_invalid(rotation_invalid)
+                != rotation_invalid as u64
+                && rotation_invalid > 0;
+            let rotation_invalid_ids: Vec<String> = rotation_invalid_ids
+                .into_iter()
+                .take(ExclusionReport::MAX_IDS)
+                .map(str::to_string)
+                .collect();
             let previous = std::mem::replace(&mut *state.credentials.write().await, map).len();
             report_managed(state).await;
             tracing::debug!(credential_count = count, "Credential cache refreshed");
             let excluded = listing.excluded.filter(|r| !r.is_empty());
-            if count != previous || excluded.is_some() || warn_approval {
+            if count != previous || excluded.is_some() || warn_approval || warn_rotation {
                 let mut event = SecurityEvent::new(Action::VaultSync)
                     .detail("credential_count", count)
                     .detail("previous", previous);
@@ -80,19 +106,38 @@ pub async fn refresh_credentials(state: &AppState) -> FerroResult<()> {
                         .detail("excluded_reasons", serde_json::json!(report.counts))
                         .detail("excluded_ids", serde_json::json!(report.ids));
                 }
+                let mut warnings = serde_json::Map::new();
                 if warn_approval {
                     tracing::warn!(
                         items = approval_invalid,
                         "Vault items have a ferrowarden_approval field whose value is not \"required\"; they still need approval"
                     );
-                    event = event.detail(
-                        "warnings",
-                        serde_json::json!({ "approval_field_invalid": approval_invalid }),
+                    warnings.insert(
+                        "approval_field_invalid".to_string(),
+                        approval_invalid.into(),
                     );
+                }
+                if warn_rotation {
+                    tracing::warn!(
+                        items = rotation_invalid,
+                        "Vault items have a ferrowarden_rotate_days or ferrowarden_rotate_date field that cannot be used (days: a whole number from 1 to 3650; date: YYYY-MM-DD, once); they are not tracked by it"
+                    );
+                    warnings.insert(
+                        "rotation_field_invalid".to_string(),
+                        rotation_invalid.into(),
+                    );
+                    // The random item ids, like the excluded ones: never names.
+                    event = event.detail(
+                        "rotation_field_invalid_ids",
+                        serde_json::json!(rotation_invalid_ids),
+                    );
+                }
+                if !warnings.is_empty() {
+                    event = event.detail("warnings", serde_json::Value::Object(warnings));
                 }
                 state.events.emit(event);
             }
-            Ok(())
+            Ok(synced)
         }
         Err(e) => {
             if matches!(e, FerroError::VaultLocked) {

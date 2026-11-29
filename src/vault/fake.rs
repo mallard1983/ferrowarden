@@ -46,6 +46,9 @@ pub struct FakeVault {
     created: Mutex<Vec<CreatedItem>>,
     /// The next writes fail.
     fail_writes: AtomicBool,
+    /// Every sync fails (the server cannot be reached); the listing still
+    /// works, from the copy the fake holds.
+    fail_sync: AtomicBool,
     create_calls: AtomicUsize,
     /// What the rotation calls were asked to do: `start:<id>`, `commit:<id>`,
     /// `abort:<id>`, in order (refused calls included).
@@ -253,6 +256,35 @@ impl FakeVault {
             .push(CredentialEntry::login(&id, uris));
     }
 
+    /// The id of the first item listed under `name`.
+    pub fn item_id(&self, name: &str) -> Option<String> {
+        self.items
+            .lock()
+            .unwrap()
+            .get(name)
+            .and_then(|entries| entries.first())
+            .map(|e| e.id.clone())
+    }
+
+    /// Show an item with this name, changed by `change`, and return its id.
+    pub fn add_item_with(&self, name: &str, change: impl FnOnce(&mut CredentialEntry)) -> String {
+        let id = format!("seed-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+        let mut entry = CredentialEntry::login(&id, &["https://a.example"]);
+        change(&mut entry);
+        self.items
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_default()
+            .push(entry);
+        id
+    }
+
+    /// Make syncs fail (or work again).
+    pub fn fail_sync(&self, fail: bool) {
+        self.fail_sync.store(fail, Ordering::SeqCst);
+    }
+
     /// Make the next writes fail (or work again).
     pub fn fail_writes(&self, fail: bool) {
         self.fail_writes.store(fail, Ordering::SeqCst);
@@ -328,6 +360,9 @@ impl Vault for FakeVault {
     async fn sync(&self) -> FerroResult<()> {
         if self.locked.load(Ordering::SeqCst) {
             return Err(FerroError::VaultLocked);
+        }
+        if self.fail_sync.load(Ordering::SeqCst) {
+            return Err(FerroError::VaultUnavailable);
         }
         Ok(())
     }

@@ -97,6 +97,11 @@ struct RotationLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct StateLabels {
+    state: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct ResultLabels {
     result: &'static str,
 }
@@ -177,6 +182,8 @@ const ROTATE_OUTCOMES: [&str; 16] = [
     "credential_create_disabled",
     "other",
 ];
+/// The values of `ferrowarden_rotation_items{state}`.
+const ROTATION_STATES: [&str; 3] = ["due", "overdue", "pending"];
 /// The values of `ferrowarden_forward_approval_total{result}`: how a request
 /// that needed approval ended at the gate (`card_use`: a request that used a
 /// payment card, approved for that one request).
@@ -225,6 +232,7 @@ pub struct Metrics {
     credential_rotations: Family<RotationLabels, Counter>,
     approvals_pending: Gauge,
     approval_grants_active: Gauge,
+    rotation_items: Family<StateLabels, Gauge>,
     /// Only with `metrics.credential_labels = true`.
     credential_uses: Option<Family<CredentialLabels, Counter>>,
 }
@@ -278,6 +286,7 @@ impl Metrics {
             credential_rotations: Family::default(),
             approvals_pending: Gauge::default(),
             approval_grants_active: Gauge::default(),
+            rotation_items: Family::default(),
             credential_uses: credential_labels.then(Family::default),
             registry: Registry::default(),
         };
@@ -410,6 +419,11 @@ impl Metrics {
             "Approval grants that are live now, across all agent keys",
             m.approval_grants_active.clone(),
         );
+        registry.register(
+            "rotation_items",
+            "Items with a rotation reminder (ferrowarden_rotate_days or ferrowarden_rotate_date), by state: due (seven days left or fewer, not yet overdue), overdue, or pending (a rotation started and not finished for over a day). Counts only: names are never exported",
+            m.rotation_items.clone(),
+        );
         if let Some(family) = &m.credential_uses {
             registry.register(
                 "forward_credential_uses",
@@ -459,6 +473,9 @@ impl Metrics {
                 .credential_creates
                 .get_or_create(&OutcomeLabels { outcome });
         }
+        for state in ROTATION_STATES {
+            let _ = m.rotation_items.get_or_create(&StateLabels { state });
+        }
         for stage in ROTATE_STAGES {
             for outcome in ROTATE_OUTCOMES {
                 let _ = m
@@ -502,6 +519,15 @@ impl Metrics {
             .set(i64::try_from(s.approvals_pending).unwrap_or(i64::MAX));
         self.approval_grants_active
             .set(i64::try_from(s.approval_grants).unwrap_or(i64::MAX));
+        for (state, n) in [
+            ("due", s.rotation.due),
+            ("overdue", s.rotation.overdue),
+            ("pending", s.rotation.pending),
+        ] {
+            self.rotation_items
+                .get_or_create(&StateLabels { state })
+                .set(i64::try_from(n).unwrap_or(i64::MAX));
+        }
         // Counters that the rest of the program keeps: copy their totals.
         self.events_dropped
             .inner()
@@ -544,6 +570,9 @@ pub struct Snapshot {
     pub approvals_pending: usize,
     /// Live approval grants, all keys together.
     pub approval_grants: usize,
+    /// Items by rotation reminder state, as of the cache the last sync built
+    /// and today's date.
+    pub rotation: crate::reminders::Counts,
 }
 
 impl Snapshot {
@@ -556,9 +585,16 @@ impl Snapshot {
             (with, keys.len() - with)
         };
         let (approvals_pending, approval_grants) = state.approvals.counts(chrono::Utc::now());
+        let (credentials, rotation) = {
+            let cache = state.credentials.read().await;
+            (
+                cache.len(),
+                crate::reminders::counts(&cache, chrono::Utc::now()),
+            )
+        };
         Self {
             unlocked: !state.is_locked().await,
-            credentials: state.credentials.read().await.len(),
+            credentials,
             excluded: state.sync_stats.excluded(),
             last_sync: state.sync_stats.last_sync_unix(),
             keys_with_policy: with,
@@ -569,6 +605,7 @@ impl Snapshot {
             sessions_active: state.sessions.active(chrono::Utc::now()),
             approvals_pending,
             approval_grants,
+            rotation,
         }
     }
 }

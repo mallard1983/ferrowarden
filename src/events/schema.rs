@@ -85,12 +85,16 @@ pub enum Action {
     CredentialRotateStart,
     CredentialRotateCommit,
     CredentialRotateAbort,
+    RotationDue,
+    RotationOverdue,
+    RotationPending,
+    RotationCheck,
 }
 
 impl Action {
     /// Every action, in the order the audit view lists them. Keep in step
     /// with the enum: the `all_actions_are_listed` test counts the variants.
-    pub const ALL: [Action; 40] = [
+    pub const ALL: [Action; 44] = [
         Action::Forward,
         Action::CredentialsList,
         Action::AgentAuth,
@@ -131,6 +135,10 @@ impl Action {
         Action::CredentialRotateStart,
         Action::CredentialRotateCommit,
         Action::CredentialRotateAbort,
+        Action::RotationDue,
+        Action::RotationOverdue,
+        Action::RotationPending,
+        Action::RotationCheck,
     ];
 
     /// The action whose wire name (`as_str`) is `name`.
@@ -180,6 +188,10 @@ impl Action {
             Action::CredentialRotateStart => "credential_rotate_start",
             Action::CredentialRotateCommit => "credential_rotate_commit",
             Action::CredentialRotateAbort => "credential_rotate_abort",
+            Action::RotationDue => "rotation_due",
+            Action::RotationOverdue => "rotation_overdue",
+            Action::RotationPending => "rotation_pending",
+            Action::RotationCheck => "rotation_check",
         }
     }
 
@@ -219,7 +231,11 @@ impl Action {
             | Action::CredentialCreate
             | Action::CredentialRotateStart
             | Action::CredentialRotateCommit
-            | Action::CredentialRotateAbort => "iam",
+            | Action::CredentialRotateAbort
+            | Action::RotationDue
+            | Action::RotationOverdue
+            | Action::RotationPending
+            | Action::RotationCheck => "iam",
             Action::VaultLock
             | Action::VaultSync
             | Action::Startup
@@ -283,6 +299,10 @@ impl Action {
             Action::CredentialRotateStart => "credential rotation start",
             Action::CredentialRotateCommit => "credential rotation commit",
             Action::CredentialRotateAbort => "credential rotation abort",
+            Action::RotationDue => "rotation reminder",
+            Action::RotationOverdue => "overdue rotation reminder",
+            Action::RotationPending => "pending rotation reminder",
+            Action::RotationCheck => "rotation check",
         }
     }
 
@@ -329,6 +349,10 @@ impl Action {
             Action::CredentialRotateStart => "credential rotation started",
             Action::CredentialRotateCommit => "credential rotation committed",
             Action::CredentialRotateAbort => "credential rotation aborted",
+            Action::RotationDue => "credential due for rotation",
+            Action::RotationOverdue => "credential rotation overdue",
+            Action::RotationPending => "credential rotation left pending",
+            Action::RotationCheck => "rotation check completed",
         }
     }
 }
@@ -894,6 +918,10 @@ impl SecurityEvent {
             Action::SessionExpire => vec!["end"],
             Action::VaultLock => vec!["change"],
             Action::VaultSync | Action::EventsDropped | Action::NotifyTest => vec!["info"],
+            Action::RotationDue
+            | Action::RotationOverdue
+            | Action::RotationPending
+            | Action::RotationCheck => vec!["info"],
             Action::Startup => vec!["start"],
             Action::Shutdown => vec!["end"],
         };

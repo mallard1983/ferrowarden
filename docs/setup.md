@@ -352,6 +352,8 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `approval.max_pending_per_key` | `FERROWARDEN_APPROVAL__MAX_PENDING_PER_KEY` | `3` — open approvals one agent key may have, 1 to 50 |
 | `approval.max_requests_per_key_per_hour` | `FERROWARDEN_APPROVAL__MAX_REQUESTS_PER_KEY_PER_HOUR` | `20` — new prompts one agent key may cause in a rolling hour, 1 to 1000 |
 | `approval.max_waiters_per_key` | `FERROWARDEN_APPROVAL__MAX_WAITERS_PER_KEY` | `8` — requests one agent key may have held at once, 1 to 100 |
+| `reminders.enabled` | `FERROWARDEN_REMINDERS__ENABLED` | `true` — run the daily [rotation reminder](managed-credentials.md#rotation-reminders) check; `false` leaves the listing and the gauges, with no check, no events and no digest |
+| `reminders.check_at` | `FERROWARDEN_REMINDERS__CHECK_AT` | `09:00` — the time of day of the check, **UTC**, `HH:MM`; anything else stops Ferrowarden at startup. The date of the last completed check is kept in `reminders_state.json` next to the agent key file |
 | *(env only)* | `FERROWARDEN_LOG_LEVEL` | `info` — requires restart to change |
 
 ---

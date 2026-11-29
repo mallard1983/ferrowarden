@@ -36,6 +36,11 @@ fn snapshot() -> Snapshot {
         events_dropped: 4,
         approvals_pending: 2,
         approval_grants: 1,
+        rotation: crate::reminders::Counts {
+            due: 3,
+            overdue: 1,
+            pending: 2,
+        },
         notify: NotifySnapshot {
             senders: vec![SenderInfo {
                 kind: "webhook",
@@ -172,6 +177,7 @@ fn every_family_is_registered_with_the_right_type() {
         ("ferrowarden_credential_rotations", "counter"),
         ("ferrowarden_approvals_pending", "gauge"),
         ("ferrowarden_approval_grants_active", "gauge"),
+        ("ferrowarden_rotation_items", "gauge"),
         ("ferrowarden_forward_credential_uses", "counter"),
     ]);
     let got = types(&text);
@@ -1213,4 +1219,57 @@ fn card_uses_are_counted_by_how_they_ended_at_the_card_gate_and_nothing_else() {
         ["outcome"]
     );
     assert!(!text.contains("something-from-a-request"));
+}
+
+#[test]
+fn rotation_items_are_gauges_by_state_and_carry_no_names() {
+    let m = metrics(true);
+    let text = render(&m);
+    for (state, n) in [("due", 3.0), ("overdue", 1.0), ("pending", 2.0)] {
+        let series = format!("ferrowarden_rotation_items{{state=\"{state}\"}}");
+        assert_eq!(value(&text, &series), Some(n), "{series}");
+    }
+    // Only the `state` label, with its three fixed values.
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("ferrowarden_rotation_items"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    // The gauges follow the snapshot: they are set at every scrape.
+    let mut later = snapshot();
+    later.rotation = crate::reminders::Counts::default();
+    let text = m.render(&later).unwrap();
+    for state in ["due", "overdue", "pending"] {
+        let series = format!("ferrowarden_rotation_items{{state=\"{state}\"}}");
+        assert_eq!(value(&text, &series), Some(0.0), "{series}");
+    }
+}
+
+#[test]
+fn rotation_events_are_counted_by_action_with_no_item_labels() {
+    let m = metrics(false);
+    let mut c = Consumer::new(m.clone());
+    for action in [
+        Action::RotationDue,
+        Action::RotationDue,
+        Action::RotationOverdue,
+        Action::RotationPending,
+        Action::RotationCheck,
+    ] {
+        c.process(
+            &SecurityEvent::new(action)
+                .credentials(["a_credential_name"])
+                .detail("item_id", "an-item-id"),
+        );
+    }
+    let text = render(&m);
+    let series = |action: &str| {
+        format!("ferrowarden_events_total{{action=\"{action}\",outcome=\"success\",reason=\"\"}}")
+    };
+    assert_eq!(value(&text, &series("rotation_due")), Some(2.0));
+    assert_eq!(value(&text, &series("rotation_overdue")), Some(1.0));
+    assert_eq!(value(&text, &series("rotation_pending")), Some(1.0));
+    assert_eq!(value(&text, &series("rotation_check")), Some(1.0));
+    assert!(!text.contains("a_credential_name"));
+    assert!(!text.contains("an-item-id"));
 }

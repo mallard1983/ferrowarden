@@ -234,9 +234,15 @@ services:
       # FERROWARDEN_NOTIFY_NTFY_TOKEN_FILE: "/run/secrets/ntfy_token"      # optional
       # FERROWARDEN_NOTIFY__WEBHOOK_URL: "https://hooks.example.com/ferrowarden"
       # FERROWARDEN_NOTIFY_WEBHOOK_TOKEN_FILE: "/run/secrets/webhook_token"  # optional
-      # FERROWARDEN_NOTIFY__EVENTS: "blocked,auth_failure,vault,system,approval"      # add admin for key changes
+      # FERROWARDEN_NOTIFY__EVENTS: "blocked,auth_failure,vault,system,approval,rotation"      # add admin for key changes
       # FERROWARDEN_NOTIFY__MIN_INTERVAL_SECS: "60"
       # FERROWARDEN_NOTIFY__MAX_PER_HOUR: "60"
+      # Rotation reminders (docs/managed-credentials.md): a daily check of the
+      # items with a ferrowarden_rotate_days or ferrowarden_rotate_date field,
+      # on by default. The time is UTC. The date of the last check is kept next
+      # to the agent keys (reminders_state.json).
+      # FERROWARDEN_REMINDERS__ENABLED: "true"
+      # FERROWARDEN_REMINDERS__CHECK_AT: "09:00"
       # Prometheus metrics (docs/metrics.md): off unless a bind address is set.
       # A separate listener that serves GET /metrics only, behind a bearer token
       # from a secret file (declare `metrics_token` under `secrets:` below and in

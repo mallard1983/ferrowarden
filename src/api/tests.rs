@@ -73,6 +73,7 @@ fn build_configured(
         metrics: Default::default(),
         sessions: Default::default(),
         approval: Default::default(),
+        reminders: Default::default(),
     };
     tweak(&mut cfg);
     let state = Arc::new(AppState::new(cfg, Arc::new(EventLog::buffer_only(100))));
@@ -1318,6 +1319,24 @@ async fn startup_event_reports_the_metrics_settings() {
     assert_eq!(d["metrics_auth"], "none");
     assert_eq!(d["metrics_tls"], true);
     assert_eq!(d["metrics_credential_labels"], true);
+}
+
+#[tokio::test]
+async fn startup_event_reports_the_reminder_settings() {
+    let (_app, state) = app_with_state("");
+    let details = |config: &Config| {
+        let e = serde_json::to_value(crate::startup_event(config, 0, 0)).unwrap();
+        e["ferrowarden"]["details"].clone()
+    };
+    let d = details(&state.config);
+    assert_eq!(d["reminders_enabled"], true);
+    assert_eq!(d["reminders_check_at"], "09:00");
+    let mut config = state.config.clone();
+    config.reminders.enabled = false;
+    config.reminders.check_at = " 06:30 ".to_string();
+    let d = details(&config);
+    assert_eq!(d["reminders_enabled"], false);
+    assert_eq!(d["reminders_check_at"], "06:30");
 }
 
 #[tokio::test]
@@ -2832,6 +2851,7 @@ async fn hop_by_hop_request_headers_are_not_forwarded() {
 mod approvals;
 mod cards;
 mod create;
+mod reminders;
 mod rotate;
 
 #[tokio::test]

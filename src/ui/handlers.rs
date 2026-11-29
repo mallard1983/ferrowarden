@@ -27,7 +27,7 @@ use crate::ui::crypto::{self, Kdf};
 use crate::ui::lockout::LockedBy;
 use crate::ui::pages::{
     InsecurePage, LoginPage, ManagedView, MessagePage, Nav, NotifySenderRow, NotifyTestView,
-    NotifyView, ProviderOption, StatusPage, SudoInfo, TwoFactorPage,
+    NotifyView, ProviderOption, RotationView, StatusPage, SudoInfo, TwoFactorPage,
 };
 use crate::ui::session::{
     random_token, secrets_equal, Lookup, PendingCheck, PendingLogin, SessionView,
@@ -692,6 +692,14 @@ pub(super) async fn status_page(
     };
 
     let managed = managed_view(&ui.app).await;
+    let counts = crate::reminders::counts(&*ui.app.credentials.read().await, chrono::Utc::now());
+    let rotation = RotationView {
+        enabled: ui.app.config.reminders.enabled,
+        check_at: ui.app.config.reminders.check_at.trim().to_string(),
+        due: counts.due,
+        overdue: counts.overdue,
+        pending: counts.pending,
+    };
     page(
         StatusCode::OK,
         StatusPage {
@@ -713,6 +721,7 @@ pub(super) async fn status_page(
             notify,
             managed,
             cards_enabled: ui.app.config.vault.allow_cards,
+            rotation,
         }
         .render(),
     )

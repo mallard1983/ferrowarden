@@ -21,7 +21,7 @@ handler -> EventLog::emit -> ring buffer, event writer -> stdout / file / syslog
 
 ## What is notified
 
-`events` selects the categories. The default is `["blocked", "auth_failure", "vault", "system", "approval"]`; `admin` is opt-in.
+`events` selects the categories. The default is `["blocked", "auth_failure", "vault", "system", "approval", "rotation"]`; `admin` is opt-in.
 
 | Category | Notifies about | Priority |
 |---|---|---|
@@ -31,6 +31,7 @@ handler -> EventLog::emit -> ring buffer, event writer -> stdout / file / syslog
 | `admin` | A key was created, revoked or had its policy changed; a successful admin UI sign-in; an agent **created a credential**, or a rotation was **committed or aborted** ([managed-credentials.md](managed-credentials.md): the name and the key, never a password) | normal |
 | `system` | Security events were dropped (`events_dropped`); notifications were dropped; notifications paused by the hourly cap | high |
 | `approval` | A request is waiting for a person to approve or deny it: **one** prompt per new approval ([approvals.md](approvals.md)). Decisions and expiry are events, not prompts | high |
+| `rotation` | The daily rotation check found a credential that is due, overdue or stuck mid-rotation: **one digest** per check, only when there is something to report ([The rotation digest](#the-rotation-digest)) | high when anything is overdue, otherwise normal |
 
 A single failed key or password is not an alert; five from one address in five minutes is. Failures from the agent API, the admin API and the admin UI count together. Events that are not in this table (reads, rate limiting, startup, UI sign-outs, and a forward that failed for another reason such as an unreachable target) are never notified.
 
@@ -38,6 +39,7 @@ A single failed key or password is not an alert; five from one address in five m
 
 - At most **one notification per category and subject** every `min_interval_secs` (default 60). The subject is the key id for `blocked` and `admin`, the source IP for `auth_failure` (a lockout is its own subject), `vault` for the vault and `system` for system notices. Occurrences held back are counted and summarised in the next notification for that subject: *"and 14 more since 12:03 UTC"*.
 - At most **`max_per_hour`** notifications in total (default 60). Beyond that Ferrowarden sends one *"notifications paused, N suppressed"* message and then stays silent until the hour rolls over.
+- The rotation digest is not held back by either limit: it is at most one message a day, however many items it lists, and a reminder that was held back is a rotation that was missed. It counts towards the hourly cap but is not held back by it.
 - The recovery notice after a vault lock is not held back by the per-subject limit, so you always hear that the problem is over. It counts towards the hourly cap but is not held back by it: with `max_per_hour = 1` the lock notice uses the hour's only slot and the recovery notice still goes out.
 - The tables behind these limits are bounded (1024 subjects, 4096 source addresses) and expired entries are pruned, so a flood of distinct keys or addresses cannot grow memory without limit.
 
@@ -73,7 +75,7 @@ gotify_url = "https://gotify.example.com"                # base URL; needs a tok
 ntfy_url = "https://ntfy.example.com/ferrowarden"        # full topic URL; token optional
 webhook_url = "https://hooks.example.com/ferrowarden"    # generic JSON POST; token optional
 
-events = ["blocked", "auth_failure", "vault", "system", "approval"]  # add "admin" to be told about key changes
+events = ["blocked", "auth_failure", "vault", "system", "approval", "rotation"]  # add "admin" to be told about key changes
 min_interval_secs = 60          # per category and subject
 max_per_hour = 60               # all notifications together
 auth_failure_threshold = 5      # failures from one IP ...
@@ -87,7 +89,7 @@ ca_file = ""                    # extra CA certificate (PEM) for the notifier UR
 | `gotify_url` | `FERROWARDEN_NOTIFY__GOTIFY_URL` | off |
 | `ntfy_url` | `FERROWARDEN_NOTIFY__NTFY_URL` | off |
 | `webhook_url` | `FERROWARDEN_NOTIFY__WEBHOOK_URL` | off |
-| `events` | `FERROWARDEN_NOTIFY__EVENTS` (comma-separated) | `blocked,auth_failure,vault,system,approval` |
+| `events` | `FERROWARDEN_NOTIFY__EVENTS` (comma-separated) | `blocked,auth_failure,vault,system,approval,rotation` |
 | `min_interval_secs` | `FERROWARDEN_NOTIFY__MIN_INTERVAL_SECS` | 60 |
 | `max_per_hour` | `FERROWARDEN_NOTIFY__MAX_PER_HOUR` | 60 |
 | `auth_failure_threshold` | `FERROWARDEN_NOTIFY__AUTH_FAILURE_THRESHOLD` | 5 |
@@ -179,7 +181,7 @@ Ferrowarden sends `POST` to the topic URL with the message as the body and the h
 | Field | Meaning |
 |---|---|
 | `schema_version` | `1`. Fields are not removed or renamed within a version; new ones may be added |
-| `category` | `blocked`, `auth_failure`, `vault`, `admin`, `system` or `approval`. `approval` uses the same envelope, with an `approval` member in `event` whose shape depends on `kind` (`forward`, `card_use`, `create` or `rotate`): see [The approval prompt](#the-approval-prompt) |
+| `category` | `blocked`, `auth_failure`, `vault`, `admin`, `system`, `approval` or `rotation`. `approval` uses the same envelope, with an `approval` member in `event` whose shape depends on `kind` (`forward`, `card_use`, `create` or `rotate`): see [The approval prompt](#the-approval-prompt). `rotation` adds a top-level `rotation` member with the digest's lists: see [The rotation digest](#the-rotation-digest) |
 | `severity` | `high` or `normal` |
 | `event` | The [allow-listed fields](#what-a-notification-contains). Fields that do not apply are omitted. `count` is how many occurrences the notification stands for (failures in the window, events dropped) |
 | `suppressed` | Occurrences for the same subject held back by the rate limit since the previous notification (also written into `message`) |
@@ -217,6 +219,38 @@ A request to **create a credential** ([managed-credentials.md](managed-credentia
 
 > **Ferrowarden: approval needed**
 > Key "homelab-claude" (id 3f2b8c1e) wants to create the credential agent_keycloak_admin with username admin for https://keycloak.example.com in the collection Ferrowarden managed: a 32-character alphanumeric password that Ferrowarden generates and the agent never sees. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC. If an approval is opened and no notifier is configured, Ferrowarden logs a warning once; the admin UI and the admin API still work.
+
+## The rotation digest
+
+The `rotation` category is on by default and goes to **every configured notifier**, like the approval prompts. Once a day (`reminders.check_at`, UTC) Ferrowarden checks the items that carry a `ferrowarden_rotate_days` or `ferrowarden_rotate_date` field ([managed-credentials.md](managed-credentials.md#rotation-reminders)). If anything is **due** (7, 3, 1 or 0 days left), **overdue**, or a rotation was **started and never finished** (pending for over a day), you get **one** message listing them. A check that finds nothing sends nothing. It is not one message per item, and it is the same message to Gotify, ntfy and the webhook.
+
+Each section lists at most **10** names, then *"and N more"*. The priority is **high** when anything is overdue, otherwise normal (ntfy `high`/`default`, Gotify 8/4); ntfy also gets a calendar tag, and a siren when something is overdue. Like every notification it holds only allow-listed fields: names, due dates and the days left, never an item id, a value or a note.
+
+> **Ferrowarden: rotation reminders**
+> 3 credentials need rotating: 1 overdue, 2 due soon. 1 rotation was started and never finished.
+>
+> Overdue:
+> - old_ca_cert: due 2026-11-20 (9 days ago)
+>
+> Due soon:
+> - agent_keycloak_admin: due 2026-12-02 (in 3 days)
+> - nas_api_key: due 2026-12-01 (tomorrow)
+>
+> Started, not committed or aborted:
+> - agent_grafana_svc: pending since 2026-11-27
+
+The webhook body is the usual envelope (`category` is `rotation`, `event` has the common fields and a `count` of the items listed), plus a top-level `rotation` member with the same lists:
+
+```json
+"rotation": {
+  "due":     [ { "name": "agent_keycloak_admin", "due_date": "2026-12-02", "days_left": 3 } ],
+  "overdue": [ { "name": "old_ca_cert", "due_date": "2026-11-20", "days_left": -9 } ],
+  "pending": [ { "name": "agent_grafana_svc", "since": "2026-11-27" } ],
+  "due_total": 2, "overdue_total": 1, "pending_total": 1
+}
+```
+
+`due` and `overdue` items have `name`, `due_date` (`YYYY-MM-DD`, UTC) and `days_left` (negative once overdue); `pending` items have `name` and `since` (the day the item was last edited, which started the rotation). Each list has at most 10 entries, and the `*_total` members count them all. An item that became overdue since the last check appears under `overdue` only. To change when it arrives, see `reminders.check_at` in [configuration.md](configuration.md). To run the check now, see [managed-credentials.md](managed-credentials.md#running-a-check-now). To leave the digest out, take `rotation` out of `events`: the events and the gauges stay ([events.md](events.md), [metrics.md](metrics.md)).
 
 ## Notifier hosts are off-limits to agents
 

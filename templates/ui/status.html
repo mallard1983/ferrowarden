@@ -24,6 +24,8 @@
 <dd>{% if !managed.configured %}<span class="muted">Not set: agents cannot create credentials (<code>vault.managed.collection</code>).</span>{% else if managed.usable %}<span class="badge ok">Usable</span> {{ managed.name }} <span class="muted">(<code>{{ managed.id }}</code>)</span>{% else %}<span class="badge bad">Not usable</span> <code>{{ managed.name }}</code>: {{ managed.problem }}{% endif %}</dd>
 <dt>Payment cards</dt>
 <dd>{% if cards_enabled %}<span class="badge bad">On</span> Agents can use cards (<code>vault.allow_cards</code>). Every single use needs a human's approval of that exact request.{% else %}<span class="muted">Off (the default): cards are never offered to agents and no card value is read.</span>{% endif %}</dd>
+<dt>Rotation reminders</dt>
+<dd>{% if rotation.due > 0 || rotation.overdue > 0 || rotation.pending > 0 %}{% if rotation.overdue > 0 %}<span class="badge bad">{{ rotation.overdue }} overdue</span> {% endif %}{% if rotation.due > 0 %}{{ rotation.due }} due within 7 days {% endif %}{% if rotation.pending > 0 %}{{ rotation.pending }} rotation{% if rotation.pending != 1 %}s{% endif %} pending for over a day{% endif %}{% else %}<span class="muted">Nothing is due, overdue or pending.</span>{% endif %}{% if rotation.enabled %} <span class="muted">(daily check at {{ rotation.check_at }} UTC)</span>{% else %} <span class="muted">(the daily check is off: <code>reminders.enabled</code>)</span>{% endif %}</dd>
 <dt>Keys without a policy</dt>
 <dd>{% if keys_without_policy > 0 %}<span class="badge bad">{{ keys_without_policy }}</span> These keys are deny-all until a policy is set.{% else %}0{% endif %}</dd>
 <dt>Security events dropped</dt>

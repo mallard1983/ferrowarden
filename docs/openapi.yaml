@@ -1327,6 +1327,61 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "429":
           $ref: "#/components/responses/RateLimited"
+  /v1/admin/reminders/run:
+    post:
+      operationId: runRotationReminders
+      tags: [admin]
+      summary: Run the rotation reminder check now
+      description: |
+        Runs the daily rotation check now, exactly as the scheduled one does (`reminders.check_at`): syncs the vault, emits `rotation_due`, `rotation_overdue` and `rotation_pending` events and the `rotation_check` summary, sends the digest to the notifiers when there is something to report, and records today as checked, so a restart later today does not repeat it. Items count by their due date at the current UTC day. See `docs/managed-credentials.md` ("Rotation reminders").
+
+        A stage reminder (`rotation_due`) is reported once: a second run on the same day reports the overdue and the stuck rotations again, but no stage. `?replay=true` covers one day whatever the last check was, so a check that already ran today reports today's stages again (use it to try the notifiers). The request has no body.
+
+        With the vault locked, or a sync that does not reach Vaultwarden, nothing is emitted or recorded, and the answer is `503`: the next check tries again. The call counts against the per-IP admin rate limit.
+      security:
+        - adminKey: []
+        - adminBearer: []
+      parameters:
+        - name: replay
+          in: query
+          required: false
+          description: "`true` to treat the run as the first of the day (one day covered) even if a check already ran today. At most once; any other query parameter is rejected."
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: The check ran. The counts are the events it emitted.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReminderRunResponse"
+              examples:
+                ran:
+                  value:
+                    date: "2026-11-29"
+                    gap_days: 1
+                    tracked: 4
+                    due: 1
+                    overdue: 1
+                    pending: 0
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: The vault is locked or could not be synced. Nothing was emitted or recorded.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /v1/admin/approvals:
     get:
       operationId: listApprovals
@@ -1834,6 +1889,16 @@ components:
         rotation_id:
           type: string
           description: "The identifier of the rotation (random, not derived from anything): what a commit or an abort must send. Present with `rotation_pending`, so that a start whose answer was lost can still be finished or aborted. Absent when the pending field cannot be named (a person has to fix the item)."
+        due_date:
+          type: string
+          format: date
+          description: "The day (UTC, `YYYY-MM-DD`) the credential has to be rotated, from its `ferrowarden_rotate_days` or `ferrowarden_rotate_date` field. Present only when the item has one. Relative to the current date, not the last daily check."
+        rotation_due:
+          type: boolean
+          description: "`true` (present only then) when the due date is 7 days away or less, or already past: an agent that maintains this credential can rotate it now (`POST /v1/credentials/{name}/rotate`, for a credential in the managed collection that the key may rotate)."
+        rotation_overdue:
+          type: boolean
+          description: "`true` (present only then) when the due date has passed."
         username:
           type: string
           description: Placeholder for the login username.
@@ -2691,6 +2756,36 @@ components:
         cards_enabled:
           type: boolean
           description: "`vault.allow_cards`, read at startup only. `false` (the default): cards are never offered to agents and no card value is read. `true`: agents can use cards, each use with a human's approval of that exact request."
+    ReminderRunResponse:
+      type: object
+      required: [date, gap_days, tracked, due, overdue, pending]
+      description: What a rotation check found. The numbers are the events it emitted.
+      properties:
+        date:
+          type: string
+          format: date
+          description: The UTC day the check ran for.
+        gap_days:
+          type: integer
+          minimum: 0
+          maximum: 7
+          description: How many days since the last completed check this one covers (1 with no record or with `replay`, 0 when a check already ran today, at most 7). A reminder stage is reported when it fell inside these days.
+        tracked:
+          type: integer
+          minimum: 0
+          description: Items with a due date.
+        due:
+          type: integer
+          minimum: 0
+          description: "`rotation_due` events: items that reached a 7, 3, 1 or 0 day stage."
+        overdue:
+          type: integer
+          minimum: 0
+          description: "`rotation_overdue` events: items past their due date."
+        pending:
+          type: integer
+          minimum: 0
+          description: "`rotation_pending` events: rotations started and not finished for over a day."
     NotifyTestResponse:
       type: object
       required: [results]
@@ -2841,6 +2936,10 @@ components:
                 - credential_rotate_start
                 - credential_rotate_commit
                 - credential_rotate_abort
+                - rotation_due
+                - rotation_overdue
+                - rotation_pending
+                - rotation_check
             category:
               type: array
               items:

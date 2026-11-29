@@ -157,7 +157,7 @@ All error responses: `{ "error": "message" }`
 
 - Syntax: `{{vault:NAME}}` (password), `{{vault:NAME:username}}`, `{{vault:NAME:totp}}`, `{{vault:NAME:notes}}`, `{{vault:NAME:field:FIELD}}`.
 - NAME/FIELD: a plain word (letters, digits, `_ - .`) or a single-quoted string for anything else: `{{vault:'Proxmox (prod)':field:'api secret'}}` (escape `\'` and `\\`).
-- Easiest: `GET /v1/credentials?detail=true` returns every placeholder ready to copy, plus `bound_to` hosts.
+- Easiest: `GET /v1/credentials?detail=true` returns every placeholder ready to copy, plus `bound_to` hosts. An entry also has `due_date` (`YYYY-MM-DD`, UTC), `rotation_due: true` (7 days left or fewer, overdue included) and `rotation_overdue: true` when the operator gave the credential a rotation date; all three are absent otherwise. `rotation_due` is your cue to offer a rotation (below) or to tell the user.
 - Names are case-sensitive. `proxmox_api_token` != `Proxmox_API_Token`.
 - Placeholders are valid in the path, query or user info of `request.url` (never the scheme, host or port), any header value in `request.headers`, and anywhere in `request.body` (inside JSON strings/keys or a plain string body).
 - Each credential only works for the host(s) the operator bound it to; any other host returns 403.

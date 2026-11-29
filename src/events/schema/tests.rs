@@ -66,6 +66,10 @@ fn all_actions_are_listed() {
             Action::CredentialRotateStart => 37,
             Action::CredentialRotateCommit => 38,
             Action::CredentialRotateAbort => 39,
+            Action::RotationDue => 40,
+            Action::RotationOverdue => 41,
+            Action::RotationPending => 42,
+            Action::RotationCheck => 43,
         }
     }
     for (i, a) in Action::ALL.into_iter().enumerate() {
@@ -172,6 +176,10 @@ fn ecs_category_and_type_follow_the_action_table() {
         (Action::Shutdown, "configuration", vec!["end"]),
         (Action::EventsDropped, "configuration", vec!["info"]),
         (Action::NotifyTest, "configuration", vec!["info"]),
+        (Action::RotationDue, "iam", vec!["info"]),
+        (Action::RotationOverdue, "iam", vec!["info"]),
+        (Action::RotationPending, "iam", vec!["info"]),
+        (Action::RotationCheck, "iam", vec!["info"]),
     ];
     for (action, category, types) in cases {
         let e = SecurityEvent::new(action);

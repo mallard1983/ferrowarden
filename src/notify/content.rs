@@ -100,6 +100,97 @@ pub struct EventFields {
     /// What an approval prompt shows (`approval_requested` only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalFields>,
+    /// What a rotation digest lists (`rotation_check` only). Not part of the
+    /// webhook's `event` object: the webhook body carries it as its own
+    /// `rotation` member ([`Notification::webhook_body`]).
+    #[serde(skip)]
+    pub rotation: Option<RotationFields>,
+}
+
+/// The lists of a rotation digest: names and dates, never a value. At most
+/// ten items per list; the totals say how many there were.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RotationFields {
+    /// A reminder stage was reached; not yet past the due date.
+    pub due: Vec<RotationDueItem>,
+    /// Past the due date.
+    pub overdue: Vec<RotationDueItem>,
+    /// A rotation started and never committed or aborted, for over a day.
+    pub pending: Vec<RotationPendingItem>,
+    pub due_total: u64,
+    pub overdue_total: u64,
+    pub pending_total: u64,
+}
+
+/// One item of a digest's `due` or `overdue` list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RotationDueItem {
+    pub name: String,
+    /// `YYYY-MM-DD`, UTC.
+    pub due_date: String,
+    /// Negative once overdue.
+    pub days_left: i64,
+}
+
+/// One item of a digest's `pending` list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RotationPendingItem {
+    pub name: String,
+    /// `YYYY-MM-DD`, UTC: the item's last edit, which started the rotation.
+    pub since: String,
+}
+
+impl RotationFields {
+    fn from_event(event: &SecurityEvent) -> Option<Self> {
+        if event.event.action != Action::RotationCheck {
+            return None;
+        }
+        let details = event.ferrowarden.details.as_ref()?;
+        let total = |key: &str| details.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let list = |key: &str| {
+            details
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(MAX_CREDENTIALS)
+        };
+        let due = |key: &str| -> Vec<RotationDueItem> {
+            list(key)
+                .filter_map(|i| {
+                    Some(RotationDueItem {
+                        name: clean_name(i.get("credential")?.as_str()?, MAX_NAME),
+                        due_date: clean_date(i.get("due_date")?.as_str()?),
+                        days_left: i.get("days_left")?.as_i64()?,
+                    })
+                })
+                .collect()
+        };
+        Some(Self {
+            due: due("due"),
+            overdue: due("overdue"),
+            pending: list("pending")
+                .filter_map(|i| {
+                    Some(RotationPendingItem {
+                        name: clean_name(i.get("credential")?.as_str()?, MAX_NAME),
+                        since: clean_date(i.get("revision_date")?.as_str()?),
+                    })
+                })
+                .collect(),
+            due_total: total("due_count"),
+            overdue_total: total("overdue_count"),
+            pending_total: total("pending_count"),
+        })
+    }
+}
+
+/// A date for display: digits and `-` only, the first ten characters
+/// (`YYYY-MM-DD`; anything after, such as a time, is cut).
+fn clean_date(s: &str) -> String {
+    s.chars()
+        .take(10)
+        .filter(|c| c.is_ascii_digit() || *c == '-')
+        .collect()
 }
 
 /// The fields of an approval prompt beyond the common ones. Never a value: the
@@ -367,6 +458,7 @@ impl EventFields {
             timestamp: rfc3339(event.timestamp),
             count,
             approval: ApprovalFields::from_event(event),
+            rotation: RotationFields::from_event(event),
         }
     }
 
@@ -393,6 +485,7 @@ impl EventFields {
             timestamp: rfc3339(at),
             count,
             approval: None,
+            rotation: None,
         }
     }
 }
@@ -508,6 +601,11 @@ pub enum Kind {
     RotationCommitted,
     /// A pending rotation was thrown away (opt-in, `admin` category).
     RotationAborted,
+    /// The daily rotation digest (`rotation` category). `overdue`: at least
+    /// one item is past its due date.
+    RotationDigest {
+        overdue: bool,
+    },
 }
 
 impl Kind {
@@ -522,7 +620,8 @@ impl Kind {
             | Kind::EventsDropped
             | Kind::NotificationsDropped
             | Kind::Paused { .. }
-            | Kind::ApprovalRequest => Severity::High,
+            | Kind::ApprovalRequest
+            | Kind::RotationDigest { overdue: true } => Severity::High,
             Kind::VaultRecovered
             | Kind::KeyCreated
             | Kind::KeyRevoked
@@ -531,6 +630,7 @@ impl Kind {
             | Kind::CredentialCreated
             | Kind::RotationCommitted
             | Kind::RotationAborted
+            | Kind::RotationDigest { overdue: false }
             | Kind::Test => Severity::Normal,
         }
     }
@@ -553,6 +653,8 @@ impl Kind {
             | Kind::RotationCommitted
             | Kind::RotationAborted => "key",
             Kind::ApprovalRequest => "key,hourglass_flowing_sand",
+            Kind::RotationDigest { overdue: true } => "rotating_light,calendar",
+            Kind::RotationDigest { overdue: false } => "calendar",
         }
     }
 
@@ -577,6 +679,7 @@ impl Kind {
             Kind::CredentialCreated => "Ferrowarden: credential created",
             Kind::RotationCommitted => "Ferrowarden: credential rotated",
             Kind::RotationAborted => "Ferrowarden: rotation aborted",
+            Kind::RotationDigest { .. } => "Ferrowarden: rotation reminders",
         }
     }
 }
@@ -641,7 +744,7 @@ impl Notification {
 
     /// The JSON body of the generic webhook.
     pub fn webhook_body(&self) -> Value {
-        json!({
+        let mut body = json!({
             "source": "ferrowarden",
             "schema_version": 1,
             "category": self.category.as_str(),
@@ -650,7 +753,13 @@ impl Notification {
             "message": self.message,
             "event": self.event,
             "suppressed": self.suppressed,
-        })
+        });
+        // The rotation digest's lists, for a webhook that wants more than the
+        // message text (docs/notifications.md).
+        if let (Some(rotation), Some(map)) = (&self.event.rotation, body.as_object_mut()) {
+            map.insert("rotation".to_string(), json!(rotation));
+        }
+        body
     }
 }
 
@@ -803,6 +912,7 @@ fn message(kind: &Kind, f: &EventFields) -> String {
         ),
         Kind::Test => "This is a test notification from Ferrowarden. If you can read it, this notifier is set up correctly.".to_string(),
         Kind::ApprovalRequest => approval_message(f),
+        Kind::RotationDigest { .. } => rotation_message(f),
         Kind::RotationCommitted | Kind::RotationAborted => {
             let what = if f.credentials.is_empty() {
                 "A credential".to_string()
@@ -832,6 +942,81 @@ fn message(kind: &Kind, f: &EventFields) -> String {
             )
         }
     }
+}
+
+/// The rotation digest: how many items need attention, then the items by
+/// section. The lists are cut to ten each, with "and N more".
+fn rotation_message(f: &EventFields) -> String {
+    let Some(r) = &f.rotation else {
+        return "Some credentials need rotating.".to_string();
+    };
+    let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut summary = Vec::new();
+    if r.overdue_total > 0 {
+        summary.push(format!("{} overdue", r.overdue_total));
+    }
+    if r.due_total > 0 {
+        summary.push(format!("{} due soon", r.due_total));
+    }
+    let mut out = String::new();
+    if !summary.is_empty() {
+        let n = r.overdue_total + r.due_total;
+        out.push_str(&format!(
+            "{} {} rotating: {}.",
+            plural(n, "credential", "credentials"),
+            if n == 1 { "needs" } else { "need" },
+            summary.join(", ")
+        ));
+    }
+    if r.pending_total > 0 {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&format!(
+            "{} {} started and never finished.",
+            plural(r.pending_total, "rotation", "rotations"),
+            if r.pending_total == 1 { "was" } else { "were" }
+        ));
+    }
+    let more = |out: &mut String, shown: usize, total: u64| {
+        let rest = total.saturating_sub(shown as u64);
+        if rest > 0 {
+            out.push_str(&format!("\n- and {rest} more"));
+        }
+    };
+    if !r.overdue.is_empty() {
+        out.push_str("\n\nOverdue:");
+        for i in &r.overdue {
+            let late = i.days_left.unsigned_abs();
+            out.push_str(&format!(
+                "\n- {}: due {} ({late} day{} ago)",
+                i.name,
+                i.due_date,
+                if late == 1 { "" } else { "s" }
+            ));
+        }
+        more(&mut out, r.overdue.len(), r.overdue_total);
+    }
+    if !r.due.is_empty() {
+        out.push_str("\n\nDue soon:");
+        for i in &r.due {
+            let when = match i.days_left {
+                0 => "today".to_string(),
+                1 => "tomorrow".to_string(),
+                n => format!("in {n} days"),
+            };
+            out.push_str(&format!("\n- {}: due {} ({when})", i.name, i.due_date));
+        }
+        more(&mut out, r.due.len(), r.due_total);
+    }
+    if !r.pending.is_empty() {
+        out.push_str("\n\nStarted, not committed or aborted:");
+        for i in &r.pending {
+            out.push_str(&format!("\n- {}: pending since {}", i.name, i.since));
+        }
+        more(&mut out, r.pending.len(), r.pending_total);
+    }
+    out
 }
 
 /// The approval prompt: who, which credentials, what request, how to decide.

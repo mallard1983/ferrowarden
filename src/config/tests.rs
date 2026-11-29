@@ -35,6 +35,7 @@ fn base_config(mode: UnlockMode) -> Config {
         metrics: Default::default(),
         sessions: Default::default(),
         approval: Default::default(),
+        reminders: Default::default(),
     }
 }
 
@@ -534,7 +535,14 @@ fn notify_defaults_match_the_documentation() {
     assert!(!n.enabled());
     assert_eq!(
         n.events,
-        ["blocked", "auth_failure", "vault", "system", "approval"]
+        [
+            "blocked",
+            "auth_failure",
+            "vault",
+            "system",
+            "approval",
+            "rotation"
+        ]
     );
     assert_eq!(n.min_interval_secs, 60);
     assert_eq!(n.max_per_hour, 60);
@@ -1783,4 +1791,115 @@ fn switching_cards_on_warns_off_says_nothing_and_both_are_valid() {
         .card_warnings()
         .iter()
         .any(|w| w.contains("admin UI is off")));
+}
+
+// ── [reminders] ───────────────────────────────────────────────────────────────
+
+#[test]
+fn reminders_defaults_match_the_documentation() {
+    let r = RemindersConfig::default();
+    assert!(r.enabled);
+    assert_eq!(r.check_at, "09:00");
+    assert_eq!(
+        r.check_time(),
+        chrono::NaiveTime::from_hms_opt(9, 0, 0),
+        "09:00 UTC"
+    );
+    assert!(base_config(UnlockMode::Manual).validate().is_ok());
+}
+
+#[test]
+fn the_reminders_section_comes_from_the_file_and_the_environment() {
+    let from_file = from_toml(
+        r#"
+        unlock_mode = "manual"
+        [reminders]
+        enabled = false
+        check_at = "06:30"
+        "#,
+    )
+    .unwrap();
+    assert!(!from_file.reminders.enabled);
+    assert_eq!(from_file.reminders.check_at, "06:30");
+    let from_env = from_env(&[
+        ("FERROWARDEN_UNLOCK_MODE", "manual"),
+        ("FERROWARDEN_REMINDERS__ENABLED", "false"),
+        ("FERROWARDEN_REMINDERS__CHECK_AT", "23:59"),
+    ])
+    .unwrap();
+    assert!(!from_env.reminders.enabled);
+    assert_eq!(
+        from_env.reminders.check_time(),
+        chrono::NaiveTime::from_hms_opt(23, 59, 0)
+    );
+    // The rest keeps its default.
+    let only_time = from_toml(
+        r#"
+        unlock_mode = "manual"
+        [reminders]
+        check_at = "00:00"
+        "#,
+    )
+    .unwrap();
+    assert!(only_time.reminders.enabled);
+    assert_eq!(
+        only_time.reminders.check_time(),
+        chrono::NaiveTime::from_hms_opt(0, 0, 0)
+    );
+}
+
+#[test]
+fn check_at_is_hh_mm_and_anything_else_is_a_startup_error() {
+    for (good, h, m) in [
+        ("00:00", 0, 0),
+        ("09:00", 9, 0),
+        ("23:59", 23, 59),
+        (" 07:05 ", 7, 5),
+    ] {
+        let r = RemindersConfig {
+            check_at: good.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.check_time(),
+            chrono::NaiveTime::from_hms_opt(h, m, 0),
+            "{good:?}"
+        );
+        assert!(r.validate().is_ok(), "{good:?}");
+    }
+    for (i, bad) in [
+        "",
+        "9:00",
+        "09:0",
+        "24:00",
+        "12:60",
+        "09-00",
+        "0900",
+        "09:00:00",
+        "9am",
+        "noon",
+        "09:00 UTC",
+        "+9:00",
+        "09:6o",
+        "٠٩:٠٠",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cfg = base_config(UnlockMode::Manual);
+        cfg.reminders.check_at = bad.to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("reminders.check_at"), "case {i}: {err}");
+        assert!(err.contains("HH:MM"), "case {i}: {err}");
+    }
+}
+
+#[test]
+fn a_bad_check_at_stops_the_config_from_loading_even_when_reminders_are_off() {
+    // Validated like every other setting, so a typo is found at startup, not
+    // the day someone turns the reminders on.
+    let mut cfg = base_config(UnlockMode::Manual);
+    cfg.reminders.enabled = false;
+    cfg.reminders.check_at = "25:00".to_string();
+    assert!(cfg.validate().is_err());
 }
