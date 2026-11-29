@@ -280,8 +280,10 @@ $buf   = [byte[]]::new(1)
 
 Linux/Mac:
 ```sh
-echo -n "NewKeyHere" > secrets/ferrowarden_admin_key
-chmod 600 secrets/ferrowarden_admin_key
+# On Linux the file is owned by UID 999 (setup Step 1), so write it with sudo
+printf '%s' "NewKeyHere" | sudo tee secrets/ferrowarden_admin_key > /dev/null
+sudo chmod 600 secrets/ferrowarden_admin_key
+sudo chown 999:999 secrets/ferrowarden_admin_key   # Linux only: the container runs as UID 999
 ```
 
 Windows (PowerShell):
@@ -606,8 +608,29 @@ Common causes:
 ### What to Back Up
 
 1. **Vaultwarden data volume** (`vaultwarden-data`): Contains the encrypted vault. This is the critical data — lose this, lose your credentials.
-2. **Secret files** (`secrets/`): The master password, client credentials, and admin key. Store these separately from the vault data (a compromised backup should not yield both the encrypted vault and the master password).
-3. **Internal PKI** (`internal-pki` volume) — optional. It only secures the internal Ferrowarden → Vaultwarden hop; if lost, `internal-certs` creates a new CA and certificate on the next `docker compose up`.
+2. **Agent-key store** (`ferrowarden-keys` volume, `/data/agent_keys.json` in the container): The hashes and policies of every issued agent key. If it is lost, every agent key stops working (agents get 401), the tokens cannot be recovered, and you must issue new keys and re-create their policies.
+3. **Secret files** (`secrets/`): The master password, client credentials, and admin key. Store these separately from the vault data (a compromised backup should not yield both the encrypted vault and the master password).
+4. **Internal PKI** (`internal-pki` volume) — optional. It only secures the internal Ferrowarden → Vaultwarden hop; if lost, `internal-certs` creates a new CA and certificate on the next `docker compose up`. It holds the CA private key, so treat the backup like the secret files. (`internal-ca-public` is a copy of `ca.crt` that `internal-certs` rebuilds on every start; it needs no backup.)
+
+Compose prefixes volume names with the project name, which defaults to the directory name (`ferrowarden`, so `ferrowarden_vaultwarden-data`). Check yours with `docker volume ls`. The commands below use `ferrowarden_`; substitute your project name if it differs. The archives keep numeric owners and modes (`tar` with `--numeric-owner -p`), which matters because the agent-key store is owned by UID 999 with mode 600.
+
+### Backing Up
+
+Stop the stack first so the files are not written mid-copy. The secret files go to a **separate** destination from the volume archives (`/backup-secrets` below stands for other media or an encrypted store), so that one stolen backup never holds both the encrypted vault and the master password:
+
+```sh
+docker compose down
+sudo mkdir -p /backup /backup-secrets
+
+for vol in vaultwarden-data ferrowarden-keys internal-pki; do
+  docker run --rm -v "ferrowarden_${vol}:/data:ro" -v /backup:/backup alpine \
+    tar czpf "/backup/${vol}.tar.gz" --numeric-owner -C /data .
+done
+
+# Keep this copy apart from /backup (other media, or encrypt it)
+sudo cp -a secrets/. /backup-secrets/   # Linux: the files are owned by UID 999
+docker compose up -d
+```
 
 ### Restoring
 
@@ -615,17 +638,22 @@ Common causes:
 # Stop the stack
 docker compose down
 
-# Restore vaultwarden data volume from backup
-docker volume create vaultwarden-data
-docker run --rm -v vaultwarden-data:/data -v /backup:/backup alpine \
-  tar xzf /backup/vaultwarden-data.tar.gz -C /data
+# Restore the volumes (the archives carry the original owners and modes)
+for vol in vaultwarden-data ferrowarden-keys internal-pki; do
+  docker volume create "ferrowarden_${vol}"
+  docker run --rm -v "ferrowarden_${vol}:/data" -v /backup:/backup alpine \
+    tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
+done
 
-# Restore secret files
-cp /backup/secrets/* ./secrets/
-chmod 600 secrets/*
+# Restore secret files from their separate backup
+sudo cp -a /backup-secrets/. ./secrets/
+sudo chown 999:999 secrets/*   # Linux only: the container runs as UID 999
+sudo chmod 600 secrets/*
 
-# Start the stack
+# Start the stack from the same directory (or with the same -p / COMPOSE_PROJECT_NAME)
 docker compose up -d
 ```
 
-Ferrowarden stores nothing about the vault between runs: it signs in with the API key from the secret files and syncs on every start, so there is nothing else to restore.
+Start the stack under the same Compose project name as the backup. A different name creates new, empty `<project>_…` volumes and ignores the ones you just restored. After the restore, check that `agent_keys.json` is owned by 999 (the Ferrowarden image has no shell, so look with a throwaway container): `docker run --rm -v ferrowarden_ferrowarden-keys:/data:ro alpine ls -ln /data`.
+
+Ferrowarden stores nothing about the vault between runs: it signs in with the API key from the secret files and syncs on every start. Apart from the agent-key store above, there is nothing else to restore.

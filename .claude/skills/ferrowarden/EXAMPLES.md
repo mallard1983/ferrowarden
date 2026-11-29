@@ -156,14 +156,16 @@ If step 2 returns `422` ("Session portainer is unknown or expired; log in again"
 
 ## 7. Proxmox ticket and CSRF token
 
-Capture both values of the login answer:
+Send the login as a JSON object, not a form string. Ferrowarden puts a credential into a string body exactly as stored, with no URL-encoding, so a password such as `a&b` would break an `application/x-www-form-urlencoded` body. Inside a JSON object body the value is substituted into the parsed structure, so `"` and `\` in it are escaped correctly. Capture both values of the login answer:
 ```json
 {
   "request": {
     "method": "POST",
     "url": "https://pve.lan:8006/api2/json/access/ticket",
-    "headers": { "Content-Type": "application/x-www-form-urlencoded" },
-    "body": "username={{vault:proxmox:username}}&password={{vault:proxmox}}"
+    "body": {
+      "username": "{{vault:proxmox:username}}",
+      "password": "{{vault:proxmox}}"
+    }
   },
   "capture": [
     { "from": "json:/data/ticket", "as": "pve_ticket" },

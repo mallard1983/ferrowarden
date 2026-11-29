@@ -109,6 +109,14 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 - **Setup and CI**: the GitLab integration job reaches the stack through the `docker` service alias (published on all interfaces for that job only); `dev-setup.ps1` stops when a docker or openssl command fails; `dev-setup.sh` requires `python3` on its own; the documented test command exports the `.env.test` settings; a release asset upload can be retried after a partial upload; the brand-assets script falls back when the heading font is missing.
 - **The Linux secret steps** in `docker-compose.yml` set the owner to UID 999 (the container's user) before `chmod 600`, as the README does.
 - **Test seeders**: they settle on network failures with a deadline, reject duplicate seed names before writing, retry archiving fixtures, keep duplicate cleanup to the item's own organisation, and exit non-zero when a duplicate cannot be trashed.
+- **Documentation** (from the full review):
+  - the OpenAPI schema lists every security event `action` and `reason` the proxy emits (the managed-credential actions and six rotation reasons were missing, so a strict client could reject an audit page), and no longer suggests a `422` for an unknown session carries a body `code`;
+  - the webhook `category` values include `approval`;
+  - the Wazuh example labels events `@source`, so the label cannot clash with the event's `source` object in the index;
+  - the Proxmox skill example sends its login as a JSON object, which escapes the password, instead of a form string that a `&` would break;
+  - on Linux, the README, setup, TLS and operations guides read and change the admin key and TLS key with `sudo` once they belong to UID 999;
+  - backups now cover the agent-key store (`ferrowarden-keys`), use the project-prefixed volume names Compose mounts, keep owners and modes, and keep the secret files apart from the vault archive;
+  - the Loki example pushes to an address the Docker daemon can reach and keeps the local log rotation limits.
 
 ### Internal
 
@@ -118,6 +126,7 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 
 ### Upgrading
 
+- **Wazuh users of the example `ossec-localfile.xml`**: the label key is now `@source` (it was `source`). A saved search or dashboard that filtered on `data.source: ferrowarden` should use `@source`.
 - **Developers with a test stack**: the test stack is now Compose project `ferrowarden-test`, with its secrets in `secrets-test/`. Run `scripts/dev-setup.sh` (or `.ps1`) again to create it. The old one ran under the shared project name and is not used any more: remove its containers and volumes, and the test files it left in `secrets/`, as [docs/cicd.md](docs/cicd.md#the-test-stack-its-own-project-and-secrets) describes (`down -v` deletes volumes: check that the project is the test stack first). If a production stack runs in the same checkout, restore its `secrets/bw_client_id` and `secrets/bw_client_secret`, which the old test setup overwrote.
 
 ## [0.2.0] — 2026-11-25

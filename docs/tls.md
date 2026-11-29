@@ -228,7 +228,10 @@ openssl x509 -req \
     -sha256 \
     -extfile certs/server.ext
 
-chmod 400 certs/server.key
+# The container runs as UID 999, so it must own the key (Linux hosts only;
+# Docker Desktop on macOS/Windows does not enforce host ownership)
+sudo chown 999:999 certs/server.key
+sudo chmod 400 certs/server.key   # after the chown, only root can change the mode
 ```
 
 **Windows (PowerShell):**
@@ -328,7 +331,7 @@ After starting the stack and trusting the CA:
 ```sh
 # Should succeed without --cacert or -k
 curl https://ferrowarden:3000/v1/admin/status \
-  -H "X-Admin-Key: $(cat secrets/ferrowarden_admin_key)"
+  -H "X-Admin-Key: $(sudo cat secrets/ferrowarden_admin_key)"   # macOS/Windows: drop sudo
 ```
 
 If you get a certificate error, check:
@@ -342,7 +345,7 @@ If you get a certificate error, check:
 
 Ferrowarden reads the certificate files at startup and does not reload them live. To rotate:
 
-1. Replace `certs/server.crt` and `certs/server.key` with the new files.
+1. Replace `certs/server.crt` and `certs/server.key` with the new files. On a Linux host, give the new key the same ownership as before: `sudo chown 999:999 certs/server.key && sudo chmod 400 certs/server.key` (the old key is owned by UID 999, so replacing it needs `sudo` too).
 2. Restart the ferrowarden container: `docker compose restart ferrowarden`
 
 If you are rotating because the CA is compromised, you must also re-issue the server cert from the new CA and re-install the new CA on all machines.

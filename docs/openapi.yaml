@@ -768,7 +768,7 @@ paths:
                 $ref: "#/components/schemas/Error"
         "422":
           description: |
-            A placeholder is malformed, or names a credential or field the vault does not have, or a `{{session:NAME}}` names a session that is not there (`unknown_session`, which is the same answer whether the session is absent, expired or captured by another agent key).
+            A placeholder is malformed, or names a credential or field the vault does not have, or a `{{session:NAME}}` names a session that is not there. The body has no `code`; the security event's reason is `unknown_session`, and the answer is the same whether the session is absent, expired or captured by another agent key.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -847,7 +847,7 @@ paths:
       tags: [agent]
       summary: Forget a captured session
       description: |
-        Removes one of the calling key's captured sessions. A name that is absent, expired or belongs to another key is the same `422` (`unknown_session`).
+        Removes one of the calling key's captured sessions. A name that is absent, expired or belongs to another key is the same `422`, with no `code` in the body (the security event's reason is `unknown_session`).
       security:
         - agentKey: []
       parameters:
@@ -867,7 +867,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "422":
-          description: The key has no live session of that name (`unknown_session`).
+          description: The key has no live session of that name. The body has no `code`; the security event's reason is `unknown_session`.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -2766,6 +2766,12 @@ components:
         - credential_create_out_of_scope
         - vault_write_failed
         - vault_write_unknown
+        - credential_rotate_out_of_scope
+        - credential_not_managed
+        - credential_not_rotatable
+        - rotation_in_progress
+        - no_rotation_pending
+        - vault_conflict
         - rotation_mismatch
         - policy_changed
     SecurityEvent:
@@ -2831,6 +2837,10 @@ components:
                 - approval_expired
                 - grant_revoked
                 - grant_expired
+                - credential_create
+                - credential_rotate_start
+                - credential_rotate_commit
+                - credential_rotate_abort
             category:
               type: array
               items:
