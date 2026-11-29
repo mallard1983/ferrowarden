@@ -53,3 +53,12 @@ fn a_missing_ca_file_is_a_clear_error() {
         .unwrap();
     assert!(err.contains("vault.ca_file"), "{err}");
 }
+
+#[test]
+fn a_sync_without_ciphers_is_not_an_empty_vault() {
+    let profile = r#""profile":{"email":"a@b.test","key":"2.x|y|z"}"#;
+    assert!(serde_json::from_str::<SyncResponse>(&format!("{{{profile}}}")).is_err());
+    let empty: SyncResponse =
+        serde_json::from_str(&format!("{{{profile},\"ciphers\":[]}}")).unwrap();
+    assert!(empty.ciphers.is_empty());
+}

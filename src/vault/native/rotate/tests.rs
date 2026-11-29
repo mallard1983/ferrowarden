@@ -864,3 +864,106 @@ fn an_item_that_has_master_password_reprompt_now_is_never_rotated() {
         RotateError::NotRotatable
     );
 }
+
+// ── Review fixes ──────────────────────────────────────────────────────────────
+
+#[test]
+fn a_blank_new_password_is_refused_before_it_is_encrypted() {
+    let (before, k) = item(true);
+    for blank in ["", " ", "  \t\n"] {
+        assert_eq!(
+            start(&before, &org_key(), REVISION, blank).unwrap_err(),
+            RotateError::BlankPassword
+        );
+    }
+    // A nonblank value is encrypted exactly as supplied, spaces included.
+    let padded = format!(" {} ", next());
+    let (body, _) = start(&before, &org_key(), REVISION, &padded).unwrap();
+    assert_eq!(open(&k, &body["fields"][2]["value"]), padded);
+}
+
+#[test]
+fn an_abort_works_after_a_person_cleared_the_password_but_a_commit_does_not() {
+    let (mut after, _) = started(true);
+    after["login"]["password"] = json!("");
+    let id = rid(&after);
+    let body = abort(&after, &org_key(), REVISION, NOW, &id).unwrap();
+    // Left as it is.
+    assert_eq!(body["login"]["password"], "");
+    assert_eq!(
+        body["fields"],
+        json!([after["fields"][0], after["fields"][1]])
+    );
+    assert_eq!(
+        commit(&after, &org_key(), REVISION, NOW, &id).unwrap_err(),
+        RotateError::NotRotatable
+    );
+    assert_eq!(
+        start(&after, &org_key(), REVISION, next()).unwrap_err(),
+        RotateError::NotRotatable
+    );
+    // The login type and the re-prompt checks still apply to an abort.
+    after["type"] = json!(2);
+    assert_eq!(
+        abort(&after, &org_key(), REVISION, NOW, &id).unwrap_err(),
+        RotateError::NotRotatable
+    );
+}
+
+#[test]
+fn an_abort_keeps_the_recorded_value_and_a_replacement_as_separate_entries() {
+    let (mut after, k) = started(true);
+    let recorded = after["fields"][2]["value"].clone();
+    // A person replaces the pending field, leaving the record as it was.
+    let replacement = encrypt_str(&k, "PERSON-CHOSE-THIS").unwrap();
+    after["fields"][2]["value"] = json!(replacement);
+    let body = abort(&after, &org_key(), REVISION, NOW, &rid(&after)).unwrap();
+    let history = body["passwordHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["password"], json!(replacement));
+    assert_eq!(history[1]["password"], recorded);
+    assert_eq!(open(&k, &history[1]["password"]), next());
+    // An unreadable replacement is not kept (the recorded value still is).
+    let (mut bad, _) = started(true);
+    let recorded = bad["fields"][2]["value"].clone();
+    bad["fields"][2]["value"] = json!(encrypt_str(&key(99), "x").unwrap());
+    let body = abort(&bad, &org_key(), REVISION, NOW, &rid(&bad)).unwrap();
+    assert_eq!(
+        body["passwordHistory"],
+        json!([{ "password": recorded, "lastUsedDate": NOW }])
+    );
+    // A blank replacement is not kept either.
+    let (mut blank, k) = started(true);
+    blank["fields"][2]["value"] = json!(encrypt_str(&k, "   ").unwrap());
+    let body = abort(&blank, &org_key(), REVISION, NOW, &rid(&blank)).unwrap();
+    assert_eq!(body["passwordHistory"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn an_archived_or_trashed_item_is_never_edited() {
+    for member in ["archivedDate", "deletedDate"] {
+        let (mut before, _) = item(true);
+        before[member] = json!("2026-11-26T09:00:00.000000Z");
+        assert_eq!(
+            start(&before, &org_key(), REVISION, next()).unwrap_err(),
+            RotateError::Inactive,
+            "{member}"
+        );
+        let (mut after, _) = started(true);
+        after[member] = json!("2026-11-26T09:00:00.000000Z");
+        let id = rid(&after);
+        assert_eq!(
+            commit(&after, &org_key(), REVISION, NOW, &id).unwrap_err(),
+            RotateError::Inactive,
+            "{member}"
+        );
+        assert_eq!(
+            abort(&after, &org_key(), REVISION, NOW, &id).unwrap_err(),
+            RotateError::Inactive,
+            "{member}"
+        );
+        // A null date is an active item.
+        after[member] = Value::Null;
+        assert!(abort(&after, &org_key(), REVISION, NOW, &id).is_ok());
+    }
+}

@@ -61,12 +61,20 @@
 //!   [`RotateError::CorruptPending`]. Every other member, a person's edit of
 //!   the notes, URIs or other fields included, is kept as read.
 //! * [`abort`]: both reserved fields are removed (only the id is checked, not
-//!   the password or the pending value: a person can always abort), and the
-//!   pending value's ciphertext **as it is** goes to the front of
-//!   `passwordHistory` (`{ password, lastUsedDate }`, at most five entries): if
-//!   the service had in fact already switched to the pending password, a
-//!   person can still recover it from the item's password history. Nothing is
-//!   ever lost from the vault.
+//!   the password or the pending value, and a cleared password does not stop
+//!   it: a person can always abort), and the pending value goes to the front
+//!   of `passwordHistory` (`{ password, lastUsedDate }`, at most five
+//!   entries), ciphertext **as it is**: the value the rotation record names
+//!   (the password the service may have switched to) always, and the current
+//!   value of the pending field as a separate, newer entry when a person
+//!   replaced it and it still reads. If the service had in fact already
+//!   switched to the pending password, a person can still recover it from the
+//!   item's password history. Nothing is ever lost from the vault.
+//!
+//! An item with an `archivedDate` or a `deletedDate` on the read that is
+//! being edited is refused ([`RotateError::Inactive`]): those members are not
+//! sent back, and a `PUT` without them would take the item out of the
+//! archive or the trash.
 //!
 //! [`commit`] and [`abort`] each name the **rotation id** the caller means (the
 //! record's random `id`): if the record on the item now is another one (it was
@@ -131,6 +139,11 @@ pub enum RotateError {
     /// The item's password is not the one the rotation started from: a person
     /// changed it (commit only).
     PasswordChanged,
+    /// The item is archived or in the trash on the read being edited: a `PUT`
+    /// leaves out both dates, which would restore it.
+    Inactive,
+    /// The new password (start) is empty or only whitespace.
+    BlankPassword,
 }
 
 impl From<EncError> for RotateError {
@@ -205,8 +218,14 @@ fn find_reserved(key: &SymKey, item: &Value) -> Result<Reserved, RotateError> {
     Ok(found)
 }
 
-/// The item must be a login with a password.
-fn check_login(item: &Value) -> Result<&Map<String, Value>, RotateError> {
+/// The item must be a login, and with a password when `need_password` (start
+/// and commit; an abort only removes what Ferrowarden added, so it does not
+/// depend on the current password).
+fn check_login(item: &Value, need_password: bool) -> Result<&Map<String, Value>, RotateError> {
+    // First of all: an archived or trashed item is not edited (see `put_body`).
+    if is_inactive(item) {
+        return Err(RotateError::Inactive);
+    }
     if item.get("type").and_then(Value::as_i64) != Some(1) {
         return Err(RotateError::NotRotatable);
     }
@@ -220,13 +239,26 @@ fn check_login(item: &Value) -> Result<&Map<String, Value>, RotateError> {
         .ok_or(RotateError::NotRotatable)?;
     match login.get("password").and_then(Value::as_str) {
         Some(p) if !p.is_empty() => Ok(login),
+        _ if !need_password => Ok(login),
         _ => Err(RotateError::NotRotatable),
     }
+}
+
+/// Whether the item is archived or in the trash.
+fn is_inactive(item: &Value) -> bool {
+    ["deletedDate", "archivedDate"]
+        .iter()
+        .any(|m| item.get(*m).is_some_and(|v| !v.is_null()))
 }
 
 /// The body of the `PUT`: the item as read, without the server's own members
 /// and with `lastKnownRevisionDate` set to the revision that was read.
 fn put_body(mut item: Value, revision: &str) -> Result<Value, RotateError> {
+    // Neither date is sent back, and a `PUT` without them restores the item:
+    // an archived or trashed item is not edited.
+    if is_inactive(&item) {
+        return Err(RotateError::Inactive);
+    }
     let Some(map) = item.as_object_mut() else {
         return Err(RotateError::NotRotatable);
     };
@@ -296,7 +328,13 @@ pub fn start(
     revision: &str,
     next: &str,
 ) -> Result<(Value, String), RotateError> {
-    let login = check_login(item)?;
+    let login = check_login(item, true)?;
+    // Before anything is encrypted: a blank value would be refused by the
+    // commit (as `CorruptPending`). Anything else is encrypted as supplied, so
+    // leading and trailing spaces stay part of a nonblank password.
+    if next.trim().is_empty() {
+        return Err(RotateError::BlankPassword);
+    }
     let key = item_key(org_key, item)?;
     let reserved = find_reserved(key.key(), item)?;
     if reserved.next.is_some() {
@@ -344,10 +382,13 @@ fn pending_ciphertext(item: &Value, index: usize) -> Result<&str, RotateError> {
         .ok_or(RotateError::CorruptPending)
 }
 
-/// `passwordHistory` with `ciphertext` in front (newest first, at most
+/// `passwordHistory` with `ciphertexts` in front, the first one newest (at most
 /// [`MAX_PASSWORD_HISTORY`] kept).
-fn with_history_entry(body: &mut Value, ciphertext: &str, now: &str) {
-    let mut history = vec![json!({ "password": ciphertext, "lastUsedDate": now })];
+fn with_history_entries(body: &mut Value, ciphertexts: &[&str], now: &str) {
+    let mut history: Vec<Value> = ciphertexts
+        .iter()
+        .map(|c| json!({ "password": c, "lastUsedDate": now }))
+        .collect();
     if let Some(existing) = body.get("passwordHistory").and_then(Value::as_array) {
         history.extend(existing.iter().cloned());
     }
@@ -364,7 +405,7 @@ pub fn commit(
     now: &str,
     rotation_id: &str,
 ) -> Result<Value, RotateError> {
-    let login = check_login(item)?;
+    let login = check_login(item, true)?;
     let key = item_key(org_key, item)?;
     let reserved = find_reserved(key.key(), item)?;
     let index = reserved.next.ok_or(RotateError::NoPending)?;
@@ -397,7 +438,7 @@ pub fn commit(
     let mut body = put_body(item.clone(), revision)?;
     body["login"]["password"] = json!(pending);
     body["login"]["passwordRevisionDate"] = json!(now);
-    with_history_entry(&mut body, &old, now);
+    with_history_entries(&mut body, &[&old], now);
     let mut gone = reserved.records.clone();
     gone.push(index);
     body["fields"] = without_fields(&body, &gone);
@@ -405,9 +446,12 @@ pub fn commit(
 }
 
 /// Abort: remove the pending field and the record `rotation_id` names, and keep
-/// the pending value in the front of the password history. Only the id is
-/// checked, not the password or the pending value: a person can always abort.
-/// Nothing else changes.
+/// the pending value in the front of the password history: the value the
+/// record names (the one the service may have switched to), and the current
+/// value of the field as well when a person replaced it and it still reads
+/// (one entry when both are the same ciphertext). Only the id is checked, not
+/// the password or the pending value: a person can always abort. Nothing else
+/// changes.
 pub fn abort(
     item: &Value,
     org_key: &SymKey,
@@ -415,17 +459,27 @@ pub fn abort(
     now: &str,
     rotation_id: &str,
 ) -> Result<Value, RotateError> {
-    check_login(item)?;
+    check_login(item, false)?;
     let key = item_key(org_key, item)?;
     let reserved = find_reserved(key.key(), item)?;
     let index = reserved.next.ok_or(RotateError::NoPending)?;
-    let discarded = pending_ciphertext(item, index)?.to_string();
+    let current = pending_ciphertext(item, index)?.to_string();
     let record = read_record(key.key(), item, &reserved)?;
     if record.id != rotation_id {
         return Err(RotateError::RotationMismatch);
     }
     let mut body = put_body(item.clone(), revision)?;
-    with_history_entry(&mut body, &discarded, now);
+    // The record's value first, always: it is what the service may be using.
+    // A different current value (a person replaced it) is newer, so it goes in
+    // front, but only when it reads as a password.
+    let readable: Result<Zeroizing<String>, EncError> =
+        EncString::parse(&current).and_then(|e| e.decrypt_string(key.key()));
+    let current_is_extra = current != record.next && readable.is_ok_and(|t| !t.trim().is_empty());
+    if current_is_extra {
+        with_history_entries(&mut body, &[&current, &record.next], now);
+    } else {
+        with_history_entries(&mut body, &[&record.next], now);
+    }
     let mut gone = reserved.records.clone();
     gone.push(index);
     body["fields"] = without_fields(&body, &gone);

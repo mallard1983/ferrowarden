@@ -302,6 +302,12 @@ pub struct CredentialEntry {
     /// `None` when none is pending, or when the item is not in a state that
     /// can be finished (two pending fields, or one without a value).
     pub rotation_id: Option<String>,
+    /// A person replaced the pending value after the rotation started: the
+    /// record's [`rotation_id`](Self::rotation_id) names another value. The
+    /// agent listing then leaves the id out (a commit is refused anyway); an
+    /// operator can still abort with it, which keeps both values in the
+    /// password history.
+    pub next_replaced: bool,
     /// The collections the item is in (organisation items), as the sync lists
     /// them. A rotation is only ever done to an item in the managed one.
     pub collection_ids: Vec<String>,
@@ -326,6 +332,7 @@ impl CredentialEntry {
             approval_field_invalid: false,
             has_next: false,
             rotation_id: None,
+            next_replaced: false,
             collection_ids: Vec::new(),
         }
     }

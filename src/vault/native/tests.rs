@@ -188,6 +188,33 @@ struct Mock {
     /// Delete the item right after the next `GET` has returned it (it is gone
     /// by the time the write arrives).
     vanish_after_get: bool,
+    /// The server's clock as the `Date` header of `GET /api/ciphers/{id}`
+    /// says it (RFC 3339, to the second); the real clock's header when
+    /// `None`.
+    clock: Option<String>,
+    /// A person's edits, each applied right after one `GET` has returned the
+    /// item (so the next read sees it): the first is applied after the next
+    /// read, and so on.
+    edits_after_get: std::collections::VecDeque<PersonEdit>,
+}
+
+/// What a person does to the item right after a read: the notes become
+/// `notes`, the item gets `revision`, and the server's clock is then `clock`.
+struct PersonEdit {
+    notes: String,
+    revision: String,
+    clock: String,
+    /// The item is archived as well.
+    archived: bool,
+}
+
+/// A time as the `Date` header of a response writes it.
+fn http_date(rfc3339: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
 }
 
 /// What Vaultwarden 1.36.0 and 1.37.5 answer for a cipher that does not exist,
@@ -333,7 +360,22 @@ async fn get_cipher(
             if std::mem::take(&mut m.vanish_after_get) {
                 m.ciphers.retain(|x| x["id"] != id.as_str());
             }
-            Json(c).into_response()
+            let date = m.clock.as_deref().map(http_date);
+            if let Some(edit) = m.edits_after_get.pop_front() {
+                if let Some(i) = m.ciphers.iter().position(|x| x["id"] == id.as_str()) {
+                    m.ciphers[i]["notes"] = json!(edit.notes);
+                    m.ciphers[i]["revisionDate"] = json!(edit.revision);
+                    if edit.archived {
+                        m.ciphers[i]["archivedDate"] = json!(edit.revision);
+                    }
+                    m.clock = Some(edit.clock);
+                }
+            }
+            let mut response = Json(c).into_response();
+            if let Some(date) = date {
+                response.headers_mut().insert("date", date.parse().unwrap());
+            }
+            response
         }
         None if m.missing_is_404 => StatusCode::NOT_FOUND.into_response(),
         None => missing_cipher_response(),
@@ -369,7 +411,20 @@ async fn put_cipher(
         .and_then(Value::as_str)
         .unwrap_or("2026-11-26T10:00:00.000000Z")
         .to_string();
-    if stale || body["lastKnownRevisionDate"].as_str() != Some(current.as_str()) {
+    // Like Vaultwarden: a write is stale only when the item changed MORE than
+    // one second after the revision the write names.
+    let named = body["lastKnownRevisionDate"].as_str();
+    let is_stale = match (
+        named.and_then(|n| chrono::DateTime::parse_from_rfc3339(n).ok()),
+        chrono::DateTime::parse_from_rfc3339(&current).ok(),
+    ) {
+        (Some(named), Some(current)) => {
+            current.signed_duration_since(named) > chrono::Duration::seconds(1)
+                || named.signed_duration_since(current) > chrono::Duration::seconds(1)
+        }
+        _ => named != Some(current.as_str()),
+    };
+    if stale || is_stale {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"message": "The client copy of this cipher is out of date. Resync the client and try again."})),
@@ -1540,6 +1595,33 @@ async fn the_listing_carries_the_approval_flags_and_hides_the_field() {
     for name in ["guarded", "typo", "blank"] {
         let names: Vec<_> = entry(name).fields.iter().map(|f| f.name.clone()).collect();
         assert_eq!(names, ["api"], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn the_reserved_approval_field_is_not_a_field_to_read() {
+    let h = harness_with(approval_items).await;
+    h.vault.unlock(pw()).await.unwrap();
+    // The item carries the marker, and "api" still reads.
+    assert_eq!(
+        h.vault
+            .get_field("a1", "api", "guarded")
+            .await
+            .unwrap()
+            .as_str(),
+        "FV"
+    );
+    // Asking for the marker by name (any case, spaced) is "no such field".
+    for name in [
+        crate::vault::model::APPROVAL_FIELD,
+        "Ferrowarden_Approval",
+        " ferrowarden_approval ",
+    ] {
+        let e = h.vault.get_field("a1", name, "guarded").await.unwrap_err();
+        assert!(
+            matches!(&e, FerroError::CredentialNotFound(l) if l == "guarded"),
+            "{name:?}: {e}"
+        );
     }
 }
 

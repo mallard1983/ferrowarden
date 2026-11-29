@@ -38,7 +38,9 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
-use self::api::{Api, ApiError, RawCipher, RawCollection, RawOrganization, Session, SyncResponse};
+use self::api::{
+    Api, ApiError, CipherRead, RawCipher, RawCollection, RawOrganization, Session, SyncResponse,
+};
 use self::cipher::{KeyRing, Keys};
 use self::keys::{derive_user_key, load_rsa_key, unwrap_org_key, UnlockError};
 use super::model::{
@@ -152,6 +154,35 @@ pub struct NativeVault {
     /// The account email, once known (it never changes for an API key).
     email: StdMutex<Option<String>>,
     cause: StdMutex<&'static str>,
+    /// How long a rotation waits before it reads an item again when the
+    /// revision it read is too recent to write on ([`WRITE_SETTLE`]; short in
+    /// tests).
+    settle: Duration,
+}
+
+/// A rotation writes only when the server's clock is at least this far past
+/// the revision it read: Vaultwarden refuses a stale write only when the item
+/// changed more than one second after the revision the write names, plus a
+/// margin for the `Date` header's one-second resolution.
+const WRITE_SETTLE: Duration = Duration::from_secs(2);
+/// Most reads of one item (each after a pause) before a rotation gives up
+/// with a conflict, because the item keeps changing.
+const MAX_ROTATE_READS: usize = 3;
+
+/// Whether a write that names `revision` is safe now: the server's clock
+/// (the `Date` of the read, rounded down to the second) is at least
+/// [`WRITE_SETTLE`] past it, so an edit made from now on is later than the
+/// revision by more than that second and the server refuses a stale
+/// write. No usable date or clock answer is not safe.
+fn settled(revision: &str, server_time: Option<DateTime<Utc>>) -> bool {
+    let Some(now) = server_time else {
+        return false;
+    };
+    let Ok(revision) = DateTime::parse_from_rfc3339(revision) else {
+        return false;
+    };
+    now.signed_duration_since(revision.with_timezone(&Utc))
+        >= chrono::Duration::from_std(WRITE_SETTLE).unwrap_or(chrono::Duration::MAX)
 }
 
 impl NativeVault {
@@ -183,6 +214,11 @@ impl NativeVault {
             state: RwLock::new(State::Locked),
             email: StdMutex::new(None),
             cause: StdMutex::new("vault_locked"),
+            settle: if cfg!(test) {
+                Duration::from_millis(20)
+            } else {
+                WRITE_SETTLE
+            },
         })
     }
 
@@ -225,6 +261,67 @@ impl NativeVault {
         *self.session.lock().await = None;
     }
 
+    /// The new item of a rotation, built from `item` as just read (at
+    /// `revision`) under the keys of the current state, after every check
+    /// that the item is still the one that may be edited: the managed
+    /// collection is unchanged, and the item is in it and in its organisation.
+    async fn rotation_body(
+        &self,
+        item: &serde_json::Value,
+        revision: &str,
+        op: RotateOp<'_>,
+        label: &str,
+        (collection_id, organization_id): (&str, &str),
+    ) -> FerroResult<(serde_json::Value, Option<String>)> {
+        let guard = self.state.read().await;
+        let State::Unlocked(u) = &*guard else {
+            return Err(FerroError::VaultLocked);
+        };
+        // The managed collection must be the one it was a moment ago.
+        let collection = managed_usable(&u.managed)?;
+        if collection.id != collection_id || collection.organization_id != organization_id {
+            return Err(FerroError::CredentialNotManaged(label.to_string()));
+        }
+        let in_collection = item
+            .get("collectionIds")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|c| c.as_str() == Some(collection_id)));
+        if item
+            .get("organizationId")
+            .and_then(serde_json::Value::as_str)
+            != Some(organization_id)
+            || !in_collection
+        {
+            return Err(FerroError::CredentialNotManaged(label.to_string()));
+        }
+        let org_key =
+            u.ring
+                .org
+                .get(organization_id)
+                .ok_or(FerroError::ManagedCollectionUnavailable(
+                    ManagedProblem::NoOrganizationKey,
+                ))?;
+        let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let (mut body, started) = match op {
+            RotateOp::Start(next) => rotate::start(item, org_key, revision, next)
+                .map(|(body, rotation_id)| (body, Some(rotation_id))),
+            RotateOp::Commit(rotation_id) => {
+                rotate::commit(item, org_key, revision, &now, rotation_id).map(|body| (body, None))
+            }
+            RotateOp::Abort(rotation_id) => {
+                rotate::abort(item, org_key, revision, &now, rotation_id).map(|body| (body, None))
+            }
+        }
+        .map_err(|e| rotate_error(e, label))?;
+        // Vaultwarden 1.37 refuses a `PUT` without `encryptedFor`, which the
+        // answer to a `GET` does not have: the account's own id, as a create
+        // sends it.
+        if let Some(user) = &u.user_id {
+            body["encryptedFor"] = serde_json::json!(user);
+        }
+        Ok((body, started))
+    }
+
     /// Edit one item of the managed collection for a rotation: read it as it
     /// is now, work out the new item with [`rotate`], and write it back with
     /// the revision that was read. See [`rotate`] for what changes.
@@ -256,79 +353,64 @@ impl NativeVault {
             (collection.id.clone(), collection.organization_id.clone())
         };
 
-        // 2. The item as the server holds it now. The login (if one is due) is
-        // done first, and the same token is used for the write, so that no
-        // network call but the write itself lies between this read and the
-        // write (docs/native-vault.md, "The window that remains").
+        // 2 and 3. The item as the server holds it now, and the new item built
+        // from it. The login (if one is due) is done first, and the same token
+        // is used for the write, so that no network call but the write itself
+        // lies between the last read and the write (docs/native-vault.md, "The
+        // window that remains").
+        //
+        // The server refuses a stale write only when the item's `updated_at`
+        // is more than one second later than the `lastKnownRevisionDate` sent
+        // (Vaultwarden 1.35 and later), so an edit within one second of the
+        // revision R that was read would be overwritten without an error. The
+        // write is therefore made only once the server's clock is past R by a
+        // margin (any later edit then has an `updated_at` more than a second
+        // after R, and the server refuses our write): the `Date` of the read
+        // says so, or else, after a pause, a second read that finds the same
+        // revision. A changed revision starts over, with every check on the
+        // new copy; after `MAX_ROTATE_READS` reads the item is a conflict.
         let mut token = self.token(false).await.map_err(api_error)?;
-        let read = match self.api.get_cipher(&token, id).await {
-            Err(ApiError::Unauthorized) => {
-                token = self.token(true).await.map_err(api_error)?;
-                self.api.get_cipher(&token, id).await
-            }
-            other => other,
-        };
-        let item = read.map_err(|e| match e {
-            ApiError::NotFound => FerroError::VaultItemGone,
-            other => api_error(other),
-        })?;
-        let revision = item
-            .get("revisionDate")
-            .and_then(serde_json::Value::as_str)
-            .filter(|r| !r.is_empty())
-            .map(str::to_string)
-            .ok_or(FerroError::VaultWriteFailed)?;
-
-        // 3. The new item, under the keys of the current state.
-        let (body, started) = {
-            let guard = self.state.read().await;
-            let State::Unlocked(u) = &*guard else {
-                return Err(FerroError::VaultLocked);
+        let mut waited_for: Option<String> = None;
+        let mut reads = 0;
+        let (body, started) = loop {
+            let read = match self.api.get_cipher(&token, id).await {
+                Err(ApiError::Unauthorized) => {
+                    token = self.token(true).await.map_err(api_error)?;
+                    self.api.get_cipher(&token, id).await
+                }
+                other => other,
             };
-            // The managed collection must be the one it was a moment ago.
-            let collection = managed_usable(&u.managed)?;
-            if collection.id != collection_id || collection.organization_id != organization_id {
-                return Err(FerroError::CredentialNotManaged(label.to_string()));
-            }
-            let in_collection = item
-                .get("collectionIds")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|ids| {
-                    ids.iter()
-                        .any(|c| c.as_str() == Some(collection_id.as_str()))
-                });
-            if item
-                .get("organizationId")
+            let CipherRead { item, server_time } = read.map_err(|e| match e {
+                ApiError::NotFound => FerroError::VaultItemGone,
+                other => api_error(other),
+            })?;
+            reads += 1;
+            let revision = item
+                .get("revisionDate")
                 .and_then(serde_json::Value::as_str)
-                != Some(organization_id.as_str())
-                || !in_collection
-            {
-                return Err(FerroError::CredentialNotManaged(label.to_string()));
+                .filter(|r| !r.is_empty())
+                .map(str::to_string)
+                .ok_or(FerroError::VaultWriteFailed)?;
+            let (body, started) = self
+                .rotation_body(
+                    &item,
+                    &revision,
+                    op,
+                    label,
+                    (collection_id.as_str(), organization_id.as_str()),
+                )
+                .await?;
+            // The same revision as before the pause: the server's clock is
+            // now at least `WRITE_SETTLE` past the first read, which was at or
+            // after the revision.
+            if waited_for.as_deref() == Some(revision.as_str()) || settled(&revision, server_time) {
+                break (body, started);
             }
-            let org_key = u.ring.org.get(&organization_id).ok_or(
-                FerroError::ManagedCollectionUnavailable(ManagedProblem::NoOrganizationKey),
-            )?;
-            let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-            let (mut body, started) = match op {
-                RotateOp::Start(next) => rotate::start(&item, org_key, &revision, next)
-                    .map(|(body, rotation_id)| (body, Some(rotation_id))),
-                RotateOp::Commit(rotation_id) => {
-                    rotate::commit(&item, org_key, &revision, &now, rotation_id)
-                        .map(|body| (body, None))
-                }
-                RotateOp::Abort(rotation_id) => {
-                    rotate::abort(&item, org_key, &revision, &now, rotation_id)
-                        .map(|body| (body, None))
-                }
+            if reads >= MAX_ROTATE_READS {
+                return Err(FerroError::VaultConflict);
             }
-            .map_err(|e| rotate_error(e, label))?;
-            // Vaultwarden 1.37 refuses a `PUT` without `encryptedFor`, which
-            // the answer to a `GET` does not have: the account's own id, as
-            // a create sends it.
-            if let Some(user) = &u.user_id {
-                body["encryptedFor"] = serde_json::json!(user);
-            }
-            (body, started)
+            tokio::time::sleep(self.settle).await;
+            waited_for = Some(revision);
         };
 
         // 4. Write it with the token the read used. A 401 is the server
@@ -369,6 +451,7 @@ fn write_error(e: ApiError) -> FerroError {
 }
 
 /// What a rotation does to an item.
+#[derive(Clone, Copy)]
 enum RotateOp<'a> {
     /// Add the pending value (the plaintext, encrypted by [`rotate::start`]).
     Start(&'a str),
@@ -400,6 +483,11 @@ fn rotate_error(e: rotate::RotateError, label: &str) -> FerroError {
         E::DuplicatePending | E::CorruptPending => FerroError::VaultConflict,
         E::RotationMismatch => FerroError::RotationMismatch(label.to_string()),
         E::PasswordChanged => FerroError::VaultPasswordChanged,
+        // Archived or in the trash since the last sync: someone else's change.
+        E::Inactive => FerroError::VaultConflict,
+        E::BlankPassword => FerroError::InvalidRequest(
+            "the new password must not be empty or only whitespace".to_string(),
+        ),
         E::Crypto(e) => {
             tracing::warn!(reason = e.code(), "A vault item could not be edited");
             FerroError::VaultWriteFailed
@@ -782,6 +870,15 @@ impl Vault for NativeVault {
             .ciphers
             .get(id)
             .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        // Ferrowarden's own fields are never a custom field to read: the same
+        // answer as for a name the item does not have, before any value is
+        // decrypted (`CredentialEntry::field` does not list them either).
+        if super::model::is_approval_field_name(field)
+            || super::model::is_next_field_name(field)
+            || super::model::is_rotation_field_name(field)
+        {
+            return Err(FerroError::CredentialNotFound(label.to_string()));
+        }
         cipher::field_value(&u.ring.view(), c, field, label)
     }
 

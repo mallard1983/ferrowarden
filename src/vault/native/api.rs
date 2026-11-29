@@ -122,6 +122,15 @@ impl Session {
     }
 }
 
+/// An item as `GET /api/ciphers/{id}` returned it.
+pub struct CipherRead {
+    pub item: serde_json::Value,
+    /// The server's clock when it answered (`Date` header, one second
+    /// resolution, rounded down); `None` when the header was absent or not a
+    /// date.
+    pub server_time: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// What a successful login yields.
 pub struct Login {
     pub session: Session,
@@ -134,7 +143,8 @@ pub struct Login {
 #[derive(Deserialize)]
 pub struct SyncResponse {
     pub profile: Profile,
-    #[serde(default)]
+    /// Required: the server sends an array even when it is empty, so a
+    /// response without one is not a successful sync of an empty vault.
     pub ciphers: Vec<RawCipher>,
     /// The collections the account can see (those of its organisations).
     #[serde(default)]
@@ -510,9 +520,11 @@ impl Api {
     }
 
     /// `GET /api/ciphers/{id}`: the item as the server holds it now (every
-    /// member, ciphertext only). Used to edit an item without touching what
-    /// Ferrowarden does not own (the round-trip, `write::rotate`).
-    pub async fn get_cipher(&self, token: &str, id: &str) -> Result<serde_json::Value, ApiError> {
+    /// member, ciphertext only), with the server's own clock as the answer's
+    /// `Date` header said (to the second). Used to edit an item without
+    /// touching what Ferrowarden does not own (the round-trip,
+    /// `write::rotate`).
+    pub async fn get_cipher(&self, token: &str, id: &str) -> Result<CipherRead, ApiError> {
         if !valid_item_id(id) {
             return Err(ApiError::BadResponse);
         }
@@ -538,8 +550,17 @@ impl Api {
             });
         }
         Self::classify(status, false)?;
+        // A missing or unreadable `Date` is `None`: the caller then does not
+        // trust the clock.
+        let server_time = resp
+            .headers()
+            .get(header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| chrono::DateTime::parse_from_rfc2822(v).ok())
+            .map(|t| t.with_timezone(&chrono::Utc));
         let raw = Self::read_body(resp, MAX_ITEM_BODY).await?;
-        serde_json::from_slice(&raw).map_err(|_| ApiError::BadResponse)
+        let item = serde_json::from_slice(&raw).map_err(|_| ApiError::BadResponse)?;
+        Ok(CipherRead { item, server_time })
     }
 
     /// An error body, lower case, for a phrase search only (bounded; empty when

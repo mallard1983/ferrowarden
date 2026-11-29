@@ -82,6 +82,55 @@ fn otpauth_parameters_and_defaults() {
 }
 
 #[test]
+fn percent_decoding_really_decodes_an_escaped_seed_character() {
+    let s = b32(SEED1);
+    assert!(s.contains('G'));
+    let escaped = format!("otpauth://totp/x?secret={}", s.replacen('G', "%47", 1));
+    assert!(escaped.contains("%47"));
+    let plain = format!("otpauth://totp/x?secret={s}");
+    let got = code(&escaped, 59).unwrap();
+    assert!(got == code(&plain, 59).unwrap());
+    assert_eq!(got.as_str(), "287082");
+}
+
+#[test]
+fn incomplete_base32_groups_are_rejected() {
+    // "MY" is one byte; "MYA" has a symbol count of 3 (mod 8), which no
+    // encoding of whole bytes produces.
+    assert!(code("MY", 59).is_some());
+    assert!(code("MY======", 59).is_some());
+    for n in [1usize, 3, 6, 9, 11, 14] {
+        assert!(code(&"A".repeat(n), 59).is_none(), "{n} symbols");
+    }
+    for n in [2usize, 4, 5, 7, 8, 10] {
+        assert!(code(&"A".repeat(n), 59).is_some(), "{n} symbols");
+    }
+    // Separators are not counted.
+    assert!(code("MY A-", 59).is_none());
+}
+
+#[test]
+fn only_a_totp_uri_with_a_real_query_is_accepted() {
+    let s = b32(SEED1);
+    assert!(code(&format!("otpauth://hotp/x?secret={s}&counter=1"), 59).is_none());
+    assert!(code(&format!("otpauth://HOTP/x?secret={s}"), 59).is_none());
+    // The secret only in the fragment is not in the query.
+    assert!(code(&format!("otpauth://totp/x#?secret={s}"), 59).is_none());
+    assert!(code(&format!("otpauth://totp/x#frag?secret={s}"), 59).is_none());
+    // A query before a fragment, and the type in any letter case, still work.
+    assert!(code(&format!("otpauth://TOTP/x?secret={s}#frag"), 59).is_some());
+    assert!(code(&format!("otpauth://totp?secret={s}"), 59).is_some());
+}
+
+#[test]
+fn a_multibyte_character_at_the_prefix_boundary_does_not_panic() {
+    // Byte 10 falls inside the three-byte character.
+    let spec = "otpauth:/\u{20ac}secret=MY";
+    assert!(code(spec, 59).is_none());
+    assert!(code("\u{20ac}\u{20ac}\u{20ac}\u{20ac}", 59).is_none());
+}
+
+#[test]
 fn invalid_specifications_yield_none() {
     let s = b32(SEED1);
     for bad in [
