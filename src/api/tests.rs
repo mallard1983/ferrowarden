@@ -2893,3 +2893,45 @@ async fn patch_with_a_base_is_refused_when_the_policy_changed_and_without_one_st
     let (s, _) = admin(&app, "PATCH", &path, Some(r#"{"methods":["DELETE"]}"#)).await;
     assert_eq!(s, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn startup_event_reports_the_vault_ca_bundle() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let (_app, state) = app_with_state("");
+    let details = |config: &Config, now| {
+        let e = serde_json::to_value(crate::startup_event_at(config, 0, 0, now)).unwrap();
+        e["ferrowarden"]["details"].clone()
+    };
+    let now = std::time::SystemTime::now();
+
+    // No vault.ca_file: no certificates, nothing due, no end date.
+    let d = details(&state.config, now);
+    assert_eq!(d["vault_ca_certs"], 0);
+    assert_eq!(d["vault_ca_renewal_due"], false);
+    assert!(d.get("vault_ca_not_after").is_none());
+
+    // The fixture CA (made 2026-11-26, ten years) in a bundle of two.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pki/testdata/ca.crt");
+    let pem = std::fs::read_to_string(fixture).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bundle.pem");
+    std::fs::write(&file, format!("{pem}{pem}")).unwrap();
+    let mut config = state.config.clone();
+    config.vault.ca_file = file.display().to_string();
+
+    let d = details(&config, now);
+    assert_eq!(d["vault_ca_certs"], 2);
+    assert_eq!(d["vault_ca_renewal_due"], false);
+    let not_after = d["vault_ca_not_after"].as_str().unwrap();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(not_after).is_ok(),
+        "RFC 3339: {not_after}"
+    );
+    assert!(not_after.starts_with("2036-11-"), "{not_after}");
+
+    // Within a year of its end: due. (2036-06-01)
+    let later = UNIX_EPOCH + Duration::from_secs(2_085_000_000);
+    let d = details(&config, later);
+    assert_eq!(d["vault_ca_renewal_due"], true);
+    assert_eq!(d["vault_ca_certs"], 2);
+}

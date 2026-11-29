@@ -41,7 +41,23 @@ fn startup_event(
     agent_key_count: usize,
     keys_without_policy: usize,
 ) -> SecurityEvent {
-    SecurityEvent::new(Action::Startup)
+    startup_event_at(
+        config,
+        agent_key_count,
+        keys_without_policy,
+        std::time::SystemTime::now(),
+    )
+}
+
+/// [`startup_event`] with the clock given (the CA renewal check reads it).
+fn startup_event_at(
+    config: &Config,
+    agent_key_count: usize,
+    keys_without_policy: usize,
+    now: std::time::SystemTime,
+) -> SecurityEvent {
+    let ca = pki::ca_file_status(&config.vault.ca_file, now);
+    let mut event = SecurityEvent::new(Action::Startup)
         .detail("version", env!("CARGO_PKG_VERSION"))
         .detail("tls_enabled", config.tls_enabled)
         .detail("vault_backend", config.vault.backend.as_str())
@@ -112,6 +128,18 @@ fn startup_event(
             "metrics_credential_labels",
             config.metrics.enabled() && config.metrics.credential_labels,
         )
+        .detail("vault_ca_certs", ca.as_ref().map_or(0, |c| c.certs))
+        .detail(
+            "vault_ca_renewal_due",
+            ca.as_ref().is_some_and(|c| c.renewal_due),
+        );
+    if let Some(not_after) = ca
+        .as_ref()
+        .and_then(pki::CaBundleStatus::latest_not_after_rfc3339)
+    {
+        event = event.detail("vault_ca_not_after", not_after);
+    }
+    event
 }
 
 /// What the command line asks for. Ferrowarden takes no options: configuration
@@ -284,6 +312,14 @@ async fn main() -> anyhow::Result<()> {
             "agent keys without a policy are deny-all: they can neither list nor use credentials. \
              Set a policy with PATCH /v1/admin/keys/{{id}} and a body of \
              {{\"credentials\": [...], \"methods\": [...]}} (use [\"*\"] to allow everything)."
+        );
+    }
+
+    let ca_status = pki::ca_file_status(&config.vault.ca_file, std::time::SystemTime::now());
+    pki::record_startup_ca_status(ca_status.clone());
+    if ca_status.is_some_and(|c| c.renewal_due) {
+        tracing::warn!(
+            "the newest CA in vault.ca_file ends within a year and has not been renewed. If it is the generated CA, check that the internal-certs service runs; if it is your own, renew it and update the configured bundle (docs/tls.md)"
         );
     }
 

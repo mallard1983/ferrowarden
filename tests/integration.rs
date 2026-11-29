@@ -9728,6 +9728,12 @@ async fn test_cards_are_off_by_default() {
         .find(|e| e["event"]["action"] == "startup");
     if let Some(startup) = startup {
         assert_eq!(startup["ferrowarden"]["details"]["cards_enabled"], false);
+        // A fresh stack has one CA, nowhere near its renewal window.
+        assert_eq!(startup["ferrowarden"]["details"]["vault_ca_certs"], 1);
+        assert_eq!(
+            startup["ferrowarden"]["details"]["vault_ca_renewal_due"],
+            false
+        );
     }
 }
 

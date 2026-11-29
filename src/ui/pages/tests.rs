@@ -40,6 +40,7 @@ fn interpolated_values_are_escaped() {
             overdue: 2,
             pending: 0,
         },
+        ca_renewal_due: Some("<b>2030-01-01</b>".to_string()),
         managed: ManagedView {
             configured: true,
             usable: false,
@@ -75,6 +76,7 @@ fn interpolated_values_are_escaped() {
     assert!(!page.contains("<b>a@b.test"));
     assert!(page.contains("&#60;b&#62;a@b.test") || page.contains("&lt;b&gt;a@b.test"));
     assert!(!page.contains("<i>h</i>") && !page.contains("<u>x</u>"));
+    assert!(page.contains("Internal CA") && !page.contains("<b>2030-01-01</b>"));
 }
 
 #[test]

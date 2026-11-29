@@ -11,14 +11,31 @@
 //!
 //! - in `PKI_DIR`: `ca.crt`, `ca.key`, `vaultwarden.crt`, `vaultwarden.key`
 //!   and `vaultwarden.sans` (the SAN list the certificate was issued for);
-//! - in `CA_PUBLIC_DIR`: a copy of `ca.crt` and nothing else, so Ferrowarden can
-//!   trust Vaultwarden without ever seeing the CA private key.
+//! - in `CA_PUBLIC_DIR`: `ca.crt`, a PEM bundle of certificates and nothing
+//!   else, so Ferrowarden can trust Vaultwarden without ever seeing a CA
+//!   private key.
 //!
 //! The CA (ECDSA P-256, 10 years) is created once and reused, **including a CA
 //! an older release made with openssl**: existing installs keep their CA.
+//!
+//! The CA is renewed in two phases, with an overlap (docs/tls.md):
+//!
+//! 1. **Prepare**, when the CA has a year or less left: a next CA is created
+//!    (`ca-next.crt`, `ca-next.key`) and published beside the current one, so
+//!    everything that trusts the published bundle trusts both before anything
+//!    changes.
+//! 2. **Switch**, when the CA has 90 days or less left: the next CA becomes
+//!    `ca.crt`/`ca.key`, the old certificate is kept as `ca-previous.crt` (its
+//!    key is deleted) so leaves signed before the switch still verify, and the
+//!    Vaultwarden certificate is issued again under the new CA.
+//!
+//! A CA that has already expired is replaced in one run (nothing trusts an
+//! expired CA anyway). A certificate is never signed under an expired CA, and
+//! a leaf never outlives the CA that signed it.
 //! The server certificate (ECDSA P-256, 825 days) is issued again when it is
 //! missing, when it is not valid now or would not verify against the CA 30 days
-//! from now (not yet valid, expiring, expired, or signed by another CA), when
+//! from now (not yet valid, expiring, expired, or signed by another CA; a leaf
+//! whose CA ends sooner is judged at its CA's end), when
 //! its key file is not the certificate's key, or when the requested names
 //! changed. A CA with only one of its two files, or whose key is not the
 //! certificate's key, is an error with recovery instructions: it is never
@@ -60,10 +77,22 @@ const SERVER_VALIDITY: Duration = Duration::from_secs(825 * 24 * 60 * 60);
 /// A certificate that would not verify this far ahead is issued again.
 const RENEW_WITHIN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-const CA_CN: &str = "ferrowarden-internal-ca";
+/// A next CA is created when the current one has this much time left or less.
+pub(crate) const CA_RENEW_WITHIN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// The next CA replaces the current one when it has this much time left or less.
+const CA_SWITCH_WITHIN: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+/// A CA made by this code is named `ferrowarden-internal-ca-YYYY` (its
+/// creation year), so two CAs in one bundle never share a subject (path
+/// builders and OpenSSL confuse certificates with one name). Older releases
+/// used the name without the year; such a CA is still loaded and used.
+const CA_CN_PREFIX: &str = "ferrowarden-internal-ca";
 
 const CA_CRT: &str = "ca.crt";
 const CA_KEY: &str = "ca.key";
+const CA_NEXT_CRT: &str = "ca-next.crt";
+const CA_NEXT_KEY: &str = "ca-next.key";
+const CA_PREVIOUS_CRT: &str = "ca-previous.crt";
 const SERVER_CRT: &str = "vaultwarden.crt";
 const SERVER_KEY: &str = "vaultwarden.key";
 const SERVER_SANS: &str = "vaultwarden.sans";
@@ -227,52 +256,93 @@ pub fn run_from_env() -> i32 {
     }
 }
 
+/// The files in `PKI_DIR`.
+struct Paths {
+    ca_crt: PathBuf,
+    ca_key: PathBuf,
+    next_crt: PathBuf,
+    next_key: PathBuf,
+    previous_crt: PathBuf,
+    server_crt: PathBuf,
+    server_key: PathBuf,
+    sans: PathBuf,
+}
+
+impl Paths {
+    fn new(pki: &Path) -> Self {
+        Self {
+            ca_crt: pki.join(CA_CRT),
+            ca_key: pki.join(CA_KEY),
+            next_crt: pki.join(CA_NEXT_CRT),
+            next_key: pki.join(CA_NEXT_KEY),
+            previous_crt: pki.join(CA_PREVIOUS_CRT),
+            server_crt: pki.join(SERVER_CRT),
+            server_key: pki.join(SERVER_KEY),
+            sans: pki.join(SERVER_SANS),
+        }
+    }
+}
+
+// Test hook: a run stops (as if the process died) after this many more
+// checkpoints. Always `None` outside tests, and `checkpoint` is empty there.
+#[cfg(test)]
+thread_local! {
+    static STOP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Called after each write or removal of the CA switch and of the certificate
+/// issue, so a test can end a run between any two of them.
+fn checkpoint() -> Result<()> {
+    #[cfg(test)]
+    STOP_AFTER.with(|stop| match stop.get() {
+        Some(0) => Err(anyhow!("simulated crash")),
+        Some(n) => {
+            stop.set(Some(n - 1));
+            Ok(())
+        }
+        None => Ok(()),
+    })?;
+    Ok(())
+}
+
 /// Create or renew the CA and the Vaultwarden certificate, and publish the CA
-/// certificate. Progress lines go to `log`; key material never does.
+/// certificates. Progress lines go to `log`; key material never does.
 pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<()> {
     let sans = config.san_string();
     let pki = &config.pki_dir;
     fs::create_dir_all(pki).with_context(|| format!("creating {}", pki.display()))?;
+    let paths = Paths::new(pki);
+    let now_s = unix_secs(now)?;
 
-    let ca_crt_path = pki.join(CA_CRT);
-    let ca_key_path = pki.join(CA_KEY);
-    let server_crt_path = pki.join(SERVER_CRT);
-    let server_key_path = pki.join(SERVER_KEY);
-    let sans_path = pki.join(SERVER_SANS);
+    // A switch that was cut short is finished before anything else looks at
+    // the files (see `switch_ca` for the order and why it is safe).
+    finish_interrupted_switch(&paths, log)?;
 
     // The CA: reuse what is there (even an openssl-made one), else create it.
     // Exactly one of the two files is a broken pair a person may need: stop
     // and say how to recover instead of making a new CA beside the old file.
-    let mut force_issue = false;
-    let crt_present = ca_crt_path
+    let mut new_ca = false;
+    let crt_present = paths
+        .ca_crt
         .try_exists()
-        .with_context(|| format!("checking {}", ca_crt_path.display()))?;
-    let key_present = ca_key_path
+        .with_context(|| format!("checking {}", paths.ca_crt.display()))?;
+    let key_present = paths
+        .ca_key
         .try_exists()
-        .with_context(|| format!("checking {}", ca_key_path.display()))?;
+        .with_context(|| format!("checking {}", paths.ca_key.display()))?;
     match (crt_present, key_present) {
         (false, false) => {
             say(log, "[certs] Creating internal CA")?;
-            let (cert_pem, key_pem) = create_ca(now)?;
-            // The pair is one unit: if either write fails (even after its
-            // rename, when the directory is synced), both new files are
-            // removed again, so a failure leaves no half pair. Neither existed
-            // before, so nothing a person may need is removed.
-            let written = write_atomic(&ca_key_path, key_pem.as_bytes(), true)
-                .and_then(|()| write_atomic(&ca_crt_path, cert_pem.as_bytes(), false));
-            if let Err(e) = written {
-                let _ = fs::remove_file(&ca_crt_path);
-                let _ = fs::remove_file(&ca_key_path);
-                return Err(e);
-            }
-            force_issue = true;
+            let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
+            write_ca_pair(&paths.ca_key, &paths.ca_crt, &cert_pem, &key_pem)?;
+            new_ca = true;
         }
         (true, true) => say(log, "[certs] Internal CA exists")?,
         (true, false) | (false, true) => {
             let (present, missing) = if crt_present {
-                (&ca_crt_path, &ca_key_path)
+                (&paths.ca_crt, &paths.ca_key)
             } else {
-                (&ca_key_path, &ca_crt_path)
+                (&paths.ca_key, &paths.ca_crt)
             };
             bail!(
                 "{} exists but {} is missing, so the CA is incomplete and nothing was changed. Restore {} from a backup; or, to start over with a new CA (every certificate the old one signed stops being trusted), remove {} too and run again",
@@ -284,24 +354,104 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
         }
     }
 
-    let ca = load_ca(&ca_crt_path, &ca_key_path)?;
+    let mut ca = load_ca(&paths.ca_crt, &paths.ca_key)?;
+    discard_interrupted_prepare(&paths, log)?;
+    let mut next = load_next_ca(&paths, now_s)?;
 
-    let reason = if force_issue {
+    // Phase 1, prepare: the CA ends within a year and no next CA exists.
+    let remaining = ca.parts.not_after - now_s;
+    let expired = remaining <= 0;
+    let mut next_created_now = false;
+    if next.is_none() && remaining <= secs_i64(CA_RENEW_WITHIN) {
+        let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
+        write_ca_pair(&paths.next_key, &paths.next_crt, &cert_pem, &key_pem)?;
+        let created = load_ca_with(&paths.next_crt, &paths.next_key, NEXT_CA_RESTART)?;
+        if expired {
+            say(
+                log,
+                &format!(
+                    "[certs] WARNING: the internal CA {} expired on {}. Created a new CA ({}) and switching to it now. Every client that imported the old ca.crt (a browser, an operating system trust store, another service) must import the new ca.crt: nothing trusts an expired CA anyway",
+                    ca_name(&ca.parts),
+                    date(ca.parts.not_after),
+                    ca_name(&created.parts)
+                ),
+            )?;
+        } else {
+            say(
+                log,
+                &format!(
+                    "[certs] The internal CA {} expires on {} ({} days left). Created the next CA ({}) and added it to the published ca.crt bundle. Anyone who imported ca.crt (a browser, an operating system trust store, another service) must import the published bundle now; the switch to the new CA happens when the current one has {} days left",
+                    ca_name(&ca.parts),
+                    date(ca.parts.not_after),
+                    remaining / 86_400,
+                    ca_name(&created.parts),
+                    CA_SWITCH_WITHIN.as_secs() / 86_400
+                ),
+            )?;
+        }
+        next = Some(created);
+        next_created_now = true;
+    }
+
+    // Phase 2, switch: the CA ends within 90 days (or has ended) and a next CA
+    // exists. A next CA made in this very run is switched to at once only if
+    // the current CA has already expired; otherwise clients get one run (the
+    // next start) to pick up the bundle first.
+    let mut renewed = false;
+    let switch_due = remaining <= secs_i64(CA_SWITCH_WITHIN) && (expired || !next_created_now);
+    if switch_due {
+        if let Some(n) = next.take() {
+            if n.parts.not_before > now_s {
+                // A CA that is not valid yet cannot sign anything now.
+                say(
+                    log,
+                    &format!(
+                        "[certs] Not switching yet: the next CA {} is not valid until {} (is the system clock behind?). It stays in the published bundle",
+                        ca_name(&n.parts),
+                        date(n.parts.not_before)
+                    ),
+                )?;
+                next = Some(n);
+            } else if !expired && !is_published(&config.ca_public_dir, &n.der) {
+                // Nobody can trust a CA they were never offered: publish the
+                // bundle (at the end of this run) and switch on a later run.
+                say(
+                    log,
+                    &format!(
+                        "[certs] Not switching yet: the next CA {} was not in the published ca.crt. Publishing the bundle now; the switch happens on a later run, so clients can take the bundle first",
+                        ca_name(&n.parts)
+                    ),
+                )?;
+                next = Some(n);
+            } else {
+                switch_ca(&paths, &ca, &n, now_s, log)?;
+                ca = load_ca(&paths.ca_crt, &paths.ca_key)?;
+                renewed = true;
+            }
+        }
+    }
+
+    // The previous CA is kept only while it can still verify something.
+    let previous = load_previous_ca(&paths, now_s, log)?;
+
+    let reason = if new_ca {
         Some("the CA is new".to_string())
+    } else if renewed {
+        Some("the CA was renewed".to_string())
     } else {
         server_cert_problem(
             config,
             &ca,
             now,
-            &server_crt_path,
-            &server_key_path,
-            &sans_path,
+            &paths.server_crt,
+            &paths.server_key,
+            &paths.sans,
         )
     };
 
     match reason {
         Some(reason) => {
-            if !force_issue {
+            if !new_ca && !renewed {
                 say(log, &format!("[certs] {reason}"))?;
             }
             say(
@@ -312,30 +462,46 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
             // `vaultwarden.sans` is the commit marker: remove it first and write
             // it last, so a run that dies half-way is redone by the next one
             // instead of leaving a certificate and key that do not match.
-            match fs::remove_file(&sans_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(e).with_context(|| format!("removing {}", sans_path.display()))
-                }
-            }
-            write_atomic(&server_key_path, key_pem.as_bytes(), true)?;
-            write_atomic(&server_crt_path, cert_pem.as_bytes(), false)?;
-            write_atomic(&sans_path, sans.as_bytes(), false)?;
+            remove_if_exists(&paths.sans)?;
+            checkpoint()?;
+            write_atomic(&paths.server_key, key_pem.as_bytes(), true)?;
+            checkpoint()?;
+            write_atomic(&paths.server_crt, cert_pem.as_bytes(), false)?;
+            checkpoint()?;
+            write_atomic(&paths.sans, sans.as_bytes(), false)?;
+            checkpoint()?;
         }
         None => say(log, "[certs] Vaultwarden certificate is valid")?,
     }
 
-    // The CA certificate is public; other containers run as non-root users.
+    // The CA certificates are public; other containers run as non-root users.
     // Private keys stay owner-only. Re-applied on every run, as the script did.
-    set_modes(&[&ca_crt_path, &server_crt_path, &sans_path], false)?;
-    set_modes(&[&ca_key_path, &server_key_path], true)?;
+    set_modes(
+        &[
+            &paths.ca_crt,
+            &paths.next_crt,
+            &paths.previous_crt,
+            &paths.server_crt,
+            &paths.sans,
+        ],
+        false,
+    )?;
+    set_modes(&[&paths.ca_key, &paths.next_key, &paths.server_key], true)?;
 
-    publish_ca(&config.ca_public_dir, &ca_crt_path)?;
+    // The bundle: the current CA, then the next, then the previous one.
+    let mut bundle = vec![ca.der.clone()];
+    bundle.extend(next.as_ref().map(|n| n.der.clone()));
+    if let Some(previous) = previous {
+        if !bundle.contains(&previous) {
+            bundle.push(previous);
+        }
+    }
+    publish_ca(&config.ca_public_dir, &bundle)?;
     say(
         log,
         &format!(
-            "[certs] CA certificate published to {}",
+            "[certs] CA certificate{} published to {}",
+            if bundle.len() > 1 { "s" } else { "" },
             config.ca_public_dir.join(CA_CRT).display()
         ),
     )?;
@@ -345,6 +511,242 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
 
 fn say(log: &mut dyn Write, line: &str) -> Result<()> {
     writeln!(log, "{line}").context("writing the log")
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+/// Write a CA key and certificate as one unit: key first, then certificate.
+/// If either write fails (even after its rename, when the directory is
+/// synced), both new files are removed again, so a failure leaves no half
+/// pair. The caller has checked that neither existed, so nothing a person may
+/// need is removed.
+fn write_ca_pair(key_path: &Path, crt_path: &Path, cert_pem: &str, key_pem: &str) -> Result<()> {
+    let written = write_atomic(key_path, key_pem.as_bytes(), true)
+        .and_then(|()| write_atomic(crt_path, cert_pem.as_bytes(), false));
+    if let Err(e) = written {
+        let _ = fs::remove_file(crt_path);
+        let _ = fs::remove_file(key_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+// ── Renewing the CA ──────────────────────────────────────────────────────────
+
+const NEXT_CA_RESTART: &str = "to make a new next CA, remove ca-next.crt and ca-next.key and run again (the current CA keeps working and nothing that trusts it breaks)";
+
+/// A preparation that stopped between its two writes leaves `ca-next.key`
+/// without `ca-next.crt` (the key is written first). Nothing else does: the
+/// switch removes `ca-next.key` before `ca-next.crt`. That key never signed
+/// anything and its certificate was never published, so it is removed and the
+/// preparation is done again.
+fn discard_interrupted_prepare(paths: &Paths, log: &mut dyn Write) -> Result<()> {
+    let key_present = paths
+        .next_key
+        .try_exists()
+        .with_context(|| format!("checking {}", paths.next_key.display()))?;
+    let crt_present = paths
+        .next_crt
+        .try_exists()
+        .with_context(|| format!("checking {}", paths.next_crt.display()))?;
+    if key_present && !crt_present {
+        remove_if_exists(&paths.next_key)?;
+        say(
+            log,
+            "[certs] Removed ca-next.key left without its certificate by an interrupted preparation; the next CA is made again",
+        )?;
+    }
+    Ok(())
+}
+
+/// The next CA, if there is one. One file of the pair missing, a key that is
+/// not the certificate's key, or a next CA that has expired is an error that
+/// says how to recover: it is never replaced silently.
+fn load_next_ca(paths: &Paths, now_s: i64) -> Result<Option<Ca>> {
+    let crt_present = paths
+        .next_crt
+        .try_exists()
+        .with_context(|| format!("checking {}", paths.next_crt.display()))?;
+    let key_present = paths
+        .next_key
+        .try_exists()
+        .with_context(|| format!("checking {}", paths.next_key.display()))?;
+    match (crt_present, key_present) {
+        (false, false) => Ok(None),
+        (true, true) => {
+            let next = load_ca_with(&paths.next_crt, &paths.next_key, NEXT_CA_RESTART)?;
+            if next.parts.not_after <= now_s {
+                bail!(
+                    "the next CA {} expired on {}, so it cannot replace the current CA and nothing was changed; {}",
+                    ca_name(&next.parts),
+                    date(next.parts.not_after),
+                    NEXT_CA_RESTART
+                );
+            }
+            Ok(Some(next))
+        }
+        (true, false) | (false, true) => {
+            let (present, missing) = if crt_present {
+                (&paths.next_crt, &paths.next_key)
+            } else {
+                (&paths.next_key, &paths.next_crt)
+            };
+            bail!(
+                "{} exists but {} is missing, so the next CA is incomplete and nothing was changed; {}",
+                present.display(),
+                missing.display(),
+                NEXT_CA_RESTART
+            );
+        }
+    }
+}
+
+/// The names of the CAs a new CA will share a bundle with: the current one (if
+/// it exists) and the previous one (if there is one). Unreadable files are
+/// skipped here; the checks that need them report them.
+fn bundle_ca_names(paths: &Paths) -> Vec<String> {
+    // The next CA too: a CA made by hand while a next one exists must not
+    // take its name.
+    [&paths.ca_crt, &paths.next_crt, &paths.previous_crt]
+        .iter()
+        .filter_map(|p| fs::read(p).ok())
+        .filter_map(|pem| pem_to_der(&pem, "certificate").ok())
+        .filter_map(|der| der::parse_cert(&der).ok())
+        .map(|parts| ca_name(&parts))
+        .collect()
+}
+
+/// Whether the published `ca.crt` already holds `cert`.
+fn is_published(public_dir: &Path, cert: &CertificateDer<'_>) -> bool {
+    fs::read(public_dir.join(CA_CRT)).is_ok_and(|pem| {
+        CertificateDer::pem_slice_iter(&pem)
+            .filter_map(std::result::Result::ok)
+            .any(|c| c.as_ref() == cert.as_ref())
+    })
+}
+
+/// The previous CA's certificate while it has not expired; removed once it has.
+fn load_previous_ca(
+    paths: &Paths,
+    now_s: i64,
+    log: &mut dyn Write,
+) -> Result<Option<CertificateDer<'static>>> {
+    if !paths
+        .previous_crt
+        .try_exists()
+        .with_context(|| format!("checking {}", paths.previous_crt.display()))?
+    {
+        return Ok(None);
+    }
+    let name = paths.previous_crt.display().to_string();
+    let pem = fs::read(&paths.previous_crt).with_context(|| format!("reading {name}"))?;
+    let der = pem_to_der(&pem, &name).map_err(|e| {
+        anyhow!("{e}; it only keeps older certificates verifying, so remove it and run again")
+    })?;
+    let parts = der::parse_cert(&der).map_err(|e| anyhow!("{name}: {e}"))?;
+    if parts.not_after <= now_s {
+        remove_if_exists(&paths.previous_crt)?;
+        say(
+            log,
+            &format!(
+                "[certs] The previous CA {} expired on {} and was removed from the bundle",
+                ca_name(&parts),
+                date(parts.not_after)
+            ),
+        )?;
+        return Ok(None);
+    }
+    Ok(Some(der))
+}
+
+/// Make the next CA the current one.
+///
+/// The steps, each atomic, in the order that never loses a key that is still
+/// needed and that any run can pick up where a dead one stopped:
+///
+/// 1. `ca-previous.crt` = the old certificate. (The old key is still there.)
+/// 2. `ca.key` = the next key. This is the commit point: the old key is not
+///    needed from here (nothing is signed under the old CA again) and the next
+///    key now lives in two files. `ca.crt` and `ca.key` disagree until step 3.
+/// 3. `ca.crt` = the next certificate.
+/// 4. `ca-next.key` removed, then `ca-next.crt` removed. The key goes first
+///    so that a run that dies between the two leaves `ca-next.crt` equal to
+///    `ca.crt`, which is a finished switch, never a lone key.
+///
+/// After step 2 the next run sees `ca.key` matching `ca-next.crt` and
+/// completes steps 3 and 4 (`finish_interrupted_switch`); before step 2 the
+/// files are exactly those of a CA that has not switched yet. The Vaultwarden
+/// certificate is issued again afterwards; until it is, it fails to verify
+/// against the new CA, so the next run does that too (`vaultwarden.sans` is its
+/// own commit marker).
+fn switch_ca(paths: &Paths, ca: &Ca, next: &Ca, now_s: i64, log: &mut dyn Write) -> Result<()> {
+    say(
+        log,
+        &format!(
+            "[certs] Switching to the next CA {}. The previous CA {} {}; its certificate stays in the published bundle until then, so certificates it signed keep verifying for clients that trust the bundle",
+            ca_name(&next.parts),
+            ca_name(&ca.parts),
+            if ca.parts.not_after <= now_s {
+                format!("expired on {}", date(ca.parts.not_after))
+            } else {
+                format!("expires on {}", date(ca.parts.not_after))
+            }
+        ),
+    )?;
+    let next_key = zeroize::Zeroizing::new(
+        fs::read(&paths.next_key)
+            .with_context(|| format!("reading {}", paths.next_key.display()))?,
+    );
+    write_atomic(&paths.previous_crt, der_to_pem(&ca.der).as_bytes(), false)?;
+    checkpoint()?;
+    write_atomic(&paths.ca_key, &next_key, true)?;
+    checkpoint()?;
+    finish_switch(paths, &next.der)
+}
+
+/// Steps 3 and 4 of [`switch_ca`].
+fn finish_switch(paths: &Paths, next_der: &CertificateDer<'_>) -> Result<()> {
+    write_atomic(&paths.ca_crt, der_to_pem(next_der).as_bytes(), false)?;
+    checkpoint()?;
+    remove_if_exists(&paths.next_key)?;
+    checkpoint()?;
+    remove_if_exists(&paths.next_crt)?;
+    checkpoint()
+}
+
+/// A run that died during the switch left `ca.key` equal to the next CA's key
+/// (step 2 done): finish steps 3 and 4. Anything else is left to the normal
+/// checks, which report a broken pair.
+fn finish_interrupted_switch(paths: &Paths, log: &mut dyn Write) -> Result<()> {
+    let Ok(next_pem) = fs::read(&paths.next_crt) else {
+        return Ok(());
+    };
+    let Ok(key_pem) = fs::read_to_string(&paths.ca_key) else {
+        return Ok(());
+    };
+    let Ok(ca_key) = KeyPair::from_pem(&key_pem) else {
+        return Ok(());
+    };
+    let Ok(next_der) = pem_to_der(&next_pem, CA_NEXT_CRT) else {
+        return Ok(());
+    };
+    let Ok(next) = der::parse_cert(&next_der) else {
+        return Ok(());
+    };
+    if ca_key.public_key_raw() != next.public_key.as_slice() {
+        return Ok(());
+    }
+    say(
+        log,
+        "[certs] Finishing an interrupted switch to the next CA",
+    )?;
+    finish_switch(paths, &next_der)
 }
 
 // ── The CA ───────────────────────────────────────────────────────────────────
@@ -365,6 +767,50 @@ fn offset_time(t: SystemTime) -> Result<OffsetDateTime> {
         .context("the system clock is out of range")
 }
 
+/// Whole seconds since the Unix epoch.
+fn unix_secs(t: SystemTime) -> Result<i64> {
+    let secs = t
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| anyhow!("the system clock is before 1970"))?
+        .as_secs();
+    Ok(i64::try_from(secs)?)
+}
+
+fn secs_i64(d: Duration) -> i64 {
+    i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// A date for a message: `2036-01-31`.
+fn date(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0).map_or_else(
+        || "an unknown date".to_string(),
+        |d| d.format("%Y-%m-%d").to_string(),
+    )
+}
+
+/// The CA's common name, for messages.
+fn ca_name(parts: &CertParts) -> String {
+    parts
+        .subject
+        .iter()
+        .find(|e| e.oid == [2, 5, 4, 3])
+        .map_or_else(|| "(unnamed)".to_string(), |e| e.value.clone())
+}
+
+/// A certificate as PEM: the header, the DER in base64 lines of 64
+/// characters, the footer. Nothing else.
+fn der_to_pem(der: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(&String::from_utf8_lossy(line));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
 fn unix_time(t: SystemTime) -> Result<UnixTime> {
     Ok(UnixTime::since_unix_epoch(
         t.duration_since(UNIX_EPOCH)
@@ -382,11 +828,34 @@ fn random_serial() -> Result<SerialNumber> {
 }
 
 /// Create the CA: returns the certificate PEM and the key PEM (PKCS#8).
+#[cfg(test)]
 fn create_ca(now: SystemTime) -> Result<(String, String)> {
+    create_ca_avoiding(now, &[])
+}
+
+/// The name for a new CA: `ferrowarden-internal-ca-YYYY`, with `-2`, `-3`, ...
+/// appended until it differs from every name in `taken` (the CAs that will
+/// share its bundle: two certificates with one subject confuse path builders).
+fn unique_ca_name(year: i32, taken: &[String]) -> String {
+    let base = format!("{CA_CN_PREFIX}-{year}");
+    let mut name = base.clone();
+    let mut n = 2;
+    while taken.contains(&name) {
+        name = format!("{base}-{n}");
+        n += 1;
+    }
+    name
+}
+
+/// [`create_ca`] with a name that differs from every name in `taken`.
+fn create_ca_avoiding(now: SystemTime, taken: &[String]) -> Result<(String, String)> {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generating the CA key")?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, CA_CN);
+    dn.push(
+        DnType::CommonName,
+        unique_ca_name(offset_time(now)?.year(), taken),
+    );
     params.distinguished_name = dn;
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -396,7 +865,8 @@ fn create_ca(now: SystemTime) -> Result<(String, String)> {
     let cert = params
         .self_signed(&key)
         .context("signing the CA certificate")?;
-    Ok((cert.pem(), key.serialize_pem()))
+    // PEM with LF line ends, like every other CA certificate this code writes.
+    Ok((der_to_pem(cert.der()), key.serialize_pem()))
 }
 
 fn pem_to_der(pem: &[u8], what: &str) -> Result<CertificateDer<'static>> {
@@ -404,6 +874,16 @@ fn pem_to_der(pem: &[u8], what: &str) -> Result<CertificateDer<'static>> {
 }
 
 fn load_ca(crt_path: &Path, key_path: &Path) -> Result<Ca> {
+    load_ca_with(
+        crt_path,
+        key_path,
+        "to start over, remove ca.crt and ca.key (every certificate they signed stops being trusted)",
+    )
+}
+
+/// Load a CA pair. `restart` finishes the error messages: what a person does
+/// to start over with that pair.
+fn load_ca_with(crt_path: &Path, key_path: &Path, restart: &str) -> Result<Ca> {
     let crt = fs::read(crt_path).with_context(|| format!("reading {}", crt_path.display()))?;
     let key_pem =
         fs::read_to_string(key_path).with_context(|| format!("reading {}", key_path.display()))?;
@@ -411,13 +891,13 @@ fn load_ca(crt_path: &Path, key_path: &Path) -> Result<Ca> {
     let parts = der::parse_cert(&der).map_err(|e| anyhow!("{}: {e}", crt_path.display()))?;
     let key = KeyPair::from_pem(&key_pem).map_err(|e| {
         anyhow!(
-            "{} is not a usable PKCS#8 ECDSA private key ({e}); to start over, remove ca.crt and ca.key (every certificate they signed stops being trusted)",
+            "{} is not a usable PKCS#8 ECDSA private key ({e}); {restart}",
             key_path.display()
         )
     })?;
     if key.public_key_raw() != parts.public_key.as_slice() {
         bail!(
-            "{} is not the key of {}; restore the matching pair from a backup, or to start over remove both files (every certificate the CA signed stops being trusted)",
+            "{} is not the key of {}; restore the matching pair from a backup; {restart}",
             key_path.display(),
             crt_path.display()
         );
@@ -471,6 +951,11 @@ fn verify_server_cert(
     sans: &[SanEntry],
     at: SystemTime,
 ) -> std::result::Result<(), VerifyFailure> {
+    // A trust anchor's own dates are not checked by the path verifier, so the
+    // CA's expiry is checked here: a leaf is never good under an expired CA.
+    if unix_secs(at).map_err(|e| VerifyFailure::Other(e.to_string()))? > ca.parts.not_after {
+        return Err(VerifyFailure::CaExpired);
+    }
     let anchor = anchor_from_trusted_cert(&ca.der)
         .map_err(|e| VerifyFailure::Other(format!("the CA certificate is unusable: {e}")))?;
     let time = unix_time(at).map_err(|e| VerifyFailure::Other(e.to_string()))?;
@@ -514,6 +999,7 @@ fn verify_server_cert(
 }
 
 enum VerifyFailure {
+    CaExpired,
     NotYetValid,
     Expiry,
     Chain(String),
@@ -524,6 +1010,7 @@ enum VerifyFailure {
 impl fmt::Display for VerifyFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CaExpired => write!(f, "the CA has expired"),
             Self::NotYetValid => write!(f, "Vaultwarden certificate is not valid yet"),
             Self::Expiry => write!(f, "Vaultwarden certificate expires within 30 days"),
             Self::Chain(why) => write!(
@@ -559,8 +1046,11 @@ fn server_cert_problem(
         Err(why) => return Some(format!("Vaultwarden certificate cannot be read ({why})")),
     };
     // Valid now (a clock that was ahead when it was issued leaves a start date
-    // in the future) and still valid when the renewal window ends.
-    for at in [now, now + RENEW_WITHIN] {
+    // in the future) and still valid when the renewal window ends, or when its
+    // CA ends if that is sooner: a leaf that lasts as long as its CA is as good
+    // as it can be made, and reissuing it every run would change nothing.
+    let ca_end = UNIX_EPOCH + Duration::from_secs(u64::try_from(ca.parts.not_after).unwrap_or(0));
+    for at in [now, (now + RENEW_WITHIN).min(ca_end.max(now))] {
         if let Err(failure) = verify_server_cert(ca, &cert_der, &config.sans, at) {
             return Some(failure.to_string());
         }
@@ -570,6 +1060,11 @@ fn server_cert_problem(
         Ok(leaf) => leaf,
         Err(why) => return Some(format!("Vaultwarden certificate cannot be read ({why})")),
     };
+    // A certificate from before the CA could be renewed may outlive its CA;
+    // one that ends with it is fine.
+    if leaf.not_after > ca.parts.not_after {
+        return Some("Vaultwarden certificate outlives its CA".into());
+    }
     match fs::read_to_string(key_path)
         .map_err(|e| e.to_string())
         .and_then(|pem| KeyPair::from_pem(&pem).map_err(|e| e.to_string()))
@@ -586,6 +1081,22 @@ fn server_cert_problem(
 
 /// Issue the Vaultwarden certificate: returns the certificate PEM and the key PEM.
 fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(String, String)> {
+    // Never sign under an expired CA. The renewal above makes this unreachable;
+    // the check stays so a mistake there cannot produce a certificate.
+    if ca.parts.not_after <= unix_secs(now)? {
+        bail!(
+            "the CA {} expired on {}: refusing to sign a certificate under it",
+            ca_name(&ca.parts),
+            date(ca.parts.not_after)
+        );
+    }
+    if ca.parts.not_before > unix_secs(now)? {
+        bail!(
+            "the CA {} is not valid until {}: refusing to sign a certificate under it (is the system clock behind?)",
+            ca_name(&ca.parts),
+            date(ca.parts.not_before)
+        );
+    }
     let key =
         KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generating the Vaultwarden key")?;
     let mut params = CertificateParams::default();
@@ -609,7 +1120,10 @@ fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(St
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.use_authority_key_identifier_extension = true;
     params.not_before = offset_time(now)?;
-    params.not_after = offset_time(now + SERVER_VALIDITY)?;
+    // A leaf never outlives the CA that signed it.
+    let leaf_end = (unix_secs(now)? + secs_i64(SERVER_VALIDITY)).min(ca.parts.not_after);
+    params.not_after = OffsetDateTime::from_unix_timestamp(leaf_end)
+        .context("the certificate end date is out of range")?;
     params.serial_number = Some(random_serial()?);
 
     let issuer = ca_issuer(ca)?;
@@ -698,11 +1212,12 @@ fn set_modes(_paths: &[&Path], _private: bool) -> Result<()> {
     Ok(())
 }
 
-/// Copy the CA certificate (and only that) to the public directory.
-fn publish_ca(public_dir: &Path, ca_crt: &Path) -> Result<()> {
+/// Write the CA bundle (certificates only, never a key) to the public
+/// directory: each certificate as PEM, in the order given.
+fn publish_ca(public_dir: &Path, certs: &[CertificateDer<'_>]) -> Result<()> {
     fs::create_dir_all(public_dir).with_context(|| format!("creating {}", public_dir.display()))?;
-    let crt = fs::read(ca_crt).with_context(|| format!("reading {}", ca_crt.display()))?;
-    write_atomic(&public_dir.join(CA_CRT), &crt, false)?;
+    let bundle: String = certs.iter().map(|c| der_to_pem(c)).collect();
+    write_atomic(&public_dir.join(CA_CRT), bundle.as_bytes(), false)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -710,6 +1225,75 @@ fn publish_ca(public_dir: &Path, ca_crt: &Path) -> Result<()> {
             .with_context(|| format!("setting the mode of {}", public_dir.display()))?;
     }
     Ok(())
+}
+
+// ── What Ferrowarden reads of the bundle it trusts ──────────────────────────
+
+/// What `vault.ca_file` holds, for the startup event and the status page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaBundleStatus {
+    /// How many certificates the file holds.
+    pub certs: usize,
+    /// The latest `notAfter` among them, in Unix seconds: the newest CA, the
+    /// one that matters.
+    pub latest_not_after: Option<i64>,
+    /// The newest CA ends within [`CA_RENEW_WITHIN`]: `internal-certs` has not
+    /// renewed (it is not running, or the CA is the operator's own).
+    pub renewal_due: bool,
+}
+
+impl CaBundleStatus {
+    /// The latest `notAfter` as RFC 3339 (UTC).
+    pub fn latest_not_after_rfc3339(&self) -> Option<String> {
+        let secs = self.latest_not_after?;
+        chrono::DateTime::from_timestamp(secs, 0)
+            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    }
+}
+
+/// Read the certificates of a PEM bundle. `None` when it cannot be read as
+/// certificates (the caller has already refused such a file where it matters).
+pub fn ca_bundle_status(pem: &[u8], now: SystemTime) -> Option<CaBundleStatus> {
+    let mut certs = 0usize;
+    let mut latest: Option<i64> = None;
+    for item in CertificateDer::pem_slice_iter(pem) {
+        let der = item.ok()?;
+        // Only the dates: any root whose validity can be read is reported.
+        let (_, not_after) = der::parse_validity(&der).ok()?;
+        certs += 1;
+        latest = Some(latest.map_or(not_after, |l| l.max(not_after)));
+    }
+    let now_s = unix_secs(now).ok()?;
+    Some(CaBundleStatus {
+        certs,
+        latest_not_after: latest,
+        renewal_due: latest.is_some_and(|l| l - now_s <= secs_i64(CA_RENEW_WITHIN)),
+    })
+}
+
+/// [`ca_bundle_status`] of the file at `path`; `None` when `path` is empty or
+/// the file cannot be read.
+static STARTUP_CA_STATUS: std::sync::OnceLock<Option<CaBundleStatus>> = std::sync::OnceLock::new();
+
+/// Record what `vault.ca_file` held when Ferrowarden started: the bundle it
+/// trusts until it restarts. Only the first call counts.
+pub fn record_startup_ca_status(status: Option<CaBundleStatus>) {
+    let _ = STARTUP_CA_STATUS.set(status);
+}
+
+/// What [`record_startup_ca_status`] recorded. The status page shows this, not
+/// the file as it is now: Ferrowarden reads the bundle only when it starts, so
+/// a bundle renewed since does not count until a restart.
+pub fn startup_ca_status() -> Option<CaBundleStatus> {
+    STARTUP_CA_STATUS.get().cloned().flatten()
+}
+
+pub fn ca_file_status(path: &str, now: SystemTime) -> Option<CaBundleStatus> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    ca_bundle_status(&fs::read(path).ok()?, now)
 }
 
 #[cfg(test)]

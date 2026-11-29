@@ -10,7 +10,10 @@
 //!
 //! - the **public key** and the **DNS names** (subjectAltName) of a
 //!   certificate, to check that a key file belongs to it and that a wildcard
-//!   name is really in it.
+//!   name is really in it;
+//! - the **validity** (`notBefore`, `notAfter`), as Unix seconds, because
+//!   a trust anchor's own dates are not checked by the path verifier, so the
+//!   CA's expiry has to be read here.
 //!
 //! It reads only; it never validates a certificate (rustls-webpki does that),
 //! and anything it does not understand is an error, not a guess.
@@ -75,6 +78,8 @@ const OCTET_STRING: u8 = 0x04;
 const UTF8_STRING: u8 = 0x0c;
 const PRINTABLE_STRING: u8 = 0x13;
 const IA5_STRING: u8 = 0x16;
+const UTC_TIME: u8 = 0x17;
+const GENERALIZED_TIME: u8 = 0x18;
 /// `[0]` (version) and `[3]` (extensions), explicit context tags.
 const CTX_0: u8 = 0xa0;
 const CTX_3: u8 = 0xa3;
@@ -118,6 +123,73 @@ pub struct CertParts {
     pub public_key: Vec<u8>,
     /// The dNSName entries of the subjectAltName extension.
     pub dns_sans: Vec<String>,
+    /// `notBefore`, in seconds since the Unix epoch.
+    pub not_before: i64,
+    /// `notAfter`, in seconds since the Unix epoch.
+    pub not_after: i64,
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// The days in a month of a year (`month` is 1 to 12).
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if is_leap(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn read_time(t: &Tlv<'_>) -> Option<i64> {
+    time_to_unix(t.tag, t.content)
+}
+
+/// Read a UTCTime (tag 0x17, `YYMMDDHHMMSSZ`) or GeneralizedTime (tag 0x18,
+/// `YYYYMMDDHHMMSSZ`) as Unix seconds. A date that does not exist (April 31,
+/// February 29 of a year that is not a leap year) is refused, not carried over
+/// into the next month.
+pub fn time_to_unix(tag: u8, content: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(content).ok()?;
+    let (year_digits, rest) = match tag {
+        UTC_TIME => (2, text),
+        GENERALIZED_TIME => (4, text),
+        _ => return None,
+    };
+    let body = rest.strip_suffix('Z')?;
+    if body.len() != year_digits + 10 || !body.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = |from: usize, len: usize| body[from..from + len].parse::<i64>().ok();
+    let mut year = num(0, year_digits)?;
+    if year_digits == 2 {
+        // RFC 5280: 50..99 is 19xx, 00..49 is 20xx.
+        year += if year >= 50 { 1900 } else { 2000 };
+    }
+    let o = year_digits;
+    let (month, day) = (num(o, 2)?, num(o + 2, 2)?);
+    let (hour, minute, second) = (num(o + 4, 2)?, num(o + 6, 2)?, num(o + 8, 2)?);
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 /// Decode an OID's content bytes into arcs.
@@ -190,6 +262,38 @@ fn subject_entries(name: &Tlv<'_>) -> Result<Vec<NameEntry>, String> {
 }
 
 /// Read the issuer, subject and subject key identifier of a DER certificate.
+/// Only the validity of a DER certificate: `(not_before, not_after)` in Unix
+/// seconds. Unlike [`parse_cert`] it does not read the names, so any
+/// certificate whose dates can be read reports them (a subject with a
+/// multi-valued entry, which `internal-certs` cannot sign with, included).
+pub fn parse_validity(der: &[u8]) -> Result<(i64, i64), String> {
+    let bad = || "not a readable X.509 certificate".to_string();
+    let (cert, _) = read_tlv(der).ok_or_else(bad)?;
+    if cert.tag != SEQUENCE {
+        return Err(bad());
+    }
+    let (tbs, _) = read_tlv(cert.content).ok_or_else(bad)?;
+    if tbs.tag != SEQUENCE {
+        return Err(bad());
+    }
+    let mut fields = children(tbs.content).ok_or_else(bad)?.into_iter();
+    let mut serial = fields.next().ok_or_else(bad)?;
+    if serial.tag == CTX_0 {
+        serial = fields.next().ok_or_else(bad)?; // skip the version
+    }
+    let _ = serial;
+    let _signature_algorithm = fields.next().ok_or_else(bad)?;
+    let _issuer = fields.next().ok_or_else(bad)?;
+    let validity = fields.next().ok_or_else(bad)?;
+    match children(validity.content).ok_or_else(bad)?.as_slice() {
+        [from, to] => Ok((
+            read_time(from).ok_or_else(bad)?,
+            read_time(to).ok_or_else(bad)?,
+        )),
+        _ => Err(bad()),
+    }
+}
+
 pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
     let bad = || "not a readable X.509 certificate".to_string();
     let (cert, _) = read_tlv(der).ok_or_else(bad)?;
@@ -208,12 +312,21 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
     let _ = serial;
     let _signature_algorithm = fields.next().ok_or_else(bad)?;
     let issuer = fields.next().ok_or_else(bad)?;
-    let _validity = fields.next().ok_or_else(bad)?;
+    let validity = fields.next().ok_or_else(bad)?;
     let subject = fields.next().ok_or_else(bad)?;
     let spki = fields.next().ok_or_else(bad)?;
     if issuer.tag != SEQUENCE || subject.tag != SEQUENCE {
         return Err(bad());
     }
+
+    let times = children(validity.content).ok_or_else(bad)?;
+    let (not_before, not_after) = match times.as_slice() {
+        [from, to] => (
+            read_time(from).ok_or_else(bad)?,
+            read_time(to).ok_or_else(bad)?,
+        ),
+        _ => return Err(bad()),
+    };
 
     let spki_parts = children(spki.content).ok_or_else(bad)?;
     let key_bits = spki_parts
@@ -263,5 +376,7 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
         ski,
         public_key,
         dns_sans,
+        not_before,
+        not_after,
     })
 }
