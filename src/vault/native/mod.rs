@@ -158,24 +158,38 @@ pub struct NativeVault {
     /// revision it read is too recent to write on ([`WRITE_SETTLE`]; short in
     /// tests).
     settle: Duration,
+    /// How often a rotation paused to read again (tests only).
+    #[cfg(test)]
+    settle_waits: std::sync::atomic::AtomicUsize,
 }
 
-/// A rotation writes only when the server's clock is at least this far past
-/// the revision it read: Vaultwarden refuses a stale write only when the item
-/// changed more than one second after the revision the write names, plus a
-/// margin for the `Date` header's one-second resolution.
-const WRITE_SETTLE: Duration = Duration::from_secs(2);
+/// A rotation writes only when the server read the item at least this long
+/// after the revision it names. Vaultwarden refuses a stale write only when
+/// `(updated_at - lastKnownRevisionDate).num_seconds() > 1`, which counts
+/// whole seconds: an edit up to (not quite) two seconds after the named
+/// revision is accepted. Three seconds leave a second of margin.
+const WRITE_SETTLE: Duration = Duration::from_secs(3);
 /// Most reads of one item (each after a pause) before a rotation gives up
 /// with a conflict, because the item keeps changing.
 const MAX_ROTATE_READS: usize = 3;
 
-/// Whether a write that names `revision` is safe now: the server's clock
-/// (the `Date` of the read, rounded down to the second) is at least
-/// [`WRITE_SETTLE`] past it, so an edit made from now on is later than the
-/// revision by more than that second and the server refuses a stale
-/// write. No usable date or clock answer is not safe.
-fn settled(revision: &str, server_time: Option<DateTime<Utc>>) -> bool {
-    let Some(now) = server_time else {
+/// The earliest the server can have read an item: the `Date` of its answer
+/// less the whole round trip of the request (the server read it somewhere
+/// between receiving the request and answering).
+fn earliest_read(answered: Option<DateTime<Utc>>, round_trip: Duration) -> Option<DateTime<Utc>> {
+    let round_trip = chrono::Duration::from_std(round_trip).ok()?;
+    answered?.checked_sub_signed(round_trip)
+}
+
+/// Whether a write that names `revision` is safe: `read_at`, the earliest the
+/// server can have read the item (the `Date` of its answer, rounded down to
+/// the second, less the time the request took), is at least [`WRITE_SETTLE`]
+/// past it. Any edit after that read is then later than the revision by more
+/// than the server's tolerance, and the server refuses our write. The `Date`
+/// alone says when the server answered, not when it read the item. No usable
+/// date is not safe.
+fn settled(revision: &str, read_at: Option<DateTime<Utc>>) -> bool {
+    let Some(now) = read_at else {
         return false;
     };
     let Ok(revision) = DateTime::parse_from_rfc3339(revision) else {
@@ -219,6 +233,8 @@ impl NativeVault {
             } else {
                 WRITE_SETTLE
             },
+            #[cfg(test)]
+            settle_waits: Default::default(),
         })
     }
 
@@ -360,19 +376,20 @@ impl NativeVault {
         // window that remains").
         //
         // The server refuses a stale write only when the item's `updated_at`
-        // is more than one second later than the `lastKnownRevisionDate` sent
-        // (Vaultwarden 1.35 and later), so an edit within one second of the
+        // is two whole seconds or more later than the `lastKnownRevisionDate`
+        // sent (Vaultwarden 1.35 and later), so an edit just after the
         // revision R that was read would be overwritten without an error. The
-        // write is therefore made only once the server's clock is past R by a
-        // margin (any later edit then has an `updated_at` more than a second
-        // after R, and the server refuses our write): the `Date` of the read
-        // says so, or else, after a pause, a second read that finds the same
-        // revision. A changed revision starts over, with every check on the
+        // write is therefore made only when the server read the item
+        // `WRITE_SETTLE` after R (any later edit then has an `updated_at`
+        // beyond the tolerance, and the server refuses our write): the `Date`
+        // of the answer less the round trip says so, or else, after a pause, a
+        // second read that finds the same revision. A changed revision starts over, with every check on the
         // new copy; after `MAX_ROTATE_READS` reads the item is a conflict.
         let mut token = self.token(false).await.map_err(api_error)?;
         let mut waited_for: Option<String> = None;
         let mut reads = 0;
         let (body, started) = loop {
+            let asked = std::time::Instant::now();
             let read = match self.api.get_cipher(&token, id).await {
                 Err(ApiError::Unauthorized) => {
                     token = self.token(true).await.map_err(api_error)?;
@@ -385,6 +402,7 @@ impl NativeVault {
                 other => api_error(other),
             })?;
             reads += 1;
+            let read_at = earliest_read(server_time, asked.elapsed());
             let revision = item
                 .get("revisionDate")
                 .and_then(serde_json::Value::as_str)
@@ -403,12 +421,15 @@ impl NativeVault {
             // The same revision as before the pause: the server's clock is
             // now at least `WRITE_SETTLE` past the first read, which was at or
             // after the revision.
-            if waited_for.as_deref() == Some(revision.as_str()) || settled(&revision, server_time) {
+            if waited_for.as_deref() == Some(revision.as_str()) || settled(&revision, read_at) {
                 break (body, started);
             }
             if reads >= MAX_ROTATE_READS {
                 return Err(FerroError::VaultConflict);
             }
+            #[cfg(test)]
+            self.settle_waits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(self.settle).await;
             waited_for = Some(revision);
         };

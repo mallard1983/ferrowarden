@@ -411,19 +411,11 @@ async fn put_cipher(
         .and_then(Value::as_str)
         .unwrap_or("2026-11-26T10:00:00.000000Z")
         .to_string();
-    // Like Vaultwarden: a write is stale only when the item changed MORE than
-    // one second after the revision the write names.
+    // Like Vaultwarden (1.35 to 1.37): a write is stale only when
+    // `(current - named).num_seconds() > 1`, in whole seconds, so 1.5 s is
+    // still accepted; a named revision in the future is not refused by it.
     let named = body["lastKnownRevisionDate"].as_str();
-    let is_stale = match (
-        named.and_then(|n| chrono::DateTime::parse_from_rfc3339(n).ok()),
-        chrono::DateTime::parse_from_rfc3339(&current).ok(),
-    ) {
-        (Some(named), Some(current)) => {
-            current.signed_duration_since(named) > chrono::Duration::seconds(1)
-                || named.signed_duration_since(current) > chrono::Duration::seconds(1)
-        }
-        _ => named != Some(current.as_str()),
-    };
+    let is_stale = vaultwarden_refuses(named, &current);
     if stale || is_stale {
         return (
             StatusCode::BAD_REQUEST,
@@ -1999,3 +1991,27 @@ async fn the_sync_reads_collections_and_collection_ids_of_the_real_shape() {
 
 mod cards;
 mod rotation;
+
+/// Vaultwarden's stale-write predicate (1.35 to 1.37): a write naming
+/// `named` is refused only when the item's `current` revision is more than
+/// one whole second later (`num_seconds() > 1`).
+fn vaultwarden_refuses(named: Option<&str>, current: &str) -> bool {
+    match (
+        named.and_then(|n| chrono::DateTime::parse_from_rfc3339(n).ok()),
+        chrono::DateTime::parse_from_rfc3339(current).ok(),
+    ) {
+        (Some(named), Some(current)) => current.signed_duration_since(named).num_seconds() > 1,
+        _ => named != Some(current),
+    }
+}
+
+#[test]
+fn the_mock_refuses_a_stale_write_like_vaultwarden() {
+    let named = Some("2026-11-26T10:00:00.000000Z");
+    assert!(!vaultwarden_refuses(named, "2026-11-26T10:00:00.000000Z"));
+    assert!(!vaultwarden_refuses(named, "2026-11-26T10:00:01.500000Z"));
+    assert!(!vaultwarden_refuses(named, "2026-11-26T10:00:01.999999Z"));
+    assert!(vaultwarden_refuses(named, "2026-11-26T10:00:02.000000Z"));
+    // A named revision in the future is not refused by this predicate.
+    assert!(!vaultwarden_refuses(named, "2026-11-26T09:59:00.000000Z"));
+}

@@ -620,12 +620,13 @@ async fn a_finish_naming_another_pending_value_writes_nothing() {
 #[tokio::test]
 async fn a_person_replacing_the_pending_value_is_not_finished_by_the_old_id() {
     let h = unlocked_managed().await;
+    let replacement = crate::test_values::random_secret();
     let rid = h.vault.rotate_start("c3", "orgitem", next()).await.unwrap();
     // A person replaces the pending value (a new ciphertext, a new revision).
     {
         let mut m = h.mock.lock().unwrap();
         let c = m.ciphers.iter_mut().find(|c| c["id"] == "c3").unwrap();
-        c["fields"][1]["value"] = enc(&h.acct.org, "PERSON-CHOSE-THIS");
+        c["fields"][1]["value"] = enc(&h.acct.org, &replacement);
         c["revisionDate"] = json!("2026-11-26T11:30:00.000000Z");
         m.revision += 1;
     }
@@ -656,9 +657,9 @@ async fn a_person_replacing_the_pending_value_is_not_finished_by_the_old_id() {
     assert_eq!(after["fields"].as_array().unwrap().len(), 1);
     let history = after["passwordHistory"].as_array().unwrap();
     assert_eq!(history.len(), 2);
-    assert_eq!(
-        open(&h.acct.org, &history[0]["password"]),
-        "PERSON-CHOSE-THIS"
+    assert!(
+        open(&h.acct.org, &history[0]["password"]) == *replacement,
+        "the replacement is not first in the history (not printed)"
     );
     assert_eq!(open(&h.acct.org, &history[1]["password"]), next_value());
 }
@@ -827,7 +828,7 @@ fn person_edit(notes: &str, revision: &str, clock: &str) -> PersonEdit {
 }
 
 #[test]
-fn a_revision_is_safe_to_write_on_only_when_the_servers_clock_is_two_seconds_past() {
+fn a_revision_is_safe_to_write_on_only_when_the_server_read_it_three_seconds_past() {
     let at = |s: &str| {
         Some(
             chrono::DateTime::parse_from_rfc3339(s)
@@ -839,25 +840,43 @@ fn a_revision_is_safe_to_write_on_only_when_the_servers_clock_is_two_seconds_pas
     assert!(!settled(r, None), "no Date header");
     assert!(!settled(r, at("2026-11-26T10:00:00Z")));
     assert!(
-        !settled(r, at("2026-11-26T10:00:02Z")),
+        !settled(r, at("2026-11-26T10:00:03Z")),
         "Date is rounded down"
     );
-    assert!(settled(r, at("2026-11-26T10:00:03Z")));
+    assert!(settled(r, at("2026-11-26T10:00:04Z")));
     assert!(settled(r, at("2026-11-27T10:00:00Z")));
     assert!(!settled("not a date", at("2030-01-01T00:00:00Z")));
     assert!(!settled("", at("2030-01-01T00:00:00Z")));
+    // The answer's Date is not when the item was read: a slow request counts
+    // against it, so an answer 3.5 s past the revision after a 1 s round trip
+    // is not enough.
+    let slow = earliest_read(
+        at("2026-11-26T10:00:04Z"),
+        std::time::Duration::from_secs(1),
+    );
+    assert!(!settled(r, slow));
+    let quick = earliest_read(
+        at("2026-11-26T10:00:05Z"),
+        std::time::Duration::from_millis(100),
+    );
+    assert!(settled(r, quick));
+    assert_eq!(earliest_read(None, std::time::Duration::ZERO), None);
 }
 
 #[tokio::test]
 async fn an_item_not_edited_lately_is_written_at_once_without_a_second_read() {
     let h = unlocked_managed().await;
     at_revision(&h, "2026-11-26T10:00:05Z");
-    let started = std::time::Instant::now();
     h.vault.rotate_start("c3", "orgitem", next()).await.unwrap();
     // Read once, written once, no pause.
     assert_eq!(h.mock.lock().unwrap().gets, ["c3"]);
     assert_eq!(puts(&h), 1);
-    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    assert_eq!(
+        h.vault
+            .settle_waits
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
     let (_, body) = h.mock.lock().unwrap().puts[0].clone();
     assert_eq!(body["lastKnownRevisionDate"], OLD_REVISION);
 }
@@ -891,14 +910,14 @@ async fn a_person_editing_within_a_second_of_the_read_is_never_overwritten() {
         let gets_before = h.mock.lock().unwrap().gets.len();
         at_revision(&h, "2026-11-26T10:00:00Z");
         // 0.5 s after the revision that was read, a person saves new notes.
-        // The server's clock is then past the new revision by more than two
-        // seconds when the item is read again.
+        // The server read the item again more than three seconds after the
+        // new revision.
         let edited = "2026-11-26T10:00:00.500000Z";
         h.mock
             .lock()
             .unwrap()
             .edits_after_get
-            .push_back(person_edit("PERSON-NOTES", edited, "2026-11-26T10:00:03Z"));
+            .push_back(person_edit("PERSON-NOTES", edited, "2026-11-26T10:00:04Z"));
         match finish {
             "start" => {
                 h.vault.rotate_start("c3", "orgitem", next()).await.unwrap();

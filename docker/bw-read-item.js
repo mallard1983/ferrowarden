@@ -25,12 +25,14 @@
  *     "nextMatches": false,         // its value equals the third line of stdin
  *     "passwordHistoryCount": 1,
  *     "historyFirstMatches": true,  // the newest history entry equals the second line of stdin
+ *     "historySecondMatches": true, // the one after it equals the fourth line of stdin
  *     "passwordRevisionDate": "2026-11-26T12:30:00.000Z" | null,
  *     "revisionDate": "..."         // the item's revision, to see that it moved
  *   }
  *
  * No password is ever printed. The test writes the values it expects to stdin
- * (one per line: the password, the previous password, the pending value), and
+ * (one per line: the password, the previous password, the pending value, the
+ * second history entry), and
  * the reader says only whether the stored ones are the same (a constant-time
  * comparison). Test fixtures only: this logs in with the master password of the
  * throwaway test account.
@@ -76,11 +78,13 @@ const editPending = process.env.EDIT_PENDING;
 let expected = '';
 let expectedPrevious = '';
 let expectedNext = '';
+let expectedSecond = '';
 try {
   const lines = fs.readFileSync(0, 'utf8').split('\n');
   expected = lines[0] || '';
   expectedPrevious = lines[1] || '';
   expectedNext = lines[2] || '';
+  expectedSecond = lines[3] || '';
 } catch (_) { /* nothing on stdin */ }
 
 /** Constant-time equality of two strings, without printing or hashing them. */
@@ -223,6 +227,7 @@ async function main() {
       nextMatches: sameText(field('ferrowarden_next'), expectedNext),
       passwordHistoryCount: history.length,
       historyFirstMatches: history.length > 0 && sameText(history[0], expectedPrevious),
+      historySecondMatches: history.length > 1 && sameText(history[1], expectedSecond),
       passwordRevisionDate: l.passwordRevisionDate || null,
       revisionDate: current.revisionDate || null,
       edited,

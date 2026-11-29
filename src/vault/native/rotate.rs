@@ -463,7 +463,9 @@ pub fn abort(
     let key = item_key(org_key, item)?;
     let reserved = find_reserved(key.key(), item)?;
     let index = reserved.next.ok_or(RotateError::NoPending)?;
-    let current = pending_ciphertext(item, index)?.to_string();
+    // A person may have cleared the pending value: the record still names
+    // the value to keep, so that is no reason to refuse the abort.
+    let current = pending_ciphertext(item, index).ok().map(str::to_string);
     let record = read_record(key.key(), item, &reserved)?;
     if record.id != rotation_id {
         return Err(RotateError::RotationMismatch);
@@ -472,13 +474,14 @@ pub fn abort(
     // The record's value first, always: it is what the service may be using.
     // A different current value (a person replaced it) is newer, so it goes in
     // front, but only when it reads as a password.
-    let readable: Result<Zeroizing<String>, EncError> =
-        EncString::parse(&current).and_then(|e| e.decrypt_string(key.key()));
-    let current_is_extra = current != record.next && readable.is_ok_and(|t| !t.trim().is_empty());
-    if current_is_extra {
-        with_history_entries(&mut body, &[&current, &record.next], now);
-    } else {
-        with_history_entries(&mut body, &[&record.next], now);
+    let extra = current.filter(|current| {
+        let readable: Result<Zeroizing<String>, EncError> =
+            EncString::parse(current).and_then(|e| e.decrypt_string(key.key()));
+        *current != record.next && readable.is_ok_and(|t| !t.trim().is_empty())
+    });
+    match extra {
+        Some(current) => with_history_entries(&mut body, &[&current, &record.next], now),
+        None => with_history_entries(&mut body, &[&record.next], now),
     }
     let mut gone = reserved.records.clone();
     gone.push(index);

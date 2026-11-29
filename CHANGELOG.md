@@ -56,7 +56,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Security
 
-- **Rotation writes can no longer overwrite a person's edit made within a second of the read.** Vaultwarden refuses a stale write only when the item changed more than one second after the revision the write names. A rotation (start, commit, abort) now writes only once the server's clock (the `Date` of its fresh read) is at least 2 s past the item's revision; otherwise it waits 2 s and reads again (same revision: write; changed: every check again on the new copy; three reads at most, then `vault_conflict`).
+- **Rotation writes can no longer overwrite a person's edit made within a second of the read.** Vaultwarden refuses a stale write only when the item changed two whole seconds or more after the revision the write names. A rotation (start, commit, abort) now writes only when the server read the item at least 3 s after its revision (the `Date` of the answer less the request's round trip); otherwise it waits 3 s and reads again (same revision: write; changed: every check again on the new copy; three reads at most, then `vault_conflict`).
 - **A rotation refuses an archived or trashed item** (`vault_conflict`): its `PUT` leaves out `archivedDate` and `deletedDate`, which the server takes as a request to restore it.
 From a full-project review (#61). Each item has tests; none needs a change to a key or an item unless it says so.
 
@@ -80,7 +80,7 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 ### Fixed
 
 - **Abort of a rotation keeps the recorded pending password in the password history**, plus the current `ferrowarden_next` value as a separate entry when a person replaced it and it is readable (one entry when both are the same).
-- **Rotation**: a blank pending password is refused at the start (`400`) instead of failing at the commit; an abort works after a person cleared `login.password`.
+- **Rotation**: a blank pending password is refused at the start (`400`) instead of failing at the commit; an abort works after a person cleared `login.password` or the pending value.
 - **Listing**: a `ferrowarden_uris` field with a null or empty value is an empty override (like an encrypted empty value); login URIs are not decoded when an override exists; the agent listing leaves out the rotation id when a person replaced the pending value the record names (the admin UI can still abort it); custom fields of an unknown type are ignored by both the listing and the value lookup.
 - **`/api/sync` without `ciphers`** is a bad response, not an empty vault.
 - **TOTP**: malformed base32 groups (1, 3 or 6 symbols past a multiple of eight), `otpauth://hotp` URIs and a `?secret=` only in the fragment give no code; no panic on a multibyte character in the URI prefix.

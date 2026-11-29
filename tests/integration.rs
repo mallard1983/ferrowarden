@@ -9246,8 +9246,9 @@ async fn test_rotate_a_persons_replacement_of_the_pending_value_is_never_committ
     assert_eq!(item["passwordHistoryCount"], 0, "history untouched");
     assert_eq!(item["hasRotationField"], true);
 
-    // The abort the id names works: both fields go, and the replaced value is
-    // the newest history entry.
+    // The abort the id names works: both fields go, the person's value is
+    // the newest history entry, and the value the rotation recorded (the one
+    // the service may have switched to) is kept after it.
     let (status, _) = env
         .rotation_finish(&token, &name, "/abort", &rotation_id)
         .await;
@@ -9257,17 +9258,22 @@ async fn test_rotate_a_persons_replacement_of_the_pending_value_is_never_committ
         &format!(
             "{old}
 {person}
-"
+
+{discarded}"
         ),
         None,
     );
     assert_eq!(item["passwordMatches"], true);
     assert_eq!(item["hasNextField"], false);
     assert_eq!(item["hasRotationField"], false);
-    assert_eq!(item["passwordHistoryCount"], 1);
+    assert_eq!(item["passwordHistoryCount"], 2);
     assert_eq!(
         item["historyFirstMatches"], true,
         "the replaced value is kept"
+    );
+    assert_eq!(
+        item["historySecondMatches"], true,
+        "the recorded pending value is kept"
     );
     env.revoke_key(&key_id).await;
 }

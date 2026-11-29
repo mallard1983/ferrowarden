@@ -915,7 +915,7 @@ fn an_abort_keeps_the_recorded_value_and_a_replacement_as_separate_entries() {
     let (mut after, k) = started(true);
     let recorded = after["fields"][2]["value"].clone();
     // A person replaces the pending field, leaving the record as it was.
-    let replacement = encrypt_str(&k, "PERSON-CHOSE-THIS").unwrap();
+    let replacement = encrypt_str(&k, &crate::test_values::random_secret()).unwrap();
     after["fields"][2]["value"] = json!(replacement);
     let body = abort(&after, &org_key(), REVISION, NOW, &rid(&after)).unwrap();
     let history = body["passwordHistory"].as_array().unwrap();
@@ -937,6 +937,25 @@ fn an_abort_keeps_the_recorded_value_and_a_replacement_as_separate_entries() {
     blank["fields"][2]["value"] = json!(encrypt_str(&k, "   ").unwrap());
     let body = abort(&blank, &org_key(), REVISION, NOW, &rid(&blank)).unwrap();
     assert_eq!(body["passwordHistory"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn an_abort_works_after_a_person_cleared_the_pending_value() {
+    for cleared in [json!(null), json!("")] {
+        let (mut after, _) = started(true);
+        let recorded = after["fields"][2]["value"].clone();
+        after["fields"][2]["value"] = cleared;
+        let body = abort(&after, &org_key(), REVISION, NOW, &rid(&after)).unwrap();
+        // The value the record names is kept, and the fields are gone.
+        assert_eq!(
+            body["passwordHistory"],
+            json!([{ "password": recorded, "lastUsedDate": NOW }])
+        );
+        assert_eq!(
+            body["fields"],
+            json!([after["fields"][0], after["fields"][1]])
+        );
+    }
 }
 
 #[test]
