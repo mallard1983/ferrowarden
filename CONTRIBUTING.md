@@ -49,6 +49,11 @@ cargo test --bins                            # unit tests
 # bundles both; the version matches CI)
 docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
 
+# If you changed docker-compose.yml, the Dockerfile, docker/, tests/mock-api/ or
+# .env.example: the deploy check (builds two images, about 10 minutes; needs
+# Docker, git, openssl, curl and python3; run it in Git Bash on Windows)
+bash scripts/ci-deploy-check.sh
+
 # Integration tests against the running test stack
 set -a; . ./.env.test; set +a                # PowerShell: .\scripts\load-env.ps1
 cargo test --test integration -- --test-threads=1

@@ -1,0 +1,15 @@
+# tests/deploy-check/forward-ca.yml
+#
+# Compose override for scripts/ci-deploy-check.sh, applied to the current
+# release's files only (the previous release has no such setting).
+#
+# The check sends a request through Ferrowarden to a mock API that serves HTTPS
+# with a certificate from the stack's internal CA (the mock's name, mock-api, is
+# added to that certificate through VAULTWARDEN_CERT_SANS in the check's .env).
+# Ferrowarden trusts only public roots for the targets it forwards to, so it is
+# told to trust the internal CA bundle it already has mounted at /ca-public.
+# Everything else the check changes is a documented setting in .env.
+services:
+  ferrowarden:
+    environment:
+      FERROWARDEN_FORWARD_CA_FILE: "/ca-public/ca.crt"

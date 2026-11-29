@@ -1,0 +1,16 @@
+# tests/deploy-check/images.yml
+#
+# Compose override for scripts/ci-deploy-check.sh. The deploy check starts the
+# shipped docker-compose.yml unmodified; this file is the whole of what it adds
+# for the image names (see forward-ca.yml for the other one).
+#
+# docker-compose.yml names its image ferrowarden:local. A check run on a
+# machine that also runs a real deployment from a checkout would rebuild and
+# re-tag that image, and the real deployment's next recreate would pick up the
+# check's build. A tag of the check's own (DEPLOY_CHECK_IMAGE, set by the
+# script) keeps the two apart. `build: .` stays as the shipped file has it.
+services:
+  internal-certs:
+    image: ${DEPLOY_CHECK_IMAGE:?set by scripts/ci-deploy-check.sh}
+  ferrowarden:
+    image: ${DEPLOY_CHECK_IMAGE:?set by scripts/ci-deploy-check.sh}
