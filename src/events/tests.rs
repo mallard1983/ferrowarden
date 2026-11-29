@@ -158,11 +158,26 @@ async fn a_stalled_remote_sink_does_not_hold_up_the_local_sinks() {
     let log = EventLog::with_sinks(100, 4, vec![local, remote]);
     for n in 0..30 {
         log.emit(ev(n));
-        // Let the writer drain its (small) queue between emits.
+        // Let the writer drain its (small) queue between emits: wait for this
+        // event itself (the drop reports are lines on the local sink too).
         let want = (n + 1) as usize;
-        wait_for("local sink", || local_lines.lock().unwrap().len() >= want).await;
+        wait_for("local sink", || {
+            local_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| !l.contains("events_dropped"))
+                .count()
+                >= want
+        })
+        .await;
     }
-    assert_eq!(log.pending_dropped(), 0, "the local queue never overflowed");
+    // Every drop since start was a remote one: the local sinks lost nothing.
+    assert_eq!(
+        log.dropped_total(),
+        log.remote_dropped_total(),
+        "the local queue never overflowed"
+    );
     assert!(log.remote_dropped_total() > 0, "the remote queue did");
     assert!(remote_lines.lock().unwrap().is_empty());
     // The remote loss is reported on the local sinks, counted apart.
@@ -207,6 +222,29 @@ async fn flush_reports_a_failing_sink_and_keeps_the_lines_for_retry() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_flush_after_a_discarded_write_is_not_complete() {
+    // A collector that is down: its event is gone, and the flush says so.
+    let log = EventLog::with_sinks(10, 10, vec![Sink::new("syslog", SinkKind::Failing)]);
+    log.emit(ev(1));
+    assert_eq!(log.flush().await, FlushOutcome::SinkFailed);
+    // Nothing new since: nothing lost since the last flush.
+    assert_eq!(log.flush().await, FlushOutcome::Complete);
+}
+
+#[tokio::test]
+async fn a_flush_after_events_were_dropped_is_not_complete() {
+    let (sink, _lines) = memory_sink();
+    let log = EventLog::with_sinks(10, 1, vec![sink]);
+    for n in 0..100 {
+        log.emit(ev(n));
+    }
+    assert!(log.dropped_total() > 0);
+    assert_eq!(log.flush().await, FlushOutcome::EventsDropped);
+    // Reported once: a later flush with no new drop is complete.
+    assert_eq!(log.flush().await, FlushOutcome::Complete);
 }
 
 #[tokio::test]

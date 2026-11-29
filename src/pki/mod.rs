@@ -137,6 +137,17 @@ fn parse_san(entry: &str) -> Result<SanEntry> {
             anyhow!("VW_EXTRA_SANS: {entry:?} is not a valid IPv4 address")
         })?))
     } else if is_valid_dns_name(entry) {
+        // A client matches `*.` only over at least two more labels (`*.test`
+        // matches nothing: certificate verifiers refuse wildcards that cover
+        // a whole top-level domain), so such an entry would be carried by a
+        // certificate no client accepts for it.
+        if let Some(rest) = entry.strip_prefix("*.") {
+            if !rest.contains('.') {
+                bail!(
+                    "VW_EXTRA_SANS: {entry:?}: a wildcard needs at least two labels after `*.` (for example `*.vault.lan`); clients do not match `*.{rest}`"
+                );
+            }
+        }
         San::Dns(entry.to_string())
     } else {
         bail!("VW_EXTRA_SANS: {entry:?} is not a valid DNS name");
@@ -243,10 +254,14 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
         (false, false) => {
             say(log, "[certs] Creating internal CA")?;
             let (cert_pem, key_pem) = create_ca(now)?;
-            // The pair is one unit: if the second file cannot be written, the
-            // first is removed again, so a failure leaves no half pair.
-            write_atomic(&ca_key_path, key_pem.as_bytes(), true)?;
-            if let Err(e) = write_atomic(&ca_crt_path, cert_pem.as_bytes(), false) {
+            // The pair is one unit: if either write fails (even after its
+            // rename, when the directory is synced), both new files are
+            // removed again, so a failure leaves no half pair. Neither existed
+            // before, so nothing a person may need is removed.
+            let written = write_atomic(&ca_key_path, key_pem.as_bytes(), true)
+                .and_then(|()| write_atomic(&ca_crt_path, cert_pem.as_bytes(), false));
+            if let Err(e) = written {
+                let _ = fs::remove_file(&ca_crt_path);
                 let _ = fs::remove_file(&ca_key_path);
                 return Err(e);
             }

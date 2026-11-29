@@ -44,7 +44,9 @@ const REMOTE_FLUSH_TIMEOUT: Duration = Duration::from_secs(8);
 /// What [`EventLog::flush`] achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushOutcome {
-    /// Everything emitted before the call reached every sink and was flushed.
+    /// Everything emitted before the call reached every sink and was flushed:
+    /// no sink failed or discarded an event, and no event was dropped, since
+    /// the last flush.
     Complete,
     /// The flush request could not be queued in time.
     EnqueueTimeout,
@@ -52,9 +54,12 @@ pub enum FlushOutcome {
     AckTimeout,
     /// The writer is gone.
     WriterGone,
-    /// A sink reported a failure while flushing (or a remote sink did not
-    /// confirm in time).
+    /// A sink reported a failure while flushing, or discarded an event it
+    /// could not write (or a remote sink did not confirm in time).
     SinkFailed,
+    /// The sinks flushed, but events were dropped since the last flush (a
+    /// full queue), so not every emitted event reached every sink.
+    EventsDropped,
 }
 
 impl FlushOutcome {
@@ -86,6 +91,9 @@ struct Shared {
     remote_dropped: AtomicU64,
     /// Remote-sink drops since start (never reset).
     remote_dropped_total: AtomicU64,
+    /// `dropped_total` when the last flush finished: a flush after which it
+    /// moved is not complete (an event never reached a sink).
+    dropped_at_flush: AtomicU64,
     /// The push notifier's queue, once one is attached. Offering an event to
     /// it is a classification and a `try_send`: it cannot block.
     notify: OnceLock<Feed>,
@@ -127,6 +135,7 @@ impl EventLog {
                 dropped_total: AtomicU64::new(0),
                 remote_dropped: AtomicU64::new(0),
                 remote_dropped_total: AtomicU64::new(0),
+                dropped_at_flush: AtomicU64::new(0),
                 notify: OnceLock::new(),
                 metrics: OnceLock::new(),
             }),
@@ -214,7 +223,16 @@ impl EventLog {
             Ok(Err(_)) => return FlushOutcome::WriterGone,
             Err(_) => return FlushOutcome::EnqueueTimeout,
         }
-        match tokio::time::timeout(FLUSH_ACK_TIMEOUT, done).await {
+        let acked = tokio::time::timeout(FLUSH_ACK_TIMEOUT, done).await;
+        // Every drop since the last flush is a loss this flush has to report,
+        // whatever the sinks say about what they did receive.
+        let dropped_now = self.shared.dropped_total.load(Ordering::Relaxed);
+        let dropped_before = self
+            .shared
+            .dropped_at_flush
+            .swap(dropped_now, Ordering::Relaxed);
+        match acked {
+            Ok(Ok(true)) if dropped_now != dropped_before => FlushOutcome::EventsDropped,
             Ok(Ok(true)) => FlushOutcome::Complete,
             Ok(Ok(false)) => FlushOutcome::SinkFailed,
             Ok(Err(_)) => FlushOutcome::WriterGone,
@@ -294,18 +312,22 @@ async fn write_event(
 /// One remote sink's task: drains its own queue, so its delays reach nobody
 /// else.
 async fn run_remote(mut rx: mpsc::Receiver<RemoteMsg>, mut sink: Sink) {
+    // A failure since the last acknowledged flush: the batch flushes in
+    // between must not forget it.
+    let mut failed = false;
     while let Some(first) = rx.recv().await {
         let mut msg = Some(first);
         while let Some(m) = msg.take() {
             match m {
                 RemoteMsg::Line(event, line) => sink.write(&event, &line).await,
                 RemoteMsg::Flush(ack) => {
-                    let _ = ack.send(sink.flush());
+                    let ok = sink.flush() && !std::mem::take(&mut failed);
+                    let _ = ack.send(ok);
                 }
             }
             msg = rx.try_recv().ok();
         }
-        sink.flush();
+        failed |= !sink.flush();
     }
     sink.flush();
 }
@@ -349,6 +371,8 @@ async fn run_writer(
         })
         .collect();
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH);
+    // A local sink failed since the last acknowledged flush.
+    let mut failed_since_ack = false;
     loop {
         let Some(first) = rx.recv().await else { break };
         batch.push(first);
@@ -392,11 +416,13 @@ async fn run_writer(
             .await;
         }
 
-        let mut local_ok = true;
         for sink in sinks.iter_mut() {
-            local_ok &= sink.flush();
+            failed_since_ack |= !sink.flush();
         }
         if !acks.is_empty() {
+            // Every batch since the last acknowledged flush counts, not only
+            // this one.
+            let local_ok = !std::mem::take(&mut failed_since_ack);
             if remotes.is_empty() {
                 for ack in acks {
                     let _ = ack.send(local_ok);

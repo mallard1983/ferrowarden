@@ -96,6 +96,11 @@ fn san_entries_are_classified_like_the_script_did() {
     assert!(parse_extra_sans("").unwrap().is_empty());
     assert!(parse_extra_sans(" , ,").unwrap().is_empty());
     assert!(parse_extra_sans("*.vault.lan,a_b.lan,xn--bcher-kva.example").is_ok());
+    // A wildcard over a single label matches no name a client connects to.
+    for single in ["*.test", "*.lan", "localhost,*.example"] {
+        let e = parse_extra_sans(single).unwrap_err().to_string();
+        assert!(e.contains("two labels"), "{single}: {e}");
+    }
 }
 
 #[test]

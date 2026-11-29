@@ -42,12 +42,21 @@ pub enum SinkKind {
     /// A remote-class sink that waits for a gate before each write (tests).
     #[cfg(test)]
     Gated(Arc<std::sync::Mutex<Vec<String>>>, Arc<tokio::sync::Notify>),
+    /// A remote-class sink whose every write fails, like a collector that is
+    /// down (tests).
+    #[cfg(test)]
+    Failing,
 }
 
 pub struct Sink {
     name: &'static str,
     kind: SinkKind,
     last_warn: Option<Instant>,
+    /// An event was discarded since the last flush (a write to stdout or
+    /// syslog that failed: those keep nothing to retry). The file sink keeps
+    /// a failed line in its buffer, so its next flush says whether it was
+    /// lost.
+    lost: bool,
 }
 
 impl Sink {
@@ -56,6 +65,7 @@ impl Sink {
             name,
             kind,
             last_warn: None,
+            lost: false,
         }
     }
 
@@ -87,7 +97,7 @@ impl Sink {
         match &self.kind {
             SinkKind::Syslog(_) => true,
             #[cfg(test)]
-            SinkKind::Gated(..) => true,
+            SinkKind::Gated(..) | SinkKind::Failing => true,
             _ => false,
         }
     }
@@ -115,22 +125,28 @@ impl Sink {
                     .push(String::from_utf8_lossy(line).trim_end().to_string());
                 Ok(())
             }
+            #[cfg(test)]
+            SinkKind::Failing => Err(io::Error::other("the collector is down")),
         };
         if let Err(e) = result {
+            if !matches!(self.kind, SinkKind::File(_)) {
+                self.lost = true;
+            }
             self.report(&e);
         }
     }
 
     /// Flush buffered output; called once per batch. Returns whether the
-    /// flush succeeded (a failure is also reported with a rate-limited
-    /// warning).
+    /// flush succeeded and no event was discarded since the last flush (a
+    /// failure is also reported with a rate-limited warning).
     pub fn flush(&mut self) -> bool {
         let result = match &mut self.kind {
             SinkKind::File(f) => f.flush(),
             _ => Ok(()),
         };
+        let delivered = !std::mem::take(&mut self.lost);
         match result {
-            Ok(()) => true,
+            Ok(()) => delivered,
             Err(e) => {
                 self.report(&e);
                 false

@@ -94,13 +94,13 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 - **TOTP**: malformed base32 groups (1, 3 or 6 symbols past a multiple of eight), `otpauth://hotp` URIs and a `?secret=` only in the fragment give no code; no panic on a multibyte character in the URI prefix.
 - **`{{vault:NAME:field:ferrowarden_approval}}`** (and the rotation fields) read as "no such field" in the native backend, like in the credential entry.
 - **Scrubbing a JSON body when a secret starts with an escaped character:** a value written as `\/abc` was matched without its backslash, which left the response body as invalid JSON (nothing leaked). Ferrowarden now falls back to scrubbing the decoded JSON strings whenever the text pass leaves a JSON body unreadable.
-- **Security events**: a full event queue no longer writes to stderr on the request path (the writer reports the overflow instead); a stalled syslog sink no longer holds up stdout and the file sink (it has its own queue, and its drops are reported with `details.sink = "remote"`); a failed flush keeps the file sink's buffered lines, and a rotation does not go ahead past unwritten lines; shutdown logs an error when the sinks could not be flushed.
+- **Security events**: a full event queue no longer writes to stderr on the request path (the writer reports the overflow instead); a stalled syslog sink no longer holds up stdout and the file sink (it has its own queue, and its drops are reported with `details.sink = "remote"`); a failed flush keeps the file sink's buffered lines, and a rotation does not go ahead past unwritten lines; shutdown logs an error when the sinks could not be flushed, when events were dropped, or when a collector discarded one since the last flush.
 - **Notifications**: the vault recovery notice is no longer lost to the hourly cap.
 - **Rate limiting**: the per-address report table is pruned at most every 5 s and has a hard cap (20,000 entries); suppressed `429` counts of pruned or untracked addresses are carried into the next `rate_limited` event (`suppressed_other_clients`); `Retry-After` is rounded up to a whole second.
 - **Placeholder scanning** takes time linear in the input: it no longer searches the rest of the input again for every token.
 - **The plain-HTTP listener** stops waiting for open requests `SHUTDOWN_GRACE` after the stop signal, like the TLS listener, so the shutdown event and flush happen on time.
 - **An explicit `vault.url` equal to the default** (`https://vaultwarden`) is no longer overridden by the deprecated `ui.vaultwarden_url`.
-- **A wildcard in `VW_EXTRA_SANS`** (for example `*.example.test`) no longer stops `internal-certs`.
+- **A wildcard in `VW_EXTRA_SANS`** (for example `*.example.test`) no longer stops `internal-certs`; a wildcard over a single label (`*.test`), which no client matches, is refused with a clear message.
 - **`bind_addr`**: its documentation states the real default, `0.0.0.0:3000` (needed in a container; Compose publishes it on the host's loopback only).
 
 ### Internal

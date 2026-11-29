@@ -332,9 +332,12 @@ fn the_admin_key_file_is_read_without_touching_the_environment() {
     std::fs::write(&path, format!("{key}\n")).unwrap();
     let mut vars = isolated_base_vars();
     vars.push(("FERROWARDEN_ADMIN_KEY_FILE", path.display().to_string()));
+    // Whatever the environment holds (a developer may export an admin key),
+    // loading leaves it as it was.
+    let inherited = std::env::var_os("FERROWARDEN_ADMIN_KEY");
     let loaded = load_isolated(dir.path(), &vars);
     // The key stays out of the process environment.
-    assert!(std::env::var("FERROWARDEN_ADMIN_KEY").is_err());
+    assert!(std::env::var_os("FERROWARDEN_ADMIN_KEY") == inherited);
     assert!(!std::env::vars().any(|(_, v)| v == key));
     assert_eq!(loaded.unwrap().admin_key.as_str(), key);
 
