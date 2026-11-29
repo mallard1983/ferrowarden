@@ -294,17 +294,19 @@ Invoke-Compose up -d mock-api ferrowarden ferrowarden-cards ferrowarden-hidden
 
 $adminKey = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($adminKeyFile))
 Write-Sub 'Waiting for ferrowarden to unlock and start accepting requests...'
-$elapsed = 0
-$ready   = $false
-while (-not $ready -and $elapsed -lt 90) {
+# 90 s of wall clock; each request is bounded too, so one that hangs
+# cannot stall the wait.
+$deadline = (Get-Date).AddSeconds(90)
+$ready    = $false
+while (-not $ready -and (Get-Date) -lt $deadline) {
     try {
         $null = Invoke-RestMethod "$ferroUrl/v1/admin/status" `
             -Headers @{ 'X-Admin-Key' = $adminKey } `
+            -TimeoutSec 5 `
             -ErrorAction Stop
         $ready = $true
     } catch {
         Start-Sleep 3
-        $elapsed += 3
     }
 }
 if (-not $ready) {
@@ -314,17 +316,19 @@ if (-not $ready) {
     exit 1
 }
 Write-Sub 'Waiting for ferrowarden-cards (cards switched on)...'
-$elapsed = 0
-$ready   = $false
-while (-not $ready -and $elapsed -lt 90) {
+# 90 s of wall clock; each request is bounded too, so one that hangs
+# cannot stall the wait.
+$deadline = (Get-Date).AddSeconds(90)
+$ready    = $false
+while (-not $ready -and (Get-Date) -lt $deadline) {
     try {
         $null = Invoke-RestMethod "$cardsUrl/v1/admin/status" `
             -Headers @{ 'X-Admin-Key' = $adminKey } `
+            -TimeoutSec 5 `
             -ErrorAction Stop
         $ready = $true
     } catch {
         Start-Sleep 3
-        $elapsed += 3
     }
 }
 if (-not $ready) {
@@ -334,17 +338,19 @@ if (-not $ready) {
     exit 1
 }
 Write-Sub 'Waiting for ferrowarden-hidden (hidden passwords allowed)...'
-$elapsed = 0
-$ready   = $false
-while (-not $ready -and $elapsed -lt 90) {
+# 90 s of wall clock; each request is bounded too, so one that hangs
+# cannot stall the wait.
+$deadline = (Get-Date).AddSeconds(90)
+$ready    = $false
+while (-not $ready -and (Get-Date) -lt $deadline) {
     try {
         $null = Invoke-RestMethod "$hiddenUrl/v1/admin/status" `
             -Headers @{ 'X-Admin-Key' = $adminKey } `
+            -TimeoutSec 5 `
             -ErrorAction Stop
         $ready = $true
     } catch {
         Start-Sleep 3
-        $elapsed += 3
     }
 }
 if (-not $ready) {
@@ -381,6 +387,11 @@ $cardsKeyVal = New-AgentKey $cardsUrl "$secretsDir\test_cards_agent_key" '{"name
 # The agent key of the instance with hidden passwords allowed: the seeded
 # hidden-password item only (the mock API's host is the instance's allowed_targets).
 $hiddenKeyVal = New-AgentKey $hiddenUrl "$secretsDir\test_hidden_agent_key" '{"name":"integration-test-hidden-agent","credentials":["hidden_password_item"],"methods":["*"]}'
+# An empty key would only fail later, in the tests and the secret gate.
+if (-not $agentKeyVal -or -not $cardsKeyVal -or -not $hiddenKeyVal) {
+    Write-Error 'Could not create every test agent key; see the warnings above'
+    exit 1
+}
 
 # ── Write .env.test ───────────────────────────────────────────────────────────
 

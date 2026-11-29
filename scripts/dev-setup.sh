@@ -292,41 +292,28 @@ echo ""
 echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api)..."
 $COMPOSE up -d mock-api ferrowarden ferrowarden-cards ferrowarden-hidden
 
+# Wait until an instance answers /v1/admin/status, for at most 90 s of wall
+# clock. Each request is bounded too, so one that hangs cannot stall the wait.
+wait_ready() {
+    local name="$1" url="$2" deadline=$(( $(date +%s) + 90 ))
+    until curl -sf --max-time 5 "$url/v1/admin/status"         -H "X-Admin-Key: $(cat "$SECRETS_DIR/ferrowarden_admin_key")" > /dev/null 2>&1; do
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "  ERROR: $name did not become ready within 90s" >&2
+            $COMPOSE logs "$name" >&2
+            exit 1
+        fi
+        sleep 3
+    done
+}
+
 echo "  Waiting for ferrowarden to unlock and start accepting requests..."
-elapsed=0
-until curl -sf "$FERROWARDEN_URL/v1/admin/status"         -H "X-Admin-Key: $(cat "$SECRETS_DIR/ferrowarden_admin_key")" > /dev/null 2>&1; do
-    if [ "$elapsed" -ge 90 ]; then
-        echo "  ERROR: ferrowarden did not become ready within 90s" >&2
-        $COMPOSE logs ferrowarden >&2
-        exit 1
-    fi
-    sleep 3
-    elapsed=$((elapsed + 3))
-done
+wait_ready ferrowarden "$FERROWARDEN_URL"
 
 echo "  Waiting for ferrowarden-cards (cards switched on)..."
-elapsed=0
-until curl -sf "$FERROWARDEN_CARDS_URL/v1/admin/status"         -H "X-Admin-Key: $(cat "$SECRETS_DIR/ferrowarden_admin_key")" > /dev/null 2>&1; do
-    if [ "$elapsed" -ge 90 ]; then
-        echo "  ERROR: ferrowarden-cards did not become ready within 90s" >&2
-        $COMPOSE logs ferrowarden-cards >&2
-        exit 1
-    fi
-    sleep 3
-    elapsed=$((elapsed + 3))
-done
+wait_ready ferrowarden-cards "$FERROWARDEN_CARDS_URL"
 
 echo "  Waiting for ferrowarden-hidden (hidden passwords allowed)..."
-elapsed=0
-until curl -sf "$FERROWARDEN_HIDDEN_URL/v1/admin/status"         -H "X-Admin-Key: $(cat "$SECRETS_DIR/ferrowarden_admin_key")" > /dev/null 2>&1; do
-    if [ "$elapsed" -ge 90 ]; then
-        echo "  ERROR: ferrowarden-hidden did not become ready within 90s" >&2
-        $COMPOSE logs ferrowarden-hidden >&2
-        exit 1
-    fi
-    sleep 3
-    elapsed=$((elapsed + 3))
-done
+wait_ready ferrowarden-hidden "$FERROWARDEN_HIDDEN_URL"
 
 echo "  Stack is healthy."
 
@@ -343,7 +330,9 @@ import sys, json
 print(json.load(sys.stdin).get('token', ''), end='')
 " 2>/dev/null)
 if [ -z "$token" ]; then
-    echo "  WARNING: failed to create the agent key at $FERROWARDEN_URL - check the ferrowarden logs" >&2
+    # An empty key would only fail later, in the tests and the secret gate.
+    echo "  ERROR: failed to create the agent key at $FERROWARDEN_URL - check the ferrowarden logs" >&2
+    exit 1
 else
     printf '%s' "$token" > "$SECRETS_DIR/test_agent_key"
     chmod 600 "$SECRETS_DIR/test_agent_key"
@@ -357,7 +346,9 @@ import sys, json
 print(json.load(sys.stdin).get('token', ''), end='')
 " 2>/dev/null)
 if [ -z "$cards_token" ]; then
-    echo "  WARNING: failed to create the agent key at $FERROWARDEN_CARDS_URL - check the ferrowarden-cards logs" >&2
+    # An empty key would only fail later, in the tests and the secret gate.
+    echo "  ERROR: failed to create the agent key at $FERROWARDEN_CARDS_URL - check the ferrowarden-cards logs" >&2
+    exit 1
 else
     printf '%s' "$cards_token" > "$SECRETS_DIR/test_cards_agent_key"
     chmod 600 "$SECRETS_DIR/test_cards_agent_key"
@@ -373,7 +364,9 @@ import sys, json
 print(json.load(sys.stdin).get('token', ''), end='')
 " 2>/dev/null)
 if [ -z "$hidden_token" ]; then
-    echo "  WARNING: failed to create the agent key at $FERROWARDEN_HIDDEN_URL - check the ferrowarden-hidden logs" >&2
+    # An empty key would only fail later, in the tests and the secret gate.
+    echo "  ERROR: failed to create the agent key at $FERROWARDEN_HIDDEN_URL - check the ferrowarden-hidden logs" >&2
+    exit 1
 else
     printf '%s' "$hidden_token" > "$SECRETS_DIR/test_hidden_agent_key"
     chmod 600 "$SECRETS_DIR/test_hidden_agent_key"
