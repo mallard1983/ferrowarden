@@ -78,12 +78,16 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 - **`internal-certs`**: a CA with only one of `ca.crt` and `ca.key`, or a key that is not its certificate's key, is an error with recovery steps instead of being replaced silently (a new CA would break every client that trusts the old one). The server certificate is issued again when it is not valid yet, or when `vaultwarden.key` cannot be read or is not its key.
 - **`ferrowarden-mcp` ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`**, so a proxy from the environment can no longer receive the agent key (in clear text, for a loopback `http://` URL).
 - **An approval prompt whose approval has expired is not sent**, also after a wait in the sender's queue or between retries; it is counted as skipped.
+- **The test stack can no longer touch a production stack in the same checkout.** It is its own Compose project, `ferrowarden-test`, with its secrets in `secrets-test/`. Before, both stacks shared the project name (so the test command could recreate the production services and reuse the `ferrowarden-keys` volume) and `secrets/` (so test setup overwrote production's `bw_client_id` and `bw_client_secret`).
+- **`scripts/check-no-secrets.sh` fails when a search cannot read its input**, instead of reporting that no secret was found.
+- **No test prints a token or secret when it fails**, and no test value that stands for a password, key, token or card is a literal any more: they are drawn at random for each run. The fixed values that remain are known-answer vectors (Bitwarden key derivation and encryption, RFC 5869), now in fixture files with their source noted.
 
 ### Changed
 
 - **Breaking: `vault.backend = "bw-serve"` (in `ferrowarden.toml` or as `FERROWARDEN_VAULT__BACKEND=bw-serve`) is now a startup error**, not a silent fallback. The message says the backend was removed in 0.3.0 and points to [docs/native-vault.md](docs/native-vault.md#upgrading-from-bw-serve). `vault.backend` accepts `native` only (a config that sets it explicitly keeps working). A leftover `bw_serve_url` or `FERROWARDEN_BW_SERVE_URL` is ignored, with a warning. **Upgrading:** if you were on `bw-serve` in 0.2.0, first follow the 0.2.0 upgrade steps (remove the override file, `chown 999:999` the API key files, set `vault.url` if you run outside the bundled Compose file), then upgrade, and remove the unused `bw-data` volume with the same care as before (`vaultwarden-data` holds your vault).
 - `vault_backend` in `GET /v1/admin/status`, the `startup` event, `ferrowarden_build_info` and the admin UI is always `native`. The field stays so that dashboards and SIEM rules keep working.
 - The error for an unreachable vault no longer says "bw serve" (`Vault backend is unreachable`), and the help text of `ferrowarden_vault_excluded_items` no longer mentions `bw serve`.
+- **The test stack** is Compose project `ferrowarden-test` with its secrets in `secrets-test/` (see Upgrading).
 
 ### Fixed
 
@@ -102,12 +106,19 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 - **An explicit `vault.url` equal to the default** (`https://vaultwarden`) is no longer overridden by the deprecated `ui.vaultwarden_url`.
 - **A wildcard in `VW_EXTRA_SANS`** (for example `*.example.test`) no longer stops `internal-certs`; a wildcard over a single label (`*.test`), which no client matches, is refused with a clear message.
 - **`bind_addr`**: its documentation states the real default, `0.0.0.0:3000` (needed in a container; Compose publishes it on the host's loopback only).
+- **Setup and CI**: the GitLab integration job reaches the stack through the `docker` service alias (published on all interfaces for that job only); `dev-setup.ps1` stops when a docker or openssl command fails; `dev-setup.sh` requires `python3` on its own; the documented test command exports the `.env.test` settings; a release asset upload can be retried after a partial upload; the brand-assets script falls back when the heading font is missing.
+- **The Linux secret steps** in `docker-compose.yml` set the owner to UID 999 (the container's user) before `chmod 600`, as the README does.
+- **Test seeders**: they settle on network failures with a deadline, reject duplicate seed names before writing, retry archiving fixtures, keep duplicate cleanup to the item's own organisation, and exit non-zero when a duplicate cannot be trashed.
 
 ### Internal
 
 - The test stack runs one Ferrowarden, the native one, as `ferrowarden` on port 3000 (UI 3001, metrics 9095). `ferrowarden-native` (3003, 3004, 9096), the `bw-serve` service, `.env.test.native` and the Bitwarden CLI pairing (`BW_CLI_VERSION`) are gone; `docker/bw-cli.Dockerfile` is now `docker/setup.Dockerfile`, a pinned `node:*-slim` for the one-shot setup and seed containers only (no Bitwarden CLI; the `bw_client_id`, `bw_client_secret` and `bw_master_password` secret names are unchanged). CI runs the integration suite once per Vaultwarden version, with the same job names.
 - `tests/equivalence.rs` is removed with the backend it compared against. Its coverage is kept as native-only integration tests that derive the expected listing and every expected value from `tests/seed/*.json`: `test_listing_matches_the_seed_data` and `test_every_offered_placeholder_delivers_the_seeded_value`. See [docs/native-vault.md](docs/native-vault.md#how-formats-are-verified) for what vouches for the formats now.
 - Unit tests that built an `AppState` with the `bw-serve` backend (because it needed no credentials) use an in-memory `Vault` that exists only in the test build.
+
+### Upgrading
+
+- **Developers with a test stack**: the test stack is now Compose project `ferrowarden-test`, with its secrets in `secrets-test/`. Run `scripts/dev-setup.sh` (or `.ps1`) again to create it. The old one ran under the shared project name and is not used any more: remove its containers and volumes, and the test files it left in `secrets/`, as [docs/cicd.md](docs/cicd.md#the-test-stack-its-own-project-and-secrets) describes (`down -v` deletes volumes: check that the project is the test stack first). If a production stack runs in the same checkout, restore its `secrets/bw_client_id` and `secrets/bw_client_secret`, which the old test setup overwrote.
 
 ## [0.2.0] — 2026-11-25
 
