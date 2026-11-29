@@ -507,6 +507,7 @@ fn test_config() -> Config {
         allow_private_targets: false,
         allowed_targets: String::new(),
         enforce_credential_hosts: true,
+        allow_http_credentials: false,
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 30,
@@ -1618,6 +1619,7 @@ fn new_login() -> NewLogin {
         password: Zeroizing::new("GENERATED-VALUE-0123456789".to_string()),
         created_by: "homelab-claude".into(),
         approval_required: false,
+        collection_id: COLL_MANAGED.into(),
     }
 }
 
@@ -1665,6 +1667,25 @@ async fn without_the_setting_creating_is_off_and_nothing_is_sent() {
     );
     let e = h.vault.create_login(new_login()).await.unwrap_err();
     assert!(matches!(e, FerroError::CredentialCreateDisabled), "{e}");
+    assert!(
+        h.mock.lock().unwrap().create_auth.is_empty(),
+        "no request was made"
+    );
+}
+
+#[tokio::test]
+async fn a_create_is_written_only_to_the_collection_it_was_approved_for() {
+    let h = managed_harness(COLL_MANAGED).await;
+    h.vault.unlock(pw()).await.unwrap();
+    let new = NewLogin {
+        collection_id: COLL_OTHER.into(),
+        ..new_login()
+    };
+    let e = h.vault.create_login(new).await.unwrap_err();
+    assert!(
+        matches!(&e, FerroError::InvalidRequest(m) if m.contains("managed collection changed")),
+        "{e}"
+    );
     assert!(
         h.mock.lock().unwrap().create_auth.is_empty(),
         "no request was made"

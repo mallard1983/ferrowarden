@@ -808,6 +808,11 @@ impl Vault for NativeVault {
                 }
                 ManagedState::Off => return Err(FerroError::CredentialCreateDisabled),
             };
+            if collection.id != new.collection_id {
+                return Err(FerroError::InvalidRequest(
+                    crate::vault::model::COLLECTION_CHANGED.to_string(),
+                ));
+            }
             let org_key = u.ring.org.get(&collection.organization_id).ok_or(
                 FerroError::ManagedCollectionUnavailable(ManagedProblem::NoOrganizationKey),
             )?;

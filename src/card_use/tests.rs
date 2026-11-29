@@ -1,4 +1,9 @@
 use super::*;
+
+/// The vault item ids the test request uses.
+fn ids() -> std::collections::BTreeMap<String, String> {
+    std::collections::BTreeMap::from([("Visa".to_string(), "c1".to_string())])
+}
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -27,7 +32,7 @@ fn cards(values: &[&str]) -> CardDetail {
 }
 
 fn print(req: &ProxyRequest) -> String {
-    fingerprint("key-1", req, None, &cards(&["number", "code"])).unwrap()
+    fingerprint("key-1", req, None, &cards(&["number", "code"]), &ids()).unwrap()
 }
 
 #[test]
@@ -101,14 +106,14 @@ fn any_change_to_the_request_gives_another_fingerprint() {
 #[test]
 fn a_different_key_card_or_value_set_is_another_request() {
     let req = request();
-    let base = fingerprint("key-1", &req, None, &cards(&["number", "code"])).unwrap();
+    let base = fingerprint("key-1", &req, None, &cards(&["number", "code"]), &ids()).unwrap();
     assert_ne!(
         base,
-        fingerprint("key-2", &req, None, &cards(&["number", "code"])).unwrap()
+        fingerprint("key-2", &req, None, &cards(&["number", "code"]), &ids()).unwrap()
     );
     assert_ne!(
         base,
-        fingerprint("key-1", &req, None, &cards(&["number"])).unwrap()
+        fingerprint("key-1", &req, None, &cards(&["number"]), &ids()).unwrap()
     );
     let other: BTreeMap<String, BTreeSet<String>> = BTreeMap::from([(
         "Mastercard".to_string(),
@@ -120,14 +125,18 @@ fn a_different_key_card_or_value_set_is_another_request() {
             "key-1",
             &req,
             None,
-            &CardDetail::new(&other, &BTreeSet::new())
+            &CardDetail::new(&other, &BTreeSet::new()),
+            &ids()
         )
         .unwrap()
     );
     // Using another credential as well is another request.
     let mut with_other = cards(&["number", "code"]);
     with_other.others = vec!["ordinary".to_string()];
-    assert_ne!(base, fingerprint("key-1", &req, None, &with_other).unwrap());
+    assert_ne!(
+        base,
+        fingerprint("key-1", &req, None, &with_other, &ids()).unwrap()
+    );
 }
 
 #[test]
@@ -139,17 +148,20 @@ fn capture_entries_are_part_of_the_request() {
         ttl_secs: ttl,
     };
     let c = cards(&["number"]);
-    let none = fingerprint("k", &req, None, &c).unwrap();
-    assert_eq!(none, fingerprint("k", &req, Some(&[]), &c).unwrap());
+    let none = fingerprint("k", &req, None, &c, &ids()).unwrap();
+    assert_eq!(none, fingerprint("k", &req, Some(&[]), &c, &ids()).unwrap());
     let one = [spec("json:/token", "tok", None)];
-    let with = fingerprint("k", &req, Some(&one), &c).unwrap();
+    let with = fingerprint("k", &req, Some(&one), &c, &ids()).unwrap();
     assert_ne!(none, with);
     for other in [
         [spec("json:/other", "tok", None)],
         [spec("json:/token", "tok2", None)],
         [spec("json:/token", "tok", Some(60))],
     ] {
-        assert_ne!(with, fingerprint("k", &req, Some(&other), &c).unwrap());
+        assert_ne!(
+            with,
+            fingerprint("k", &req, Some(&other), &c, &ids()).unwrap()
+        );
     }
 }
 
@@ -172,4 +184,17 @@ fn the_fingerprint_is_not_made_of_text_that_could_be_confused() {
     b.url = "https://shop.example/a".into();
     b.headers = HashMap::from([("Xb".to_string(), String::new())]);
     assert_ne!(print(&a), print(&b));
+}
+
+#[test]
+fn the_vault_item_behind_a_card_name_is_part_of_the_request() {
+    let req = request();
+    let c = cards(&["number", "code"]);
+    let base = fingerprint("key-1", &req, None, &c, &ids()).unwrap();
+    // The same name, another vault item: not what the human approved.
+    let replaced = BTreeMap::from([("Visa".to_string(), "c2".to_string())]);
+    assert_ne!(
+        base,
+        fingerprint("key-1", &req, None, &c, &replaced).unwrap()
+    );
 }

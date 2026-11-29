@@ -284,7 +284,7 @@ The `body` is always a string. If the target returned JSON, it is a JSON string 
 
 Every credential value used in the request is redacted (`[REDACTED]`) wherever it appears in the response body or header values, in raw, JSON-escaped, URL-encoded or base64 form. Every captured session value of the calling key is replaced with `[CAPTURED:name]` the same way, whether or not the request used it. Responses larger than `max_response_bytes` (default 10 MiB) are rejected.
 
-When the request had a `capture`, the response also has a `captures` list, in request order: `[{ "as": "portainer", "status": "captured", "expires_at": "2026-01-01T12:30:00Z" }]`. `status` is one of `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired`, `limit_reached`, `card_number` (the value holds a card number: never stored); `expires_at` is only there for `captured`. It never holds a value.
+When the request had a `capture`, the response also has a `captures` list, in request order: `[{ "as": "portainer", "status": "captured", "expires_at": "2026-01-01T12:30:00Z" }]`. `status` is one of `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired`, `limit_reached`, `card_number` (the value holds a card number: never stored), `vault_locked` (the vault was locked while the request was out: not stored into the next unlock); `expires_at` is only there for `captured`. It never holds a value.
 
 **Errors**
 | Status | Condition |

@@ -68,9 +68,9 @@ impl<S: Send + Sync> FromRequestParts<S> for RequestContext {
     }
 }
 
-/// The TCP peer address; 127.0.0.1 when ConnectInfo is absent (unit tests,
+/// The TCP peer address, or `None` when ConnectInfo is absent (unit tests,
 /// manual serve).
-fn peer_ip(request: &Request) -> IpAddr {
+fn peer_ip(request: &Request) -> Option<IpAddr> {
     // Read ConnectInfo from extensions rather than using it as a function-level
     // extractor: the Option<ConnectInfo<_>> extractor has trait bound
     // complications in Axum 0.8; reading extensions directly is more reliable.
@@ -78,21 +78,36 @@ fn peer_ip(request: &Request) -> IpAddr {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip())
-        .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]))
 }
 
+/// The address recorded when the peer is unknown.
+const UNKNOWN_PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
 /// The client IP: the TCP peer address, or — when the peer is a trusted proxy
-/// — the rightmost untrusted address in `X-Forwarded-For`. Falls back to
-/// 127.0.0.1 when ConnectInfo is absent (unit tests, manual serve).
-fn resolve_client_ip(request: &Request, peer: IpAddr, trusted: &[Cidr]) -> IpAddr {
+/// — the rightmost untrusted address in `X-Forwarded-For`, read across every
+/// `X-Forwarded-For` field in the order received. A request without a known
+/// peer is never given that trust: it is recorded as 127.0.0.1 and its
+/// `X-Forwarded-For` is ignored.
+fn resolve_client_ip(request: &Request, peer: Option<IpAddr>, trusted: &[Cidr]) -> IpAddr {
+    let Some(peer) = peer else {
+        return UNKNOWN_PEER;
+    };
     if trusted.is_empty() {
         return peer;
     }
-    let xff = request
+    // One list, as if the fields were one comma-separated field. A field
+    // that is not text stops the walk like a malformed entry ("!").
+    let fields: Vec<&str> = request
         .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok());
-    client_ip(peer, xff, trusted)
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|v| v.to_str().unwrap_or("!"))
+        .collect();
+    if fields.is_empty() {
+        return client_ip(peer, None, trusted);
+    }
+    let joined = fields.join(",");
+    client_ip(peer, Some(&joined), trusted)
 }
 
 /// Axum middleware: attach a [`RequestContext`] and set `X-Request-Id`.
@@ -103,7 +118,7 @@ pub async fn request_context(
 ) -> Response {
     let peer = peer_ip(&request);
     let mut ctx = RequestContext::new(resolve_client_ip(&request, peer, &trusted));
-    ctx.peer_ip = peer;
+    ctx.peer_ip = peer.unwrap_or(UNKNOWN_PEER);
     let request_id = ctx.request_id.clone();
     request.extensions_mut().insert(ctx);
 

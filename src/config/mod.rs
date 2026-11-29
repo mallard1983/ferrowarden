@@ -91,6 +91,15 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub enforce_credential_hosts: bool,
 
+    /// Let credentials be sent over plain `http`. Default: false, and then a
+    /// request that uses a vault credential must go to an `https://` URL.
+    /// Read at startup only. Even when it is on, a credential goes over
+    /// `http` only to a host its vault item names with an explicit
+    /// `http://` URI (a URI without a scheme matches `https` only), and a
+    /// payment card never does.
+    #[serde(default)]
+    pub allow_http_credentials: bool,
+
     /// How often (seconds) to sync with Vaultwarden, refresh the
     /// credential cache and re-check the lock state. 0 disables the refresh.
     #[serde(default = "default_refresh_interval_secs")]

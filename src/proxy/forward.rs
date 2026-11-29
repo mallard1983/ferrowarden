@@ -12,7 +12,9 @@ use zeroize::Zeroizing;
 
 use crate::error::{FerroError, FerroResult};
 use crate::net::{BlockedTarget, TargetPolicy};
-use crate::proxy::scrub::{cards, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret};
+use crate::proxy::scrub::{
+    cards, name_holds_secret, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret,
+};
 
 /// A header map whose values are zeroed on drop.
 /// Zeroizing<HashMap<_,_>> is not possible because HashMap doesn't implement
@@ -135,14 +137,23 @@ pub async fn send_request(
     let mut req = client.request(method, target.clone());
 
     // Apply substituted headers. The Ferrowarden agent key header is never
-    // forwarded — it only exists on the outer ferrowarden request.
+    // forwarded — it only exists on the outer ferrowarden request. Neither
+    // are hop-by-hop headers (this is an ordinary forward, not a tunnel):
+    // the fixed ones, and any the request's `Connection` header names.
+    let nominated = connection_nominated(
+        substituted_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+            .map(|(_, v)| v.as_str()),
+    );
     for (key, value) in &substituted_headers {
-        let lower = key.to_lowercase();
+        let lower = key.to_ascii_lowercase();
         // Drop ferrowarden-internal headers (x-fw-*) — forward everything else
         // including Authorization which now contains the real credential value
-        if !lower.starts_with("x-fw-") {
-            req = req.header(key.as_str(), value.as_str());
+        if lower.starts_with("x-fw-") || is_hop_by_hop(&lower) || nominated.contains(&lower) {
+            continue;
         }
+        req = req.header(key.as_str(), value.as_str());
     }
 
     if let Some(ref body) = substituted_body {
@@ -192,23 +203,28 @@ pub const CARD_BINARY_WITHHELD: &str =
 
 pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool) -> ProxyResponse {
     // Collect response headers — filter out transfer-encoding and similar
-    // hop-by-hop headers that shouldn't be proxied — and scrub every value.
+    // hop-by-hop headers that shouldn't be proxied (the fixed ones and any
+    // the `Connection` header names) — and scrub every value. A header whose
+    // *name* holds a secret (or, for a card forward, a card shape) is left
+    // out whole: a name can't be redacted without making another header.
+    let nominated = connection_nominated(
+        up.headers
+            .get_all(reqwest::header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
     let resp_headers: HashMap<String, String> = up
         .headers
         .iter()
         .filter(|(name, _)| {
-            !matches!(
-                name.as_str(),
-                "transfer-encoding"
-                    | "connection"
-                    | "keep-alive"
-                    | "proxy-authenticate"
-                    | "proxy-authorization"
-                    | "te"
-                    | "trailer"
-                    | "upgrade"
-                    | "content-length"
-            )
+            let name = name.as_str();
+            !(is_hop_by_hop(name)
+                || name == "content-length"
+                || nominated.iter().any(|n| n == name))
+        })
+        .filter(|(name, _)| {
+            let name = name.as_str();
+            !name_holds_secret(name, secrets) && !(card && cards::scrub_text(name) != name)
         })
         .filter_map(|(name, value)| {
             value.to_str().ok().map(|v| {
@@ -255,6 +271,33 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool
         upstream_bytes: up.body.len(),
         captures: None,
     }
+}
+
+/// The hop-by-hop headers of RFC 9110 section 7.6.1 (lower case): meaningful
+/// for one connection only, never forwarded in either direction.
+fn is_hop_by_hop(lower: &str) -> bool {
+    matches!(
+        lower,
+        "connection"
+            | "proxy-connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+/// The header names (lower case) that `Connection` header values nominate as
+/// hop-by-hop.
+fn connection_nominated<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
+    values
+        .flat_map(|v| v.split(','))
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect()
 }
 
 /// Map a reqwest error to a FerroError without ever including the URL: the

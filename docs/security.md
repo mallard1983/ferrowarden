@@ -121,14 +121,14 @@ Ferrowarden's HTTP client is configured with `redirect::Policy::none()`, so it d
 
 ### 8. Response Scrubbing
 
-First, every credential value substituted into the request is removed from the response body, every response header value, and any error message — in its raw form and its JSON-escaped, URL-encoded, and base64 (standard and URL-safe, padded and unpadded) encodings. Values shorter than 4 characters are not exact-matched (they would shred ordinary text). The URL-encoded form is matched with upper and lower case hex. If a UTF-8 body is JSON and a decoded string still holds a value (the target escaped it in a way the text match does not know: PHP's `\/`, Go's `\u0026`, every character as `\uXXXX`), the body is scrubbed string by string and re-serialized, so its formatting may change in that case only. Matches are replaced longest first across all values. Non-UTF-8 bodies are scrubbed byte-wise and returned base64-encoded.
+First, every credential value substituted into the request is removed from the response body, every response header value, and any error message — in its raw form and its JSON-escaped, URL-encoded, and base64 (standard and URL-safe, padded and unpadded) encodings. Values shorter than 4 characters are not exact-matched (they would shred ordinary text), and usernames, TOTP codes and boolean fields are not exact-matched at all ([what is scrubbed](#13-credential-host-binding)); payment card codes and expiries are handled by shape instead (property 23). The URL-encoded form is matched with upper and lower case hex. A UTF-8 body that is JSON is checked **member by member, duplicate members included** (a parsed value keeps only the last of two members with one name, so an earlier one is looked at in the text): every string, member name and number, decoded, so a value the target escaped in a way the text match does not know is found too (PHP's `\/`, Go's `\u0026`, every character as `\uXXXX`). A body with nothing to remove keeps its exact bytes; when replacing the value in the text leaves valid JSON with nothing left in any member (and no two members made alike), that is returned, formatting kept. Otherwise the body is scrubbed member by member and re-serialized: a replacement never breaks an escape or leaves a number unquoted, a secret that came back as a JSON number becomes the string `[REDACTED]`, and two member names that scrub alike keep both members (`[REDACTED] (2)`). Last, the text that will be returned is searched once more for every encoding of every value, so a value spread across JSON tokens is removed too. A **response header whose name** holds a value is left out whole. Matches are replaced longest first across all values. Non-UTF-8 bodies are scrubbed byte-wise and returned base64-encoded.
 
-The same exact-value pass also removes every value in the calling key's [captured sessions](sessions.md), replaced with `[CAPTURED:name]` (property 20).
+The same exact-value pass also removes every value in the calling key's [captured sessions](sessions.md), replaced with `[CAPTURED:name]` (property 20), and every session value the request sent, even one deleted or replaced while the request was out.
 
 Then the body is run through a set of regex patterns that redact:
 
 - Bearer tokens (`Bearer <value>`)
-- API key/secret/password JSON fields
+- API key/secret/password JSON fields (in a JSON body, by member: the whole value of a member named `password`, `secret`, `api_key`, `access_token` and the like, eight characters or more, is replaced, whatever it holds)
 - Proxmox PVEAPIToken values
 - Basic auth credentials in URLs (`https://user:pass@host/`)
 - PEM private key blocks
@@ -178,7 +178,7 @@ When `FERROWARDEN_KEYS_FILE` is configured, agent keys survive container restart
 
 ### 12. Hop-by-Hop Header Stripping
 
-The following headers are removed from forwarded responses: `transfer-encoding`, `connection`, `keep-alive`, `proxy-authenticate`, `proxy-authorization`, `te`, `trailer`, `upgrade`.
+The following headers are removed in both directions, from the agent's request before it is sent and from the target's response: `connection`, `proxy-connection`, `keep-alive`, `proxy-authenticate`, `proxy-authorization`, `te`, `trailer`, `transfer-encoding`, `upgrade`, and every header that a `Connection` header names. `content-length` is also dropped from the response (the body may have changed size).
 
 **Why this matters:** These headers are specific to a single hop and have no meaning when proxied. Including them could confuse the agent's HTTP client or expose internal connection details.
 
@@ -189,10 +189,13 @@ With `enforce_credential_hosts = true` (the default), each credential may only b
 | URI on the vault item | Matches |
 |---|---|
 | `https://api.example.com` | `https://api.example.com/...` on port 443 only |
-| `http://mock-api:7777` | `http://mock-api:7777/...` only |
-| `nas.lan` (no scheme) | `nas.lan` over http or https, any port |
+| `http://mock-api:7777` | `http://mock-api:7777/...` only, and only with `allow_http_credentials` on |
+| `nas.lan` (no scheme) | `https://nas.lan/...` on any port; never `http` |
+| `shop.example:443` (no scheme, a port) | `https://shop.example/...` on port 443 only |
 
-Host matching is exact and case-insensitive (`api.example.com.evil.net` does not match). An item with no URIs cannot be used until a URI is added. The check runs before any value is fetched, and a refused request is never sent (`403`).
+Host matching is exact and case-insensitive (`api.example.com.evil.net` does not match); one trailing dot is ignored, since `shop.example.` names the same host. A port written in the URI always restricts the port, even the scheme's default one.
+
+**Credentials over plain http are off by default.** A request that uses any vault credential must go to an `https://` URL, whatever the item's URIs say and even with `enforce_credential_hosts = false`. An operator with a service that has no TLS (a homelab NAS, say) can set `allow_http_credentials = true` at startup (logged as a warning, and recorded in the `startup` event); even then, with host binding on, a credential goes over `http` only to a URI that says `http://` on purpose, because a URI without a scheme means `https`. With `enforce_credential_hosts = false` there is no binding to check, so the two settings together send credentials over `http` to any target. A payment card never goes over `http`. An item with no URIs cannot be used until a URI is added. The check runs before any value is fetched, and a refused request is never sent (`403`).
 
 Binding applies to every value of an item — username, TOTP, notes and custom fields as well as the password. Where the bindings come from:
 
@@ -214,6 +217,8 @@ Every address a target resolves to is checked inside Ferrowarden's DNS resolver,
 - **Always refused:** the vault endpoint (`vault.url`'s host and port; by host name, and by resolved IP + port), the hosts of the configured [notifier URLs](notifications.md#notifier-hosts-are-off-limits-to-agents) (an agent must not be able to post fake notifications or flood your phone), unspecified, multicast and broadcast addresses.
 - **Refused unless allowed:** loopback, RFC 1918 private, CGNAT, link-local (including `169.254.169.254` cloud metadata), IPv6 ULA/link-local, and other non-public ranges. Allow specific ones with `allowed_targets` (CIDRs, IPs, or host names) or all of them with `allow_private_targets = true`.
 - **Allowed:** public addresses.
+
+Host names are compared in one form: lower case, without IPv6 brackets, and without a trailing root dot, so `vaultwarden.` is refused like `vaultwarden`. The deny list never fails open: when the vault's or a notifier's host name can't be resolved, the addresses it last resolved to are kept, and if it has never resolved, **forwarding is paused** (`403`) until it does, because an address the deny list can't name could otherwise be reached by an alias or an IP literal.
 
 `HTTP_PROXY`/`HTTPS_PROXY` environment variables are ignored for forwarded requests, since a proxy would resolve the target itself and bypass this check.
 
@@ -375,11 +380,11 @@ A card value is never sent without a human's approval of that exact request.
 
 - **Off by default.** `vault.allow_cards` is `false` unless the operator sets it, at startup, in the configuration. No API, UI control or runtime toggle can change it. Off, a card item is counted (`cards_disabled`), never offered, and none of its values is decrypted.
 - **Every use asks.** Any forward that uses a card value is held until a person approves it; no key policy, item field or setting turns that off. The approval (`card_use`) is bound to a fingerprint of the request as the agent sent it (key, method, URL, headers, body, `capture` entries, the card items and values), is consumed by the first request that matches, and never becomes a grant. Grants never cover a card. One approval decides the whole request and makes no grant for the other items it uses.
-- **Bound to hosts, only over https.** A card is offered only with a `ferrowarden_uris` binding, and is sent only to those hosts, like any credential, and only to an `https://` URL: a binding without a scheme, which matches `http` for other items, does not let a card cross the network in clear text, and neither does `enforce_credential_hosts = false`.
+- **Bound to hosts, only over https.** A card is offered only with a `ferrowarden_uris` binding, and is sent only to those hosts, like any credential, and only to an `https://` URL: neither `allow_http_credentials` nor an `http://` binding nor `enforce_credential_hosts = false` lets a card cross the network in clear text.
 - **Checked again after the wait.** The approval wait can be long. After it, every check runs again on the vault, the bindings and the target policy as they are then, and values are fetched from that new plan: a binding removed while the request waited stops it, and a request whose cards changed (or that came to use a card it was not approved for) is refused before any value is read.
 - **No session carries a card.** A session is sent later without any approval, so a request that uses a card cannot `capture` one, and no captured value that holds a card number is stored (`card_number`; it is scrubbed from the response).
 - **Nothing shows a value.** The approval page, the prompt, the admin API, events (`NAME:number` labels), metrics and logs name the card and the values used (`number`, `code`) and never a value, a digit or the last four digits.
-- **Scrubbing.** The number is scrubbed like a password and in every common written form (digits, groups of four with spaces, dashes or plus signs, Amex 4-6-5). The security code and expiry are too short to scrub by value (`MIN_SCRUB_LEN` is 4), so they are marked unscrubbed like a TOTP code, and a response to a request that used a card is scrubbed of the shapes they come back in: JSON members named like a security code (`code` only beside a card-number-like member), `cvv=` parameters, and any 13 to 19 digit Luhn-valid sequence that starts like a card number (millisecond timestamps and other ids are left alone). A response body that is not valid UTF-8 is withheld whole rather than scrubbed, since a code in it could be in any encoding. A code that a target writes in some other way is not caught: the human's approval of the request is the protection that matters. ([approvals.md](approvals.md#cards-every-use))
+- **Scrubbing.** The number is scrubbed like a password and in every common written form (digits, groups of four with spaces, dashes or plus signs, Amex 4-6-5). The security code and expiry are too short to scrub by value (`MIN_SCRUB_LEN` is 4), so they are marked unscrubbed like a TOTP code, and a response to a request that used a card is scrubbed of the shapes they come back in: JSON members named like a security code (`code` only beside a card-number-like member) or like an expiry (`exp_month`, `exp_year`, `expiry`, `expiration_date` and the like), `cvv=` parameters, any 13 to 19 digit Luhn-valid sequence that starts like a card number (millisecond timestamps and other ids are left alone), a JSON number whose integer digits are one (the whole number goes), and a header whose name holds one. A response body that is not valid UTF-8 is withheld whole rather than scrubbed, since a code in it could be in any encoding. A code that a target writes in some other way is not caught: the human's approval of the request is the protection that matters. ([approvals.md](approvals.md#cards-every-use))
 
 ### 19. The Metrics Listener
 

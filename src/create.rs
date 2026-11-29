@@ -221,6 +221,9 @@ impl CreatePayload {
 #[derive(Serialize)]
 struct Canonical<'a> {
     agent: &'a str,
+    /// The managed collection the item goes to: an approval for one
+    /// collection never covers a write to another with the same name.
+    collection: &'a str,
     name: &'a str,
     username: Option<&'a str>,
     uris: Vec<&'a str>,
@@ -242,10 +245,11 @@ impl CreateRequest {
     /// options and the approval flag. The same request from the same key has
     /// the same fingerprint (the URIs in any order); change any field, or ask
     /// from another key, and it differs.
-    pub fn fingerprint(&self, agent_id: &str) -> String {
+    pub fn fingerprint(&self, agent_id: &str, collection_id: &str) -> String {
         let uris = self.sorted_uris();
         let canonical = Canonical {
             agent: agent_id,
+            collection: collection_id,
             name: &self.name,
             username: self.username.as_deref(),
             uris: uris.iter().map(String::as_str).collect(),
@@ -376,7 +380,7 @@ async fn run_inner(
         state,
         agent,
         ctx,
-        &req.fingerprint(&agent.id),
+        &req.fingerprint(&agent.id, &collection.id),
         &req.detail(&collection.name),
     )
     .await?;
@@ -396,6 +400,21 @@ async fn run_inner(
     }
     fresh(state).await?;
     ensure_absent(state, &req.name).await?;
+    // The collection the configured name resolves to now must be the one the
+    // human approved: the write is bound to its id as well, so no window
+    // remains between this check and the write.
+    match state.vault.managed_collection().await? {
+        ManagedState::Usable(now) if now.id == collection.id => {}
+        ManagedState::Usable(_) => {
+            return Err(FerroError::InvalidRequest(
+                crate::vault::model::COLLECTION_CHANGED.to_string(),
+            ))
+        }
+        ManagedState::Off => return Err(FerroError::CredentialCreateDisabled),
+        ManagedState::Unavailable { problem, .. } => {
+            return Err(FerroError::ManagedCollectionUnavailable(problem))
+        }
+    }
 
     let value = generate::generate(req.charset, req.length)?;
     let new = NewLogin {
@@ -405,6 +424,7 @@ async fn run_inner(
         password: value,
         created_by: agent.name.clone(),
         approval_required: req.approval_required,
+        collection_id: collection.id.clone(),
     };
     // The value moves into the vault call and is wiped when it is dropped.
     if let Err(e) = state.vault.create_login(new).await {

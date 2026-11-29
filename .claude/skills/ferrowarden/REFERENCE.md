@@ -41,7 +41,7 @@ Substitutes placeholders, forwards the request, and returns the scrubbed respons
 | `headers` | object | Response headers from the target (hop-by-hop stripped) |
 | `body` | string | Target response body; substituted values and credential patterns replaced with `[REDACTED]` |
 | `body_encoding` | string | `"utf8"`, or `"base64"` when the response was binary |
-| `captures` | array | Only when the request had `capture`: `[{ "as", "status", "expires_at" }]` per entry. `status`: `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired`, `limit_reached`, `card_number`. `expires_at` only for `captured`. Never a value |
+| `captures` | array | Only when the request had `capture`: `[{ "as", "status", "expires_at" }]` per entry. `status`: `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired`, `limit_reached`, `card_number`, `vault_locked`. `expires_at` only for `captured`. Never a value |
 
 ---
 

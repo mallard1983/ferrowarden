@@ -225,7 +225,7 @@ The notifier URLs are operator configuration and are not subject to the agent ta
 - A request to a notifier's **host name** is refused with `403` and reason `target_blocked`, on any port, even if the name is also in `allowed_targets`.
 - An **IP address** that a notifier name resolves to (or an IP-literal notifier URL) is refused on the notifier's port, in the pre-flight check and again when the connection is made. If the operator lists a different host name in `allowed_targets` that shares the notifier's address and port (as the test stack's `mock-api` and `notify-sink` aliases do), that explicit entry decides for that name.
 
-The deny list is checked in the same two places as the vault-endpoint block: the pre-flight check of the target URL and the DNS resolver the outbound connection uses. Forwarded requests never follow redirects.
+A trailing dot (`gotify.lan.`) names the same host and is refused the same way. If a notifier's host name can't be resolved, the addresses it last resolved to stay on the deny list; if it has never resolved, forwarding is paused until it does (see [security.md](security.md#14-outbound-target-policy-ssrf-protection)). The deny list is checked in the same two places as the vault-endpoint block: the pre-flight check of the target URL and the DNS resolver the outbound connection uses. Forwarded requests never follow redirects.
 
 ## Testing the setup
 

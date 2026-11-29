@@ -15,6 +15,7 @@ fn policy(allowed: &str) -> Arc<TargetPolicy> {
         allow_private_targets: false,
         allowed_targets: allowed.to_string(),
         enforce_credential_hosts: true,
+        allow_http_credentials: false,
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 5,
@@ -28,7 +29,12 @@ fn policy(allowed: &str) -> Arc<TargetPolicy> {
         events: Default::default(),
         ui: Default::default(),
         notify: Default::default(),
-        vault: crate::config::VaultConfig::default(),
+        // An IP literal: the default `vaultwarden` resolves only in Docker,
+        // and the deny list refuses to forward while it can't be resolved.
+        vault: crate::config::VaultConfig {
+            url: "https://127.0.0.2:9".to_string(),
+            ..Default::default()
+        },
         metrics: Default::default(),
         sessions: Default::default(),
         approval: Default::default(),
@@ -225,4 +231,32 @@ fn a_card_forward_scrubs_card_shapes_from_headers_and_text_and_withholds_binary(
     let calm = "{ \"a\" : 1,  \"id\": 1700000000000 }";
     let up = answer(calm.as_bytes(), &[]);
     assert_eq!(render_response(&up, &[], true).body, calm);
+}
+
+#[test]
+fn a_response_header_whose_name_holds_a_secret_or_is_hop_by_hop_is_left_out() {
+    let secret = crate::test_values::random_secret();
+    let pan = crate::test_values::random_card_number();
+    let up = answer(
+        b"{}",
+        &[
+            (&format!("x-{secret}"), "harmless"),
+            (&format!("x-{pan}"), "harmless"),
+            ("connection", "x-hop, Keep-Alive"),
+            ("x-hop", "per-connection"),
+            ("x-kept", "end-to-end"),
+        ],
+    );
+    let out = render_response(&up, &[Secret::redacted(&secret)], false);
+    let names: Vec<&str> = out.headers.keys().map(String::as_str).collect();
+    assert!(!names.iter().any(|n| n.contains(&secret)), "{names:?}");
+    assert!(
+        !names.contains(&"connection") && !names.contains(&"x-hop"),
+        "{names:?}"
+    );
+    assert!(names.contains(&"x-kept"), "{names:?}");
+    // Not a card forward: a card-shaped name is not looked for.
+    assert!(names.iter().any(|n| n.contains(&pan)), "{names:?}");
+    let card = render_response(&up, &[Secret::redacted(&secret)], true);
+    assert!(!card.headers.keys().any(|n| n.contains(&pan)));
 }

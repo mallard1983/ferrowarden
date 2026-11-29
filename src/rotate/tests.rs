@@ -270,7 +270,7 @@ fn a_rotation_is_never_the_approval_of_a_create() {
         length: r.length,
         approval_required: false,
     }
-    .fingerprint("key-1");
+    .fingerprint("key-1", "coll-1");
     assert_ne!(rotate, create);
 }
 

@@ -26,6 +26,7 @@ fn login() -> NewLogin {
         password: Zeroizing::new(PASSWORD.to_string()),
         created_by: "homelab-claude".into(),
         approval_required: false,
+        collection_id: "unused-by-the-body-builder".into(),
     }
 }
 

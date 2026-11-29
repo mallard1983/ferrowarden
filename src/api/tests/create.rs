@@ -874,3 +874,53 @@ async fn a_key_revoked_while_the_create_waited_is_unauthorized_and_nothing_is_wr
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(fake(&s.state).create_calls(), 0);
 }
+
+#[tokio::test]
+async fn a_collection_changed_while_the_create_waited_writes_nothing() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let (st, r) = approved_then_changed(&s, &token, || async {
+        // The configured name now resolves to another collection.
+        let ManagedState::Usable(mut other) = usable() else {
+            unreachable!()
+        };
+        other.id = "another-collection".to_string();
+        fake(&s.state).set_managed(ManagedState::Usable(other));
+    })
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("managed collection changed"),
+        "{r}"
+    );
+    assert_eq!(fake(&s.state).create_calls(), 0, "nothing was written");
+}
+
+#[tokio::test]
+async fn an_approval_for_one_collection_does_not_cover_a_retry_into_another() {
+    let s = setup(|_| {}).await; // wait_secs = 1
+    let token = s.key("agent-a").await;
+    let (_, resp) = s.create(&token, body_for(NAME)).await;
+    assert_eq!(resp["code"], "approval_pending");
+    let id = resp["approval_id"].as_str().unwrap().to_string();
+
+    // The configured name now resolves to another collection; then the
+    // human approves the open request.
+    let ManagedState::Usable(mut other) = usable() else {
+        unreachable!()
+    };
+    other.id = "another-collection".to_string();
+    fake(&s.state).set_managed(ManagedState::Usable(other));
+    let (st, body) = s.decide(&id, "approve", None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    // The retry is for the other collection: a new question, nothing written.
+    let (st, resp) = s.create(&token, body_for(NAME)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approval_pending");
+    assert_ne!(resp["approval_id"].as_str().unwrap(), id);
+    assert_eq!(fake(&s.state).create_calls(), 0);
+}

@@ -164,19 +164,144 @@ pub fn scrub_response_with(body: &str, secrets: &[Secret<'_>]) -> String {
     result
 }
 
-fn json_mentions(value: &Value, needles: &[Zeroizing<String>]) -> bool {
-    match value {
-        Value::String(s) => needles.iter().any(|n| s.contains(n.as_str())),
-        Value::Array(items) => items.iter().any(|v| json_mentions(v, needles)),
-        Value::Object(map) => map.iter().any(|(k, v)| {
-            needles.iter().any(|n| k.contains(n.as_str())) || json_mentions(v, needles)
-        }),
-        _ => false,
+/// JSON member names whose string values are always removed from a JSON
+/// body: the structural form of the generic credential-field pattern
+/// (compared without regard to case).
+const CREDENTIAL_MEMBERS: [&str; 12] = [
+    "api_key",
+    "apikey",
+    "api_token",
+    "apitoken",
+    "secret",
+    "password",
+    "passwd",
+    "access_token",
+    "auth_token",
+    "private_key",
+    "privatekey",
+    "client_secret",
+];
+
+/// A value under a credential-named member that is long enough to be one
+/// (the generic pattern's 8 characters).
+const CREDENTIAL_MIN_CHARS: usize = 8;
+
+fn is_credential_member(name: &str) -> bool {
+    CREDENTIAL_MEMBERS
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(name))
+}
+
+fn holds_credential(name: &str, value: &Value) -> bool {
+    is_credential_member(name)
+        && matches!(value, Value::String(s)
+            if s.chars().count() >= CREDENTIAL_MIN_CHARS && s != REDACTED)
+}
+
+/// Does one decoded text (a string, a member name, a number's digits) hold
+/// a secret or a credential shape?
+fn text_needs_scrub(text: &str, needles: &[Zeroizing<String>]) -> bool {
+    needles.iter().any(|n| text.contains(n.as_str()))
+        || compiled_patterns().iter().any(|(re, _)| re.is_match(text))
+}
+
+/// Walks a JSON text member by member, **duplicates included** (a parsed
+/// `Value` keeps only the last of two members with one name), and says
+/// whether anything in it needs scrubbing.
+struct NeedsScrub<'a> {
+    needles: &'a [Zeroizing<String>],
+    /// Count two members with one name as needing it: a text replacement
+    /// that made two names alike would otherwise lose a member.
+    no_duplicates: bool,
+    /// This value sits directly under a credential-named member: a string
+    /// long enough to be a credential needs scrubbing whatever it holds.
+    under_credential: bool,
+}
+
+impl NeedsScrub<'_> {
+    /// The same walk for a value one level down.
+    fn child(&self, under_credential: bool) -> Self {
+        Self {
+            needles: self.needles,
+            no_duplicates: self.no_duplicates,
+            under_credential,
+        }
     }
 }
 
-/// Scrub every string (keys and values) of a JSON value in place.
-fn scrub_json_strings(value: &mut Value, secrets: &[Secret<'_>]) {
+impl<'de> serde::de::DeserializeSeed<'de> for NeedsScrub<'_> {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NeedsScrub<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<bool, E> {
+        Ok(text_needs_scrub(&v.to_string(), self.needles))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<bool, E> {
+        Ok(text_needs_scrub(&v.to_string(), self.needles))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<bool, E> {
+        Ok(text_needs_scrub(&v.to_string(), self.needles))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+        let credential =
+            self.under_credential && v.chars().count() >= CREDENTIAL_MIN_CHARS && v != REDACTED;
+        Ok(credential || text_needs_scrub(v, self.needles))
+    }
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let mut any = false;
+        while let Some(hit) = seq.next_element_seed(self.child(false))? {
+            any |= hit;
+        }
+        Ok(any)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut any = false;
+        let mut names = std::collections::HashSet::new();
+        while let Some(name) = map.next_key::<String>()? {
+            any |= text_needs_scrub(&name, self.needles);
+            if self.no_duplicates && !names.insert(name.clone()) {
+                any = true;
+            }
+            // Walked like any value, duplicates included, whatever is under
+            // a credential name (an object, an array, a string).
+            any |= map.next_value_seed(self.child(is_credential_member(&name)))?;
+        }
+        Ok(any)
+    }
+}
+
+/// A member name that is not yet in `map`: `name`, or `name (2)`, `name (3)`
+/// and so on. Two names that scrub to the same text keep both members.
+fn free_name(map: &serde_json::Map<String, Value>, name: String) -> String {
+    if !map.contains_key(&name) {
+        return name;
+    }
+    (2..)
+        .map(|n| format!("{name} ({n})"))
+        .find(|candidate| !map.contains_key(candidate))
+        .unwrap_or(name)
+}
+
+/// Scrub a parsed JSON value in place: every string and member name (exact
+/// values and the generic patterns), every number whose digits hold a
+/// secret (it becomes a string), and every value under a credential-named
+/// member.
+fn scrub_json_value(value: &mut Value, secrets: &[Secret<'_>]) {
     use zeroize::Zeroize;
     match value {
         Value::String(s) => {
@@ -184,55 +309,132 @@ fn scrub_json_strings(value: &mut Value, secrets: &[Secret<'_>]) {
             s.zeroize();
             *s = scrubbed;
         }
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|v| scrub_json_strings(v, secrets)),
-        Value::Object(map) => {
-            for (mut k, mut v) in std::mem::take(map) {
-                scrub_json_strings(&mut v, secrets);
-                let new_key = scrub_response_with(&k, secrets);
-                k.zeroize();
-                map.insert(new_key, v);
+        Value::Number(n) => {
+            let digits = n.to_string();
+            let scrubbed = scrub_response_with(&digits, secrets);
+            if scrubbed != digits {
+                *value = Value::String(scrubbed);
             }
         }
-        _ => {}
+        Value::Array(items) => items.iter_mut().for_each(|v| scrub_json_value(v, secrets)),
+        Value::Object(map) => {
+            for (mut name, mut v) in std::mem::take(map) {
+                if holds_credential(&name, &v) {
+                    crate::proxy::substitute::zeroize_json(&mut v);
+                    v = Value::String(REDACTED.to_string());
+                } else {
+                    scrub_json_value(&mut v, secrets);
+                }
+                let scrubbed = free_name(map, scrub_response_with(&name, secrets));
+                name.zeroize();
+                map.insert(scrubbed, v);
+            }
+        }
+        Value::Bool(_) | Value::Null => {}
     }
 }
 
-/// Scrub a UTF-8 response body. Exact-value scrubbing first; then, if the
-/// body is JSON and a decoded string still holds a secret (the target wrote
-/// it with escapes the text match does not know: `\/`, `\u0026`, `\u00XX`
-/// for every character), fall back to scrubbing the decoded strings and
-/// re-serializing. The body keeps its exact bytes unless that happens.
-pub fn scrub_json_body(body: &str, secrets: &[Secret<'_>]) -> String {
-    let first = scrub_response_with(body, secrets);
-    let needles: Vec<Zeroizing<String>> = secrets.iter().flat_map(|s| variants(s.value)).collect();
-    if needles.is_empty() {
-        return first;
-    }
-    // Fall back when a decoded string still holds a secret, and also when the
-    // text pass broke the JSON: a secret that starts with a character the
-    // target escaped (`\/abc`) is matched without its backslash, leaving a
-    // stray `\` that makes the body unreadable, and an unreadable body can't
-    // be checked for other secrets.
-    let fallback = match serde_json::from_str::<Value>(&first) {
-        Ok(mut decoded) => {
-            let leaks = json_mentions(&decoded, &needles);
-            crate::proxy::substitute::zeroize_json(&mut decoded);
-            leaks
+/// Every encoding of every secret replaced in `text`, and nothing else (no
+/// pattern): the last pass over a body about to be returned. `None` when
+/// nothing was found.
+fn exact_pass(text: &str, secrets: &[Secret<'_>]) -> Option<String> {
+    let mut out: Option<String> = None;
+    for (v, replacement) in replacements(secrets) {
+        let current = out.as_deref().unwrap_or(text);
+        if current.contains(v.as_str()) {
+            let replaced = current.replace(v.as_str(), replacement);
+            if let Some(old) = out.replace(replaced) {
+                drop(Zeroizing::new(old));
+            }
         }
-        Err(_) => true,
-    };
-    if !fallback {
-        return first;
     }
-    let Ok(mut original) = serde_json::from_str::<Value>(body) else {
-        return first;
-    };
-    scrub_json_strings(&mut original, secrets);
-    let out = serde_json::to_string(&original).unwrap_or(first);
-    crate::proxy::substitute::zeroize_json(&mut original);
     out
+}
+
+/// Does the JSON text need scrubbing anywhere, duplicate members included?
+/// Text that does not parse as JSON does.
+fn json_needs_scrub(text: &str, needles: &[Zeroizing<String>], no_duplicates: bool) -> bool {
+    let mut de = serde_json::Deserializer::from_str(text);
+    let seed = NeedsScrub {
+        needles,
+        no_duplicates,
+        under_credential: false,
+    };
+    serde::de::DeserializeSeed::deserialize(seed, &mut de)
+        .and_then(|needs| de.end().map(|()| needs))
+        .unwrap_or(true)
+}
+
+/// Scrub a UTF-8 response body.
+///
+/// A body that is JSON is checked member by member, **duplicates included**
+/// (a parsed value keeps only the last of two members with one name): every
+/// string, member name and number, for the secrets and the generic
+/// credential shapes. A body with nothing to remove keeps its exact bytes.
+/// When an exact-value replacement alone leaves valid JSON that passes the
+/// same check, that is returned, so an echoed value is replaced in place and
+/// the formatting kept. Otherwise the parsed value is scrubbed member by
+/// member and written again: a replacement never breaks an escape or leaves
+/// a number unquoted. Last, every encoding of every secret is looked for in
+/// the text that will be returned, so a value spread across JSON tokens is
+/// removed too. Anything that is not JSON is scrubbed as text.
+pub fn scrub_json_body(body: &str, secrets: &[Secret<'_>]) -> String {
+    let Ok(mut doc) = serde_json::from_str::<Value>(body) else {
+        return scrub_response_with(body, secrets);
+    };
+    let needles: Vec<Zeroizing<String>> = secrets.iter().flat_map(|s| variants(s.value)).collect();
+    // The exact-value replacement on the text keeps the body's bytes and
+    // formatting, and also finds a value spread across JSON tokens. Its
+    // result is kept only when it is still JSON with nothing left to remove
+    // in any member, and no two members it made alike.
+    match exact_pass(body, secrets) {
+        None if !json_needs_scrub(body, &needles, false) => {
+            crate::proxy::substitute::zeroize_json(&mut doc);
+            return body.to_string();
+        }
+        Some(replaced) if !json_needs_scrub(&replaced, &needles, true) => {
+            crate::proxy::substitute::zeroize_json(&mut doc);
+            return replaced;
+        }
+        Some(replaced) => drop(Zeroizing::new(replaced)),
+        None => {}
+    }
+    let out = {
+        scrub_json_value(&mut doc, secrets);
+        serde_json::to_string(&doc).unwrap_or_else(|_| scrub_response_with(body, secrets))
+    };
+    crate::proxy::substitute::zeroize_json(&mut doc);
+    match exact_pass(&out, secrets) {
+        None => out,
+        // A value spread across JSON tokens: removing it keeps the JSON
+        // valid only by luck. When it doesn't, the body is withheld (as a
+        // JSON string) rather than returned broken or with the value.
+        Some(safe) => {
+            drop(Zeroizing::new(out));
+            if serde_json::from_str::<serde::de::IgnoredAny>(&safe).is_ok() {
+                safe
+            } else {
+                drop(Zeroizing::new(safe));
+                serde_json::to_string(JSON_WITHHELD).unwrap_or_default()
+            }
+        }
+    }
+}
+
+/// The body returned, as a JSON string, in place of a JSON body that held a
+/// secret across its tokens and could not be scrubbed and stay JSON.
+pub const JSON_WITHHELD: &str =
+    "[WITHHELD: the response held a credential across its JSON structure]";
+
+/// Does a header name hold a secret? Compared without regard to case:
+/// header names are lower-cased in transit, so a secret echoed in one
+/// arrives lower-cased.
+pub fn name_holds_secret(name: &str, secrets: &[Secret<'_>]) -> bool {
+    let name = name.to_ascii_lowercase();
+    secrets
+        .iter()
+        .flat_map(|s| variants(s.value))
+        .any(|v| name.contains(&v.to_ascii_lowercase()))
 }
 
 /// [`scrub_bytes_with`] for secrets that are all replaced with [`REDACTED`]

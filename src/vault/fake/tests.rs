@@ -46,6 +46,7 @@ async fn a_created_item_never_reuses_an_id_either() {
         password: Zeroizing::new(random_secret()),
         created_by: "k".to_string(),
         approval_required: false,
+        collection_id: "coll-1".to_string(),
     };
     let first = v.create_login(new("one")).await.unwrap().unwrap();
     let second = v.create_login(new("one")).await.unwrap().unwrap();

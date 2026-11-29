@@ -292,6 +292,7 @@ async fn harness(opts: Opts) -> Harness {
         allow_private_targets: false,
         allowed_targets: String::new(),
         enforce_credential_hosts: true,
+        allow_http_credentials: false,
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 5,
@@ -456,12 +457,19 @@ impl Browser {
         for (k, v) in extra {
             req = req.header(*k, *v);
         }
-        let req = req
+        let mut req = req
             .body(match body {
                 Some(b) => Body::from(b),
                 None => Body::empty(),
             })
             .unwrap();
+        // The TCP peer, as a served listener records it: loopback. Without
+        // one, no X-Forwarded-For is trusted.
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                5000,
+            ))));
         let response = h.router.clone().oneshot(req).await.unwrap();
         let status = response.status();
         let headers = response.headers().clone();

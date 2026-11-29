@@ -245,11 +245,14 @@ pub enum CaptureStatus {
     /// The value holds a card number: it is never stored, so a session can
     /// never carry a card number past the card's approval.
     CardNumber,
+    /// The vault was locked while the request was out: the sessions of that
+    /// unlocked period are gone, and this one is not stored into the next.
+    VaultLocked,
 }
 
 impl CaptureStatus {
     /// Every status, for the metrics series and the tests.
-    pub const ALL: [CaptureStatus; 9] = [
+    pub const ALL: [CaptureStatus; 10] = [
         CaptureStatus::Captured,
         CaptureStatus::NotFound,
         CaptureStatus::NotAString,
@@ -259,6 +262,7 @@ impl CaptureStatus {
         CaptureStatus::Expired,
         CaptureStatus::LimitReached,
         CaptureStatus::CardNumber,
+        CaptureStatus::VaultLocked,
     ];
 
     /// The wire name, the same text serde writes.
@@ -273,6 +277,7 @@ impl CaptureStatus {
             CaptureStatus::Expired => "expired",
             CaptureStatus::LimitReached => "limit_reached",
             CaptureStatus::CardNumber => "card_number",
+            CaptureStatus::VaultLocked => "vault_locked",
         }
     }
 }
@@ -358,15 +363,22 @@ fn from_json(pointer: &str, up: &UpstreamResponse) -> Result<Found, CaptureStatu
     })
 }
 
-fn from_header(name: &str, up: &UpstreamResponse) -> Result<Found, CaptureStatus> {
-    let mut all = up.headers.get_all(name).iter();
-    let Some(first) = all.next() else {
-        return Err(CaptureStatus::NotFound);
+fn from_header(name: &str, up: &UpstreamResponse) -> Result<Found, NotFound> {
+    let all: Vec<_> = up.headers.get_all(name).iter().collect();
+    let Some(first) = all.first() else {
+        return Err(plain(CaptureStatus::NotFound));
     };
-    if all.next().is_some() {
-        return Err(CaptureStatus::Ambiguous);
+    if all.len() > 1 {
+        let values = all
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(|v| Zeroizing::new(v.to_string()))
+            .collect();
+        return Err((CaptureStatus::Ambiguous, values));
     }
-    let value = first.to_str().map_err(|_| CaptureStatus::NotAString)?;
+    let value = first
+        .to_str()
+        .map_err(|_| plain(CaptureStatus::NotAString))?;
     Ok(Found {
         value: Zeroizing::new(value.to_string()),
         expires: None,
@@ -414,38 +426,33 @@ fn parse_set_cookie(
     Some((name.trim(), value.trim(), max_age.or(expires)))
 }
 
-fn from_cookie(
-    name: &str,
-    up: &UpstreamResponse,
-    now: DateTime<Utc>,
-) -> Result<Found, CaptureStatus> {
-    let mut found: Option<Found> = None;
+fn from_cookie(name: &str, up: &UpstreamResponse, now: DateTime<Utc>) -> Result<Found, NotFound> {
+    let mut found: Vec<Found> = Vec::new();
     for header in up.headers.get_all(SET_COOKIE) {
         let Ok(text) = header.to_str() else { continue };
         let Some((cookie, value, expires)) = parse_set_cookie(text, now) else {
             continue;
         };
-        if cookie != name {
-            continue;
+        if cookie == name {
+            found.push(Found {
+                value: Zeroizing::new(value.to_string()),
+                expires,
+            });
         }
-        if found.is_some() {
-            return Err(CaptureStatus::Ambiguous);
-        }
-        found = Some(Found {
-            value: Zeroizing::new(value.to_string()),
-            expires,
-        });
     }
-    found.ok_or(CaptureStatus::NotFound)
+    match found.len() {
+        0 => Err(plain(CaptureStatus::NotFound)),
+        1 => Ok(found.remove(0)),
+        _ => Err((
+            CaptureStatus::Ambiguous,
+            found.into_iter().map(|f| f.value).collect(),
+        )),
+    }
 }
 
-fn extract(
-    source: &Source,
-    up: &UpstreamResponse,
-    now: DateTime<Utc>,
-) -> Result<Found, CaptureStatus> {
+fn extract(source: &Source, up: &UpstreamResponse, now: DateTime<Utc>) -> Result<Found, NotFound> {
     let mut found = match source {
-        Source::Json(pointer) => from_json(pointer, up),
+        Source::Json(pointer) => from_json(pointer, up).map_err(plain),
         Source::Header(name) => from_header(name, up),
         Source::Cookie(name) => from_cookie(name, up, now),
     }?;
@@ -461,10 +468,14 @@ pub struct CaptureOutcome {
     /// already expired, or the key's limit was reached). The caller removes it
     /// from the response like a stored one, with `[REDACTED]`.
     pub unstored: Option<Zeroizing<String>>,
+    /// Every value an ambiguous source offered (two headers or two cookies
+    /// of the requested name): none is stored, and the caller removes each
+    /// from the response like `unstored`.
+    pub candidates: Vec<Zeroizing<String>>,
 }
 
 impl CaptureOutcome {
-    fn failed(name: &str, status: CaptureStatus) -> Self {
+    fn failed(name: &str, status: CaptureStatus, candidates: Vec<Zeroizing<String>>) -> Self {
         Self {
             result: CaptureResult {
                 name: name.to_string(),
@@ -472,8 +483,16 @@ impl CaptureOutcome {
                 expires_at: None,
             },
             unstored: None,
+            candidates,
         }
     }
+}
+
+/// Why nothing was found, and the values an ambiguous source offered.
+type NotFound = (CaptureStatus, Vec<Zeroizing<String>>);
+
+fn plain(status: CaptureStatus) -> NotFound {
+    (status, Vec::new())
 }
 
 /// Who a capture is stored for, and what it is bound to.
@@ -481,6 +500,9 @@ pub struct Owner<'a> {
     pub key_id: &'a str,
     pub key_name: &'a str,
     pub origin: &'a Origin,
+    /// [`SessionStore::generation`] when the request started: a capture is
+    /// stored only while the vault has not been locked since.
+    pub generation: u64,
 }
 
 /// Read one value from the target's raw answer and, when it is usable, store
@@ -497,12 +519,12 @@ pub fn capture(
     let name = capture.name.as_str();
     let found = match extract(&capture.source, up, now) {
         Ok(found) => found,
-        Err(status) => return CaptureOutcome::failed(name, status),
+        Err((status, candidates)) => return CaptureOutcome::failed(name, status, candidates),
     };
     // A value shorter than the scrubber's minimum cannot be removed from the
     // response, so it is not stored (and cannot be hidden).
     if found.value.chars().count() < MIN_SCRUB_LEN {
-        return CaptureOutcome::failed(name, CaptureStatus::TooShort);
+        return CaptureOutcome::failed(name, CaptureStatus::TooShort, Vec::new());
     }
     let unstored = |status| CaptureOutcome {
         result: CaptureResult {
@@ -511,6 +533,7 @@ pub fn capture(
             expires_at: None,
         },
         unstored: Some(found.value.clone()),
+        candidates: Vec::new(),
     };
     if found.value.len() > MAX_VALUE_BYTES {
         return unstored(CaptureStatus::TooLong);
@@ -537,8 +560,10 @@ pub fn capture(
                 expires_at: Some(rfc3339(expires)),
             },
             unstored: None,
+            candidates: Vec::new(),
         },
-        Err(LimitReached) => unstored(CaptureStatus::LimitReached),
+        Err(NotStored::LimitReached) => unstored(CaptureStatus::LimitReached),
+        Err(NotStored::VaultLocked) => unstored(CaptureStatus::VaultLocked),
     }
 }
 
@@ -600,9 +625,15 @@ impl Origin {
     }
 }
 
-/// The key already holds `sessions.max_per_key` live sessions.
-#[derive(Debug, PartialEq, Eq)]
-pub struct LimitReached;
+/// Why [`SessionStore::insert`] stored nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotStored {
+    /// The key already holds `max_per_key` live sessions.
+    LimitReached,
+    /// Every session was cleared (the vault was locked) since the request
+    /// started.
+    VaultLocked,
+}
 
 struct Entry {
     value: Zeroizing<String>,
@@ -632,6 +663,10 @@ pub struct Removed {
 #[derive(Default)]
 pub struct SessionStore {
     map: Mutex<HashMap<(String, String), Entry>>,
+    /// How many times every session was cleared (each vault lock). Changed
+    /// and compared only while `map` is locked, so a capture from one
+    /// unlocked period can never be stored into the next.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 /// Never prints a value (or a name): counts only.
@@ -650,10 +685,19 @@ impl SessionStore {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The current generation: read it when a request starts, and hand it to
+    /// [`insert`](Self::insert) through its [`Owner`].
+    pub fn generation(&self) -> u64 {
+        let _map = self.lock();
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Store `value` under `name` for the key, replacing a session of the same
     /// name (new value, origin and expiry). A new name is refused with
-    /// [`LimitReached`] when the key already holds `max_per_key` live sessions;
-    /// replacing one does not count as new.
+    /// [`NotStored::LimitReached`] when the key already holds `max_per_key`
+    /// live sessions; replacing one does not count as new. Nothing is stored
+    /// ([`NotStored::VaultLocked`]) when every session was cleared since the
+    /// owner's request started.
     pub fn insert(
         &self,
         owner: &Owner<'_>,
@@ -662,8 +706,11 @@ impl SessionStore {
         expires: DateTime<Utc>,
         now: DateTime<Utc>,
         max_per_key: usize,
-    ) -> Result<(), LimitReached> {
+    ) -> Result<(), NotStored> {
         let mut map = self.lock();
+        if self.generation.load(std::sync::atomic::Ordering::SeqCst) != owner.generation {
+            return Err(NotStored::VaultLocked);
+        }
         let slot = (owner.key_id.to_string(), name.to_string());
         if !map.contains_key(&slot) {
             let live = map
@@ -671,7 +718,7 @@ impl SessionStore {
                 .filter(|((key, _), e)| key == owner.key_id && e.expires > now)
                 .count();
             if live >= max_per_key {
-                return Err(LimitReached);
+                return Err(NotStored::LimitReached);
             }
         }
         map.insert(
@@ -761,9 +808,10 @@ impl SessionStore {
         self.drain(|(key, _), _| key == key_id)
     }
 
-    /// Remove every session of every key.
+    /// Remove every session of every key, and start a new generation: a
+    /// capture still in flight from before is not stored.
     pub fn clear_all(&self) -> Vec<Removed> {
-        self.drain(|_, _| true)
+        self.drain_and(|_, _| true, true)
     }
 
     /// Remove the sessions that have expired.
@@ -771,8 +819,20 @@ impl SessionStore {
         self.drain(|_, e| e.expires <= now)
     }
 
-    fn drain(&self, mut pick: impl FnMut(&(String, String), &Entry) -> bool) -> Vec<Removed> {
+    fn drain(&self, pick: impl FnMut(&(String, String), &Entry) -> bool) -> Vec<Removed> {
+        self.drain_and(pick, false)
+    }
+
+    fn drain_and(
+        &self,
+        mut pick: impl FnMut(&(String, String), &Entry) -> bool,
+        new_generation: bool,
+    ) -> Vec<Removed> {
         let mut map = self.lock();
+        if new_generation {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let slots: Vec<(String, String)> = map
             .iter()
             .filter(|(slot, e)| pick(slot, e))

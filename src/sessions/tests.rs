@@ -67,6 +67,7 @@ fn run(source: &str, ttl: Option<u64>, up: &UpstreamResponse) -> (CaptureOutcome
         key_id: "k1",
         key_name: "agent",
         origin: &o,
+        generation: 0,
     };
     let c = parse_captures(Some(&[spec(source, "tok", ttl)]), &cfg())
         .unwrap()
@@ -258,7 +259,11 @@ fn a_json_pointer_finds_a_string() {
             .map(|f| f.value.to_string());
         assert_eq!(found.as_deref(), want, "{ptr}");
     }
-    let err = |ptr: &str| extract(&Source::Json(ptr.into()), &r, now()).err();
+    let err = |ptr: &str| {
+        extract(&Source::Json(ptr.into()), &r, now())
+            .err()
+            .map(|(status, _)| status)
+    };
     assert_eq!(err("/missing"), Some(CaptureStatus::NotFound));
     assert_eq!(err("/a/9"), Some(CaptureStatus::NotFound));
     assert_eq!(err("/n"), Some(CaptureStatus::NotAString));
@@ -278,7 +283,9 @@ fn a_body_that_is_not_one_json_document_is_not_a_string() {
     ] {
         let r = up(body, &[]);
         assert_eq!(
-            extract(&Source::Json("/jwt".into()), &r, now()).err(),
+            extract(&Source::Json("/jwt".into()), &r, now())
+                .err()
+                .map(|(status, _)| status),
             Some(CaptureStatus::NotAString),
             "{body:?}"
         );
@@ -289,7 +296,9 @@ fn a_body_that_is_not_one_json_document_is_not_a_string() {
 fn a_repeated_json_key_is_ambiguous() {
     let r = up(br#"{"jwt":"first-value-1","jwt":"second-value-2"}"#, &[]);
     assert_eq!(
-        extract(&Source::Json("/jwt".into()), &r, now()).err(),
+        extract(&Source::Json("/jwt".into()), &r, now())
+            .err()
+            .map(|(status, _)| status),
         Some(CaptureStatus::Ambiguous)
     );
 }
@@ -302,10 +311,15 @@ fn a_header_must_occur_exactly_once() {
         get("x-auth-token").ok().unwrap().value.as_str(),
         "header-token-1"
     );
-    assert_eq!(get("x-nope").err(), Some(CaptureStatus::NotFound));
+    assert_eq!(
+        get("x-nope").err().map(|(status, _)| status),
+        Some(CaptureStatus::NotFound)
+    );
     let twice = up(b"", &[("X-A", "one"), ("x-a", "two")]);
     assert_eq!(
-        extract(&Source::Header("x-a".into()), &twice, now()).err(),
+        extract(&Source::Header("x-a".into()), &twice, now())
+            .err()
+            .map(|(status, _)| status),
         Some(CaptureStatus::Ambiguous)
     );
     // Bytes that are not text cannot be a session value.
@@ -315,7 +329,9 @@ fn a_header_must_occur_exactly_once() {
         HeaderValue::from_bytes(&[0xff, 0xfe, 0x41]).unwrap(),
     );
     assert_eq!(
-        extract(&Source::Header("x-bin".into()), &r, now()).err(),
+        extract(&Source::Header("x-bin".into()), &r, now())
+            .err()
+            .map(|(status, _)| status),
         Some(CaptureStatus::NotAString)
     );
 }
@@ -338,12 +354,16 @@ fn a_cookie_is_found_among_all_set_cookie_headers() {
     assert_eq!(got.value.as_str(), "PVE:user@pam:ABCD==");
     assert!(got.expires.is_none());
     assert_eq!(
-        extract(&Source::Cookie("nope".into()), &r, now()).err(),
+        extract(&Source::Cookie("nope".into()), &r, now())
+            .err()
+            .map(|(status, _)| status),
         Some(CaptureStatus::NotFound)
     );
     // A cookie whose name is only a prefix or a suffix is another cookie.
     assert_eq!(
-        extract(&Source::Cookie("AuthCookie".into()), &r, now()).err(),
+        extract(&Source::Cookie("AuthCookie".into()), &r, now())
+            .err()
+            .map(|(status, _)| status),
         Some(CaptureStatus::NotFound)
     );
     let twice = up(
@@ -354,12 +374,16 @@ fn a_cookie_is_found_among_all_set_cookie_headers() {
         ],
     );
     assert_eq!(
-        extract(&Source::Cookie("sid".into()), &twice, now()).err(),
+        extract(&Source::Cookie("sid".into()), &twice, now())
+            .err()
+            .map(|(status, _)| status),
         Some(CaptureStatus::Ambiguous)
     );
     // Cookie names are case-sensitive.
     assert_eq!(
-        extract(&Source::Cookie("SID".into()), &twice, now()).err(),
+        extract(&Source::Cookie("SID".into()), &twice, now())
+            .err()
+            .map(|(status, _)| status),
         Some(CaptureStatus::NotFound)
     );
 }
@@ -590,6 +614,7 @@ fn the_key_limit_counts_live_sessions_and_replacing_is_not_new() {
         key_id: "k1",
         key_name: "agent",
         origin: &o,
+        generation: 0,
     };
     let put = |name: &str, v: &str, expires: DateTime<Utc>, max: usize| {
         store.insert(
@@ -604,7 +629,10 @@ fn the_key_limit_counts_live_sessions_and_replacing_is_not_new() {
     let later = now() + secs(60);
     assert!(put("a", "value-aaaa", later, 2).is_ok());
     assert!(put("b", "value-bbbb", later, 2).is_ok());
-    assert_eq!(put("c", "value-cccc", later, 2), Err(LimitReached));
+    assert_eq!(
+        put("c", "value-cccc", later, 2),
+        Err(NotStored::LimitReached)
+    );
     // Replacing an existing name does not count as a new one.
     assert!(put("a", "value-a2", later, 2).is_ok());
     assert_eq!(store.active(now()), 2);
@@ -670,9 +698,10 @@ fn the_result_serializes_without_a_value() {
         json,
         serde_json::json!({"as": "tok", "status": "captured", "expires_at": "2026-01-01T12:30:00Z"})
     );
-    let failed =
-        serde_json::to_value(CaptureOutcome::failed("x", CaptureStatus::NotAString).result)
-            .unwrap();
+    let failed = serde_json::to_value(
+        CaptureOutcome::failed("x", CaptureStatus::NotAString, Vec::new()).result,
+    )
+    .unwrap();
     assert_eq!(
         failed,
         serde_json::json!({"as": "x", "status": "not_a_string"})
@@ -690,6 +719,7 @@ fn put(store: &SessionStore, key: &str, name: &str, value: &str, url: &str, ttl:
         key_id: key,
         key_name: &format!("name-of-{key}"),
         origin: &o,
+        generation: 0,
     };
     store
         .insert(
@@ -1120,4 +1150,44 @@ fn locking_the_vault_clears_every_session() {
         })
         .collect();
     assert_eq!(causes, ["vault_lock"]);
+}
+
+#[test]
+fn a_capture_from_before_a_vault_lock_is_not_stored_into_the_next_unlock() {
+    let store = SessionStore::default();
+    let o = origin("https://login.example.com/api/auth");
+    let started = store.generation();
+    let owner = Owner {
+        key_id: "k1",
+        key_name: "agent",
+        origin: &o,
+        generation: started,
+    };
+    // The vault is locked while the login request is out.
+    store.clear_all();
+    assert_ne!(store.generation(), started);
+
+    let value = crate::test_values::random_secret();
+    let r = up(
+        serde_json::json!({ "t": value }).to_string().as_bytes(),
+        &[],
+    );
+    let c = parse_captures(Some(&[spec("json:/t", "tok", None)]), &cfg())
+        .unwrap()
+        .remove(0);
+    let out = capture(&store, &owner, &c, &r, now(), 3);
+    assert_eq!(status(&out), CaptureStatus::VaultLocked);
+    assert!(
+        out.unstored.as_deref().map(String::as_str) == Some(value.as_str()),
+        "the value is still scrubbed from the response"
+    );
+    assert!(store.values_for_key("k1").is_empty(), "nothing was stored");
+
+    // A request that starts after the unlock stores as usual.
+    let owner = Owner {
+        generation: store.generation(),
+        ..owner
+    };
+    let out = capture(&store, &owner, &c, &r, now(), 3);
+    assert_eq!(status(&out), CaptureStatus::Captured);
 }

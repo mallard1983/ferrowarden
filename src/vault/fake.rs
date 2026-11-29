@@ -434,6 +434,11 @@ impl Vault for FakeVault {
             }
             ManagedState::Off => return Err(FerroError::CredentialCreateDisabled),
         };
+        if collection.id != new.collection_id {
+            return Err(FerroError::InvalidRequest(
+                crate::vault::model::COLLECTION_CHANGED.to_string(),
+            ));
+        }
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(FerroError::VaultWriteFailed);
         }

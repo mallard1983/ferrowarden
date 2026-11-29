@@ -58,6 +58,7 @@ fn startup_event(
         )
         .detail("keys_without_policy", keys_without_policy)
         .detail("enforce_credential_hosts", config.enforce_credential_hosts)
+        .detail("allow_http_credentials", config.allow_http_credentials)
         .detail("allow_private_targets", config.allow_private_targets)
         .detail("allowed_targets", split_list(&config.allowed_targets).len())
         .detail("trusted_proxies", split_list(&config.trusted_proxies).len())
@@ -332,6 +333,9 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("Credential host binding enforced: credentials are only sent to hosts in their vault item URIs");
     } else {
         tracing::warn!("enforce_credential_hosts = false: any agent can send any credential to any reachable host");
+    }
+    if config.allow_http_credentials {
+        tracing::warn!("allow_http_credentials = true: credentials can be sent over plain http, in clear text, to hosts whose vault item URI says http://");
     }
     if config.api_prefix.is_empty() {
         tracing::info!("API served at /v1/... (no api_prefix set)");
