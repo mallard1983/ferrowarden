@@ -2838,7 +2838,7 @@ async fn test_ui_sign_in_shows_the_status_page() {
 async fn test_ui_wrong_password_fails_and_is_an_event() {
     let Some(env) = TestEnv::load() else { return };
     let mut b = env.ui_browser();
-    let r = b.sign_in(&random_secret("not-the-master-password-")).await;
+    let r = b.sign_in(&random_password()).await;
     assert_eq!(r.status, 401);
     assert!(r.body.contains("Invalid password or code."));
     assert!(b.cookie("__Host-fw_session").is_none());
@@ -3955,6 +3955,16 @@ async fn fresh_key(env: &TestEnv, label: &str) -> (String, String, String) {
 /// A fresh random value for a place that needs a secret-shaped string (a wrong
 /// key, a wrong password, a body value that must not be echoed). Never a
 /// literal in the source; recorded so the secret gate scans the logs for it.
+/// A random password with no fixed part, for a sign-in that must fail: the
+/// master password is never this, and no literal flows into it.
+fn random_password() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating system's random source failed");
+    let value: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    record_secret_for_gate(&value);
+    value
+}
+
 fn random_secret(prefix: &str) -> String {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("the operating system's random source failed");

@@ -155,7 +155,7 @@ fn uri_checksums_are_the_encrypted_base64_sha256_of_the_uri() {
 fn nothing_readable_is_in_the_body() {
     let new = login();
     let text = serde_json::to_string(&body_for(&new, &key(40))).unwrap();
-    for plain in [
+    for (i, plain) in [
         new_password(),
         "agent_keycloak_admin",
         "admin",
@@ -163,10 +163,17 @@ fn nothing_readable_is_in_the_body() {
         "sso.example.com",
         "ferrowarden_created_by",
         "homelab-claude",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         // "admin" is also a substring of nothing structural: the keys are
-        // camelCase words such as `organizationId`.
-        assert!(!text.contains(plain), "{plain} appears in the body");
+        // camelCase words such as `organizationId`. The message names the
+        // entry by its index, so a failure never prints the password.
+        assert!(
+            !text.contains(plain),
+            "plain-text entry {i} appears in the body"
+        );
     }
 }
 
