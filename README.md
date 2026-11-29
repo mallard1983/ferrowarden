@@ -86,6 +86,8 @@ set -a; . ./.env.test; set +a
 cargo test --test integration -- --test-threads=1
 ```
 
+The test stack is a separate Compose project (`ferrowarden-test`) with its own secrets in `secrets-test/`, so it never touches a production stack in the same checkout. If you created a test stack with an earlier version, see [the test stack's project and secrets](docs/cicd.md#the-test-stack-its-own-project-and-secrets) to clean it up.
+
 ### Production deployment
 
 Upgrading from 0.1.0? The default stack no longer has a `bw-serve` container: see the [upgrade note](docs/release-notes/v0.2.0.md#upgrading). Still on `bw-serve` in 0.2.0? The backend is removed in 0.3.0: see [Upgrading from bw-serve](docs/native-vault.md#upgrading-from-bw-serve).
@@ -105,7 +107,8 @@ touch secrets/bw_client_id secrets/bw_client_secret
 echo -n "your-vault-master-password" > secrets/bw_master_password
 openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 48 > secrets/ferrowarden_admin_key
 # Linux hosts only — the container runs as UID 999 (ferrowarden):
-sudo chown 999:999 certs/server.key secrets/bw_master_password secrets/ferrowarden_admin_key \n                   secrets/bw_client_id secrets/bw_client_secret
+sudo chown 999:999 certs/server.key secrets/bw_master_password secrets/ferrowarden_admin_key \
+                   secrets/bw_client_id secrets/bw_client_secret
 sudo chmod 600 secrets/* && sudo chmod 400 certs/server.key
 
 # 2. Vaultwarden, with signups enabled just for creating your account.

@@ -17,10 +17,10 @@
 #     card_code, code)
 #   - the test agent key, admin key and notifier webhook token from .env.test,
 #     and the agent key of the second instance (cards switched on)
-#   - the vault master password from secrets/bw_master_password (if present)
-#   - the Vaultwarden API key (secrets/bw_client_id, secrets/bw_client_secret):
+#   - the vault master password from secrets-test/bw_master_password (if present)
+#   - the Vaultwarden API key (secrets-test/bw_client_id, secrets-test/bw_client_secret):
 #     Ferrowarden holds it, so it must never reach a log or an event
-#   - the metrics bearer token (secrets/metrics_token)
+#   - the metrics bearer token (secrets-test/metrics_token)
 #   - agent tokens the integration tests created during the run, from
 #     target/integration-secrets.txt (or $FERROWARDEN_GATE_EXTRA_SECRETS_FILE)
 #   - every session token the mock API's login services issued during the run
@@ -71,10 +71,10 @@ COMPOSE_FILE="docker-compose.test.yml"
 SEED_FILE="tests/seed/credentials.json"
 HIDDEN_FILE="tests/seed/hidden.json"
 ENV_FILE=".env.test"
-MASTER_PW_FILE="secrets/bw_master_password"
+MASTER_PW_FILE="secrets-test/bw_master_password"
 SERVICES="${FERROWARDEN_GATE_SERVICES:-ferrowarden ferrowarden-cards}"
 CONTAINER_EVENTS_DIR="/data/events"
-METRICS_TOKEN_FILE="secrets/metrics_token"
+METRICS_TOKEN_FILE="secrets-test/metrics_token"
 METRICS_HOST="${FERROWARDEN_GATE_METRICS_HOST:-localhost}"
 MOCK_URL="${FERROWARDEN_GATE_MOCK_URL:-http://localhost:7777}"
 
@@ -179,8 +179,8 @@ if [ -f "$MASTER_PW_FILE" ]; then
 fi
 # The Vaultwarden API key Ferrowarden holds, and the metrics token.
 for f in bw_client_id bw_client_secret metrics_token; do
-    if [ -f "secrets/$f" ]; then
-        v="$(tr -d '\r\n' < "secrets/$f")"
+    if [ -f "secrets-test/$f" ]; then
+        v="$(tr -d '\r\n' < "secrets-test/$f")"
         [ -z "$v" ] || printf '%s\t%s\n' "$f" "$v" >> "$secrets"
     fi
 done
@@ -313,17 +313,33 @@ for file in "${scan_files[@]}"; do
     shown="${file#"$work"/}"
     while IFS=$'\t' read -r label value; do
         [ -n "$value" ] || continue
-        if grep -qF -e "$value" -- "$file"; then
-            echo "LEAK: secret '$label' appears in $shown" >&2
-            hits=$((hits + 1))
-        fi
+        # Status 0 is a match, 1 is no match, anything else (an unreadable
+        # input) is an error: never a silent pass.
+        rc=0
+        grep -qF -e "$value" -- "$file" || rc=$?
+        case "$rc" in
+            0)
+                echo "LEAK: secret '$label' appears in $shown" >&2
+                hits=$((hits + 1))
+                ;;
+            1) ;;
+            *) fail "cannot search $shown (grep exit status $rc)" ;;
+        esac
     done < "$secrets"
     while IFS=$'\t' read -r label pattern; do
         [ -n "$pattern" ] || continue
-        if grep -qiE -e "$pattern" -- "$file"; then
-            echo "LEAK: secret '$label' appears in $shown" >&2
-            hits=$((hits + 1))
-        fi
+        # Status 0 is a match, 1 is no match, anything else (an unreadable
+        # input) is an error: never a silent pass.
+        rc=0
+        grep -qiE -e "$pattern" -- "$file" || rc=$?
+        case "$rc" in
+            0)
+                echo "LEAK: secret '$label' appears in $shown" >&2
+                hits=$((hits + 1))
+                ;;
+            1) ;;
+            *) fail "cannot search $shown (grep exit status $rc)" ;;
+        esac
     done < "$code_patterns"
     echo "scanned $shown ($(wc -l < "$file" | tr -d ' ') lines)"
 done

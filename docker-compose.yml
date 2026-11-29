@@ -344,7 +344,13 @@ volumes:
 #   echo -n "YourClientSecretHere"                       > secrets/bw_client_secret
 #   echo -n "YourMasterPasswordHere"                     > secrets/bw_master_password
 #   openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 48 > secrets/ferrowarden_admin_key
-#   chmod 600 secrets/*
+#   # Ferrowarden runs as UID 999, and Compose keeps a file secret's host owner
+#   # and mode, so give the files to that UID before restricting the mode
+#   # (otherwise Ferrowarden cannot read them and does not start):
+#   sudo chown 999:999 secrets/bw_client_id secrets/bw_client_secret \
+#                      secrets/bw_master_password secrets/ferrowarden_admin_key
+#   sudo chmod 600 secrets/*
+#   # (macOS and Docker Desktop on Windows need no chown.)
 #
 # Windows (PowerShell):
 #   New-Item -ItemType Directory -Force secrets

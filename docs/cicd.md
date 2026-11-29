@@ -32,9 +32,11 @@ For a self-hosted GitLab in a homelab, the easiest path is a runner registered w
 
 ### Secrets
 
-The integration tests need an admin key and agent key at runtime. These are generated during stack setup (the pipeline runs `dev-setup.sh`), so they do not need to be pre-seeded as CI secrets. The admin key ends up in `secrets/ferrowarden_admin_key` after setup.
+The integration tests need an admin key and agent key at runtime. These are generated during stack setup (the pipeline runs `dev-setup.sh`), so they do not need to be pre-seeded as CI secrets. The admin key ends up in `secrets-test/ferrowarden_admin_key` after setup.
 
-> **Unknown:** Whether GitLab's dind environment has network access between the CI container and the Docker Compose services on the same bridge network. If the `until curl` health checks in `dev-setup.sh` time out, the services may be on an isolated network. Setting `FERROWARDEN_URL` to the container's service name instead of `localhost` may be needed.
+With the Docker executor, `localhost` in the job container is the job's own loopback, not the `docker` (dind) service where the Compose stack runs. The draft pipeline therefore sets `FERROWARDEN_URL`, `FERROWARDEN_UI_URL`, `FERROWARDEN_METRICS_URL`, the cards instance's URLs and `MOCK_API_URL` to `http://docker:<port>`, and sets `FERROWARDEN_TEST_PUBLISH=0.0.0.0` for that job only, so the compose file publishes the stack's ports on all interfaces of the service container (the default is `127.0.0.1`). Nothing else can reach a CI service container's network, but never set it outside a throwaway CI job.
+
+> **Unknown:** Whether the job container can reach the published ports of the dind service in your runner setup. If the `until curl` health checks in `dev-setup.sh` time out, check the service alias and the network mode of the runner.
 
 ### Draft Pipeline
 
@@ -161,6 +163,29 @@ cache:
       target/
     key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 ```
+
+---
+
+## The Test Stack: Its Own Project and Secrets
+
+`docker-compose.test.yml` sets `name: ferrowarden-test`, so the test stack is a Compose project of its own, whatever directory it runs from. Its containers, volumes (`ferrowarden-test_...`) and networks are separate from the production stack's (`docker-compose.yml`, project `ferrowarden` by default). Its secrets are in `secrets-test/` (git-ignored), not in `secrets/`: the setup run writes `bw_client_id` and `bw_client_secret` of the test account there, and would otherwise overwrite a production deployment's files. The setup scripts, the secret gate (`scripts/check-no-secrets.sh`), the CI workflows and the integration test (the master password, `secrets-test/bw_master_password`) all use that directory. Production (`docker-compose.yml`, `secrets/`) is unchanged. Always start the test stack with `-f docker-compose.test.yml` (the setup scripts do), which carries the project name.
+
+### Cleaning up a test stack made before this change
+
+Earlier versions ran the test stack in the same project as production (named after the checkout directory, `ferrowarden`) with its secrets in `secrets/`. The new stack starts empty and ignores that one, so the old one is only leftovers, and it may have left production in a mixed state. These commands are for you to run yourself, after reading them. **Anything with `down -v` or `volume rm` deletes volumes, and their data cannot be recovered.**
+
+1. **Production on the same host?** Run `docker compose ps` in the checkout. The old test setup recreated the production `vaultwarden` and `ferrowarden` services with test settings, shared the `ferrowarden-keys`, `internal-pki` and `internal-ca-public` volumes and the `vault-internal` network with them, and overwrote `secrets/bw_client_id` and `secrets/bw_client_secret` with the test account's API key. If you run production there, restore those two files from your backup (or create your account's API key again, see [setup.md](setup.md)), then recreate production from `docker-compose.yml` alone: `docker compose up -d --force-recreate`. Do **not** run `down -v` against the old project: it deletes the shared volumes, including production's internal CA and agent keys.
+2. **No production on this host**, and nothing in it you want to keep: remove the whole old test stack, volumes included (**deletes the volumes**):
+   ```sh
+   docker compose -f docker-compose.test.yml -p ferrowarden --profile setup down -v --remove-orphans
+   ```
+3. **Production on the same host:** remove only the test-only containers and volumes (**`volume rm` deletes them**):
+   ```sh
+   docker compose -f docker-compose.test.yml -p ferrowarden rm -sf mock-api ferrowarden-cards
+   docker volume rm ferrowarden_vaultwarden-test-data ferrowarden_ferrowarden-cards-keys
+   ```
+4. Delete the old test files in `secrets/`: `test_agent_key`, `test_cards_agent_key`, `test_card_number`, `test_card_code` and `notify_webhook_token`. `bw_master_password`, `ferrowarden_admin_key` and `metrics_token` there are test values too unless you replaced them with your own for production.
+5. Run `scripts/dev-setup.sh` (or `.ps1`) again: it creates `secrets-test/` and the `ferrowarden-test` project.
 
 ---
 
