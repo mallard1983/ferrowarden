@@ -62,6 +62,20 @@ GitHub Actions secrets are set in the repository settings. The admin key does no
 
 See [`.github/workflows/test.yml`](../.github/workflows/test.yml).
 
+### Workflow lint (actionlint)
+
+The **Workflow lint** job runs [actionlint](https://github.com/rhysd/actionlint) on every workflow file, on every push and pull request. GitHub refuses a workflow it cannot parse, but not a typo in an expression, a `needs:` that names no job, or a shell error in a `run:` step; actionlint finds those, and runs [ShellCheck](https://www.shellcheck.net/) over each `run:` script. The job downloads a pinned release (`ACTIONLINT_VERSION`) and checks its SHA-256 (`ACTIONLINT_SHA256`, from the release's `checksums.txt`) before running it; ShellCheck comes with the `ubuntu-latest` image, and the job fails if it is missing rather than skipping those checks. To upgrade, change both values together, taking the checksum from the new release.
+
+Run it locally before pushing a workflow change. The official image bundles both tools:
+
+```sh
+docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+```
+
+In Git Bash on Windows, prefix it with `MSYS_NO_PATHCONV=1` and use `$(pwd -W)` for the mount. Or install the binary from the release page and ShellCheck from your package manager, and run `actionlint` in the repository root. A comment in a `run:` script that starts with `# shellcheck` is read as a ShellCheck directive, so start such comments with other words.
+
+Making **Workflow lint** a required status check (beside Unit tests, the Integration tests and CodeQL) is a repository ruleset setting, not part of the workflow.
+
 ---
 
 ## Release Workflow

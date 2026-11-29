@@ -130,6 +130,7 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 
 ### Internal
 
+- **Workflow lint in CI** (#51): a new job, **Workflow lint**, runs a pinned, checksum-verified actionlint with ShellCheck on every workflow file, on every push and pull request. The current workflows pass it. See [docs/cicd.md](docs/cicd.md#workflow-lint-actionlint) for running it locally.
 - The test stack runs one Ferrowarden, the native one, as `ferrowarden` on port 3000 (UI 3001, metrics 9095). `ferrowarden-native` (3003, 3004, 9096), the `bw-serve` service, `.env.test.native` and the Bitwarden CLI pairing (`BW_CLI_VERSION`) are gone; `docker/bw-cli.Dockerfile` is now `docker/setup.Dockerfile`, a pinned `node:*-slim` for the one-shot setup and seed containers only (no Bitwarden CLI; the `bw_client_id`, `bw_client_secret` and `bw_master_password` secret names are unchanged). CI runs the integration suite once per Vaultwarden version, with the same job names.
 - `tests/equivalence.rs` is removed with the backend it compared against. Its coverage is kept as native-only integration tests that derive the expected listing and every expected value from `tests/seed/*.json`: `test_listing_matches_the_seed_data` and `test_every_offered_placeholder_delivers_the_seeded_value`. See [docs/native-vault.md](docs/native-vault.md#how-formats-are-verified) for what vouches for the formats now.
 - Unit tests that built an `AppState` with the `bw-serve` backend (because it needed no credentials) use an in-memory `Vault` that exists only in the test build.

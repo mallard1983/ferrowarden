@@ -45,6 +45,10 @@ cargo fmt --check                            # formatting
 cargo clippy --all-targets -- -D warnings    # lints, warnings are errors
 cargo test --bins                            # unit tests
 
+# If you changed .github/workflows/: actionlint with shellcheck (the image
+# bundles both; the version matches CI)
+docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
 # Integration tests against the running test stack
 set -a; . ./.env.test; set +a                # PowerShell: .\scripts\load-env.ps1
 cargo test --test integration -- --test-threads=1
