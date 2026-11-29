@@ -594,7 +594,7 @@ Current Bitwarden clients raise an account's PBKDF2 iterations (e.g. 100,000 →
 
 ### Internal certificate renewal
 
-`internal-certs` (`ferrowarden internal-certs`, from the Ferrowarden image) runs on every `docker compose up` and re-issues Vaultwarden's certificate when it is within 30 days of expiry (it is valid for 825 days), when it is missing, when its names no longer match `VAULTWARDEN_CERT_SANS`, or when it was not signed by the current CA. The CA is kept. To renew without restarting the stack, run `docker compose up internal-certs` (or `docker compose run --rm internal-certs`). Vaultwarden only loads the certificate at start, so restart it after a renewal: `docker compose restart vaultwarden`. The output says what it did (`Internal CA exists`, `Vaultwarden certificate is valid`, or the reason it issued a new one). See [tls.md](tls.md#the-internal-ca-how-it-is-made).
+`internal-certs` (`ferrowarden internal-certs`, from the Ferrowarden image) runs on every `docker compose up` and re-issues Vaultwarden's certificate when it is within 30 days of expiry (it is valid for 825 days), when it is missing, when its names no longer match `VAULTWARDEN_CERT_SANS`, or when it was not signed by the current CA. The CA is kept. To renew without restarting the stack, run `docker compose up internal-certs` (or `docker compose run --rm internal-certs`). Vaultwarden only loads the certificate at start, so restart it after a renewal: `docker compose restart vaultwarden` (and `ferrowarden` too when the CA itself switched, below). The output says what it did (`Internal CA exists`, `Vaultwarden certificate is valid`, or the reason it issued a new one). See [tls.md](tls.md#the-internal-ca-how-it-is-made).
 
 ### Internal CA renewal
 
@@ -616,7 +616,7 @@ With the stack stopped, read the volume instead: `docker run --rm -v ferrowarden
 | Line | Meaning |
 |---|---|
 | `The internal CA ... expires on DATE (N days left). Created the next CA (...)` | The prepare phase ran. Import the published bundle wherever you imported `ca.crt`. The switch comes when 90 days are left. |
-| `Switching to the next CA ...` | The switch ran: the new CA is `ca.crt`, the Vaultwarden certificate was issued again. Restart Vaultwarden (`docker compose restart vaultwarden`) so it loads it, and Ferrowarden if it trusts the volume's old copy (it reads the bundle when it starts). |
+| `Switching to the next CA ...` | The switch ran: the new CA is `ca.crt`, the Vaultwarden certificate was issued again. Restart both (`docker compose restart vaultwarden ferrowarden`): Vaultwarden loads the new certificate only at start, and Ferrowarden reads the CA bundle only at start, so until it restarts it does not trust the new CA. |
 | `WARNING: the internal CA ... expired on ...` | The stack was not running through the whole window. A new CA was made and used at once; everything that imported the old `ca.crt` must import the new one. |
 | `Finishing an interrupted switch to the next CA` | An earlier run was cut short; this one completed it. |
 | `The previous CA ... expired on ... and was removed from the bundle` | The overlap is over. |

@@ -145,7 +145,16 @@ Each run says which: `[certs] Internal CA exists`, `[certs] Vaultwarden certific
 
 ### Renewing the CA
 
-The CA lives 10 years. `internal-certs` renews it ahead of time, using the clock of each run:
+The CA lives 10 years. `internal-certs` renews it ahead of time, using the clock of each run.
+
+**It only runs when the stack starts.** `internal-certs` is a one-shot service: it runs at `docker compose up` (and when you run it by hand), not on a timer. A stack that stays up for a year without a restart is never checked. Restart it at least every few months, or run the check by hand, then restart Vaultwarden (so it serves any new certificate) and Ferrowarden (it reads the CA bundle only when it starts):
+
+```sh
+docker compose run --rm internal-certs
+docker compose restart vaultwarden ferrowarden
+```
+
+Ferrowarden's own warning (below) is also only checked at its start. What each run does:
 
 | When the current CA has | What `internal-certs` does |
 |---|---|
