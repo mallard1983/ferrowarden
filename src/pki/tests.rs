@@ -1604,16 +1604,13 @@ fn a_certificate_is_never_signed_under_an_expired_ca() {
 #[test]
 fn a_broken_next_pair_is_an_error_and_changes_nothing() {
     type Break = fn(&Dirs);
-    let cases: [(&str, Break, &str); 4] = [
+    // A key without its certificate is what a preparation cut short leaves,
+    // and is made again instead (`a_preparation_cut_short_...`).
+    let cases: [(&str, Break, &str); 3] = [
         (
             "key missing",
             |d| fs::remove_file(d.pki.join("ca-next.key")).unwrap(),
             "ca-next.key is missing",
-        ),
-        (
-            "certificate missing",
-            |d| fs::remove_file(d.pki.join("ca-next.crt")).unwrap(),
-            "ca-next.crt is missing",
         ),
         (
             "key of another CA",
@@ -2142,4 +2139,90 @@ fn the_der_reader_refuses_dates_that_do_not_exist() {
     assert!(gen("20280229120000Z").is_some());
     // A known value: 2027-01-15 00:00:00 UTC.
     assert_eq!(utc("270115000000Z"), Some(1_799_971_200));
+}
+
+#[test]
+fn a_preparation_cut_short_between_its_two_writes_is_done_again() {
+    // The next key is written first: a run that stopped before the
+    // certificate leaves the key alone, which no other step leaves.
+    let (d, c) = after_prepare();
+    fs::remove_file(d.pki.join("ca-next.crt")).unwrap();
+    let log = run_logged(&c, before_end(299)).unwrap();
+    assert!(log.contains("interrupted preparation"), "{log}");
+    assert!(exists(&d, "ca-next.crt") && exists(&d, "ca-next.key"));
+    assert_eq!(published(&d).len(), 2);
+    // A lone next certificate is still an error (it is not what a cut-short
+    // preparation leaves).
+    fs::remove_file(d.pki.join("ca-next.key")).unwrap();
+    assert!(run_logged(&c, before_end(298)).is_err());
+}
+
+#[test]
+fn a_certificate_that_outlives_its_ca_is_reissued_and_one_that_ends_with_it_is_kept() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let paths = Paths::new(&d.pki);
+    let leaf = der::parse_cert(&der_of(&read(&d, "vaultwarden.crt"))).unwrap();
+    let now = base() + days(1);
+    let problem = |ca_end: i64| {
+        // The CA as loaded, with its end moved: a certificate issued before
+        // renewal existed could end after its CA.
+        let mut ca = load_ca(&paths.ca_crt, &paths.ca_key).unwrap();
+        ca.parts.not_after = ca_end;
+        server_cert_problem(
+            &c,
+            &ca,
+            now,
+            &paths.server_crt,
+            &paths.server_key,
+            &paths.sans,
+        )
+    };
+    assert_eq!(
+        problem(leaf.not_after - 86_400).as_deref(),
+        Some("Vaultwarden certificate outlives its CA")
+    );
+    assert_eq!(problem(leaf.not_after), None);
+}
+
+#[test]
+fn the_validity_reader_matches_the_full_reader() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    for name in ["ca.crt", "vaultwarden.crt"] {
+        let der = der_of(&read(&d, name));
+        let full = der::parse_cert(&der).unwrap();
+        assert_eq!(
+            der::parse_validity(&der).unwrap(),
+            (full.not_before, full.not_after),
+            "{name}"
+        );
+    }
+    assert!(der::parse_validity(b"not a certificate").is_err());
+}
+
+#[test]
+fn a_new_current_ca_does_not_take_the_name_of_a_next_ca_that_exists() {
+    // A next CA from the automatic preparation, then the planned early
+    // renewal by hand, which keeps the next files: the new current CA must
+    // still get a name of its own.
+    let (d, c) = after_prepare();
+    let next_name = ca_name(&next_ca(&d).parts);
+    fs::copy(d.pki.join("ca.crt"), d.pki.join("ca-previous.crt")).unwrap();
+    fs::remove_file(d.pki.join("ca.crt")).unwrap();
+    fs::remove_file(d.pki.join("ca.key")).unwrap();
+    run_logged(&c, before_end(299)).unwrap();
+    let current = der::parse_cert(&der_of(&read(&d, "ca.crt"))).unwrap();
+    assert_ne!(ca_name(&current), next_name);
+    let names: BTreeSet<String> = published(&d)
+        .iter()
+        .map(|c| ca_name(&der::parse_cert(c).unwrap()))
+        .collect();
+    assert_eq!(
+        names.len(),
+        published(&d).len(),
+        "every name in the bundle differs"
+    );
 }

@@ -262,6 +262,38 @@ fn subject_entries(name: &Tlv<'_>) -> Result<Vec<NameEntry>, String> {
 }
 
 /// Read the issuer, subject and subject key identifier of a DER certificate.
+/// Only the validity of a DER certificate: `(not_before, not_after)` in Unix
+/// seconds. Unlike [`parse_cert`] it does not read the names, so any
+/// certificate whose dates can be read reports them (a subject with a
+/// multi-valued entry, which `internal-certs` cannot sign with, included).
+pub fn parse_validity(der: &[u8]) -> Result<(i64, i64), String> {
+    let bad = || "not a readable X.509 certificate".to_string();
+    let (cert, _) = read_tlv(der).ok_or_else(bad)?;
+    if cert.tag != SEQUENCE {
+        return Err(bad());
+    }
+    let (tbs, _) = read_tlv(cert.content).ok_or_else(bad)?;
+    if tbs.tag != SEQUENCE {
+        return Err(bad());
+    }
+    let mut fields = children(tbs.content).ok_or_else(bad)?.into_iter();
+    let mut serial = fields.next().ok_or_else(bad)?;
+    if serial.tag == CTX_0 {
+        serial = fields.next().ok_or_else(bad)?; // skip the version
+    }
+    let _ = serial;
+    let _signature_algorithm = fields.next().ok_or_else(bad)?;
+    let _issuer = fields.next().ok_or_else(bad)?;
+    let validity = fields.next().ok_or_else(bad)?;
+    match children(validity.content).ok_or_else(bad)?.as_slice() {
+        [from, to] => Ok((
+            read_time(from).ok_or_else(bad)?,
+            read_time(to).ok_or_else(bad)?,
+        )),
+        _ => Err(bad()),
+    }
+}
+
 pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
     let bad = || "not a readable X.509 certificate".to_string();
     let (cert, _) = read_tlv(der).ok_or_else(bad)?;

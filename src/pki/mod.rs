@@ -355,6 +355,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     }
 
     let mut ca = load_ca(&paths.ca_crt, &paths.ca_key)?;
+    discard_interrupted_prepare(&paths, log)?;
     let mut next = load_next_ca(&paths, now_s)?;
 
     // Phase 1, prepare: the CA ends within a year and no next CA exists.
@@ -540,6 +541,30 @@ fn write_ca_pair(key_path: &Path, crt_path: &Path, cert_pem: &str, key_pem: &str
 
 const NEXT_CA_RESTART: &str = "to make a new next CA, remove ca-next.crt and ca-next.key and run again (the current CA keeps working and nothing that trusts it breaks)";
 
+/// A preparation that stopped between its two writes leaves `ca-next.key`
+/// without `ca-next.crt` (the key is written first). Nothing else does: the
+/// switch removes `ca-next.key` before `ca-next.crt`. That key never signed
+/// anything and its certificate was never published, so it is removed and the
+/// preparation is done again.
+fn discard_interrupted_prepare(paths: &Paths, log: &mut dyn Write) -> Result<()> {
+    let key_present = paths
+        .next_key
+        .try_exists()
+        .with_context(|| format!("checking {}", paths.next_key.display()))?;
+    let crt_present = paths
+        .next_crt
+        .try_exists()
+        .with_context(|| format!("checking {}", paths.next_crt.display()))?;
+    if key_present && !crt_present {
+        remove_if_exists(&paths.next_key)?;
+        say(
+            log,
+            "[certs] Removed ca-next.key left without its certificate by an interrupted preparation; the next CA is made again",
+        )?;
+    }
+    Ok(())
+}
+
 /// The next CA, if there is one. One file of the pair missing, a key that is
 /// not the certificate's key, or a next CA that has expired is an error that
 /// says how to recover: it is never replaced silently.
@@ -586,7 +611,9 @@ fn load_next_ca(paths: &Paths, now_s: i64) -> Result<Option<Ca>> {
 /// it exists) and the previous one (if there is one). Unreadable files are
 /// skipped here; the checks that need them report them.
 fn bundle_ca_names(paths: &Paths) -> Vec<String> {
-    [&paths.ca_crt, &paths.previous_crt]
+    // The next CA too: a CA made by hand while a next one exists must not
+    // take its name.
+    [&paths.ca_crt, &paths.next_crt, &paths.previous_crt]
         .iter()
         .filter_map(|p| fs::read(p).ok())
         .filter_map(|pem| pem_to_der(&pem, "certificate").ok())
@@ -1033,6 +1060,11 @@ fn server_cert_problem(
         Ok(leaf) => leaf,
         Err(why) => return Some(format!("Vaultwarden certificate cannot be read ({why})")),
     };
+    // A certificate from before the CA could be renewed may outlive its CA;
+    // one that ends with it is fine.
+    if leaf.not_after > ca.parts.not_after {
+        return Some("Vaultwarden certificate outlives its CA".into());
+    }
     match fs::read_to_string(key_path)
         .map_err(|e| e.to_string())
         .and_then(|pem| KeyPair::from_pem(&pem).map_err(|e| e.to_string()))
@@ -1226,9 +1258,10 @@ pub fn ca_bundle_status(pem: &[u8], now: SystemTime) -> Option<CaBundleStatus> {
     let mut latest: Option<i64> = None;
     for item in CertificateDer::pem_slice_iter(pem) {
         let der = item.ok()?;
-        let parts = der::parse_cert(&der).ok()?;
+        // Only the dates: any root whose validity can be read is reported.
+        let (_, not_after) = der::parse_validity(&der).ok()?;
         certs += 1;
-        latest = Some(latest.map_or(parts.not_after, |l| l.max(parts.not_after)));
+        latest = Some(latest.map_or(not_after, |l| l.max(not_after)));
     }
     let now_s = unix_secs(now).ok()?;
     Some(CaBundleStatus {
@@ -1240,6 +1273,21 @@ pub fn ca_bundle_status(pem: &[u8], now: SystemTime) -> Option<CaBundleStatus> {
 
 /// [`ca_bundle_status`] of the file at `path`; `None` when `path` is empty or
 /// the file cannot be read.
+static STARTUP_CA_STATUS: std::sync::OnceLock<Option<CaBundleStatus>> = std::sync::OnceLock::new();
+
+/// Record what `vault.ca_file` held when Ferrowarden started: the bundle it
+/// trusts until it restarts. Only the first call counts.
+pub fn record_startup_ca_status(status: Option<CaBundleStatus>) {
+    let _ = STARTUP_CA_STATUS.set(status);
+}
+
+/// What [`record_startup_ca_status`] recorded. The status page shows this, not
+/// the file as it is now: Ferrowarden reads the bundle only when it starts, so
+/// a bundle renewed since does not count until a restart.
+pub fn startup_ca_status() -> Option<CaBundleStatus> {
+    STARTUP_CA_STATUS.get().cloned().flatten()
+}
+
 pub fn ca_file_status(path: &str, now: SystemTime) -> Option<CaBundleStatus> {
     let path = path.trim();
     if path.is_empty() {

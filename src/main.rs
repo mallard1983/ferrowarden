@@ -315,9 +315,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    if pki::ca_file_status(&config.vault.ca_file, std::time::SystemTime::now())
-        .is_some_and(|c| c.renewal_due)
-    {
+    let ca_status = pki::ca_file_status(&config.vault.ca_file, std::time::SystemTime::now());
+    pki::record_startup_ca_status(ca_status.clone());
+    if ca_status.is_some_and(|c| c.renewal_due) {
         tracing::warn!(
             "the newest CA in vault.ca_file ends within a year and has not been renewed. If it is the generated CA, check that the internal-certs service runs; if it is your own, renew it and update the configured bundle (docs/tls.md)"
         );
