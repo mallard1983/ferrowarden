@@ -10352,3 +10352,303 @@ async fn test_rotation_reminders_report_what_is_due_overdue_and_unreadable() {
 
     env.restore_rotation_items();
 }
+
+// ── Hidden passwords allowed (docs/native-vault.md, "Hidden passwords") ───────
+//
+// The default instance (port 3000) leaves out the seeded item whose collection
+// hides its password from the test account: `test_item_with_a_hidden_password_
+// never_releases_it` and the listing check prove that. A third instance of the
+// stack (`ferrowarden-hidden`, `vault.allow_hidden_passwords = true`,
+// FERROWARDEN_TEST_HIDDEN_*) proves the opt-in: the item is offered, its values
+// substitute, the startup event and warning say so and the excluded-items gauge
+// no longer counts it. Values are compared in memory and never printed; the
+// secret gate scans this instance's logs, events and metrics too.
+
+impl TestEnv {
+    /// The instance with hidden passwords allowed, with its own agent key.
+    fn load_hidden() -> Option<Self> {
+        if env::var("FERROWARDEN_INTEGRATION").unwrap_or_default() != "1" {
+            return None;
+        }
+        let need = |name: &str| {
+            env::var(name)
+                .unwrap_or_else(|_| panic!("{name} must be set (run scripts/dev-setup again)"))
+        };
+        Some(Self {
+            fw_url: need("FERROWARDEN_TEST_HIDDEN_URL"),
+            admin_key: need("FERROWARDEN_TEST_ADMIN_KEY"),
+            agent_key: need("FERROWARDEN_TEST_HIDDEN_AGENT_KEY"),
+            mock_url: env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".into()),
+            client: Client::new(),
+        })
+    }
+}
+
+/// The metrics listener of the instance with hidden passwords allowed (the
+/// metrics token is the default instance's).
+fn hidden_metrics_env() -> MetricsEnv {
+    MetricsEnv {
+        url: env::var("FERROWARDEN_TEST_HIDDEN_METRICS_URL")
+            .expect("FERROWARDEN_TEST_HIDDEN_METRICS_URL must be set (run scripts/dev-setup again)")
+            .trim_end_matches('/')
+            .to_string(),
+        ..metrics_env()
+    }
+}
+
+/// With the opt-in, the item is offered with its placeholders (exactly what
+/// the fixture defines) and every value it holds substitutes through
+/// `/v1/forward`: the mock API receives what the seeder wrote.
+#[tokio::test]
+async fn test_hidden_password_item_is_offered_and_usable_with_the_opt_in() {
+    let Some(env) = TestEnv::load_hidden() else {
+        return;
+    };
+    let hidden: Value = serde_json::from_str(include_str!("seed/hidden.json")).unwrap();
+    let name = hidden["name"].as_str().unwrap();
+    let want = seed_expectation(&hidden).expect("the hidden item is a login");
+    assert!(
+        !want.probes.is_empty(),
+        "the fixture offers at least a password"
+    );
+
+    let r = env.admin_call("GET", "/v1/admin/status", None).await;
+    let (_, status) = Spec::load().check("/v1/admin/status", "GET", r).await;
+    assert_eq!(status["vault_backend"], "native");
+
+    // Listed, plain and detailed, with its placeholders and its binding.
+    let plain = env.agent_get_json("/v1/credentials").await;
+    assert!(
+        plain
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str() == Some(name)),
+        "the plain listing offers the item"
+    );
+    let detailed = env.agent_get_json("/v1/credentials?detail=true").await;
+    let got = detailed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"].as_str() == Some(name))
+        .expect("the detailed listing offers the item");
+    assert!(
+        seed_normalize(got.clone()) == want.detail,
+        "the listing entry differs from the fixture"
+    );
+
+    // Every placeholder it offers delivers the seeded value.
+    let mut problems = Vec::new();
+    for (i, probe) in want.probes.iter().enumerate() {
+        let outcome = seed_probe(&env, &probe.placeholder).await;
+        match &probe.expect {
+            SeedExpect::Value(v) => match (outcome.status, &outcome.received) {
+                (200, Some(got)) if got == v => {}
+                (200, Some(_)) => problems.push(format!("probe {i}: the delivered value differs")),
+                (status, _) => problems.push(format!("probe {i}: HTTP {status}")),
+            },
+            _ => problems.push(format!("probe {i}: not a plain value")),
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "probes failed:\n{}",
+        problems.join("\n")
+    );
+
+    // The password reaches the mock in a header and in a body, and the
+    // response to the agent does not hold it.
+    env.reset_mock().await;
+    let password = hidden["value"].as_str().unwrap();
+    let resp = env
+        .forward(
+            "POST",
+            "/api/hidden",
+            json!({ "X-Pw": format!("{{{{vault:{name}}}}}") }),
+            Some(json!({ "p": format!("{{{{vault:{name}:password}}}}") })),
+        )
+        .await;
+    assert_eq!(resp.status(), 200, "the forward is accepted");
+    let text = resp.text().await.unwrap();
+    assert!(
+        !text.contains(password),
+        "the password is in the response to the agent"
+    );
+    let captured = env.last_captured_request().await;
+    assert!(
+        captured_header(&captured, "X-Pw") == Some(password),
+        "the password did not arrive in the header"
+    );
+    assert!(
+        captured["body"]
+            .as_str()
+            .and_then(|b| serde_json::from_str::<Value>(b).ok())
+            .is_some_and(|b| b["p"].as_str() == Some(password)),
+        "the password did not arrive in the body"
+    );
+    // The audit log never holds it, nor the username or the note.
+    let events = env.all_events_text().await;
+    for field in ["value", "username", "note"] {
+        if let Some(v) = hidden[field].as_str() {
+            assert!(!events.contains(v), "the {field} is in the events");
+        }
+    }
+}
+
+/// The opt-in is announced: the `startup` event records
+/// `vault_allow_hidden_passwords: true` (the default instance: false), and the
+/// container logs the startup warning.
+#[tokio::test]
+async fn test_hidden_password_opt_in_is_announced_at_startup() {
+    let Some(env) = TestEnv::load_hidden() else {
+        return;
+    };
+    let startup = env
+        .events(1000)
+        .await
+        .into_iter()
+        .find(|e| e["event"]["action"] == "startup")
+        .expect("a startup event");
+    assert_eq!(
+        startup["ferrowarden"]["details"]["vault_allow_hidden_passwords"],
+        true
+    );
+    // The default instance says the opposite (when its startup event is still
+    // among the newest events).
+    if let Some(default_startup) = TestEnv::load()
+        .expect("integration environment")
+        .events(1000)
+        .await
+        .into_iter()
+        .find(|e| e["event"]["action"] == "startup")
+    {
+        assert_eq!(
+            default_startup["ferrowarden"]["details"]["vault_allow_hidden_passwords"],
+            false
+        );
+    }
+
+    // The warning, in the container's own log (a stable part of its text).
+    const WARNING: &str = "vault.allow_hidden_passwords = true: items whose collection hides passwords from this account are available to agents";
+    let Some(log) = docker(&[
+        "compose",
+        "-f",
+        "docker-compose.test.yml",
+        "logs",
+        "--no-color",
+        "ferrowarden-hidden",
+    ]) else {
+        eprintln!("SKIP: docker or the compose test stack is not available to this test");
+        return;
+    };
+    assert!(
+        log.contains(WARNING),
+        "the startup warning is not in the ferrowarden-hidden log"
+    );
+    // The default instance does not log it.
+    if let Some(default_log) = docker(&[
+        "compose",
+        "-f",
+        "docker-compose.test.yml",
+        "logs",
+        "--no-color",
+        "ferrowarden",
+    ]) {
+        assert!(
+            !default_log.contains("vault.allow_hidden_passwords = true"),
+            "the default instance logs the opt-in warning"
+        );
+    }
+}
+
+/// The excluded-items gauge and the `vault_sync` event: the default instance
+/// counts the hidden-password item (reason `hidden_password`) and does not
+/// offer it; the instance with the opt-in counts one item fewer and reports no
+/// such reason. Both read the same vault, so the difference is that item.
+#[tokio::test]
+async fn test_hidden_password_item_is_not_counted_as_excluded_with_the_opt_in() {
+    let Some(opt_in) = TestEnv::load_hidden() else {
+        return;
+    };
+    let default = TestEnv::load().expect("integration environment");
+    let hidden: Value = serde_json::from_str(include_str!("seed/hidden.json")).unwrap();
+    let name = hidden["name"].as_str().unwrap();
+
+    let default_scrape = metrics_env().scrape(&default).await;
+    let hidden_scrape = hidden_metrics_env().scrape(&opt_in).await;
+    let default_excluded = default_scrape.gauge("ferrowarden_vault_excluded_items");
+    let hidden_excluded = hidden_scrape.gauge("ferrowarden_vault_excluded_items");
+    assert!(
+        default_excluded >= 1.0,
+        "the default instance counts the hidden-password item"
+    );
+    assert_eq!(
+        default_excluded - hidden_excluded,
+        1.0,
+        "the opt-in instance counts exactly one item fewer than the default one"
+    );
+
+    // The sync events: the reason is there by default, and not with the opt-in.
+    let reasons = |events: &[Value]| -> Vec<Value> {
+        events
+            .iter()
+            .filter(|e| e["event"]["action"] == "vault_sync")
+            .filter_map(|e| e["ferrowarden"]["details"]["excluded_reasons"].as_object())
+            .map(|r| Value::Object(r.clone()))
+            .collect()
+    };
+    let default_reasons = reasons(&default.events(1000).await);
+    assert!(
+        default_reasons
+            .iter()
+            .any(|r| r["hidden_password"].as_u64().unwrap_or(0) >= 1),
+        "the default instance's sync counts hidden_password"
+    );
+    let hidden_reasons = reasons(&opt_in.events(1000).await);
+    assert!(
+        !hidden_reasons.is_empty(),
+        "the opt-in instance still reports what it leaves out (cards)"
+    );
+    assert!(
+        hidden_reasons
+            .iter()
+            .all(|r| r.get("hidden_password").is_none()),
+        "the opt-in instance reports a hidden_password exclusion"
+    );
+
+    // The default instance still leaves the item out: not listed (plain and
+    // detailed), and its password placeholder is refused with nothing sent.
+    let plain = default.agent_get_json("/v1/credentials").await;
+    assert!(
+        plain
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n.as_str() != Some(name)),
+        "the default instance lists the hidden-password item"
+    );
+    let detailed = default.agent_get_json("/v1/credentials?detail=true").await;
+    assert!(
+        detailed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["name"].as_str() != Some(name)),
+        "the default instance offers the hidden-password item in detail"
+    );
+    default.reset_mock().await;
+    let resp = default
+        .forward(
+            "POST",
+            "/api/hidden-default",
+            json!({ "X-Pw": format!("{{{{vault:{name}}}}}") }),
+            None,
+        )
+        .await;
+    assert!(
+        resp.status().is_client_error(),
+        "the default instance must refuse the placeholder"
+    );
+    assert!(default.all_captured_requests().await.is_empty());
+}

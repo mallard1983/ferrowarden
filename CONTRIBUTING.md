@@ -32,7 +32,7 @@ cd ferrowarden
 .\scripts\dev-setup.ps1           # Windows (PowerShell 7)
 ```
 
-The stack runs two Ferrowarden instances against the same vault: the default one (port 3000) and one with `vault.allow_cards = true` (port 3002, for the card tests; the default one proves cards are off by default). The seeded test card is generated at setup time, never a literal.
+The stack runs three Ferrowarden instances against the same vault: the default one (port 3000), one with `vault.allow_cards = true` (port 3002, for the card tests; the default one proves cards are off by default) and one with `vault.allow_hidden_passwords = true` (port 3004, for the hidden-password tests; the default one leaves that item out). The seeded test card is generated at setup time, never a literal.
 
 The test stack is its own Compose project, `ferrowarden-test`, with its secrets in `secrets-test/`, so it never touches a production stack or `secrets/` in the same checkout ([docs/cicd.md](docs/cicd.md#the-test-stack-its-own-project-and-secrets)). To start over: `docker compose -f docker-compose.test.yml down -v` (this deletes the test stack's volumes), delete `secrets-test/bw_client_id`, `secrets-test/bw_client_secret`, `secrets-test/test_agent_key` and `secrets-test/test_cards_agent_key`, and run the setup script again.
 

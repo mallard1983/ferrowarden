@@ -70,6 +70,9 @@ integration-tests:
     FERROWARDEN_CARDS_URL: "http://docker:3002"
     FERROWARDEN_CARDS_UI_URL: "http://docker:3003"
     FERROWARDEN_CARDS_METRICS_URL: "http://docker:9096"
+    FERROWARDEN_HIDDEN_URL: "http://docker:3004"
+    FERROWARDEN_HIDDEN_UI_URL: "http://docker:3005"
+    FERROWARDEN_HIDDEN_METRICS_URL: "http://docker:9097"
     MOCK_API_URL: "http://docker:7777"
     # scripts/check-no-secrets.sh, if you add it to this pipeline
     FERROWARDEN_GATE_METRICS_HOST: "docker"

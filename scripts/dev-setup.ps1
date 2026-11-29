@@ -13,10 +13,12 @@
 #      bw_client_id + bw_client_secret to secrets-test\
 #   4. Disables Vaultwarden signups
 #   5. Runs vault-seeder: populates the vault with test credentials
-#   6. Starts the full test stack: mock-api and two Ferrowarden instances (the
+#   6. Starts the full test stack: mock-api and three Ferrowarden instances (the
 #      native vault backend, docs/native-vault.md): the default one on port
-#      3000, and one with vault.allow_cards = true on port 3002 for the card
-#      tests (docs/approvals.md, "Cards: every use")
+#      3000, one with vault.allow_cards = true on port 3002 for the card
+#      tests (docs/approvals.md, "Cards: every use"), and one with
+#      vault.allow_hidden_passwords = true on port 3004 (docs/native-vault.md,
+#      "Hidden passwords")
 #   7. Creates a test agent key on each, in secrets-test\
 #   8. Writes .env.test with ready-to-use environment variables
 #
@@ -35,7 +37,7 @@
 #
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
-#   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
 
 $ErrorActionPreference = 'Stop'
@@ -57,6 +59,10 @@ $metricsUrl = if ($env:FERROWARDEN_METRICS_URL) { $env:FERROWARDEN_METRICS_URL }
 $cardsUrl        = if ($env:FERROWARDEN_CARDS_URL) { $env:FERROWARDEN_CARDS_URL } else { 'http://localhost:3002' }
 $cardsUiUrl      = if ($env:FERROWARDEN_CARDS_UI_URL) { $env:FERROWARDEN_CARDS_UI_URL } else { 'http://localhost:3003' }
 $cardsMetricsUrl = if ($env:FERROWARDEN_CARDS_METRICS_URL) { $env:FERROWARDEN_CARDS_METRICS_URL } else { 'http://localhost:9096' }
+# The third instance, with hidden passwords allowed.
+$hiddenUrl        = if ($env:FERROWARDEN_HIDDEN_URL) { $env:FERROWARDEN_HIDDEN_URL } else { 'http://localhost:3004' }
+$hiddenUiUrl      = if ($env:FERROWARDEN_HIDDEN_UI_URL) { $env:FERROWARDEN_HIDDEN_UI_URL } else { 'http://localhost:3005' }
+$hiddenMetricsUrl = if ($env:FERROWARDEN_HIDDEN_METRICS_URL) { $env:FERROWARDEN_HIDDEN_METRICS_URL } else { 'http://localhost:9097' }
 $mockApiUrl      = if ($env:MOCK_API_URL) { $env:MOCK_API_URL } else { 'http://localhost:7777' }
 
 function Write-Step([string]$msg) { Write-Host ""; Write-Host $msg }
@@ -283,22 +289,24 @@ Remove-Item env:TEST_CARD_NUMBER, env:TEST_CARD_CODE -ErrorAction SilentlyContin
 
 # ── Start the full test stack ────────────────────────────────────────────────
 
-Write-Step '[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, mock-api)...'
-Invoke-Compose up -d mock-api ferrowarden ferrowarden-cards
+Write-Step '[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api)...'
+Invoke-Compose up -d mock-api ferrowarden ferrowarden-cards ferrowarden-hidden
 
 $adminKey = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($adminKeyFile))
 Write-Sub 'Waiting for ferrowarden to unlock and start accepting requests...'
-$elapsed = 0
-$ready   = $false
-while (-not $ready -and $elapsed -lt 90) {
+# 90 s of wall clock; each request is bounded too, so one that hangs
+# cannot stall the wait.
+$deadline = (Get-Date).AddSeconds(90)
+$ready    = $false
+while (-not $ready -and (Get-Date) -lt $deadline) {
     try {
         $null = Invoke-RestMethod "$ferroUrl/v1/admin/status" `
             -Headers @{ 'X-Admin-Key' = $adminKey } `
+            -TimeoutSec 5 `
             -ErrorAction Stop
         $ready = $true
     } catch {
         Start-Sleep 3
-        $elapsed += 3
     }
 }
 if (-not $ready) {
@@ -308,23 +316,47 @@ if (-not $ready) {
     exit 1
 }
 Write-Sub 'Waiting for ferrowarden-cards (cards switched on)...'
-$elapsed = 0
-$ready   = $false
-while (-not $ready -and $elapsed -lt 90) {
+# 90 s of wall clock; each request is bounded too, so one that hangs
+# cannot stall the wait.
+$deadline = (Get-Date).AddSeconds(90)
+$ready    = $false
+while (-not $ready -and (Get-Date) -lt $deadline) {
     try {
         $null = Invoke-RestMethod "$cardsUrl/v1/admin/status" `
             -Headers @{ 'X-Admin-Key' = $adminKey } `
+            -TimeoutSec 5 `
             -ErrorAction Stop
         $ready = $true
     } catch {
         Start-Sleep 3
-        $elapsed += 3
     }
 }
 if (-not $ready) {
     Write-Host ''
     Write-Error 'ferrowarden-cards did not become ready within 90s'
     Invoke-Compose logs ferrowarden-cards
+    exit 1
+}
+Write-Sub 'Waiting for ferrowarden-hidden (hidden passwords allowed)...'
+# 90 s of wall clock; each request is bounded too, so one that hangs
+# cannot stall the wait.
+$deadline = (Get-Date).AddSeconds(90)
+$ready    = $false
+while (-not $ready -and (Get-Date) -lt $deadline) {
+    try {
+        $null = Invoke-RestMethod "$hiddenUrl/v1/admin/status" `
+            -Headers @{ 'X-Admin-Key' = $adminKey } `
+            -TimeoutSec 5 `
+            -ErrorAction Stop
+        $ready = $true
+    } catch {
+        Start-Sleep 3
+    }
+}
+if (-not $ready) {
+    Write-Host ''
+    Write-Error 'ferrowarden-hidden did not become ready within 90s'
+    Invoke-Compose logs ferrowarden-hidden
     exit 1
 }
 Write-Sub 'Stack is healthy.'
@@ -352,6 +384,14 @@ function New-AgentKey([string]$url, [string]$file, [string]$body) {
 $agentKeyVal = New-AgentKey $ferroUrl "$secretsDir\test_agent_key" '{"name":"integration-test-agent","credentials":["*"],"methods":["*"],"create":["agent_*"]}'
 # The agent key of the instance with cards on (a key belongs to one instance).
 $cardsKeyVal = New-AgentKey $cardsUrl "$secretsDir\test_cards_agent_key" '{"name":"integration-test-cards-agent","credentials":["*"],"methods":["*"]}'
+# The agent key of the instance with hidden passwords allowed: the seeded
+# hidden-password item only (the mock API's host is the instance's allowed_targets).
+$hiddenKeyVal = New-AgentKey $hiddenUrl "$secretsDir\test_hidden_agent_key" '{"name":"integration-test-hidden-agent","credentials":["hidden_password_item"],"methods":["*"]}'
+# An empty key would only fail later, in the tests and the secret gate.
+if (-not $agentKeyVal -or -not $cardsKeyVal -or -not $hiddenKeyVal) {
+    Write-Error 'Could not create every test agent key; see the warnings above'
+    exit 1
+}
 
 # ── Write .env.test ───────────────────────────────────────────────────────────
 
@@ -380,6 +420,12 @@ FERROWARDEN_TEST_CARDS_URL=$cardsUrl
 FERROWARDEN_TEST_CARDS_UI_URL=$cardsUiUrl
 FERROWARDEN_TEST_CARDS_AGENT_KEY=$($cardsKeyVal.Trim())
 FERROWARDEN_TEST_CARDS_METRICS_URL=$cardsMetricsUrl
+# The third instance (vault.allow_hidden_passwords = true) and its agent key
+# (the admin key and the metrics token are the same).
+FERROWARDEN_TEST_HIDDEN_URL=$hiddenUrl
+FERROWARDEN_TEST_HIDDEN_UI_URL=$hiddenUiUrl
+FERROWARDEN_TEST_HIDDEN_AGENT_KEY=$($hiddenKeyVal.Trim())
+FERROWARDEN_TEST_HIDDEN_METRICS_URL=$hiddenMetricsUrl
 FERROWARDEN_TEST_CARD_NUMBER=$(([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardNumberFile))).Trim())
 FERROWARDEN_TEST_CARD_CODE=$(([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardCodeFile))).Trim())
 "@
@@ -409,5 +455,5 @@ Write-Host '  docker compose -f docker-compose.test.yml down'
 Write-Host ''
 Write-Host 'To reset everything (down -v deletes the test stack volumes):'
 Write-Host '  docker compose -f docker-compose.test.yml down -v'
-Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key -ErrorAction SilentlyContinue'
+Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key -ErrorAction SilentlyContinue'
 Write-Host '  .\scripts\dev-setup.ps1'
