@@ -356,19 +356,31 @@ pub struct Summary {
 /// one never overlap.
 pub struct Runner {
     store: Store,
-    lock: tokio::sync::Mutex<()>,
+    /// Held for a whole run, so runs never overlap. It also keeps the day of
+    /// the last completed check in memory, so that two runs on one day do not
+    /// repeat a stage even when the state file cannot be kept (no key store,
+    /// or a write that failed).
+    lock: tokio::sync::Mutex<Option<NaiveDate>>,
 }
 
 impl Runner {
     pub fn new(keys_file: Option<&Path>) -> Self {
         Self {
             store: Store::new(keys_file),
-            lock: tokio::sync::Mutex::new(()),
+            lock: tokio::sync::Mutex::new(None),
         }
     }
 
+    #[cfg(test)]
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// The day of the last completed check: the later of the one this
+    /// process remembers and the one in the state file.
+    pub async fn last_check(&self) -> Option<NaiveDate> {
+        let remembered = *self.lock.lock().await;
+        remembered.max(self.store.load())
     }
 
     /// Run the check at `now`: sync the vault, report what is due, overdue or
@@ -385,7 +397,7 @@ impl Runner {
         trigger: Trigger,
         replay: bool,
     ) -> Result<Summary, Skipped> {
-        let _guard = self.lock.lock().await;
+        let mut remembered = self.lock.lock().await;
 
         if state.is_locked().await && !crate::vault::refresh::reunlock_if_possible(state).await {
             tracing::warn!("The rotation check was skipped: the vault is locked");
@@ -411,12 +423,14 @@ impl Runner {
         let gap = if replay {
             1
         } else {
-            gap_days(self.store.load(), today)
+            gap_days((*remembered).max(self.store.load()), today)
         };
         let report = evaluate(&*state.credentials.read().await, now, gap);
         emit(state, &report, today, gap, trigger);
         // Recorded after the events: a crash in between repeats a day's
-        // reminders, where the other order would lose them.
+        // reminders, where the other order would lose them. Remembered in
+        // memory too, whether or not the file can be written.
+        *remembered = Some((*remembered).map_or(today, |d| d.max(today)));
         if let Err(e) = self.store.save(today) {
             tracing::warn!(
                 error = %e,
@@ -539,14 +553,17 @@ pub fn spawn(
     );
     Some(tokio::spawn(async move {
         let now = Utc::now();
-        if catch_up_due(now, at, state.reminders.store().load()) {
+        // The first deadline comes from the same `now` as the startup
+        // decision: if today's time had not come yet, today's check stays
+        // ahead even if the time passes while the state file is read.
+        let mut next = next_run(now, at);
+        if catch_up_due(now, at, state.reminders.last_check().await) {
             let _ = state
                 .reminders
                 .run(&state, now, Trigger::Startup, false)
                 .await;
         }
         loop {
-            let next = next_run(Utc::now(), at);
             loop {
                 let wait = (next - Utc::now())
                     .to_std()
@@ -570,6 +587,7 @@ pub fn spawn(
                 .reminders
                 .run(&state, Utc::now(), Trigger::Schedule, false)
                 .await;
+            next = next_run(Utc::now(), at);
         }
     }))
 }

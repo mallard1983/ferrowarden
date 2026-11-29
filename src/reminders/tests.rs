@@ -777,3 +777,26 @@ async fn the_task_stops_when_told_to() {
         .expect("the task stops within the grace period")
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_second_run_on_the_same_day_repeats_no_stage_even_without_a_state_file() {
+    // No key store, so nothing is written: the day is remembered in memory.
+    let state = state(None).await;
+    fake(&state).add_item_with("x", |e| *e = due_in("1", 1, RotationRule::Date));
+    let first = state
+        .reminders
+        .run(&state, at(9, 0), Trigger::Schedule, false)
+        .await
+        .unwrap();
+    assert_eq!((first.gap_days, first.due), (1, 1));
+    let second = state
+        .reminders
+        .run(&state, at(10, 0), Trigger::Api, false)
+        .await
+        .unwrap();
+    assert_eq!((second.gap_days, second.due), (0, 0));
+    assert_eq!(
+        state.reminders.last_check().await,
+        Some(at(9, 0).date_naive())
+    );
+}

@@ -164,7 +164,9 @@ async function editItem(token, id, key, text, newPassword, newPending, userId, n
       }
       const encrypted = lib.encryptCipherString(key, Buffer.from(String(value), 'utf8'));
       if (at >= 0) {
-        fields[at] = { ...fields[at], value: encrypted };
+        // Written as a text field, like a new one: a boolean or linked field
+        // of the same name becomes text.
+        fields[at] = { ...fields[at], value: encrypted, type: 0, linkedId: null };
       } else {
         fields.push({
           name: lib.encryptCipherString(key, Buffer.from(name, 'utf8')),
@@ -252,6 +254,8 @@ async function main() {
     }));
     const fields = (current.fields || []).map((f) => ({ name: dec(key, f.name), value: dec(key, f.value) }));
     const field = (n) => (fields.find((f) => f.name === n) || {}).value ?? null;
+    const reservedField = (n) =>
+      (fields.find((f) => (f.name || '').trim().toLowerCase() === n) || {}).value ?? null;
     const history = (current.passwordHistory || []).map((h) => dec(key, h.password));
     found.push({
       passwordMatches: sameText(password_, expected),
@@ -278,8 +282,9 @@ async function main() {
       passwordRevisionDate: l.passwordRevisionDate || null,
       revisionDate: current.revisionDate || null,
       creationDate: current.creationDate || null,
-      rotateDays: field('ferrowarden_rotate_days'),
-      rotateDate: field('ferrowarden_rotate_date'),
+      // Matched like Ferrowarden matches reserved fields: trimmed, any case.
+      rotateDays: reservedField('ferrowarden_rotate_days'),
+      rotateDate: reservedField('ferrowarden_rotate_date'),
       edited,
     });
   }
