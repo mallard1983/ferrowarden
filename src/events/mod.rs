@@ -5,7 +5,11 @@
 //! `GET /v1/admin/audit`) and is queued, with `try_send`, for a single writer
 //! task that serializes it once and writes it to every enabled sink. When the
 //! queue is full the event is counted as dropped instead of waiting; the
-//! writer later reports the loss with an `events_dropped` event. The push
+//! writer later reports the loss with an `events_dropped` event (and a
+//! `tracing` warning, from the writer task: `emit` itself never writes to
+//! stderr, which could be a full pipe). Remote sinks (syslog) do not share
+//! that writer: each has its own bounded queue and task, so a stalled
+//! collector delays and drops only its own events, with its own count. The push
 //! notifier and the metrics consumer each get the event through their own
 //! bounded queue with `try_send`, so neither can hold `emit` up.
 
@@ -13,7 +17,6 @@ pub mod schema;
 pub mod sinks;
 
 use std::collections::VecDeque;
-use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -31,9 +34,44 @@ use crate::state::AgentKey;
 /// Events written per sink flush.
 const BATCH: usize = 256;
 
+/// How long a flush waits to queue its marker, and for the acknowledgement.
+const FLUSH_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+const FLUSH_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+/// The writer's wait for a remote sink's own acknowledgement (shorter than
+/// [`FLUSH_ACK_TIMEOUT`], so the caller sees an explicit result).
+const REMOTE_FLUSH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// What [`EventLog::flush`] achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushOutcome {
+    /// Everything emitted before the call reached every sink and was flushed.
+    Complete,
+    /// The flush request could not be queued in time.
+    EnqueueTimeout,
+    /// The writer did not acknowledge in time.
+    AckTimeout,
+    /// The writer is gone.
+    WriterGone,
+    /// A sink reported a failure while flushing (or a remote sink did not
+    /// confirm in time).
+    SinkFailed,
+}
+
+impl FlushOutcome {
+    pub fn is_complete(self) -> bool {
+        self == Self::Complete
+    }
+}
+
 enum Msg {
     Event(Arc<SecurityEvent>),
-    Flush(oneshot::Sender<()>),
+    Flush(oneshot::Sender<bool>),
+}
+
+/// A remote sink's queue: the serialized line is shared, not copied.
+enum RemoteMsg {
+    Line(Arc<SecurityEvent>, Arc<[u8]>),
+    Flush(oneshot::Sender<bool>),
 }
 
 struct Shared {
@@ -43,6 +81,11 @@ struct Shared {
     dropped: AtomicU64,
     /// Events dropped since start (never reset); shown on the admin UI.
     dropped_total: AtomicU64,
+    /// Events a remote sink's queue could not take, not yet reported. Counted
+    /// apart from `dropped`: the local sinks lost nothing.
+    remote_dropped: AtomicU64,
+    /// Remote-sink drops since start (never reset).
+    remote_dropped_total: AtomicU64,
     /// The push notifier's queue, once one is attached. Offering an event to
     /// it is a classification and a `try_send`: it cannot block.
     notify: OnceLock<Feed>,
@@ -82,6 +125,8 @@ impl EventLog {
                 capacity: capacity.max(1),
                 dropped: AtomicU64::new(0),
                 dropped_total: AtomicU64::new(0),
+                remote_dropped: AtomicU64::new(0),
+                remote_dropped_total: AtomicU64::new(0),
                 notify: OnceLock::new(),
                 metrics: OnceLock::new(),
             }),
@@ -103,7 +148,7 @@ impl EventLog {
     pub fn with_sinks(buffer_size: usize, queue_size: usize, sinks: Vec<Sink>) -> Self {
         let mut log = Self::buffer_only(buffer_size);
         let (tx, rx) = mpsc::channel(queue_size.max(1));
-        tokio::spawn(run_writer(rx, sinks, log.shared.clone()));
+        tokio::spawn(run_writer(rx, sinks, log.shared.clone(), queue_size));
         log.tx = Some(tx);
         log
     }
@@ -134,27 +179,46 @@ impl EventLog {
         }
         let Some(tx) = &self.tx else { return };
         if tx.try_send(Msg::Event(event)).is_err() {
-            // Queue full (or the writer is gone). Count it; the writer reports
-            // the total when it has room. Say so on stderr right away, once
-            // per overflow episode, so a flood cannot also flood stderr.
+            // Queue full (or the writer is gone). Only count it: the writer
+            // reports the total, as an event and a warning, when it has room.
+            // Writing to stderr here could block the request path on a full
+            // pipe.
             self.shared.dropped_total.fetch_add(1, Ordering::Relaxed);
-            if self.shared.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "ferrowarden: security event queue is full; dropping events"
-                );
-            }
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Wait (bounded) until everything emitted so far has been written to the
     /// sinks and flushed. Used at shutdown.
-    pub async fn flush(&self) {
-        let Some(tx) = &self.tx else { return };
+    ///
+    /// The outcome says whether that happened; an incomplete flush is also
+    /// logged as an error here, so every caller reports it.
+    pub async fn flush(&self) -> FlushOutcome {
+        let outcome = self.flush_inner().await;
+        if !outcome.is_complete() {
+            tracing::error!(
+                outcome = ?outcome,
+                "security events may not have been fully written to the sinks"
+            );
+        }
+        outcome
+    }
+
+    async fn flush_inner(&self) -> FlushOutcome {
+        let Some(tx) = &self.tx else {
+            return FlushOutcome::Complete;
+        };
         let (ack, done) = oneshot::channel();
-        let sent = tokio::time::timeout(Duration::from_secs(5), tx.send(Msg::Flush(ack))).await;
-        if matches!(sent, Ok(Ok(()))) {
-            let _ = tokio::time::timeout(Duration::from_secs(10), done).await;
+        match tokio::time::timeout(FLUSH_ENQUEUE_TIMEOUT, tx.send(Msg::Flush(ack))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return FlushOutcome::WriterGone,
+            Err(_) => return FlushOutcome::EnqueueTimeout,
+        }
+        match tokio::time::timeout(FLUSH_ACK_TIMEOUT, done).await {
+            Ok(Ok(true)) => FlushOutcome::Complete,
+            Ok(Ok(false)) => FlushOutcome::SinkFailed,
+            Ok(Err(_)) => FlushOutcome::WriterGone,
+            Err(_) => FlushOutcome::AckTimeout,
         }
     }
 
@@ -174,6 +238,12 @@ impl EventLog {
         self.shared.dropped_total.load(Ordering::Relaxed)
     }
 
+    /// Events a remote sink (syslog) could not take since start.
+    #[cfg(test)]
+    pub fn remote_dropped_total(&self) -> u64 {
+        self.shared.remote_dropped_total.load(Ordering::Relaxed)
+    }
+
     /// Ring buffer capacity (the largest useful `limit`).
     pub fn capacity(&self) -> usize {
         self.shared.capacity
@@ -186,9 +256,16 @@ impl EventLog {
     }
 }
 
-/// Serialize once, write to every sink.
-async fn write_event(sinks: &mut [Sink], event: &SecurityEvent) {
-    let mut line = match serde_json::to_vec(event) {
+/// Serialize once, write to every local sink, and offer the line to each
+/// remote sink's queue (`try_send`: a stalled collector costs only its own
+/// events).
+async fn write_event(
+    sinks: &mut [Sink],
+    remotes: &[mpsc::Sender<RemoteMsg>],
+    shared: &Shared,
+    event: &Arc<SecurityEvent>,
+) {
+    let mut line = match serde_json::to_vec(&**event) {
         Ok(line) => line,
         Err(e) => {
             tracing::warn!(error = %e, "failed to serialize a security event");
@@ -199,9 +276,78 @@ async fn write_event(sinks: &mut [Sink], event: &SecurityEvent) {
     for sink in sinks.iter_mut() {
         sink.write(event, &line).await;
     }
+    if !remotes.is_empty() {
+        let line: Arc<[u8]> = Arc::from(line);
+        for remote in remotes {
+            if remote
+                .try_send(RemoteMsg::Line(event.clone(), line.clone()))
+                .is_err()
+            {
+                shared.dropped_total.fetch_add(1, Ordering::Relaxed);
+                shared.remote_dropped_total.fetch_add(1, Ordering::Relaxed);
+                shared.remote_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
-async fn run_writer(mut rx: mpsc::Receiver<Msg>, mut sinks: Vec<Sink>, shared: Arc<Shared>) {
+/// One remote sink's task: drains its own queue, so its delays reach nobody
+/// else.
+async fn run_remote(mut rx: mpsc::Receiver<RemoteMsg>, mut sink: Sink) {
+    while let Some(first) = rx.recv().await {
+        let mut msg = Some(first);
+        while let Some(m) = msg.take() {
+            match m {
+                RemoteMsg::Line(event, line) => sink.write(&event, &line).await,
+                RemoteMsg::Flush(ack) => {
+                    let _ = ack.send(sink.flush());
+                }
+            }
+            msg = rx.try_recv().ok();
+        }
+        sink.flush();
+    }
+    sink.flush();
+}
+
+/// Ask every remote sink to flush and wait (bounded) for all of them. Runs
+/// off the writer task so a stalled collector cannot stall the local sinks.
+async fn flush_remotes(remotes: Vec<mpsc::Sender<RemoteMsg>>) -> bool {
+    let mut waits = Vec::new();
+    for tx in &remotes {
+        let (ack, done) = oneshot::channel();
+        match tokio::time::timeout(REMOTE_FLUSH_TIMEOUT, tx.send(RemoteMsg::Flush(ack))).await {
+            Ok(Ok(())) => waits.push(done),
+            _ => return false,
+        }
+    }
+    for done in waits {
+        if !matches!(
+            tokio::time::timeout(REMOTE_FLUSH_TIMEOUT, done).await,
+            Ok(Ok(true))
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn run_writer(
+    mut rx: mpsc::Receiver<Msg>,
+    sinks: Vec<Sink>,
+    shared: Arc<Shared>,
+    queue_size: usize,
+) {
+    let (mut sinks, remote_sinks): (Vec<Sink>, Vec<Sink>) =
+        sinks.into_iter().partition(|s| !s.is_remote());
+    let remotes: Vec<mpsc::Sender<RemoteMsg>> = remote_sinks
+        .into_iter()
+        .map(|sink| {
+            let (tx, rx) = mpsc::channel(queue_size.max(1));
+            tokio::spawn(run_remote(rx, sink));
+            tx
+        })
+        .collect();
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH);
     loop {
         let Some(first) = rx.recv().await else { break };
@@ -216,7 +362,7 @@ async fn run_writer(mut rx: mpsc::Receiver<Msg>, mut sinks: Vec<Sink>, shared: A
         let mut acks = Vec::new();
         for msg in batch.drain(..) {
             match msg {
-                Msg::Event(event) => write_event(&mut sinks, &event).await,
+                Msg::Event(event) => write_event(&mut sinks, &remotes, &shared, &event).await,
                 Msg::Flush(ack) => acks.push(ack),
             }
         }
@@ -224,31 +370,75 @@ async fn run_writer(mut rx: mpsc::Receiver<Msg>, mut sinks: Vec<Sink>, shared: A
         // The queue has room again: report what overflowed meanwhile.
         let dropped = shared.dropped.swap(0, Ordering::Relaxed);
         if dropped > 0 {
-            let event = Arc::new(
-                SecurityEvent::new(Action::EventsDropped)
-                    .outcome(Outcome::Unknown)
-                    .detail("dropped", dropped),
+            tracing::warn!(
+                dropped,
+                "security event queue was full; events were dropped"
             );
-            shared.push(event.clone());
-            if let Some(feed) = shared.notify.get() {
-                feed.offer(&event);
-            }
-            if let Some(feed) = shared.metrics.get() {
-                feed.offer(&event);
-            }
-            write_event(&mut sinks, &event).await;
+            report_dropped(&mut sinks, &remotes, &shared, dropped, None).await;
+        }
+        let remote_dropped = shared.remote_dropped.swap(0, Ordering::Relaxed);
+        if remote_dropped > 0 {
+            tracing::warn!(
+                dropped = remote_dropped,
+                "a remote security event sink fell behind; events were dropped for it"
+            );
+            report_dropped(
+                &mut sinks,
+                &remotes,
+                &shared,
+                remote_dropped,
+                Some("remote"),
+            )
+            .await;
         }
 
+        let mut local_ok = true;
         for sink in sinks.iter_mut() {
-            sink.flush();
+            local_ok &= sink.flush();
         }
-        for ack in acks {
-            let _ = ack.send(());
+        if !acks.is_empty() {
+            if remotes.is_empty() {
+                for ack in acks {
+                    let _ = ack.send(local_ok);
+                }
+            } else {
+                let remotes = remotes.clone();
+                tokio::spawn(async move {
+                    let ok = local_ok && flush_remotes(remotes).await;
+                    for ack in acks {
+                        let _ = ack.send(ok);
+                    }
+                });
+            }
         }
     }
     for sink in sinks.iter_mut() {
         sink.flush();
     }
+}
+
+async fn report_dropped(
+    sinks: &mut [Sink],
+    remotes: &[mpsc::Sender<RemoteMsg>],
+    shared: &Shared,
+    dropped: u64,
+    sink: Option<&'static str>,
+) {
+    let mut event = SecurityEvent::new(Action::EventsDropped)
+        .outcome(Outcome::Unknown)
+        .detail("dropped", dropped);
+    if let Some(sink) = sink {
+        event = event.detail("sink", sink);
+    }
+    let event = Arc::new(event);
+    shared.push(event.clone());
+    if let Some(feed) = shared.notify.get() {
+        feed.offer(&event);
+    }
+    if let Some(feed) = shared.metrics.get() {
+        feed.offer(&event);
+    }
+    write_event(sinks, remotes, shared, &event).await;
 }
 
 /// Emit `request_rejected` for a body or query that failed parsing. `error`

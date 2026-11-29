@@ -49,7 +49,7 @@ All settings are environment variables. A bad setting stops the program before i
 | `FERROWARDEN_MCP_ALLOW_HTTP` | no | `1` allows `http://` to a host that is not loopback. For trusted internal networks only: the agent key and all traffic cross the network unencrypted, and a warning is logged at startup. |
 | `FERROWARDEN_MCP_LOG` | no | Log level: `error`, `warn` (default), `info`, `debug`, `trace` or `off`. |
 
-The standard proxy variables (`HTTPS_PROXY`, `NO_PROXY`) are honoured by the HTTP client. Redirects from Ferrowarden are not followed.
+The proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are **ignored**: the bridge always connects to Ferrowarden directly, because a proxy would see the agent key (in clear for an `http://` loopback URL). Redirects from Ferrowarden are not followed.
 
 ## Tools
 

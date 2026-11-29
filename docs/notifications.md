@@ -38,7 +38,7 @@ A single failed key or password is not an alert; five from one address in five m
 
 - At most **one notification per category and subject** every `min_interval_secs` (default 60). The subject is the key id for `blocked` and `admin`, the source IP for `auth_failure` (a lockout is its own subject), `vault` for the vault and `system` for system notices. Occurrences held back are counted and summarised in the next notification for that subject: *"and 14 more since 12:03 UTC"*.
 - At most **`max_per_hour`** notifications in total (default 60). Beyond that Ferrowarden sends one *"notifications paused, N suppressed"* message and then stays silent until the hour rolls over.
-- The recovery notice after a vault lock is not held back by the per-subject limit, so you always hear that the problem is over. It counts towards the hourly cap.
+- The recovery notice after a vault lock is not held back by the per-subject limit, so you always hear that the problem is over. It counts towards the hourly cap but is not held back by it: with `max_per_hour = 1` the lock notice uses the hour's only slot and the recovery notice still goes out.
 - The tables behind these limits are bounded (1024 subjects, 4096 source addresses) and expired entries are pruned, so a flood of distinct keys or addresses cannot grow memory without limit.
 
 The counters (sent, failed, suppressed, dropped) are on the [status page of the admin UI](admin-ui.md#what-you-get).
@@ -100,7 +100,7 @@ Everything is validated at startup, and a mistake stops Ferrowarden with a messa
 All senders share these rules:
 
 - **`https://` is required**, except for `localhost` and loopback addresses. `allow_http = true` lifts that for other hosts (for example a notifier on a private Docker network). It is logged as a warning at startup and recorded in the `startup` event (`notify_allow_http`).
-- Redirects are never followed. Requests time out after 10 seconds. A network error or a `5xx` answer is retried up to twice with backoff; a `4xx` is not retried.
+- Redirects are never followed. Requests time out after 10 seconds. A network error or a `5xx` answer is retried up to twice with backoff; a `4xx` is not retried. An approval prompt is never sent after its approval has expired: the expiry is checked before every attempt, so a prompt that waited behind other notifications, or through retries, is skipped (logged, and counted as skipped, not as sent or failed).
 - `ca_file` adds a root certificate for a notifier with a private CA, on top of the public roots. It never turns certificate verification off.
 - The notifier connection ignores proxy environment variables.
 

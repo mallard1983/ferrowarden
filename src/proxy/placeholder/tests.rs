@@ -348,3 +348,31 @@ fn selector_text_names_a_value_never_holds_one() {
         Some("field:'my field'")
     );
 }
+
+#[test]
+fn many_tokens_are_found_without_rescanning_the_input() {
+    // Vault tokens only (the old search looked for a session prefix to the end
+    // of the input for every one of them), with unrelated braces between.
+    let n = 20_000;
+    let input: String = (0..n)
+        .map(|i| format!("{{{{ x {{{{vault:i{i}}}}}"))
+        .collect();
+    let started = std::time::Instant::now();
+    let occ = scan(&input).unwrap();
+    assert_eq!(occ.len(), n);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "scanning must be linear"
+    );
+    assert!(matches!(&occ[n - 1].token, Token::Vault(p) if p.item == format!("i{}", n - 1)));
+    assert!(occ.windows(2).all(|w| w[0].end <= w[1].start));
+}
+
+#[test]
+fn a_brace_pair_before_a_placeholder_does_not_hide_it() {
+    // "{{{{vault:a}}" is a lone "{{" and then a placeholder.
+    let s = "{{{{vault:a}} and {{ alone";
+    let occ = scan(s).unwrap();
+    assert_eq!(occ.len(), 1);
+    assert_eq!(&s[occ[0].start..occ[0].end], "{{vault:a}}");
+}

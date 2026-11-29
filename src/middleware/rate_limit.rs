@@ -26,8 +26,14 @@ pub type IpRateLimiter = RateLimiter<IpAddr, DefaultKeyedStateStore<IpAddr>, Def
 /// At most one `rate_limited` event per client IP per window and limiter, so a
 /// flood of 429s cannot flood the event stream.
 const REPORT_WINDOW: Duration = Duration::from_secs(60);
-/// Prune the per-IP report table beyond this many entries.
+/// Prune the per-IP report table when it reaches this many entries...
 const REPORT_TABLE_SOFT_CAP: usize = 10_000;
+/// ...but at most this often, so a flood from many addresses does not scan the
+/// table under the mutex on every 429.
+const REPORT_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+/// The table never grows past this many entries, whatever the flood. A 429
+/// for a new address beyond it is counted, not tracked.
+const REPORT_TABLE_HARD_CAP: usize = 20_000;
 
 /// Creates a per-IP token bucket rate limiter.
 ///
@@ -66,9 +72,21 @@ pub fn new_limiter(requests_per_minute: u32, burst: u32) -> Arc<IpRateLimiter> {
 
 /// Aggregates 429s per client IP: tells the caller when an event is due and
 /// how many 429s were suppressed since the previous event for that IP.
+///
+/// Suppressed counts are never discarded. When an entry is pruned (or a new
+/// address cannot be tracked because the table is full) its count is folded
+/// into a total that [`RateLimitReports::take_folded`] hands to the next event.
 #[derive(Default)]
 pub struct RateLimitReports {
-    table: Mutex<HashMap<IpAddr, Report>>,
+    table: Mutex<Table>,
+}
+
+#[derive(Default)]
+struct Table {
+    map: HashMap<IpAddr, Report>,
+    last_prune: Option<Instant>,
+    /// Suppressed 429s of other addresses, not yet in any event.
+    folded: u64,
 }
 
 struct Report {
@@ -76,16 +94,50 @@ struct Report {
     suppressed: u64,
 }
 
+impl Table {
+    /// Drop the entries whose window is over, folding their suppressed counts.
+    fn prune(&mut self, now: Instant) {
+        let folded = &mut self.folded;
+        self.map.retain(|_, r| {
+            if now.duration_since(r.last_event) < REPORT_WINDOW {
+                true
+            } else {
+                *folded += r.suppressed;
+                false
+            }
+        });
+    }
+}
+
+/// `Retry-After` in whole seconds: the wait rounded up, at least one.
+fn retry_after_secs(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+}
+
 impl RateLimitReports {
+    /// Suppressed 429s of other addresses that no event has reported yet;
+    /// resets the total. Put it in the event that is emitted next.
+    pub fn take_folded(&self) -> u64 {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut table.folded)
+    }
+
     /// Record one 429 for `ip` at `now`. Returns `Some(suppressed)` when an
     /// event should be emitted now, `None` when this 429 is folded into the
     /// next event.
     pub fn note(&self, ip: IpAddr, now: Instant) -> Option<u64> {
-        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        if table.len() > REPORT_TABLE_SOFT_CAP {
-            table.retain(|_, r| now.duration_since(r.last_event) < REPORT_WINDOW);
+        let mut guard = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let table = &mut *guard;
+        if table.map.len() >= REPORT_TABLE_SOFT_CAP
+            && table
+                .last_prune
+                .is_none_or(|at| now.duration_since(at) >= REPORT_PRUNE_INTERVAL)
+        {
+            table.last_prune = Some(now);
+            table.prune(now);
         }
-        match table.get_mut(&ip) {
+        let full = table.map.len() >= REPORT_TABLE_HARD_CAP;
+        match table.map.get_mut(&ip) {
             Some(report) if now.duration_since(report.last_event) < REPORT_WINDOW => {
                 report.suppressed += 1;
                 None
@@ -95,8 +147,13 @@ impl RateLimitReports {
                 report.last_event = now;
                 Some(suppressed)
             }
+            None if full => {
+                // No room to track this address: count it for a later event.
+                table.folded += 1;
+                None
+            }
             None => {
-                table.insert(
+                table.map.insert(
                     ip,
                     Report {
                         last_event: now,
@@ -163,10 +220,8 @@ pub async fn rate_limit(
     match state.limiter.check_key(&ip) {
         Ok(_) => next.run(request).await,
         Err(not_until) => {
-            let wait_secs = not_until
-                .wait_time_from(DefaultClock::default().now())
-                .as_secs()
-                .max(1);
+            let wait_secs =
+                retry_after_secs(not_until.wait_time_from(DefaultClock::default().now()));
 
             if let Some(suppressed) = state.reports.note(ip, Instant::now()) {
                 let mut event = SecurityEvent::new(Action::RateLimited)
@@ -175,6 +230,12 @@ pub async fn rate_limit(
                     .status(StatusCode::TOO_MANY_REQUESTS.as_u16())
                     .detail("limiter", state.name)
                     .detail("suppressed", suppressed);
+                let folded = state.reports.take_folded();
+                if folded > 0 {
+                    // 429s of other addresses whose own report was dropped
+                    // from the table before it was sent.
+                    event = event.detail("suppressed_other_clients", folded);
+                }
                 if let Some(ctx) = &ctx {
                     event = event.request(ctx);
                 }

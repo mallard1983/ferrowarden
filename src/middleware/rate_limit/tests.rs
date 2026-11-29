@@ -54,7 +54,80 @@ fn stale_entries_are_pruned_when_the_table_grows() {
     }
     // Far in the future every entry is stale; the next call prunes.
     reports.note(ip(250), t0 + Duration::from_secs(3600));
-    assert!(reports.table.lock().unwrap().len() < 10);
+    assert!(reports.table.lock().unwrap().map.len() < 10);
+}
+
+fn nth_ip(i: u32) -> IpAddr {
+    IpAddr::from(i.to_be_bytes())
+}
+
+#[test]
+fn pruning_keeps_the_suppressed_counts_of_the_entries_it_drops() {
+    let reports = RateLimitReports::default();
+    let t0 = Instant::now();
+    assert_eq!(reports.note(nth_ip(1), t0), Some(0));
+    for _ in 0..3 {
+        assert_eq!(reports.note(nth_ip(1), t0), None);
+    }
+    for i in 2..REPORT_TABLE_SOFT_CAP as u32 + 5 {
+        reports.note(nth_ip(i), t0);
+    }
+    // The window is over for everyone: the prune drops ip 1 with 3 suppressed.
+    reports.note(ip(250), t0 + Duration::from_secs(3600));
+    assert!(reports.table.lock().unwrap().map.len() < 10);
+    assert_eq!(reports.take_folded(), 3);
+    assert_eq!(reports.take_folded(), 0, "reported once");
+}
+
+#[test]
+fn the_table_is_not_scanned_on_every_429_above_the_soft_cap() {
+    let reports = RateLimitReports::default();
+    let t0 = Instant::now();
+    for i in 0..REPORT_TABLE_SOFT_CAP as u32 {
+        reports.note(nth_ip(i), t0);
+    }
+    reports.note(nth_ip(0), t0);
+    let first = reports.table.lock().unwrap().last_prune;
+    assert_eq!(first, Some(t0));
+    // Inside the interval the table is left alone, however many 429s arrive.
+    for ms in 1..100 {
+        reports.note(nth_ip(0), t0 + Duration::from_millis(ms));
+    }
+    assert_eq!(reports.table.lock().unwrap().last_prune, first);
+    // After it, the next 429 may prune again.
+    reports.note(nth_ip(0), t0 + REPORT_PRUNE_INTERVAL);
+    assert_eq!(
+        reports.table.lock().unwrap().last_prune,
+        Some(t0 + REPORT_PRUNE_INTERVAL)
+    );
+}
+
+#[test]
+fn the_table_has_a_hard_cap_and_counts_what_it_cannot_track() {
+    let reports = RateLimitReports::default();
+    let t0 = Instant::now();
+    for i in 0..REPORT_TABLE_HARD_CAP as u32 {
+        assert_eq!(reports.note(nth_ip(i), t0), Some(0));
+    }
+    assert_eq!(reports.note(nth_ip(u32::MAX), t0), None);
+    assert_eq!(reports.note(nth_ip(u32::MAX - 1), t0), None);
+    assert_eq!(
+        reports.table.lock().unwrap().map.len(),
+        REPORT_TABLE_HARD_CAP
+    );
+    assert_eq!(reports.take_folded(), 2);
+    // Tracked addresses keep their normal suppression.
+    assert_eq!(reports.note(nth_ip(0), t0), None);
+}
+
+#[test]
+fn retry_after_rounds_up_to_whole_seconds() {
+    assert_eq!(retry_after_secs(Duration::ZERO), 1);
+    assert_eq!(retry_after_secs(Duration::from_millis(1)), 1);
+    assert_eq!(retry_after_secs(Duration::from_secs(1)), 1);
+    assert_eq!(retry_after_secs(Duration::from_millis(1001)), 2);
+    assert_eq!(retry_after_secs(Duration::from_millis(2500)), 3);
+    assert_eq!(retry_after_secs(Duration::from_secs(7)), 7);
 }
 
 #[tokio::test]

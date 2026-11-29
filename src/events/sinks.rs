@@ -5,7 +5,7 @@
 //! carries on, so one broken sink cannot stop the others.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,6 +39,9 @@ pub enum SinkKind {
     /// Collects lines in memory (tests).
     #[cfg(test)]
     Memory(Arc<std::sync::Mutex<Vec<String>>>),
+    /// A remote-class sink that waits for a gate before each write (tests).
+    #[cfg(test)]
+    Gated(Arc<std::sync::Mutex<Vec<String>>>, Arc<tokio::sync::Notify>),
 }
 
 pub struct Sink {
@@ -77,6 +80,18 @@ impl Sink {
         Ok(sinks)
     }
 
+    /// A sink that talks to another host. The event log runs these on their
+    /// own queue and task, so a stalled collector cannot hold up the local
+    /// sinks.
+    pub fn is_remote(&self) -> bool {
+        match &self.kind {
+            SinkKind::Syslog(_) => true,
+            #[cfg(test)]
+            SinkKind::Gated(..) => true,
+            _ => false,
+        }
+    }
+
     /// Write one event. `line` is the event JSON plus a trailing newline.
     pub async fn write(&mut self, event: &SecurityEvent, line: &[u8]) {
         let result = match &mut self.kind {
@@ -91,20 +106,35 @@ impl Sink {
                     .push(String::from_utf8_lossy(line).trim_end().to_string());
                 Ok(())
             }
+            #[cfg(test)]
+            SinkKind::Gated(lines, gate) => {
+                gate.notified().await;
+                lines
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(line).trim_end().to_string());
+                Ok(())
+            }
         };
         if let Err(e) = result {
             self.report(&e);
         }
     }
 
-    /// Flush buffered output; called once per batch.
-    pub fn flush(&mut self) {
+    /// Flush buffered output; called once per batch. Returns whether the
+    /// flush succeeded (a failure is also reported with a rate-limited
+    /// warning).
+    pub fn flush(&mut self) -> bool {
         let result = match &mut self.kind {
             SinkKind::File(f) => f.flush(),
             _ => Ok(()),
         };
-        if let Err(e) = result {
-            self.report(&e);
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.report(&e);
+                false
+            }
         }
     }
 
@@ -133,9 +163,16 @@ pub struct FileSink {
     path: PathBuf,
     max_bytes: u64,
     keep: u32,
-    file: Option<BufWriter<File>>,
+    file: Option<BufWriter<Box<dyn Write + Send>>>,
     size: u64,
+    /// Consecutive failed writes or flushes on the current handle.
+    errors: u32,
 }
+
+/// After this many consecutive I/O failures the handle is dropped and
+/// reopened (what is still buffered is lost then, and the failures were
+/// reported).
+const MAX_HANDLE_ERRORS: u32 = 3;
 
 impl FileSink {
     pub fn new(path: PathBuf, max_bytes: u64, keep: u32) -> io::Result<Self> {
@@ -145,6 +182,7 @@ impl FileSink {
             keep,
             file: None,
             size: 0,
+            errors: 0,
         };
         sink.open()?;
         Ok(sink)
@@ -165,32 +203,50 @@ impl FileSink {
         }
         let file = options.open(&self.path)?;
         self.size = file.metadata()?.len();
-        self.file = Some(BufWriter::new(file));
+        self.file = Some(BufWriter::new(Box::new(file)));
+        self.errors = 0;
         Ok(())
+    }
+
+    /// A failed write or flush keeps the handle (and the lines still in its
+    /// buffer) so the next flush can retry; only repeated failures reopen.
+    fn note_error(&mut self, e: io::Error) -> io::Error {
+        self.errors += 1;
+        if self.errors >= MAX_HANDLE_ERRORS {
+            self.file = None;
+        }
+        e
     }
 
     pub fn write(&mut self, line: &[u8]) -> io::Result<()> {
         if self.file.is_none() {
             self.open()?;
         }
+        let mut rotate_error = None;
         if self.size > 0 && self.size + line.len() as u64 > self.max_bytes {
-            self.rotate()?;
+            if let Err(e) = self.rotate() {
+                if self.file.is_none() {
+                    return Err(e);
+                }
+                // The pre-rotation flush failed and the handle (with its
+                // buffered lines) was kept: append to it, rotate on a later
+                // write, and still report the error.
+                rotate_error = Some(e);
+            }
         }
         let file = self.file.as_mut().expect("opened above");
         if let Err(e) = file.write_all(line) {
-            // Reopen on the next write instead of reusing a broken handle.
-            self.file = None;
-            return Err(e);
+            return Err(self.note_error(e));
         }
         self.size += line.len() as u64;
-        Ok(())
+        rotate_error.map_or(Ok(()), Err)
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
         if let Some(file) = self.file.as_mut() {
-            if let Err(e) = file.flush() {
-                self.file = None;
-                return Err(e);
+            match file.flush() {
+                Ok(()) => self.errors = 0,
+                Err(e) => return Err(self.note_error(e)),
             }
         }
         Ok(())
@@ -204,10 +260,14 @@ impl FileSink {
 
     /// `events.jsonl` → `.1`, `.1` → `.2`, … the oldest (`.keep`) is deleted.
     fn rotate(&mut self) -> io::Result<()> {
-        // Close first: an open file cannot be renamed on Windows.
-        if let Some(mut file) = self.file.take() {
-            let _ = file.flush();
+        // Flush before letting go of the handle. If that fails the buffered
+        // lines are still in it: keep it, do not rotate past unwritten data,
+        // and let the caller report the error and retry.
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
         }
+        // Close next: an open file cannot be renamed on Windows.
+        self.file = None;
         let oldest = self.numbered(self.keep);
         if oldest.exists() {
             fs::remove_file(&oldest)?;
@@ -224,6 +284,56 @@ impl FileSink {
 }
 
 // ── Syslog (RFC 5424) ─────────────────────────────────────────────────────────
+
+/// Test helpers for sinks whose I/O can be made to fail.
+#[cfg(test)]
+pub mod test_util {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// An in-memory file whose writes fail while `fail` is set.
+    #[derive(Clone, Default)]
+    pub struct FlakyFile {
+        pub fail: Arc<AtomicBool>,
+        pub data: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl Write for FlakyFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(io::Error::other("disk full"));
+            }
+            self.data.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FileSink {
+        /// A sink over `file` instead of a real file (the path is only used
+        /// for rotation, which the tests that use this do not reach).
+        pub fn over(file: FlakyFile, path: PathBuf, max_bytes: u64) -> Self {
+            Self {
+                path,
+                max_bytes,
+                keep: 2,
+                file: Some(BufWriter::new(Box::new(file))),
+                size: 0,
+                errors: 0,
+            }
+        }
+
+        pub fn has_open_file(&self) -> bool {
+            self.file.is_some()
+        }
+
+        pub fn rotate_now(&mut self) -> io::Result<()> {
+            self.rotate()
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyslogTransport {

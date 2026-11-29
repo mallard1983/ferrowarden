@@ -289,3 +289,60 @@ async fn failing_sink_warns_at_most_once_per_interval() {
     sink.write(&e, &line(&e)).await;
     assert_eq!(sink.last_warn, Some(first), "second failure is suppressed");
 }
+
+#[test]
+fn failed_pre_rotation_flush_keeps_the_buffered_lines() {
+    use super::test_util::FlakyFile;
+    use std::sync::atomic::Ordering;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let file = FlakyFile::default();
+    let mut sink = FileSink::over(file.clone(), path.clone(), 1 << 20);
+    sink.write(
+        b"one
+",
+    )
+    .unwrap();
+    sink.write(
+        b"two
+",
+    )
+    .unwrap();
+
+    file.fail.store(true, Ordering::SeqCst);
+    assert!(sink.rotate_now().is_err(), "must report, not rotate");
+    assert!(sink.has_open_file(), "the handle and its buffer are kept");
+    assert!(!path.exists(), "nothing was renamed away");
+
+    file.fail.store(false, Ordering::SeqCst);
+    sink.flush().unwrap();
+    assert_eq!(
+        &*file.data.lock().unwrap(),
+        b"one
+two
+"
+    );
+}
+
+#[test]
+fn failed_flush_keeps_lines_for_a_retry() {
+    use super::test_util::FlakyFile;
+    use std::sync::atomic::Ordering;
+    let file = FlakyFile::default();
+    let mut sink = FileSink::over(file.clone(), PathBuf::from("unused"), 1 << 20);
+    sink.write(
+        b"one
+",
+    )
+    .unwrap();
+    file.fail.store(true, Ordering::SeqCst);
+    assert!(sink.flush().is_err());
+    assert!(sink.has_open_file());
+    file.fail.store(false, Ordering::SeqCst);
+    sink.flush().unwrap();
+    assert_eq!(
+        &*file.data.lock().unwrap(),
+        b"one
+"
+    );
+}

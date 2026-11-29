@@ -134,3 +134,82 @@ fn emit_rejected_records_the_client_visible_error_only() {
         "Invalid JSON: duplicate key at depth 2"
     );
 }
+
+async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn a_stalled_remote_sink_does_not_hold_up_the_local_sinks() {
+    let (local, local_lines) = memory_sink();
+    let remote_lines = Arc::new(Mutex::new(Vec::new()));
+    // Never opened: the remote sink stalls on its first write.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let remote = Sink::new(
+        "remote",
+        SinkKind::Gated(remote_lines.clone(), gate.clone()),
+    );
+    let log = EventLog::with_sinks(100, 4, vec![local, remote]);
+    for n in 0..30 {
+        log.emit(ev(n));
+        // Let the writer drain its (small) queue between emits.
+        let want = (n + 1) as usize;
+        wait_for("local sink", || local_lines.lock().unwrap().len() >= want).await;
+    }
+    assert_eq!(log.pending_dropped(), 0, "the local queue never overflowed");
+    assert!(log.remote_dropped_total() > 0, "the remote queue did");
+    assert!(remote_lines.lock().unwrap().is_empty());
+    // The remote loss is reported on the local sinks, counted apart.
+    wait_for("remote drop report", || {
+        local_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("events_dropped") && l.contains("\"sink\":\"remote\""))
+    })
+    .await;
+    gate.notify_waiters();
+}
+
+#[tokio::test]
+async fn flush_reports_a_failing_sink_and_keeps_the_lines_for_retry() {
+    use sinks::test_util::FlakyFile;
+    use std::sync::atomic::Ordering;
+    let file = FlakyFile::default();
+    let sink = Sink::new(
+        "file",
+        SinkKind::File(sinks::FileSink::over(
+            file.clone(),
+            std::path::PathBuf::from("unused"),
+            1 << 20,
+        )),
+    );
+    let log = EventLog::with_sinks(10, 10, vec![sink]);
+    file.fail.store(true, Ordering::SeqCst);
+    log.emit(ev(1));
+    assert_eq!(log.flush().await, FlushOutcome::SinkFailed);
+    assert!(file.data.lock().unwrap().is_empty());
+
+    file.fail.store(false, Ordering::SeqCst);
+    assert_eq!(log.flush().await, FlushOutcome::Complete);
+    assert_eq!(
+        file.data
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn flush_with_no_sinks_is_complete() {
+    assert!(EventLog::buffer_only(5).flush().await.is_complete());
+}
