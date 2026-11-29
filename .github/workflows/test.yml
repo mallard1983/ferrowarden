@@ -59,6 +59,39 @@ jobs:
       - name: Lint the OpenAPI specification
         run: npx --yes @redocly/cli@2.83.0 lint docs/openapi.yaml
 
+  # ── Workflow lint ─────────────────────────────────────────────────────────────
+  # actionlint checks every workflow file: expressions, `needs:` references,
+  # action inputs, and the shell in `run:` steps through shellcheck (which the
+  # ubuntu runner image ships). The release is pinned and its checksum is
+  # verified before it runs. It takes seconds, so it runs on every push and
+  # pull request. Run it locally as docs/cicd.md describes.
+  actionlint:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+      # sha256 of actionlint_1.7.12_linux_amd64.tar.gz, from the release's
+      # actionlint_1.7.12_checksums.txt. Change both together.
+      ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install actionlint (pinned, checksum verified)
+        run: |
+          set -euo pipefail
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -version
+          # The runner image ships ShellCheck; fail rather than lint the
+          # run: steps without it.
+          shellcheck --version
+
+      - name: Lint the workflow files
+        run: '"$RUNNER_TEMP/actionlint" -color -shellcheck=shellcheck'
+
   # ── Integration tests ─────────────────────────────────────────────────────────
   # Requires Docker Compose. Runs on pull requests and the default branch.
   #
