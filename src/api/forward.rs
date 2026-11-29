@@ -390,6 +390,10 @@ async fn run_forward(
     // The parsed `capture` entries, and the entries as the agent sent them
     // (the card approval is bound to those).
     let (captures, capture_specs) = captures;
+    // The session generation this request runs in, read before the vault's
+    // lock state is checked: a capture from its answer is not stored if the
+    // vault is locked at any point after this.
+    let generation = state.sessions.generation();
     let (target, plan) = prepare(state, req, &used.vault, false).await?;
 
     // Sessions: every name must be this key's own, live, and captured from the
@@ -400,9 +404,6 @@ async fn run_forward(
     let session_values = state
         .sessions
         .resolve(&agent.id, &used.sessions, &origin, Utc::now())?;
-    // The session generation this request runs in: a capture from its answer
-    // is not stored if the vault is locked before it arrives.
-    let generation = state.sessions.generation();
 
     // Approval: the last check, after every other one (so nobody is asked
     // about a request that would be refused anyway) and before any value is

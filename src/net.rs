@@ -189,6 +189,12 @@ pub struct TargetPolicy {
     /// Host (lower-cased) and port of every notifier URL — never a valid
     /// target either.
     notifiers: Vec<(String, u16)>,
+    /// The vault's and the notifiers' host names as configured (brackets
+    /// removed, a trailing dot kept), for looking them up: `vaultwarden.` is
+    /// an absolute name, and stripping the dot could let a resolver's search
+    /// list answer with other addresses. The fields above are for comparing.
+    vault_lookup: Option<String>,
+    notifier_lookups: Vec<(String, u16)>,
     /// The addresses each protected name (the vault's and the notifiers')
     /// last resolved to. Used when a lookup fails, so a DNS failure never
     /// opens the deny list.
@@ -228,12 +234,17 @@ impl TargetPolicy {
                 .into_iter()
                 .map(|(h, p)| (host_key(&h), p))
                 .collect(),
+            vault_lookup: vault
+                .as_ref()
+                .and_then(|u| u.host_str())
+                .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string()),
+            notifier_lookups: cfg.notify.endpoints(),
             last_resolved: Default::default(),
         }
     }
 
-    /// The addresses a protected name (`host` in [`host_key`] form) is
-    /// reachable on. An IP literal is itself. A name is looked up; when the
+    /// The addresses a protected name (`host` as configured) is reachable
+    /// on. An IP literal is itself. A name is looked up; when the
     /// lookup fails, the addresses it last resolved to are used, and a name
     /// that has never resolved is an error: the request is refused rather
     /// than let through to an address the deny list can't name.
@@ -272,7 +283,7 @@ impl TargetPolicy {
             vault: self.vault_addrs().await?,
             notifiers: Vec::new(),
         };
-        for (host, port) in &self.notifiers {
+        for (host, port) in &self.notifier_lookups {
             let addrs = self.protected_addrs(host, *port).await?;
             out.notifiers
                 .extend(addrs.into_iter().map(|ip| (ip, *port)));
@@ -286,7 +297,7 @@ impl TargetPolicy {
 
     /// Resolve the Vaultwarden host to the addresses it is reachable on.
     async fn vault_addrs(&self) -> Result<Vec<IpAddr>, String> {
-        let (Some(host), Some(port)) = (&self.vault_host, self.vault_port) else {
+        let (Some(host), Some(port)) = (&self.vault_lookup, self.vault_port) else {
             return Ok(Vec::new());
         };
         self.protected_addrs(host, port).await

@@ -213,6 +213,20 @@ struct NeedsScrub<'a> {
     /// Count two members with one name as needing it: a text replacement
     /// that made two names alike would otherwise lose a member.
     no_duplicates: bool,
+    /// This value sits directly under a credential-named member: a string
+    /// long enough to be a credential needs scrubbing whatever it holds.
+    under_credential: bool,
+}
+
+impl NeedsScrub<'_> {
+    /// The same walk for a value one level down.
+    fn child(&self, under_credential: bool) -> Self {
+        Self {
+            needles: self.needles,
+            no_duplicates: self.no_duplicates,
+            under_credential,
+        }
+    }
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for NeedsScrub<'_> {
@@ -241,14 +255,16 @@ impl<'de> serde::de::Visitor<'de> for NeedsScrub<'_> {
         Ok(text_needs_scrub(&v.to_string(), self.needles))
     }
     fn visit_str<E>(self, v: &str) -> Result<bool, E> {
-        Ok(text_needs_scrub(v, self.needles))
+        let credential =
+            self.under_credential && v.chars().count() >= CREDENTIAL_MIN_CHARS && v != REDACTED;
+        Ok(credential || text_needs_scrub(v, self.needles))
     }
     fn visit_unit<E>(self) -> Result<bool, E> {
         Ok(false)
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
         let mut any = false;
-        while let Some(hit) = seq.next_element_seed(NeedsScrub { ..self })? {
+        while let Some(hit) = seq.next_element_seed(self.child(false))? {
             any |= hit;
         }
         Ok(any)
@@ -261,29 +277,11 @@ impl<'de> serde::de::Visitor<'de> for NeedsScrub<'_> {
             if self.no_duplicates && !names.insert(name.clone()) {
                 any = true;
             }
-            if is_credential_member(&name) {
-                let mut value: Value = map.next_value()?;
-                any |= holds_credential(&name, &value);
-                any |= value_needs_scrub(&value, self.needles);
-                crate::proxy::substitute::zeroize_json(&mut value);
-            } else {
-                any |= map.next_value_seed(NeedsScrub { ..self })?;
-            }
+            // Walked like any value, duplicates included, whatever is under
+            // a credential name (an object, an array, a string).
+            any |= map.next_value_seed(self.child(is_credential_member(&name)))?;
         }
         Ok(any)
-    }
-}
-
-/// [`NeedsScrub`] for a value already parsed (no duplicates left in it).
-fn value_needs_scrub(value: &Value, needles: &[Zeroizing<String>]) -> bool {
-    match value {
-        Value::String(s) => text_needs_scrub(s, needles),
-        Value::Number(n) => text_needs_scrub(&n.to_string(), needles),
-        Value::Array(items) => items.iter().any(|v| value_needs_scrub(v, needles)),
-        Value::Object(map) => map.iter().any(|(k, v)| {
-            text_needs_scrub(k, needles) || holds_credential(k, v) || value_needs_scrub(v, needles)
-        }),
-        Value::Bool(_) | Value::Null => false,
     }
 }
 
@@ -360,6 +358,7 @@ fn json_needs_scrub(text: &str, needles: &[Zeroizing<String>], no_duplicates: bo
     let seed = NeedsScrub {
         needles,
         no_duplicates,
+        under_credential: false,
     };
     serde::de::DeserializeSeed::deserialize(seed, &mut de)
         .and_then(|needs| de.end().map(|()| needs))
@@ -406,12 +405,36 @@ pub fn scrub_json_body(body: &str, secrets: &[Secret<'_>]) -> String {
     };
     crate::proxy::substitute::zeroize_json(&mut doc);
     match exact_pass(&out, secrets) {
+        None => out,
+        // A value spread across JSON tokens: removing it keeps the JSON
+        // valid only by luck. When it doesn't, the body is withheld (as a
+        // JSON string) rather than returned broken or with the value.
         Some(safe) => {
             drop(Zeroizing::new(out));
-            safe
+            if serde_json::from_str::<serde::de::IgnoredAny>(&safe).is_ok() {
+                safe
+            } else {
+                drop(Zeroizing::new(safe));
+                serde_json::to_string(JSON_WITHHELD).unwrap_or_default()
+            }
         }
-        None => out,
     }
+}
+
+/// The body returned, as a JSON string, in place of a JSON body that held a
+/// secret across its tokens and could not be scrubbed and stay JSON.
+pub const JSON_WITHHELD: &str =
+    "[WITHHELD: the response held a credential across its JSON structure]";
+
+/// Does a header name hold a secret? Compared without regard to case:
+/// header names are lower-cased in transit, so a secret echoed in one
+/// arrives lower-cased.
+pub fn name_holds_secret(name: &str, secrets: &[Secret<'_>]) -> bool {
+    let name = name.to_ascii_lowercase();
+    secrets
+        .iter()
+        .flat_map(|s| variants(s.value))
+        .any(|v| name.contains(&v.to_ascii_lowercase()))
 }
 
 /// [`scrub_bytes_with`] for secrets that are all replaced with [`REDACTED`]

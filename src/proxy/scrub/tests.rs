@@ -287,7 +287,10 @@ fn parses(text: &str) -> serde_json::Value {
 
 #[test]
 fn a_secret_that_comes_back_as_a_json_number_is_removed() {
-    let secret = crate::test_values::random_digits(12);
+    // A JSON number has no leading zero: draw until the first digit isn't.
+    let secret = std::iter::repeat_with(|| crate::test_values::random_digits(12))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
     let body = format!(r#"{{"pin": {secret}, "n": 7}}"#);
     let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
     assert!(!out.contains(&secret), "{out}");
@@ -349,4 +352,37 @@ fn a_secret_spread_across_json_tokens_is_still_removed() {
     let body = r#"["ab","cd"]"#;
     let out = scrub_json_body(body, &[Secret::redacted(secret)]);
     assert!(!out.contains(secret), "{out}");
+}
+
+#[test]
+fn a_duplicate_nested_under_a_credential_member_is_found() {
+    let secret = crate::test_values::random_secret();
+    let escaped: String = secret
+        .chars()
+        .map(|c| format!("\\u{:04x}", c as u32))
+        .collect();
+    let body = format!(r#"{{"password": {{"x": "{escaped}", "x": "ok"}}}}"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
+    assert!(!out.contains(&escaped) && !out.contains(&secret), "{out}");
+    parses(&out);
+}
+
+#[test]
+fn a_secret_across_a_quote_withholds_the_body_and_keeps_it_json() {
+    let secret = r#"long-secret","#;
+    let body = r#"["long-secret","tail"]"#;
+    let out = scrub_json_body(body, &[Secret::redacted(secret)]);
+    assert!(!out.contains("long-secret"), "{out}");
+    assert_eq!(
+        parses(&out),
+        serde_json::Value::String(JSON_WITHHELD.into())
+    );
+}
+
+#[test]
+fn a_header_name_is_matched_whatever_its_case() {
+    let secret = crate::test_values::random_secret().to_ascii_uppercase();
+    let lowered = format!("x-{}", secret.to_ascii_lowercase());
+    assert!(name_holds_secret(&lowered, &[Secret::redacted(&secret)]));
+    assert!(!name_holds_secret("x-other", &[Secret::redacted(&secret)]));
 }

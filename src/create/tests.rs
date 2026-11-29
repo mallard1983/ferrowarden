@@ -173,10 +173,13 @@ fn the_body_is_strict() {
 #[test]
 fn the_same_request_from_the_same_key_has_the_same_fingerprint() {
     let a = request(ok());
-    assert_eq!(a.fingerprint("key-1"), request(ok()).fingerprint("key-1"));
-    assert_eq!(a.fingerprint("key-1").len(), 64);
+    assert_eq!(
+        a.fingerprint("key-1", "coll-1"),
+        request(ok()).fingerprint("key-1", "coll-1")
+    );
+    assert_eq!(a.fingerprint("key-1", "coll-1").len(), 64);
     assert!(a
-        .fingerprint("key-1")
+        .fingerprint("key-1", "coll-1")
         .bytes()
         .all(|b| b.is_ascii_hexdigit()));
 }
@@ -188,7 +191,7 @@ fn the_uris_are_sorted_so_their_order_does_not_matter() {
     swapped["uris"] = json!(["https://a.example.com", "https://b.example.com"]);
     let b = request(swapped);
     assert_ne!(a.uris, b.uris);
-    assert_eq!(a.fingerprint("k"), b.fingerprint("k"));
+    assert_eq!(a.fingerprint("k", "coll-1"), b.fingerprint("k", "coll-1"));
     assert_eq!(
         a.sorted_uris(),
         ["https://a.example.com", "https://b.example.com"]
@@ -197,7 +200,7 @@ fn the_uris_are_sorted_so_their_order_does_not_matter() {
 
 #[test]
 fn any_difference_changes_the_fingerprint() {
-    let base = request(ok()).fingerprint("key-1");
+    let base = request(ok()).fingerprint("key-1", "coll-1");
     let changed: Vec<(&str, serde_json::Value)> = vec![
         ("name", json!("agent_other")),
         ("username", json!("root")),
@@ -213,18 +216,22 @@ fn any_difference_changes_the_fingerprint() {
     for (field, value) in changed {
         let mut v = ok();
         v[field] = value.clone();
-        assert_ne!(request(v).fingerprint("key-1"), base, "{field}: {value}");
+        assert_ne!(
+            request(v).fingerprint("key-1", "coll-1"),
+            base,
+            "{field}: {value}"
+        );
     }
     // Another agent key.
-    assert_ne!(request(ok()).fingerprint("key-2"), base);
+    assert_ne!(request(ok()).fingerprint("key-2", "coll-1"), base);
     // No username is not an empty one.
     let mut none = ok();
     none.as_object_mut().unwrap().remove("username");
-    assert_ne!(request(none).fingerprint("key-1"), base);
+    assert_ne!(request(none).fingerprint("key-1", "coll-1"), base);
     // Defaults spelled out are the defaults left out.
     let mut explicit = ok();
     explicit["generate"] = json!({});
-    assert_eq!(request(explicit).fingerprint("key-1"), base);
+    assert_eq!(request(explicit).fingerprint("key-1", "coll-1"), base);
 }
 
 #[test]
@@ -233,10 +240,10 @@ fn a_fingerprint_cannot_be_confused_between_fields() {
     // value makes two different operations hash alike.
     let a = request(json!({"name": "ab", "username": "c", "uris": ["http://h"], "generate": {}}));
     let b = request(json!({"name": "a", "username": "bc", "uris": ["http://h"], "generate": {}}));
-    assert_ne!(a.fingerprint("k"), b.fingerprint("k"));
+    assert_ne!(a.fingerprint("k", "coll-1"), b.fingerprint("k", "coll-1"));
     let c = request(json!({"name": "a\",\"username\":\"b", "uris": ["http://h"], "generate": {}}));
     let d = request(json!({"name": "a", "username": "b", "uris": ["http://h"], "generate": {}}));
-    assert_ne!(c.fingerprint("k"), d.fingerprint("k"));
+    assert_ne!(c.fingerprint("k", "coll-1"), d.fingerprint("k", "coll-1"));
 }
 
 #[test]
@@ -253,4 +260,10 @@ fn the_detail_for_the_approval_has_everything_and_sorted_uris_and_no_value() {
         j["generate"],
         json!({"charset": "alphanumeric", "length": 32})
     );
+}
+
+#[test]
+fn the_collection_is_part_of_the_fingerprint() {
+    let r = request(ok());
+    assert_ne!(r.fingerprint("k", "coll-1"), r.fingerprint("k", "coll-2"));
 }

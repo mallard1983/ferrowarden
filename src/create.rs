@@ -221,6 +221,9 @@ impl CreatePayload {
 #[derive(Serialize)]
 struct Canonical<'a> {
     agent: &'a str,
+    /// The managed collection the item goes to: an approval for one
+    /// collection never covers a write to another with the same name.
+    collection: &'a str,
     name: &'a str,
     username: Option<&'a str>,
     uris: Vec<&'a str>,
@@ -242,10 +245,11 @@ impl CreateRequest {
     /// options and the approval flag. The same request from the same key has
     /// the same fingerprint (the URIs in any order); change any field, or ask
     /// from another key, and it differs.
-    pub fn fingerprint(&self, agent_id: &str) -> String {
+    pub fn fingerprint(&self, agent_id: &str, collection_id: &str) -> String {
         let uris = self.sorted_uris();
         let canonical = Canonical {
             agent: agent_id,
+            collection: collection_id,
             name: &self.name,
             username: self.username.as_deref(),
             uris: uris.iter().map(String::as_str).collect(),
@@ -376,7 +380,7 @@ async fn run_inner(
         state,
         agent,
         ctx,
-        &req.fingerprint(&agent.id),
+        &req.fingerprint(&agent.id, &collection.id),
         &req.detail(&collection.name),
     )
     .await?;

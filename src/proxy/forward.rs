@@ -12,7 +12,9 @@ use zeroize::Zeroizing;
 
 use crate::error::{FerroError, FerroResult};
 use crate::net::{BlockedTarget, TargetPolicy};
-use crate::proxy::scrub::{cards, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret};
+use crate::proxy::scrub::{
+    cards, name_holds_secret, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret,
+};
 
 /// A header map whose values are zeroed on drop.
 /// Zeroizing<HashMap<_,_>> is not possible because HashMap doesn't implement
@@ -222,7 +224,7 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool
         })
         .filter(|(name, _)| {
             let name = name.as_str();
-            scrub_response_with(name, secrets) == name && !(card && cards::scrub_text(name) != name)
+            !name_holds_secret(name, secrets) && !(card && cards::scrub_text(name) != name)
         })
         .filter_map(|(name, value)| {
             value.to_str().ok().map(|v| {
