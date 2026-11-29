@@ -68,7 +68,12 @@ function Write-Sub([string]$msg)  { Write-Host "  $msg" }
 function Invoke-Compose {
     docker compose -f docker-compose.test.yml @args
     if ($LASTEXITCODE -ne 0) {
-        throw "docker compose $($args -join ' ') failed (exit code $LASTEXITCODE)"
+        # Name the operation only: the arguments can carry secrets (the setup
+        # run passes the master password with -e).
+        $verbs = 'up','run','build','down','exec','cp','ps','pull','logs','rm','stop','start','restart'
+        $verb = @($args | Where-Object { $verbs -contains $_ } | Select-Object -First 1)
+        $what = if ($verb) { "docker compose $($verb[0])" } else { 'docker compose' }
+        throw "$what failed (exit code $LASTEXITCODE)"
     }
 }
 

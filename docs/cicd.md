@@ -185,7 +185,7 @@ Earlier versions ran the test stack in the same project as production (named aft
    docker volume rm ferrowarden_vaultwarden-test-data ferrowarden_ferrowarden-cards-keys
    ```
 4. Delete the old test files in `secrets/`: `test_agent_key`, `test_cards_agent_key`, `test_card_number`, `test_card_code` and `notify_webhook_token`. `bw_master_password`, `ferrowarden_admin_key` and `metrics_token` there are test values too unless you replaced them with your own for production.
-5. Run `scripts/dev-setup.sh` (or `.ps1`) again: it creates `secrets-test/` and the `ferrowarden-test` project.
+5. Run `scripts/dev-setup.sh` (or `.ps1`) again: it creates `secrets-test/` and the `ferrowarden-test` project. **First make sure nothing else holds the test stack's host ports**: `3000` to `3003`, `7777`, `9095` and `9096` (all on `127.0.0.1`). A production stack on the same host publishes `3000` by default, and the test stack's setup then fails to start. Either stop production while you test (`docker compose stop ferrowarden`), or move its published port with `FERROWARDEN_PORT` (and the address with `FERROWARDEN_PUBLISH`) in its `.env`, then `docker compose up -d`.
 
 ---
 

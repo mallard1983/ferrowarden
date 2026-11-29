@@ -4824,6 +4824,7 @@ async fn test_zz_metrics_scrape_after_the_suite_holds_no_secrets() {
     // name on a fresh stack: a forward with a credential, and a login whose
     // token Ferrowarden captures.
     let (_, id, key) = fresh_key(&env, "final-scan").await;
+    let events_before = m.scrape(&env).await.sum("ferrowarden_events_total", &[]);
     let base = env.mock_url_via_ferrowarden();
     let r = env
         .forward_as(
@@ -4838,14 +4839,23 @@ async fn test_zz_metrics_scrape_after_the_suite_holds_no_secrets() {
         .forward_payload_as(&key, portainer_login(&base, "final_scan"))
         .await;
     assert_eq!(r.status(), 200);
-    let scrape = m.scrape(&env).await;
+    // Events reach the counter through the metrics consumer's queue, not
+    // the scrape: wait (bounded) until this test's two forwards are counted.
+    let mut scrape = m.scrape(&env).await;
+    for _ in 0..50 {
+        if scrape.sum("ferrowarden_events_total", &[]) >= events_before + 2.0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        scrape = m.scrape(&env).await;
+    }
     assert!(
         scrape.sum("ferrowarden_forward_requests_total", &[]) > 0.0,
         "forward requests were made"
     );
     assert!(
-        scrape.sum("ferrowarden_events_total", &[]) >= 3.0,
-        "and other events"
+        scrape.sum("ferrowarden_events_total", &[]) >= events_before + 2.0,
+        "this test's events were counted"
     );
     assert_scrape_is_clean(&env, &m, &scrape);
     // Every session token the mock issued during the suite: in neither the

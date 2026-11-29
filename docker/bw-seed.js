@@ -271,13 +271,27 @@ async function seed() {
     const x = uriSig(a), y = uriSig(b);
     return x.length === y.length && x.every((u, i) => u === y[i]);
   };
+  // A name held by an item in ANOTHER scope (the personal vault for an
+  // organisation entry, or the other way round) is a collision a second copy
+  // cannot fix: Ferrowarden lists both and refuses the name as ambiguous.
+  // Stop before any item is written, and leave the other item alone.
+  const scopeOf = (cred) => (cred.org ? (org ? org.id : undefined) : null);
+  const collisions = credentials.filter((cred) =>
+    (existingAll.get(cred.name) || []).some((c) => c.orgId !== scopeOf(cred)));
+  if (collisions.length > 0) {
+    for (const cred of collisions) {
+      console.error(`  ERROR: "${cred.name}" already exists outside its ${cred.org ? 'organisation' : 'personal vault'}; rename or remove that item and run the seed again`);
+    }
+    process.exit(1);
+  }
+
   const existing = new Map();
   let trashed = 0;
   let trashFailed = 0;
   for (const cred of credentials) {
     // Only the copies in this entry's own scope (its organisation, or the
     // personal vault): copies in another scope are neither kept nor trashed.
-    const scope = cred.org ? (org ? org.id : undefined) : null;
+    const scope = scopeOf(cred);
     const copies = (existingAll.get(cred.name) || []).filter((c) => c.orgId === scope);
     if (copies.length === 0) continue;
     const want = (cred.uris || []).map(wantUri);
