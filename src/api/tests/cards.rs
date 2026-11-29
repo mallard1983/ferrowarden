@@ -11,6 +11,21 @@ use crate::test_values::{card_number_where, random_card_code, random_card_number
 use crate::vault::fake::FakeVault;
 use std::time::Duration;
 
+/// Does `code` appear in `text` as a token of its own, not as part of a
+/// longer run of letters and digits? A card code is four digits, so a plain
+/// substring check would also match inside a timestamp, a duration or an id
+/// (it did, now and then). A leaked code is a value of its own: in a JSON
+/// string, a query or a header, bounded by something that is not a letter or
+/// a digit.
+fn has_code_token(text: &str, code: &str) -> bool {
+    text.match_indices(code).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + code.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
 fn fake(state: &AppState) -> &FakeVault {
     match &*state.vault {
         crate::vault::ActiveVault::Fake(f) => f,
@@ -230,7 +245,7 @@ async fn a_request_that_uses_a_card_is_held_whatever_the_policy_and_no_value_is_
     assert!(item.get("url").is_none(), "no full URL, so no query");
     assert!(item["request_id"].is_string());
     let text = listing.to_string();
-    assert!(!text.contains(&s.number) && !text.contains(&s.code));
+    assert!(!text.contains(&s.number) && !has_code_token(&text, &s.code));
 
     // Deny, to finish: nothing is sent.
     let (st, _) = s.decide(&view.id, "deny", None).await;
@@ -732,7 +747,7 @@ async fn a_card_is_listed_with_placeholders_and_never_a_value() {
         .unwrap();
     assert!(ordinary.get("approval").is_none() && ordinary.get("card").is_none());
     let text = list.to_string();
-    assert!(!text.contains(&s.number) && !text.contains(&s.code));
+    assert!(!text.contains(&s.number) && !has_code_token(&text, &s.code));
     assert!(
         !text.contains(&s.number[s.number.len() - 4..]),
         "not even the last four digits"
@@ -887,7 +902,7 @@ async fn no_event_and_no_metric_carries_a_card_value() {
 
     let all = all_events_text(&s.state);
     assert!(!all.contains(&s.number), "no event has the number");
-    assert!(!all.contains(&s.code), "no event has the code");
+    assert!(!has_code_token(&all, &s.code), "no event has the code");
     assert!(all.contains("Visa:number"), "labels are there");
     // Neither does an error the agent can read.
     let (_, resp) = fwd(&s.app, &token, s.pay_at("/third")).await;
@@ -1035,4 +1050,22 @@ async fn an_approval_does_not_cover_another_card_put_under_the_same_name() {
     assert_ne!(resp["approval_id"].as_str().unwrap(), id);
     assert_eq!(s.up.hits(), 0, "nothing was sent");
     assert_eq!(vault.value_reads(), 0, "no value was read");
+}
+
+#[test]
+fn the_code_token_check_finds_a_code_on_its_own_and_not_inside_other_numbers() {
+    let code = random_card_code();
+    for (i, (text, leaked)) in [
+        (format!(r#"{{"cvv":"{code}"}}"#), true),
+        (format!("/pay?cvv={code}&x=1"), true),
+        (code.clone(), true),
+        (format!(r#"{{"duration_ms":7{code}}}"#), false),
+        (format!(r#"{{"id":"a{code}b"}}"#), false),
+        (format!("{code}9"), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(has_code_token(&text, &code), leaked, "case {i}");
+    }
 }
