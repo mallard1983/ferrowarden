@@ -501,7 +501,7 @@ Change a key's policy. The new policy applies to the very next request made with
 - An empty object `{}` is rejected with `400` (`nothing to change`).
 - To lift a restriction, send `["*"]`.
 - On a key without a policy (`policy_set: false`), a field you leave out stays deny-all (`[]`). Send both fields to make it usable.
-- **`base`** (optional, a string): the `policy_version` of the key as you read it (listing, creation or a previous `PATCH`). Under the key-file lock the stored policy must still have that version, or nothing is saved and the answer is `409` `policy_changed`: read the key again, review it and send the change again. Without `base` there is no check and the body replaces what is stored, as before; send it when more than one operator or script edits policies. It is a fingerprint of the saved policy (not a secret) and changes with every policy change.
+- **`base`** (optional, a string): the `policy_version` of the key as you read it (listing, creation or a previous `PATCH`). Under the key-file lock the stored policy must still have that version, or nothing is saved and the answer is `409` `policy_changed`: read the key again, review it and send the change again. Without `base` there is no check and the body replaces what is stored, as before (`"base": null` is a `400`, not "no check"; `base` alone, with no policy field, is a `400` too); send it when more than one operator or script edits policies. It is a fingerprint of the saved policy (not a secret) and changes with every policy change.
 
 **Response `200 OK`**: the updated key, as in the listing, with its new `policy_version`.
 

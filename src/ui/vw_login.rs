@@ -391,6 +391,12 @@ impl VwClient {
             return classify_token_response(200, &[]);
         }
         let status = status.as_u16();
+        // Only a 400 is classified by its body, so only a 400 has to arrive
+        // complete: a 429 is rate limiting however its body ends.
+        if status != 400 {
+            drop(resp);
+            return classify_token_response(status, &[]);
+        }
         let body = Self::read_limited(resp).await?;
         classify_token_response(status, &body)
     }

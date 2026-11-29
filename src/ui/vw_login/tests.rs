@@ -249,7 +249,7 @@ fn answer_400(declared_length: usize, body: &[u8]) -> Vec<u8> {
 
 async fn token_via(client: &VwClient) -> Result<LoginOutcome, VwError> {
     client
-        .token("a@example.test", "not-a-real-hash", None)
+        .token("a@example.test", &crate::test_values::random_secret(), None)
         .await
 }
 
@@ -261,6 +261,24 @@ async fn a_body_that_fails_after_a_400_is_upstream_not_invalid_credentials() {
     // Some arrive, not all: a parseable prefix is not a complete answer.
     let c = raw_server(answer_400(100, br#"{"message":"x"}"#)).await;
     assert!(matches!(token_via(&c).await, Err(VwError::Upstream)));
+}
+
+#[tokio::test]
+async fn a_429_is_rate_limiting_however_its_body_ends() {
+    // The headers promise a body that never arrives: the status alone says it.
+    let head = |len: usize| {
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    };
+    let c = raw_server(head(100)).await;
+    assert!(matches!(token_via(&c).await, Err(VwError::RateLimited)));
+    // And one far over the limit.
+    let mut big = head(MAX_ERROR_BODY + 1);
+    big.extend(std::iter::repeat_n(b' ', MAX_ERROR_BODY + 1));
+    let c = raw_server(big).await;
+    assert!(matches!(token_via(&c).await, Err(VwError::RateLimited)));
 }
 
 #[tokio::test]

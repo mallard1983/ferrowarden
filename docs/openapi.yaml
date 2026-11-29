@@ -2280,7 +2280,13 @@ components:
       type: object
       additionalProperties: false
       minProperties: 1
-      description: The body of `updateKeyPolicy`. At least one field is required. A field that is left out is unchanged, and `null` is rejected.
+      description: The body of `updateKeyPolicy`. At least one policy field is required (`base` alone is not enough). A field that is left out is unchanged, and `null` is rejected.
+      anyOf:
+        - required: [credentials]
+        - required: [methods]
+        - required: [approval]
+        - required: [create]
+        - required: [rotate]
       properties:
         credentials:
           $ref: "#/components/schemas/CredentialPatterns"
@@ -2294,7 +2300,7 @@ components:
           $ref: "#/components/schemas/RotatePatterns"
         base:
           type: string
-          description: The `policy_version` of the key as the caller read it. When it is present and the stored policy no longer has it, nothing is saved (`409` `policy_changed`).
+          description: The `policy_version` of the key as the caller read it. When it is present and the stored policy no longer has it, nothing is saved (`409` `policy_changed`). When it is left out there is no check, and `null` is rejected.
     PreviewRequest:
       type: object
       additionalProperties: false

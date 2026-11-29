@@ -813,6 +813,17 @@ async fn the_gate_stays_held_until_the_derivation_ends_even_if_the_request_is_dr
             }
         }));
     }
+    // Released on any unwind too: a failed assertion below must not leave the
+    // blocking derivation waiting, or the runtime would never shut down.
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (flag, cv) = &*self.0;
+            *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+    }
+    let _release_on_drop = ReleaseOnDrop(release.clone());
 
     // Start a sign-in and drop it (the client disconnects) once the derivation
     // is running.

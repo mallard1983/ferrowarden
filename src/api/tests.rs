@@ -2849,6 +2849,18 @@ async fn patch_with_a_base_is_refused_when_the_policy_changed_and_without_one_st
     let (_, j) = admin(&app, "GET", "/v1/admin/keys", None).await;
     assert_eq!(j[0]["methods"], json!(["POST"]));
 
+    // A null base is refused, not taken as "no check": nothing is written.
+    let (s, j) = admin(
+        &app,
+        "PATCH",
+        &path,
+        Some(r#"{"methods":["PUT"],"base":null}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+    let (_, j) = admin(&app, "GET", "/v1/admin/keys", None).await;
+    assert_eq!(j[0]["methods"], json!(["POST"]));
+
     // No base: no check, as before.
     let (s, _) = admin(&app, "PATCH", &path, Some(r#"{"methods":["DELETE"]}"#)).await;
     assert_eq!(s, StatusCode::OK);
