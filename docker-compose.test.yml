@@ -6,6 +6,9 @@
 #   - mock-api: captures forwarded requests so tests can inspect them
 #   - ferrowarden-cards: a second Ferrowarden with vault.allow_cards = true
 #     (the first one keeps proving that cards are off by default)
+#   - ferrowarden-hidden: a third Ferrowarden with vault.allow_hidden_passwords
+#     = true (the first one keeps proving that the item whose collection hides
+#     its password is left out by default)
 #
 # A project of its own: `name: ferrowarden-test` below keeps this stack's
 # containers, volumes and networks apart from the production stack
@@ -295,6 +298,85 @@ services:
       retries: 10
       start_period: 30s
 
+  # ── Ferrowarden with hidden passwords allowed ───────────────────────────────
+  # A third Ferrowarden against the same vault and account, with
+  # vault.allow_hidden_passwords = true (docs/native-vault.md, "Hidden
+  # passwords"). The instance above leaves out the seeded item whose collection
+  # hides its password from the account (the default), and this one offers it:
+  # the opt-in tests check that it is listed, that its password substitutes,
+  # that the startup event and warning say so and that the excluded-items
+  # gauge no longer counts it. Its own key file and event file, so the
+  # instances never share state. The same admin key, so the admin API works
+  # the same on all. Every other setting is the default instance's, without
+  # the notifier, the managed collection and the cards' TLS settings.
+  #   ports 3004 (API), 3005 (admin UI) and 9097 (metrics)
+  ferrowarden-hidden:
+    image: ferrowarden:test
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    pids_limit: 256
+    mem_limit: 1g
+    secrets:
+      - ferrowarden_admin_key
+      - bw_master_password
+      - bw_client_id
+      - bw_client_secret
+      - metrics_token
+    volumes:
+      - ferrowarden-hidden-keys:/data
+      - internal-ca-public:/ca-public:ro
+    environment:
+      FERROWARDEN_VAULT__URL: "https://vaultwarden"
+      FERROWARDEN_VAULT__CA_FILE: "/ca-public/ca.crt"
+      # The one setting this instance exists for.
+      FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS: "true"
+      FERROWARDEN_VAULT_CLIENT_ID_FILE: "/run/secrets/bw_client_id"
+      FERROWARDEN_VAULT_CLIENT_SECRET_FILE: "/run/secrets/bw_client_secret"
+      FERROWARDEN_UNLOCK_MODE: "file"
+      FERROWARDEN_UNLOCK_FILE: "/run/secrets/bw_master_password"
+      FERROWARDEN_BIND_ADDR: "0.0.0.0:3000"
+      FERROWARDEN_ADMIN_KEY_FILE: "/run/secrets/ferrowarden_admin_key"
+      FERROWARDEN_KEYS_FILE: "/data/agent_keys.json"
+      FERROWARDEN_TLS_ENABLED: "false"
+      # The mock API is plain http, and the seeded items name it with an
+      # explicit http:// URI. Credentials over http are off by default.
+      FERROWARDEN_ALLOW_HTTP_CREDENTIALS: "true"
+      FERROWARDEN_ALLOWED_TARGETS: "mock-api"
+      FERROWARDEN_REFRESH_INTERVAL_SECS: "30"
+      FERROWARDEN_AGENT_RATE_LIMIT_BURST: "1000"
+      FERROWARDEN_ADMIN_RATE_LIMIT_BURST: "1000"
+      FERROWARDEN_EVENTS__FILE: "/data/events/events.jsonl"
+      FERROWARDEN_UI__BIND: "0.0.0.0:3001"
+      FERROWARDEN_UI__INSECURE_HTTP: "true"
+      FERROWARDEN_UI__PUBLIC_URL: "http://localhost:3005"
+      FERROWARDEN_APPROVAL__WAIT_SECS: "3"
+      FERROWARDEN_APPROVAL__PENDING_TTL_SECS: "15"
+      FERROWARDEN_METRICS__BIND: "0.0.0.0:9095"
+      FERROWARDEN_METRICS_TOKEN_FILE: "/run/secrets/metrics_token"
+    networks:
+      - vault-internal
+      - test-net
+    ports:
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:3004:3000"
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:3005:3001"
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:9097:9095"
+    depends_on:
+      internal-certs:
+        condition: service_completed_successfully
+      vaultwarden:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "/app/ferrowarden", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
   # ── Mock API ─────────────────────────────────────────────────────────────────
   # Accepts any HTTP request, logs the full details (method, path, headers,
   # body), and exposes a query endpoint so integration tests can verify exactly
@@ -462,6 +544,7 @@ volumes:
   internal-ca-public:
   ferrowarden-keys:
   ferrowarden-cards-keys:
+  ferrowarden-hidden-keys:
 
 secrets:
   bw_client_id:

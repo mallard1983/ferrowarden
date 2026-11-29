@@ -14,10 +14,12 @@
 #      bw_client_id + bw_client_secret to secrets-test/
 #   4. Disables Vaultwarden signups
 #   5. Runs vault-seeder: populates the vault with test credentials
-#   6. Starts the full test stack: mock-api and two Ferrowarden instances (the
+#   6. Starts the full test stack: mock-api and three Ferrowarden instances (the
 #      native vault backend, docs/native-vault.md): the default one on port
-#      3000, and one with vault.allow_cards = true on port 3002 for the card
-#      tests (docs/approvals.md, "Cards: every use")
+#      3000, one with vault.allow_cards = true on port 3002 for the card
+#      tests (docs/approvals.md, "Cards: every use"), and one with
+#      vault.allow_hidden_passwords = true on port 3004 (docs/native-vault.md,
+#      "Hidden passwords")
 #   7. Creates a test agent key on each and writes them to secrets-test/
 #   8. Writes .env.test with ready-to-use environment variable exports
 #
@@ -36,7 +38,7 @@
 #
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
-#   rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key
+#   rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key
 #   ./scripts/dev-setup.sh
 
 # Windows users: run scripts\dev-setup.ps1 instead (PowerShell 7+).
@@ -60,6 +62,10 @@ FERROWARDEN_METRICS_URL="${FERROWARDEN_METRICS_URL:-http://localhost:9095}"
 FERROWARDEN_CARDS_URL="${FERROWARDEN_CARDS_URL:-http://localhost:3002}"
 FERROWARDEN_CARDS_UI_URL="${FERROWARDEN_CARDS_UI_URL:-http://localhost:3003}"
 FERROWARDEN_CARDS_METRICS_URL="${FERROWARDEN_CARDS_METRICS_URL:-http://localhost:9096}"
+# The third instance, with hidden passwords allowed.
+FERROWARDEN_HIDDEN_URL="${FERROWARDEN_HIDDEN_URL:-http://localhost:3004}"
+FERROWARDEN_HIDDEN_UI_URL="${FERROWARDEN_HIDDEN_UI_URL:-http://localhost:3005}"
+FERROWARDEN_HIDDEN_METRICS_URL="${FERROWARDEN_HIDDEN_METRICS_URL:-http://localhost:9097}"
 # The mock API, published on 7777. GitLab CI sets these to the dind service's
 # host name (and FERROWARDEN_TEST_PUBLISH=0.0.0.0, read by the compose file).
 MOCK_API_URL="${MOCK_API_URL:-http://localhost:7777}"
@@ -283,8 +289,8 @@ $COMPOSE run --rm vault-seeder
 # ── Start the full test stack ─────────────────────────────────────────────────
 
 echo ""
-echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, mock-api)..."
-$COMPOSE up -d mock-api ferrowarden ferrowarden-cards
+echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api)..."
+$COMPOSE up -d mock-api ferrowarden ferrowarden-cards ferrowarden-hidden
 
 echo "  Waiting for ferrowarden to unlock and start accepting requests..."
 elapsed=0
@@ -304,6 +310,18 @@ until curl -sf "$FERROWARDEN_CARDS_URL/v1/admin/status"         -H "X-Admin-Key:
     if [ "$elapsed" -ge 90 ]; then
         echo "  ERROR: ferrowarden-cards did not become ready within 90s" >&2
         $COMPOSE logs ferrowarden-cards >&2
+        exit 1
+    fi
+    sleep 3
+    elapsed=$((elapsed + 3))
+done
+
+echo "  Waiting for ferrowarden-hidden (hidden passwords allowed)..."
+elapsed=0
+until curl -sf "$FERROWARDEN_HIDDEN_URL/v1/admin/status"         -H "X-Admin-Key: $(cat "$SECRETS_DIR/ferrowarden_admin_key")" > /dev/null 2>&1; do
+    if [ "$elapsed" -ge 90 ]; then
+        echo "  ERROR: ferrowarden-hidden did not become ready within 90s" >&2
+        $COMPOSE logs ferrowarden-hidden >&2
         exit 1
     fi
     sleep 3
@@ -346,6 +364,22 @@ else
     echo "  Cards agent key written to $SECRETS_DIR/test_cards_agent_key"
 fi
 
+# The agent key of the instance with hidden passwords allowed: the seeded
+# hidden-password item only, to the mock API's host (its target is the
+# instance's allowed_targets).
+hidden_response=$(curl -sf -X POST "$FERROWARDEN_HIDDEN_URL/v1/admin/keys"     -H "X-Admin-Key: $ADMIN_KEY"     -H "Content-Type: application/json"     -d '{"name": "integration-test-hidden-agent", "credentials": ["hidden_password_item"], "methods": ["*"]}')
+hidden_token=$(printf '%s' "$hidden_response" | python3 -c "
+import sys, json
+print(json.load(sys.stdin).get('token', ''), end='')
+" 2>/dev/null)
+if [ -z "$hidden_token" ]; then
+    echo "  WARNING: failed to create the agent key at $FERROWARDEN_HIDDEN_URL - check the ferrowarden-hidden logs" >&2
+else
+    printf '%s' "$hidden_token" > "$SECRETS_DIR/test_hidden_agent_key"
+    chmod 600 "$SECRETS_DIR/test_hidden_agent_key"
+    echo "  Hidden agent key written to $SECRETS_DIR/test_hidden_agent_key"
+fi
+
 # ── Write .env.test ───────────────────────────────────────────────────────────
 
 cat > .env.test <<EOF
@@ -370,6 +404,12 @@ FERROWARDEN_TEST_CARDS_URL=$FERROWARDEN_CARDS_URL
 FERROWARDEN_TEST_CARDS_UI_URL=$FERROWARDEN_CARDS_UI_URL
 FERROWARDEN_TEST_CARDS_AGENT_KEY=$(cat "$SECRETS_DIR/test_cards_agent_key" 2>/dev/null || echo "")
 FERROWARDEN_TEST_CARDS_METRICS_URL=$FERROWARDEN_CARDS_METRICS_URL
+# The third instance (vault.allow_hidden_passwords = true) and its agent key
+# (the admin key and the metrics token are the same).
+FERROWARDEN_TEST_HIDDEN_URL=$FERROWARDEN_HIDDEN_URL
+FERROWARDEN_TEST_HIDDEN_UI_URL=$FERROWARDEN_HIDDEN_UI_URL
+FERROWARDEN_TEST_HIDDEN_AGENT_KEY=$(cat "$SECRETS_DIR/test_hidden_agent_key" 2>/dev/null || echo "")
+FERROWARDEN_TEST_HIDDEN_METRICS_URL=$FERROWARDEN_HIDDEN_METRICS_URL
 FERROWARDEN_TEST_CARD_NUMBER=$(cat "$SECRETS_DIR/test_card_number")
 FERROWARDEN_TEST_CARD_CODE=$(cat "$SECRETS_DIR/test_card_code")
 EOF
@@ -390,5 +430,5 @@ echo "  docker compose -f docker-compose.test.yml down"
 echo ""
 echo "To reset everything (down -v deletes the test stack's volumes):"
 echo "  docker compose -f docker-compose.test.yml down -v"
-echo "  rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key"
+echo "  rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key"
 echo "  ./scripts/dev-setup.sh"

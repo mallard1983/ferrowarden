@@ -54,7 +54,7 @@
 # Usage: scripts/check-no-secrets.sh [extra-file ...]
 #   FERROWARDEN_GATE_SKIP_DOCKER=1  scan only the extra files (self-test)
 #   FERROWARDEN_GATE_SERVICES="a b" the compose services to scan (default:
-#                                   "ferrowarden ferrowarden-cards")
+#                                   "ferrowarden ferrowarden-cards ferrowarden-hidden")
 #   FERROWARDEN_GATE_METRICS_HOST   host the metrics port is published on
 #                                   (default: localhost)
 #   FERROWARDEN_GATE_MOCK_URL       where the mock API is published, for the
@@ -72,7 +72,7 @@ SEED_FILE="tests/seed/credentials.json"
 HIDDEN_FILE="tests/seed/hidden.json"
 ENV_FILE=".env.test"
 MASTER_PW_FILE="secrets-test/bw_master_password"
-SERVICES="${FERROWARDEN_GATE_SERVICES:-ferrowarden ferrowarden-cards}"
+SERVICES="${FERROWARDEN_GATE_SERVICES:-ferrowarden ferrowarden-cards ferrowarden-hidden}"
 CONTAINER_EVENTS_DIR="/data/events"
 METRICS_TOKEN_FILE="secrets-test/metrics_token"
 METRICS_HOST="${FERROWARDEN_GATE_METRICS_HOST:-localhost}"
@@ -83,6 +83,7 @@ metrics_port_for() {
     case "$1" in
         ferrowarden) echo 9095 ;;
         ferrowarden-cards) echo 9096 ;;
+        ferrowarden-hidden) echo 9097 ;;
         *) echo "" ;;
     esac
 }
@@ -158,7 +159,7 @@ emit(f"{hidden.get('name', '?')}: username", hidden.get("username"))
 PY
 
 env_value() { sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1 | tr -d '\r'; }
-for var in FERROWARDEN_TEST_AGENT_KEY FERROWARDEN_TEST_CARDS_AGENT_KEY FERROWARDEN_TEST_ADMIN_KEY FERROWARDEN_TEST_NOTIFY_TOKEN FERROWARDEN_TEST_CARD_NUMBER; do
+for var in FERROWARDEN_TEST_AGENT_KEY FERROWARDEN_TEST_CARDS_AGENT_KEY FERROWARDEN_TEST_HIDDEN_AGENT_KEY FERROWARDEN_TEST_ADMIN_KEY FERROWARDEN_TEST_NOTIFY_TOKEN FERROWARDEN_TEST_CARD_NUMBER; do
     v="$(env_value "$var")"
     [ -n "$v" ] || fail "$var is not set in $ENV_FILE"
     printf '%s\t%s\n' "$var" "$v" >> "$secrets"
