@@ -335,7 +335,10 @@ fn a_numeric_json_card_number_is_redacted_as_a_string_and_the_json_stays_valid()
     let body = format!(r#"{{"card": {pan}, "n": 5, "id": 1700000000000}}"#);
     let out = scrub_body(&body);
     let parsed: serde_json::Value = serde_json::from_str(&out).expect("still JSON");
-    assert_eq!(parsed["card"], "[REDACTED]");
+    assert!(
+        parsed["card"] == "[REDACTED]",
+        "not redacted (the value is not printed)"
+    );
     assert_eq!(parsed["n"], 5);
     assert_eq!(parsed["id"], 1_700_000_000_000_u64);
 }
@@ -393,9 +396,17 @@ fn a_card_number_written_as_a_decimal_is_removed_whole_and_the_json_stays_valid(
     let pan = random_card_number();
     let body = format!(r#"{{"n": {pan}.0, "m": {pan}e0, "ok": 1.5}}"#);
     let out = scrub_body(&body);
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
-    assert_eq!(v["n"], REDACTED);
-    assert_eq!(v["m"], REDACTED);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| {
+        panic!("not JSON ({e}); the text is not printed: it may hold a card number")
+    });
+    assert!(
+        v["n"] == REDACTED,
+        "not redacted (the value is not printed)"
+    );
+    assert!(
+        v["m"] == REDACTED,
+        "not redacted (the value is not printed)"
+    );
     assert_eq!(v["ok"], 1.5);
     assert!(!out.contains(&pan));
 }
@@ -413,7 +424,10 @@ fn a_redacted_card_number_key_never_overwrites_another_member() {
         .map(|x| x.as_str().unwrap())
         .collect();
     values.sort_unstable();
-    assert_eq!(values, ["a", "b"], "{out}");
+    assert!(
+        values == ["a", "b"],
+        "a member was lost or overwritten (not printed)"
+    );
     assert!(!out.contains(&pan));
 }
 

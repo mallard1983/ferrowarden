@@ -94,7 +94,11 @@ fn a_secret_can_carry_its_own_replacement_text() {
         STANDARD_NO_PAD.encode(token),
     );
     let out = scrub_response_with(&body, &[captured(token, "[CAPTURED:portainer]")]);
-    assert_eq!(out.matches("[CAPTURED:portainer]").count(), 5, "{out}");
+    assert_eq!(
+        out.matches("[CAPTURED:portainer]").count(),
+        5,
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
     assert!(!out.contains(REDACTED));
     assert!(!out.contains("eyJhbGci"));
     // Header values go through the same function.
@@ -170,9 +174,15 @@ fn json_escaped_slash_is_scrubbed_by_the_structural_fallback() {
     let secret = "abc/def+ghi/jkl==";
     let body = format!(r#"{{"token": "{}", "n": 1}}"#, secret.replace('/', r"\/"));
     let out = scrub_json_body(&body, &[Secret::redacted(secret)]);
-    assert!(!out.contains("abc"), "{out}");
+    assert!(
+        !out.contains("abc"),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
     let v: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["token"], REDACTED);
+    assert!(
+        v["token"] == REDACTED,
+        "not redacted (the value is not printed)"
+    );
     assert_eq!(v["n"], 1);
 }
 
@@ -190,9 +200,15 @@ fn a_token_written_fully_as_unicode_escapes_is_scrubbed() {
     let secret = "plain-token-12345";
     let body = format!(r#"{{"t":"{}"}}"#, uescape(secret));
     let out = scrub_json_body(&body, &[Secret::redacted(secret)]);
-    assert!(!out.contains("0070"), "{out}");
+    assert!(
+        !out.contains("0070"),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
     let v: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["t"], REDACTED);
+    assert!(
+        v["t"] == REDACTED,
+        "not redacted (the value is not printed)"
+    );
 }
 
 #[test]
@@ -255,7 +271,10 @@ fn a_secret_starting_with_an_escaped_slash_leaves_valid_json() {
     }];
     let out = scrub_json_body(body, &secrets);
     let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
-    assert_eq!(v["token"], "[CAPTURED:php]");
+    assert!(
+        v["token"] == "[CAPTURED:php]",
+        "not redacted (the value is not printed)"
+    );
     assert_eq!(v["ok"], true);
 }
 
@@ -275,14 +294,19 @@ fn php_escaped_random_tokens_are_always_replaced_in_valid_json() {
         }];
         let out = scrub_json_body(&body, &secrets);
         let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
-        assert_eq!(v["token"], "[CAPTURED:php]");
+        assert!(
+            v["token"] == "[CAPTURED:php]",
+            "not redacted (the value is not printed)"
+        );
     }
 }
 
 // ── JSON bodies: by structure, never broken ──────────────────────────────────
 
 fn parses(text: &str) -> serde_json::Value {
-    serde_json::from_str(text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
+    serde_json::from_str(text).unwrap_or_else(|e| {
+        panic!("not JSON ({e}); the text is not printed: it may hold the secret")
+    })
 }
 
 #[test]
@@ -293,9 +317,15 @@ fn a_secret_that_comes_back_as_a_json_number_is_removed() {
         .unwrap();
     let body = format!(r#"{{"pin": {secret}, "n": 7}}"#);
     let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
-    assert!(!out.contains(&secret), "{out}");
+    assert!(
+        !out.contains(&secret),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
     let v = parses(&out);
-    assert_eq!(v["pin"], REDACTED);
+    assert!(
+        v["pin"] == REDACTED,
+        "not redacted (the value is not printed)"
+    );
     assert_eq!(v["n"], 7);
 }
 
@@ -310,7 +340,10 @@ fn a_secret_in_an_earlier_duplicate_member_is_removed() {
         .collect();
     let body = format!(r#"{{"t": "{escaped}", "t": "harmless"}}"#);
     let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
-    assert!(!out.contains(&escaped) && !out.contains(&secret), "{out}");
+    assert!(
+        !out.contains(&escaped) && !out.contains(&secret),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
     parses(&out);
 }
 
@@ -321,9 +354,15 @@ fn a_credential_member_is_removed_whole_and_the_json_stays_valid() {
     let body = format!(r#"{{"password": "{value}", "user": "bob"}}"#);
     let out = scrub_json_body(&body, &[]);
     let v = parses(&out);
-    assert_eq!(v["password"], REDACTED);
+    assert!(
+        v["password"] == REDACTED,
+        "not redacted (the value is not printed)"
+    );
     assert_eq!(v["user"], "bob");
-    assert!(!out.contains("tail"), "{out}");
+    assert!(
+        !out.contains("tail"),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
     // A short value or another member name is left alone.
     let calm = r#"{"password": "short", "passwords_count": "12345678901"}"#;
     assert_eq!(scrub_json_body(calm, &[]), calm);
@@ -334,7 +373,10 @@ fn two_member_names_that_scrub_alike_keep_both_members() {
     let secret = crate::test_values::random_secret();
     let body = format!(r#"{{"{secret}": 1, "[REDACTED]": 2}}"#);
     let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
-    assert!(!out.contains(&secret), "{out}");
+    assert!(
+        !out.contains(&secret),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
     let v = parses(&out);
     let values: Vec<i64> = v
         .as_object()
@@ -342,7 +384,11 @@ fn two_member_names_that_scrub_alike_keep_both_members() {
         .values()
         .map(|x| x.as_i64().unwrap())
         .collect();
-    assert_eq!(values.len(), 2, "{out}");
+    assert_eq!(
+        values.len(),
+        2,
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
 }
 
 #[test]
@@ -351,7 +397,10 @@ fn a_secret_spread_across_json_tokens_is_still_removed() {
     let secret = r#"ab","cd"#;
     let body = r#"["ab","cd"]"#;
     let out = scrub_json_body(body, &[Secret::redacted(secret)]);
-    assert!(!out.contains(secret), "{out}");
+    assert!(
+        !out.contains(secret),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
 }
 
 #[test]
@@ -363,7 +412,10 @@ fn a_duplicate_nested_under_a_credential_member_is_found() {
         .collect();
     let body = format!(r#"{{"password": {{"x": "{escaped}", "x": "ok"}}}}"#);
     let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
-    assert!(!out.contains(&escaped) && !out.contains(&secret), "{out}");
+    assert!(
+        !out.contains(&escaped) && !out.contains(&secret),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
     parses(&out);
 }
 
@@ -372,7 +424,10 @@ fn a_secret_across_a_quote_withholds_the_body_and_keeps_it_json() {
     let secret = r#"long-secret","#;
     let body = r#"["long-secret","tail"]"#;
     let out = scrub_json_body(body, &[Secret::redacted(secret)]);
-    assert!(!out.contains("long-secret"), "{out}");
+    assert!(
+        !out.contains("long-secret"),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
     assert_eq!(
         parses(&out),
         serde_json::Value::String(JSON_WITHHELD.into())
