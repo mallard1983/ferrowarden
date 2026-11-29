@@ -1,0 +1,699 @@
+#!/usr/bin/env bash
+# scripts/ci-deploy-check.sh
+#
+# The deploy check (docs/cicd.md): brings up the USER-FACING docker-compose.yml
+# the way a person does, checks it, and checks an in-place upgrade from the
+# previous release.
+#
+#   scripts/ci-deploy-check.sh [all|fresh|upgrade]      (default: all)
+#
+# fresh    A copy of this checkout, prepared as README.md and docs/setup.md say:
+#          TLS certificate, secret files, a Vaultwarden account with signups on,
+#          its API key, then `docker compose up -d`. Checks:
+#            1. every long-running service is healthy; internal-certs exited 0
+#            2. GET /v1/admin/status: vault_backend "native", locked false
+#            3. a seeded credential is substituted by /v1/forward (the mock API
+#               received the value; nothing is printed but ok or FAIL)
+#            4. the containers' environments hold *_FILE paths, never a secret
+#            5. read_only, cap_drop, no-new-privileges, user (and the limits)
+#               are applied as `docker compose config` says the file declares
+# upgrade  The previous release (UPGRADE_FROM_TAG below) in a second copy:
+#          prepared per ITS README, built, started, a credential seeded and an
+#          agent key made. Then the directory gets this checkout's files (the
+#          volumes, secrets/, certs/ and .env stay), the documented Upgrading
+#          steps are applied (CHANGELOG.md: pull, `docker compose up -d
+#          --build`), and it checks: healthy, unlocked, the same agent key
+#          works, the credential still substitutes, the internal CA was kept
+#          and the vault certificate verifies against it.
+#
+# Everything runs in copies in a temporary directory, under Compose projects of
+# their own (ferrowarden-deploy-check and ferrowarden-deploy-check-upgrade), so
+# it cannot touch the test stack (ferrowarden-test) or a real deployment. Both
+# projects are removed with `down -v` on success and on failure; no other
+# project is ever named. Secrets are generated here, kept in shell variables and
+# files in the temporary directory, and never printed. On failure the logs of
+# the containers are printed, unless one holds a generated secret value.
+#
+# Needs: docker with Compose v2, git, openssl, curl, tar and python3 (or
+# python). On Linux, sudo for the chown 999:999 step the docs prescribe. Works
+# in Git Bash with Docker Desktop (no chown there, as the docs say).
+#
+# Environment:
+#   DEPLOY_CHECK_UPGRADE_FROM   the tag the upgrade starts from (default below)
+#   DEPLOY_CHECK_FRESH_PORTS    "<ferrowarden>:<web vault>" host ports (default 3110:8453)
+#   DEPLOY_CHECK_UPGRADE_PORTS  the same for the upgrade project (default 3111:8454)
+
+set -Eeuo pipefail
+# Names the command that failed (as written, never with its expanded values).
+trap 'printf "[deploy-check] error at line %s: %s
+" "$LINENO" "$BASH_COMMAND" >&2' ERR
+
+# ── Settings ──────────────────────────────────────────────────────────────────
+
+# The release the upgrade starts from: the PREVIOUS release. Bump it at every
+# release (to the version just released), and say so in the release notes'
+# checklist; docs/cicd.md ("Deploy check") says the same.
+UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.2.0}"
+
+FRESH_PROJECT="ferrowarden-deploy-check"
+UPGRADE_PROJECT="ferrowarden-deploy-check-upgrade"
+FRESH_PORTS="${DEPLOY_CHECK_FRESH_PORTS:-3110:8453}"
+UPGRADE_PORTS="${DEPLOY_CHECK_UPGRADE_PORTS:-3111:8454}"
+
+SETUP_IMAGE="ferrowarden-deploy-check-setup:local"
+MOCK_IMAGE="ferrowarden-deploy-check-mock-api:local"
+
+# The vault account of the check (a throwaway; the .test domain never resolves).
+export SETUP_EMAIL="deploy-check@ferrowarden.test"
+# The seeded credential: the item's name, and the URL it may be sent to.
+CRED_NAME="deploy_check_token"
+CRED_URI="https://mock-api:7443"
+
+# Git Bash would rewrite /paths in the arguments of the docker command.
+export MSYS_NO_PATHCONV=1
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OVERRIDES="$ROOT/tests/deploy-check"
+
+# ── Output and failure ────────────────────────────────────────────────────────
+
+say()  { printf '[deploy-check] %s\n' "$*"; }
+ok()   { printf '[deploy-check]   ok: %s\n' "$*"; }
+fail() { printf '[deploy-check]   FAIL: %s\n' "$*" >&2; exit 1; }
+
+# ── Tools ─────────────────────────────────────────────────────────────────────
+
+for tool in docker git openssl curl tar grep; do
+    command -v "$tool" > /dev/null 2>&1 || { echo "$tool is required" >&2; exit 1; }
+done
+PYTHON=""
+for candidate in python3 python; do
+    if command -v "$candidate" > /dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(0)' > /dev/null 2>&1; then
+        PYTHON="$candidate"
+        break
+    fi
+done
+[ -n "$PYTHON" ] || { echo "python3 is required" >&2; exit 1; }
+docker compose version > /dev/null 2>&1 || { echo "docker compose (v2) is required" >&2; exit 1; }
+
+# Python for JSON. Windows Python writes \r\n; the caller must not see the \r.
+py() { "$PYTHON" "$@" | tr -d '\r'; }
+
+# The path as the native docker, curl, openssl and python executables take it.
+hostpath() {
+    if command -v cygpath > /dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+is_linux() { [ "$(uname -s)" = "Linux" ]; }
+
+# Run as root, when the docs' sudo steps need it (Linux; not as root already).
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+# ── Temporary directory, secrets registry, cleanup ───────────────────────────
+
+WORK="$(mktemp -d)"
+chmod 700 "$WORK"
+# Every generated secret value, one per line, for the "never printed" and
+# "never in an environment" checks (grep -F -f). Never printed.
+SECRET_VALUES="$WORK/secret-values"
+: > "$SECRET_VALUES"
+chmod 600 "$SECRET_VALUES"
+
+ACTIVE_PROJECTS=()
+
+register_secret() {
+    [ -n "$1" ] || fail "an empty secret was generated"
+    printf '%s\n' "$1" >> "$SECRET_VALUES"
+}
+
+# Removes one of the two deploy-check projects with its volumes. The only
+# place `down -v` is run, and it refuses every other project name.
+down_project() {
+    local project="$1"
+    case "$project" in
+        "$FRESH_PROJECT" | "$UPGRADE_PROJECT") ;;
+        *) echo "refusing to remove project '$project'" >&2; return 1 ;;
+    esac
+    docker rm -f "${project}-mock-api" > /dev/null 2>&1 || true
+    ( cd "$WORK" && docker compose -p "$project" down -v --remove-orphans --timeout 10 ) > /dev/null 2>&1 || true
+}
+
+# Prints the containers' logs of a project, unless one holds a generated
+# secret value (fail closed: nothing is printed then).
+dump_logs() {
+    local project="$1" ids id name file="$WORK/logs-$1.txt"
+    : > "$file"
+    ids="$(docker ps -aq --filter "label=com.docker.compose.project=$project" 2> /dev/null || true)"
+    docker ps -aq --filter "name=${project}-mock-api" > "$WORK/mock-ids" 2> /dev/null || true
+    ids="$ids $(cat "$WORK/mock-ids")"
+    for id in $ids; do
+        name="$(docker inspect -f '{{.Name}} ({{.State.Status}}, exit {{.State.ExitCode}})' "$id" 2> /dev/null || true)"
+        { printf '===== %s =====\n' "$name"; docker logs --tail 300 "$id" 2>&1 || true; } >> "$file"
+    done
+    if [ ! -s "$file" ]; then
+        echo "[deploy-check] no container logs for $project" >&2
+    elif grep -qF -f "$SECRET_VALUES" "$file"; then
+        echo "[deploy-check] logs of $project WITHHELD: they hold a generated secret value" >&2
+    else
+        echo "[deploy-check] ---- logs of $project ----" >&2
+        cat "$file" >&2
+        echo "[deploy-check] ---- end of logs ----" >&2
+    fi
+}
+
+on_exit() {
+    local status=$? project
+    trap - EXIT
+    if [ "$status" -ne 0 ]; then
+        for project in "${ACTIVE_PROJECTS[@]}"; do dump_logs "$project"; done
+    fi
+    for project in "${ACTIVE_PROJECTS[@]}"; do down_project "$project"; done
+    # Files the docs' chown handed to UID 999 may need root to remove.
+    rm -rf "$WORK" 2> /dev/null || as_root rm -rf "$WORK" 2> /dev/null || true
+    if [ "$status" -eq 0 ]; then
+        say "done"
+    else
+        say "FAILED (exit $status)"
+    fi
+    exit "$status"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ── Compose of the stage being worked on ──────────────────────────────────────
+
+# Set by each stage: the project, its directory, image, ports and files.
+PROJECT=""
+STACK_DIR=""
+IMAGE=""
+FW_PORT=""
+VW_PORT=""
+TAG=""
+COMPOSE_FILES=()
+LONG_RUNNING=()
+ADMIN_KEY="" MASTER_PW="" CLIENT_ID="" CLIENT_SECRET="" SEED_VALUE="" AGENT_TOKEN=""
+
+dc() {
+    ( cd "$STACK_DIR" && DEPLOY_CHECK_IMAGE="$IMAGE" docker compose -p "$PROJECT" "${COMPOSE_FILES[@]}" "$@" )
+}
+
+# ── Copies of the checkout ────────────────────────────────────────────────────
+
+# This checkout as it is on disk: tracked and untracked-not-ignored files (so an
+# uncommitted change is checked too), without the ignored secrets, certs and
+# .env of the working directory.
+copy_working_tree() {
+    local dest="$1" f
+    mkdir -p "$dest"
+    (
+        cd "$ROOT"
+        git ls-files -z --cached --others --exclude-standard | while IFS= read -r -d '' f; do
+            if [ -e "$f" ]; then printf '%s\0' "$f"; fi
+        done
+    ) | tar -C "$ROOT" --null -T - -cf - | tar -C "$dest" -xf -
+}
+
+copy_release_tree() {
+    local dest="$1"
+    git -C "$(hostpath "$ROOT")" rev-parse -q --verify "refs/tags/${UPGRADE_FROM_TAG}^{commit}" > /dev/null \
+        || fail "tag $UPGRADE_FROM_TAG not found: fetch the tags (CI: actions/checkout with fetch-depth: 0)"
+    mkdir -p "$dest"
+    git -C "$(hostpath "$ROOT")" archive --format=tar "$UPGRADE_FROM_TAG" | tar -C "$dest" -xf -
+}
+
+# `git pull` as the files see it: everything the repository tracks is replaced;
+# secrets/, certs/ and .env (not in git) stay, as do the Docker volumes.
+switch_tree() {
+    find "$STACK_DIR" -mindepth 1 -maxdepth 1 ! -name secrets ! -name certs ! -name .env -exec rm -rf {} +
+    copy_working_tree "$STACK_DIR"
+}
+
+# ── Preparing a deployment as the README and docs/setup.md say ───────────────
+
+build_helper_images() {
+    say "building the setup/seed image and the mock API image"
+    docker build -q -t "$SETUP_IMAGE" -f "$(hostpath "$ROOT/docker/setup.Dockerfile")" "$(hostpath "$ROOT/docker")" > /dev/null
+    docker build -q -t "$MOCK_IMAGE" "$(hostpath "$ROOT/tests/mock-api")" > /dev/null
+}
+
+write_secret_file() { # path value: the file may belong to UID 999 (Linux)
+    if [ ! -e "$1" ] || [ -w "$1" ]; then
+        printf '%s' "$2" > "$1"
+    else
+        printf '%s' "$2" | as_root tee "$1" > /dev/null
+    fi
+}
+
+# The README's step 0 and 1 (and the .env of "publish it elsewhere"). The values
+# are generated here; the master password is the one the account gets in step 2.
+prepare_files() {
+    local d="$STACK_DIR"
+    say "preparing the TLS certificate and the secret files ($PROJECT)"
+    mkdir -p "$d/certs" "$d/secrets"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+        -keyout "$(hostpath "$d/certs/server.key")" -out "$(hostpath "$d/certs/server.crt")" \
+        -subj "/CN=ferrowarden" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+        > /dev/null 2>&1 || fail "generating the TLS certificate failed"
+
+    MASTER_PW="deploycheck-$(openssl rand -hex 12)"
+    ADMIN_KEY="$(openssl rand -hex 24)"   # 48 alphanumeric characters
+    register_secret "$MASTER_PW"
+    register_secret "$ADMIN_KEY"
+    : > "$d/secrets/bw_client_id"
+    : > "$d/secrets/bw_client_secret"
+    printf '%s' "$MASTER_PW" > "$d/secrets/bw_master_password"
+    printf '%s' "$ADMIN_KEY" > "$d/secrets/ferrowarden_admin_key"
+    if is_linux; then
+        # "Linux hosts only: the container runs as UID 999".
+        as_root chown 999:999 "$d/certs/server.key" "$d/secrets/bw_master_password" \
+            "$d/secrets/ferrowarden_admin_key" "$d/secrets/bw_client_id" "$d/secrets/bw_client_secret"
+        as_root chmod 600 "$d/secrets/bw_client_id" "$d/secrets/bw_client_secret" \
+            "$d/secrets/bw_master_password" "$d/secrets/ferrowarden_admin_key"
+        as_root chmod 400 "$d/certs/server.key"
+    fi
+
+    # .env: only settings .env.example documents. The ports keep clear of the
+    # test stack (3000, 8443 by default); mock-api is the one private target
+    # the check's agent may reach and a name on the web vault's certificate
+    # (the mock serves HTTPS with it).
+    cat > "$d/.env" <<EOF
+VAULTWARDEN_PUBLISH=127.0.0.1
+VAULTWARDEN_PORT=$VW_PORT
+VAULTWARDEN_DOMAIN=https://127.0.0.1:$VW_PORT
+VAULTWARDEN_CERT_SANS=localhost,127.0.0.1,mock-api
+FERROWARDEN_PUBLISH=127.0.0.1
+FERROWARDEN_PORT=$FW_PORT
+FERROWARDEN_ALLOWED_TARGETS=mock-api
+EOF
+}
+
+# One run of a script of docker/ in the setup image, on the stack's internal
+# network, as the invoking user (it writes into a directory of ours).
+setup_run() { # script [docker run args...]
+    local script="$1"
+    shift
+    SETUP_MASTER_PASSWORD="$MASTER_PW" docker run --rm --user "$(id -u):$(id -g)" \
+        --network "${PROJECT}_vault-internal" \
+        -v "${PROJECT}_internal-pki:/pki:ro" \
+        -e BW_SERVER_URL=https://vaultwarden -e SETUP_EMAIL -e SETUP_MASTER_PASSWORD \
+        "$@" --entrypoint node "$SETUP_IMAGE" "/usr/local/share/ferrowarden/$script"
+}
+
+container_health() { # container id
+    docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2> /dev/null || echo missing
+}
+
+wait_service_healthy() { # service seconds
+    local svc="$1" end=$((SECONDS + $2)) cid=""
+    until [ "$(container_health "$cid")" = "healthy" ]; do
+        [ "$SECONDS" -lt "$end" ] || fail "$svc did not become healthy within $2 s (state: $(container_health "$cid"))"
+        sleep 3
+        cid="$(dc ps -q "$svc" 2> /dev/null | head -n 1)"
+    done
+}
+
+# README step 2: Vaultwarden with signups on, the account, its API key, and
+# the items (here: one seeded Login item).
+setup_account() {
+    say "starting Vaultwarden with signups enabled, creating the account and its API key ($PROJECT)"
+    ( export VAULTWARDEN_SIGNUPS_ALLOWED=true; dc up -d vaultwarden )
+    wait_service_healthy vaultwarden 180
+    setup_run bw-register.js > /dev/null || fail "creating the Vaultwarden account failed"
+    local keydir="$WORK/apikey-$TAG"
+    mkdir -p "$keydir"
+    setup_run bw-apikey.js -v "$(hostpath "$keydir"):/secrets" -e SECRETS_DIR=/secrets > /dev/null \
+        || fail "creating the API key failed"
+    CLIENT_ID="$(cat "$keydir/bw_client_id")"
+    CLIENT_SECRET="$(cat "$keydir/bw_client_secret")"
+    register_secret "$CLIENT_ID"
+    register_secret "$CLIENT_SECRET"
+    write_secret_file "$STACK_DIR/secrets/bw_client_id" "$CLIENT_ID"
+    write_secret_file "$STACK_DIR/secrets/bw_client_secret" "$CLIENT_SECRET"
+    rm -rf "$keydir"
+
+    SEED_VALUE="deploy-check-$(openssl rand -hex 16)"
+    register_secret "$SEED_VALUE"
+    printf '%s' "$SEED_VALUE" > "$WORK/seed-value-$TAG"
+    cat > "$WORK/seed-$TAG.json" <<EOF
+[ { "name": "$CRED_NAME", "value": "$SEED_VALUE", "note": "deploy check", "uris": ["$CRED_URI"] } ]
+EOF
+    setup_run bw-seed.js -v "$(hostpath "$WORK/seed-$TAG.json"):/seed/credentials.json:ro" \
+        -e CREDENTIALS_FILE=/seed/credentials.json > /dev/null || fail "seeding the credential failed"
+    ok "account, API key and the credential $CRED_NAME exist"
+}
+
+# ── Talking to Ferrowarden ────────────────────────────────────────────────────
+
+fw_curl() {
+    curl -sS --connect-timeout 5 --max-time 60 \
+        --cacert "$(hostpath "$STACK_DIR/certs/server.crt")" "$@"
+}
+
+# Header files keep the keys out of curl's argument list.
+write_headers() {
+    printf 'X-Admin-Key: %s\n' "$ADMIN_KEY" > "$WORK/h-admin-$TAG"
+    if [ -n "$AGENT_TOKEN" ]; then printf 'X-Agent-Key: %s\n' "$AGENT_TOKEN" > "$WORK/h-agent-$TAG"; fi
+}
+
+admin_curl() { fw_curl -H "@$(hostpath "$WORK/h-admin-$TAG")" "$@"; }
+agent_curl() { fw_curl -H "@$(hostpath "$WORK/h-agent-$TAG")" "$@"; }
+
+# README step 4: an agent key; the token is shown once.
+create_agent_key() {
+    local resp="$WORK/key-resp-$TAG"
+    admin_curl -X POST -H 'Content-Type: application/json' \
+        -d '{"name": "deploy-check", "credentials": ["*"], "methods": ["*"]}' \
+        -o "$(hostpath "$resp")" "https://localhost:$FW_PORT/v1/admin/keys" || fail "creating the agent key failed"
+    AGENT_TOKEN="$(py -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1]))["token"])' "$(hostpath "$resp")")" \
+        || fail "the agent key response held no token"
+    rm -f "$resp"
+    register_secret "$AGENT_TOKEN"
+    write_headers
+    ok "agent key created"
+}
+
+# ── The mock API ──────────────────────────────────────────────────────────────
+
+# tests/mock-api/server.py on the stack's agent-facing network, as "mock-api",
+# serving HTTPS on 7443 with the internal CA's certificate (whose names include
+# mock-api, see .env above).
+start_mock() {
+    local name="${PROJECT}-mock-api"
+    docker rm -f "$name" > /dev/null 2>&1 || true
+    docker run -d --name "$name" --network "${PROJECT}_agent-facing" --network-alias mock-api \
+        -v "${PROJECT}_internal-pki:/pki:ro" \
+        -e MOCK_API_PORT=7777 -e MOCK_API_TLS_PORT=7443 \
+        -e MOCK_API_TLS_CERT=/pki/vaultwarden.crt -e MOCK_API_TLS_KEY=/pki/vaultwarden.key \
+        "$MOCK_IMAGE" > /dev/null
+    local end=$((SECONDS + 60))
+    until docker exec "$name" python3 -c "import urllib.request as u; u.urlopen('http://127.0.0.1:7777/__health__')" > /dev/null 2>&1; do
+        [ "$SECONDS" -lt "$end" ] || fail "the mock API did not start"
+        sleep 2
+    done
+}
+
+mock_last_request() {
+    docker exec "${PROJECT}-mock-api" python3 -c \
+        "import urllib.request as u, sys; sys.stdout.write(u.urlopen('http://127.0.0.1:7777/__requests__/last').read().decode())"
+}
+
+# ── Checks ────────────────────────────────────────────────────────────────────
+
+load_long_running() {
+    local json="$WORK/config-$TAG.json" name
+    dc config --format json > "$json" || fail "docker compose config failed"
+    LONG_RUNNING=()
+    while IFS= read -r name; do
+        [ -n "$name" ] && LONG_RUNNING+=("$name")
+    done < <(py -c 'import json,sys
+c = json.load(open(sys.argv[1]))
+print("\n".join(n for n, s in c["services"].items() if s.get("restart", "no") != "no"))' "$(hostpath "$json")")
+    [ "${#LONG_RUNNING[@]}" -gt 0 ] || fail "no long-running service found in the compose file"
+}
+
+# 1. every long-running service healthy; the one-shot finished with 0.
+check_services() {
+    local svc cid state code
+    for svc in "${LONG_RUNNING[@]}"; do
+        wait_service_healthy "$svc" 240
+    done
+    ok "healthy: ${LONG_RUNNING[*]}"
+    cid="$(dc ps -aq internal-certs | head -n 1)"
+    [ -n "$cid" ] || fail "internal-certs has no container"
+    state="$(docker inspect -f '{{.State.Status}}' "$cid")"
+    code="$(docker inspect -f '{{.State.ExitCode}}' "$cid")"
+    [ "$state" = "exited" ] && [ "$code" = "0" ] || fail "internal-certs is $state with exit code $code"
+    ok "internal-certs exited 0"
+}
+
+# 2. the vault is the native backend and unlocked.
+check_status() {
+    local resp="$WORK/status-$TAG.json" end=$((SECONDS + 90)) result=""
+    until result="$(admin_curl -f -o "$(hostpath "$resp")" "https://localhost:$FW_PORT/v1/admin/status" 2> /dev/null \
+        && py -c 'import json,sys
+s = json.load(open(sys.argv[1]))
+sys.stdout.write("vault_backend=%s locked=%s" % (s.get("vault_backend"), str(s.get("locked")).lower()))' "$(hostpath "$resp")")" \
+        && [ "$result" = "vault_backend=native locked=false" ]; do
+        [ "$SECONDS" -lt "$end" ] || fail "GET /v1/admin/status: expected vault_backend=native locked=false, got '${result:-no answer}'"
+        sleep 3
+    done
+    ok "GET /v1/admin/status: $result"
+}
+
+# 3. the seeded credential is substituted: the mock API received its value.
+check_forward() {
+    local path body="$WORK/forward-body-$TAG.json" resp="$WORK/forward-resp-$TAG.json" code verdict
+    path="/api/deploy-check-$(openssl rand -hex 6)"
+    cat > "$body" <<EOF
+{"request": {"method": "GET", "url": "$CRED_URI$path",
+ "headers": {"Authorization": "Bearer {{vault:$CRED_NAME}}"}}}
+EOF
+    code="$(agent_curl -o "$(hostpath "$resp")" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+        --data-binary "@$(hostpath "$body")" "https://localhost:$FW_PORT/v1/forward")" \
+        || fail "POST /v1/forward failed"
+    [ "$code" = "200" ] || fail "POST /v1/forward answered HTTP $code"
+    if grep -qF -f "$SECRET_VALUES" "$resp"; then
+        fail "the /v1/forward response holds a generated secret value"
+    fi
+    verdict="$(mock_last_request | py -c 'import json, sys
+secret = open(sys.argv[1]).read()
+e = json.load(sys.stdin)
+h = {k.lower(): v for k, v in e.get("headers", {}).items()}
+good = e.get("path", "").startswith(sys.argv[2]) and h.get("authorization") == "Bearer " + secret
+sys.stdout.write("ok" if good else "fail")' "$(hostpath "$WORK/seed-value-$TAG")" "$path")" || verdict="fail"
+    [ "$verdict" = "ok" ] || fail "the mock API did not receive the credential value in the Authorization header"
+    rm -f "$body" "$resp"
+    ok "/v1/forward substituted {{vault:$CRED_NAME}}: the mock API received the value"
+}
+
+# The agent key works: the credential is in its listing.
+check_agent_key() {
+    local resp="$WORK/list-$TAG.json" code
+    code="$(agent_curl -o "$(hostpath "$resp")" -w '%{http_code}' "https://localhost:$FW_PORT/v1/credentials")" \
+        || fail "GET /v1/credentials failed"
+    [ "$code" = "200" ] || fail "GET /v1/credentials with the agent key answered HTTP $code"
+    grep -q "\"$CRED_NAME\"" "$resp" || fail "the agent key's listing does not hold $CRED_NAME"
+    rm -f "$resp"
+    ok "the agent key works and lists $CRED_NAME"
+}
+
+# 4. the environments name secret files, they hold no secret.
+check_environments() {
+    local ids id svc envfile="$WORK/env-$TAG.txt" names
+    ids="$(dc ps -aq)"
+    [ -n "$ids" ] || fail "no containers"
+    for id in $ids; do
+        svc="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$id")"
+        docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" > "$envfile"
+        if grep -qF -f "$SECRET_VALUES" "$envfile"; then
+            fail "the environment of $svc holds a generated secret value"
+        fi
+        # Any variable that names a key, secret, password or token must be a
+        # *_FILE path.
+        names="$(grep -E '^[^=]*(KEY|SECRET|PASSWORD|TOKEN)[^=]*=' "$envfile" | cut -d= -f1 | grep -v -E '_FILE$' || true)"
+        [ -z "$names" ] || fail "$svc has secret-looking variables that are not *_FILE paths: $(echo "$names" | tr '\n' ' ')"
+        if [ "$svc" = "ferrowarden" ]; then
+            # Control: this is the right container, and it names the files.
+            for want in FERROWARDEN_ADMIN_KEY_FILE=/run/secrets/ferrowarden_admin_key \
+                FERROWARDEN_UNLOCK_FILE=/run/secrets/bw_master_password \
+                FERROWARDEN_VAULT_CLIENT_ID_FILE=/run/secrets/bw_client_id \
+                FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret; do
+                grep -qx "$want" "$envfile" || fail "ferrowarden's environment lacks $want"
+            done
+        fi
+    done
+    rm -f "$envfile"
+    ok "no environment holds a secret value; ferrowarden names its secret files (*_FILE)"
+}
+
+# 5. the hardening docker-compose.yml declares is what docker applies.
+check_hardening() {
+    local json="$WORK/config-$TAG.json" pairs=() id svc
+    dc config --format json > "$json" || fail "docker compose config failed"
+    for id in $(dc ps -aq); do
+        svc="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$id")"
+        pairs+=("$svc=$id")
+    done
+    py -c 'import json, subprocess, sys
+cfg = json.load(open(sys.argv[1]))["services"]
+# What the file must keep declaring (the check follows the file, but a file
+# that dropped its hardening must not pass): service -> (read_only, cap_drop).
+floor = {"ferrowarden": (True, ["ALL"]), "internal-certs": (True, ["ALL"])}
+# The user of a container the file leaves to the image (the image says USER 999:999).
+image_user = {"ferrowarden": "999:999"}
+bad = []
+seen = set()
+for pair in sys.argv[2:]:
+    name, cid = pair.split("=", 1)
+    seen.add(name)
+    s = cfg[name]
+    hc_all = json.loads(subprocess.check_output(["docker", "inspect", cid]))[0]
+    hc, conf = hc_all["HostConfig"], hc_all["Config"]
+    want_ro = bool(s.get("read_only", False))
+    want_caps = sorted(c.upper() for c in s.get("cap_drop", []))
+    want_opt = sorted(s.get("security_opt", []))
+    if name in floor and (want_ro, want_caps) != (floor[name][0], floor[name][1]):
+        bad.append("%s: the compose file no longer declares read_only/cap_drop ALL" % name)
+    if name in ("ferrowarden", "internal-certs", "vaultwarden") and "no-new-privileges:true" not in want_opt:
+        bad.append("%s: the compose file no longer declares no-new-privileges" % name)
+    checks = [
+        ("read_only", want_ro, bool(hc.get("ReadonlyRootfs"))),
+        ("cap_drop", want_caps, sorted(c.upper() for c in (hc.get("CapDrop") or []))),
+        ("security_opt", want_opt, sorted(hc.get("SecurityOpt") or [])),
+    ]
+    want_user = s.get("user", image_user.get(name))
+    if want_user is not None:
+        checks.append(("user", str(want_user), conf.get("User") or ""))
+    if "pids_limit" in s:
+        checks.append(("pids_limit", int(s["pids_limit"]), hc.get("PidsLimit")))
+    if "mem_limit" in s:
+        checks.append(("mem_limit", int(s["mem_limit"]), hc.get("Memory")))
+    if "network_mode" in s:
+        checks.append(("network_mode", s["network_mode"], hc.get("NetworkMode")))
+    for key, want, got in checks:
+        if want != got:
+            bad.append("%s: %s is %r, the compose file declares %r" % (name, key, got, want))
+    print("  %s: read_only=%s cap_drop=%s security_opt=%s user=%s" % (
+        name, want_ro, want_caps, want_opt, want_user if want_user is not None else "(image default)"))
+if not {"ferrowarden", "internal-certs", "vaultwarden"} <= seen:
+    bad.append("a service of the stack has no container")
+if bad:
+    sys.stderr.write("\n".join(bad) + "\n")
+    sys.exit(1)' "$(hostpath "$json")" "${pairs[@]}" || fail "the hardening applied differs from docker-compose.yml"
+    ok "read_only, cap_drop, security_opt, user and limits are applied as docker-compose.yml declares"
+}
+
+# The published CA bundle and the web vault's certificate (docs/tls.md).
+fetch_ca_and_cert() { # ca-file cert-file
+    docker cp "$(dc ps -q ferrowarden | head -n 1):/ca-public/ca.crt" "$(hostpath "$1")" > /dev/null \
+        || fail "could not read /ca-public/ca.crt from ferrowarden"
+    docker cp "$(dc ps -q vaultwarden | head -n 1):/pki/vaultwarden.crt" "$(hostpath "$2")" > /dev/null \
+        || fail "could not read /pki/vaultwarden.crt from vaultwarden"
+}
+
+check_vault_certificate() {
+    local ca="$WORK/ca-$TAG.crt" crt="$WORK/vaultwarden-$TAG.crt"
+    fetch_ca_and_cert "$ca" "$crt"
+    openssl verify -CAfile "$(hostpath "$ca")" -purpose sslserver -verify_hostname vaultwarden \
+        "$(hostpath "$crt")" > /dev/null 2>&1 || fail "the vault certificate does not verify against the published ca.crt for vaultwarden"
+    ok "the vault certificate verifies against the published ca.crt"
+}
+
+check_ca_kept() { # file holding the ca.crt from before the upgrade
+    local now="$WORK/ca-after-$TAG.crt" crt="$WORK/vaultwarden-after-$TAG.crt"
+    fetch_ca_and_cert "$now" "$crt"
+    py -c 'import re, sys
+def certs(path):
+    text = open(path).read()
+    return [re.sub(r"\s+", "", b) for b in re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", text, re.S)]
+old, new = certs(sys.argv[1]), certs(sys.argv[2])
+if not old or not all(c in new for c in old):
+    sys.exit(1)' "$(hostpath "$1")" "$(hostpath "$now")" || fail "the published ca.crt no longer holds the CA certificate from before the upgrade"
+    ok "the internal CA was kept: the published ca.crt still holds the old CA certificate"
+}
+
+# ── Stages ────────────────────────────────────────────────────────────────────
+
+start_stage() { # project tag image ports
+    PROJECT="$1" TAG="$2" IMAGE="$3"
+    FW_PORT="${4%%:*}" VW_PORT="${4##*:}"
+    AGENT_TOKEN=""
+    STACK_DIR="$WORK/$TAG"
+    ACTIVE_PROJECTS+=("$PROJECT")
+    # A leftover of an interrupted earlier run (these two names only).
+    down_project "$PROJECT"
+}
+
+finish_stage() {
+    down_project "$PROJECT"
+    ACTIVE_PROJECTS=()
+    say "removed project $PROJECT"
+}
+
+stage_fresh() {
+    local began=$SECONDS
+    say "== fresh deploy of this checkout's docker-compose.yml =="
+    start_stage "$FRESH_PROJECT" fresh "ferrowarden-deploy-check:fresh" "$FRESH_PORTS"
+    copy_working_tree "$STACK_DIR"
+    COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
+    prepare_files
+    write_headers
+    setup_account
+    say "docker compose up -d (builds the image)"
+    dc up -d
+    load_long_running
+    start_mock
+    check_services
+    check_status
+    create_agent_key
+    check_agent_key
+    check_forward
+    check_environments
+    check_hardening
+    check_vault_certificate
+    finish_stage
+    say "fresh deploy: passed in $((SECONDS - began)) s"
+}
+
+stage_upgrade() {
+    local began=$SECONDS
+    say "== upgrade in place from $UPGRADE_FROM_TAG =="
+    start_stage "$UPGRADE_PROJECT" upgrade "ferrowarden-deploy-check:upgrade" "$UPGRADE_PORTS"
+    copy_release_tree "$STACK_DIR"
+    # The previous release as a person runs it: its own compose file. Only the
+    # image tag differs (images.yml).
+    COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")")
+    prepare_files
+    write_headers
+    setup_account
+    say "$UPGRADE_FROM_TAG: docker compose up -d (builds its image)"
+    dc up -d
+    load_long_running
+    check_services
+    check_status
+    create_agent_key
+    check_agent_key
+    local old_ca="$WORK/ca-before-$TAG.crt" old_crt="$WORK/vaultwarden-before-$TAG.crt"
+    fetch_ca_and_cert "$old_ca" "$old_crt"
+    ok "$UPGRADE_FROM_TAG is running; agent key and credential exist"
+
+    say "switching the directory to this checkout's files (volumes, secrets/, certs/ and .env stay)"
+    switch_tree
+    COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
+    # CHANGELOG.md, [Unreleased] > Upgrading: pull the new files, rebuild,
+    # restart: `docker compose up -d --build`.
+    say "docker compose up -d --build (the documented upgrade)"
+    dc up -d --build
+    load_long_running
+    start_mock
+    check_services
+    check_status
+    check_agent_key
+    check_forward
+    check_ca_kept "$old_ca"
+    check_vault_certificate
+    check_environments
+    check_hardening
+    finish_stage
+    say "upgrade: passed in $((SECONDS - began)) s"
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+mode="${1:-all}"
+case "$mode" in
+    all | fresh | upgrade) ;;
+    *) echo "usage: $0 [all|fresh|upgrade]" >&2; exit 2 ;;
+esac
+
+build_helper_images
+if [ "$mode" = "all" ] || [ "$mode" = "fresh" ]; then stage_fresh; fi
+if [ "$mode" = "all" ] || [ "$mode" = "upgrade" ]; then stage_upgrade; fi
+say "all checks passed"

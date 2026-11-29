@@ -78,6 +78,41 @@ Making **Workflow lint** a required status check (beside Unit tests, the Integra
 
 ---
 
+## Deploy check
+
+The integration jobs test the **test** stack (`docker-compose.test.yml`). The **Deploy check** job tests what users run: the shipped `docker-compose.yml`, unmodified, and an in-place upgrade to it. The logic is `scripts/ci-deploy-check.sh`; the job (`deploy-check`, on pull requests and the default branch, with `fetch-depth: 0` so the previous release's tag exists) only runs it. Releases publish binaries, not a container image, so "the previous release" means that tag's tree with its image built from it, as a user builds it.
+
+It runs in copies of the checkout in a temporary directory, under Compose projects of their own (`ferrowarden-deploy-check` and `ferrowarden-deploy-check-upgrade`), on host ports 3110/8453 and 3111/8454, with the images tagged `ferrowarden-deploy-check:fresh` and `:upgrade` (not `ferrowarden:local`). It cannot touch the test stack or a real deployment. Both projects are removed with `down -v` on success and on failure (a trap), and no other project name is ever passed to `down`.
+
+**Preparing**, as README.md and [setup.md](setup.md) say: the TLS certificate (step 0), the four secret files with the `chown 999:999` step on Linux (step 1), Vaultwarden started with signups on, an account and its API key (step 2), then `docker compose up -d` (step 3). The account, the API key and the seeded Login item use the test stack's Node scripts (`docker/bw-register.js`, `bw-apikey.js`, `bw-seed.js`, in the setup image) against that project's Vaultwarden. All secrets are generated per run and never printed.
+
+**Fresh deploy**, from this checkout:
+
+1. every long-running service (`restart` other than `no`, read from `docker compose config`) reports `healthy` through Docker, and `internal-certs` is `exited` with code 0;
+2. `GET /v1/admin/status` says `vault_backend: "native"` and `locked: false`;
+3. a seeded credential (URI `https://mock-api:7443`) is substituted by `POST /v1/forward`: `tests/mock-api/server.py` runs in a container named `mock-api` on the stack's `agent-facing` network, serving HTTPS with the internal CA's certificate, and the script compares what it received with the seeded value in Python, printing only ok or FAIL. The response to the agent must not hold the value either;
+4. no container's environment (`docker inspect`) holds a generated secret value (`grep -F -f`), every variable whose name has KEY, SECRET, PASSWORD or TOKEN is a `*_FILE` path, and `ferrowarden` names the four secret files;
+5. `read_only`, `cap_drop`, `security_opt`, `user`, `pids_limit`, `mem_limit` and `network_mode` of every container equal what `docker compose config --format json` declares. The file does not set a user for `ferrowarden`, so it must run as the image's `999:999`. Because the check follows the file, it also fails if `ferrowarden` or `internal-certs` stop declaring `read_only`, `cap_drop: [ALL]` and `no-new-privileges`, or `vaultwarden` stops declaring `no-new-privileges`.
+
+**Upgrade.** A second copy at the tag in `UPGRADE_FROM_TAG` (default `v0.2.0`): prepared with its own compose file and the same documented steps, built, started, healthy and unlocked, with the credential seeded and an agent key created. Then the tree is replaced with this checkout's files (`secrets/`, `certs/`, `.env` and the volumes stay, as with `git pull`), and the documented upgrade is applied (the [changelog](../CHANGELOG.md)'s **Upgrading** notes: `docker compose up -d --build`). It checks: services healthy, `internal-certs` 0, unlocked and native, the **same agent key** lists the credential and the credential substitutes at the mock, the **internal CA was kept** (the published `ca.crt` still holds the old CA certificate) and the vault certificate verifies against it, and checks 4 and 5 above. A break of a volume or a file's permissions (the API key files' owner, the key store) shows up here as an unhealthy or locked Ferrowarden.
+
+**Bump the upgrade base at each release.** `UPGRADE_FROM_TAG` is at the top of `scripts/ci-deploy-check.sh` (or set `DEPLOY_CHECK_UPGRADE_FROM`): after releasing `vX.Y.Z`, change it to `vX.Y.Z`. If the previous release's own steps change, change the preparation in the script too.
+
+**The two overrides** (`tests/deploy-check/`; everything else is `.env` settings the docs describe: ports, `VAULTWARDEN_CERT_SANS` with `mock-api` added, `FERROWARDEN_ALLOWED_TARGETS=mock-api`): `images.yml` gives `internal-certs` and `ferrowarden` an image tag of the check's own, and `forward-ca.yml` (current release only) sets `FERROWARDEN_FORWARD_CA_FILE` so Ferrowarden trusts the internal CA when it forwards to the mock. The comments in both files say why.
+
+**Running it locally** needs Docker with Compose v2, git, openssl, curl, tar and python3, and the `UPGRADE_FROM_TAG` tag in the repository (`git fetch --tags`). In Git Bash on Windows with Docker Desktop (no `chown` is needed there, as the setup guide says) or on Linux (which uses `sudo` for the `chown 999:999` step):
+
+```sh
+bash scripts/ci-deploy-check.sh            # fresh deploy, then upgrade
+bash scripts/ci-deploy-check.sh fresh      # only one of them (or: upgrade)
+```
+
+It checks the working tree as it is on disk, committed or not. On failure it prints the containers' logs, unless one holds a generated secret value (then it says the logs are withheld). Running it uses about 3 GB of Docker disk for the two images and Vaultwarden.
+
+**Time.** Two image builds dominate (the Rust build, with no layer cache between CI runs, as in the integration jobs): a local run with warm Docker caches takes about 4 minutes for the fresh deploy and 4 for the upgrade. On a CI runner with no cache each image build is a full Rust build, so expect the job to take longer (the first CI run's time is the number to watch; if it passes 20 minutes, add a layer cache).
+
+---
+
 ## Release Workflow
 
 `.github/workflows/release.yml` builds the release binaries. It is separate from the test workflow and never publishes anything.
