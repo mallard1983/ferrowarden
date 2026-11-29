@@ -1182,7 +1182,8 @@ async fn preview_and_patch_require_admin_before_parsing() {
 async fn legacy_key_file_entries_load_deny_all_until_patched() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.json");
-    let legacy_token = "legacy-token-for-tests";
+    let legacy_token_value = crate::test_values::random_secret();
+    let legacy_token = legacy_token_value.as_str();
     let file = json!([
         {"id": "legacy-id", "name": "old", "token_hash": crate::keys::hash_token(legacy_token),
          "created_at": "2024-01-01T00:00:00Z"},
@@ -1380,13 +1381,20 @@ fn build_notify(notify: crate::config::NotifyConfig) -> (Router, Arc<AppState>) 
     (router(state.clone()), state)
 }
 
+/// The webhook sender's bearer token: made once at run time (see
+/// `crate::test_values`), the same for the whole test process.
+fn webhook_token() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SLOT.get_or_init(crate::test_values::random_secret)
+}
+
 fn webhook_config(base: &str) -> crate::config::NotifyConfig {
     crate::config::NotifyConfig {
         webhook_url: format!("{base}/secret-hook-path/abc123"),
         allow_http: true,
         min_interval_secs: 0,
         tokens: crate::config::NotifyTokens {
-            webhook: Some(zeroize::Zeroizing::new("hook-token-ZZZ-9876".into())),
+            webhook: Some(zeroize::Zeroizing::new(webhook_token().into())),
             ..Default::default()
         },
         ..Default::default()
@@ -1453,7 +1461,7 @@ async fn the_test_endpoint_sends_to_the_notifier_and_allows_one_per_ten_seconds(
     assert_eq!(got[0].path, "/secret-hook-path/abc123");
     assert_eq!(
         got[0].headers["authorization"],
-        "Bearer hook-token-ZZZ-9876"
+        format!("Bearer {}", webhook_token())
     );
     let payload: serde_json::Value = serde_json::from_str(&got[0].body).unwrap();
     assert_eq!(payload["title"], "Ferrowarden: test notification");

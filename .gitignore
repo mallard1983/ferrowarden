@@ -14,6 +14,10 @@ unlock.key
 secrets/*
 !secrets/README.md
 
+# The test stack's secrets (docker-compose.test.yml): a directory of their own,
+# never shared with the production secrets/ above. Test values only.
+secrets-test/
+
 # TLS certificates and keys — manage outside version control
 certs/*
 !certs/README.md
@@ -24,3 +28,4 @@ certs/*
 # OS
 .DS_Store
 Thumbs.db
+__pycache__/

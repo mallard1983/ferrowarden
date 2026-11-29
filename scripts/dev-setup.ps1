@@ -10,14 +10,14 @@
 #   2. Starts Vaultwarden with signups enabled
 #   3. Runs vault-setup: registers the Vaultwarden account (and a second one
 #      that owns the restricted organisation) and writes
-#      bw_client_id + bw_client_secret to secrets\
+#      bw_client_id + bw_client_secret to secrets-test\
 #   4. Disables Vaultwarden signups
 #   5. Runs vault-seeder: populates the vault with test credentials
 #   6. Starts the full test stack: mock-api and two Ferrowarden instances (the
 #      native vault backend, docs/native-vault.md): the default one on port
 #      3000, and one with vault.allow_cards = true on port 3002 for the card
 #      tests (docs/approvals.md, "Cards: every use")
-#   7. Creates a test agent key on each, in secrets\
+#   7. Creates a test agent key on each, in secrets-test\
 #   8. Writes .env.test with ready-to-use environment variables
 #
 # Usage:
@@ -29,9 +29,13 @@
 #   TEST_KDF             pbkdf2 (default) or argon2id: the KDF the test accounts
 #                        are registered with (64 MiB, 3 iterations, parallelism 4)
 #
-# To reset and start over:
+# The test stack is a Compose project of its own (`name: ferrowarden-test` in
+# docker-compose.test.yml) with its own secrets directory, secrets-test\. It
+# never touches the production stack's containers, volumes or secrets\.
+#
+# To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
-#   Remove-Item secrets\bw_client_id, secrets\bw_client_secret, secrets\test_agent_key, secrets\test_cards_agent_key -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
 
 $ErrorActionPreference = 'Stop'
@@ -40,12 +44,12 @@ $ErrorActionPreference = 'Stop'
 # started from, and keep .NET's working directory in step with PowerShell's.
 # .NET file APIs ([IO.File], [IO.Path]::GetFullPath) resolve relative paths
 # against the process directory, not PowerShell's location, so without this
-# a run started elsewhere could check one secrets\ folder and write another.
+# a run started elsewhere could check one secrets-test\ folder and write another.
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $repoRoot
 [System.Environment]::CurrentDirectory = $repoRoot
 
-$secretsDir = Join-Path $repoRoot 'secrets'
+$secretsDir = Join-Path $repoRoot 'secrets-test'
 $ferroUrl   = if ($env:FERROWARDEN_URL) { $env:FERROWARDEN_URL } else { 'http://localhost:3000' }
 $uiUrl      = if ($env:FERROWARDEN_UI_URL) { $env:FERROWARDEN_UI_URL } else { 'http://localhost:3001' }
 $metricsUrl = if ($env:FERROWARDEN_METRICS_URL) { $env:FERROWARDEN_METRICS_URL } else { 'http://localhost:9095' }
@@ -53,13 +57,24 @@ $metricsUrl = if ($env:FERROWARDEN_METRICS_URL) { $env:FERROWARDEN_METRICS_URL }
 $cardsUrl        = if ($env:FERROWARDEN_CARDS_URL) { $env:FERROWARDEN_CARDS_URL } else { 'http://localhost:3002' }
 $cardsUiUrl      = if ($env:FERROWARDEN_CARDS_UI_URL) { $env:FERROWARDEN_CARDS_UI_URL } else { 'http://localhost:3003' }
 $cardsMetricsUrl = if ($env:FERROWARDEN_CARDS_METRICS_URL) { $env:FERROWARDEN_CARDS_METRICS_URL } else { 'http://localhost:9096' }
+$mockApiUrl      = if ($env:MOCK_API_URL) { $env:MOCK_API_URL } else { 'http://localhost:7777' }
 
 function Write-Step([string]$msg) { Write-Host ""; Write-Host $msg }
 function Write-Sub([string]$msg)  { Write-Host "  $msg" }
 
-# Wrapper so every docker compose call uses the same compose file
+# Wrapper so every docker compose call uses the same compose file. A native
+# command's failure does not stop the script by itself, even with
+# $ErrorActionPreference = 'Stop', so the exit code is checked here.
 function Invoke-Compose {
     docker compose -f docker-compose.test.yml @args
+    if ($LASTEXITCODE -ne 0) {
+        # Name the operation only: the arguments can carry secrets (the setup
+        # run passes the master password with -e).
+        $verbs = 'up','run','build','down','exec','cp','ps','pull','logs','rm','stop','start','restart'
+        $verb = @($args | Where-Object { $verbs -contains $_ } | Select-Object -First 1)
+        $what = if ($verb) { "docker compose $($verb[0])" } else { 'docker compose' }
+        throw "$what failed (exit code $LASTEXITCODE)"
+    }
 }
 
 # Write a file as UTF-8 without BOM and without a trailing newline.
@@ -90,7 +105,8 @@ Write-Host '=================================================='
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     Write-Error 'docker is not installed or not on PATH'; exit 1
 }
-try { docker compose version | Out-Null } catch {
+docker compose version *> $null
+if ($LASTEXITCODE -ne 0) {
     Write-Error 'docker compose (v2) is required'; exit 1
 }
 
@@ -191,6 +207,9 @@ if (-not (Test-Path $certPath) -or -not (Test-Path $keyPath)) {
             -days 365 -nodes `
             -subj '/CN=ferrowarden-test' `
             -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            throw "openssl failed to generate the TLS certificate (exit code $LASTEXITCODE)"
+        }
         Write-Sub 'Generated: certs/server.crt + certs/server.key (self-signed, 1 year)'
         Write-Sub 'NOTE: Import certs/server.crt into your HTTP client to skip cert errors.'
     } else {
@@ -230,7 +249,7 @@ Invoke-Compose run --rm `
     -e "SETUP_MASTER_PASSWORD=$masterPw" `
     vault-setup
 
-Write-Sub 'API credentials written to secrets\'
+Write-Sub 'API credentials written to secrets-test\'
 
 # Docker Desktop keeps the owner and mode a container gave a bind-mounted file:
 # vault-setup wrote these two as UID 1000 with mode 600, which the ferrowarden
@@ -344,7 +363,7 @@ $envContent = @"
 #   scripts\load-env.ps1; cargo +stable-x86_64-pc-windows-msvc test --test integration -- --test-threads=1
 #
 # Bash / sh (Linux/Mac):
-#   source .env.test && cargo test --test integration -- --test-threads=1
+#   set -a; . ./.env.test; set +a; cargo test --test integration -- --test-threads=1
 
 FERROWARDEN_INTEGRATION=1
 FERROWARDEN_TEST_URL=$ferroUrl
@@ -354,7 +373,7 @@ FERROWARDEN_TEST_AGENT_KEY=$($agentKeyVal.Trim())
 FERROWARDEN_TEST_NOTIFY_TOKEN=$((Get-Content -Raw $notifyTokenFile).Trim())
 FERROWARDEN_TEST_METRICS_URL=$metricsUrl
 FERROWARDEN_TEST_METRICS_TOKEN=$((Get-Content -Raw $metricsTokenFile).Trim())
-MOCK_API_URL=http://localhost:7777
+MOCK_API_URL=$mockApiUrl
 # The second instance (vault.allow_cards = true), its agent key (the admin key
 # and the metrics token are the same) and the seeded card.
 FERROWARDEN_TEST_CARDS_URL=$cardsUrl
@@ -388,7 +407,7 @@ Write-Host ''
 Write-Host 'To stop the stack:'
 Write-Host '  docker compose -f docker-compose.test.yml down'
 Write-Host ''
-Write-Host 'To reset everything:'
+Write-Host 'To reset everything (down -v deletes the test stack volumes):'
 Write-Host '  docker compose -f docker-compose.test.yml down -v'
-Write-Host '  Remove-Item secrets\bw_client_id, secrets\bw_client_secret, secrets\test_agent_key, secrets\test_cards_agent_key -ErrorAction SilentlyContinue'
+Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key -ErrorAction SilentlyContinue'
 Write-Host '  .\scripts\dev-setup.ps1'

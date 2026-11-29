@@ -241,8 +241,9 @@ try:
     hfont=ImageFont.truetype(font_dir+'Inter-Bold.otf',48)
     label_font=ImageFont.truetype(font_dir+'Inter-Medium.otf',24)
     smaller=ImageFont.truetype(font_dir+'Inter-Regular.otf',18)
+    section_font=ImageFont.truetype(font_dir+'Inter-Bold.otf',33)
 except Exception:
-    hfont=ImageFont.load_default();label_font=hfont;smaller=hfont
+    hfont=ImageFont.load_default();label_font=hfont;smaller=hfont;section_font=hfont
 # Cards for light/dark lockup, exported banners and tiles.
 d.text((60,38),'Ferrowarden  /  Approved identity',font=hfont,fill=C['iron'])
 
@@ -260,7 +261,7 @@ card(50,402,1500,260,C['deep_iron'])
 dark=load_rgba(PN/'lockups'/'ferrowarden-lockup-dark-tagline-1260.png',(1350,235))
 canvas.paste(dark,(80,411),dark)
 
-d.text((65,710),'Common applications',font=ImageFont.truetype(font_dir+'Inter-Bold.otf',33),fill=C['iron'])
+d.text((65,710),'Common applications',font=section_font,fill=C['iron'])
 card(50,755,285,345)
 card(365,755,285,345,C['deep_iron'])
 for x,typ in [(75,'tile-light'),(390,'tile-dark')]:

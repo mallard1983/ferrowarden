@@ -19,7 +19,7 @@ fn full_opts() -> Opts {
 
 async fn signed_in(h: &Harness) -> Browser {
     let mut b = Browser::new();
-    let r = b.sign_in(h, PASSWORD).await;
+    let r = b.sign_in(h, password()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     assert_eq!(r.location(), "/ui/");
     b
@@ -423,7 +423,7 @@ async fn sensitive_actions_need_a_recent_sign_in_on_get_and_post() {
             "/ui/login",
             &[
                 ("csrf", &page.csrf()),
-                ("password", PASSWORD),
+                ("password", password()),
                 ("next", new_path),
             ],
         )
@@ -470,7 +470,7 @@ async fn a_tampered_next_never_leaves_the_ui() {
                 "/ui/login",
                 &[
                     ("csrf", &page.csrf()),
-                    ("password", PASSWORD),
+                    ("password", password()),
                     ("next", bad),
                 ],
             )
@@ -501,7 +501,7 @@ async fn next_is_kept_server_side_through_two_factor() {
             "/ui/login",
             &[
                 ("csrf", &page.csrf()),
-                ("password", PASSWORD),
+                ("password", password()),
                 ("next", "/ui/keys/new"),
             ],
         )
@@ -519,13 +519,13 @@ async fn next_is_kept_server_side_through_two_factor() {
                 ("csrf", &csrf),
                 ("provider", "0"),
                 ("action", "verify"),
-                ("code", TOTP),
+                ("code", totp()),
                 ("next", "//evil.com"),
             ],
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    let r = b.second_factor(&h, "0", "verify", totp()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.location(), "/ui/keys/new");
 }

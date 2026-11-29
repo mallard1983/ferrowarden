@@ -44,7 +44,7 @@ For the automated test environment setup, use the PowerShell script instead of t
 .\scripts\dev-setup.ps1
 ```
 
-Both scripts perform identical steps. Use `dev-setup.sh` on Linux/Mac and `dev-setup.ps1` on Windows.
+Both scripts perform identical steps. Use `dev-setup.sh` on Linux/Mac and `dev-setup.ps1` on Windows. The test stack is a Compose project of its own (`ferrowarden-test`) with its own secrets in `secrets-test/`, separate from the production `secrets/` used below; see [the test stack's project and secrets](cicd.md#the-test-stack-its-own-project-and-secrets).
 
 ---
 

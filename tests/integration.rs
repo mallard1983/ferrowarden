@@ -35,7 +35,7 @@
 //! | `FERROWARDEN_TEST_AGENT_KEY` | *(required)* | Pre-created agent key |
 //! | `MOCK_API_URL` | `http://localhost:7777` | Mock API base URL |
 //! | `FERROWARDEN_TEST_METRICS_URL` | *(required)* | Ferrowarden's metrics listener (`http://localhost:9095`) |
-//! | `FERROWARDEN_TEST_METRICS_TOKEN` | *(required)* | Its bearer token (`secrets/metrics_token`) |
+//! | `FERROWARDEN_TEST_METRICS_TOKEN` | *(required)* | Its bearer token (`secrets-test/metrics_token`) |
 
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -433,7 +433,9 @@ async fn test_missing_agent_key_returns_401() {
         .json(&json!({
             "request": {
                 "method": "GET",
-                "url": format!("{}/__health__", env.mock_url_via_ferrowarden()),
+                // The route a successful forward uses: the mock records it, so
+                // an outbound call would show in the capture count.
+                "url": format!("{}/api/check", env.mock_url_via_ferrowarden()),
                 "headers": {}
             }
         }))
@@ -461,7 +463,7 @@ async fn test_invalid_agent_key_returns_401() {
     let resp = env
         .client
         .get(format!("{}/v1/credentials", env.fw_url))
-        .header("X-Agent-Key", "not-a-real-token-aaaaaaaaaaaaaaaa")
+        .header("X-Agent-Key", random_secret("not-a-real-token-"))
         .send()
         .await
         .expect("request failed");
@@ -842,7 +844,8 @@ async fn test_forward_blocks_are_recorded_with_reason_codes() {
 #[tokio::test]
 async fn test_agent_auth_failures_are_recorded() {
     let Some(env) = TestEnv::load() else { return };
-    let bad_key = "presented-but-invalid-agent-key-0123";
+    let bad_key = random_secret("presented-but-invalid-agent-key-");
+    let bad_key = bad_key.as_str();
 
     let missing = env
         .client
@@ -953,7 +956,8 @@ async fn test_unauthenticated_bad_body_gets_401_and_no_parse_detail() {
 #[tokio::test]
 async fn test_admin_auth_failures_are_recorded() {
     let Some(env) = TestEnv::load() else { return };
-    let bad_key = "presented-but-invalid-admin-key-0123456789";
+    let bad_key = random_secret("presented-but-invalid-admin-key-");
+    let bad_key = bad_key.as_str();
 
     let missing = env
         .client
@@ -1272,6 +1276,13 @@ async fn test_echoed_credential_is_scrubbed_from_headers() {
     assert!(
         !text.contains(TEST_API_TOKEN_VALUE),
         "credential leaked via header echo (response not printed: it contains the value)"
+    );
+    // The reflected header is there, and carries the redaction marker: a
+    // dropped header would also pass the check above.
+    let body: Value = serde_json::from_str(&text).expect("the forward response is JSON");
+    assert_eq!(
+        body["headers"]["x-echo-x-arbitrary-name"], "[REDACTED]",
+        "the reflected header was not redacted"
     );
 }
 
@@ -1914,15 +1925,16 @@ async fn test_unknown_field_in_forward_request_is_rejected() {
 #[tokio::test]
 async fn test_type_error_does_not_echo_body_values() {
     let Some(env) = TestEnv::load() else { return };
+    let body_secret = random_secret("body-value-");
     env.reset_mock().await;
     let resp = env
-        .forward_raw(
-            r#"{"request":{"method":"GET","url":5,"body":{"pw":"SECRETVAL"}}}"#.to_string(),
-        )
+        .forward_raw(format!(
+            r#"{{"request":{{"method":"GET","url":5,"body":{{"pw":"{body_secret}"}}}}}}"#
+        ))
         .await;
     assert_eq!(resp.status(), 400);
     let text = resp.text().await.unwrap();
-    assert!(!text.contains("SECRETVAL"), "error echoed a body value");
+    assert!(!text.contains(&body_secret), "error echoed a body value");
 }
 
 #[tokio::test]
@@ -2570,7 +2582,7 @@ async fn test_key_create_event_includes_the_policy() {
 // The UI is a separate listener (`FERROWARDEN_UI__BIND=0.0.0.0:3001` in
 // docker-compose.test.yml, plain HTTP via `insecure_http` because this client
 // is plain HTTP). It signs in with the vault master password, which these
-// tests read from secrets/bw_master_password. The value is never printed, and
+// tests read from secrets-test/bw_master_password. The value is never printed, and
 // no assertion message contains it.
 //
 // Vaultwarden rate-limits logins (10 per minute per IP) and Ferrowarden locks
@@ -2642,9 +2654,9 @@ impl UiResp {
 fn master_password() -> String {
     std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/secrets/bw_master_password"
+        "/secrets-test/bw_master_password"
     ))
-    .expect("secrets/bw_master_password must exist (run scripts/dev-setup first)")
+    .expect("secrets-test/bw_master_password must exist (run scripts/dev-setup first)")
     .trim_end_matches(['\r', '\n'])
     .to_string()
 }
@@ -2826,7 +2838,7 @@ async fn test_ui_sign_in_shows_the_status_page() {
 async fn test_ui_wrong_password_fails_and_is_an_event() {
     let Some(env) = TestEnv::load() else { return };
     let mut b = env.ui_browser();
-    let r = b.sign_in("definitely-not-the-master-password-7e41").await;
+    let r = b.sign_in(&random_password()).await;
     assert_eq!(r.status, 401);
     assert!(r.body.contains("Invalid password or code."));
     assert!(b.cookie("__Host-fw_session").is_none());
@@ -2854,7 +2866,13 @@ async fn test_ui_login_rejects_csrf_and_cross_site_posts() {
     let r = b.post("/ui/login", &[("password", &pw)]).await;
     assert_eq!(r.status, 403, "missing csrf");
     let r = b
-        .post("/ui/login", &[("csrf", "not-the-token"), ("password", &pw)])
+        .post(
+            "/ui/login",
+            &[
+                ("csrf", &random_secret("not-the-csrf-token-")),
+                ("password", &pw),
+            ],
+        )
         .await;
     assert_eq!(r.status, 403, "mismatched csrf");
     let e = env.event_for(&r.request_id(), "request_rejected").await;
@@ -3418,6 +3436,7 @@ async fn test_openapi_agent_responses_match_the_spec() {
         .await;
     assert_eq!(s, 200);
     assert!(detail.as_array().unwrap().iter().all(Value::is_object));
+    let bogus_key = random_secret("not-a-key-");
     for (q, key, expected) in [
         ("?bogus=1", Some(env.agent_key.as_str()), 400),
         (
@@ -3426,7 +3445,7 @@ async fn test_openapi_agent_responses_match_the_spec() {
             400,
         ),
         ("", None, 401),
-        ("", Some("not-a-key"), 401),
+        ("", Some(bogus_key.as_str()), 401),
     ] {
         let r = env.agent_get(&format!("/v1/credentials{q}"), key).await;
         assert_eq!(spec.check("/v1/credentials", "GET", r).await.0, expected);
@@ -3704,7 +3723,11 @@ async fn test_openapi_admin_responses_match_the_spec() {
 
     // Unlock: the stack runs in file mode, so the endpoint answers 404.
     let r = env
-        .admin_call("POST", "/v1/unlock", Some(json!({ "password": "x" })))
+        .admin_call(
+            "POST",
+            "/v1/unlock",
+            Some(json!({ "password": random_secret("not-a-password-") })),
+        )
         .await;
     assert_eq!(spec.check("/v1/unlock", "POST", r).await.0, 404);
     let r = env
@@ -3728,7 +3751,8 @@ async fn test_openapi_admin_responses_match_the_spec() {
         ("POST", "/v1/unlock", "/v1/unlock"),
         ("POST", "/v1/admin/notify/test", "/v1/admin/notify/test"),
     ] {
-        for key in [None, Some("not-the-admin-key")] {
+        let bogus_admin_key = random_secret("not-the-admin-key-");
+        for key in [None, Some(bogus_admin_key.as_str())] {
             let mut req = env.client.request(
                 reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
                 format!("{}{path}", env.fw_url),
@@ -3762,7 +3786,8 @@ async fn test_openapi_endpoint_serves_the_right_view_to_each_key() {
     let local = &spec.doc;
 
     // No key, a bad key: 401, and nothing of the document.
-    for key in [None, Some("not-a-key")] {
+    let bogus_key = random_secret("not-a-key-");
+    for key in [None, Some(bogus_key.as_str())] {
         let r = env.agent_get("/v1/openapi.json", key).await;
         assert_eq!(spec.check("/v1/openapi.json", "GET", r).await.0, 401);
     }
@@ -3866,9 +3891,23 @@ impl TestEnv {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+        // Never the raw capture: its headers carry the notifier token. Only
+        // the count and the allowlisted fields of each payload.
+        let received = self.notifications().await;
+        let summary: Vec<String> = received
+            .iter()
+            .map(|n| {
+                let b = notification_json(n);
+                format!(
+                    "category={} severity={}",
+                    b["category"].as_str().unwrap_or("?"),
+                    b["severity"].as_str().unwrap_or("?")
+                )
+            })
+            .collect();
         panic!(
-            "no notification for {what}; the sink received:\n{:#?}",
-            self.notifications().await
+            "no notification for {what}; the sink received {} ({summary:?})",
+            received.len()
         );
     }
 
@@ -3911,6 +3950,30 @@ async fn fresh_key(env: &TestEnv, label: &str) -> (String, String, String) {
     let (id, token) = env.create_key(&name, json!(["*"]), json!(["*"])).await;
     record_secret_for_gate(&token);
     (name, id, token)
+}
+
+/// A fresh random value for a place that needs a secret-shaped string (a wrong
+/// key, a wrong password, a body value that must not be echoed). Never a
+/// literal in the source; recorded so the secret gate scans the logs for it.
+/// A random password with no fixed part, for a sign-in that must fail: the
+/// master password is never this, and no literal flows into it.
+fn random_password() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating system's random source failed");
+    let value: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    record_secret_for_gate(&value);
+    value
+}
+
+fn random_secret(prefix: &str) -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating system's random source failed");
+    let value = format!(
+        "{prefix}{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    record_secret_for_gate(&value);
+    value
 }
 
 fn unique_suffix() -> String {
@@ -4036,7 +4099,7 @@ async fn test_notify_repeated_bad_agent_keys_make_one_notification_after_the_thr
         let r = env
             .agent_get(
                 "/v1/credentials",
-                Some(&format!("not-a-key-{i}-0123456789")),
+                Some(&random_secret(&format!("not-a-key-{i}-"))),
             )
             .await;
         assert_eq!(r.status(), 401);
@@ -4103,7 +4166,8 @@ async fn test_notify_test_endpoint_reports_ok_and_sends_a_test_notification() {
     assert!(r.headers().contains_key("retry-after"));
     assert_eq!(spec.check("/v1/admin/notify/test", "POST", r).await.0, 429);
 
-    for key in [None, Some("not-the-admin-key")] {
+    let bogus_admin_key = random_secret("not-the-admin-key-");
+    for key in [None, Some(bogus_admin_key.as_str())] {
         let mut req = env
             .client
             .post(format!("{}/v1/admin/notify/test", env.fw_url));
@@ -4180,7 +4244,7 @@ async fn test_notify_hosts_are_denied_to_agents_while_the_mock_api_stays_reachab
 // ── Prometheus metrics (#13) ──────────────────────────────────────────────────
 //
 // The test instance runs the metrics listener (docker-compose.test.yml) on 9095
-// with a bearer token from `secrets/metrics_token`
+// with a bearer token from `secrets-test/metrics_token`
 // (`FERROWARDEN_TEST_METRICS_URL`, `FERROWARDEN_TEST_METRICS_TOKEN`).
 
 /// Where the metrics listener is and the token it wants.
@@ -4358,6 +4422,15 @@ async fn test_metrics_listener_needs_the_bearer_token_and_serves_nothing_else() 
     // Without a token, with the wrong one, with a prefix of the right one.
     let wrong = format!("wrong-metrics-token-{}", unique_suffix());
     record_secret_for_gate(&wrong);
+    // The events already in the buffer (an earlier run's, on a reused stack):
+    // only a newer one counts below.
+    let seen_events: std::collections::HashSet<String> = env
+        .events(1000)
+        .await
+        .into_iter()
+        .filter(|e| e["event"]["action"] == "metrics_auth")
+        .map(|e| e.to_string())
+        .collect();
     let before = m
         .scrape(&env)
         .await
@@ -4444,11 +4517,9 @@ async fn test_metrics_listener_needs_the_bearer_token_and_serves_nothing_else() 
         let r = m.get(&env, Some(&wrong)).await;
         assert_eq!(r.status(), 401);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        found = env
-            .events(1000)
-            .await
-            .into_iter()
-            .find(|e| e["event"]["action"] == "metrics_auth");
+        found = env.events(1000).await.into_iter().find(|e| {
+            e["event"]["action"] == "metrics_auth" && !seen_events.contains(&e.to_string())
+        });
         if found.is_some() {
             break;
         }
@@ -4457,7 +4528,7 @@ async fn test_metrics_listener_needs_the_bearer_token_and_serves_nothing_else() 
             tokio::time::sleep(std::time::Duration::from_secs(61)).await;
         }
     }
-    let event = found.expect("no metrics_auth event in the audit buffer");
+    let event = found.expect("no new metrics_auth event from this run in the audit buffer");
     assert_eq!(event["event"]["outcome"], "failure");
     assert!(
         ["missing_metrics_token", "invalid_metrics_token"]
@@ -4510,7 +4581,7 @@ async fn test_metrics_show_the_traffic_and_the_state() {
     let bad_key = env
         .client
         .get(format!("{}/v1/credentials", env.fw_url))
-        .header("X-Agent-Key", "not-a-key-0123456789")
+        .header("X-Agent-Key", random_secret("not-a-key-"))
         .send()
         .await
         .unwrap();
@@ -4759,14 +4830,42 @@ async fn test_metrics_never_contain_values_urls_hosts_or_tokens() {
 async fn test_zz_metrics_scrape_after_the_suite_holds_no_secrets() {
     let Some(env) = TestEnv::load() else { return };
     let m = metrics_env();
-    let scrape = m.scrape(&env).await;
+    // Its own traffic and session token, so that it also passes when run by
+    // name on a fresh stack: a forward with a credential, and a login whose
+    // token Ferrowarden captures.
+    let (_, id, key) = fresh_key(&env, "final-scan").await;
+    let events_before = m.scrape(&env).await.sum("ferrowarden_events_total", &[]);
+    let base = env.mock_url_via_ferrowarden();
+    let r = env
+        .forward_as(
+            &key,
+            "GET",
+            "/api/check",
+            json!({ "Authorization": "Bearer {{vault:test_api_token}}" }),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let r = env
+        .forward_payload_as(&key, portainer_login(&base, "final_scan"))
+        .await;
+    assert_eq!(r.status(), 200);
+    // Events reach the counter through the metrics consumer's queue, not
+    // the scrape: wait (bounded) until this test's two forwards are counted.
+    let mut scrape = m.scrape(&env).await;
+    for _ in 0..50 {
+        if scrape.sum("ferrowarden_events_total", &[]) >= events_before + 2.0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        scrape = m.scrape(&env).await;
+    }
     assert!(
         scrape.sum("ferrowarden_forward_requests_total", &[]) > 0.0,
-        "the suite made forward requests"
+        "forward requests were made"
     );
     assert!(
-        scrape.sum("ferrowarden_events_total", &[]) > 10.0,
-        "and other events"
+        scrape.sum("ferrowarden_events_total", &[]) >= events_before + 2.0,
+        "this test's events were counted"
     );
     assert_scrape_is_clean(&env, &m, &scrape);
     // Every session token the mock issued during the suite: in neither the
@@ -4775,6 +4874,7 @@ async fn test_zz_metrics_scrape_after_the_suite_holds_no_secrets() {
     assert!(!issued.is_empty(), "the suite logged in to the mock");
     assert_hidden("the final scrape", &scrape.text, &issued);
     assert_hidden("the final audit log", &env.all_events_text().await, &issued);
+    env.revoke_key(&id).await;
 }
 
 // ── Captured sessions ─────────────────────────────────────────────────────────
@@ -5548,13 +5648,15 @@ async fn test_session_metrics() {
     miss["capture"][0]["from"] = json!("json:/missing");
     env.forward_payload_as(&token, miss).await;
 
-    // The event consumer is asynchronous: wait for the counters.
+    // The event consumer is asynchronous and reads one FIFO queue: wait for
+    // the last event published (the `not_found` capture, of the last forward),
+    // and the earlier ones are counted by then.
     let mut after = m.scrape(&env).await;
     for _ in 0..20 {
         if delta(
             &after,
-            "ferrowarden_session_uses_total",
-            &[("outcome", "session_host_not_allowed")],
+            "ferrowarden_session_captures_total",
+            &[("outcome", "not_found")],
         ) >= 1.0
         {
             break;
@@ -6435,7 +6537,11 @@ async fn test_every_offered_placeholder_delivers_the_seeded_value() {
                     }
                 }
                 SeedExpect::Refused(status) => {
-                    if outcome.status != *status || outcome.received.is_some() {
+                    // Nothing reached the target either (a 404 from the
+                    // target itself would not be a refusal by Ferrowarden).
+                    if !env.all_captured_requests().await.is_empty() {
+                        mismatches.push(format!("{}: the request was forwarded", probe.label));
+                    } else if outcome.status != *status || outcome.received.is_some() {
                         mismatches.push(format!(
                             "{}: expected a refusal with HTTP {status}, got HTTP {}",
                             probe.label, outcome.status
@@ -8074,7 +8180,8 @@ async fn test_create_refusals_come_before_any_prompt() {
         assert_eq!(status, 400, "{what}: {b}");
     }
     // No key, a bad key.
-    for key in [None, Some("not-a-key")] {
+    let bogus_key = random_secret("not-a-key-");
+    for key in [None, Some(bogus_key.as_str())] {
         let mut req = env
             .client
             .post(format!("{}/v1/credentials", env.fw_url))
@@ -9439,7 +9546,7 @@ async fn test_rotate_an_operator_can_abort_and_an_agent_key_cannot_use_the_admin
 // (`ferrowarden-cards`, `vault.allow_cards = true`, FERROWARDEN_TEST_CARDS_*)
 // runs the rest: every use of the card needs a human's approval of that exact
 // request, and the target receives exactly the seeded values. The number and
-// the code are generated by scripts/dev-setup.* (`secrets/test_card_*`), are
+// the code are generated by scripts/dev-setup.* (`secrets-test/test_card_*`), are
 // compared in memory and are never printed; the secret gate searches for both.
 
 impl TestEnv {
@@ -9701,7 +9808,7 @@ async fn test_card_use_needs_a_human_every_single_time() {
     let spec = Spec::load();
     let (number, code) = seeded_card();
     env.reset_mock().await;
-    let (name, _id, token) = env.approval_key("card-every-use", json!([])).await;
+    let (name, id, token) = env.approval_key("card-every-use", json!([])).await;
 
     // 1. Held: nothing is sent, and the approval says what it is.
     let held = spawn_card_forward(&token, "/card-pay", json!({"X-Order": "1"}), card_payload());
@@ -9831,6 +9938,9 @@ async fn test_card_use_needs_a_human_every_single_time() {
         ) >= 1.0
     );
     assert!(!scrape.text.contains(&number));
+
+    // The temporary key does not stay on the card-enabled instance.
+    env.revoke_key(&id).await;
 }
 
 /// A target that echoes the request back has the card scrubbed from its
@@ -9843,7 +9953,7 @@ async fn test_a_card_echoed_by_the_target_is_scrubbed() {
     };
     let (number, code) = seeded_card();
     env.reset_mock().await;
-    let (name, _id, token) = env.approval_key("card-echo", json!([])).await;
+    let (name, id, token) = env.approval_key("card-echo", json!([])).await;
     let held = spawn_card_forward(
         &token,
         "/echo-card",
@@ -9878,4 +9988,7 @@ async fn test_a_card_echoed_by_the_target_is_scrubbed() {
     assert_eq!(inner["cvv"], "[REDACTED]");
     assert_eq!(inner["card"], "[REDACTED]");
     assert_eq!(inner["amount"], 5);
+
+    // The temporary key does not stay on the card-enabled instance.
+    env.revoke_key(&id).await;
 }

@@ -43,7 +43,7 @@ const ORG_NAME        = 'ferrowarden-test-restricted-org';
 const COLLECTION_NAME = 'ferrowarden-test-restricted-collection';
 const hiddenFile      = process.env.HIDDEN_FILE || '/seed/hidden.json';
 const CLIENT_HEADERS  = { 'Bitwarden-Client-Name': 'cli', 'Bitwarden-Client-Version': '2024.12.0' };
-const MEMBER_STATUS   = { invited: 0, accepted: 1, confirmed: 2 };
+const MEMBER_STATUS   = { revoked: -1, invited: 0, accepted: 1, confirmed: 2 };
 
 if (!serverUrl || !memberEmail || !password) {
   console.error('Required env vars: BW_SERVER_URL, SETUP_EMAIL, SETUP_MASTER_PASSWORD');
@@ -167,6 +167,10 @@ async function main() {
     member = (await listMembers()).find((m) => emailOf(m) === memberEmail.toLowerCase());
     if (!member) throw new Error('the invited member is not in the member list');
   }
+  if (member.status === MEMBER_STATUS.revoked) {
+    throw new Error('the member is revoked in the restricted organisation: restore it in the admin console '
+      + '(or run scripts/dev-setup.sh with a fresh stack) so the hidden-password fixture is visible again');
+  }
   if (member.status === MEMBER_STATUS.invited) {
     throw new Error('the member is still "invited" (is SMTP configured? the test stack has none)');
   }
@@ -182,7 +186,17 @@ async function main() {
     if (res.status !== 200) throw new Error(`confirming ${memberEmail} failed (${res.status}): ${res.body}`);
     console.log(`  confirmed: ${memberEmail}`);
   } else {
-    console.log(`  skip (member confirmed): ${memberEmail}`);
+    // Confirmed: only skip when the member really sees the fixture's
+    // collection with its passwords hidden.
+    const det = await getAuthed(`/api/organizations/${org.id}/users/${member.id}?includeCollections=true`);
+    if (det.status !== 200) throw new Error(`reading the member failed (${det.status}): ${det.body}`);
+    const dj = JSON.parse(det.body);
+    const access = (dj.collections || dj.Collections || []).find((c) => (c.id || c.Id) === collection.id);
+    if (!access) throw new Error(`the confirmed member ${memberEmail} has no access to the restricted collection`);
+    if ((access.hidePasswords ?? access.HidePasswords) !== true) {
+      throw new Error(`the confirmed member ${memberEmail} can see passwords in the restricted collection`);
+    }
+    console.log(`  skip (member confirmed, passwords hidden): ${memberEmail}`);
   }
 
   console.log('\nDone. The item is in a collection that hides passwords from the test account.');

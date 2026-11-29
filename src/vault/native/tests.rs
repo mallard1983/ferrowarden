@@ -27,11 +27,38 @@ use crate::config::{Config, VaultBackend, VaultConfig, VaultCredentials};
 use crate::ui::crypto::{master_key, Kdf};
 
 const EMAIL: &str = "Admin@Ferrowarden.test";
-const PASSWORD: &str = "correct horse battery";
 const KDF: Kdf = Kdf::Pbkdf2 { iterations: 5000 };
 const CLIENT_ID: &str = "user.11111111-2222-3333-4444-555555555555";
-const CLIENT_SECRET: &str = "api-secret-for-tests";
 const USER_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+// Stand-in secrets: random, made once per test run (no literal in the source,
+// so none reads as a hard-coded credential).
+macro_rules! stand_in {
+    ($name:ident, $make:expr) => {
+        fn $name() -> &'static str {
+            static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SLOT.get_or_init($make).as_str()
+        }
+    };
+}
+stand_in!(password, crate::test_values::random_secret);
+stand_in!(client_secret, crate::test_values::random_secret);
+stand_in!(notes_text, crate::test_values::random_secret);
+stand_in!(field_text, crate::test_values::random_secret);
+stand_in!(generated_value, crate::test_values::random_secret);
+// The stand-in login password of the item `name` is `<marker>-<name>`.
+stand_in!(pass_marker, crate::test_values::random_secret);
+fn item_pass(name: &str) -> String {
+    format!("{}-{name}", pass_marker())
+}
+// A base32 TOTP seed of 16 characters.
+stand_in!(totp_seed, || {
+    const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    crate::test_values::random_bytes::<16>()
+        .iter()
+        .map(|b| char::from(BASE32[usize::from(b & 31)]))
+        .collect()
+});
 
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -56,10 +83,8 @@ fn account() -> Account {
 
 fn account_with(kdf: Kdf) -> Account {
     let vectors: Value = serde_json::from_str(include_str!("testdata/vectors.json")).unwrap();
-    let master = master_key(PASSWORD.as_bytes(), EMAIL, kdf).unwrap();
-    let user_bytes: Vec<u8> = (0..64u8)
-        .map(|i| i.wrapping_mul(3).wrapping_add(17))
-        .collect();
+    let master = master_key(password().as_bytes(), EMAIL, kdf).unwrap();
+    let user_bytes = crate::test_values::random_bytes::<64>();
     let user = SymKey::from_slice(&user_bytes).unwrap();
     let profile_key = encrypt2(&stretch(&master).unwrap(), &user_bytes);
     let der = STANDARD
@@ -82,13 +107,13 @@ fn enc(k: &SymKey, s: &str) -> Value {
 fn login_item(id: &str, k: &SymKey, name: &str, extra: Value) -> Value {
     let mut v = json!({
         "id": id, "type": 1, "reprompt": 0, "name": enc(k, name),
-        "notes": enc(k, "NOTES"),
+        "notes": enc(k, notes_text()),
         "login": {
-            "username": enc(k, "USER"), "password": enc(k, &format!("PASS-{name}")),
-            "totp": enc(k, "JBSWY3DPEHPK3PXP"),
+            "username": enc(k, "USER"), "password": enc(k, &item_pass(name)),
+            "totp": enc(k, totp_seed()),
             "uris": [{"uri": enc(k, "https://a.example"), "match": null}]
         },
-        "fields": [{"name": enc(k, "api"), "value": enc(k, "FV"), "type": 1, "linkedId": null}],
+        "fields": [{"name": enc(k, "api"), "value": enc(k, field_text()), "type": 1, "linkedId": null}],
         "deletedDate": null, "archivedDate": null, "organizationId": null, "key": null
     });
     for (key, val) in extra.as_object().unwrap() {
@@ -98,9 +123,9 @@ fn login_item(id: &str, k: &SymKey, name: &str, extra: Value) -> Value {
 }
 
 fn default_ciphers(a: &Account) -> Vec<Value> {
-    let item_key_bytes = [0x21u8; 64];
+    let item_key_bytes = crate::test_values::random_bytes::<64>();
     let ik = SymKey::from_slice(&item_key_bytes).unwrap();
-    let org_item_key_bytes = [0x22u8; 64];
+    let org_item_key_bytes = crate::test_values::random_bytes::<64>();
     let oik = SymKey::from_slice(&org_item_key_bytes).unwrap();
     vec![
         login_item("c1", &a.user, "plain", json!({})),
@@ -123,8 +148,8 @@ fn default_ciphers(a: &Account) -> Vec<Value> {
             "trashed",
             json!({ "deletedDate": "2026-01-01T00:00:00Z" }),
         ),
-        json!({"id": "c6", "type": 3, "name": enc(&a.user, "card"), "card": {"number": enc(&a.user, "4111")}}),
-        json!({"id": "c7", "type": 2, "name": enc(&a.user, "note"), "notes": enc(&a.user, "BODY"),
+        json!({"id": "c6", "type": 3, "name": enc(&a.user, "card"), "card": {"number": enc(&a.user, &crate::test_values::random_card_number())}}),
+        json!({"id": "c7", "type": 2, "name": enc(&a.user, "note"), "notes": enc(&a.user, notes_text()),
                "secureNote": {"type": 0}, "fields": [], "reprompt": 1}),
     ]
 }
@@ -249,7 +274,7 @@ async fn token(AxState(m): AxState<Shared>, headers: HeaderMap, body: String) ->
     if m.fail {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    if m.last_login.get("client_secret").map(String::as_str) != Some(CLIENT_SECRET) {
+    if m.last_login.get("client_secret").map(String::as_str) != Some(client_secret()) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid_client"})),
@@ -522,7 +547,7 @@ async fn harness_all(
             managed: Default::default(),
             credentials: VaultCredentials {
                 client_id: Some(Zeroizing::new(CLIENT_ID.into())),
-                client_secret: Some(Zeroizing::new(CLIENT_SECRET.into())),
+                client_secret: Some(Zeroizing::new(client_secret().into())),
             },
         },
         refresh_interval_secs: 30,
@@ -576,7 +601,7 @@ fn test_config() -> Config {
 }
 
 fn pw() -> Zeroizing<String> {
-    Zeroizing::new(PASSWORD.to_string())
+    Zeroizing::new(password().to_string())
 }
 
 async fn unlocked() -> Harness {
@@ -621,7 +646,7 @@ async fn unlock_lists_metadata_and_decrypts_values_on_demand() {
         ("orgwithkey", "c4"),
     ] {
         let pass = v.get_value(Builtin::Password, id, name).await.unwrap();
-        assert_eq!(pass.as_str(), format!("PASS-{name}"));
+        assert_eq!(pass.as_str(), item_pass(name));
         assert_eq!(
             v.get_value(Builtin::Username, id, name)
                 .await
@@ -634,9 +659,12 @@ async fn unlock_lists_metadata_and_decrypts_values_on_demand() {
                 .await
                 .unwrap()
                 .as_str(),
-            "NOTES"
+            notes_text()
         );
-        assert_eq!(v.get_field(id, "api", name).await.unwrap().as_str(), "FV");
+        assert_eq!(
+            v.get_field(id, "api", name).await.unwrap().as_str(),
+            field_text()
+        );
         let totp = v.get_value(Builtin::Totp, id, name).await.unwrap();
         assert_eq!(totp.len(), 6);
     }
@@ -673,7 +701,7 @@ async fn wrong_password_fails_and_the_vault_stays_locked() {
     let h = harness().await;
     let err = h
         .vault
-        .unlock(Zeroizing::new("not the password".into()))
+        .unlock(Zeroizing::new(crate::test_values::random_secret()))
         .await
         .unwrap_err();
     assert!(matches!(err, FerroError::UnlockFailed(_)));
@@ -746,7 +774,7 @@ async fn a_changed_revision_syncs_and_rebuilds_the_metadata() {
             .await
             .unwrap()
             .as_str(),
-        "PASS-added"
+        item_pass("added")
     );
 }
 
@@ -789,11 +817,9 @@ async fn a_changed_user_key_locks() {
         let mut m = h.mock.lock().unwrap();
         m.revision += 1;
         // Same key bytes, re-wrapped: what a password change produces.
-        let master = master_key(b"another password", EMAIL, KDF).unwrap();
-        let bytes: Vec<u8> = (0..64u8)
-            .map(|i| i.wrapping_mul(3).wrapping_add(17))
-            .collect();
-        m.profile_key = encrypt2(&stretch(&master).unwrap(), &bytes);
+        let master =
+            master_key(crate::test_values::random_secret().as_bytes(), EMAIL, KDF).unwrap();
+        m.profile_key = encrypt2(&stretch(&master).unwrap(), &h.acct.user.to_bytes()[..]);
     }
     assert!(matches!(h.vault.sync().await, Err(FerroError::VaultLocked)));
     assert_eq!(h.vault.lock_cause(), "vault_key_changed");
@@ -814,7 +840,7 @@ async fn an_unreachable_vaultwarden_keeps_serving_the_copy_in_memory() {
             .await
             .unwrap()
             .as_str(),
-        "PASS-plain"
+        item_pass("plain")
     );
     assert_eq!(h.vault.list_credentials().await.unwrap().map.len(), 5);
 }
@@ -879,14 +905,14 @@ async fn unreadable_items_are_excluded_with_counts_by_reason_and_the_rest_still_
         let mut items = default_ciphers(a);
         // type 0 name: refused, never decrypted
         items.push(json!({"id": "x1", "type": 1, "name": "0.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA==",
-                          "login": {"password": enc(&a.user, "P")}}));
+                          "login": {"password": enc(&a.user, &crate::test_values::random_secret())}}));
         // wrong key
-        let other = SymKey::from_slice(&[0x77u8; 64]).unwrap();
+        let other = SymKey::from_slice(&crate::test_values::random_bytes::<64>()).unwrap();
         items.push(login_item("x2", &other, "wrongkey", json!({})));
         // org without a key
         items.push(login_item("x3", &a.org, "noorg", json!({"organizationId": "ghost-org"})));
         // 32-byte item key
-        items.push(login_item("x4", &a.user, "shortkey", json!({"key": encrypt2(&a.user, &[1u8; 32])})));
+        items.push(login_item("x4", &a.user, "shortkey", json!({"key": encrypt2(&a.user, &crate::test_values::random_bytes::<32>())})));
         // garbage and an unknown future type
         items.push(json!({"id": "x5", "type": 1, "name": "garbage"}));
         items.push(json!({"id": "x6", "type": 1, "name": "7.AAAA"}));
@@ -926,11 +952,11 @@ async fn totp_codes_come_from_the_item_secret() {
                 "t1",
                 &a.user,
                 "sha256",
-                json!({"login": {"totp": enc(&a.user, "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256&digits=8&period=60"),
-                                 "password": enc(&a.user, "p")}}),
+                json!({"login": {"totp": enc(&a.user, &format!("otpauth://totp/x?secret={}&algorithm=SHA256&digits=8&period=60", totp_seed())),
+                                 "password": enc(&a.user, pass_marker())}}),
             ),
-            login_item("t2", &a.user, "steam", json!({"login": {"totp": enc(&a.user, "steam://JBSWY3DPEHPK3PXP"), "password": enc(&a.user, "p")}})),
-            login_item("t3", &a.user, "bad", json!({"login": {"totp": enc(&a.user, "!!!"), "password": enc(&a.user, "p")}})),
+            login_item("t2", &a.user, "steam", json!({"login": {"totp": enc(&a.user, &format!("steam://{}", totp_seed())), "password": enc(&a.user, pass_marker())}})),
+            login_item("t3", &a.user, "bad", json!({"login": {"totp": enc(&a.user, "!!!"), "password": enc(&a.user, pass_marker())}})),
         ]
     })
     .await;
@@ -962,7 +988,12 @@ async fn nothing_secret_shows_in_debug_output() {
     let h = unlocked().await;
     let listing = h.vault.list_credentials().await.unwrap();
     let dbg = format!("{listing:?}");
-    for secret in ["PASS-plain", "JBSWY3DPEHPK3PXP", CLIENT_SECRET, PASSWORD] {
+    for secret in [
+        item_pass("plain").as_str(),
+        totp_seed(),
+        client_secret(),
+        password(),
+    ] {
         assert!(!dbg.contains(secret));
     }
     let guard = h.vault.state.read().await;
@@ -1015,7 +1046,7 @@ async fn refresh_fills_the_credential_map_and_reports_exclusions_in_one_event() 
     assert_eq!(d["excluded_ids"], json!(["c6", "bad1", "bad2"]));
     // Ids and counts only: no item names and no values anywhere in the event.
     let text = syncs[0].to_string();
-    for needle in ["plain", "orgitem", "PASS-", "NOTES"] {
+    for needle in ["plain", "orgitem", pass_marker(), notes_text()] {
         assert!(!text.contains(needle), "{needle}");
     }
     // A refresh with nothing new is quiet.
@@ -1119,7 +1150,7 @@ async fn items_with_a_hidden_password_are_usable_when_allowed() {
         .get_value(Builtin::Password, "v2", "hidden_org")
         .await
         .unwrap();
-    assert_eq!(pass.as_str(), "PASS-hidden_org");
+    assert_eq!(pass.as_str(), item_pass("hidden_org"));
 }
 
 #[tokio::test]
@@ -1139,7 +1170,7 @@ async fn a_hidden_password_is_reported_in_the_sync_event_without_names_or_values
     assert_eq!(d["excluded"], 1);
     assert_eq!(d["excluded_reasons"]["hidden_password"], 1);
     let text = syncs[0].to_string();
-    assert!(!text.contains("hidden_org") && !text.contains("PASS-"));
+    assert!(!text.contains("hidden_org") && !text.contains(pass_marker()));
     assert_eq!(state.sync_stats.excluded(), 1);
 }
 
@@ -1169,13 +1200,13 @@ async fn an_argon2id_account_unlocks_and_decrypts() {
         .get_value(Builtin::Password, "c3", "orgitem")
         .await
         .unwrap();
-    assert_eq!(pass.as_str(), "PASS-orgitem");
+    assert_eq!(pass.as_str(), item_pass("orgitem"));
 
     // A wrong password is a failed MAC, as with PBKDF2.
     h.vault.lock().await;
     assert!(matches!(
         h.vault
-            .unlock(Zeroizing::new("wrong password".to_string()))
+            .unlock(Zeroizing::new(crate::test_values::random_secret()))
             .await,
         Err(FerroError::UnlockFailed(_))
     ));
@@ -1293,7 +1324,7 @@ async fn webvault_vault_with(
             managed: Default::default(),
             credentials: VaultCredentials {
                 client_id: Some(Zeroizing::new(CLIENT_ID.into())),
-                client_secret: Some(Zeroizing::new(CLIENT_SECRET.into())),
+                client_secret: Some(Zeroizing::new(client_secret().into())),
             },
         },
         ..test_config()
@@ -1545,7 +1576,7 @@ async fn the_web_vault_capture_uses_only_supported_formats() {
 fn approval_items(a: &Account) -> Vec<Value> {
     let field = |k: &SymKey, value: Option<&str>| {
         json!([
-            {"name": enc(k, "api"), "value": enc(k, "FV"), "type": 1, "linkedId": null},
+            {"name": enc(k, "api"), "value": enc(k, field_text()), "type": 1, "linkedId": null},
             {"name": enc(k, "ferrowarden_approval"),
              "value": value.map(|v| enc(k, v)), "type": 0, "linkedId": null}
         ])
@@ -1601,7 +1632,7 @@ async fn the_reserved_approval_field_is_not_a_field_to_read() {
             .await
             .unwrap()
             .as_str(),
-        "FV"
+        field_text()
     );
     // Asking for the marker by name (any case, spaced) is "no such field".
     for name in [
@@ -1690,7 +1721,7 @@ fn new_login() -> NewLogin {
         name: "agent_keycloak_admin".into(),
         username: Some("admin".into()),
         uris: vec!["https://keycloak.example.com".into()],
-        password: Zeroizing::new("GENERATED-VALUE-0123456789".to_string()),
+        password: Zeroizing::new(generated_value().to_string()),
         created_by: "homelab-claude".into(),
         approval_required: false,
         collection_id: COLL_MANAGED.into(),
@@ -1896,7 +1927,7 @@ async fn a_create_is_posted_to_the_managed_collection_and_nowhere_else() {
     // organisation key; none of it is readable text.
     let text = body.to_string();
     for plain in [
-        "GENERATED-VALUE-0123456789",
+        generated_value(),
         "keycloak",
         "agent_keycloak_admin",
         "homelab-claude",
@@ -1914,7 +1945,7 @@ async fn a_create_is_posted_to_the_managed_collection_and_nowhere_else() {
             .to_string()
     };
     assert_eq!(open(&c["name"]), "agent_keycloak_admin");
-    assert_eq!(open(&c["login"]["password"]), "GENERATED-VALUE-0123456789");
+    assert_eq!(open(&c["login"]["password"]), generated_value());
     assert_eq!(open(&c["login"]["username"]), "admin");
     assert_eq!(open(&c["fields"][0]["name"]), "ferrowarden_created_by");
     assert_eq!(open(&c["fields"][0]["value"]), "homelab-claude");

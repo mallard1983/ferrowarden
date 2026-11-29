@@ -103,6 +103,17 @@ const expandEnv = (v) =>
 async function seed() {
   const credentials = JSON.parse(fs.readFileSync(credentialsFile, 'utf8'));
 
+  // Ferrowarden refuses ambiguous names: a repeated name would create two
+  // ciphers on a fresh vault. Reject before any vault write.
+  const seenNames = new Set();
+  for (const cred of credentials) {
+    if (seenNames.has(cred.name)) {
+      console.error(`[seed] the manifest repeats the name ${JSON.stringify(cred.name)}`);
+      return 1;
+    }
+    seenNames.add(cred.name);
+  }
+
   // 1. Log in with the account's current KDF settings, read from prelogin.
   //    Never assume an iteration count (current Bitwarden clients raise it
   //    automatically after login) or the KDF itself: the account may be
@@ -249,7 +260,7 @@ async function seed() {
       const cardNumber = cardPart('number');
       const cardCode = cardPart('code');
       if (!existingAll.has(name)) existingAll.set(name, []);
-      existingAll.get(name).push({ id: c.id, uris, orgId: c.organizationId || null, stale: !!c.key && !checksums, cardNumber, cardCode });
+      existingAll.get(name).push({ id: c.id, archived: !!c.archivedDate, uris, orgId: c.organizationId || null, stale: !!c.key && !checksums, cardNumber, cardCode });
     } catch (_) { /* skip undecryptable items */ }
   }
 
@@ -260,10 +271,28 @@ async function seed() {
     const x = uriSig(a), y = uriSig(b);
     return x.length === y.length && x.every((u, i) => u === y[i]);
   };
+  // A name held by an item in ANOTHER scope (the personal vault for an
+  // organisation entry, or the other way round) is a collision a second copy
+  // cannot fix: Ferrowarden lists both and refuses the name as ambiguous.
+  // Stop before any item is written, and leave the other item alone.
+  const scopeOf = (cred) => (cred.org ? (org ? org.id : undefined) : null);
+  const collisions = credentials.filter((cred) =>
+    (existingAll.get(cred.name) || []).some((c) => c.orgId !== scopeOf(cred)));
+  if (collisions.length > 0) {
+    for (const cred of collisions) {
+      console.error(`  ERROR: "${cred.name}" already exists outside its ${cred.org ? 'organisation' : 'personal vault'}; rename or remove that item and run the seed again`);
+    }
+    process.exit(1);
+  }
+
   const existing = new Map();
   let trashed = 0;
+  let trashFailed = 0;
   for (const cred of credentials) {
-    const copies = existingAll.get(cred.name) || [];
+    // Only the copies in this entry's own scope (its organisation, or the
+    // personal vault): copies in another scope are neither kept nor trashed.
+    const scope = scopeOf(cred);
+    const copies = (existingAll.get(cred.name) || []).filter((c) => c.orgId === scope);
     if (copies.length === 0) continue;
     const want = (cred.uris || []).map(wantUri);
     const keep = copies.find((c) => sameUris(c.uris, want) && !c.stale) || copies.find((c) => sameUris(c.uris, want)) || copies[0];
@@ -275,6 +304,7 @@ async function seed() {
         trashed++;
       } else {
         console.error(`  ERROR trashing duplicate ${cred.name} (${res.status}): ${res.body}`);
+        trashFailed++;
       }
     }
   }
@@ -286,6 +316,15 @@ async function seed() {
   let updated = 0;
   let skipped = 0;
   let failed  = 0;
+
+  const archive = async (id, name) => {
+    const arch = await request('PUT', `/api/ciphers/${id}/archive`, null, authHeaders());
+    if (arch.status === 200 || arch.status === 204) {
+      console.log(`  archived: ${name}`);
+    } else {
+      console.error(`  NOTE: this server could not archive ${name} (${arch.status})`);
+    }
+  };
 
   const FIELD_TYPES = { text: 0, hidden: 1, boolean: 2, linked: 3 };
   const LINKED_IDS  = { username: 100, password: 101 };
@@ -309,6 +348,10 @@ async function seed() {
       || current.cardCode !== (cardValues.code || null));
 
     if (current && sameUris(current.uris, uris) && !current.stale && !cardChanged) {
+      // An archived fixture whose archive request failed on an earlier run
+      // (creation succeeded) is archived now; servers that cannot archive keep
+      // the fallback.
+      if (cred.archived && !current.archived) await archive(current.id, name);
       console.log(`  skip (exists): ${name}`);
       skipped++;
       continue;
@@ -391,23 +434,15 @@ async function seed() {
     if (createRes.status === 200 || createRes.status === 201) {
       console.log(`  created: ${name}`);
       created++;
-      if (cred.archived) {
-        const id = JSON.parse(createRes.body).id;
-        const arch = await request('PUT', `/api/ciphers/${id}/archive`, null, authHeaders());
-        if (arch.status === 200 || arch.status === 204) {
-          console.log(`  archived: ${name}`);
-        } else {
-          console.error(`  NOTE: this server could not archive ${name} (${arch.status})`);
-        }
-      }
+      if (cred.archived) await archive(JSON.parse(createRes.body).id, name);
     } else {
       console.error(`  ERROR creating ${name} (${createRes.status}): ${createRes.body}`);
       failed++;
     }
   }
 
-  console.log(`\nDone. Created: ${created}, Updated: ${updated}, Trashed duplicates: ${trashed}, Skipped: ${skipped}, Failed: ${failed}`);
-  return failed > 0 ? 1 : 0;
+  console.log(`\nDone. Created: ${created}, Updated: ${updated}, Trashed duplicates: ${trashed}, Failed duplicate trashes: ${trashFailed}, Skipped: ${skipped}, Failed: ${failed}`);
+  return failed > 0 || trashFailed > 0 ? 1 : 0;
 }
 
 seed()

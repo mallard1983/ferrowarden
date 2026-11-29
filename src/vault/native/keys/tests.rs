@@ -26,17 +26,14 @@ fn stretch_matches_the_independent_vector() {
 
 #[test]
 fn hkdf_expand_matches_rfc_5869_test_case_1() {
-    // RFC 5869 appendix A.1: the PRK and OKM are given there.
-    let prk = unhex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
-    let info = unhex("f0f1f2f3f4f5f6f7f8f9");
+    // RFC 5869 appendix A.1: the PRK, info and OKM are given there (known-answer
+    // vector, kept in testdata/vectors.json).
+    let v = &vectors()["hkdf_rfc5869_case1"];
+    let prk = unhex(v["prk"].as_str().unwrap());
+    let info = unhex(v["info"].as_str().unwrap());
     let mut okm = [0u8; 42];
     hkdf_expand(&prk, &info, &mut okm).unwrap();
-    assert_eq!(
-        okm.to_vec(),
-        unhex(
-            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
-        )
-    );
+    assert_eq!(okm.to_vec(), unhex(v["okm"].as_str().unwrap()));
 }
 
 #[test]
@@ -50,13 +47,13 @@ fn user_key_must_be_exactly_64_bytes() {
             "{len} bytes"
         );
     }
-    let ok = encrypt2(&wrapping, &[9u8; 64]);
+    let ok = encrypt2(&wrapping, &crate::test_values::random_bytes::<64>());
     assert!(unwrap_sym_key(&wrapping, &ok).is_ok());
 }
 
 #[test]
 fn unwrapping_with_the_wrong_key_is_a_mac_failure() {
-    let wrapped = encrypt2(&key(1), &[9u8; 64]);
+    let wrapped = encrypt2(&key(1), &crate::test_values::random_bytes::<64>());
     assert_eq!(
         unwrap_sym_key(&key(2), &wrapped).unwrap_err(),
         EncError::MacFailure
@@ -69,16 +66,17 @@ fn user_key_derivation_round_trip_and_wrong_password() {
     // stretched master key, exactly as a client does it.
     let kdf = Kdf::Pbkdf2 { iterations: 5000 };
     let email = "Admin@Example.test ";
-    let master = master_key(b"correct horse", email, kdf).unwrap();
-    let user_key_bytes = [0x5au8; 64];
+    let password = crate::test_values::random_secret();
+    let master = master_key(password.as_bytes(), email, kdf).unwrap();
+    let user_key_bytes = crate::test_values::random_bytes::<64>();
     let wrapped = encrypt2(&stretch(&master).unwrap(), &user_key_bytes);
 
-    let uk = derive_user_key("correct horse", email, kdf, &wrapped).unwrap();
+    let uk = derive_user_key(&password, email, kdf, &wrapped).unwrap();
     assert_eq!(&uk.enc[..], &user_key_bytes[..32]);
     assert_eq!(&uk.mac[..], &user_key_bytes[32..]);
 
     assert_eq!(
-        derive_user_key("wrong horse", email, kdf, &wrapped).unwrap_err(),
+        derive_user_key(&crate::test_values::random_secret(), email, kdf, &wrapped).unwrap_err(),
         UnlockError::BadPasswordOrKey
     );
     // A tampered wrapped key fails the same way: the MAC does not verify.
@@ -86,13 +84,7 @@ fn user_key_derivation_round_trip_and_wrong_password() {
     let n = tampered.len() - 10;
     tampered[n] = if tampered[n] == b'A' { b'B' } else { b'A' };
     assert_eq!(
-        derive_user_key(
-            "correct horse",
-            email,
-            kdf,
-            &String::from_utf8(tampered).unwrap()
-        )
-        .unwrap_err(),
+        derive_user_key(&password, email, kdf, &String::from_utf8(tampered).unwrap()).unwrap_err(),
         UnlockError::BadPasswordOrKey
     );
 }
@@ -101,7 +93,13 @@ fn user_key_derivation_round_trip_and_wrong_password() {
 fn kdf_bounds_apply_before_any_work() {
     let kdf = Kdf::Pbkdf2 { iterations: 1 };
     assert_eq!(
-        derive_user_key("pw", "a@b.test", kdf, "2.x|y|z").unwrap_err(),
+        derive_user_key(
+            &crate::test_values::random_secret(),
+            "a@b.test",
+            kdf,
+            "2.x|y|z"
+        )
+        .unwrap_err(),
         UnlockError::Kdf(KdfError::OutOfBounds)
     );
 }
@@ -111,7 +109,7 @@ fn a_legacy_type_0_user_key_is_refused_not_decrypted() {
     let kdf = Kdf::Pbkdf2 { iterations: 5000 };
     assert_eq!(
         derive_user_key(
-            "pw",
+            &crate::test_values::random_secret(),
             "a@b.test",
             kdf,
             "0.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA=="
@@ -170,7 +168,7 @@ fn org_key_of_the_wrong_length_is_refused() {
     // A real ciphertext of the 64-byte payload cannot be made 32 bytes
     // here, so check the length rule on the byte path directly.
     assert_eq!(
-        SymKey::from_slice(&[1u8; 32]).unwrap_err(),
+        SymKey::from_slice(&crate::test_values::random_bytes::<32>()).unwrap_err(),
         EncError::KeyLength
     );
     // And the RSA key itself is refused if it is not RSA at all.

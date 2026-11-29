@@ -250,4 +250,7 @@ jobs:
         run: |
           set -euo pipefail
           ls -l dist
-          gh release upload "$TAG" dist/ferrowarden-* dist/SHA256SUMS
+          # --clobber: a retry after a partial upload replaces the files that
+          # already made it. Safe here: the previous step refuses a published
+          # release, so only a draft is ever written to.
+          gh release upload --clobber "$TAG" dist/ferrowarden-* dist/SHA256SUMS

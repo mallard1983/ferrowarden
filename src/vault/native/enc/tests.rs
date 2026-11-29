@@ -166,8 +166,16 @@ fn the_mac_is_verified_before_the_cipher_runs() {
     // A ciphertext whose padding is invalid after decryption: with a
     // correct MAC the failure is BadPadding (the cipher ran) ...
     let k = key(1);
-    let iv = [7u8; 16];
-    let ct = vec![0x42u8; 16];
+    let iv = crate::test_values::random_bytes::<16>();
+    // One block whose plaintext ends in 0x00, which is never valid PKCS#7
+    // padding, encrypted without padding: whatever the random key and IV,
+    // decrypting it fails on the padding, never by chance on anything else.
+    let mut plain = crate::test_values::random_bytes::<16>();
+    plain[15] = 0;
+    let mut ct = plain.to_vec();
+    cbc::Encryptor::<Aes256>::new(&(*k.enc).into(), &iv.into())
+        .encrypt_padded::<cbc::cipher::block_padding::NoPadding>(&mut ct, 16)
+        .unwrap();
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&*k.mac).unwrap();
     mac.update(&iv);
     mac.update(&ct);
@@ -243,7 +251,7 @@ fn keys_must_be_exactly_64_bytes() {
             "{len}"
         );
     }
-    assert!(SymKey::from_slice(&[1u8; 64]).is_ok());
+    assert!(SymKey::from_slice(&crate::test_values::random_bytes::<64>()).is_ok());
 }
 
 #[test]

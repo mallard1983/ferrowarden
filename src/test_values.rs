@@ -13,6 +13,14 @@ pub fn random_secret() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// `N` random bytes, for a key, an IV or a salt that a test needs but whose
+/// value does not matter.
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).expect("the OS random generator failed in a test");
+    bytes
+}
+
 /// `n` random decimal digits, drawn one byte at a time (uniform: a byte is
 /// used only below 250, the largest multiple of 10 that fits).
 pub fn random_digits(n: usize) -> String {

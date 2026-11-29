@@ -44,8 +44,10 @@ unit-tests:
 #
 # KNOWN UNKNOWNS (see docs/cicd.md):
 # - Privileged runner with dind service required
-# - Network access between CI container and Docker Compose services
-#   may need FERROWARDEN_URL set to the container name rather than localhost
+# - Network access between the CI container and the Compose services in the
+#   dind service: reached as http://docker:<port> (see the variables below)
+# - The test stack is its own Compose project (ferrowarden-test) with its
+#   secrets in secrets-test/; -f docker-compose.test.yml selects it
 
 integration-tests:
   stage: test
@@ -55,7 +57,23 @@ integration-tests:
       alias: docker
   <<: *cargo-cache
   variables:
-    FERROWARDEN_URL: "http://localhost:3000"
+    # The Compose stack runs inside the dind service, not in this job
+    # container, so "localhost" here is the job's own loopback. Reach the
+    # stack through the service alias, and publish its ports on all
+    # interfaces of the service container (the compose default is 127.0.0.1;
+    # FERROWARDEN_TEST_PUBLISH is read by docker-compose.test.yml). Only this
+    # throwaway CI job does this.
+    FERROWARDEN_TEST_PUBLISH: "0.0.0.0"
+    FERROWARDEN_URL: "http://docker:3000"
+    FERROWARDEN_UI_URL: "http://docker:3001"
+    FERROWARDEN_METRICS_URL: "http://docker:9095"
+    FERROWARDEN_CARDS_URL: "http://docker:3002"
+    FERROWARDEN_CARDS_UI_URL: "http://docker:3003"
+    FERROWARDEN_CARDS_METRICS_URL: "http://docker:9096"
+    MOCK_API_URL: "http://docker:7777"
+    # scripts/check-no-secrets.sh, if you add it to this pipeline
+    FERROWARDEN_GATE_METRICS_HOST: "docker"
+    FERROWARDEN_GATE_MOCK_URL: "http://docker:7777"
   before_script:
     # Install Docker CLI and compose plugin into the Rust image
     - apt-get update -qq
@@ -77,7 +95,7 @@ integration-tests:
     - chmod +x scripts/dev-setup.sh
     - scripts/dev-setup.sh
     # Load the generated env vars and run integration tests
-    - . .env.test
+    - set -a; . ./.env.test; set +a
     - cargo test --test integration -- --nocapture --test-threads=1
   after_script:
     - docker compose -f docker-compose.test.yml down -v 2>/dev/null || true

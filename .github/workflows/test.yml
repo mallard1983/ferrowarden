@@ -162,7 +162,7 @@ jobs:
       - name: Check the secrets are not in the process environment
         run: |
           set -euo pipefail
-          [ -s secrets/ferrowarden_admin_key ]
+          [ -s secrets-test/ferrowarden_admin_key ]
           service=ferrowarden
           cid="$(docker compose -f docker-compose.test.yml ps -q "$service")"
           pid="$(docker inspect -f '{{.State.Pid}}' "$cid")"
@@ -173,7 +173,7 @@ jobs:
           # the secret files (paths) instead of holding the secrets.
           grep -q '^FERROWARDEN_ADMIN_KEY_FILE=/run/secrets/ferrowarden_admin_key$' "$env_file"
           grep -q '^FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret$' "$env_file"
-          if grep -qF -f secrets/ferrowarden_admin_key "$env_file"; then
+          if grep -qF -f secrets-test/ferrowarden_admin_key "$env_file"; then
             echo "the admin key is in the $service process environment" >&2
             exit 1
           fi
@@ -182,7 +182,7 @@ jobs:
             exit 1
           fi
           for f in bw_client_id bw_client_secret bw_master_password; do
-            if grep -qF -f "secrets/$f" "$env_file"; then
+            if grep -qF -f "secrets-test/$f" "$env_file"; then
               echo "$f is in the $service process environment" >&2
               exit 1
             fi

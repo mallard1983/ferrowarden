@@ -3,6 +3,28 @@ use super::super::enc::test_support::{encrypt2, key};
 use super::*;
 use crate::vault::model::{FieldLookup, APPROVAL_FIELD};
 
+// Stand-in secrets: random, made once per test run (no literal in the source).
+macro_rules! stand_in {
+    ($name:ident, $make:expr) => {
+        fn $name() -> &'static str {
+            static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SLOT.get_or_init($make).as_str()
+        }
+    };
+}
+stand_in!(pass, crate::test_values::random_secret);
+stand_in!(notes, crate::test_values::random_secret);
+stand_in!(hidden_field, crate::test_values::random_secret);
+stand_in!(pending, crate::test_values::random_secret);
+// A base32 TOTP seed of 16 characters.
+stand_in!(totp_seed, || {
+    const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    crate::test_values::random_bytes::<16>()
+        .iter()
+        .map(|b| char::from(BASE32[usize::from(b & 31)]))
+        .collect()
+});
+
 // A synthetic vault: the user key, one organisation key, and items
 // encrypted the way a client does (with and without per-item keys).
 struct Vault {
@@ -36,7 +58,7 @@ fn login(k: &SymKey) -> RawCipher {
         item_type: 1,
         reprompt: 0,
         name: e(k, "grafana"),
-        notes: e(k, "NOTES"),
+        notes: e(k, notes()),
         key: None,
         deleted_date: None,
         archived_date: None,
@@ -45,8 +67,8 @@ fn login(k: &SymKey) -> RawCipher {
         card: None,
         login: Some(RawLogin {
             username: e(k, "USER"),
-            password: e(k, "PASS"),
-            totp: e(k, "JBSWY3DPEHPK3PXP"),
+            password: e(k, pass()),
+            totp: e(k, totp_seed()),
             uris: Some(vec![
                 RawUri {
                     uri: e(k, "https://a.example"),
@@ -69,7 +91,7 @@ fn login(k: &SymKey) -> RawCipher {
         fields: Some(vec![
             RawField {
                 name: e(k, "api"),
-                value: e(k, "V"),
+                value: e(k, hidden_field()),
                 field_type: 1,
                 linked_id: None,
             },
@@ -134,7 +156,7 @@ fn metadata_lists_what_the_item_offers() {
     );
     // No secret in the debug form.
     let dbg = format!("{entry:?}");
-    assert!(!dbg.contains("PASS") && !dbg.contains("JBSW"));
+    assert!(!dbg.contains(pass()) && !dbg.contains(&totp_seed()[..4]));
 }
 
 #[test]
@@ -207,7 +229,7 @@ fn unsupported_kinds_are_not_candidates() {
 fn per_item_key_user_and_organisation_paths() {
     let v = vault();
     // User item with its own key.
-    let item_key_bytes = [0x33u8; 64];
+    let item_key_bytes = crate::test_values::random_bytes::<64>();
     let ik = SymKey::from_slice(&item_key_bytes).unwrap();
     let mut c = login(&ik);
     c.key = Some(encrypt2(&v.user, &item_key_bytes));
@@ -218,17 +240,18 @@ fn per_item_key_user_and_organisation_paths() {
         builtin_value(&v.ring.view(), &c, Builtin::Password, 0, "x")
             .unwrap()
             .as_str(),
-        "PASS"
+        pass()
     );
 
     // Organisation item, with and without its own key.
     let mut o = login(&v.org);
     o.organization_id = Some("org1".into());
     assert!(build_metadata(&v.ring.view(), &o).is_ok());
-    let oik = SymKey::from_slice(&[0x44u8; 64]).unwrap();
+    let oik_bytes = crate::test_values::random_bytes::<64>();
+    let oik = SymKey::from_slice(&oik_bytes).unwrap();
     let mut o2 = login(&oik);
     o2.organization_id = Some("org1".into());
-    o2.key = Some(encrypt2(&v.org, &[0x44u8; 64]));
+    o2.key = Some(encrypt2(&v.org, &oik_bytes));
     assert!(build_metadata(&v.ring.view(), &o2).is_ok());
     assert_eq!(
         builtin_value(&v.ring.view(), &o2, Builtin::Username, 0, "x")
@@ -273,11 +296,14 @@ fn fail_closed_reasons() {
 
     // Per-item key of the wrong length (32 bytes).
     let mut c = login(&v.user);
-    c.key = Some(encrypt2(&v.user, &[1u8; 32]));
+    c.key = Some(encrypt2(&v.user, &crate::test_values::random_bytes::<32>()));
     assert_eq!(reason_of(&c), "bad_key_length");
     // Per-item key under the wrong wrapping key.
     let mut c = login(&v.user);
-    c.key = Some(encrypt2(&key(99), &[1u8; 64]));
+    c.key = Some(encrypt2(
+        &key(99),
+        &crate::test_values::random_bytes::<64>(),
+    ));
     assert_eq!(reason_of(&c), reason::ITEM_KEY);
 
     // A bad URI poisons the item, but a bad non-binding URI does not.
@@ -304,20 +330,20 @@ fn values_are_decrypted_on_demand() {
     let v = vault();
     let c = login(&v.user);
     let val = |w| builtin_value(&v.ring.view(), &c, w, 59, "x").unwrap();
-    assert_eq!(val(Builtin::Password).as_str(), "PASS");
+    assert_eq!(val(Builtin::Password).as_str(), pass());
     assert_eq!(val(Builtin::Username).as_str(), "USER");
-    assert_eq!(val(Builtin::Notes).as_str(), "NOTES");
+    assert_eq!(val(Builtin::Notes).as_str(), notes());
     // TOTP: the code for the secret, not the secret.
     let code = val(Builtin::Totp);
     assert_eq!(code.len(), 6);
     assert!(code.bytes().all(|b| b.is_ascii_digit()));
-    assert_ne!(code.as_str(), "JBSWY3DPEHPK3PXP");
+    assert_ne!(code.as_str(), totp_seed());
 
     assert_eq!(
         field_value(&v.ring.view(), &c, "api", "x")
             .unwrap()
             .as_str(),
-        "V"
+        hidden_field()
     );
     assert_eq!(
         field_value(&v.ring.view(), &c, "lu", "x").unwrap().as_str(),
@@ -325,7 +351,7 @@ fn values_are_decrypted_on_demand() {
     );
     assert_eq!(
         field_value(&v.ring.view(), &c, "lp", "x").unwrap().as_str(),
-        "PASS"
+        pass()
     );
     assert!(matches!(
         field_value(&v.ring.view(), &c, "dup", "x"),
@@ -619,12 +645,12 @@ fn the_entry_carries_the_collections_of_the_item() {
 #[test]
 fn the_pending_value_is_read_through_next_and_only_through_it() {
     let v = vault();
-    let c = with_next_field(&v, &[("ferrowarden_next", "PENDING-VALUE")]);
+    let c = with_next_field(&v, &[("ferrowarden_next", pending())]);
     let value = builtin_value(&v.ring.view(), &c, Builtin::Next, 0, "x").unwrap();
-    assert_eq!(value.as_str(), "PENDING-VALUE");
+    assert_eq!(value.as_str(), pending());
     // The password is still the password.
     let value = builtin_value(&v.ring.view(), &c, Builtin::Password, 0, "x").unwrap();
-    assert_eq!(value.as_str(), "PASS");
+    assert_eq!(value.as_str(), pass());
     // The credential map never lists the field (see the test above), so a
     // `field:ferrowarden_next` placeholder is refused before it gets here.
 }
@@ -717,7 +743,7 @@ fn unknown_type_custom_fields_are_ignored_by_the_listing_and_the_lookup() {
         field_value(&v.ring.view(), &c, "api", "x")
             .unwrap()
             .as_str(),
-        "V"
+        hidden_field()
     );
     // A name only the unknown-type field has is not there at all.
     assert!(matches!(

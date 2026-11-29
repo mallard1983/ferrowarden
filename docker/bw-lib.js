@@ -84,6 +84,12 @@ function masterKey(password, email, kdf) {
   throw new Error(`unsupported KDF type ${kdf.type}`);
 }
 
+// The Bitwarden protocol's login credential, not a password store: the server
+// expects exactly PBKDF2-SHA256(masterKey, password, 1 iteration) and then
+// hashes it again server-side. The expensive, parameterised KDF is the one in
+// masterKey() above, whose parameters come from the account's prelogin
+// response (or from registrationKdf() for a new test account), never a fixed
+// weaker count. Changing the iteration count here would break every login.
 function masterHash(mk, password) {
   return pbkdf2(mk, Buffer.from(password), 1, 32).toString('base64');
 }
@@ -152,6 +158,8 @@ function rsaWrap(publicKey, bytes) {
 
 // ── HTTP ──────────────────────────────────────────────────────────────────────
 
+const REQUEST_TIMEOUT_MS = 60000;
+
 function makeClient(serverUrl) {
   const transport = serverUrl.startsWith('https:') ? https : http;
   function request(method, path, body, headers = {}) {
@@ -168,9 +176,15 @@ function makeClient(serverUrl) {
       const req = transport.request(opts, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
+        // A disconnect after the headers is reported on the response, not the request.
+        res.on('error', reject);
         res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
       });
       req.on('error', reject);
+      // A server that accepts the connection and never answers must not hang a run.
+      req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+        req.destroy(new Error(`request timed out after ${REQUEST_TIMEOUT_MS} ms: ${method} ${url.pathname}`));
+      });
       if (body) req.write(body);
       req.end();
     });
