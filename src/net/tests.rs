@@ -20,6 +20,7 @@ fn cfg(allowed: &str, allow_private: bool) -> Config {
         allow_private_targets: allow_private,
         allowed_targets: allowed.to_string(),
         enforce_credential_hosts: true,
+        allow_http_credentials: false,
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 30,
@@ -332,4 +333,82 @@ fn client_ip_uses_xff_from_trusted_proxy() {
     let ip = client_ip(peer, Some("6.6.6.6, 198.51.100.7, 10.0.0.3"), &trusted);
     assert_eq!(ip, "198.51.100.7".parse::<IpAddr>().unwrap());
     assert_eq!(client_ip(peer, None, &trusted), peer);
+}
+
+#[tokio::test]
+async fn a_trailing_dot_does_not_get_past_the_vault_or_notifier_names() {
+    let mut c = notify_cfg("", true, ["http://gotify.lan:8080", "", ""]);
+    c.vault.url = "http://vaultwarden:8087".to_string();
+    let p = TargetPolicy::from_config(&c);
+    for url in [
+        "http://vaultwarden.:8087/identity",
+        "http://VaultWarden.:9999/",
+    ] {
+        let m = blocked_with(p.check_url(&Url::parse(url).unwrap()).await);
+        assert!(m.contains("vault backend"), "{url}: {m}");
+    }
+    let m = blocked_with(
+        p.check_url(&Url::parse("http://gotify.lan.:9999/").unwrap())
+            .await,
+    );
+    assert!(m.contains("notification endpoint"), "{m}");
+
+    // A configured name with the dot is the same host without it.
+    let mut c = cfg("", true);
+    c.vault.url = "http://vaultwarden.:8087".to_string();
+    let p = TargetPolicy::from_config(&c);
+    let m = blocked_with(
+        p.check_url(&Url::parse("http://vaultwarden/").unwrap())
+            .await,
+    );
+    assert!(m.contains("vault backend"), "{m}");
+    assert_eq!(host_key("[::1]"), "::1");
+    assert_eq!(host_key("Shop.Example."), "shop.example");
+}
+
+#[tokio::test]
+async fn a_protected_name_that_never_resolved_pauses_forwarding() {
+    // `.invalid` never resolves (RFC 2606).
+    for (vault, notifier) in [
+        ("http://vault.invalid:8087", ""),
+        ("http://127.0.0.1:8087", "http://notify.invalid:8080/hook"),
+    ] {
+        let mut c = notify_cfg("", true, ["", "", notifier]);
+        c.vault.url = vault.to_string();
+        let p = Arc::new(TargetPolicy::from_config(&c));
+        // An IP literal needs the deny list to be checked.
+        let m = blocked_with(
+            p.check_url(&Url::parse("http://203.0.113.5/").unwrap())
+                .await,
+        );
+        assert!(m.contains("paused"), "{vault} {notifier}: {m}");
+        // So does every name the resolver is asked for.
+        let err = match p.resolver(80).resolve("localhost".parse().unwrap()).await {
+            Ok(_) => panic!("forwarding must be paused"),
+            Err(e) => e,
+        };
+        let blocked = err.downcast_ref::<BlockedTarget>().expect("BlockedTarget");
+        assert!(blocked.0.contains("paused"), "{blocked}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_lookup_keeps_the_addresses_a_protected_name_last_had() {
+    let mut c = cfg("", true);
+    c.vault.url = "http://vault.invalid:8087".to_string();
+    let p = TargetPolicy::from_config(&c);
+    p.last_resolved.lock().unwrap().insert(
+        ("vault.invalid".to_string(), 8087),
+        vec!["127.0.0.9".parse().unwrap()],
+    );
+    let m = blocked_with(
+        p.check_url(&Url::parse("http://127.0.0.9:8087/").unwrap())
+            .await,
+    );
+    assert!(m.contains("vault backend"), "{m}");
+    // Another port of the same address is not the vault.
+    assert!(p
+        .check_url(&Url::parse("http://127.0.0.9:8088/").unwrap())
+        .await
+        .is_ok());
 }

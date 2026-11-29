@@ -47,6 +47,9 @@ fn build_configured(
         allow_private_targets: false,
         allowed_targets: String::new(),
         enforce_credential_hosts: true,
+        // The test upstream is plain http: allowed here, and refused by
+        // default in the tests that say so.
+        allow_http_credentials: true,
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 5,
@@ -60,7 +63,13 @@ fn build_configured(
         events: Default::default(),
         ui: Default::default(),
         notify: Default::default(),
-        vault: crate::config::VaultConfig::default(),
+        // A vault host that needs no lookup (`vaultwarden` only resolves in
+        // the Docker stack): the deny list refuses to forward while the
+        // vault's name can't be resolved.
+        vault: crate::config::VaultConfig {
+            url: "https://127.0.0.2:9".to_string(),
+            ..Default::default()
+        },
         metrics: Default::default(),
         sessions: Default::default(),
         approval: Default::default(),
@@ -2374,6 +2383,9 @@ async fn a_failed_capture_does_not_fail_the_forward_and_hides_what_was_found() {
     // Found but not stored: hidden anyway, as [REDACTED]. Stored: the marker.
     assert!(!text.contains(&long) && !text.contains(&expired));
     assert!(!text.contains("fine-value-123456"));
+    // `cookie:dup` was ambiguous: neither value was stored, and neither
+    // reaches the agent.
+    assert!(!text.contains("aaaa-1111-aaaa") && !text.contains("bbbb-2222-bbbb"));
     let b = r["body"].as_str().unwrap();
     assert!(b.contains(r#""long":"[REDACTED]""#));
     assert!(b.contains(r#""old":"[REDACTED]""#));
@@ -2733,6 +2745,80 @@ async fn the_policy_preview_checks_session_syntax_but_not_the_store() {
     .await;
     assert_eq!(j["request_check"]["reason"], "sessions_disabled");
     assert_eq!(j["request_check"]["status"], 400);
+}
+
+#[tokio::test]
+async fn a_credential_is_not_sent_over_plain_http_unless_the_operator_allows_it() {
+    let up = upstream(|_, _| http(200, &[], r#"{"ok":true}"#)).await;
+    let base = up.base();
+    for allow in [false, true] {
+        let (app, state) = local_app(|c| c.allow_http_credentials = allow).await;
+        state
+            .credentials
+            .write()
+            .await
+            .insert("nas".into(), vec![CredentialEntry::login("n1", &[&base])]);
+        let crate::vault::ActiveVault::Fake(vault) = &*state.vault else {
+            unreachable!("the test state uses the fake vault")
+        };
+        vault.set_password("n1", &crate::test_values::random_secret());
+        let (_, token) = make_agent(&app, "agent-a").await;
+        let before = up.hits();
+        let (s, r) = fwd(
+            &app,
+            &token,
+            json!({"request": {
+                "method": "GET",
+                "url": format!("{base}/x"),
+                "headers": {"Authorization": "Bearer {{vault:nas}}"}
+            }}),
+        )
+        .await;
+        if allow {
+            assert_eq!(s, StatusCode::OK, "{r}");
+            assert_eq!(up.hits(), before + 1);
+        } else {
+            assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
+            assert!(
+                r["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("allow_http_credentials"),
+                "{r}"
+            );
+            assert_eq!(up.hits(), before, "nothing was sent");
+            assert_eq!(vault.value_reads(), 0, "no value was read");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hop_by_hop_request_headers_are_not_forwarded() {
+    let up = upstream(|_, _| http(200, &[], r#"{"ok":true}"#)).await;
+    let (app, _state) = local_app(|_| {}).await;
+    let (_, token) = make_agent(&app, "agent-a").await;
+    let (s, r) = fwd(
+        &app,
+        &token,
+        json!({"request": {
+            "method": "GET",
+            "url": format!("{}/x", up.base()),
+            "headers": {
+                "Connection": "X-Hop",
+                "X-Hop": "per-connection",
+                "Keep-Alive": "timeout=5",
+                "Proxy-Authorization": "Basic Zm9vOmJhcg==",
+                "X-Kept": "end-to-end"
+            }
+        }}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let seen = up.requests().remove(0).to_ascii_lowercase();
+    assert!(seen.contains("x-kept: end-to-end"), "{seen}");
+    for gone in ["x-hop:", "keep-alive: timeout", "proxy-authorization:"] {
+        assert!(!seen.contains(gone), "{gone} was forwarded");
+    }
 }
 
 mod approvals;

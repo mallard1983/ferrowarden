@@ -1005,3 +1005,34 @@ async fn an_item_that_became_a_card_while_a_forward_waited_is_not_sent() {
     assert_eq!(s.up.hits(), 0, "nothing was sent");
     assert_eq!(fake(&s.state).value_reads(), 0, "no value was read");
 }
+
+#[tokio::test]
+async fn an_approval_does_not_cover_another_card_put_under_the_same_name() {
+    let s = setup(|_| {}).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    // Held, answered pending (wait_secs is 1), then approved.
+    let (_, resp) = fwd(&s.app, &token, s.pay()).await;
+    assert_eq!(resp["code"], "approval_pending");
+    let id = resp["approval_id"].as_str().unwrap().to_string();
+    let (st, _) = s.approve(&id).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Another card now has the name.
+    let base = s.up.base();
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert("Visa".into(), vec![CredentialEntry::card("c9", &[&base])]);
+    let vault = fake(&s.state);
+    vault.set_value("c9", "number", &random_card_number());
+    vault.set_value("c9", "code", &random_card_code());
+
+    // The identical retry is a new question: the approval was for c1.
+    let (st, resp) = fwd(&s.app, &token, s.pay()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approval_pending");
+    assert_ne!(resp["approval_id"].as_str().unwrap(), id);
+    assert_eq!(s.up.hits(), 0, "nothing was sent");
+    assert_eq!(vault.value_reads(), 0, "no value was read");
+}

@@ -1,4 +1,12 @@
 use super::*;
+
+/// Host rules for a test: plain http not allowed.
+fn rules(enforce_hosts: bool) -> HostRules {
+    HostRules {
+        enforce_hosts,
+        allow_http: false,
+    }
+}
 use crate::vault::model::FieldInfo;
 use serde_json::json;
 
@@ -50,7 +58,8 @@ fn substitute_json_escapes_special_characters() {
         &json!({"password": "{{vault:pw}}", "n": 5}),
         &v,
         &SessionValues::new(),
-    );
+    )
+    .unwrap();
     let text = serde_json::to_string(&out).unwrap();
     let reparsed: Value = serde_json::from_str(&text).expect("still valid JSON");
     assert_eq!(reparsed["password"], r#"pa"ss\word"#);
@@ -85,11 +94,22 @@ fn sessions_are_substituted_next_to_vault_values_in_strings_and_json() {
         &json!({"{{session:login}}": "Bearer {{session:login}}"}),
         &v,
         &sessions,
-    );
+    )
+    .unwrap();
     let text = serde_json::to_string(&out).unwrap();
     let reparsed: Value = serde_json::from_str(&text).expect("still valid JSON");
     assert_eq!(reparsed["tok\"en"], "Bearer tok\"en");
     zeroize_json(&mut out);
+
+    // Two names that become the same are refused, without either name.
+    let mut sessions = SessionValues::new();
+    sessions.insert("login".to_string(), Zeroizing::new("token".to_string()));
+    let e =
+        substitute_json(&json!({"{{session:login}}": 1, "token": 2}), &v, &sessions).unwrap_err();
+    assert!(
+        matches!(&e, FerroError::InvalidRequest(m) if !m.contains("token")),
+        "{e}"
+    );
 }
 
 #[test]
@@ -109,10 +129,77 @@ fn host_binding_matches_host_scheme_and_port() {
 }
 
 #[test]
-fn host_binding_without_scheme_matches_any_scheme_and_port() {
+fn host_binding_without_scheme_means_https_on_any_port() {
     let uris = vec!["nas.lan".to_string()];
-    assert!(credential_allows(&uris, &url("http://nas.lan:5000/x")).is_ok());
     assert!(credential_allows(&uris, &url("https://nas.lan/x")).is_ok());
+    assert!(credential_allows(&uris, &url("https://nas.lan:5001/x")).is_ok());
+    // Plain http takes a URI that says http:// on purpose.
+    assert!(credential_allows(&uris, &url("http://nas.lan:5000/x")).is_err());
+    assert!(credential_allows(&uris, &url("http://nas.lan/x")).is_err());
+    let http = vec!["http://nas.lan:5000".to_string()];
+    assert!(credential_allows(&http, &url("http://nas.lan:5000/x")).is_ok());
+}
+
+#[test]
+fn a_port_written_without_a_scheme_restricts_the_port_even_the_default_one() {
+    let uris = vec!["shop.example:443".to_string()];
+    assert!(credential_allows(&uris, &url("https://shop.example/")).is_ok());
+    assert!(credential_allows(&uris, &url("https://shop.example:443/")).is_ok());
+    assert!(credential_allows(&uris, &url("https://shop.example:8443/")).is_err());
+    assert!(credential_allows(&uris, &url("http://shop.example/")).is_err());
+    let uris = vec!["shop.example:8443/pay".to_string()];
+    assert!(credential_allows(&uris, &url("https://shop.example:8443/")).is_ok());
+    assert!(credential_allows(&uris, &url("https://shop.example/")).is_err());
+    let v6 = vec!["[::1]:8443".to_string()];
+    assert!(credential_allows(&v6, &url("https://[::1]:8443/")).is_ok());
+    assert!(credential_allows(&v6, &url("https://[::1]/")).is_err());
+    let v6_any = vec!["[::1]".to_string()];
+    assert!(credential_allows(&v6_any, &url("https://[::1]:9000/")).is_ok());
+    // A trailing dot names the same host.
+    let dotted = vec!["shop.example.".to_string()];
+    assert!(credential_allows(&dotted, &url("https://shop.example/")).is_ok());
+    assert!(credential_allows(&uris, &url("https://shop.example.:8443/")).is_ok());
+}
+
+#[test]
+fn a_credential_goes_over_http_only_when_the_operator_allows_it() {
+    let mut creds = CredentialMap::new();
+    creds.insert(
+        "nas".into(),
+        vec![CredentialEntry::login("n1", &["http://nas.lan:5000"])],
+    );
+    let check = |target: &str, rules: HostRules| {
+        check_credentials(
+            &BTreeSet::from([ph("nas", Selector::Password)]),
+            &creds,
+            &url(target),
+            rules,
+        )
+    };
+    let off = HostRules {
+        enforce_hosts: true,
+        allow_http: false,
+    };
+    // Off (the default): refused, even with host binding off.
+    for rules in [
+        off,
+        HostRules {
+            enforce_hosts: false,
+            ..off
+        },
+    ] {
+        match check("http://nas.lan:5000/login", rules) {
+            Err(FerroError::CredentialHostNotAllowed { reason, .. }) => {
+                assert!(reason.contains("allow_http_credentials"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let on = HostRules {
+        allow_http: true,
+        ..off
+    };
+    assert!(check("http://nas.lan:5000/login", on).is_ok());
 }
 
 #[test]
@@ -311,8 +398,9 @@ fn check_phase_needs_no_vault_and_matches_resolve_errors() {
     rp.reprompt = true;
     creds.insert("guarded".into(), vec![rp]);
     let target = url("https://b.example/");
-    let check =
-        |p: Placeholder| check_credentials(&BTreeSet::from([p]), &creds, &target, true).map(|_| ());
+    let check = |p: Placeholder| {
+        check_credentials(&BTreeSet::from([p]), &creds, &target, rules(true)).map(|_| ())
+    };
 
     assert!(check(ph("ok", Selector::Password)).is_ok());
     assert!(matches!(
@@ -337,7 +425,7 @@ fn check_phase_needs_no_vault_and_matches_resolve_errors() {
             &BTreeSet::from([ph("ok", Selector::Password)]),
             &creds,
             &other,
-            true
+            rules(true)
         ),
         Err(FerroError::CredentialHostNotAllowed { .. })
     ));
@@ -346,7 +434,7 @@ fn check_phase_needs_no_vault_and_matches_resolve_errors() {
         &BTreeSet::from([ph("ok", Selector::Password)]),
         &creds,
         &other,
-        false
+        rules(false)
     )
     .is_ok());
 }
@@ -384,13 +472,14 @@ fn next_has_the_host_binding_and_the_reprompt_rule_of_the_item() {
     e.has_next = true;
     let creds: CredentialMap = [("svc".to_string(), vec![e.clone()])].into();
     let set: BTreeSet<Placeholder> = [ph("svc", Selector::Next)].into();
-    assert!(check_credentials(&set, &creds, &url("https://a.example/x"), true).is_ok());
-    let err = check_credentials(&set, &creds, &url("https://evil.example/x"), true).unwrap_err();
+    assert!(check_credentials(&set, &creds, &url("https://a.example/x"), rules(true)).is_ok());
+    let err =
+        check_credentials(&set, &creds, &url("https://evil.example/x"), rules(true)).unwrap_err();
     assert!(matches!(err, FerroError::CredentialHostNotAllowed { .. }));
     e.reprompt = true;
     let creds: CredentialMap = [("svc".to_string(), vec![e])].into();
     assert!(matches!(
-        check_credentials(&set, &creds, &url("https://a.example/x"), true),
+        check_credentials(&set, &creds, &url("https://a.example/x"), rules(true)),
         Err(FerroError::RepromptRequired(_))
     ));
 }
@@ -402,7 +491,7 @@ fn an_item_that_needs_approval_needs_it_for_next_too() {
     e.approval_required = true;
     let creds: CredentialMap = [("svc".to_string(), vec![e])].into();
     let set: BTreeSet<Placeholder> = [ph("svc", Selector::Next)].into();
-    let plan = check_credentials(&set, &creds, &url("https://a.example/x"), true).unwrap();
+    let plan = check_credentials(&set, &creds, &url("https://a.example/x"), rules(true)).unwrap();
     assert_eq!(plan.approval_fields().get("svc"), Some(&true));
 }
 
@@ -525,15 +614,27 @@ fn a_card_is_host_bound_like_a_note() {
         CredentialEntry::card("c1", &["https://shop.example"]),
     );
     let used = card_placeholders(&[Selector::Card(crate::vault::model::CardValue::Number)]);
-    assert!(check_credentials(&used, &creds, &url("https://shop.example/pay"), true).is_ok());
+    assert!(
+        check_credentials(&used, &creds, &url("https://shop.example/pay"), rules(true)).is_ok()
+    );
     assert!(matches!(
-        check_credentials(&used, &creds, &url("https://other.example/pay"), true),
+        check_credentials(
+            &used,
+            &creds,
+            &url("https://other.example/pay"),
+            rules(true)
+        ),
         Err(FerroError::CredentialHostNotAllowed { .. })
     ));
     // A card with no URIs (it cannot get here from the vault) goes nowhere.
     let unbound = card_credentials("Visa", CredentialEntry::card("c1", &[]));
     assert!(matches!(
-        check_credentials(&used, &unbound, &url("https://shop.example/pay"), true),
+        check_credentials(
+            &used,
+            &unbound,
+            &url("https://shop.example/pay"),
+            rules(true)
+        ),
         Err(FerroError::CredentialHostNotAllowed { .. })
     ));
 }
@@ -554,7 +655,8 @@ fn the_plan_names_the_card_items_the_values_used_and_the_other_items() {
         Selector::Card(CardValue::Code),
     ]);
     used.insert(ph("plain", Selector::Password));
-    let plan = check_credentials(&used, &creds, &url("https://shop.example/pay"), true).unwrap();
+    let plan =
+        check_credentials(&used, &creds, &url("https://shop.example/pay"), rules(true)).unwrap();
     let uses = plan.card_uses();
     assert_eq!(uses.len(), 1);
     assert_eq!(
@@ -568,7 +670,8 @@ fn the_plan_names_the_card_items_the_values_used_and_the_other_items() {
 
     // No card: nothing.
     let only: BTreeSet<_> = [ph("plain", Selector::Password)].into();
-    let plan = check_credentials(&only, &creds, &url("https://shop.example/pay"), true).unwrap();
+    let plan =
+        check_credentials(&only, &creds, &url("https://shop.example/pay"), rules(true)).unwrap();
     assert!(plan.card_uses().is_empty());
 }
 
@@ -625,7 +728,7 @@ fn a_card_is_only_sent_over_https_whatever_its_binding_says() {
             &BTreeSet::from([ph(item, selector)]),
             &creds,
             &url(target),
-            enforce,
+            rules(enforce),
         )
     };
     for enforce in [true, false] {
@@ -639,6 +742,8 @@ fn a_card_is_only_sent_over_https_whatever_its_binding_says() {
             assert!(check("Visa", selector, "https://shop.example/pay", enforce).is_ok());
         }
     }
-    // Other items keep their binding's rules.
-    assert!(check("login", Selector::Notes, "http://shop.example/", true).is_ok());
+    // Other items keep their binding's rules: a URI without a scheme means
+    // https.
+    assert!(check("login", Selector::Notes, "https://shop.example/", true).is_ok());
+    assert!(check("login", Selector::Notes, "http://shop.example/", true).is_err());
 }

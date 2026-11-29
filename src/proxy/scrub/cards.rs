@@ -10,6 +10,8 @@
 //! * a JSON member named like a security code (`cvv`, `cvc`, `cvv2`, `cvc2`,
 //!   `security_code`, `card_code`), and `code` **only** inside an object that
 //!   also has a card-number-like member;
+//! * a JSON member named like an expiry (`exp_month`, `exp_year`, `expiry`,
+//!   `expiration_date` and the like);
 //! * a form-style `cvv=123`, and a quoted `"cvv": "123"` or `"cvv": 123` inside
 //!   a text or inside a string (a target that echoes the request body as one);
 //! * any 13 to 19 digit sequence that passes the Luhn check and starts like
@@ -43,6 +45,23 @@ const CODE_MEMBERS: [&str; 7] = [
     "securitycode",
     "cardcode",
     "cardsecuritycode",
+];
+
+/// JSON member names that hold a card's expiry, compared the same way: the
+/// month and year are too short to scrub by value, like the code.
+const EXPIRY_MEMBERS: [&str; 12] = [
+    "expmonth",
+    "expyear",
+    "expirymonth",
+    "expiryyear",
+    "expirationmonth",
+    "expirationyear",
+    "expiry",
+    "expiration",
+    "expdate",
+    "expirydate",
+    "expirationdate",
+    "exp",
 ];
 
 /// JSON member names that hold a card number, compared the same way.
@@ -353,8 +372,15 @@ fn scrub_value(value: &mut Value) -> bool {
             None => false,
         },
         Value::Number(n) => {
-            let digits = n.to_string();
-            if n.is_f64() || !looks_like_card_number(digits.as_bytes()) {
+            // The digits before any fraction or exponent: a card number
+            // written as `4111111111111111.0` is still one.
+            let text = n.to_string();
+            let digits: String = text
+                .trim_start_matches('-')
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if !looks_like_card_number(digits.as_bytes()) {
                 return false;
             }
             *value = Value::String(REDACTED.to_string());
@@ -367,7 +393,9 @@ fn scrub_value(value: &mut Value) -> bool {
             let names: Vec<String> = map.keys().cloned().collect();
             for name in names {
                 let key = normalized(&name);
-                let is_code = CODE_MEMBERS.contains(&key.as_str()) || (card && key == "code");
+                let is_code = CODE_MEMBERS.contains(&key.as_str())
+                    || EXPIRY_MEMBERS.contains(&key.as_str())
+                    || (card && key == "code");
                 if let Some(v) = map.get_mut(&name) {
                     if is_code {
                         if *v != Value::String(REDACTED.to_string()) {
@@ -381,7 +409,16 @@ fn scrub_value(value: &mut Value) -> bool {
                 // A key that holds a card number.
                 if let Some(scrubbed) = scrub_text_changed(&name) {
                     if let Some(v) = map.remove(&name) {
-                        map.insert(scrubbed, v);
+                        // Never over another member with that name.
+                        let free = if map.contains_key(&scrubbed) {
+                            (2..)
+                                .map(|n| format!("{scrubbed} ({n})"))
+                                .find(|c| !map.contains_key(c))
+                                .unwrap_or(scrubbed)
+                        } else {
+                            scrubbed
+                        };
+                        map.insert(free, v);
                         changed = true;
                     }
                 }
@@ -407,10 +444,13 @@ pub fn scrub_body(body: &str) -> String {
         let out = if changed {
             serde_json::to_string(&json).unwrap_or_else(|_| scrub_text(body))
         } else {
-            // Nothing found in the structure: the text pass still looks for
-            // numbers split by escapes or written in odd places.
-            scrub_text(body)
+            body.to_string()
         };
+        // The text pass still looks at what will be returned, for numbers
+        // split by escapes or written in odd places (an earlier duplicate
+        // member, which the parsed value has dropped). It changes nothing
+        // the structural pass already removed.
+        let out = scrub_text(&out);
         crate::proxy::substitute::zeroize_json(&mut json);
         return out;
     }

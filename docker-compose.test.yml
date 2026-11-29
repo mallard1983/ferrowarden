@@ -133,6 +133,9 @@ services:
       # network on the same host - there is no network hop to protect.
       # Production deployments must use tls_enabled = true.
       FERROWARDEN_TLS_ENABLED: "false"
+      # The mock API is plain http, and the seeded items name it with an
+      # explicit http:// URI. Credentials over http are off by default.
+      FERROWARDEN_ALLOW_HTTP_CREDENTIALS: "true"
       # mock-api lives on a private Docker network; allow it explicitly.
       # notify-sink is the same container under its notifier alias. It is listed
       # on purpose: the notifier host is refused to agents by its own deny list,
@@ -244,6 +247,9 @@ services:
       FERROWARDEN_ADMIN_KEY_FILE: "/run/secrets/ferrowarden_admin_key"
       FERROWARDEN_KEYS_FILE: "/data/agent_keys.json"
       FERROWARDEN_TLS_ENABLED: "false"
+      # The mock API is plain http, and the seeded items name it with an
+      # explicit http:// URI. Credentials over http are off by default.
+      FERROWARDEN_ALLOW_HTTP_CREDENTIALS: "true"
       FERROWARDEN_ALLOWED_TARGETS: "mock-api,mock-alt"
       FERROWARDEN_REFRESH_INTERVAL_SECS: "30"
       FERROWARDEN_AGENT_RATE_LIMIT_BURST: "1000"

@@ -595,7 +595,16 @@ pub struct NewLogin {
     pub created_by: String,
     /// Add a `ferrowarden_approval = required` field.
     pub approval_required: bool,
+    /// The id of the managed collection the human approved the create in.
+    /// The write goes there or nowhere: a collection that the configured
+    /// name resolves to now but was not the approved one is refused.
+    pub collection_id: String,
 }
+
+/// The answer when the managed collection is no longer the one a create was
+/// approved for.
+pub const COLLECTION_CHANGED: &str =
+    "the managed collection changed while the request waited for approval: send it again";
 
 impl std::fmt::Debug for NewLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

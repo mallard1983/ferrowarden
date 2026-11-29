@@ -37,9 +37,12 @@ pub type ResolvedValues = BTreeMap<Placeholder, Resolved>;
 
 /// Check whether a credential bound to `uris` may be sent to `target`.
 ///
-/// A URI matches when its host equals the target host (case-insensitive) and,
-/// if the URI states them explicitly, the scheme and port also match. URIs
-/// without a scheme (e.g. `api.example.com`) match either http or https.
+/// A URI matches when its host equals the target host (case-insensitive, one
+/// trailing dot ignored), its scheme matches, and its port matches when the
+/// URI writes one (or states a scheme, which implies the scheme's default
+/// port). A URI without a scheme (`api.example.com`) stands for `https`: it
+/// never matches an `http` target, so sending a credential over `http` takes
+/// a URI that says `http://` on purpose.
 pub fn credential_allows(uris: &[String], target: &Url) -> Result<(), String> {
     if uris.is_empty() {
         return Err(
@@ -63,18 +66,29 @@ pub fn credential_allows(uris: &[String], target: &Url) -> Result<(), String> {
         if normalize_host(host) != target_host {
             continue;
         }
-        if explicit_scheme && uri.scheme() != target.scheme() {
+        // Without a scheme the URI was parsed as `https://...`.
+        if uri.scheme() != target.scheme() {
             continue;
         }
-        if uri.port().is_some() || explicit_scheme {
-            // An explicit port, or the scheme's default port when the scheme is explicit.
-            if uri.port_or_known_default() != target_port {
-                continue;
-            }
+        // `Url` drops a port equal to the scheme's default, so whether the
+        // URI wrote one is read from its text: `shop.example:443` restricts
+        // the port as much as `shop.example:8443` does.
+        if (explicit_scheme || writes_port(raw)) && uri.port_or_known_default() != target_port {
+            continue;
         }
         return Ok(());
     }
     Err("the target does not match any URI on the vault item".to_string())
+}
+
+/// Does a URI without a scheme write a port (`host:port`, `[v6]:port`)?
+fn writes_port(raw: &str) -> bool {
+    let authority = raw.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    match host_port.rfind(']') {
+        Some(end) => host_port[end + 1..].starts_with(':'),
+        None => host_port.contains(':'),
+    }
 }
 
 fn normalize_host(h: &str) -> String {
@@ -82,6 +96,25 @@ fn normalize_host(h: &str) -> String {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase()
+}
+
+/// How a credential's target is checked against its vault item.
+#[derive(Debug, Clone, Copy)]
+pub struct HostRules {
+    /// `enforce_credential_hosts`: the target must match one of the item's
+    /// URIs.
+    pub enforce_hosts: bool,
+    /// `allow_http_credentials`: a credential may be sent over `http`.
+    pub allow_http: bool,
+}
+
+impl HostRules {
+    pub fn of(config: &crate::config::Config) -> Self {
+        Self {
+            enforce_hosts: config.enforce_credential_hosts,
+            allow_http: config.allow_http_credentials,
+        }
+    }
 }
 
 /// What to fetch for a validated placeholder.
@@ -208,6 +241,16 @@ impl CredentialPlan {
         out
     }
 
+    /// The vault item id behind each name the request uses. A card approval
+    /// is bound to these, so an item replaced under the same name is not the
+    /// one a human approved.
+    pub fn item_ids(&self) -> BTreeMap<String, String> {
+        self.items
+            .iter()
+            .map(|i| (i.placeholder.item.clone(), i.id.clone()))
+            .collect()
+    }
+
     /// The names of the items the request uses that are not cards.
     pub fn other_items(&self) -> BTreeSet<String> {
         self.items
@@ -254,8 +297,9 @@ pub fn check_credentials(
     placeholders: &BTreeSet<Placeholder>,
     credentials: &CredentialMap,
     target: &Url,
-    enforce_hosts: bool,
+    rules: HostRules,
 ) -> FerroResult<CredentialPlan> {
+    let enforce_hosts = rules.enforce_hosts;
     let mut items = Vec::with_capacity(placeholders.len());
     for p in placeholders {
         let entries = credentials
@@ -279,6 +323,17 @@ pub fn check_credentials(
                 name: p.label(),
                 host: target.host_str().unwrap_or_default().to_string(),
                 reason: "a payment card is only sent over https".to_string(),
+            });
+        }
+        // Any other credential crosses the network in clear text only when
+        // the operator allowed it at startup, and (with host binding on)
+        // only to a URI that says `http://`.
+        if target.scheme() != "https" && !rules.allow_http {
+            return Err(FerroError::CredentialHostNotAllowed {
+                name: p.label(),
+                host: target.host_str().unwrap_or_default().to_string(),
+                reason: "credentials are only sent over https (allow_http_credentials is off)"
+                    .to_string(),
             });
         }
         if enforce_hosts {
@@ -335,7 +390,11 @@ pub async fn resolve_credentials<V: Vault + ?Sized>(
     enforce_hosts: bool,
     vault: &V,
 ) -> FerroResult<ResolvedValues> {
-    let plan = check_credentials(placeholders, credentials, target, enforce_hosts)?;
+    let rules = HostRules {
+        enforce_hosts,
+        allow_http: false,
+    };
+    let plan = check_credentials(placeholders, credentials, target, rules)?;
     fetch_credentials(&plan, vault).await
 }
 
@@ -373,27 +432,45 @@ pub fn substitute_str(
 /// text, means credential values containing `"` or `\` are escaped correctly
 /// and cannot alter the JSON structure. The caller must pass the result to
 /// [`zeroize_json`] once it is no longer needed.
-pub fn substitute_json(value: &Value, values: &ResolvedValues, sessions: &SessionValues) -> Value {
-    match value {
+pub fn substitute_json(
+    value: &Value,
+    values: &ResolvedValues,
+    sessions: &SessionValues,
+) -> FerroResult<Value> {
+    Ok(match value {
         Value::String(s) => Value::String(substitute_str(s, values, sessions).to_string()),
         Value::Array(items) => Value::Array(
             items
                 .iter()
                 .map(|v| substitute_json(v, values, sessions))
-                .collect(),
+                .collect::<FerroResult<_>>()?,
         ),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    (
-                        substitute_str(k, values, sessions).to_string(),
-                        substitute_json(v, values, sessions),
-                    )
-                })
-                .collect(),
-        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let name = substitute_str(k, values, sessions).to_string();
+                let v = substitute_json(v, values, sessions)?;
+                // Two members whose names become the same: one would be lost
+                // without a word. The name is not repeated in the error, since
+                // it may now hold a credential.
+                if out.contains_key(&name) {
+                    let mut built = Value::Object(out);
+                    zeroize_json(&mut built);
+                    let mut name = name;
+                    name.zeroize();
+                    let mut v = v;
+                    zeroize_json(&mut v);
+                    return Err(FerroError::InvalidRequest(
+                        "two JSON member names in the body are the same after substitution"
+                            .to_string(),
+                    ));
+                }
+                out.insert(name, v);
+            }
+            Value::Object(out)
+        }
         other => other.clone(),
-    }
+    })
 }
 
 /// Wipe every string in a JSON value (keys and values).

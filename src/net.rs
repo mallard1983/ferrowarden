@@ -165,6 +165,11 @@ impl StdError for BlockedTarget {}
 /// the vault message does.
 const NOTIFIER_BLOCKED: &str = "Target is a notification endpoint, which agents may not call";
 
+/// Shown when the vault's or a notifier's host name can't be resolved and
+/// never has been: without its addresses the deny list can't keep agents
+/// from reaching it by another name, so nothing is forwarded until it can.
+const PROTECTED_UNRESOLVED: &str = "Forwarding is paused: the vault or notifier host name could not be resolved, so it could not be kept out of reach";
+
 /// The addresses the denied endpoints currently resolve to.
 #[derive(Default)]
 struct DeniedAddrs {
@@ -184,6 +189,18 @@ pub struct TargetPolicy {
     /// Host (lower-cased) and port of every notifier URL — never a valid
     /// target either.
     notifiers: Vec<(String, u16)>,
+    /// The addresses each protected name (the vault's and the notifiers')
+    /// last resolved to. Used when a lookup fails, so a DNS failure never
+    /// opens the deny list.
+    last_resolved: std::sync::Mutex<std::collections::HashMap<(String, u16), Vec<IpAddr>>>,
+}
+
+/// The form every host name is compared in: no IPv6 brackets, no trailing
+/// root dot (`vault.example.com.` names the same host as
+/// `vault.example.com`), lower case.
+pub fn host_key(host: &str) -> String {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase()
 }
 
 impl TargetPolicy {
@@ -193,7 +210,7 @@ impl TargetPolicy {
         for entry in split_list(&cfg.allowed_targets) {
             match Cidr::parse(&entry) {
                 Some(c) => allowed_cidrs.push(c),
-                None => allowed_hosts.push(entry.to_ascii_lowercase()),
+                None => allowed_hosts.push(host_key(&entry)),
             }
         }
         // The vault endpoint agents may never reach: Vaultwarden itself, which
@@ -203,13 +220,42 @@ impl TargetPolicy {
             allow_private: cfg.allow_private_targets,
             allowed_cidrs,
             allowed_hosts,
-            vault_host: vault.as_ref().and_then(|u| u.host_str()).map(|h| {
-                h.trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .to_ascii_lowercase()
-            }),
+            vault_host: vault.as_ref().and_then(|u| u.host_str()).map(host_key),
             vault_port: vault.as_ref().and_then(|u| u.port_or_known_default()),
-            notifiers: cfg.notify.endpoints(),
+            notifiers: cfg
+                .notify
+                .endpoints()
+                .into_iter()
+                .map(|(h, p)| (host_key(&h), p))
+                .collect(),
+            last_resolved: Default::default(),
+        }
+    }
+
+    /// The addresses a protected name (`host` in [`host_key`] form) is
+    /// reachable on. An IP literal is itself. A name is looked up; when the
+    /// lookup fails, the addresses it last resolved to are used, and a name
+    /// that has never resolved is an error: the request is refused rather
+    /// than let through to an address the deny list can't name.
+    async fn protected_addrs(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![ip.to_canonical()]);
+        }
+        let key = (host.to_string(), port);
+        match tokio::net::lookup_host((host, port)).await {
+            Ok(addrs) => {
+                let addrs: Vec<IpAddr> = addrs.map(|a| a.ip().to_canonical()).collect();
+                if let Ok(mut known) = self.last_resolved.lock() {
+                    known.insert(key, addrs.clone());
+                }
+                Ok(addrs)
+            }
+            Err(_) => self
+                .last_resolved
+                .lock()
+                .ok()
+                .and_then(|known| known.get(&key).cloned())
+                .ok_or_else(|| PROTECTED_UNRESOLVED.to_string()),
         }
     }
 
@@ -218,25 +264,20 @@ impl TargetPolicy {
         host.parse::<IpAddr>().is_err() && self.notifiers.iter().any(|(h, _)| h == host)
     }
 
-    /// Resolve the Vaultwarden host and the notifier hosts.
-    async fn denied_addrs(&self) -> DeniedAddrs {
+    /// Resolve the Vaultwarden host and the notifier hosts. Fails, so the
+    /// request is refused, when one of them can't be resolved and never has
+    /// been.
+    async fn denied_addrs(&self) -> Result<DeniedAddrs, String> {
         let mut out = DeniedAddrs {
-            vault: self.vault_addrs().await,
+            vault: self.vault_addrs().await?,
             notifiers: Vec::new(),
         };
         for (host, port) in &self.notifiers {
-            match tokio::net::lookup_host((host.as_str(), *port)).await {
-                Ok(addrs) => out
-                    .notifiers
-                    .extend(addrs.map(|a| (a.ip().to_canonical(), *port))),
-                Err(_) => {
-                    if let Ok(ip) = host.parse::<IpAddr>() {
-                        out.notifiers.push((ip.to_canonical(), *port));
-                    }
-                }
-            }
+            let addrs = self.protected_addrs(host, *port).await?;
+            out.notifiers
+                .extend(addrs.into_iter().map(|ip| (ip, *port)));
         }
-        out
+        Ok(out)
     }
 
     fn host_allowed_by_name(&self, host: &str) -> bool {
@@ -244,17 +285,11 @@ impl TargetPolicy {
     }
 
     /// Resolve the Vaultwarden host to the addresses it is reachable on.
-    async fn vault_addrs(&self) -> Vec<IpAddr> {
+    async fn vault_addrs(&self) -> Result<Vec<IpAddr>, String> {
         let (Some(host), Some(port)) = (&self.vault_host, self.vault_port) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        match tokio::net::lookup_host((host.as_str(), port)).await {
-            Ok(addrs) => addrs.map(|a| a.ip().to_canonical()).collect(),
-            Err(_) => host
-                .parse::<IpAddr>()
-                .map(|ip| vec![ip.to_canonical()])
-                .unwrap_or_default(),
-        }
+        self.protected_addrs(host, port).await
     }
 
     /// Decide whether `ip:port`, reached via host name `host`, is allowed.
@@ -307,12 +342,10 @@ impl TargetPolicy {
                 "Only http and https targets are allowed".to_string(),
             ));
         }
-        let host = url
-            .host_str()
-            .ok_or_else(|| FerroError::InvalidTargetUrl("Target URL has no host".to_string()))?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_ascii_lowercase();
+        let host =
+            host_key(url.host_str().ok_or_else(|| {
+                FerroError::InvalidTargetUrl("Target URL has no host".to_string())
+            })?);
         let port = url
             .port_or_known_default()
             .ok_or_else(|| FerroError::InvalidTargetUrl("Target URL has no port".to_string()))?;
@@ -332,7 +365,10 @@ impl TargetPolicy {
         }
 
         if let Ok(ip) = host.parse::<IpAddr>() {
-            let denied = self.denied_addrs().await;
+            let denied = self
+                .denied_addrs()
+                .await
+                .map_err(FerroError::TargetBlocked)?;
             self.check_ip(&host, ip, port, &denied)
                 .map_err(FerroError::TargetBlocked)?;
         }
@@ -358,13 +394,16 @@ impl Resolve for PolicyResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let policy = self.policy.clone();
         let port = self.port;
-        let host = name.as_str().to_ascii_lowercase();
+        let lookup = name.as_str().to_string();
+        let host = host_key(&lookup);
         Box::pin(async move {
-            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((lookup.as_str(), port))
                 .await
                 .map_err(|e| -> Box<dyn StdError + Send + Sync> { Box::new(e) })?
                 .collect();
-            let denied = policy.denied_addrs().await;
+            let denied = policy.denied_addrs().await.map_err(|reason| {
+                Box::new(BlockedTarget(reason)) as Box<dyn StdError + Send + Sync>
+            })?;
 
             let mut allowed = Vec::new();
             let mut last_reason = None;

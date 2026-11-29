@@ -278,3 +278,75 @@ fn php_escaped_random_tokens_are_always_replaced_in_valid_json() {
         assert_eq!(v["token"], "[CAPTURED:php]");
     }
 }
+
+// ── JSON bodies: by structure, never broken ──────────────────────────────────
+
+fn parses(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
+}
+
+#[test]
+fn a_secret_that_comes_back_as_a_json_number_is_removed() {
+    let secret = crate::test_values::random_digits(12);
+    let body = format!(r#"{{"pin": {secret}, "n": 7}}"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
+    assert!(!out.contains(&secret), "{out}");
+    let v = parses(&out);
+    assert_eq!(v["pin"], REDACTED);
+    assert_eq!(v["n"], 7);
+}
+
+#[test]
+fn a_secret_in_an_earlier_duplicate_member_is_removed() {
+    let secret = crate::test_values::random_secret();
+    // The earlier member writes the value with \u escapes, which the text
+    // match does not know; a parsed value keeps only the later member.
+    let escaped: String = secret
+        .chars()
+        .map(|c| format!("\\u{:04x}", c as u32))
+        .collect();
+    let body = format!(r#"{{"t": "{escaped}", "t": "harmless"}}"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
+    assert!(!out.contains(&escaped) && !out.contains(&secret), "{out}");
+    parses(&out);
+}
+
+#[test]
+fn a_credential_member_is_removed_whole_and_the_json_stays_valid() {
+    // No exact secret at all: the generic shape still applies, by member.
+    let value = format!("{}\\\"tail", crate::test_values::random_secret());
+    let body = format!(r#"{{"password": "{value}", "user": "bob"}}"#);
+    let out = scrub_json_body(&body, &[]);
+    let v = parses(&out);
+    assert_eq!(v["password"], REDACTED);
+    assert_eq!(v["user"], "bob");
+    assert!(!out.contains("tail"), "{out}");
+    // A short value or another member name is left alone.
+    let calm = r#"{"password": "short", "passwords_count": "12345678901"}"#;
+    assert_eq!(scrub_json_body(calm, &[]), calm);
+}
+
+#[test]
+fn two_member_names_that_scrub_alike_keep_both_members() {
+    let secret = crate::test_values::random_secret();
+    let body = format!(r#"{{"{secret}": 1, "[REDACTED]": 2}}"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
+    assert!(!out.contains(&secret), "{out}");
+    let v = parses(&out);
+    let values: Vec<i64> = v
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|x| x.as_i64().unwrap())
+        .collect();
+    assert_eq!(values.len(), 2, "{out}");
+}
+
+#[test]
+fn a_secret_spread_across_json_tokens_is_still_removed() {
+    // Not inside any one string: only the text that is returned holds it.
+    let secret = r#"ab","cd"#;
+    let body = r#"["ab","cd"]"#;
+    let out = scrub_json_body(body, &[Secret::redacted(secret)]);
+    assert!(!out.contains(secret), "{out}");
+}

@@ -20,7 +20,7 @@ use crate::proxy::placeholder::{self, Collected, Placeholder};
 use crate::proxy::scrub::{cards, Secret};
 use crate::proxy::{
     check_credentials, fetch_credentials, render_response, send_request, substitute_json,
-    substitute_str, zeroize_json, CredentialPlan, ForwardLimits,
+    substitute_str, zeroize_json, CredentialPlan, ForwardLimits, HostRules,
 };
 use crate::sessions::{self, Capture, CaptureSpec, Origin, Owner};
 use crate::state::{AgentKey, AppState};
@@ -128,16 +128,29 @@ pub async fn forward(
         state.set_locked("forward_vault_locked").await;
         if reunlock_if_possible(&state).await {
             gate = GateTrace::default();
-            result = run_forward(
-                &state,
-                &agent,
-                &ctx,
-                &req,
-                &used,
-                (&captures, payload.capture.as_deref()),
-                &mut gate,
-            )
-            .await;
+            // The unlock took time: the key may have been revoked or its
+            // policy changed meanwhile. The retry acts as the key is now.
+            result = match state.live_key(&agent.id).await {
+                None => Err(FerroError::Unauthorized),
+                Some(live) => match live
+                    .policy
+                    .check_request(&req.normalized_method(), &used.vault)
+                {
+                    Err(e) => Err(e),
+                    Ok(()) => {
+                        run_forward(
+                            &state,
+                            &live,
+                            &ctx,
+                            &req,
+                            &used,
+                            (&captures, payload.capture.as_deref()),
+                            &mut gate,
+                        )
+                        .await
+                    }
+                },
+            };
         }
     }
 
@@ -264,12 +277,7 @@ async fn prepare(
     // selected value/field exists, bound to this host) before fetching any value.
     let plan = {
         let credentials = state.credentials.read().await;
-        check_credentials(
-            names,
-            &credentials,
-            &target,
-            state.config.enforce_credential_hosts,
-        )?
+        check_credentials(names, &credentials, &target, HostRules::of(&state.config))?
     };
     Ok((target, plan))
 }
@@ -303,21 +311,38 @@ pub(crate) async fn check_only(
     })
 }
 
-/// [`prepare`] once more after the approval gate let a request through.
+/// What the approval gate let through: the card-use fingerprint a human
+/// approved, or the items an ordinary approval (or grant) covered.
+#[derive(Default)]
+struct Approved {
+    card_use: Option<String>,
+    items: BTreeSet<String>,
+}
+
+/// [`prepare`] once more after the approval gate let a request through, as
+/// the key is now.
 ///
-/// A card use was approved for exactly the cards it named when it was held:
-/// the plan now must name the same ones (`approved_card_use` is the
-/// fingerprint the human approved). A request that was not a card use must
-/// still not be one: an item that became a card while the request waited
-/// was never approved as a card.
+/// The key must still exist and its policy must still allow the request. A
+/// card use was approved for exactly the cards (and vault items) it named
+/// when it was held: the plan now must give the same fingerprint. A request
+/// that was not a card use must still not be one: an item that became a card
+/// while the request waited was never approved as a card. And every item that
+/// now needs approval must be one the gate covered: an item that came to need
+/// approval while the request waited was never approved.
 async fn recheck_after_approval(
     state: &Arc<AppState>,
     agent: &AgentKey,
     req: &ProxyRequest,
     used: &Collected,
     capture_specs: Option<&[CaptureSpec]>,
-    approved_card_use: Option<&str>,
+    approved: &Approved,
 ) -> FerroResult<CredentialPlan> {
+    let live = state
+        .live_key(&agent.id)
+        .await
+        .ok_or(FerroError::Unauthorized)?;
+    live.policy
+        .check_request(&req.normalized_method(), &used.vault)?;
     let (_, plan) = prepare(state, req, &used.vault, false).await?;
     let card_uses = plan.card_uses();
     let now = if card_uses.is_empty() {
@@ -329,13 +354,26 @@ async fn recheck_after_approval(
             req,
             capture_specs,
             &detail,
+            &plan.item_ids(),
         )?)
     };
+    let approved_card_use = approved.card_use.as_deref();
     if now.as_deref() != approved_card_use {
         return Err(FerroError::InvalidRequest(
             "the request's payment cards changed while it waited for approval: send it again"
                 .to_string(),
         ));
+    }
+    // A card approval decides the whole request; otherwise every item that
+    // needs approval now must have been covered.
+    if approved_card_use.is_none() {
+        let required = approvals::required_items(&live.policy, &plan.approval_fields());
+        if required.keys().any(|n| !approved.items.contains(n)) {
+            return Err(FerroError::InvalidRequest(
+                "a credential came to need approval while the request waited: send it again"
+                    .to_string(),
+            ));
+        }
     }
     Ok(plan)
 }
@@ -362,6 +400,9 @@ async fn run_forward(
     let session_values = state
         .sessions
         .resolve(&agent.id, &used.sessions, &origin, Utc::now())?;
+    // The session generation this request runs in: a capture from its answer
+    // is not stored if the vault is locked before it arrives.
+    let generation = state.sessions.generation();
 
     // Approval: the last check, after every other one (so nobody is asked
     // about a request that would be refused anyway) and before any value is
@@ -381,10 +422,11 @@ async fn run_forward(
             "a request that uses a payment card cannot capture a session".to_string(),
         ));
     }
-    let mut approved_card_use = None;
+    let mut approved = Approved::default();
     if card_forward {
         let detail = CardDetail::new(&card_uses, &plan.other_items());
-        let fingerprint = crate::card_use::fingerprint(&agent.id, req, capture_specs, &detail)?;
+        let fingerprint =
+            crate::card_use::fingerprint(&agent.id, req, capture_specs, &detail, &plan.item_ids())?;
         gate.card = true;
         approvals::gate_card_use(
             state,
@@ -400,9 +442,10 @@ async fn run_forward(
         )
         .await?;
         gate.passed = Some(GateResult::CardUse);
-        approved_card_use = Some(fingerprint);
+        approved.card_use = Some(fingerprint);
     } else {
         let required = approvals::required_items(&agent.policy, &plan.approval_fields());
+        approved.items = required.keys().cloned().collect();
         if !required.is_empty() {
             gate.passed = Some(
                 approvals::gate(
@@ -423,18 +466,23 @@ async fn run_forward(
     // the host bindings may have changed meanwhile: run every check again on
     // them as they are now, and fetch from that plan. A request that the
     // checks now refuse is refused before any value is read.
-    let plan = if gate.passed.is_some() {
-        recheck_after_approval(
-            state,
-            agent,
-            req,
-            used,
-            capture_specs,
-            approved_card_use.as_deref(),
-        )
-        .await?
+    let (plan, session_values) = if gate.passed.is_some() {
+        let plan =
+            recheck_after_approval(state, agent, req, used, capture_specs, &approved).await?;
+        // The sessions too: one that expired, was deleted or was replaced
+        // while the request waited is not what was approved to be sent.
+        let now = state
+            .sessions
+            .resolve(&agent.id, &used.sessions, &origin, Utc::now())?;
+        if now != session_values {
+            return Err(FerroError::InvalidRequest(
+                "a session changed while the request waited for approval: send it again"
+                    .to_string(),
+            ));
+        }
+        (plan, now)
     } else {
-        plan
+        (plan, session_values)
     };
 
     let values = fetch_credentials(&plan, &*state.vault).await?;
@@ -465,7 +513,7 @@ async fn run_forward(
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(substitute_str(s, &values, &session_values)),
         Some(other) => {
-            let mut v = substitute_json(other, &values, &session_values);
+            let mut v = substitute_json(other, &values, &session_values)?;
             let text = Zeroizing::new(
                 serde_json::to_string(&v).map_err(|e| FerroError::Internal(e.to_string()))?,
             );
@@ -506,6 +554,7 @@ async fn run_forward(
         key_id: &agent.id,
         key_name: &agent.name,
         origin: &origin,
+        generation,
     };
     let now = Utc::now();
     let mut results = Vec::with_capacity(captures.len());
@@ -521,6 +570,8 @@ async fn run_forward(
         );
         results.push(outcome.result);
         unstored.extend(outcome.unstored);
+        // An ambiguous source's values: none was stored, all are hidden.
+        unstored.extend(outcome.candidates);
     }
 
     // The scrub set. First every session value of this key (the ones just
@@ -530,7 +581,14 @@ async fn run_forward(
     // could not be stored. Exact-value scrubbing covers secrets only:
     // usernames, TOTP codes and boolean fields are excluded (see
     // `Resolved::scrub`).
-    let session_secrets = state.sessions.values_for_key(&agent.id);
+    // The values this request sent come first: one replaced or deleted while
+    // the request was out is no longer in the store, and must still be
+    // hidden (a value still stored gets the same label either way).
+    let mut session_secrets: Vec<(String, Zeroizing<String>)> = session_values
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    session_secrets.extend(state.sessions.values_for_key(&agent.id));
     let session_labels: Vec<String> = session_secrets
         .iter()
         .map(|(name, _)| format!("[CAPTURED:{name}]"))

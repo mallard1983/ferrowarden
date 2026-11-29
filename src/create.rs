@@ -396,6 +396,21 @@ async fn run_inner(
     }
     fresh(state).await?;
     ensure_absent(state, &req.name).await?;
+    // The collection the configured name resolves to now must be the one the
+    // human approved: the write is bound to its id as well, so no window
+    // remains between this check and the write.
+    match state.vault.managed_collection().await? {
+        ManagedState::Usable(now) if now.id == collection.id => {}
+        ManagedState::Usable(_) => {
+            return Err(FerroError::InvalidRequest(
+                crate::vault::model::COLLECTION_CHANGED.to_string(),
+            ))
+        }
+        ManagedState::Off => return Err(FerroError::CredentialCreateDisabled),
+        ManagedState::Unavailable { problem, .. } => {
+            return Err(FerroError::ManagedCollectionUnavailable(problem))
+        }
+    }
 
     let value = generate::generate(req.charset, req.length)?;
     let new = NewLogin {
@@ -405,6 +420,7 @@ async fn run_inner(
         password: value,
         created_by: agent.name.clone(),
         approval_required: req.approval_required,
+        collection_id: collection.id.clone(),
     };
     // The value moves into the vault call and is wiped when it is dropped.
     if let Err(e) = state.vault.create_login(new).await {

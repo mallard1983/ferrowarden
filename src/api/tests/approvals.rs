@@ -999,3 +999,156 @@ async fn the_approval_decisions_never_leave_a_value_in_an_event() {
     assert_eq!(req["ferrowarden"]["credentials"], json!(["sensitive"]));
     assert!(d["host"].as_str().unwrap().starts_with("127.0.0.1:"));
 }
+
+// ── What changed while the request waited ─────────────────────────────────────
+
+#[tokio::test]
+async fn a_credential_that_came_to_need_approval_while_the_request_waited_is_not_sent() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    // `sensitive` needs approval; `ordinary` does not, when the request is held.
+    let payload = json!({"request": {
+        "method": "GET",
+        "url": format!("{}/x", s.up.base()),
+        "headers": {
+            "Authorization": "Bearer {{vault:sensitive}}",
+            "X-Other": "{{vault:ordinary}}"
+        }
+    }});
+    let held = spawn_forward(&s, &token, payload);
+    let open = s.wait_for_pending(1).await;
+    assert_eq!(open[0].items.len(), 1, "only `sensitive` is asked about");
+
+    // While it waits, `ordinary` is marked as needing approval too.
+    let base = s.up.base();
+    let mut now_sensitive = CredentialEntry::login("o1", &[&base]);
+    now_sensitive.approval_required = true;
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert("ordinary".into(), vec![now_sensitive]);
+    let (st, _) = s.approve(&open[0].id, 5).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, r) = held.await.unwrap();
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("came to need approval"),
+        "{r}"
+    );
+    assert_eq!(s.up.hits(), 0, "nothing was sent");
+    assert_eq!(fake(&s.state).value_reads(), 0, "no value was read");
+}
+
+#[tokio::test]
+async fn a_key_revoked_or_narrowed_while_the_request_waited_sends_nothing() {
+    for change in ["revoke", "narrow"] {
+        let s = setup(|c| c.approval.wait_secs = 20).await;
+        let (key_id, token) = s.key("agent-a", "[]").await;
+        let held = spawn_forward(&s, &token, s.payload("sensitive"));
+        let open = s.wait_for_pending(1).await;
+        // Approve first: revoking or changing the policy also clears open
+        // approvals, and the held request must still not be sent.
+        let (st, _) = s.approve(&open[0].id, 5).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, body) = match change {
+            "revoke" => admin(&s.app, "DELETE", &format!("/v1/admin/keys/{key_id}"), None).await,
+            _ => {
+                admin(
+                    &s.app,
+                    "PATCH",
+                    &format!("/v1/admin/keys/{key_id}"),
+                    Some(r#"{"credentials":["lim_*"]}"#),
+                )
+                .await
+            }
+        };
+        assert!(st.is_success(), "{change}: {body}");
+        let (st, r) = held.await.unwrap();
+        assert!(st.is_client_error(), "{change}: {st} {r}");
+        assert_eq!(s.up.hits(), 0, "{change}: nothing was sent");
+        assert_eq!(
+            fake(&s.state).value_reads(),
+            0,
+            "{change}: no value was read"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_deleted_while_the_request_waited_is_not_sent() {
+    let up = login_service().await;
+    let (app, state) = local_app(|c| {
+        c.approval.wait_secs = 20;
+        c.approval.pending_ttl_secs = 30;
+    })
+    .await;
+    let base = up.base();
+    let mut sensitive = CredentialEntry::login("s1", &[&base]);
+    sensitive.approval_required = true;
+    state
+        .credentials
+        .write()
+        .await
+        .insert("sensitive".into(), vec![sensitive]);
+    fake(&state).set_password("s1", &crate::test_values::random_secret());
+    let (_, _, body) = call(
+        &app,
+        "POST",
+        "/v1/admin/keys",
+        &[("x-admin-key", ADMIN_KEY)],
+        Some(r#"{"name":"sess","credentials":["*"],"methods":["*"],"approval":[]}"#),
+    )
+    .await;
+    let token = body["token"].as_str().unwrap().to_string();
+    login_all(&app, &token, &base).await;
+    let before = up.hits();
+
+    let payload = use_payload(
+        &base,
+        json!({
+            "Authorization": "Bearer {{session:jwt}}",
+            "X-Extra": "{{vault:sensitive}}"
+        }),
+    );
+    let held = {
+        let (app, token) = (app.clone(), token.clone());
+        tokio::spawn(async move { fwd(&app, &token, payload).await })
+    };
+    let mut open = Vec::new();
+    for _ in 0..300 {
+        open = state.approvals.list(chrono::Utc::now()).0;
+        if !open.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let id = open.first().expect("an approval was opened").id.clone();
+
+    // The agent deletes the session while the request waits.
+    let (st, _, _) = call(
+        &app,
+        "DELETE",
+        "/v1/sessions/jwt",
+        &[("x-agent-key", &token)],
+        None,
+    )
+    .await;
+    assert!(st.is_success(), "{st}");
+    let (st, r) = admin(
+        &app,
+        "POST",
+        &format!("/v1/admin/approvals/{id}/approve"),
+        Some(r#"{"minutes":5}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+
+    let (st, r) = held.await.unwrap();
+    assert!(st.is_client_error(), "{st} {r}");
+    assert_eq!(up.hits(), before, "nothing was sent");
+}

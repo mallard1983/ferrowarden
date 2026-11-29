@@ -11,7 +11,9 @@
 //! The fingerprint is a SHA-256 over the agent key's id, the method, the full
 //! URL before substitution, the header names and values before substitution
 //! (sorted by name), the body before substitution, the `capture` entries, and
-//! the card items the request uses with the values it uses. It is computed
+//! the card items the request uses with the values it uses, and the vault
+//! item id behind every name the request uses (an item replaced under the
+//! same name is not the one the human approved). It is computed
 //! from the request as sent, so it holds placeholders, never a card value, and
 //! it is itself never shown: the human sees the key, the card, the method, the
 //! host and the path.
@@ -43,6 +45,8 @@ struct Canonical<'a> {
     cards: Vec<(&'a str, &'a [String])>,
     /// The other items the request uses.
     others: &'a [String],
+    /// Name -> vault item id, for every item the request uses.
+    items: &'a std::collections::BTreeMap<String, String>,
 }
 
 /// The fingerprint of `req` as `agent_id` sent it, using the card items and
@@ -55,6 +59,7 @@ pub fn fingerprint(
     req: &ProxyRequest,
     capture: Option<&[CaptureSpec]>,
     cards: &CardDetail,
+    item_ids: &std::collections::BTreeMap<String, String>,
 ) -> FerroResult<String> {
     let mut headers: Vec<(&str, &str)> = req
         .headers
@@ -80,6 +85,7 @@ pub fn fingerprint(
             .map(|(item, values)| (item.as_str(), values.as_slice()))
             .collect(),
         others: &cards.others,
+        items: item_ids,
     };
     let text = serde_json::to_string(&canonical)
         .map_err(|_| FerroError::Internal("a card request could not be identified".to_string()))?;

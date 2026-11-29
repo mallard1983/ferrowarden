@@ -24,6 +24,7 @@ fn config(token: Option<&str>) -> Config {
         allow_private_targets: false,
         allowed_targets: String::new(),
         enforce_credential_hosts: true,
+        allow_http_credentials: false,
         refresh_interval_secs: 0,
         max_response_bytes: 1024,
         forward_timeout_secs: 5,

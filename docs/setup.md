@@ -323,6 +323,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `allowed_targets` | `FERROWARDEN_ALLOWED_TARGETS` | *(empty)* — comma-separated CIDRs, IPs or host names of internal targets agents may reach |
 | `allow_private_targets` | `FERROWARDEN_ALLOW_PRIVATE_TARGETS` | `false` — allow all private/internal targets (the vault, Vaultwarden, stays blocked) |
 | `enforce_credential_hosts` | `FERROWARDEN_ENFORCE_CREDENTIAL_HOSTS` | `true` — only send credentials to hosts in their vault item URIs |
+| `allow_http_credentials` | `FERROWARDEN_ALLOW_HTTP_CREDENTIALS` | `false` — credentials are only sent over `https`. `true` (read at startup, with a warning) also sends them over plain `http`, in clear text, to hosts whose vault item URI says `http://` explicitly (a URI without a scheme means `https`). Payment cards never go over `http`. See [security.md](security.md#13-credential-host-binding) |
 | `refresh_interval_secs` | `FERROWARDEN_REFRESH_INTERVAL_SECS` | `300` — sync/refresh interval; `0` disables |
 | `max_response_bytes` | `FERROWARDEN_MAX_RESPONSE_BYTES` | `10485760` (10 MiB) |
 | `forward_timeout_secs` | `FERROWARDEN_FORWARD_TIMEOUT_SECS` | `30` |

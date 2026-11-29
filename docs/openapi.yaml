@@ -1906,7 +1906,7 @@ components:
           type: string
         status:
           type: string
-          enum: [captured, not_found, not_a_string, ambiguous, too_short, too_long, expired, limit_reached, card_number]
+          enum: [captured, not_found, not_a_string, ambiguous, too_short, too_long, expired, limit_reached, card_number, vault_locked]
           description: |
             `captured`: stored. `not_found`: nothing at the source. `not_a_string`: the JSON pointer points to something that is not a string, or the body is not JSON. `ambiguous`: more than one header or cookie of that name (or a JSON body that repeats a key). `too_short`: shorter than 4 characters. `too_long`: longer than 16384 bytes. `expired`: already past its own expiry. `limit_reached`: the key already holds the most live sessions the operator allows (`sessions.max_per_key`).
         expires_at:

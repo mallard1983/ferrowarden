@@ -387,3 +387,44 @@ fn a_code_inside_json_that_a_target_echoes_as_one_string_is_redacted() {
     let calm = r#"{"code": "x", "cvvx": "1"} "mycvv": 5"#;
     assert_eq!(scrub_text(calm), calm);
 }
+
+#[test]
+fn a_card_number_written_as_a_decimal_is_removed_whole_and_the_json_stays_valid() {
+    let pan = random_card_number();
+    let body = format!(r#"{{"n": {pan}.0, "m": {pan}e0, "ok": 1.5}}"#);
+    let out = scrub_body(&body);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(v["n"], REDACTED);
+    assert_eq!(v["m"], REDACTED);
+    assert_eq!(v["ok"], 1.5);
+    assert!(!out.contains(&pan));
+}
+
+#[test]
+fn a_redacted_card_number_key_never_overwrites_another_member() {
+    let pan = random_card_number();
+    let body = format!(r#"{{"{pan}": "a", "[REDACTED]": "b"}}"#);
+    let out = scrub_body(&body);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let mut values: Vec<&str> = v
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    values.sort_unstable();
+    assert_eq!(values, ["a", "b"], "{out}");
+    assert!(!out.contains(&pan));
+}
+
+#[test]
+fn expiry_members_are_removed_from_a_card_response() {
+    let body =
+        r#"{"card": {"exp_month": "11", "expYear": 2031, "Expiry": "11/31"}, "month": "11"}"#;
+    let v: serde_json::Value = serde_json::from_str(&scrub_body(body)).unwrap();
+    for name in ["exp_month", "expYear", "Expiry"] {
+        assert_eq!(v["card"][name], REDACTED, "{name}");
+    }
+    // An unrelated member is left alone.
+    assert_eq!(v["month"], "11");
+}

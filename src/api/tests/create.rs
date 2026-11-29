@@ -874,3 +874,27 @@ async fn a_key_revoked_while_the_create_waited_is_unauthorized_and_nothing_is_wr
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(fake(&s.state).create_calls(), 0);
 }
+
+#[tokio::test]
+async fn a_collection_changed_while_the_create_waited_writes_nothing() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let (st, r) = approved_then_changed(&s, &token, || async {
+        // The configured name now resolves to another collection.
+        let ManagedState::Usable(mut other) = usable() else {
+            unreachable!()
+        };
+        other.id = "another-collection".to_string();
+        fake(&s.state).set_managed(ManagedState::Usable(other));
+    })
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("managed collection changed"),
+        "{r}"
+    );
+    assert_eq!(fake(&s.state).create_calls(), 0, "nothing was written");
+}
