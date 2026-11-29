@@ -123,10 +123,13 @@ jobs:
   #
   # Two jobs from one definition, in parallel, each with a stack of its own:
   #   - "Integration tests": Vaultwarden 1.37.5 (the current release) and an
-  #     account with PBKDF2. This is the required status check of the same
-  #     name; do not rename it.
+  #     account with PBKDF2.
   #   - "Integration tests (Vaultwarden 1.36.0, Argon2id)": the previous minor
   #     release and an Argon2id account. See docs/cicd.md.
+  # Both are required status checks on main, by these exact names. Renaming
+  # one (including the version in the second name) needs the ruleset changed
+  # in the same step, or every pull request waits for a check that never
+  # runs. See docs/cicd.md, "Required checks".
   # Each runs every suite below: the integration suite (which includes the
   # seed-data checks), the MCP suite and the secret gate.
   #
