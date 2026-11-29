@@ -112,7 +112,7 @@ async fn start_writes_only_the_two_reserved_fields_and_the_password_stays() {
     let record = RotationRecord::parse(&open(&h.acct.org, &fields[2]["value"])).unwrap();
     assert_eq!(record.from, before["login"]["password"].as_str().unwrap());
     assert_eq!(record.next, fields[1]["value"].as_str().unwrap());
-    assert!(!body.to_string().contains("PASS-orgitem"));
+    assert!(!body.to_string().contains(item_pass("orgitem").as_str()));
     assert!(!body.to_string().contains(next_value()));
     // The rotation id is the record's random id.
     assert_eq!(rid, record.id);
@@ -131,7 +131,7 @@ async fn start_writes_only_the_two_reserved_fields_and_the_password_stays() {
         entry.fields.iter().all(|f| f.name != NEXT_FIELD),
         "the reserved field is not offered as a field"
     );
-    assert_eq!(password_of(&h, "c3").await, "PASS-orgitem");
+    assert_eq!(password_of(&h, "c3").await, item_pass("orgitem").as_str());
     assert_eq!(next_of(&h, "c3").await.unwrap(), next_value());
 }
 
@@ -148,7 +148,10 @@ async fn commit_makes_the_pending_value_the_password_and_keeps_the_old_one() {
     assert_eq!(body["lastKnownRevisionDate"], "2026-11-26T11:00:01.000000Z");
     let history = body["passwordHistory"].as_array().unwrap();
     assert_eq!(history.len(), 1);
-    assert_eq!(open(&h.acct.org, &history[0]["password"]), "PASS-orgitem");
+    assert_eq!(
+        open(&h.acct.org, &history[0]["password"]),
+        item_pass("orgitem").as_str()
+    );
     assert!(history[0]["lastUsedDate"].as_str().unwrap().ends_with('Z'));
     assert!(body["login"]["passwordRevisionDate"].is_string());
     // Both reserved fields are gone.
@@ -172,7 +175,7 @@ async fn abort_removes_the_field_leaves_the_password_and_keeps_the_discarded_val
     let pending = cipher(&h, "c3")["fields"][1]["value"].clone();
     h.vault.rotate_abort("c3", "orgitem", &rid).await.unwrap();
     h.vault.sync().await.unwrap();
-    assert_eq!(password_of(&h, "c3").await, "PASS-orgitem");
+    assert_eq!(password_of(&h, "c3").await, item_pass("orgitem").as_str());
     assert!(next_of(&h, "c3").await.is_err());
     let after = cipher(&h, "c3");
     assert_eq!(after["fields"].as_array().unwrap().len(), 1);
@@ -239,7 +242,7 @@ async fn a_persons_edit_of_the_notes_in_between_is_kept_and_the_commit_goes_thro
 
 /// A person changes the item's password (to a new ciphertext, a new revision).
 fn person_changes_the_password(h: &Harness) -> Value {
-    let changed = enc(&h.acct.org, "PERSON-PASSWORD");
+    let changed = enc(&h.acct.org, &crate::test_values::random_secret());
     let mut m = h.mock.lock().unwrap();
     let c = m.ciphers.iter_mut().find(|c| c["id"] == "c3").unwrap();
     c["login"]["password"] = changed.clone();
@@ -648,7 +651,7 @@ async fn a_person_replacing_the_pending_value_is_not_finished_by_the_old_id() {
         assert!(matches!(e, FerroError::RotationMismatch(_)), "{e}");
     }
     assert_eq!(puts(&h), 1, "only the start was ever written");
-    assert_eq!(password_of(&h, "c3").await, "PASS-orgitem");
+    assert_eq!(password_of(&h, "c3").await, item_pass("orgitem").as_str());
     // The abort the id names still works: both the replacement and the value
     // the rotation recorded (what the service may use) go to the password
     // history, and the reserved fields are gone.
@@ -703,7 +706,7 @@ async fn an_empty_or_blank_pending_value_is_refused_by_the_commit_and_the_placeh
             .unwrap_err();
         assert!(matches!(e, FerroError::VaultConflict), "{blank:?}: {e}");
         assert_eq!(puts(&h), writes);
-        assert_eq!(password_of(&h, "c3").await, "PASS-orgitem");
+        assert_eq!(password_of(&h, "c3").await, item_pass("orgitem").as_str());
     }
 }
 
@@ -913,11 +916,12 @@ async fn a_person_editing_within_a_second_of_the_read_is_never_overwritten() {
         // The server read the item again more than three seconds after the
         // new revision.
         let edited = "2026-11-26T10:00:00.500000Z";
+        let person_notes = crate::test_values::random_secret();
         h.mock
             .lock()
             .unwrap()
             .edits_after_get
-            .push_back(person_edit("PERSON-NOTES", edited, "2026-11-26T10:00:04Z"));
+            .push_back(person_edit(&person_notes, edited, "2026-11-26T10:00:04Z"));
         match finish {
             "start" => {
                 h.vault.rotate_start("c3", "orgitem", next()).await.unwrap();
@@ -932,9 +936,9 @@ async fn a_person_editing_within_a_second_of_the_read_is_never_overwritten() {
         assert_eq!(m.puts.len() - before, 1, "{finish}");
         let (_, body) = m.puts.last().unwrap();
         assert_eq!(body["lastKnownRevisionDate"], edited, "{finish}");
-        assert_eq!(body["notes"], "PERSON-NOTES", "{finish}");
+        assert_eq!(body["notes"], person_notes.as_str(), "{finish}");
         let stored = m.ciphers.iter().find(|c| c["id"] == "c3").unwrap();
-        assert_eq!(stored["notes"], "PERSON-NOTES", "{finish}");
+        assert_eq!(stored["notes"], person_notes.as_str(), "{finish}");
     }
 }
 

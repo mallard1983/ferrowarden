@@ -13,7 +13,12 @@ use crate::vault::model::{Builtin, ItemKind};
 const ORG_ID: &str = "11111111-2222-3333-4444-555555555555";
 const COLLECTION: &str = "66666666-7777-8888-9999-000000000000";
 const USER_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-const PASSWORD: &str = "Zx9-correct-horse-battery-STAPLE-0042";
+/// The password the new item is created with: made once at run time (see `crate::test_values`), the same for the
+/// whole test process.
+fn new_password() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SLOT.get_or_init(crate::test_values::random_secret)
+}
 
 fn login() -> NewLogin {
     NewLogin {
@@ -23,7 +28,7 @@ fn login() -> NewLogin {
             "https://keycloak.example.com".into(),
             "https://sso.example.com:8443/auth".into(),
         ],
-        password: Zeroizing::new(PASSWORD.to_string()),
+        password: Zeroizing::new(new_password().to_string()),
         created_by: "homelab-claude".into(),
         approval_required: false,
         collection_id: "unused-by-the-body-builder".into(),
@@ -116,7 +121,7 @@ fn the_item_key_is_wrapped_under_the_organisation_key_and_encrypts_every_field()
 
     assert_eq!(dec(&item_key, &c["name"]), new.name);
     assert_eq!(dec(&item_key, &c["login"]["username"]), "admin");
-    assert_eq!(dec(&item_key, &c["login"]["password"]), PASSWORD);
+    assert_eq!(dec(&item_key, &c["login"]["password"]), new_password());
     assert_eq!(
         dec(&item_key, &c["fields"][0]["name"]),
         "ferrowarden_created_by"
@@ -151,7 +156,7 @@ fn nothing_readable_is_in_the_body() {
     let new = login();
     let text = serde_json::to_string(&body_for(&new, &key(40))).unwrap();
     for plain in [
-        PASSWORD,
+        new_password(),
         "agent_keycloak_admin",
         "admin",
         "keycloak.example.com",
@@ -247,7 +252,7 @@ fn the_reader_of_the_native_backend_reads_a_written_item_back() {
     assert!(entry.fields.is_empty(), "{:?}", entry.fields);
 
     let password = cipher::builtin_value(&keys, &raw, Builtin::Password, 0, "x").unwrap();
-    assert_eq!(password.as_str(), PASSWORD);
+    assert_eq!(password.as_str(), new_password());
     let username = cipher::builtin_value(&keys, &raw, Builtin::Username, 0, "x").unwrap();
     assert_eq!(username.as_str(), "admin");
     // And the field value can be read by name.

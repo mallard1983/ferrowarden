@@ -32,9 +32,12 @@ pub fn encrypt2_with_iv(key: &SymKey, iv: [u8; 16], plain: &[u8]) -> String {
     )
 }
 
+/// A stand-in key per `seed`: the same seed gives the same key within one test
+/// run, different seeds give different keys, and the bytes themselves are
+/// random per run (no key is a literal in the source).
 pub fn key(seed: u8) -> SymKey {
-    let bytes: Vec<u8> = (0..64u8)
-        .map(|i| i.wrapping_mul(7).wrapping_add(seed))
-        .collect();
+    static BASE: std::sync::OnceLock<[u8; 64]> = std::sync::OnceLock::new();
+    let base = BASE.get_or_init(crate::test_values::random_bytes::<64>);
+    let bytes: Vec<u8> = base.iter().map(|b| b.wrapping_add(seed)).collect();
     SymKey::from_slice(&bytes).unwrap()
 }

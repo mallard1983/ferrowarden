@@ -10,9 +10,26 @@ use crate::approvals::PendingView;
 use crate::vault::fake::FakeVault;
 use std::time::Duration;
 
-const SENSITIVE_VALUE: &str = "SENSITIVE-VALUE-0001";
-const ORDINARY_VALUE: &str = "ordinary-value-0002";
-const POLICY_VALUE: &str = "policy-value-0003";
+/// The password of the item that needs approval: made once at run time (see `crate::test_values`), the same for the
+/// whole test process.
+fn sensitive_value() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SLOT.get_or_init(crate::test_values::random_secret)
+}
+
+/// The password of an item that needs none: made once at run time (see `crate::test_values`), the same for the
+/// whole test process.
+fn ordinary_value() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SLOT.get_or_init(crate::test_values::random_secret)
+}
+
+/// The password of an item held by the key policy: made once at run time (see `crate::test_values`), the same for the
+/// whole test process.
+fn policy_value() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SLOT.get_or_init(crate::test_values::random_secret)
+}
 
 /// The tests that must not be held configure `wait_secs = 20` (or 30); half of
 /// that is the proof. (Not a tighter bound: resolving the vault host for the
@@ -104,7 +121,7 @@ impl Setup {
         self.up
             .requests()
             .iter()
-            .filter(|r| r.contains(SENSITIVE_VALUE) || r.contains(POLICY_VALUE))
+            .filter(|r| r.contains(sensitive_value()) || r.contains(policy_value()))
             .count()
     }
 }
@@ -140,11 +157,11 @@ async fn setup(tweak: impl FnOnce(&mut Config)) -> Setup {
         );
     }
     drop(creds);
-    fake(&state).set_password("s1", SENSITIVE_VALUE);
-    fake(&state).set_password("o1", ORDINARY_VALUE);
-    fake(&state).set_password("p1", POLICY_VALUE);
+    fake(&state).set_password("s1", sensitive_value());
+    fake(&state).set_password("o1", ordinary_value());
+    fake(&state).set_password("p1", policy_value());
     for n in ["a", "b", "c", "d"] {
-        fake(&state).set_password(&format!("l_{n}"), &format!("limit-value-{n}-0004"));
+        fake(&state).set_password(&format!("l_{n}"), &crate::test_values::random_secret());
     }
     Setup { app, state, up }
 }
@@ -192,7 +209,7 @@ async fn a_request_is_held_and_goes_through_when_it_is_approved_while_waiting() 
     assert_eq!(s.sent_values(), 1, "the value reached the target");
     assert_eq!(fake(&s.state).value_reads(), 1);
     // The agent's answer never has the value (the scrubber).
-    assert!(!resp.to_string().contains(SENSITIVE_VALUE));
+    assert!(!resp.to_string().contains(sensitive_value()));
 
     // The forward event records the gate; the other events name the ids.
     let ev = &forward_events(&s)[0];
@@ -218,7 +235,7 @@ async fn a_request_is_held_and_goes_through_when_it_is_approved_while_waiting() 
     assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
 
     // No event carries a value.
-    assert!(!all_events_text(&s.state).contains(SENSITIVE_VALUE));
+    assert!(!all_events_text(&s.state).contains(sensitive_value()));
 }
 
 #[tokio::test]
@@ -378,10 +395,13 @@ async fn the_key_policy_can_require_approval_and_the_vault_field_cannot_be_exemp
     // Only what needed no approval was sent: the plain item for `without`, and
     // `policy_item` for the key that has no pattern for it.
     let sent = s.up.requests();
-    assert!(sent.iter().all(|r| !r.contains(SENSITIVE_VALUE)));
-    assert_eq!(sent.iter().filter(|r| r.contains(POLICY_VALUE)).count(), 1);
+    assert!(sent.iter().all(|r| !r.contains(sensitive_value())));
     assert_eq!(
-        sent.iter().filter(|r| r.contains(ORDINARY_VALUE)).count(),
+        sent.iter().filter(|r| r.contains(policy_value())).count(),
+        1
+    );
+    assert_eq!(
+        sent.iter().filter(|r| r.contains(ordinary_value())).count(),
         1
     );
 }
@@ -833,7 +853,7 @@ async fn the_list_and_the_grant_revocation_work_through_the_admin_api() {
     assert_eq!(p["origin"]["scheme"], "http");
     assert!(p["url"].as_str().unwrap().contains("/a?secret=1"));
     assert!(list["grants"].as_array().unwrap().is_empty());
-    assert!(!list.to_string().contains(SENSITIVE_VALUE));
+    assert!(!list.to_string().contains(sensitive_value()));
 
     s.approve(&id, 5).await;
     let (_, list) = admin(&s.app, "GET", "/v1/admin/approvals", None).await;
@@ -987,7 +1007,7 @@ async fn the_approval_decisions_never_leave_a_value_in_an_event() {
     s.approve(&open[0].id, 5).await;
     held.await.unwrap();
     let text = all_events_text(&s.state);
-    for value in [SENSITIVE_VALUE, ORDINARY_VALUE, POLICY_VALUE, &token] {
+    for value in [sensitive_value(), ordinary_value(), policy_value(), &token] {
         assert!(!text.contains(value));
     }
     // The prompt event has the names, the host and the path, not the query.

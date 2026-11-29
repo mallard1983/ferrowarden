@@ -648,7 +648,7 @@ fn the_key_limit_counts_live_sessions_and_replacing_is_not_new() {
         .insert(
             &other,
             "a",
-            Zeroizing::new("value-k2".into()),
+            Zeroizing::new(crate::test_values::random_secret()),
             later,
             now(),
             1

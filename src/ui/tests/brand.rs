@@ -15,14 +15,14 @@ fn full_opts() -> Opts {
 
 async fn signed_in(h: &Harness) -> Browser {
     let mut b = Browser::new();
-    let r = b.sign_in(h, PASSWORD).await;
+    let r = b.sign_in(h, password()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     b
 }
 
 async fn signed_in_from(h: &Harness, ip: &str) -> Browser {
     let mut b = Browser::from(ip);
-    let r = b.sign_in(h, PASSWORD).await;
+    let r = b.sign_in(h, password()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     b
 }
@@ -81,7 +81,7 @@ async fn sign_in_again(b: &mut Browser, h: &Harness, next: &str) -> Resp {
         "/ui/login",
         &[
             ("csrf", &page.csrf()),
-            ("password", PASSWORD),
+            ("password", password()),
             ("next", next),
         ],
     )
@@ -325,7 +325,7 @@ async fn the_sign_in_pages_show_the_lockup() {
         .post(
             &h,
             "/ui/login",
-            &[("csrf", &login.csrf()), ("password", PASSWORD)],
+            &[("csrf", &login.csrf()), ("password", password())],
         )
         .await;
     assert_eq!(r.location(), "/ui/login/2fa");
@@ -851,9 +851,9 @@ async fn a_draft_survives_two_step_sign_in() {
     .await;
     let id = api_key(&h, "homelab", &["lab_*"], &["GET"]).await;
     let mut b = Browser::new();
-    b.sign_in(&h, PASSWORD).await;
+    b.sign_in(&h, password()).await;
     assert_eq!(
-        b.second_factor(&h, "0", "verify", TOTP).await.location(),
+        b.second_factor(&h, "0", "verify", totp()).await.location(),
         "/ui/"
     );
     let csrf = b.get(&h, &format!("/ui/keys/{id}")).await.csrf();
@@ -876,7 +876,7 @@ async fn a_draft_survives_two_step_sign_in() {
     assert_eq!(r.location(), "/ui/login/2fa");
     let page2 = b.get(&h, "/ui/login/2fa").await;
     assert!(!page2.body.contains("/draft/"));
-    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    let r = b.second_factor(&h, "0", "verify", totp()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.location(), next);
     let page = b.get(&h, &next).await;

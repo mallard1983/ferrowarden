@@ -24,7 +24,7 @@ fn notify_opts(base: &str) -> Opts {
 
 async fn signed_in(h: &Harness) -> Browser {
     let mut b = Browser::new();
-    let r = b.sign_in(h, PASSWORD).await;
+    let r = b.sign_in(h, password()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     b
 }

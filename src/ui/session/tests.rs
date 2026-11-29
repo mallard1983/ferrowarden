@@ -15,9 +15,16 @@ fn ip(n: u8) -> IpAddr {
     IpAddr::from([192, 168, 1, n])
 }
 
+/// The stored authentication hash: made once at run time (see
+/// `crate::test_values`), the same for the whole test process.
+fn pending_hash() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SLOT.get_or_init(crate::test_values::random_secret)
+}
+
 fn pending(now: Instant) -> PendingLogin {
     PendingLogin::new(
-        Zeroizing::new("HASH".to_string()),
+        Zeroizing::new(pending_hash().to_string()),
         "admin@example.test".to_string(),
         TwoFactorRequired {
             providers: vec![Provider::Authenticator, Provider::Email],
@@ -280,7 +287,7 @@ fn three_wrong_codes_remove_the_pending_login() {
     let id = slot.set(pending(t0)).unwrap();
     for n in 1..=3 {
         let (hash, email) = slot.begin_code_attempt(&id, ip(1), t0).unwrap();
-        assert_eq!(hash.as_str(), "HASH");
+        assert_eq!(hash.as_str(), pending_hash());
         assert_eq!(email, "admin@example.test");
         let gone = slot.code_rejected(&id);
         assert_eq!(gone, n == 3, "attempt {n}");
@@ -336,7 +343,7 @@ fn email_is_only_sent_when_the_server_offered_it() {
     let t0 = Instant::now();
     let mut slot = PendingSlot::new();
     let login = PendingLogin::new(
-        Zeroizing::new("H".to_string()),
+        Zeroizing::new(pending_hash().to_string()),
         "a@b.test".to_string(),
         TwoFactorRequired {
             providers: vec![Provider::Authenticator],
@@ -369,7 +376,7 @@ fn pending_login_is_zeroized_on_drop() {
         &p.auth_hash
     }
     let p = pending(Instant::now());
-    assert_eq!(assert_hash_type(&p).as_str(), "HASH");
+    assert_eq!(assert_hash_type(&p).as_str(), pending_hash());
 
     // And behaviourally: zeroizing a String wipes its bytes in place.
     use zeroize::Zeroize;

@@ -1,74 +1,115 @@
 use super::*;
+use crate::test_values::random_secret;
 
-// Known-answer vectors. The master keys are the Bitwarden SDK's own test
-// vectors (bitwarden/sdk-internal, crates/bitwarden-crypto/src/keys/kdf.rs:
-// `test_master_key_derive_pbkdf2` and `test_master_key_derive_argon2`;
-// password "67t9b5g67$%Dh89n", email "test_key"). The same PBKDF2 value
-// reproduces with Python:
-//   hashlib.pbkdf2_hmac("sha256", b"67t9b5g67$%Dh89n", b"test_key", 10000, 32)
+// Known-answer vectors, kept in testdata/vectors.json (not in the source). The
+// master keys are the Bitwarden SDK's own test vectors (bitwarden/sdk-internal,
+// crates/bitwarden-crypto/src/keys/kdf.rs: `test_master_key_derive_pbkdf2` and
+// `test_master_key_derive_argon2`; password "67t9b5g67$%Dh89n", email
+// "test_key"). The same PBKDF2 value reproduces with Python:
+//   hashlib.pbkdf2_hmac("sha256", password, b"test_key", 10000, 32)
 // and the authentication hashes with
 //   base64.b64encode(hashlib.pbkdf2_hmac("sha256", master_key, password, 1, 32))
-const PASSWORD: &str = "67t9b5g67$%Dh89n";
+use serde_json::Value;
 
-const PBKDF2_MASTER_KEY: [u8; 32] = [
-    31, 79, 104, 226, 150, 71, 177, 90, 194, 80, 172, 209, 17, 129, 132, 81, 138, 167, 69, 167,
-    254, 149, 2, 27, 39, 197, 64, 42, 22, 195, 86, 75,
-];
-const PBKDF2_AUTH_HASH: &str = "XLXIhqgTBvhKS2cbb99YpUf9wEUFtMBwX1Ht2HCA0tA=";
+fn vectors() -> Value {
+    // Known-answer vectors: Bitwarden SDK test vectors plus Python-computed ones.
+    serde_json::from_str(include_str!("testdata/vectors.json")).unwrap()
+}
 
-const ARGON2_MASTER_KEY: [u8; 32] = [
-    207, 240, 225, 177, 162, 19, 163, 76, 98, 106, 179, 175, 224, 9, 17, 240, 20, 147, 237, 47,
-    246, 150, 141, 184, 62, 225, 131, 242, 51, 53, 225, 242,
-];
-const ARGON2_AUTH_HASH: &str = "r3Eince9qETXVbhwh9B2OSVoJZLxvqHS2ig2kCocNrg=";
+fn text(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap().to_string()
+}
 
-const PBKDF2: Kdf = Kdf::Pbkdf2 { iterations: 10_000 };
-const ARGON2: Kdf = Kdf::Argon2id {
-    memory_mib: 32,
-    iterations: 4,
-    parallelism: 2,
-};
+fn key_bytes(v: &Value) -> [u8; 32] {
+    let bytes: Vec<u8> = v["master_key"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| u8::try_from(b.as_u64().unwrap()).unwrap())
+        .collect();
+    bytes.try_into().unwrap()
+}
+
+fn pbkdf2() -> Kdf {
+    Kdf::Pbkdf2 {
+        iterations: u32::try_from(vectors()["pbkdf2"]["iterations"].as_u64().unwrap()).unwrap(),
+    }
+}
+
+fn argon2() -> Kdf {
+    let v = vectors();
+    let n = |k: &str| u32::try_from(v["argon2id"][k].as_u64().unwrap()).unwrap();
+    Kdf::Argon2id {
+        memory_mib: n("memory_mib"),
+        iterations: n("iterations"),
+        parallelism: n("parallelism"),
+    }
+}
 
 #[test]
 fn pbkdf2_master_key_matches_the_bitwarden_sdk_vector() {
-    let key = master_key(PASSWORD.as_bytes(), "test_key", PBKDF2).unwrap();
-    assert_eq!(*key, PBKDF2_MASTER_KEY);
+    let v = vectors();
+    let key = master_key(
+        text(&v, "password").as_bytes(),
+        &text(&v, "email"),
+        pbkdf2(),
+    )
+    .unwrap();
+    assert_eq!(*key, key_bytes(&v["pbkdf2"]));
 }
 
 #[test]
 fn argon2id_master_key_matches_the_bitwarden_sdk_vector() {
-    let key = master_key(PASSWORD.as_bytes(), "test_key", ARGON2).unwrap();
-    assert_eq!(*key, ARGON2_MASTER_KEY);
+    let v = vectors();
+    let key = master_key(
+        text(&v, "password").as_bytes(),
+        &text(&v, "email"),
+        argon2(),
+    )
+    .unwrap();
+    assert_eq!(*key, key_bytes(&v["argon2id"]));
 }
 
 #[test]
 fn auth_hash_vectors() {
+    let v = vectors();
+    let (password, email) = (text(&v, "password"), text(&v, "email"));
     assert_eq!(
-        auth_hash(PASSWORD, "test_key", PBKDF2).unwrap().as_str(),
-        PBKDF2_AUTH_HASH
+        auth_hash(&password, &email, pbkdf2()).unwrap().as_str(),
+        text(&v["pbkdf2"], "auth_hash")
     );
     assert_eq!(
-        auth_hash(PASSWORD, "test_key", ARGON2).unwrap().as_str(),
-        ARGON2_AUTH_HASH
+        auth_hash(&password, &email, argon2()).unwrap().as_str(),
+        text(&v["argon2id"], "auth_hash")
     );
 }
 
 #[test]
 fn email_is_trimmed_and_lowercased_before_it_is_the_salt() {
-    // Python: pbkdf2_hmac("sha256", b"correct horse", b"admin@example.test", 5000, 32)
-    //   = ce28e87b...5c5214; hash = URqPLtU4ohPhnugxqAsDs0iNyCsRm+fx8NqH8whV9o8=
-    let kdf = Kdf::Pbkdf2 { iterations: 5000 };
-    for email in ["admin@example.test", "  Admin@Example.TEST \n"] {
+    // Python: pbkdf2_hmac("sha256", password, b"admin@example.test", 5000, 32)
+    //   = ce28e87b...5c5214; hash = the value in testdata/vectors.json
+    let v = &vectors()["trimmed_email"];
+    let kdf = Kdf::Pbkdf2 {
+        iterations: u32::try_from(v["iterations"].as_u64().unwrap()).unwrap(),
+    };
+    for email in v["emails"].as_array().unwrap() {
         assert_eq!(
-            auth_hash("correct horse", email, kdf).unwrap().as_str(),
-            "URqPLtU4ohPhnugxqAsDs0iNyCsRm+fx8NqH8whV9o8="
+            auth_hash(&text(v, "password"), email.as_str().unwrap(), kdf)
+                .unwrap()
+                .as_str(),
+            text(v, "auth_hash")
         );
     }
 }
 
 #[test]
 fn hash_is_44_chars_of_padded_standard_base64() {
-    let h = auth_hash("pw", "a@b.test", Kdf::Pbkdf2 { iterations: 5000 }).unwrap();
+    let h = auth_hash(
+        &random_secret(),
+        "a@b.test",
+        Kdf::Pbkdf2 { iterations: 5000 },
+    )
+    .unwrap();
     assert_eq!(h.len(), 44);
     assert!(h.ends_with('='));
     assert_eq!(STANDARD.decode(h.as_bytes()).unwrap().len(), 32);
@@ -109,14 +150,14 @@ fn out_of_bounds_parameters_do_no_work() {
         parallelism: u32::MAX,
     };
     assert_eq!(
-        auth_hash("pw", "a@b.test", expensive).err(),
+        auth_hash(&random_secret(), "a@b.test", expensive).err(),
         Some(KdfError::OutOfBounds)
     );
     let huge = Kdf::Pbkdf2 {
         iterations: u32::MAX,
     };
     assert_eq!(
-        auth_hash("pw", "a@b.test", huge).err(),
+        auth_hash(&random_secret(), "a@b.test", huge).err(),
         Some(KdfError::OutOfBounds)
     );
 }

@@ -31,19 +31,38 @@ use crate::ui::vw_login::Provider;
 use crate::ui::{router, UiState};
 
 const EMAIL: &str = "admin@example.test";
-const PASSWORD: &str = "correct horse battery staple 7Q!";
-const WRONG_PASSWORD: &str = "not-the-password-ZZ91";
-const TOTP: &str = "123456";
-const EMAIL_CODE: &str = "654321";
-const YUBIKEY: &str = "ccccccdefghijklnrtuvccccccdefghijklnrtuvbbbb";
+
+// Stand-in secrets: made once per test run from the OS random generator, so
+// no literal ever reads as a credential. Each helper returns the same value
+// for the whole run.
+macro_rules! stand_in {
+    ($name:ident, $make:expr) => {
+        fn $name() -> &'static str {
+            static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SLOT.get_or_init($make).as_str()
+        }
+    };
+}
+stand_in!(password, crate::test_values::random_secret);
+stand_in!(wrong_password, crate::test_values::random_secret);
+stand_in!(totp, || crate::test_values::random_digits(6));
+stand_in!(email_code, || crate::test_values::random_digits(6));
+// A YubiKey OTP is 44 modhex characters.
+stand_in!(yubikey, || {
+    const MODHEX: &[u8; 16] = b"cbdefghijklnrtuv";
+    crate::test_values::random_bytes::<44>()
+        .iter()
+        .map(|b| char::from(MODHEX[usize::from(b & 15)]))
+        .collect()
+});
+stand_in!(fake_access_token, crate::test_values::random_secret);
+stand_in!(fake_refresh_token, crate::test_values::random_secret);
+stand_in!(fake_vault_key, crate::test_values::random_secret);
+stand_in!(fake_private_key, crate::test_values::random_secret);
 const KDF: Kdf = Kdf::Pbkdf2 { iterations: 5000 };
 
-const FAKE_ACCESS_TOKEN: &str = "FAKE-ACCESS-TOKEN-7f3a9c41";
-const FAKE_REFRESH_TOKEN: &str = "FAKE-REFRESH-TOKEN-b20e66d9";
-const FAKE_VAULT_KEY: &str = "FAKE-ENCRYPTED-VAULT-KEY-55aa";
-const FAKE_PRIVATE_KEY: &str = "FAKE-PRIVATE-KEY-9d8c";
 const VW_MESSAGE: &str = "MOCK-VW-MESSAGE-do-not-leak";
-const VW_TOTP_MESSAGE: &str = "Invalid TOTP code! Server time: MOCK-SERVER-TIME IP: MOCK-IP";
+const VW_TOTP_MESSAGE: &str = "Invalid totp() code! Server time: MOCK-SERVER-TIME IP: MOCK-IP";
 
 // ── Mock Vaultwarden ───────────────────────────────────────────────
 
@@ -158,10 +177,10 @@ async fn mock_token(State(m): State<Arc<Mock>>, headers: HeaderMap, body: String
         json_response(
             200,
             json!({
-                "access_token": FAKE_ACCESS_TOKEN,
-                "refresh_token": FAKE_REFRESH_TOKEN,
-                "Key": FAKE_VAULT_KEY,
-                "PrivateKey": FAKE_PRIVATE_KEY,
+                "access_token": fake_access_token(),
+                "refresh_token": fake_refresh_token(),
+                "Key": fake_vault_key(),
+                "PrivateKey": fake_private_key(),
                 "token_type": "Bearer",
             }),
         )
@@ -171,9 +190,9 @@ async fn mock_token(State(m): State<Arc<Mock>>, headers: HeaderMap, body: String
         (Some(p), Some(t)) => {
             let valid = tf.providers.contains(&p.as_str())
                 && match p.as_str() {
-                    "0" => t == TOTP,
-                    "1" => t == EMAIL_CODE,
-                    "3" => t == YUBIKEY,
+                    "0" => t == totp(),
+                    "1" => t == email_code(),
+                    "3" => t == yubikey(),
                     _ => false,
                 };
             if valid {
@@ -193,7 +212,7 @@ async fn mock_send_email(State(m): State<Arc<Mock>>, body: String) -> Response {
 }
 
 async fn start_mock(two_fa: Option<TwoFa>) -> (Arc<Mock>, String) {
-    let expected = crypto::auth_hash(PASSWORD, EMAIL, KDF).unwrap();
+    let expected = crypto::auth_hash(password(), EMAIL, KDF).unwrap();
     let mock = Arc::new(Mock {
         inner: Mutex::new(Inner {
             two_fa,
@@ -623,18 +642,18 @@ impl Harness {
 
     /// Nothing secret in any response, event or log line.
     fn assert_no_leaks(&self, extra: &[&str]) {
-        let auth_hash = crypto::auth_hash(PASSWORD, EMAIL, KDF).unwrap();
+        let auth_hash = crypto::auth_hash(password(), EMAIL, KDF).unwrap();
         let mut secrets: Vec<String> = vec![
-            PASSWORD.to_string(),
-            WRONG_PASSWORD.to_string(),
+            password().to_string(),
+            wrong_password().to_string(),
             auth_hash.to_string(),
-            FAKE_ACCESS_TOKEN.to_string(),
-            FAKE_REFRESH_TOKEN.to_string(),
-            FAKE_VAULT_KEY.to_string(),
-            FAKE_PRIVATE_KEY.to_string(),
-            TOTP.to_string(),
-            EMAIL_CODE.to_string(),
-            YUBIKEY.to_string(),
+            fake_access_token().to_string(),
+            fake_refresh_token().to_string(),
+            fake_vault_key().to_string(),
+            fake_private_key().to_string(),
+            totp().to_string(),
+            email_code().to_string(),
+            yubikey().to_string(),
         ];
         secrets.extend(extra.iter().map(|s| s.to_string()));
 
@@ -696,7 +715,7 @@ async fn password_sign_in_succeeds_and_shows_the_status_page() {
         }
     }
     let mut b = Browser::new();
-    let r = b.sign_in(&h, PASSWORD).await;
+    let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.location(), "/ui/");
 
@@ -741,7 +760,7 @@ async fn password_sign_in_succeeds_and_shows_the_status_page() {
 async fn the_token_request_follows_the_verified_protocol() {
     let h = harness(Opts::default()).await;
     let mut b = Browser::new();
-    b.sign_in(&h, PASSWORD).await;
+    b.sign_in(&h, password()).await;
 
     let (headers, form) = h.mock.with(|m| m.token_calls[0].clone());
     assert_eq!(headers["device-type"], "22");
@@ -759,10 +778,10 @@ async fn the_token_request_follows_the_verified_protocol() {
     assert!(!form.contains_key("twoFactorProvider"));
     assert!(!form.contains_key("twoFactorRemember"));
     // The password itself is never sent; the hash is.
-    assert_ne!(form["password"], PASSWORD);
+    assert_ne!(form["password"], password());
     assert_eq!(
         form["password"],
-        crypto::auth_hash(PASSWORD, EMAIL, KDF).unwrap().as_str()
+        crypto::auth_hash(password(), EMAIL, KDF).unwrap().as_str()
     );
     assert_eq!(h.mock.with(|m| m.prelogin_calls), 1);
 }
@@ -770,8 +789,8 @@ async fn the_token_request_follows_the_verified_protocol() {
 #[tokio::test]
 async fn the_account_email_is_cached_after_the_first_lookup() {
     let h = harness(Opts::default()).await;
-    Browser::new().sign_in(&h, PASSWORD).await;
-    Browser::new().sign_in(&h, PASSWORD).await;
+    Browser::new().sign_in(&h, password()).await;
+    Browser::new().sign_in(&h, password()).await;
     assert_eq!(fake_vault(&h.app).status_calls(), 1);
 }
 
@@ -781,7 +800,7 @@ async fn a_concurrent_sign_in_is_refused_before_any_work() {
     // Another verification is in flight.
     let held = h.ui.login_gate.try_acquire().expect("gate free");
     let mut b = Browser::new();
-    let r = b.sign_in(&h, PASSWORD).await;
+    let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         h.mock.with(|m| m.prelogin_calls),
@@ -791,7 +810,7 @@ async fn a_concurrent_sign_in_is_refused_before_any_work() {
     assert_eq!(h.mock.token_calls(), 0, "no token request while busy");
     drop(held);
     // Not counted as a failure: the next attempt goes through.
-    let r = Browser::new().sign_in(&h, PASSWORD).await;
+    let r = Browser::new().sign_in(&h, password()).await;
     assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(h.mock.with(|m| m.prelogin_calls), 1);
 }
@@ -829,7 +848,7 @@ async fn the_gate_stays_held_until_the_derivation_ends_even_if_the_request_is_dr
     // is running.
     let mut b = Browser::new();
     tokio::select! {
-        _ = b.sign_in(&h, PASSWORD) => panic!("the sign-in cannot finish while the derivation waits"),
+        _ = b.sign_in(&h, password()) => panic!("the sign-in cannot finish while the derivation waits"),
         _ = started.notified() => {}
     }
 
@@ -837,7 +856,7 @@ async fn the_gate_stays_held_until_the_derivation_ends_even_if_the_request_is_dr
     // before any work, so it cannot start a second derivation.
     assert!(h.ui.login_gate.try_acquire().is_err(), "gate still held");
     let prelogins = h.mock.with(|m| m.prelogin_calls);
-    let r = Browser::new().sign_in(&h, PASSWORD).await;
+    let r = Browser::new().sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(h.mock.with(|m| m.prelogin_calls), prelogins, "no new work");
 
@@ -865,7 +884,7 @@ async fn an_unauthenticated_vault_means_no_sign_in() {
     let h = harness(Opts::default()).await;
     fake_vault(&h.app).set_email(None);
     let mut b = Browser::new();
-    let r = b.sign_in(&h, PASSWORD).await;
+    let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY);
     assert_eq!(
         h.mock.token_calls(),
@@ -898,7 +917,7 @@ async fn a_second_tab_keeps_the_same_login_token() {
         .post(
             &h,
             "/ui/login",
-            &[("csrf", &first.csrf()), ("password", PASSWORD)],
+            &[("csrf", &first.csrf()), ("password", password())],
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
@@ -908,7 +927,7 @@ async fn a_second_tab_keeps_the_same_login_token() {
 async fn wrong_password_fails_with_a_generic_message() {
     let h = harness(Opts::default()).await;
     let mut b = Browser::new();
-    let r = b.sign_in(&h, WRONG_PASSWORD).await;
+    let r = b.sign_in(&h, wrong_password()).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(r.body.contains("Invalid password or code."));
     assert!(b.cookie("__Host-fw_session").is_none());
@@ -949,7 +968,7 @@ async fn hostile_kdf_parameters_from_the_server_are_refused() {
     ] {
         h.mock.with(|m| m.prelogin_body = Some(body.to_string()));
         let mut b = Browser::new();
-        let r = b.sign_in(&h, PASSWORD).await;
+        let r = b.sign_in(&h, password()).await;
         assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{body}");
     }
     assert_eq!(h.mock.token_calls(), 0, "the password was never derived");
@@ -961,7 +980,7 @@ async fn upstream_rate_limit_and_errors_are_reported_without_counting() {
     let mut b = Browser::new();
 
     h.mock.with(|m| m.token_status = Some(429));
-    let r = b.sign_in(&h, PASSWORD).await;
+    let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(r.body.contains("Too many attempts"));
     assert_eq!(
@@ -970,14 +989,14 @@ async fn upstream_rate_limit_and_errors_are_reported_without_counting() {
     );
 
     h.mock.with(|m| m.token_status = Some(500));
-    let r = b.sign_in(&h, PASSWORD).await;
+    let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY);
     assert_eq!(h.last_login_event()["event"]["reason"], "upstream_error");
 
     // Neither counts towards the lockouts: eight more would otherwise lock.
     h.mock.with(|m| m.token_status = None);
     for _ in 0..4 {
-        let r = b.sign_in(&h, WRONG_PASSWORD).await;
+        let r = b.sign_in(&h, wrong_password()).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     }
     h.assert_no_leaks(&[]);
@@ -987,7 +1006,7 @@ async fn upstream_rate_limit_and_errors_are_reported_without_counting() {
 async fn a_new_sign_in_rotates_the_session_and_ends_the_old_one() {
     let h = harness(Opts::default()).await;
     let mut first = Browser::new();
-    first.sign_in(&h, PASSWORD).await;
+    first.sign_in(&h, password()).await;
     let old = first.cookie("__Host-fw_session").unwrap().to_string();
     assert_eq!(first.get(&h, "/ui/").await.status, StatusCode::OK);
 
@@ -997,7 +1016,11 @@ async fn a_new_sign_in_rotates_the_session_and_ends_the_old_one() {
     let csrf = second.get(&h, "/ui/login").await.csrf();
     second.set_cookie_value("__Host-fw_session", &old);
     let r = second
-        .post(&h, "/ui/login", &[("csrf", &csrf), ("password", PASSWORD)])
+        .post(
+            &h,
+            "/ui/login",
+            &[("csrf", &csrf), ("password", password())],
+        )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     let new = second.cookie("__Host-fw_session").unwrap().to_string();
@@ -1010,7 +1033,7 @@ async fn a_new_sign_in_rotates_the_session_and_ends_the_old_one() {
 // ── Sign-in: second factor ────────────────────────────────────────────────────
 
 async fn start_two_factor(h: &Harness, b: &mut Browser) -> Resp {
-    let r = b.sign_in(h, PASSWORD).await;
+    let r = b.sign_in(h, password()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     assert_eq!(r.location(), "/ui/login/2fa");
     r
@@ -1051,7 +1074,7 @@ async fn totp_second_factor_signs_in() {
     assert!(!page.body.contains("Send code"));
     assert_security_headers(&page);
 
-    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    let r = b.second_factor(&h, "0", "verify", totp()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.location(), "/ui/");
     assert!(b.cookie("__Host-fw_session").is_some());
@@ -1069,7 +1092,7 @@ async fn totp_second_factor_signs_in() {
     // The second request carried the provider and token, and never "remember".
     let (_, form) = h.mock.with(|m| m.token_calls[1].clone());
     assert_eq!(form["twoFactorProvider"], "0");
-    assert_eq!(form["twoFactorToken"], TOTP);
+    assert_eq!(form["twoFactorToken"], totp());
     assert!(!form.contains_key("twoFactorRemember"));
     h.assert_no_leaks(&[]);
 }
@@ -1083,7 +1106,14 @@ async fn a_totp_code_with_a_space_is_accepted() {
     .await;
     let mut b = Browser::new();
     start_two_factor(&h, &mut b).await;
-    let r = b.second_factor(&h, "0", "verify", "123 456").await;
+    let r = b
+        .second_factor(
+            &h,
+            "0",
+            "verify",
+            &format!("{} {}", &totp()[..3], &totp()[3..]),
+        )
+        .await;
     assert_eq!(r.location(), "/ui/");
 }
 
@@ -1135,7 +1165,7 @@ async fn malformed_codes_are_not_sent_upstream_or_counted() {
     }
     assert_eq!(h.mock.token_calls(), before);
     // Still three real attempts left.
-    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    let r = b.second_factor(&h, "0", "verify", totp()).await;
     assert_eq!(r.location(), "/ui/");
 }
 
@@ -1165,7 +1195,7 @@ async fn email_second_factor_sends_a_code_and_limits_resends() {
     // (serde_json orders object keys), so the mock never has to parse it.
     let expected = json!({
         "email": EMAIL,
-        "masterPasswordHash": crypto::auth_hash(PASSWORD, EMAIL, KDF).unwrap().as_str(),
+        "masterPasswordHash": crypto::auth_hash(password(), EMAIL, KDF).unwrap().as_str(),
         "deviceIdentifier": crate::ui::vw_login::device_identifier(EMAIL).to_string(),
     })
     .to_string();
@@ -1184,7 +1214,7 @@ async fn email_second_factor_sends_a_code_and_limits_resends() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(h.mock.with(|m| m.send_calls.len()), 2);
 
-    let r = b.second_factor(&h, "1", "verify", EMAIL_CODE).await;
+    let r = b.second_factor(&h, "1", "verify", email_code()).await;
     assert_eq!(r.location(), "/ui/");
     let e = h.last_login_event();
     assert_eq!(e["ferrowarden"]["details"]["provider"], "email");
@@ -1228,7 +1258,7 @@ async fn yubikey_second_factor_signs_in() {
     start_two_factor(&h, &mut b).await;
     let page = b.get(&h, "/ui/login/2fa").await;
     assert!(page.body.contains("maxlength=\"44\""));
-    let r = b.second_factor(&h, "3", "verify", YUBIKEY).await;
+    let r = b.second_factor(&h, "3", "verify", yubikey()).await;
     assert_eq!(r.location(), "/ui/");
     assert_eq!(
         h.last_login_event()["ferrowarden"]["details"]["provider"],
@@ -1269,7 +1299,7 @@ async fn several_providers_can_be_chosen_and_only_offered_ones_work() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     // The selected provider is the one used.
-    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    let r = b.second_factor(&h, "0", "verify", totp()).await;
     assert_eq!(r.location(), "/ui/");
 }
 
@@ -1284,7 +1314,7 @@ async fn accounts_with_only_unsupported_providers_get_a_clear_message() {
     })
     .await;
     let mut b = Browser::new();
-    let r = b.sign_in(&h, PASSWORD).await;
+    let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(r.body.contains("authenticator app"));
     assert!(r.body.contains("YubiKey"));
@@ -1328,7 +1358,7 @@ async fn a_pending_login_that_expires_during_the_code_check_gets_no_session() {
     h.mock.with(|m| {
         m.on_code_check = Some(Arc::new(move || ui.advance(Duration::from_secs(181))));
     });
-    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    let r = b.second_factor(&h, "0", "verify", totp()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.location(), "/ui/login?m=failed");
     assert!(b.cookie("__Host-fw_session").is_none(), "no session");
@@ -1354,7 +1384,7 @@ async fn a_pending_login_replaced_during_the_code_check_gets_no_session_and_stay
     h.mock.with(|m| {
         m.on_code_check = Some(Arc::new(move || {
             let login = crate::ui::session::PendingLogin::new(
-                zeroize::Zeroizing::new("hash".to_string()),
+                zeroize::Zeroizing::new(crate::test_values::random_secret()),
                 EMAIL.to_string(),
                 crate::ui::vw_login::TwoFactorRequired {
                     providers: vec![Provider::Authenticator],
@@ -1366,7 +1396,7 @@ async fn a_pending_login_replaced_during_the_code_check_gets_no_session_and_stay
             ui.pending.lock().unwrap().set(login).unwrap();
         }));
     });
-    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    let r = b.second_factor(&h, "0", "verify", totp()).await;
     assert_eq!(r.location(), "/ui/login?m=failed");
     assert!(b.cookie("__Host-fw_session").is_none(), "no session");
     assert!(
@@ -1395,7 +1425,7 @@ async fn a_pending_login_is_bound_to_the_client_ip() {
     let page = thief.get(&h, "/ui/login/2fa").await;
     assert_eq!(page.location(), "/ui/login?m=expired");
     // The owner is unaffected.
-    let r = owner.second_factor(&h, "0", "verify", TOTP).await;
+    let r = owner.second_factor(&h, "0", "verify", totp()).await;
     assert_eq!(r.location(), "/ui/");
 }
 
@@ -1425,7 +1455,7 @@ async fn five_wrong_passwords_lock_the_ip_before_any_upstream_call() {
     let mut b = Browser::new();
     for _ in 0..5 {
         assert_eq!(
-            b.sign_in(&h, WRONG_PASSWORD).await.status,
+            b.sign_in(&h, wrong_password()).await.status,
             StatusCode::UNAUTHORIZED
         );
     }
@@ -1436,7 +1466,7 @@ async fn five_wrong_passwords_lock_the_ip_before_any_upstream_call() {
     );
 
     // Locked: even the right password is refused, and nothing is called.
-    let r = b.sign_in(&h, PASSWORD).await;
+    let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(r.body.contains("Too many attempts"));
     assert!(
@@ -1457,7 +1487,7 @@ async fn five_wrong_passwords_lock_the_ip_before_any_upstream_call() {
 
     // Fifteen minutes later the lock is over.
     h.ui.advance(Duration::from_secs(15 * 60 + 1));
-    let r = b.sign_in(&h, PASSWORD).await;
+    let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     h.assert_no_leaks(&[]);
 }
@@ -1474,7 +1504,7 @@ async fn ten_failures_across_ips_lock_every_password_submission() {
         let mut b = Browser::from(&format!("198.51.100.{n}"));
         for _ in 0..2 {
             assert_eq!(
-                b.sign_in(&h, WRONG_PASSWORD).await.status,
+                b.sign_in(&h, wrong_password()).await.status,
                 StatusCode::UNAUTHORIZED
             );
         }
@@ -1482,7 +1512,7 @@ async fn ten_failures_across_ips_lock_every_password_submission() {
     let calls = h.mock.token_calls();
     // A sixth, clean address is refused too.
     let mut fresh = Browser::from("203.0.113.9");
-    let r = fresh.sign_in(&h, PASSWORD).await;
+    let r = fresh.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(h.mock.token_calls(), calls);
     assert_eq!(
@@ -1511,7 +1541,7 @@ async fn wrong_codes_count_towards_the_lockouts() {
     let r = b.get(&h, "/ui/login/2fa").await;
     assert_eq!(r.status, StatusCode::OK);
     let calls = h.mock.token_calls();
-    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    let r = b.second_factor(&h, "0", "verify", totp()).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         h.mock.token_calls(),
@@ -1531,9 +1561,9 @@ async fn login_post_needs_a_matching_csrf_token() {
 
     // Missing, wrong and empty tokens.
     for fields in [
-        vec![("password", PASSWORD)],
-        vec![("csrf", "wrong-token"), ("password", PASSWORD)],
-        vec![("csrf", ""), ("password", PASSWORD)],
+        vec![("password", password())],
+        vec![("csrf", "wrong-token"), ("password", password())],
+        vec![("csrf", ""), ("password", password())],
     ] {
         let r = b.post(&h, "/ui/login", &fields).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{fields:?}");
@@ -1541,14 +1571,22 @@ async fn login_post_needs_a_matching_csrf_token() {
     // Right field, but no login cookie (an attacker's form cannot set it).
     let mut other = Browser::new();
     let r = other
-        .post(&h, "/ui/login", &[("csrf", &csrf), ("password", PASSWORD)])
+        .post(
+            &h,
+            "/ui/login",
+            &[("csrf", &csrf), ("password", password())],
+        )
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     // Right field, other person's cookie.
     let mut mismatch = Browser::new();
     mismatch.get(&h, "/ui/login").await;
     let r = mismatch
-        .post(&h, "/ui/login", &[("csrf", &csrf), ("password", PASSWORD)])
+        .post(
+            &h,
+            "/ui/login",
+            &[("csrf", &csrf), ("password", password())],
+        )
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
@@ -1559,7 +1597,11 @@ async fn login_post_needs_a_matching_csrf_token() {
         .all(|e| e["http"]["response"]["status_code"] == 403));
     // The matching pair works.
     let r = b
-        .post(&h, "/ui/login", &[("csrf", &csrf), ("password", PASSWORD)])
+        .post(
+            &h,
+            "/ui/login",
+            &[("csrf", &csrf), ("password", password())],
+        )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
 }
@@ -1569,7 +1611,7 @@ async fn cross_site_and_headerless_posts_are_rejected() {
     let h = harness(Opts::default()).await;
     let mut b = Browser::new();
     let csrf = b.get(&h, "/ui/login").await.csrf();
-    let fields = [("csrf", csrf.as_str()), ("password", PASSWORD)];
+    let fields = [("csrf", csrf.as_str()), ("password", password())];
 
     for headers in [
         vec![("sec-fetch-site", "cross-site")],
@@ -1607,7 +1649,11 @@ async fn forms_are_parsed_strictly() {
         .post(
             &h,
             "/ui/login",
-            &[("csrf", &csrf), ("password", PASSWORD), ("email", "x@y.z")],
+            &[
+                ("csrf", &csrf),
+                ("password", password()),
+                ("email", "x@y.z"),
+            ],
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "unknown field");
@@ -1617,7 +1663,7 @@ async fn forms_are_parsed_strictly() {
             "/ui/login",
             &[
                 ("csrf", &csrf),
-                ("password", PASSWORD),
+                ("password", password()),
                 ("password", "other"),
             ],
         )
@@ -1672,7 +1718,7 @@ async fn forms_are_parsed_strictly() {
 async fn logout_needs_the_session_csrf_token_and_destroys_the_session() {
     let h = harness(Opts::default()).await;
     let mut b = Browser::new();
-    b.sign_in(&h, PASSWORD).await;
+    b.sign_in(&h, password()).await;
     let csrf = b.get(&h, "/ui/").await.csrf();
     let session = b.cookie("__Host-fw_session").unwrap().to_string();
 
@@ -1721,7 +1767,7 @@ async fn logout_needs_the_session_csrf_token_and_destroys_the_session() {
 async fn sessions_expire_when_idle_and_at_the_absolute_limit() {
     let h = harness(Opts::default()).await;
     let mut b = Browser::new();
-    b.sign_in(&h, PASSWORD).await;
+    b.sign_in(&h, password()).await;
 
     // Activity keeps it alive past the idle limit ...
     for _ in 0..3 {
@@ -1737,7 +1783,7 @@ async fn sessions_expire_when_idle_and_at_the_absolute_limit() {
     assert_eq!(b.get(&h, "/ui/").await.location(), "/ui/login");
 
     // The absolute limit: 8 hours, however active.
-    b.sign_in(&h, PASSWORD).await;
+    b.sign_in(&h, password()).await;
     let mut elapsed = Duration::ZERO;
     loop {
         h.ui.advance(Duration::from_secs(10 * 60));
@@ -1762,7 +1808,10 @@ async fn at_most_eight_sessions_exist_at_once() {
     let mut browsers = Vec::new();
     for _ in 0..9 {
         let mut b = Browser::new();
-        assert_eq!(b.sign_in(&h, PASSWORD).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            b.sign_in(&h, password()).await.status,
+            StatusCode::SEE_OTHER
+        );
         browsers.push(b);
     }
     // The oldest was evicted.
@@ -1790,7 +1839,7 @@ async fn routes_redirect_and_unknown_paths_follow_the_session() {
             "{path}"
         );
     }
-    b.sign_in(&h, PASSWORD).await;
+    b.sign_in(&h, password()).await;
     assert_eq!(
         b.get(&h, "/ui/nothing-here").await.status,
         StatusCode::NOT_FOUND
@@ -1815,7 +1864,7 @@ async fn every_response_carries_the_security_headers() {
         b.post_with(&h, "/ui/login", &[], &[]).await, // 403
         b.get(&h, &css_path).await,
     ];
-    b.sign_in(&h, PASSWORD).await;
+    b.sign_in(&h, password()).await;
     responses.push(b.get(&h, "/ui/").await);
     responses.push(b.get(&h, "/ui/nope").await);
     for r in &responses {
@@ -1868,7 +1917,7 @@ async fn plain_http_is_refused_without_the_form() {
     }
     // A POST never reaches the handler either.
     let r = b
-        .post(&h, "/ui/login", &[("csrf", "x"), ("password", PASSWORD)])
+        .post(&h, "/ui/login", &[("csrf", "x"), ("password", password())])
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(h.mock.token_calls(), 0);
@@ -1972,7 +2021,7 @@ async fn behind_a_proxy_the_origin_is_the_forwarded_one() {
         let r = b.send(&h, Method::GET, "/ui/login", &proxy, None).await;
         r.csrf()
     };
-    let fields = [("csrf", csrf.as_str()), ("password", PASSWORD)];
+    let fields = [("csrf", csrf.as_str()), ("password", password())];
     let mut headers = proxy.to_vec();
     // Origin of the public name: accepted.
     headers.push(("origin", "https://vault.example.test"));
@@ -1989,7 +2038,7 @@ async fn insecure_http_serves_the_form_over_plain_http() {
     })
     .await;
     let mut b = Browser::new();
-    let r = b.sign_in(&h, PASSWORD).await;
+    let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     let status = b.get(&h, "/ui/").await;
     assert_eq!(status.status, StatusCode::OK);
@@ -2035,7 +2084,7 @@ async fn the_ui_router_does_not_serve_the_api() {
 async fn the_status_page_counts_keys_and_dropped_events() {
     let h = harness(Opts::default()).await;
     let mut b = Browser::new();
-    b.sign_in(&h, PASSWORD).await;
+    b.sign_in(&h, password()).await;
     h.app.set_locked("test").await;
     let page = b.get(&h, "/ui/").await;
     assert!(page.body.contains("Locked"));

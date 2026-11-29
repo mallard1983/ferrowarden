@@ -38,9 +38,7 @@ fn open(k: &SymKey, v: &Value) -> String {
 fn item(own_key: bool) -> (Value, SymKey) {
     let org = org_key();
     let (wrapped, k) = if own_key {
-        let bytes: Vec<u8> = (0..64u8)
-            .map(|i| i.wrapping_mul(5).wrapping_add(3))
-            .collect();
+        let bytes = crate::test_values::random_bytes::<64>();
         (
             json!(encrypt(&org, &bytes).unwrap()),
             SymKey::from_slice(&bytes).unwrap(),
@@ -82,7 +80,7 @@ fn item(own_key: bool) -> (Value, SymKey) {
         },
         "fields": [
             {"name": enc("ferrowarden_created_by"), "value": enc("homelab"), "type": 0, "linkedId": null},
-            {"name": enc("api key"), "value": enc("FIELD-VALUE"), "type": 1, "linkedId": null},
+            {"name": enc("api key"), "value": enc(&crate::test_values::random_secret()), "type": 1, "linkedId": null},
         ],
         "passwordHistory": null,
         "secureNote": null,
@@ -687,7 +685,8 @@ fn a_commit_refuses_a_password_that_is_not_the_one_the_rotation_started_from() {
     for own_key in [false, true] {
         let (mut after, k) = started(own_key);
         // A person changes the password: another ciphertext.
-        after["login"]["password"] = json!(encrypt_str(&k, "A-PERSONS-NEW-PASSWORD").unwrap());
+        after["login"]["password"] =
+            json!(encrypt_str(&k, &crate::test_values::random_secret()).unwrap());
         assert_eq!(
             commit(&after, &org_key(), REVISION, NOW, &rid(&after)).unwrap_err(),
             RotateError::PasswordChanged,
@@ -721,7 +720,8 @@ fn the_same_password_text_encrypted_again_is_a_change() {
 fn a_replaced_pending_value_is_a_mismatch_for_a_commit() {
     let (mut after, k) = started(true);
     let right = rid(&after);
-    after["fields"][2]["value"] = json!(encrypt_str(&k, "A-PERSONS-OWN-VALUE").unwrap());
+    after["fields"][2]["value"] =
+        json!(encrypt_str(&k, &crate::test_values::random_secret()).unwrap());
     assert_eq!(
         commit(&after, &org_key(), REVISION, NOW, &right).unwrap_err(),
         RotateError::RotationMismatch

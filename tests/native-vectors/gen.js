@@ -12,9 +12,13 @@
  * The RSA key is a throwaway 2048-bit key generated for these tests only; it
  * protects nothing and appears in no vault.
  *
- * Regenerate (the output is committed):
+ * Regenerate (the output is committed). The output goes to a temporary file
+ * and replaces vectors.json only if the generator succeeds, so a failed run
+ * (no Docker, no Node) leaves the committed vectors as they were:
+ *   out=src/vault/native/testdata/vectors.json
  *   docker run --rm -v "$PWD":/w -w /w node:26-slim \
- *     node tests/native-vectors/gen.js > src/vault/native/testdata/vectors.json
+ *     node tests/native-vectors/gen.js > "$out.tmp" \
+ *     && mv "$out.tmp" "$out" || rm -f "$out.tmp"
  *
  * Only the RSA ciphertexts and the RSA key differ between runs (OAEP padding
  * is randomised); keep the committed file unless a vector needs to change.
@@ -80,5 +84,16 @@ out.rsa = {
   sha1: `4.${rsaEnc('sha1')}`,
   sha256: `3.${rsaEnc('sha256')}`,
 };
+
+// ── HKDF-Expand, RFC 5869 appendix A.1 (published test case) ─────────────────
+out.hkdf_rfc5869_case1 = {
+  prk: '077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5',
+  info: 'f0f1f2f3f4f5f6f7f8f9',
+  okm: '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865',
+};
+// Cross-check the RFC values against the local HKDF-Expand.
+if (hex(hkdfExpand(Buffer.from(out.hkdf_rfc5869_case1.prk, 'hex'), Buffer.from(out.hkdf_rfc5869_case1.info, 'hex'), 42)) !== out.hkdf_rfc5869_case1.okm) {
+  throw new Error('HKDF-Expand does not reproduce RFC 5869 test case 1');
+}
 
 process.stdout.write(JSON.stringify(out, null, 2) + '\n');
