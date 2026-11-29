@@ -96,7 +96,7 @@ and point the proxy at `https://<this-host>:8443`. Pangolin accepts the internal
 
 ```sh
 docker compose run --rm internal-certs                     # (re)issues the cert with the new names
-docker compose cp internal-certs:/pki/ca.crt ./vault-ca.crt  # then trust vault-ca.crt (see Step 4 below)
+docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt  # the published CA bundle; then trust vault-ca.crt (see Step 4 below)
 docker compose restart vaultwarden
 ```
 
@@ -109,7 +109,7 @@ It reads the same settings as the shell script it replaced (set them in the serv
 | Variable | Default | Meaning |
 |---|---|---|
 | `PKI_DIR` | `/pki` | The `internal-pki` volume: CA, certificate, keys. |
-| `CA_PUBLIC_DIR` | `/ca-public` | The `internal-ca-public` volume: a copy of `ca.crt`, nothing else. Ferrowarden mounts this one. |
+| `CA_PUBLIC_DIR` | `/ca-public` | The `internal-ca-public` volume: `ca.crt`, a PEM **bundle** of CA certificates (see [Renewing the CA](#renewing-the-ca)), nothing else and never a key. Ferrowarden mounts this one. |
 | `VW_HOSTNAME` | `vaultwarden` | The certificate's subject and first name. |
 | `VW_EXTRA_SANS` | empty | Comma-separated extra names and IP addresses. An entry with `:` is an IPv6 address, an entry of only digits and dots is an IPv4 address, anything else is a DNS name. Spaces are ignored and empty entries skipped. An entry that does not parse is an error that names it, and nothing is written. |
 
@@ -117,13 +117,15 @@ Files in `PKI_DIR`, as before:
 
 | File | Mode | What it is |
 |---|---|---|
-| `ca.crt` | 0644 | The CA certificate: ECDSA P-256, `CN=ferrowarden-internal-ca`, valid 10 years, `CA:TRUE, pathlen:0`. |
-| `ca.key` | 0600 | The CA private key (PKCS#8). It never leaves this volume. |
+| `ca.crt` | 0644 | The current CA certificate: ECDSA P-256, `CN=ferrowarden-internal-ca-YYYY` (the year it was made; a CA from an earlier release is named `ferrowarden-internal-ca` and is kept as it is), valid 10 years, `CA:TRUE, pathlen:0`. |
+| `ca.key` | 0600 | The current CA private key (PKCS#8). It never leaves this volume. |
+| `ca-next.crt`, `ca-next.key` | 0644, 0600 | The next CA, present only during the year before the current one ends. |
+| `ca-previous.crt` | 0644 | The certificate (never the key) of the CA that was replaced, kept until it expires. |
 | `vaultwarden.crt` | 0644 | The server certificate: ECDSA P-256, valid 825 days, `serverAuth` only, the names above as SANs. |
 | `vaultwarden.key` | 0600 | The server private key (PKCS#8). |
 | `vaultwarden.sans` | 0644 | The SAN list the certificate was issued for, for example `DNS:vaultwarden,DNS:localhost,IP:127.0.0.1`. |
 
-Every file is written to a temporary file in the same directory, synced and renamed, so a reader never sees a half-written file, and a private key is created with mode 0600 from its first byte. Only `ca.crt` is copied to `CA_PUBLIC_DIR`, on every run. Nothing it prints or logs contains key material.
+Every file is written to a temporary file in the same directory, synced and renamed, so a reader never sees a half-written file, and a private key is created with mode 0600 from its first byte. Only CA certificates are published to `CA_PUBLIC_DIR`, as one `ca.crt`, on every run. Nothing it prints or logs contains key material.
 
 **Renewal rules.** The CA is created once and reused. That includes a CA made by an earlier release with openssl: an existing install keeps its CA, so Ferrowarden and anything you imported `ca.crt` into keep trusting it, and a certificate issued now under that CA verifies against it. The server certificate is issued again when:
 
@@ -135,9 +137,38 @@ Every file is written to a temporary file in the same directory, synced and rena
 
 Each run says which: `[certs] Internal CA exists`, `[certs] Vaultwarden certificate is valid`, or the reason followed by `[certs] Issuing Vaultwarden certificate for ...`. Vaultwarden loads its certificate at start, so restart it after a renewal (`docker compose restart vaultwarden`).
 
+**Renewing the CA.** The CA is renewed before it expires, in two phases with an overlap, so that nothing that trusts the published `ca.crt` stops working at the switch. See [Renewing the CA](#renewing-the-ca) below.
+
 **A half-written CA.** If only one of `ca.crt` and `ca.key` exists, or `ca.key` is not the key of `ca.crt`, the command stops with an error that says which file is missing or wrong and changes nothing: it never makes a new CA beside an old file you may still need. Restore the missing file from a backup, or start over as below. A new CA is written as a pair: if the second file cannot be written, the first is removed again.
 
 **Regenerating.** Delete `ca.crt` and `ca.key` from the `internal-pki` volume (or remove the volume) and run `docker compose up -d` again: a new CA and certificate are made and the public copy follows. Ferrowarden picks up the new CA on restart. Anyone who imported the old `ca.crt` must import the new one.
+
+### Renewing the CA
+
+The CA lives 10 years. `internal-certs` renews it ahead of time, using the clock of each run:
+
+| When the current CA has | What `internal-certs` does |
+|---|---|
+| more than 365 days left | Nothing. |
+| 365 days or less, and no next CA | **Prepare.** It makes a next CA (`ca-next.crt`, `ca-next.key`, named for the year it is made) and publishes `ca.crt` as a bundle of the current CA, then the next one. It logs the current CA's end date and what to do. The current CA keeps signing; the Vaultwarden certificate does not change. |
+| 90 days or less, and a next CA | **Switch.** The next CA becomes `ca.crt` and `ca.key`. The old certificate becomes `ca-previous.crt` and its key is deleted. The Vaultwarden certificate is issued again under the new CA. The published bundle is now the new CA, then the previous one. |
+| already expired | It makes a new CA and switches to it in the same run, and logs a warning that names the expired CA. Nothing trusts an expired CA anyway. |
+
+A next CA made inside the 90 days (an install that was not running earlier) is switched to by the following run, so clients get one run to take the bundle. The previous CA stays in the bundle, and `ca-previous.crt` in the volume, until its own end date, so a certificate it signed keeps verifying for clients that trust the bundle; after that both are removed. A certificate is never signed under an expired CA, and the Vaultwarden certificate never outlives the CA that signed it (its end date is the earlier of 825 days and the CA's end).
+
+**What to do when the prepare line appears.** Ferrowarden and the Vaultwarden container take the change by themselves: Ferrowarden reads the published bundle (`vault.ca_file`) and trusts both CAs, and Vaultwarden loads the new certificate when it restarts. Anything **you** imported `ca.crt` into (a browser, an operating system trust store, the Bitwarden CLI or another client of the web vault) trusts only the old CA until you import the published bundle. Do it once, any time before the switch (90 days before the end at the latest):
+
+```sh
+docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt   # the published bundle: both CAs
+```
+
+then import `vault-ca.crt` as in [Step 4: Trust the CA on Each Connecting Machine](#step-4-trust-the-ca-on-each-connecting-machine) (an import of a file with two certificates adds both; remove the old entry afterwards if you like). After the switch the new Vaultwarden certificate is signed by the new CA, which you already trust. A client that imported the bundle keeps working across the switch and does not need to do anything again. A client that did not import it fails with a certificate error once the switch happens.
+
+**Crash safety.** The switch is a fixed order of atomic file writes: write `ca-previous.crt`; write the next key over `ca.key` (the commit point: the old key is not needed from there on, because nothing is signed under the old CA again); write the next certificate over `ca.crt`; remove `ca-next.key`, then `ca-next.crt`. Then the Vaultwarden certificate is issued again, with `vaultwarden.sans` as its own commit marker. A run that dies anywhere in this leaves a state the next run finishes, and no CA key that is still needed is ever removed.
+
+**When something is wrong, it stops.** A next CA with one file missing, a key that is not the certificate's key, or a next CA that has already expired is an error that names the files and says how to start the next CA over (remove `ca-next.crt` and `ca-next.key`, then run again; the current CA is not touched). It is never replaced silently.
+
+**Ferrowarden warns when the CA needs attention.** At startup Ferrowarden reads the certificates in `vault.ca_file`. The `startup` event reports `vault_ca_certs` (how many), `vault_ca_not_after` (the latest end among them: the newest CA, which is the one that matters) and `vault_ca_renewal_due` (true when that end is within a year). When it is true, Ferrowarden logs a warning and the admin UI status page shows a line: `internal-certs` is not running, or the CA in `vault.ca_file` is your own and needs renewing. The renewal itself happens in `internal-certs`, a separate process that writes files Ferrowarden does not see, so it is `internal-certs` that logs the renewal; Ferrowarden raises no security event for it. See [operations.md](operations.md#internal-ca-renewal) for how to check and force it.
 
 **The one-shot's hardening.** It runs with no network (`network_mode: none`), a read-only root filesystem, every capability dropped and `no-new-privileges`. It runs as root only because the `internal-pki` volume (also those made by earlier releases) is root-owned with mode-0600 keys and Vaultwarden runs as root; as root without `CAP_DAC_OVERRIDE` or `CAP_CHOWN` it can only write files it owns.
 

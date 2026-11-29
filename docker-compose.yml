@@ -52,7 +52,8 @@ services:
       - "no-new-privileges:true"
     volumes:
       - internal-pki:/pki
-      # Receives a copy of ca.crt only (never the key), for ferrowarden.
+      # Receives ca.crt only (never a key), for ferrowarden: a bundle of the
+      # current CA and, during a renewal, the next and the previous one.
       - internal-ca-public:/ca-public
     environment:
       VW_HOSTNAME: "vaultwarden"
@@ -335,7 +336,8 @@ volumes:
   # Holds the CA private key: back it up with the other volumes or let it be
   # regenerated (Ferrowarden picks up the new CA on restart).
   internal-pki:
-  # Only the CA certificate (ca.crt), copied from internal-pki by internal-certs.
+  # Only the CA certificates (one ca.crt bundle), written from internal-pki by
+  # internal-certs.
   # This is what ferrowarden mounts, so it never sees the CA private key.
   internal-ca-public:
 

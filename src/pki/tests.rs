@@ -361,8 +361,8 @@ fn the_issued_certificates_carry_the_documented_extensions() {
     // CA
     let ca_der = der_of(&read(&d, "ca.crt"));
     let ca = parse(&ca_der);
-    assert_eq!(ca.subject().to_string(), "CN=ferrowarden-internal-ca");
-    assert_eq!(ca.issuer().to_string(), "CN=ferrowarden-internal-ca");
+    assert_eq!(ca.subject().to_string(), "CN=ferrowarden-internal-ca-2027");
+    assert_eq!(ca.issuer().to_string(), "CN=ferrowarden-internal-ca-2027");
     assert!(
         ca.raw_serial()[0] & 0x80 == 0,
         "the serial number is positive"
@@ -383,7 +383,7 @@ fn the_issued_certificates_carry_the_documented_extensions() {
     let crt_der = der_of(&read(&d, "vaultwarden.crt"));
     let crt = parse(&crt_der);
     assert_eq!(crt.subject().to_string(), "CN=vaultwarden");
-    assert_eq!(crt.issuer().to_string(), "CN=ferrowarden-internal-ca");
+    assert_eq!(crt.issuer().to_string(), "CN=ferrowarden-internal-ca-2027");
     let bc = crt.basic_constraints().unwrap().unwrap();
     assert!(bc.critical && !bc.value.ca);
     let ku = crt.key_usage().unwrap().unwrap();
@@ -1223,4 +1223,770 @@ fn an_unreadable_pem_certificate_is_an_error() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("ca.crt"), "{err}");
+}
+
+// ── Renewing the CA ──────────────────────────────────────────────────────────
+
+/// When the CA of a run started at `base()` ends.
+fn ca_end() -> SystemTime {
+    base() + days(3650)
+}
+
+/// `n` days before the CA of a run started at `base()` ends.
+fn before_end(n: u64) -> SystemTime {
+    ca_end() - days(n)
+}
+
+/// Every file of both directories, by name, for "nothing changed" checks.
+fn snapshot(d: &Dirs) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for (prefix, dir) in [("pki/", &d.pki), ("public/", &d.public)] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries {
+                let e = e.unwrap();
+                out.insert(
+                    format!("{prefix}{}", e.file_name().to_string_lossy()),
+                    fs::read(e.path()).unwrap(),
+                );
+            }
+        }
+    }
+    out
+}
+
+fn pems(bundle: &[u8]) -> Vec<CertificateDer<'static>> {
+    CertificateDer::pem_slice_iter(bundle)
+        .map(|c| c.unwrap())
+        .collect()
+}
+
+fn published(d: &Dirs) -> Vec<CertificateDer<'static>> {
+    pems(&fs::read(d.public.join("ca.crt")).unwrap())
+}
+
+fn exists(d: &Dirs, name: &str) -> bool {
+    d.pki.join(name).exists()
+}
+
+fn current_ca(d: &Dirs) -> Ca {
+    load_ca(&d.pki.join("ca.crt"), &d.pki.join("ca.key")).unwrap()
+}
+
+fn next_ca(d: &Dirs) -> Ca {
+    load_ca(&d.pki.join("ca-next.crt"), &d.pki.join("ca-next.key")).unwrap()
+}
+
+/// Whether a certificate verifies for `name` at `at` against roots taken from
+/// `bundle` (what a client that trusts the published file does).
+fn verifies_with_bundle(bundle: &[u8], leaf_pem: &[u8], at: SystemTime, name: &str) -> bool {
+    let ders = pems(bundle);
+    let anchors: Vec<_> = ders
+        .iter()
+        .map(|d| anchor_from_trusted_cert(d).unwrap())
+        .collect();
+    let leaf = der_of(leaf_pem);
+    let Ok(end_entity) = EndEntityCert::try_from(&leaf) else {
+        return false;
+    };
+    end_entity
+        .verify_for_usage(
+            ALL_VERIFICATION_ALGS,
+            &anchors,
+            &[],
+            unix_time(at).unwrap(),
+            KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .is_ok()
+        && end_entity
+            .verify_is_valid_for_subject_name(&ServerName::try_from(name).unwrap())
+            .is_ok()
+}
+
+fn not_after(pem: &[u8]) -> i64 {
+    let der = der_of(pem);
+    parse(&der).validity().not_after.timestamp()
+}
+
+fn secs(t: SystemTime) -> i64 {
+    unix_secs(t).unwrap()
+}
+
+/// A fresh install, run again 300 days before the CA ends: the state after phase 1.
+fn after_prepare() -> (Dirs, PkiConfig) {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    run_logged(&c, before_end(300)).unwrap();
+    (d, c)
+}
+
+#[test]
+fn outside_the_renewal_window_nothing_changes() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    // The leaf of the first run is gone by now: this run issues a new one, and
+    // the CA has 400 days left, more than the 365 that start the renewal.
+    run_logged(&c, before_end(400)).unwrap();
+    assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+    assert!(!exists(&d, "ca-previous.crt"));
+    let before = snapshot(&d);
+    let log = run_logged(&c, before_end(380)).unwrap();
+    assert_eq!(snapshot(&d), before, "{log}");
+    assert_eq!(published(&d).len(), 1);
+    assert!(!log.contains("next CA"), "{log}");
+}
+
+#[test]
+fn inside_the_renewal_window_a_next_ca_is_made_and_published_beside_the_current_one() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    run_logged(&c, before_end(400)).unwrap();
+    let (ca_crt, ca_key) = (read(&d, "ca.crt"), read(&d, "ca.key"));
+    let (leaf_crt, leaf_key) = (read(&d, "vaultwarden.crt"), read(&d, "vaultwarden.key"));
+
+    let log = run_logged(&c, before_end(300)).unwrap();
+    assert!(log.contains("Created the next CA"), "{log}");
+    assert!(log.contains("must import the published bundle"), "{log}");
+    assert!(
+        log.contains(&date(secs(ca_end()))),
+        "the line names the expiry date: {log}"
+    );
+
+    // The current CA and the leaf are untouched.
+    assert_eq!(read(&d, "ca.crt"), ca_crt);
+    assert_eq!(read(&d, "ca.key"), ca_key);
+    assert_eq!(read(&d, "vaultwarden.crt"), leaf_crt);
+    assert_eq!(read(&d, "vaultwarden.key"), leaf_key);
+    assert!(!exists(&d, "ca-previous.crt"));
+
+    // The next CA is a complete, valid pair with the year in its name.
+    let next = next_ca(&d);
+    assert_eq!(ca_name(&next.parts), "ferrowarden-internal-ca-2036");
+    assert_ne!(next.der.as_ref(), der_of(&ca_crt).as_ref());
+
+    // The bundle is current + next, and only certificates.
+    let bundle = fs::read(d.public.join("ca.crt")).unwrap();
+    let certs = pems(&bundle);
+    assert_eq!(certs.len(), 2);
+    assert_eq!(certs[0].as_ref(), der_of(&ca_crt).as_ref());
+    assert_eq!(certs[1].as_ref(), next.der.as_ref());
+    let text = String::from_utf8(bundle).unwrap();
+    assert!(!text.contains("PRIVATE KEY"));
+    assert_eq!(text.matches("-----BEGIN ").count(), 2);
+
+    // The next run changes nothing more.
+    let before = snapshot(&d);
+    run_logged(&c, before_end(290)).unwrap();
+    assert_eq!(snapshot(&d), before);
+}
+
+#[test]
+fn inside_the_switch_window_the_next_ca_takes_over() {
+    let (d, c) = after_prepare();
+    let old_ca = der_of(&read(&d, "ca.crt"));
+    let old_key_body = key_body(&read(&d, "ca.key"));
+    let next_der = next_ca(&d).der;
+    let old_leaf = read(&d, "vaultwarden.crt");
+
+    let log = run_logged(&c, before_end(60)).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
+    assert!(log.contains("Issuing Vaultwarden certificate"), "{log}");
+
+    let ca = current_ca(&d);
+    assert_eq!(ca.der.as_ref(), next_der.as_ref(), "ca.crt is the next CA");
+    assert_eq!(
+        der_of(&read(&d, "ca-previous.crt")).as_ref(),
+        old_ca.as_ref()
+    );
+    assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+    assert!(
+        !snapshot(&d)
+            .values()
+            .any(|f| String::from_utf8_lossy(f).contains(&old_key_body)),
+        "the old CA key is gone from every file"
+    );
+
+    // The leaf is new, issued under the new CA, and its issuer name is the new
+    // CA's subject byte for byte.
+    let leaf = read(&d, "vaultwarden.crt");
+    assert_ne!(leaf, old_leaf);
+    let leaf_der = der_of(&leaf);
+    assert_eq!(
+        der::parse_cert(&leaf_der).unwrap().issuer_raw,
+        ca.parts.subject_raw
+    );
+    verify_server_cert(&ca, &leaf_der, &c.sans, before_end(60)).unwrap_or_else(|e| panic!("{e}"));
+
+    // The bundle is new + previous.
+    let certs = published(&d);
+    assert_eq!(certs.len(), 2);
+    assert_eq!(certs[0].as_ref(), next_der.as_ref());
+    assert_eq!(certs[1].as_ref(), old_ca.as_ref());
+
+    // And it stays that way until the previous CA expires.
+    let before = snapshot(&d);
+    run_logged(&c, before_end(30)).unwrap();
+    assert_eq!(snapshot(&d), before);
+}
+
+#[test]
+fn a_next_ca_made_inside_the_switch_window_is_switched_to_on_the_following_run() {
+    // An install that was not running until 60 days before the end.
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let old = read(&d, "ca.crt");
+    let log = run_logged(&c, before_end(60)).unwrap();
+    assert!(log.contains("Created the next CA"), "{log}");
+    assert!(
+        !log.contains("Switching"),
+        "clients get one run to take the bundle: {log}"
+    );
+    assert_eq!(read(&d, "ca.crt"), old);
+    assert_eq!(published(&d).len(), 2);
+    let again = run_logged(&c, before_end(59)).unwrap();
+    assert!(again.contains("Switching to the next CA"), "{again}");
+    assert_ne!(read(&d, "ca.crt"), old);
+}
+
+#[test]
+fn an_expired_previous_ca_leaves_the_bundle_and_the_directory() {
+    let (d, c) = after_prepare();
+    run_logged(&c, before_end(60)).unwrap();
+    assert!(exists(&d, "ca-previous.crt"));
+    let leaf = read(&d, "vaultwarden.crt");
+
+    // One day before it ends it is still published; one day after it is not.
+    run_logged(&c, before_end(1)).unwrap();
+    assert!(exists(&d, "ca-previous.crt"));
+    assert_eq!(published(&d).len(), 2);
+
+    let log = run_logged(&c, ca_end() + days(1)).unwrap();
+    assert!(log.contains("was removed from the bundle"), "{log}");
+    assert!(!exists(&d, "ca-previous.crt"));
+    let certs = published(&d);
+    assert_eq!(certs.len(), 1);
+    assert_eq!(certs[0].as_ref(), current_ca(&d).der.as_ref());
+    assert_eq!(read(&d, "vaultwarden.crt"), leaf, "the leaf is still good");
+}
+
+#[test]
+fn an_expired_ca_without_a_next_ca_is_replaced_in_one_run() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let old_ca = read(&d, "ca.crt");
+    let old_key_body = key_body(&read(&d, "ca.key"));
+    let old_leaf = read(&d, "vaultwarden.crt");
+
+    let now = ca_end() + days(30);
+    let log = run_logged(&c, now).unwrap();
+    assert!(log.contains("expired on"), "{log}");
+    assert!(log.contains("must import the new ca.crt"), "{log}");
+
+    let ca = current_ca(&d);
+    assert_ne!(read(&d, "ca.crt"), old_ca);
+    assert!(secs(now) < ca.parts.not_after);
+    assert_eq!(ca_name(&ca.parts), "ferrowarden-internal-ca-2037");
+    assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+    assert!(
+        !exists(&d, "ca-previous.crt"),
+        "an expired CA is not kept in the bundle"
+    );
+    assert_ne!(read(&d, "vaultwarden.crt"), old_leaf);
+    assert!(!snapshot(&d)
+        .values()
+        .any(|f| String::from_utf8_lossy(f).contains(&old_key_body)));
+    let bundle = fs::read(d.public.join("ca.crt")).unwrap();
+    assert_eq!(pems(&bundle).len(), 1);
+    assert!(verifies_with_bundle(
+        &bundle,
+        &read(&d, "vaultwarden.crt"),
+        now,
+        "vaultwarden"
+    ));
+    // Nothing more to do on the next run.
+    let before = snapshot(&d);
+    run_logged(&c, now + days(1)).unwrap();
+    assert_eq!(snapshot(&d), before);
+}
+
+#[test]
+fn the_leaf_never_outlives_its_ca() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    assert_eq!(
+        not_after(&read(&d, "vaultwarden.crt")),
+        secs(base() + SERVER_VALIDITY)
+    );
+    // 400 days before the CA ends, 825 days of leaf would run past it.
+    fs::remove_file(d.pki.join("vaultwarden.crt")).unwrap();
+    run_logged(&c, before_end(400)).unwrap();
+    assert_eq!(
+        not_after(&read(&d, "vaultwarden.crt")),
+        not_after(&read(&d, "ca.crt")),
+        "clamped to the CA's end"
+    );
+}
+
+#[test]
+fn a_leaf_that_ends_with_its_ca_is_not_judged_expiring() {
+    // A CA with 20 days left and a leaf that ends with it: that leaf is as long
+    // as it can be made, so it is good; judged 30 days ahead it would be
+    // reissued, unchanged, on every run.
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    run_logged(&c, before_end(20)).unwrap();
+    let ca = current_ca(&d);
+    let problem = server_cert_problem(
+        &c,
+        &ca,
+        before_end(19),
+        &d.pki.join("vaultwarden.crt"),
+        &d.pki.join("vaultwarden.key"),
+        &d.pki.join("vaultwarden.sans"),
+    );
+    assert_eq!(problem, None);
+    // Once the CA has switched, the leaf is new under the new CA, and stable.
+    let log = run_logged(&c, before_end(19)).unwrap();
+    assert!(log.contains("Switching"), "{log}");
+    let before = snapshot(&d);
+    run_logged(&c, before_end(18)).unwrap();
+    assert_eq!(snapshot(&d), before);
+}
+
+#[test]
+fn a_certificate_is_never_signed_under_an_expired_ca() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let ca = current_ca(&d);
+    let err = issue_server_cert(&c, &ca, ca_end() + days(1))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("ferrowarden-internal-ca-2027") && err.contains("expired on"),
+        "{err}"
+    );
+    assert!(issue_server_cert(&c, &ca, ca_end() - days(1)).is_ok());
+
+    // And an existing leaf is not reported good under an expired CA.
+    let leaf = der_of(&read(&d, "vaultwarden.crt"));
+    let never = verify_server_cert(&ca, &leaf, &c.sans, ca_end() + days(1));
+    assert!(matches!(never, Err(VerifyFailure::CaExpired)));
+}
+
+#[test]
+fn a_broken_next_pair_is_an_error_and_changes_nothing() {
+    type Break = fn(&Dirs);
+    let cases: [(&str, Break, &str); 4] = [
+        (
+            "key missing",
+            |d| fs::remove_file(d.pki.join("ca-next.key")).unwrap(),
+            "ca-next.key is missing",
+        ),
+        (
+            "certificate missing",
+            |d| fs::remove_file(d.pki.join("ca-next.crt")).unwrap(),
+            "ca-next.crt is missing",
+        ),
+        (
+            "key of another CA",
+            |d| {
+                let (_, other_key) = create_ca(base()).unwrap();
+                fs::write(d.pki.join("ca-next.key"), other_key).unwrap();
+            },
+            "is not the key of",
+        ),
+        (
+            "unreadable key",
+            |d| fs::write(d.pki.join("ca-next.key"), "not a key").unwrap(),
+            "not a usable",
+        ),
+    ];
+    for (name, break_it, expect) in cases {
+        let (d, c) = after_prepare();
+        break_it(&d);
+        let before = snapshot(&d);
+        for now in [before_end(250), before_end(60)] {
+            let err = format!("{:#}", run_logged(&c, now).unwrap_err());
+            assert!(err.contains(expect), "{name}: {err}");
+            assert!(err.contains("ca-next"), "{name}: recovery is named: {err}");
+            assert_eq!(snapshot(&d), before, "{name}: nothing changed");
+        }
+    }
+}
+
+#[test]
+fn an_expired_next_ca_is_an_error_and_changes_nothing() {
+    let (d, c) = after_prepare();
+    let before = snapshot(&d);
+    // The next CA was made at before_end(300) and lasts 10 years from then.
+    let now = before_end(300) + days(3650) + days(1);
+    let err = format!("{:#}", run_logged(&c, now).unwrap_err());
+    assert!(
+        err.contains("the next CA") && err.contains("expired on") && err.contains("ca-next"),
+        "{err}"
+    );
+    assert_eq!(snapshot(&d), before);
+}
+
+#[test]
+fn a_run_that_dies_anywhere_in_the_switch_is_finished_by_the_next_one() {
+    let switch_at = before_end(60);
+    let mut crash_points = 0;
+    for stop_after in 0..40 {
+        let (d, c) = after_prepare();
+        let old_ca = der_of(&read(&d, "ca.crt"));
+        let next = next_ca(&d);
+        let new_public_key = next.parts.public_key.clone();
+
+        STOP_AFTER.with(|s| s.set(Some(stop_after)));
+        let crashed = run_logged(&c, switch_at);
+        STOP_AFTER.with(|s| s.set(None));
+        let Err(e) = crashed else {
+            break; // the run has fewer steps than this: every point was tried
+        };
+        assert!(format!("{e:#}").contains("simulated crash"), "{e:#}");
+        crash_points += 1;
+
+        // No key that is still needed is lost: the next CA's key is in
+        // ca.key or ca-next.key at every point.
+        let keeps_new_key = ["ca.key", "ca-next.key"].iter().any(|f| {
+            fs::read_to_string(d.pki.join(f))
+                .ok()
+                .and_then(|pem| KeyPair::from_pem(&pem).ok())
+                .is_some_and(|k| k.public_key_raw() == new_public_key.as_slice())
+        });
+        assert!(
+            keeps_new_key,
+            "stop after {stop_after}: the new CA key is lost"
+        );
+
+        // The next run completes it, whatever was left.
+        run_logged(&c, switch_at).unwrap_or_else(|e| panic!("stop after {stop_after}: {e:#}"));
+        let ca = current_ca(&d);
+        assert_eq!(
+            ca.der.as_ref(),
+            next.der.as_ref(),
+            "stop after {stop_after}"
+        );
+        assert!(
+            !exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"),
+            "stop after {stop_after}"
+        );
+        assert_eq!(
+            der_of(&read(&d, "ca-previous.crt")).as_ref(),
+            old_ca.as_ref(),
+            "stop after {stop_after}"
+        );
+        let leaf = read(&d, "vaultwarden.crt");
+        verify_server_cert(&ca, &der_of(&leaf), &c.sans, switch_at)
+            .unwrap_or_else(|e| panic!("stop after {stop_after}: {e}"));
+        let bundle = fs::read(d.public.join("ca.crt")).unwrap();
+        let certs = pems(&bundle);
+        assert_eq!(certs.len(), 2, "stop after {stop_after}");
+        assert_eq!(certs[0].as_ref(), next.der.as_ref());
+        assert_eq!(certs[1].as_ref(), old_ca.as_ref());
+        assert!(verifies_with_bundle(
+            &bundle,
+            &leaf,
+            switch_at,
+            "vaultwarden"
+        ));
+        // And it is stable.
+        let settled = snapshot(&d);
+        run_logged(&c, switch_at).unwrap();
+        assert_eq!(snapshot(&d), settled, "stop after {stop_after}");
+    }
+    assert!(
+        crash_points >= 9,
+        "every write of the switch and the issue was tried ({crash_points})"
+    );
+}
+
+#[test]
+fn a_run_that_dies_while_replacing_an_expired_ca_is_finished_by_the_next_one() {
+    let now = ca_end() + days(5);
+    let mut crash_points = 0;
+    for stop_after in 0..40 {
+        let d = dirs();
+        let c = config(&d, LOCAL);
+        run_logged(&c, base()).unwrap();
+        STOP_AFTER.with(|s| s.set(Some(stop_after)));
+        let crashed = run_logged(&c, now);
+        STOP_AFTER.with(|s| s.set(None));
+        if crashed.is_ok() {
+            break;
+        }
+        crash_points += 1;
+        run_logged(&c, now).unwrap_or_else(|e| panic!("stop after {stop_after}: {e:#}"));
+        let ca = current_ca(&d);
+        assert!(secs(now) < ca.parts.not_after, "stop after {stop_after}");
+        assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+        verify_server_cert(&ca, &der_of(&read(&d, "vaultwarden.crt")), &c.sans, now)
+            .unwrap_or_else(|e| panic!("stop after {stop_after}: {e}"));
+    }
+    assert!(crash_points >= 9, "{crash_points}");
+}
+
+#[test]
+fn a_new_ca_is_named_for_its_year_and_an_old_name_is_still_used() {
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    assert_eq!(
+        ca_name(&current_ca(&d).parts),
+        "ferrowarden-internal-ca-2027"
+    );
+    // The year is the year of creation, from the injected clock.
+    let other = dirs();
+    run_logged(&config(&other, LOCAL), base() + days(900)).unwrap();
+    assert_eq!(
+        ca_name(&current_ca(&other).parts),
+        "ferrowarden-internal-ca-2029"
+    );
+
+    // The openssl-made CA is named without a year, and is loaded and used.
+    let old = openssl_volume();
+    let c = config(&old, LOCAL);
+    run_logged(&c, fixture_now()).unwrap();
+    assert_eq!(ca_name(&current_ca(&old).parts), "ferrowarden-internal-ca");
+    // It renews too: its next CA has a year in its name, and the leaf's
+    // issuer name encodes byte for byte like the subject of whichever CA signed it.
+    let old_end = u64::try_from(current_ca(&old).parts.not_after).unwrap();
+    let at = |before: u64| UNIX_EPOCH + Duration::from_secs(old_end) - days(before);
+    run_logged(&c, at(300)).unwrap();
+    let before_switch = current_ca(&old);
+    let leaf = der::parse_cert(&der_of(&read(&old, "vaultwarden.crt"))).unwrap();
+    assert_eq!(leaf.issuer_raw, before_switch.parts.subject_raw);
+    let next = next_ca(&old);
+    assert_ne!(
+        next.parts.subject_raw, before_switch.parts.subject_raw,
+        "two CAs in a bundle never share a subject"
+    );
+    run_logged(&c, at(60)).unwrap();
+    let after = current_ca(&old);
+    assert_eq!(after.der.as_ref(), next.der.as_ref());
+    let leaf = der::parse_cert(&der_of(&read(&old, "vaultwarden.crt"))).unwrap();
+    assert_eq!(leaf.issuer_raw, after.parts.subject_raw);
+    assert_eq!(
+        der_of(&read(&old, "ca-previous.crt")).as_ref(),
+        der_of(&fs::read(fixture_dir().join("ca.crt")).unwrap()).as_ref()
+    );
+}
+
+#[test]
+fn clients_trusting_the_published_bundle_connect_before_and_after_the_switch() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    run_logged(&c, before_end(400)).unwrap();
+    let leaf_before = read(&d, "vaultwarden.crt");
+    let bundle_before = fs::read(d.public.join("ca.crt")).unwrap();
+    assert!(verifies_with_bundle(
+        &bundle_before,
+        &leaf_before,
+        before_end(400),
+        "vaultwarden"
+    ));
+
+    // Phase 1: the bundle holds both CAs; the leaf is still under the current.
+    run_logged(&c, before_end(300)).unwrap();
+    let bundle_prepared = fs::read(d.public.join("ca.crt")).unwrap();
+    assert_eq!(pems(&bundle_prepared).len(), 2);
+    for name in ["vaultwarden", "localhost"] {
+        assert!(
+            verifies_with_bundle(&bundle_prepared, &leaf_before, before_end(300), name),
+            "before the switch: {name}"
+        );
+    }
+    // A client that took the bundle in phase 1 trusts the new CA already.
+    let next_pem = der_to_pem(&pems(&bundle_prepared)[1]);
+
+    // Phase 2: the leaf is under the new CA; the bundle is new + previous.
+    run_logged(&c, before_end(60)).unwrap();
+    let bundle_after = fs::read(d.public.join("ca.crt")).unwrap();
+    let leaf_after = read(&d, "vaultwarden.crt");
+    assert_eq!(pems(&bundle_after).len(), 2);
+    for name in ["vaultwarden", "localhost"] {
+        assert!(
+            verifies_with_bundle(&bundle_after, &leaf_after, before_end(60), name),
+            "after the switch: {name}"
+        );
+        // The client that took the bundle early trusts the new leaf too.
+        assert!(verifies_with_bundle(
+            next_pem.as_bytes(),
+            &leaf_after,
+            before_end(60),
+            name
+        ));
+    }
+    // A leaf from before the switch still verifies against the bundle after it,
+    // until the previous CA expires.
+    assert!(verifies_with_bundle(
+        &bundle_after,
+        &leaf_before,
+        before_end(60),
+        "vaultwarden"
+    ));
+    assert!(verifies_with_bundle(
+        &bundle_after,
+        &leaf_before,
+        before_end(1),
+        "vaultwarden"
+    ));
+    // The old bundle alone no longer verifies the new leaf (the reason to re-import).
+    assert!(!verifies_with_bundle(
+        &bundle_before,
+        &leaf_after,
+        before_end(60),
+        "vaultwarden"
+    ));
+    // After the previous CA has expired it is gone from the bundle, and the old leaf with it.
+    run_logged(&c, ca_end() + days(1)).unwrap();
+    let bundle_late = fs::read(d.public.join("ca.crt")).unwrap();
+    assert_eq!(pems(&bundle_late).len(), 1);
+    assert!(!verifies_with_bundle(
+        &bundle_late,
+        &leaf_before,
+        ca_end() + days(1),
+        "vaultwarden"
+    ));
+    assert!(verifies_with_bundle(
+        &bundle_late,
+        &read(&d, "vaultwarden.crt"),
+        ca_end() + days(1),
+        "vaultwarden"
+    ));
+}
+
+#[test]
+fn the_published_bundle_holds_certificates_and_never_a_key() {
+    let (d, c) = after_prepare();
+    for now in [before_end(300), before_end(60), ca_end() + days(1)] {
+        run_logged(&c, now).unwrap();
+        let text = fs::read_to_string(d.public.join("ca.crt")).unwrap();
+        assert!(!text.contains("PRIVATE KEY"));
+        let blocks = text.matches("-----BEGIN ").count();
+        assert_eq!(blocks, text.matches("-----BEGIN CERTIFICATE-----").count());
+        assert!(blocks >= 1);
+        assert!(text.starts_with("-----BEGIN CERTIFICATE-----\n"));
+        assert!(text.ends_with("-----END CERTIFICATE-----\n"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_renewal_files_have_the_right_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, c) = after_prepare();
+    let mode = |n: &str| fs::metadata(d.pki.join(n)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode("ca-next.key"), 0o600);
+    assert_eq!(mode("ca-next.crt"), 0o644);
+    run_logged(&c, before_end(60)).unwrap();
+    assert_eq!(mode("ca-previous.crt"), 0o644);
+    assert_eq!(mode("ca.key"), 0o600);
+}
+
+// ── What Ferrowarden reads of the bundle ─────────────────────────────────────
+
+#[test]
+fn the_bundle_status_counts_the_certificates_and_finds_the_latest_end() {
+    let (d, _c) = after_prepare();
+    let bundle = fs::read(d.public.join("ca.crt")).unwrap();
+    let current_end = secs(ca_end());
+    let next_end = secs(before_end(300) + CA_VALIDITY);
+
+    // Outside the window, one certificate.
+    let one = der_to_pem(&pems(&bundle)[0]);
+    let s = ca_bundle_status(one.as_bytes(), before_end(400)).unwrap();
+    assert_eq!((s.certs, s.latest_not_after), (1, Some(current_end)));
+    assert!(!s.renewal_due);
+    assert_eq!(
+        s.latest_not_after_rfc3339().unwrap(),
+        chrono::DateTime::from_timestamp(current_end, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+
+    // Inside it, due.
+    let s = ca_bundle_status(one.as_bytes(), before_end(300)).unwrap();
+    assert!(s.renewal_due);
+    let s = ca_bundle_status(one.as_bytes(), before_end(365)).unwrap();
+    assert!(s.renewal_due, "exactly at the edge counts");
+    let s = ca_bundle_status(one.as_bytes(), before_end(366)).unwrap();
+    assert!(!s.renewal_due);
+
+    // Two certificates: the latest end is the newest CA's, and that one is not due.
+    let s = ca_bundle_status(&bundle, before_end(300)).unwrap();
+    assert_eq!((s.certs, s.latest_not_after), (2, Some(next_end)));
+    assert!(!s.renewal_due, "the newest CA is the one that matters");
+    // Order does not matter.
+    let mut reversed = der_to_pem(&pems(&bundle)[1]);
+    reversed.push_str(&one);
+    let s = ca_bundle_status(reversed.as_bytes(), before_end(300)).unwrap();
+    assert_eq!((s.certs, s.latest_not_after), (2, Some(next_end)));
+
+    // Nothing, or something that is not a certificate.
+    let s = ca_bundle_status(b"", base()).unwrap();
+    assert_eq!(
+        (s.certs, s.latest_not_after, s.renewal_due),
+        (0, None, false)
+    );
+    let junk = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    assert!(ca_bundle_status(junk, base()).is_none());
+}
+
+#[test]
+fn the_der_reader_reads_validity_in_both_time_formats() {
+    // The fixture was made by openssl (UTCTime); a CA that ends in 2050 or
+    // later is written with GeneralizedTime.
+    let fixture =
+        der::parse_cert(&der_of(&fs::read(fixture_dir().join("ca.crt")).unwrap())).unwrap();
+    assert_eq!(fixture.not_after - fixture.not_before, 3650 * 86_400);
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    let late = UNIX_EPOCH + Duration::from_secs(2_600_000_000); // 2052
+    run_logged(&c, late).unwrap();
+    let ca = current_ca(&d);
+    assert_eq!(ca.parts.not_before, 2_600_000_000);
+    assert_eq!(ca.parts.not_after, 2_600_000_000 + 3650 * 86_400);
+    let der = parse(&ca.der);
+    assert_eq!(der.validity().not_after.timestamp(), ca.parts.not_after);
+}
+
+#[test]
+fn the_documented_early_renewal_keeps_the_old_ca_in_the_bundle() {
+    // docs/operations.md: copy ca.crt to ca-previous.crt, remove ca.crt and ca.key, run.
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let old_leaf = read(&d, "vaultwarden.crt");
+    let old_ca = der_of(&read(&d, "ca.crt"));
+    fs::copy(d.pki.join("ca.crt"), d.pki.join("ca-previous.crt")).unwrap();
+    fs::remove_file(d.pki.join("ca.crt")).unwrap();
+    fs::remove_file(d.pki.join("ca.key")).unwrap();
+
+    let now = base() + days(10);
+    run_logged(&c, now).unwrap();
+    let ca = current_ca(&d);
+    assert_ne!(ca.der.as_ref(), old_ca.as_ref());
+    let bundle = fs::read(d.public.join("ca.crt")).unwrap();
+    let certs = pems(&bundle);
+    assert_eq!(certs.len(), 2);
+    assert_eq!(certs[0].as_ref(), ca.der.as_ref());
+    assert_eq!(certs[1].as_ref(), old_ca.as_ref());
+    assert!(verifies_with_bundle(
+        &bundle,
+        &read(&d, "vaultwarden.crt"),
+        now,
+        "vaultwarden"
+    ));
+    assert!(verifies_with_bundle(&bundle, &old_leaf, now, "vaultwarden"));
 }

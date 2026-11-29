@@ -722,6 +722,13 @@ pub(super) async fn status_page(
             managed,
             cards_enabled: ui.app.config.vault.allow_cards,
             rotation,
+            ca_renewal_due: crate::pki::ca_file_status(
+                &ui.app.config.vault.ca_file,
+                std::time::SystemTime::now(),
+            )
+            .filter(|c| c.renewal_due)
+            .and_then(|c| c.latest_not_after_rfc3339())
+            .map(|t| t.chars().take(10).collect()),
         }
         .render(),
     )

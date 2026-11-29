@@ -82,6 +82,9 @@ pub struct StatusPage<'a> {
     pub cards_enabled: bool,
     /// Items by rotation reminder state (docs/managed-credentials.md).
     pub rotation: RotationView,
+    /// The newest CA in `vault.ca_file` ends within a year (a date, `YYYY-MM-DD`):
+    /// `internal-certs` has not renewed it.
+    pub ca_renewal_due: Option<String>,
 }
 
 /// The rotation reminders on the status page: counts only, never names.

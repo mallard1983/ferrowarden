@@ -49,7 +49,7 @@ services:
       - "no-new-privileges:true"
     volumes:
       - internal-pki:/pki
-      # Receives a copy of ca.crt only (never the key), for ferrowarden.
+      # Receives ca.crt only (a CA bundle, never a key), for ferrowarden.
       - internal-ca-public:/ca-public
     environment:
       VW_HOSTNAME: "vaultwarden"
