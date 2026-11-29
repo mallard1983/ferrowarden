@@ -61,6 +61,11 @@ pub struct PatchKeyRequest {
     pub create: Patch<Vec<String>>,
     #[serde(default, deserialize_with = "policy::patch_rotate")]
     pub rotate: Patch<Vec<String>>,
+    /// Optional: the `policy_version` of the key as the caller read it. When
+    /// present and the stored policy no longer has it, nothing is saved and
+    /// the answer is `409 policy_changed`. Absent: no check.
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 /// `POST /v1/admin/keys/{id}/preview`
@@ -198,6 +203,15 @@ pub async fn patch_key(
         req.approval,
         req.create,
         req.rotate,
+        // A `base` in the body binds the save to the policy the caller read;
+        // without one the body replaces whatever is stored, as before.
+        match req.base.as_deref() {
+            Some(version) => key_service::SaveBase::Reviewed {
+                version,
+                confirmed: true,
+            },
+            None => key_service::SaveBase::Unchecked,
+        },
     )
     .await?;
     Ok(Json(change.summary))

@@ -89,7 +89,12 @@ async fn sign_in_again(b: &mut Browser, h: &Harness, next: &str) -> Resp {
 }
 
 /// A form POST whose values are owned strings.
-async fn post_owned(b: &mut Browser, h: &Harness, path: &str, fields: &[(&str, String)]) -> Resp {
+pub(super) async fn post_owned(
+    b: &mut Browser,
+    h: &Harness,
+    path: &str,
+    fields: &[(&str, String)],
+) -> Resp {
     let f: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
     b.post(h, path, &f).await
 }
@@ -592,6 +597,7 @@ async fn a_stale_save_is_parked_and_restored_unsaved() {
     let fields = |confirm: bool| {
         let mut f = vec![
             ("csrf", page.csrf()),
+            ("base", again.base()),
             ("op", "save".to_string()),
             ("credentials", "lab_*\nprod_*".to_string()),
             ("m_GET", "1".to_string()),

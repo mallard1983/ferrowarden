@@ -410,6 +410,22 @@ impl PendingSlot {
         }
     }
 
+    /// Validate (id, IP, TTL) and consume the pending login in one step, under
+    /// the caller's lock: the login comes back only if it matches and has not
+    /// expired, and the slot is empty afterwards. A second caller for the same
+    /// login finds nothing. A mismatch (wrong id or IP) leaves the slot alone.
+    pub fn take(
+        &mut self,
+        id: &str,
+        ip: IpAddr,
+        now: Instant,
+    ) -> Result<PendingLogin, PendingCheck> {
+        match self.check(id, ip, now) {
+            PendingCheck::Ok => Ok(self.slot.take().expect("checked").1),
+            other => Err(other),
+        }
+    }
+
     /// Reserve one code attempt before the upstream call, so concurrent
     /// requests cannot exceed the limit. Returns the hash and email to send.
     /// `None` when the attempts are used up (the login is removed).

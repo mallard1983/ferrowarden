@@ -310,16 +310,19 @@ impl VwClient {
         })
     }
 
-    /// Read at most `MAX_ERROR_BODY` bytes of a response.
-    async fn read_limited(mut resp: reqwest::Response) -> Vec<u8> {
+    /// Read a whole response body of at most `MAX_ERROR_BODY` bytes. A body
+    /// that fails part-way, or is longer than the limit, is not a body: what
+    /// was read is thrown away and the answer is `Upstream`, so a truncated
+    /// prefix is never classified or parsed as if it were complete.
+    async fn read_limited(mut resp: reqwest::Response) -> Result<Vec<u8>, VwError> {
         let mut out = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
+        while let Some(chunk) = resp.chunk().await.map_err(|_| VwError::Upstream)? {
             if out.len() + chunk.len() > MAX_ERROR_BODY {
-                break;
+                return Err(VwError::Upstream);
             }
             out.extend_from_slice(&chunk);
         }
-        out
+        Ok(out)
     }
 
     /// `POST /identity/accounts/prelogin`: the account's KDF settings.
@@ -333,7 +336,7 @@ impl VwClient {
             .map_err(|_| VwError::Upstream)?;
         let status = resp.status().as_u16();
         let body = if status == 200 {
-            Self::read_limited(resp).await
+            Self::read_limited(resp).await?
         } else {
             Vec::new()
         };
@@ -388,7 +391,7 @@ impl VwClient {
             return classify_token_response(200, &[]);
         }
         let status = status.as_u16();
-        let body = Self::read_limited(resp).await;
+        let body = Self::read_limited(resp).await?;
         classify_token_response(status, &body)
     }
 
@@ -411,7 +414,9 @@ impl VwClient {
             200 | 204 => Ok(()),
             429 => Err(VwError::RateLimited),
             400 => {
-                let body = Self::read_limited(resp).await;
+                // A body that cannot be read in full is no more than the
+                // refusal this arm already is.
+                let body = Self::read_limited(resp).await.unwrap_or_default();
                 if let Some(message) = serde_json::from_slice::<ErrorBody>(&body)
                     .ok()
                     .and_then(|b| b.message)

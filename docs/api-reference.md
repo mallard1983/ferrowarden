@@ -483,7 +483,7 @@ List all active agent keys with their policies. Token values are never included.
 ]
 ```
 
-`policy_set` is `false` for a key created with 0.1.0 that has no policy yet (it is deny-all, `[]` / `[]`, until patched).
+`policy_set` is `false` for a key created with 0.1.0 that has no policy yet (it is deny-all, `[]` / `[]`, until patched). `policy_version` (shown in the listing and in the `PATCH` answer) fingerprints the saved policy; send it back as `base` to make a `PATCH` fail with `409` `policy_changed` when the policy was changed in the meantime.
 
 ---
 
@@ -501,14 +501,16 @@ Change a key's policy. The new policy applies to the very next request made with
 - An empty object `{}` is rejected with `400` (`nothing to change`).
 - To lift a restriction, send `["*"]`.
 - On a key without a policy (`policy_set: false`), a field you leave out stays deny-all (`[]`). Send both fields to make it usable.
+- **`base`** (optional, a string): the `policy_version` of the key as you read it (listing, creation or a previous `PATCH`). Under the key-file lock the stored policy must still have that version, or nothing is saved and the answer is `409` `policy_changed`: read the key again, review it and send the change again. Without `base` there is no check and the body replaces what is stored, as before; send it when more than one operator or script edits policies. It is a fingerprint of the saved policy (not a secret) and changes with every policy change.
 
-**Response `200 OK`**: the updated key, as in the listing.
+**Response `200 OK`**: the updated key, as in the listing, with its new `policy_version`.
 
 **Errors**
 | Status | Condition |
 |---|---|
 | `400 Bad Request` | Malformed JSON, duplicate or unknown fields, `null`, `{}`, an invalid pattern or method |
 | `404 Not Found` | No key with that ID exists |
+| `409 Conflict` | `policy_changed`: `base` is given and the key's policy is no longer that version. Nothing was saved |
 
 The change is written to the key file (when persistence is configured) before it takes effect, and recorded as a `key_policy_change` event with the policy before and after. It ends the key's captured sessions, open approvals and grants.
 

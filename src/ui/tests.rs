@@ -72,6 +72,9 @@ struct Inner {
     token_calls: Vec<(HeaderMap, HashMap<String, String>)>,
     send_calls: Vec<String>,
     prelogin_calls: usize,
+    /// Runs when a token request carries a second-factor code, before the
+    /// answer (a test uses it to let time pass during the upstream call).
+    on_code_check: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct Mock {
@@ -136,6 +139,13 @@ async fn mock_token(State(m): State<Arc<Mock>>, headers: HeaderMap, body: String
     let form: HashMap<String, String> = form_urlencoded::parse(body.as_bytes())
         .into_owned()
         .collect();
+    let hook = form
+        .contains_key("twoFactorToken")
+        .then(|| m.with(|i| i.on_code_check.clone()))
+        .flatten();
+    if let Some(hook) = hook {
+        hook();
+    }
     let mut g = m.inner.lock().unwrap();
     g.token_calls.push((headers, form.clone()));
     if let Some(status) = g.token_status {
@@ -383,6 +393,14 @@ impl Resp {
     fn form_id(&self) -> String {
         let marker = "name=\"form_id\" value=\"";
         let start = self.body.find(marker).expect("page has a form_id field") + marker.len();
+        let end = self.body[start..].find('"').unwrap();
+        self.body[start..start + end].to_string()
+    }
+
+    /// The policy fingerprint (`base`) in the key page's first hidden field.
+    fn base(&self) -> String {
+        let marker = "name=\"base\" value=\"";
+        let start = self.body.find(marker).expect("page has a base field") + marker.len();
         let end = self.body[start..].find('"').unwrap();
         self.body[start..start + end].to_string()
     }
@@ -776,6 +794,59 @@ async fn a_concurrent_sign_in_is_refused_before_any_work() {
     let r = Browser::new().sign_in(&h, PASSWORD).await;
     assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(h.mock.with(|m| m.prelogin_calls), 1);
+}
+
+#[tokio::test]
+async fn the_gate_stays_held_until_the_derivation_ends_even_if_the_request_is_dropped() {
+    let h = harness(Opts::default()).await;
+    // A slow derivation: it says it started, then waits to be released.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    {
+        let (started, release) = (started.clone(), release.clone());
+        *h.ui.derive_hook.lock().unwrap() = Some(Arc::new(move || {
+            started.notify_one();
+            let (flag, cv) = &*release;
+            let mut go = flag.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+        }));
+    }
+
+    // Start a sign-in and drop it (the client disconnects) once the derivation
+    // is running.
+    let mut b = Browser::new();
+    tokio::select! {
+        _ = b.sign_in(&h, PASSWORD) => panic!("the sign-in cannot finish while the derivation waits"),
+        _ = started.notified() => {}
+    }
+
+    // The request is gone, the derivation is not: another sign-in is refused
+    // before any work, so it cannot start a second derivation.
+    assert!(h.ui.login_gate.try_acquire().is_err(), "gate still held");
+    let prelogins = h.mock.with(|m| m.prelogin_calls);
+    let r = Browser::new().sign_in(&h, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(h.mock.with(|m| m.prelogin_calls), prelogins, "no new work");
+
+    // Let the derivation finish: the gate is released with it.
+    {
+        let (flag, cv) = &*release;
+        *flag.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let freed = async {
+        loop {
+            if h.ui.login_gate.try_acquire().is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), freed)
+        .await
+        .expect("the gate is released when the derivation ends");
 }
 
 #[tokio::test]
@@ -1229,6 +1300,68 @@ async fn a_pending_login_expires_after_three_minutes() {
     // The login page explains with a fixed text.
     let login = b.get(&h, page.location()).await;
     assert!(login.body.contains("expired or was cancelled"));
+}
+
+#[tokio::test]
+async fn a_pending_login_that_expires_during_the_code_check_gets_no_session() {
+    let h = harness(Opts {
+        two_fa: Some(TwoFa::totp()),
+        ..Opts::default()
+    })
+    .await;
+    let mut b = Browser::new();
+    start_two_factor(&h, &mut b).await;
+    // The code is right, but the three minutes run out while Vaultwarden
+    // checks it.
+    let ui = h.ui.clone();
+    h.mock.with(|m| {
+        m.on_code_check = Some(Arc::new(move || ui.advance(Duration::from_secs(181))));
+    });
+    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), "/ui/login?m=failed");
+    assert!(b.cookie("__Host-fw_session").is_none(), "no session");
+    assert_eq!(b.get(&h, "/ui/").await.location(), "/ui/login");
+    let e = h.last_login_event();
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert_eq!(e["event"]["reason"], "two_factor_failed");
+    assert!(h.ui.pending.lock().unwrap().is_empty());
+    h.assert_no_leaks(&[]);
+}
+
+#[tokio::test]
+async fn a_pending_login_replaced_during_the_code_check_gets_no_session_and_stays() {
+    let h = harness(Opts {
+        two_fa: Some(TwoFa::totp()),
+        ..Opts::default()
+    })
+    .await;
+    let mut b = Browser::new();
+    start_two_factor(&h, &mut b).await;
+    // A newer password step stores another login while the code is checked.
+    let ui = h.ui.clone();
+    h.mock.with(|m| {
+        m.on_code_check = Some(Arc::new(move || {
+            let login = crate::ui::session::PendingLogin::new(
+                zeroize::Zeroizing::new("hash".to_string()),
+                EMAIL.to_string(),
+                crate::ui::vw_login::TwoFactorRequired {
+                    providers: vec![Provider::Authenticator],
+                    email_hint: None,
+                },
+                "127.0.0.1".parse().unwrap(),
+                ui.now(),
+            );
+            ui.pending.lock().unwrap().set(login).unwrap();
+        }));
+    });
+    let r = b.second_factor(&h, "0", "verify", TOTP).await;
+    assert_eq!(r.location(), "/ui/login?m=failed");
+    assert!(b.cookie("__Host-fw_session").is_none(), "no session");
+    assert!(
+        !h.ui.pending.lock().unwrap().is_empty(),
+        "the newer login is not cleared"
+    );
 }
 
 #[tokio::test]

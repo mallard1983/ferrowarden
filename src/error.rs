@@ -173,6 +173,11 @@ pub enum FerroError {
     #[error("The pending value of {0} is not the one this request names (the rotation was finished, or replaced, since). Nothing was written: read the credential again (GET /v1/credentials?detail=true) for its current rotation_id.")]
     RotationMismatch(String),
 
+    // A policy save that names the policy it was based on, and the stored
+    // policy is no longer that one. Stable code `policy_changed`.
+    #[error("This key's policy was changed by someone else after it was read. Nothing was saved: read the current policy and save again.")]
+    PolicyChanged,
+
     // Config errors
     #[error("Configuration error: {0}")]
     Config(String),
@@ -229,6 +234,7 @@ impl FerroError {
             | FerroError::VaultItemReplaced
             | FerroError::VaultPasswordChanged => Some("vault_conflict"),
             FerroError::RotationMismatch(_) => Some("rotation_mismatch"),
+            FerroError::PolicyChanged => Some("policy_changed"),
             _ => None,
         }
     }
@@ -291,7 +297,8 @@ impl FerroError {
             | FerroError::VaultItemGone
             | FerroError::VaultItemReplaced
             | FerroError::VaultPasswordChanged
-            | FerroError::RotationMismatch(_) => (StatusCode::CONFLICT, self.to_string()),
+            | FerroError::RotationMismatch(_)
+            | FerroError::PolicyChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),

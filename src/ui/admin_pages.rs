@@ -92,10 +92,11 @@ const NEW_FIELDS: [&str; 15] = [
     "m_all",
 ];
 
-const EDIT_FIELDS: [&str; 19] = [
+const EDIT_FIELDS: [&str; 20] = [
     "csrf",
     "op",
     "confirm",
+    "base",
     "credentials",
     "approval",
     "create",
@@ -934,6 +935,7 @@ fn key_page(
                 approval: key.approval.clone(),
                 create: key.create.clone(),
                 rotate: key.rotate.clone(),
+                version: key.policy_version.clone(),
             },
             notice: extras.notice,
             error: extras.error.as_deref(),
@@ -1115,6 +1117,34 @@ pub async fn key_draft(
     )
 }
 
+const POLICY_CHANGED_TEXT: &str = "This key's policy was changed by someone else while you were     editing. Review the current policy and save again.";
+
+/// The edit page after a save that was bound to a policy no longer stored:
+/// nothing was saved, the current policy is shown, and the draft is still in
+/// the form for the operator to review and save again.
+fn policy_changed(
+    ui: &UiState,
+    view: &SessionView,
+    email: &str,
+    key: &KeySummary,
+    draft: &Draft,
+    request: &RequestFields,
+) -> Reply {
+    key_page(
+        ui,
+        view,
+        email,
+        key,
+        draft,
+        request,
+        KeyExtras {
+            status: StatusCode::CONFLICT,
+            error: Some(POLICY_CHANGED_TEXT.to_string()),
+            ..KeyExtras::default()
+        },
+    )
+}
+
 pub async fn key_post(
     State(ui): State<Arc<UiState>>,
     ctx: RequestContext,
@@ -1139,6 +1169,9 @@ pub async fn key_post(
         return not_found(&ui, &view).await;
     }
     let op = form.take("op").map(|v| v.to_string());
+    // The fingerprint of the policy the operator was looking at; a save is
+    // bound to it. Absent (a page from before this existed) counts as stale.
+    let base = form.take("base").map(|v| v.to_string());
     let confirm = match flag(&mut form, "confirm") {
         Ok(c) => c,
         Err(()) => return bad_request(&ui, &view).await,
@@ -1253,6 +1286,12 @@ pub async fn key_post(
                     }
                 }
             };
+            // The form was made from another policy than the one stored now:
+            // someone else saved in between. Show the current policy with the
+            // draft kept in the form, and save nothing.
+            let Some(base) = base.filter(|b| *b == key.policy_version) else {
+                return policy_changed(&ui, &view, &email, &key, &draft, &request);
+            };
             // A change that gives the key more access is shown, and has to
             // be confirmed, before it is saved. The test needs no vault: it
             // is by pattern, so it also covers credentials added later.
@@ -1290,10 +1329,23 @@ pub async fn key_post(
                 Patch::Value(draft.approval.clone()),
                 Patch::Value(draft.create.clone()),
                 Patch::Value(draft.rotate.clone()),
+                // Bound to the policy that was reviewed, whether or not it
+                // was confirmed: the stored policy must still be that one.
+                key_service::SaveBase::Reviewed {
+                    version: &base,
+                    confirmed: confirm,
+                },
             )
             .await
             {
                 Ok(_) => Reply::redirect(&format!("/ui/keys/{id}?m=saved")),
+                Err(FerroError::PolicyChanged) => {
+                    // Changed between the check above and the lock.
+                    match key_service::get_key(&ui.app, &id).await {
+                        Ok(fresh) => policy_changed(&ui, &view, &email, &fresh, &draft, &request),
+                        Err(_) => not_found(&ui, &view).await,
+                    }
+                }
                 Err(e) => match validation_text(&e) {
                     Some(text) => invalid(text),
                     None => failed(&ui, &view, &e).await,

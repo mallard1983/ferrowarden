@@ -383,6 +383,7 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::NoRotationPending, "no_rotation_pending"),
         (Reason::VaultConflict, "vault_conflict"),
         (Reason::RotationMismatch, "rotation_mismatch"),
+        (Reason::PolicyChanged, "policy_changed"),
     ];
     assert_eq!(all.len(), Reason::ALL.len());
     for ((reason, code), listed) in all.into_iter().zip(Reason::ALL) {

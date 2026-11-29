@@ -68,6 +68,10 @@ From a full-project review (#61). Each item has tests; none needs a change to a 
 - **Hop-by-hop headers** are removed from forwarded requests as well as responses, including any header that `Connection` names.
 - **The client address** is never taken from `X-Forwarded-For` when the TCP peer is unknown, and is read across every `X-Forwarded-For` field.
 - **JSON bodies**: two member names that become the same after substitution are refused (`400`) instead of one being dropped.
+- **Admin UI: a key policy save is bound to the policy the operator reviewed.** The edit form and the confirmation page carry a fingerprint of the saved policy (`policy_version`); under the key-file lock the stored policy must still have it, or nothing is saved and the page says the policy was changed by someone else (`409`, the draft kept in the form). A save that widens access is also checked against the stored policy under the lock, so a confirmation cannot be replayed onto another policy and a concurrent change is never overwritten without notice. `PATCH /v1/admin/keys/{id}` accepts an optional `base` (a key's `policy_version`) with the same check, answering `409` `policy_changed`; without `base` it behaves as before.
+- **Admin UI sign-in, second step**: the pending login is validated (id, address, time limit) and consumed in one step, so a code that is accepted after the pending login expired, was replaced or was already used creates no session, and a second-step success no longer clears a newer pending login.
+- **Admin UI sign-in gate**: the one-at-a-time permit now stays held until the key derivation finishes, even when the client disconnects mid-request, so repeated connect-and-disconnect cannot run several derivations at once.
+- **Admin UI sign-in**: a Vaultwarden answer whose body fails part-way or is longer than 64 KiB is an upstream error, not a rejected password and not a parsed prefix.
 
 ### Changed
 

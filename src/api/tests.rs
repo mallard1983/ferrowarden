@@ -2825,3 +2825,31 @@ mod approvals;
 mod cards;
 mod create;
 mod rotate;
+
+#[tokio::test]
+async fn patch_with_a_base_is_refused_when_the_policy_changed_and_without_one_still_works() {
+    let (app, _state) = app_with_state("");
+    let (id, _token) = make_agent_with(&app, "based", r#"["a"]"#, r#"["GET"]"#).await;
+    let path = format!("/v1/admin/keys/{id}");
+
+    let (_, j) = admin(&app, "PATCH", &path, Some(r#"{"methods":["GET"]}"#)).await;
+    let v1 = j["policy_version"].as_str().unwrap().to_string();
+
+    // The base is current: saved, and the version moves.
+    let body = format!(r#"{{"methods":["POST"],"base":"{v1}"}}"#);
+    let (s, j) = admin(&app, "PATCH", &path, Some(&body)).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_ne!(j["policy_version"].as_str().unwrap(), v1);
+
+    // The same base again is stale: 409, a stable code, nothing written.
+    let body = format!(r#"{{"methods":["DELETE"],"base":"{v1}"}}"#);
+    let (s, j) = admin(&app, "PATCH", &path, Some(&body)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "policy_changed");
+    let (_, j) = admin(&app, "GET", "/v1/admin/keys", None).await;
+    assert_eq!(j[0]["methods"], json!(["POST"]));
+
+    // No base: no check, as before.
+    let (s, _) = admin(&app, "PATCH", &path, Some(r#"{"methods":["DELETE"]}"#)).await;
+    assert_eq!(s, StatusCode::OK);
+}
