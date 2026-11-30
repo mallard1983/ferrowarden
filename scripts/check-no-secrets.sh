@@ -21,6 +21,15 @@
 #   - the Vaultwarden API key (secrets-test/bw_client_id, secrets-test/bw_client_secret):
 #     Ferrowarden holds it, so it must never reach a log or an event
 #   - the metrics bearer token (secrets-test/metrics_token)
+#   - the TOTP secret of every test approver (the otpauth:// links that
+#     scripts/dev-setup.* write to secrets-test/*approvers, named by the
+#     FERROWARDEN_TEST_*APPROVERS_FILE variables of .env.test): Ferrowarden holds
+#     them, so they must never reach a log, an event or a metric. The six-digit
+#     one-time codes are NOT searched for: a code is short enough to match
+#     ordinary numbers (ports, durations in nanoseconds, timestamps), so a plain
+#     search would fail on chance and a bounded one would still guess; a code is
+#     dead after 90 seconds and works once. The unit and integration tests check
+#     the codes where it is meaningful (as a value of its own, in events)
 #   - agent tokens the integration tests created during the run, from
 #     target/integration-secrets.txt (or $FERROWARDEN_GATE_EXTRA_SECRETS_FILE)
 #   - every session token the mock API's login services issued during the run
@@ -239,6 +248,32 @@ else
         fi
     done
 fi
+
+# The test approvers' TOTP secrets. The files are the ones scripts/dev-setup.*
+# wrote (one otpauth:// link per line, the secret after `secret=`), named in
+# .env.test. All are required: the gate must not pass because they are missing.
+if [ "$BACKEND" = "kv" ]; then
+    approver_vars="FERROWARDEN_TEST_KV_APPROVERS_FILE"
+else
+    approver_vars="FERROWARDEN_TEST_APPROVERS_FILE FERROWARDEN_TEST_CARDS_APPROVERS_FILE FERROWARDEN_TEST_HIDDEN_APPROVERS_FILE"
+fi
+approver_n=0
+for var in $approver_vars; do
+    approvers_file="$(env_value "$var")"
+    [ -n "$approvers_file" ] || fail "$var is not set in $ENV_FILE (run scripts/dev-setup.sh again)"
+    [ -s "$approvers_file" ] || fail "the approvers file named by $var is missing or empty (run scripts/dev-setup.sh again)"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="$(printf '%s' "$line" | tr -d '\r')"
+        [ -n "$line" ] || continue
+        secret="${line#*secret=}"
+        secret="${secret%%&*}"
+        [ "${#secret}" -ge 16 ] || fail "a line of the file named by $var has no approver secret"
+        approver_n=$((approver_n + 1))
+        printf 'approver_secret_%s\t%s\n' "$approver_n" "$secret" >> "$secrets"
+    done < "$approvers_file"
+done
+[ "$approver_n" -ge 1 ] || fail "no approver secret was collected"
+echo "Including $approver_n test approver secret(s)."
 
 # Secrets generated during the run (agent tokens created through the UI by the
 # integration tests): one value per line, in a file the tests write. Set

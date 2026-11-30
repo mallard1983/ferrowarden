@@ -88,6 +88,9 @@ struct TestEnv {
     agent_key: String,
     mock_url: String,
     client: Client,
+    /// The variable (in .env.test) that names the file of this instance's test
+    /// approvers: the one-time codes that approve are made from it.
+    approvers_var: &'static str,
 }
 
 impl TestEnv {
@@ -129,6 +132,10 @@ impl TestEnv {
             agent_key,
             mock_url,
             client: Client::new(),
+            approvers_var: match backend {
+                Backend::Native => "FERROWARDEN_TEST_APPROVERS_FILE",
+                Backend::Kv => "FERROWARDEN_TEST_KV_APPROVERS_FILE",
+            },
         })
     }
 
@@ -7166,6 +7173,171 @@ fn approval_bearer(item: &str) -> Value {
     json!({ "Authorization": format!("Bearer {{{{vault:{item}}}}}") })
 }
 
+// ── Approvers ─────────────────────────────────────────────────────────────────
+//
+// An approval through the admin API or a notification link needs an approver's
+// one-time code (docs/read-write-credentials.md). scripts/dev-setup.* enrol a
+// pool of approvers on every instance and write their `otpauth://` URIs to
+// files in secrets-test/ (the paths are in .env.test; nothing prints them).
+// A code works once per approver and 30-second step, so a test takes an
+// approver that has not been used in the current step, and waits for the next
+// step only when the whole pool has been. The codes are made here from the
+// secrets, with the test's own TOTP (`seed_totp_code`), not with the code
+// under test.
+
+struct ApproverPool {
+    /// (name, secret)
+    approvers: Vec<(String, String)>,
+    /// The step each one was last handed out in.
+    used: Vec<u64>,
+    next: usize,
+}
+
+static APPROVER_POOLS: std::sync::Mutex<Option<std::collections::HashMap<String, ApproverPool>>> =
+    std::sync::Mutex::new(None);
+
+const TOTP_STEP: u64 = 30;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// The pool of the instance whose file is named by the variable `var`.
+fn load_approver_pool(var: &str) -> ApproverPool {
+    let path =
+        env::var(var).unwrap_or_else(|_| panic!("{var} must be set (run scripts/dev-setup again)"));
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!("the approvers file named by {var} cannot be read (run scripts/dev-setup again)")
+    });
+    let mut approvers = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        // otpauth://totp/Ferrowarden:NAME?secret=SECRET&issuer=...
+        let name = line
+            .split_once('?')
+            .and_then(|(head, _)| head.rsplit_once(':'))
+            .map(|(_, n)| n.to_string())
+            .unwrap_or_default();
+        let secret = line
+            .split_once("secret=")
+            .map(|(_, rest)| rest.split('&').next().unwrap_or("").to_string())
+            .unwrap_or_default();
+        assert!(
+            !name.is_empty() && secret.len() >= 16,
+            "a malformed line in the approvers file"
+        );
+        // The gate searches the logs, events and metrics for it.
+        record_secret_for_gate(&secret);
+        approvers.push((name, secret));
+    }
+    assert!(
+        !approvers.is_empty(),
+        "no approver in the file named by {var}"
+    );
+    let start = (unix_now() as usize).wrapping_mul(2_654_435_761) % approvers.len();
+    ApproverPool {
+        used: vec![0; approvers.len()],
+        approvers,
+        next: start,
+    }
+}
+
+/// `code` with its last digit changed: a code of the right shape that is not
+/// the right one.
+fn wrong_approver_code(code: &str) -> String {
+    let mut bytes = code.as_bytes().to_vec();
+    let last = bytes.len() - 1;
+    bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
+    String::from_utf8(bytes).unwrap()
+}
+
+impl TestEnv {
+    /// An approver of this instance that has not been used in the current
+    /// step, and the code it shows now: (name, code). Waits for the next
+    /// step only when every approver has been used in this one.
+    async fn approver_code(&self) -> (String, String) {
+        loop {
+            {
+                let mut guard = APPROVER_POOLS.lock().unwrap();
+                let pools = guard.get_or_insert_with(Default::default);
+                let pool = pools
+                    .entry(self.approvers_var.to_string())
+                    .or_insert_with(|| load_approver_pool(self.approvers_var));
+                let now = unix_now();
+                let step = now / TOTP_STEP;
+                let len = pool.approvers.len();
+                for k in 0..len {
+                    let i = (pool.next + k) % len;
+                    if pool.used[i] != step {
+                        pool.used[i] = step;
+                        pool.next = i + 1;
+                        let (name, secret) = &pool.approvers[i];
+                        let code = seed_totp_code(secret, now).expect("a code for the approver");
+                        return (name.clone(), code);
+                    }
+                }
+            }
+            // The whole pool was used in this step: the next one.
+            let into = unix_now() % TOTP_STEP;
+            tokio::time::sleep(std::time::Duration::from_millis(
+                (TOTP_STEP - into) * 1000 + 500,
+            ))
+            .await;
+        }
+    }
+
+    /// Approve `id` through the admin API as the approver `name` with `code`.
+    /// `body` is the rest of the body (`minutes`), if any.
+    async fn approve_as(
+        &self,
+        id: &str,
+        body: Option<Value>,
+        name: &str,
+        code: &str,
+    ) -> reqwest::Response {
+        let mut body = match body {
+            Some(Value::Object(m)) => Value::Object(m),
+            _ => json!({}),
+        };
+        body["approver"] = json!(name);
+        body["code"] = json!(code);
+        self.admin_call(
+            "POST",
+            &format!("/v1/admin/approvals/{id}/approve"),
+            Some(body),
+        )
+        .await
+    }
+
+    /// Approve `id` through the admin API with an unused approver's code.
+    async fn approve_call(&self, id: &str, body: Option<Value>) -> reqwest::Response {
+        let (name, code) = self.approver_code().await;
+        self.approve_as(id, body, &name, &code).await
+    }
+}
+
+/// The form token in a link page.
+fn link_page_token(r: &UiResp) -> String {
+    let marker = "name=\"token\" value=\"";
+    let start = r.body.find(marker).expect("the page has a token field") + marker.len();
+    let end = r.body[start..].find('"').unwrap();
+    r.body[start..start + end].to_string()
+}
+
+/// Does `text` hold `code` as a value of its own (not inside a longer run of
+/// letters and digits)? A six-digit code is short, so a plain search would
+/// find it in ports and timestamps.
+fn holds_code(text: &str, code: &str) -> bool {
+    text.match_indices(code).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + code.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
 impl TestEnv {
     /// A key with an explicit `approval` list. Returns (name, id, token).
     async fn approval_key(&self, label: &str, approval: Value) -> (String, String, String) {
@@ -7216,12 +7388,8 @@ impl TestEnv {
     }
 
     async fn approve_api(&self, id: &str, minutes: u32) -> reqwest::Response {
-        self.admin_call(
-            "POST",
-            &format!("/v1/admin/approvals/{id}/approve"),
-            Some(json!({ "minutes": minutes })),
-        )
-        .await
+        self.approve_call(id, Some(json!({ "minutes": minutes })))
+            .await
     }
 
     /// Whether the mock API recorded any request carrying `value`.
@@ -7294,7 +7462,11 @@ async fn test_approval_held_request_is_approved_while_waiting() {
         .check("/v1/admin/approvals/{id}/approve", "POST", r)
         .await;
     assert_eq!(s, 200);
-    assert_eq!(approved["grant"]["approver"], "admin_api");
+    // The approver recorded is the one whose code was accepted.
+    assert!(approved["grant"]["approver"]
+        .as_str()
+        .unwrap()
+        .starts_with("test-approver-"));
     assert_eq!(approved["grant"]["credentials"], json!([APPROVAL_ITEM]));
     let (status, _) = held.await.unwrap();
     assert_eq!(status, 200, "the held request went through");
@@ -7345,10 +7517,10 @@ async fn test_approval_held_request_is_approved_while_waiting() {
         "/mock-api/api/held"
     );
     let granted = env.approval_events("approval_granted", &approval_id).await;
-    assert_eq!(
-        granted[0]["ferrowarden"]["details"]["approver"],
-        "admin_api"
-    );
+    assert!(granted[0]["ferrowarden"]["details"]["approver"]
+        .as_str()
+        .unwrap()
+        .starts_with("test-approver-"));
     assert_eq!(granted[0]["ferrowarden"]["details"]["minutes"], 5);
     let results: Vec<String> = env
         .events(300)
@@ -7968,7 +8140,9 @@ async fn test_approval_ui_approve_and_deny() {
     let approval_id = open["id"].as_str().unwrap().to_string();
     let r = b.get(&format!("/approvals/{approval_id}")).await;
     assert_eq!(r.status, 303);
-    assert_eq!(r.header("location"), format!("/ui/approvals/{approval_id}"));
+    // The page behind the link needs no sign-in: it approves with an
+    // approver's code (test_the_notification_page_approves_only_with_an_approvers_code).
+    assert_eq!(r.header("location"), format!("/ui/approve/{approval_id}"));
     let r = b.get(&format!("/ui/approvals/{approval_id}")).await;
     assert_eq!(r.status, 303);
     assert_eq!(r.header("location"), "/ui/login");
@@ -8306,8 +8480,7 @@ impl TestEnv {
 
     /// Approve the open approval `id` of a create (no body: no duration).
     async fn approve_create_api(&self, id: &str) -> reqwest::Response {
-        self.admin_call("POST", &format!("/v1/admin/approvals/{id}/approve"), None)
-            .await
+        self.approve_call(id, None).await
     }
 }
 
@@ -8461,10 +8634,10 @@ async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
     );
     let granted = env.approval_events("approval_granted", &approval_id).await;
     assert_eq!(granted[0]["ferrowarden"]["details"]["kind"], "create");
-    assert_eq!(
-        granted[0]["ferrowarden"]["details"]["approver"],
-        "admin_api"
-    );
+    assert!(granted[0]["ferrowarden"]["details"]["approver"]
+        .as_str()
+        .unwrap()
+        .starts_with("test-approver-"));
     assert!(granted[0]["ferrowarden"]["details"]
         .get("grant_id")
         .is_none());
@@ -8854,13 +9027,7 @@ async fn test_create_the_agent_cannot_decide_and_a_duration_is_refused() {
         assert_eq!(resp.status(), 401, "{action} with an agent key");
     }
     // A duration makes no sense for one operation.
-    let resp = env
-        .admin_call(
-            "POST",
-            &format!("/v1/admin/approvals/{id}/approve"),
-            Some(json!({ "minutes": 15 })),
-        )
-        .await;
+    let resp = env.approve_call(&id, Some(json!({ "minutes": 15 }))).await;
     assert_eq!(resp.status(), 400);
     assert_eq!(env.pending_of(&key_name).await.len(), 1, "still open");
     assert!(!env.lists(&token, &name).await);
@@ -9158,9 +9325,7 @@ impl TestEnv {
 
     /// Approve the open approval `id` of a rotation (no body: no duration).
     async fn approve_rotation(&self, id: &str, kind: &str) {
-        let r = self
-            .admin_call("POST", &format!("/v1/admin/approvals/{id}/approve"), None)
-            .await;
+        let r = self.approve_call(id, None).await;
         let (s, body) = Spec::load()
             .check("/v1/admin/approvals/{id}/approve", "POST", r)
             .await;
@@ -10172,6 +10337,7 @@ impl TestEnv {
             agent_key: need("FERROWARDEN_TEST_CARDS_AGENT_KEY"),
             mock_url: env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".into()),
             client: Client::new(),
+            approvers_var: "FERROWARDEN_TEST_CARDS_APPROVERS_FILE",
         })
     }
 
@@ -10449,13 +10615,7 @@ async fn test_card_use_needs_a_human_every_single_time() {
     // 2. Approved: no duration is accepted, none is needed.
     let r = env.approve_api(&first_id, 5).await;
     assert_eq!(r.status(), 400, "a card use has no duration");
-    let r = env
-        .admin_call(
-            "POST",
-            &format!("/v1/admin/approvals/{first_id}/approve"),
-            None,
-        )
-        .await;
+    let r = env.approve_call(&first_id, None).await;
     let (s, approved) = spec
         .check("/v1/admin/approvals/{id}/approve", "POST", r)
         .await;
@@ -10578,14 +10738,7 @@ async fn test_a_card_echoed_by_the_target_is_scrubbed() {
     );
     let pending = env.wait_for_pending(&name, 1).await.remove(0);
     let r = env
-        .admin_call(
-            "POST",
-            &format!(
-                "/v1/admin/approvals/{}/approve",
-                pending["id"].as_str().unwrap()
-            ),
-            None,
-        )
+        .approve_call(pending["id"].as_str().unwrap(), None)
         .await;
     assert_eq!(r.status(), 200);
     let (status, resp) = held.await.unwrap();
@@ -10993,6 +11146,7 @@ impl TestEnv {
             agent_key: need("FERROWARDEN_TEST_HIDDEN_AGENT_KEY"),
             mock_url: env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".into()),
             client: Client::new(),
+            approvers_var: "FERROWARDEN_TEST_HIDDEN_APPROVERS_FILE",
         })
     }
 }
@@ -12227,8 +12381,7 @@ fn spawn_payload(token: &str, payload: Value) -> tokio::task::JoinHandle<(u16, V
 impl TestEnv {
     /// Approve with a body of the test's choosing (`None`: no body).
     async fn approve_raw(&self, id: &str, body: Option<Value>) -> reqwest::Response {
-        self.admin_call("POST", &format!("/v1/admin/approvals/{id}/approve"), body)
-            .await
+        self.approve_call(id, body).await
     }
 
     /// The live grants of the key called `name`.
@@ -12492,4 +12645,316 @@ async fn test_approval_an_unreadable_cap_is_zero_and_the_sync_warns() {
         },
     )
     .await;
+}
+
+// ── Approving needs an approver's code ────────────────────────────────────────
+
+/// The admin key alone approves nothing. A wrong code is refused (403) and
+/// counted. The right code approves, and the events name the approver and hold
+/// neither the code nor the secret. A code that was used is refused for
+/// another approval.
+///
+/// (Two wrong codes here: the lockout of the instance is 5 wrong codes per
+/// client address and 10 in all in 15 minutes, so a run adds few.)
+#[tokio::test]
+async fn test_approving_needs_an_approvers_code() {
+    let Some(env) = TestEnv::load() else { return };
+    let spec = Spec::load();
+    env.reset_mock().await;
+    let (name, id, token) = env.approval_key("appr-code", json!([])).await;
+    let held = spawn_forward(&token, APPROVAL_ITEM, "/api/code");
+    let open = env.wait_for_pending(&name, 1).await.remove(0);
+    let approval_id = open["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/admin/approvals/{approval_id}/approve");
+
+    // 1. The admin key alone: 400 approver_code_required, whatever else is in
+    // the body, and not counted as a wrong code.
+    for body in [
+        None,
+        Some(json!({ "minutes": 5 })),
+        Some(json!({ "minutes": 5, "approver": "someone" })),
+        Some(json!({ "minutes": 5, "code": "123456" })),
+    ] {
+        let r = env.admin_call("POST", &path, body).await;
+        assert_eq!(r.status(), 400);
+        let j: Value = r.json().await.unwrap();
+        assert_eq!(j["code"], "approver_code_required", "{j}");
+    }
+    assert_eq!(env.pending_of(&name).await.len(), 1, "nothing was approved");
+    assert!(env.all_captured_requests().await.is_empty(), "held");
+
+    // 2. A wrong code for a real approver: 403 approver_code_invalid, and the
+    // same answer for a name nobody has.
+    let (approver, right) = env.approver_code().await;
+    let wrong = wrong_approver_code(&right);
+    let r = env
+        .approve_as(
+            &approval_id,
+            Some(json!({ "minutes": 5 })),
+            &approver,
+            &wrong,
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    let refused: Value = r.json().await.unwrap();
+    assert_eq!(refused["code"], "approver_code_invalid", "{refused}");
+    assert_eq!(env.pending_of(&name).await.len(), 1, "still open");
+
+    // 3. The right code approves; the grant and the event name the approver.
+    let r = env
+        .approve_as(
+            &approval_id,
+            Some(json!({ "minutes": 5 })),
+            &approver,
+            &right,
+        )
+        .await;
+    let (s, approved) = spec
+        .check("/v1/admin/approvals/{id}/approve", "POST", r)
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(approved["grant"]["approver"], approver.as_str());
+    let (status, _) = held.await.unwrap();
+    assert_eq!(status, 200, "the held request went through");
+    let granted = env.approval_events("approval_granted", &approval_id).await;
+    let ok = granted
+        .iter()
+        .find(|e| e["event"]["outcome"] == "success")
+        .expect("a successful approval_granted");
+    assert_eq!(ok["ferrowarden"]["details"]["approver"], approver.as_str());
+    assert_eq!(ok["ferrowarden"]["details"]["via"], "api");
+    assert!(
+        granted.iter().any(|e| e["event"]["outcome"] == "failure"),
+        "the wrong code is an event too"
+    );
+    // The codes are in no event (a code is six digits: searched as a value of
+    // its own).
+    let events = serde_json::to_string(&env.events(1000).await).unwrap();
+    for code in [&right, &wrong] {
+        assert!(!holds_code(&events, code), "a code is in an event");
+    }
+
+    // 4. The code that was used does not approve a second approval.
+    env.reset_mock().await;
+    let (name2, id2, token2) = env.approval_key("appr-replay", json!([])).await;
+    let held2 = spawn_forward(&token2, APPROVAL_ITEM, "/api/replay");
+    let open2 = env.wait_for_pending(&name2, 1).await.remove(0);
+    let approval_id2 = open2["id"].as_str().unwrap().to_string();
+    let r = env
+        .approve_as(
+            &approval_id2,
+            Some(json!({ "minutes": 5 })),
+            &approver,
+            &right,
+        )
+        .await;
+    assert_eq!(r.status(), 403, "a code works once");
+    let j: Value = r.json().await.unwrap();
+    assert_eq!(j["code"], "approver_code_invalid");
+    assert_eq!(env.pending_of(&name2).await.len(), 1);
+    // A fresh code, from another approver, does.
+    let r = env
+        .approve_call(&approval_id2, Some(json!({ "minutes": 5 })))
+        .await;
+    assert_eq!(r.status(), 200);
+    let (status, _) = held2.await.unwrap();
+    assert_eq!(status, 200);
+
+    env.revoke_key(&id).await;
+    env.revoke_key(&id2).await;
+}
+
+/// The page behind the link in a prompt: no sign-in, the request shown with
+/// no value, a form that needs an approver's name and code. The link alone
+/// approves nothing; with a right code it approves and the held request goes
+/// through. (Through the UI port, on both backends: it needs no sign-in.)
+#[tokio::test]
+async fn test_the_notification_page_approves_only_with_an_approvers_code() {
+    let Some(env) = TestEnv::load() else { return };
+    env.reset_mock().await;
+    let (name, id, token) = env.approval_key("appr-link", json!([])).await;
+    let held = spawn_forward(&token, APPROVAL_ITEM, "/api/link");
+    let open = env.wait_for_pending(&name, 1).await.remove(0);
+    let approval_id = open["id"].as_str().unwrap().to_string();
+    let mut b = env.ui_browser();
+
+    // The link of a prompt leads to the page; nothing needs a session.
+    let r = b.get(&format!("/approvals/{approval_id}")).await;
+    assert_eq!(r.status, 303);
+    assert_eq!(r.header("location"), format!("/ui/approve/{approval_id}"));
+    let page = b.get(&format!("/ui/approve/{approval_id}")).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert_ui_security_headers(&page);
+    for needle in [
+        name.as_str(),
+        APPROVAL_ITEM,
+        "mock-api:7777",
+        "/api/link",
+        approval_id.as_str(),
+        "name=\"approver\"",
+        "name=\"code\"",
+        "name=\"preset\"",
+    ] {
+        assert!(page.body.contains(needle), "{needle}");
+    }
+    assert!(!page.body.contains(APPROVAL_ITEM_VALUE), "never a value");
+    assert_eq!(
+        env.pending_of(&name).await.len(),
+        1,
+        "a GET decides nothing"
+    );
+
+    let token_field = link_page_token(&page);
+    let path = format!("/ui/approve/{approval_id}/approve");
+    // No code: nothing is approved (and it is not a wrong code).
+    let r = b
+        .post(&path, &[("token", &token_field), ("preset", "5")])
+        .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let r = b
+        .post(
+            &path,
+            &[
+                ("token", &token_field),
+                ("approver", "test-approver-1"),
+                ("preset", "5"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    // Without the form's token: refused.
+    let (approver, code) = env.approver_code().await;
+    let r = b
+        .post(
+            &path,
+            &[
+                ("token", "nope"),
+                ("approver", &approver),
+                ("code", &code),
+                ("preset", "5"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(env.pending_of(&name).await.len(), 1, "still open");
+    assert!(env.all_captured_requests().await.is_empty(), "held");
+
+    // The right code approves, and the held request goes through.
+    let r = b
+        .post(
+            &path,
+            &[
+                ("token", &token_field),
+                ("approver", &approver),
+                ("code", &code),
+                ("preset", "5"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("Approved"));
+    let (status, _) = held.await.unwrap();
+    assert_eq!(status, 200, "the held request went through");
+    let grants = env.grants_of(&name).await;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0]["approver"], approver.as_str());
+    let granted = env.approval_events("approval_granted", &approval_id).await;
+    assert_eq!(
+        granted[0]["ferrowarden"]["details"]["approver"],
+        approver.as_str()
+    );
+    assert_eq!(granted[0]["ferrowarden"]["details"]["via"], "link");
+
+    // The approval is decided: the page is the neutral one, with nothing.
+    let gone = b.get(&format!("/ui/approve/{approval_id}")).await;
+    assert_eq!(gone.status, 404);
+    assert!(!gone.body.contains(&name) && !gone.body.contains(APPROVAL_ITEM));
+    let events = serde_json::to_string(&env.events(1000).await).unwrap();
+    assert!(!holds_code(&events, &code), "the code is in an event");
+    env.revoke_key(&id).await;
+}
+
+/// Deny from the link's page needs no code, only the form's token.
+#[tokio::test]
+async fn test_the_notification_page_denies_without_a_code() {
+    let Some(env) = TestEnv::load() else { return };
+    env.reset_mock().await;
+    let (name, id, token) = env.approval_key("appr-linkdeny", json!([])).await;
+    let held = spawn_forward(&token, APPROVAL_ITEM, "/api/linkdeny");
+    let open = env.wait_for_pending(&name, 1).await.remove(0);
+    let approval_id = open["id"].as_str().unwrap().to_string();
+    let mut b = env.ui_browser();
+    let page = b.get(&format!("/ui/approve/{approval_id}")).await;
+    assert_eq!(page.status, 200);
+    let path = format!("/ui/approve/{approval_id}/deny");
+    assert_eq!(b.post(&path, &[("token", "nope")]).await.status, 403);
+    let r = b.post(&path, &[("token", &link_page_token(&page))]).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (status, body) = held.await.unwrap();
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], "approval_denied");
+    assert!(
+        env.all_captured_requests().await.is_empty(),
+        "nothing was sent"
+    );
+    env.revoke_key(&id).await;
+}
+
+/// The Approvers page of the admin UI (the native stack: it needs the sign-in
+/// with the master password): enrol, see the secret once, list, remove.
+#[tokio::test]
+async fn test_the_ui_enrols_and_removes_an_approver() {
+    let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+        return;
+    }
+    let mut b = env.ui_browser();
+    assert_eq!(b.get("/ui/approvers").await.header("location"), "/ui/login");
+    assert_eq!(b.sign_in(&master_password()).await.status, 303);
+    let page = b.get("/ui/approvers").await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert_ui_security_headers(&page);
+    let csrf = page.csrf();
+    let name = format!("ui-test-{}", unique_suffix());
+    // CSRF is checked.
+    let r = b
+        .post("/ui/approvers", &[("csrf", "wrong"), ("name", &name)])
+        .await;
+    assert_eq!(r.status, 403);
+    let r = b
+        .post("/ui/approvers", &[("csrf", &csrf), ("name", &name)])
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let marker = format!("otpauth://totp/Ferrowarden:{name}?secret=");
+    let start = r.body.find(&marker).expect("the URI is shown once") + marker.len();
+    let secret: String = r.body[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    assert_eq!(secret.len(), 32);
+    record_secret_for_gate(&secret);
+    // The list has the name and never the secret.
+    let list = b.get("/ui/approvers").await;
+    assert!(list.body.contains(&name));
+    assert!(!list.body.contains(&secret) && !list.body.contains("otpauth"));
+    // The admin API has no way to list or reveal approvers.
+    for (method, p) in [
+        ("GET", "/v1/admin/approvers"),
+        ("POST", "/v1/admin/approvers"),
+    ] {
+        let r = env
+            .admin_call(method, p, Some(json!({ "name": name })))
+            .await;
+        assert_eq!(r.status(), 404, "{method} {p}");
+    }
+    // The enrolment is an event, without the secret.
+    let events = serde_json::to_string(&env.events(1000).await).unwrap();
+    assert!(events.contains("approver_enrol"));
+    assert!(!events.contains(&secret));
+    // Remove it.
+    let r = b
+        .post(&format!("/ui/approvers/{name}/remove"), &[("csrf", &csrf)])
+        .await;
+    assert_eq!(r.status, 303);
+    assert!(!b.get("/ui/approvers").await.body.contains(&name));
 }

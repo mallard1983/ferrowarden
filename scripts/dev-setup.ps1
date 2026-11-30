@@ -53,8 +53,8 @@
 #
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
-#   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key -ErrorAction SilentlyContinue
-#   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
 # (A server that is reset has new keys, so the KV stack's files go with the
 # same `down -v`.)
@@ -101,6 +101,44 @@ function Invoke-Compose {
         $what = if ($verb) { "docker compose $($verb[0])" } else { 'docker compose' }
         throw "$what failed (exit code $LASTEXITCODE)"
     }
+}
+
+# Enrol a pool of test approvers on a running instance, through the CLI inside
+# its container (`ferrowarden approver add NAME` prints the otpauth:// URI once,
+# on stdout), and write the URIs to $file, one per line. The URIs are secrets:
+# they are held in a variable and in that file, and never printed. The pool is
+# there because a code works once per approver in each 30-second step: a test
+# takes an approver that has not been used in the current step
+# (docs/read-write-credentials.md). A file that already holds the pool, for
+# approvers the container still has, is kept.
+function Add-TestApprovers([string]$service, [string]$file) {
+    $count = if ($env:FERROWARDEN_TEST_APPROVERS) { [int]$env:FERROWARDEN_TEST_APPROVERS } else { 12 }
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($file)
+    $cli = '/app/ferrowarden'
+    $listed = @(docker compose -f docker-compose.test.yml exec -T $service $cli approver list 2>$null |
+        Where-Object { $_ -like 'test-approver-*' }).Count
+    $kept = if (Test-Path $fullPath) {
+        @(Get-Content $fullPath | Where-Object { $_ -like 'otpauth://*' }).Count
+    } else { 0 }
+    if ($kept -eq $count -and $listed -eq $count) {
+        Write-Sub "Skipping: $(Split-Path $file -Leaf) already holds $count approvers"
+        return
+    }
+    $uris = New-Object System.Collections.Generic.List[string]
+    foreach ($i in 1..$count) {
+        $name = "test-approver-$i"
+        # An approver of this name from an earlier setup has lost its URI with
+        # the file: replace it.
+        docker compose -f docker-compose.test.yml exec -T $service $cli approver remove $name *> $null
+        $out = docker compose -f docker-compose.test.yml exec -T $service $cli approver add $name 2>$null
+        $uri = ($out | Select-Object -First 1)
+        if ($LASTEXITCODE -ne 0 -or -not $uri -or -not ($uri.Trim() -like 'otpauth://totp/*')) {
+            throw "could not enrol $name on $service (docker compose exec $cli approver add failed)"
+        }
+        $uris.Add($uri.Trim())
+    }
+    [System.IO.File]::WriteAllText($fullPath, (($uris -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+    Write-Sub "Enrolled $count test approvers on $service (URIs in $(Split-Path $file -Leaf), not printed)"
 }
 
 # Write a file as UTF-8 without BOM and without a trailing newline.
@@ -237,6 +275,10 @@ if ($env:FERROWARDEN_TEST_KV) {
     Write-Secret $kvKeyFile $kvKeyVal
     Write-Sub "Agent key written to $kvKeyFile"
 
+    # The KV backend has no admin UI sign-in yet (#75 part 2), so the CLI is
+    # how it gets its approvers: the tests approve with their codes.
+    Add-TestApprovers 'ferrowarden-kv' "$secretsDir\test_kv_approvers"
+
     # .env.test: the KV lines sit between two markers. A file that is there
     # (the native stack's) keeps its other lines; one that is not gets the
     # lines every suite needs. LF line endings: the file is sourced by sh.
@@ -248,6 +290,7 @@ if ($env:FERROWARDEN_TEST_KV) {
         "FERROWARDEN_TEST_KV_METRICS_URL=$kvMetricsUrl",
         "FERROWARDEN_TEST_KV_FLAVOUR=$kvFlavour",
         "FERROWARDEN_TEST_KV_SERVER_ADDR=$kvServerAddr",
+        'FERROWARDEN_TEST_KV_APPROVERS_FILE=secrets-test/test_kv_approvers',
         '# --- end KV backend'
     ) -join "`n"
     $envPath = [System.IO.Path]::GetFullPath('.env.test')
@@ -305,7 +348,7 @@ if ($env:FERROWARDEN_TEST_KV) {
     Write-Host ''
     Write-Host 'To reset the test stack (down -v deletes the test stack volumes):'
     Write-Host '  docker compose -f docker-compose.test.yml down -v'
-    Write-Host '  Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key -ErrorAction SilentlyContinue'
+    Write-Host '  Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers -ErrorAction SilentlyContinue'
     exit 0
     } finally {
         if ($null -eq $callerKvImage) { Remove-Item Env:KV_SERVER_IMAGE -ErrorAction SilentlyContinue }
@@ -587,6 +630,16 @@ if (-not $agentKeyVal -or -not $cardsKeyVal -or -not $hiddenKeyVal) {
     exit 1
 }
 
+# ── Enrol the test approvers ──────────────────────────────────────────────────
+# An approval through the admin API or a notification link needs an approver's
+# one-time code (docs/read-write-credentials.md), so every instance gets a pool
+# of approvers. The tests read their URIs from these files.
+
+Write-Step '[7b/7] Enrolling the test approvers...'
+Add-TestApprovers 'ferrowarden' "$secretsDir\test_approvers"
+Add-TestApprovers 'ferrowarden-cards' "$secretsDir\test_cards_approvers"
+Add-TestApprovers 'ferrowarden-hidden' "$secretsDir\test_hidden_approvers"
+
 # ── Write .env.test ───────────────────────────────────────────────────────────
 
 $envContent = @"
@@ -622,6 +675,11 @@ FERROWARDEN_TEST_HIDDEN_AGENT_KEY=$($hiddenKeyVal.Trim())
 FERROWARDEN_TEST_HIDDEN_METRICS_URL=$hiddenMetricsUrl
 FERROWARDEN_TEST_CARD_NUMBER=$(([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardNumberFile))).Trim())
 FERROWARDEN_TEST_CARD_CODE=$(([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardCodeFile))).Trim())
+# The test approvers of each instance: files of otpauth:// URIs, one per line
+# (secrets: never printed).
+FERROWARDEN_TEST_APPROVERS_FILE=secrets-test/test_approvers
+FERROWARDEN_TEST_CARDS_APPROVERS_FILE=secrets-test/test_cards_approvers
+FERROWARDEN_TEST_HIDDEN_APPROVERS_FILE=secrets-test/test_hidden_approvers
 "@
 
 # The KV stack's lines (scripts\dev-setup.ps1 with FERROWARDEN_TEST_KV), when
@@ -658,5 +716,5 @@ Write-Host '  docker compose -f docker-compose.test.yml down'
 Write-Host ''
 Write-Host 'To reset everything (down -v deletes the test stack volumes):'
 Write-Host '  docker compose -f docker-compose.test.yml down -v'
-Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key -ErrorAction SilentlyContinue'
+Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers -ErrorAction SilentlyContinue'
 Write-Host '  .\scripts\dev-setup.ps1'
