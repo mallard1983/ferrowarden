@@ -1260,7 +1260,7 @@ paths:
       tags: [admin]
       summary: Read operational status
       description: |
-        Returns whether the vault is locked, how many credentials are cached, and how many agent keys exist. The query string is ignored.
+        Returns whether the vault is locked, how many credentials are cached, and how many agent keys exist. With the KV backend it also shows the mount, the sign-in method and how long the token has left (`kv`; never the token). The query string is ignored.
       security:
         - adminKey: []
         - adminBearer: []
@@ -1287,10 +1287,61 @@ paths:
                       id: 6c0d7f0e-52d0-4b5b-8a39-0e8a7f6d5c4b
                       name: Ferrowarden managed
                       items: 3
+                kvBackend:
+                  summary: With the KV backend
+                  value:
+                    locked: false
+                    vault_backend: kv
+                    credential_count: 4
+                    agent_key_count: 2
+                    managed_collection:
+                      configured: false
+                      usable: false
+                    cards_enabled: false
+                    kv:
+                      mount: secret
+                      auth: approle
+                      flavour: openbao
+                      token_ttl_secs: 2874
         "401":
           $ref: "#/components/responses/Unauthorized"
         "429":
           $ref: "#/components/responses/RateLimited"
+  /v1/admin/vault/excluded:
+    get:
+      operationId: listExcludedItems
+      tags: [admin]
+      summary: List what the last sync left out
+      description: |
+        The items the last vault sync left out, so an operator can find them: each with the `id` the `vault_sync` event reports, the `reason` code and, where the backend knows it, the `name`. With the KV backend `name` is always there (its ids are keyed hashes of the name, which nobody can read back). With the native backend it is absent: the items it leaves out are the ones it could not read. At most 20 items, like `excluded_ids` of the event. The event this read leaves (`status_read`) has a count and never a name.
+      security:
+        - adminKey: []
+        - adminBearer: []
+      responses:
+        "200":
+          description: The items, possibly none.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 20
+                items:
+                  $ref: "#/components/schemas/ExcludedItem"
+              examples:
+                kv:
+                  value:
+                    - id: kv_3f9a1c07d2b8e645
+                      reason: no_binding
+                      name: apps/proxmox
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/VaultLocked"
   /v1/admin/notify/test:
     post:
       operationId: sendTestNotification
@@ -1821,6 +1872,7 @@ components:
             - vault_conflict
             - vault_write_unknown
             - policy_changed
+            - credential_changed
         approval_id:
           type: string
           description: With `approval_pending`, the id of the approval the human has to decide. Quote it when you ask them.
@@ -2743,8 +2795,30 @@ components:
           description: Whether the vault is locked.
         vault_backend:
           type: string
-          enum: [native]
-          description: The vault backend in use (`vault.backend`). Always `native`; the field stays so that dashboards and SIEM rules keep working.
+          enum: [native, kv]
+          description: "The vault backend in use (`vault.backend`): `native` (Vaultwarden, the default) or `kv` (the KV version 2 engine of OpenBao or HashiCorp Vault, [kv-backend.md](kv-backend.md))."
+        kv:
+          type: object
+          required: [mount, auth, flavour, token_ttl_secs]
+          description: "Only with `vault_backend: kv`. What the KV backend adds to the status. Never the token, the address or a path."
+          properties:
+            mount:
+              type: string
+              description: The KV version 2 mount (`vault.kv.mount`).
+            auth:
+              type: string
+              enum: [approle, token]
+              description: How Ferrowarden signs in (`vault.kv.auth`).
+            flavour:
+              type: string
+              enum: [openbao, vault, unknown]
+              description: Which server the backend talks to, as it told Ferrowarden.
+            token_ttl_secs:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+              description: Seconds the backend's token has left. `null` when the vault is locked or the token does not expire.
         credential_count:
           type: integer
           minimum: 0
@@ -2756,6 +2830,20 @@ components:
         cards_enabled:
           type: boolean
           description: "`vault.allow_cards`, read at startup only. `false` (the default): cards are never offered to agents and no card value is read. `true`: agents can use cards, each use with a human's approval of that exact request."
+    ExcludedItem:
+      type: object
+      required: [id, reason]
+      description: An item the last sync left out.
+      properties:
+        id:
+          type: string
+          description: The id the `vault_sync` event reports (`excluded_ids`).
+        reason:
+          type: string
+          description: The reason code (`excluded_reasons` of the event).
+        name:
+          type: string
+          description: The credential name. Only with the KV backend.
     ReminderRunResponse:
       type: object
       required: [date, gap_days, tracked, due, overdue, pending]
@@ -2869,6 +2957,7 @@ components:
         - vault_conflict
         - rotation_mismatch
         - policy_changed
+        - credential_changed
     SecurityEvent:
       type: object
       description: |

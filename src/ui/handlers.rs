@@ -48,6 +48,7 @@ const MSG_LOCKED: &str = "Too many attempts. Try again later.";
 const MSG_BUSY: &str = "Another sign-in is being checked. Wait a moment and try again.";
 const MSG_UPSTREAM: &str =
     "Ferrowarden could not complete the sign-in with Vaultwarden. Try again later.";
+const MSG_KV_NO_SIGN_IN: &str = "Sign-in to the admin UI is not available with the KV backend yet. It signs in with the Vaultwarden master password, and a KV store has none; signing in through the store comes with part 2 of #75. Until then, use the admin API with the admin key (docs/api-reference.md).";
 const MSG_REJECTED: &str = "The request was rejected. Go back, reload the page and try again.";
 const MSG_BAD_REQUEST: &str = "The request could not be understood.";
 const MSG_NO_SUPPORTED_FACTOR: &str = "This account requires a second factor that the admin UI \
@@ -177,6 +178,29 @@ impl UiState {
                 link_label: link.map(|l| l.1).unwrap_or(""),
             }
             .render(),
+        )
+    }
+
+    /// The KV backend has no master password to sign in with, and the sign-in
+    /// through the store is not built yet: say so, and take nothing from the
+    /// form. A refusal, not a disabled listener, so that an operator who opens
+    /// the UI finds out why, and approvals stay one step from working when
+    /// part 2 lands.
+    fn kv_sign_in_refused(&self, ctx: &RequestContext, post: bool) -> Reply {
+        if post {
+            self.login_event(
+                ctx,
+                Outcome::Failure,
+                None,
+                None,
+                StatusCode::NOT_IMPLEMENTED,
+            );
+        }
+        self.message(
+            StatusCode::NOT_IMPLEMENTED,
+            "Sign-in is not available",
+            MSG_KV_NO_SIGN_IN,
+            None,
         )
     }
 
@@ -783,6 +807,9 @@ pub async fn login_get(
     headers: HeaderMap,
     uri: Uri,
 ) -> Reply {
+    if ui.app.vault.name() == "kv" {
+        return ui.kv_sign_in_refused(&ctx, false);
+    }
     // `?m=` picks a fixed message; `?next=` is where to go after signing in.
     // Anything else, or a bad `next`, is ignored.
     let (code, next) = match uri
@@ -825,6 +852,10 @@ pub async fn login_post(
     Extension(transport): Extension<Transport>,
     request: Request,
 ) -> Reply {
+    // Before the body is read: nothing of the form is looked at.
+    if ui.app.vault.name() == "kv" {
+        return ui.kv_sign_in_refused(&ctx, true);
+    }
     let (parts, body) = request.into_parts();
     let headers = &parts.headers;
 

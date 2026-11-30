@@ -95,6 +95,18 @@ async fn with_cards_off_a_card_is_counted_and_nothing_of_it_is_read() {
     assert_eq!(report.counts["cards_disabled"], 2);
     assert_eq!(report.ids, ["k1", "k2"]);
     assert_eq!(listing.excluded_count, 2);
+    // What an operator can look up: ids and reasons, and no name (these are
+    // the items that could not be read), kept after the listing handed the
+    // report out.
+    let items = h.vault.excluded_items().await.unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| (i.id.as_str(), i.reason))
+            .collect::<Vec<_>>(),
+        [("k1", "cards_disabled"), ("k2", "cards_disabled")]
+    );
+    assert!(items.iter().all(|i| i.name.is_none()));
     for id in ["k1", "k2"] {
         for value in CardValue::ALL {
             assert!(matches!(

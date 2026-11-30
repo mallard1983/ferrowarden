@@ -76,6 +76,9 @@ pub enum FerroError {
     #[error("Field {field} of credential {item} is ambiguous: the vault item has more than one field with that name")]
     AmbiguousField { item: String, field: String },
 
+    #[error("Credential {0} was changed in the vault after Ferrowarden last read it (its host binding or its approval setting). Nothing was sent. Ferrowarden is refreshing: send the request again")]
+    CredentialChanged(String),
+
     #[error("Credential {0} has master password re-prompt enabled; it cannot be used by agents until approvals are supported")]
     RepromptRequired(String),
 
@@ -235,6 +238,7 @@ impl FerroError {
             | FerroError::VaultPasswordChanged => Some("vault_conflict"),
             FerroError::RotationMismatch(_) => Some("rotation_mismatch"),
             FerroError::PolicyChanged => Some("policy_changed"),
+            FerroError::CredentialChanged(_) => Some("credential_changed"),
             _ => None,
         }
     }
@@ -273,7 +277,9 @@ impl FerroError {
             FerroError::ApprovalLimitReached => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
             FerroError::ApprovalNotPending => (StatusCode::CONFLICT, self.to_string()),
             FerroError::GrantNotFound => (StatusCode::NOT_FOUND, self.to_string()),
-            FerroError::AmbiguousField { .. } => (StatusCode::CONFLICT, self.to_string()),
+            FerroError::AmbiguousField { .. } | FerroError::CredentialChanged(_) => {
+                (StatusCode::CONFLICT, self.to_string())
+            }
             FerroError::RepromptRequired(_) => (StatusCode::FORBIDDEN, self.to_string()),
             FerroError::CredentialCreateDisabled | FerroError::CredentialCreateOutOfScope(_) => {
                 (StatusCode::FORBIDDEN, self.to_string())

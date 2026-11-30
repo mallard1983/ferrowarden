@@ -23,13 +23,29 @@
 #   8. Writes .env.test with ready-to-use environment variables
 #
 # Usage:
-#   .\scripts\dev-setup.ps1
+#   .\scripts\dev-setup.ps1                                       the native stack (above)
+#   $env:FERROWARDEN_TEST_KV = 'openbao'; .\scripts\dev-setup.ps1  the KV stack, OpenBao
+#   $env:FERROWARDEN_TEST_KV = 'vault';   .\scripts\dev-setup.ps1  the KV stack, HashiCorp Vault
 #
 # Environment (all optional; they reach docker-compose.test.yml):
 #   VAULTWARDEN_VERSION  Vaultwarden release to run (default: the one in the
 #                        compose file, 1.37.5)
 #   TEST_KDF             pbkdf2 (default) or argon2id: the KDF the test accounts
 #                        are registered with (64 MiB, 3 iterations, parallelism 4)
+#   FERROWARDEN_TEST_KV  openbao or vault: bring up the KV stack instead of the
+#                        native one (docs/kv-backend.md, docs/cicd.md). Unset:
+#                        the native stack, exactly as above.
+#
+# The KV stack (FERROWARDEN_TEST_KV set) needs no Vaultwarden. It generates the
+# admin key, the notifier token and the metrics token if they are missing,
+# starts kv-server (OpenBao 2.7.2 or HashiCorp Vault 2.2.1: server mode, TLS
+# from the internal CA), runs kv-seed-prep and kv-setup (init and unseal, KV v2, AppRole,
+# userpass, the documented read-only policy, the role and the seed credentials;
+# it writes kv_root_token and kv_unseal_key, mode 600, kv_role_id and
+# kv_secret_id to secrets-test\), starts mock-api and ferrowarden-kv (AppRole),
+# creates its agent key (secrets-test	est_kv_agent_key) and adds the
+# FERROWARDEN_TEST_KV_* lines to .env.test (the native lines stay). Then run the
+# suites with $env:FERROWARDEN_TEST_BACKEND = 'kv'.
 #
 # The test stack is a Compose project of its own (`name: ferrowarden-test` in
 # docker-compose.test.yml) with its own secrets directory, secrets-test\. It
@@ -38,7 +54,10 @@
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
 #   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
+# (A server that is reset has new keys, so the KV stack's files go with the
+# same `down -v`.)
 
 $ErrorActionPreference = 'Stop'
 
@@ -63,6 +82,7 @@ $cardsMetricsUrl = if ($env:FERROWARDEN_CARDS_METRICS_URL) { $env:FERROWARDEN_CA
 $hiddenUrl        = if ($env:FERROWARDEN_HIDDEN_URL) { $env:FERROWARDEN_HIDDEN_URL } else { 'http://localhost:3004' }
 $hiddenUiUrl      = if ($env:FERROWARDEN_HIDDEN_UI_URL) { $env:FERROWARDEN_HIDDEN_UI_URL } else { 'http://localhost:3005' }
 $hiddenMetricsUrl = if ($env:FERROWARDEN_HIDDEN_METRICS_URL) { $env:FERROWARDEN_HIDDEN_METRICS_URL } else { 'http://localhost:9097' }
+$adminKeyFile    = "$secretsDir\ferrowarden_admin_key"
 $mockApiUrl      = if ($env:MOCK_API_URL) { $env:MOCK_API_URL } else { 'http://localhost:7777' }
 
 function Write-Step([string]$msg) { Write-Host ""; Write-Host $msg }
@@ -118,6 +138,180 @@ if ($LASTEXITCODE -ne 0) {
 
 New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
 New-Item -ItemType Directory -Force -Path '.\certs'   | Out-Null
+
+# ── The KV stack (FERROWARDEN_TEST_KV=openbao|vault) ─────────────────────────
+# A second way to run the suites (docs/kv-backend.md, docs/cicd.md): the KV
+# backend against a real OpenBao or HashiCorp Vault server. It needs no
+# Vaultwarden. Nothing of the native stack runs.
+
+if ($env:FERROWARDEN_TEST_KV) {
+    $kvFlavour = $env:FERROWARDEN_TEST_KV
+    # The image is set for both flavours, so that a value left in the caller's
+    # environment cannot pick the wrong server; the caller's own value (or its
+    # absence) is put back by the `finally` that closes this block.
+    $callerKvImage = $env:KV_SERVER_IMAGE
+    try {
+    switch ($kvFlavour) {
+        'openbao' { $env:KV_SERVER_IMAGE = 'openbao/openbao:2.7.2' }
+        'vault'   { $env:KV_SERVER_IMAGE = 'hashicorp/vault:2.2.1' }
+        default   { Write-Error "FERROWARDEN_TEST_KV must be openbao or vault, not '$kvFlavour'"; exit 1 }
+    }
+    $kvUrl        = if ($env:FERROWARDEN_KV_URL) { $env:FERROWARDEN_KV_URL } else { 'http://localhost:3006' }
+    $kvUiUrl      = if ($env:FERROWARDEN_KV_UI_URL) { $env:FERROWARDEN_KV_UI_URL } else { 'http://localhost:3007' }
+    $kvMetricsUrl = if ($env:FERROWARDEN_KV_METRICS_URL) { $env:FERROWARDEN_KV_METRICS_URL } else { 'http://localhost:9098' }
+    $kvServerAddr = if ($env:FERROWARDEN_KV_SERVER_ADDR) { $env:FERROWARDEN_KV_SERVER_ADDR } else { '127.0.0.1:8200' }
+
+    Write-Step '[1/5] Generating secrets...'
+    foreach ($spec in @(@('ferrowarden_admin_key', 48), @('notify_webhook_token', 40), @('metrics_token', 40))) {
+        $file = Join-Path $secretsDir $spec[0]
+        if (-not (Test-Path $file)) {
+            Write-Secret $file (New-RandomToken $spec[1])
+            Write-Sub "Generated: $($spec[0])"
+        } else {
+            Write-Sub "Skipping: $($spec[0]) already exists"
+        }
+    }
+
+    Write-Step '[2/5] Building the images...'
+    Invoke-Compose --profile setup build kv-seed-prep ferrowarden-kv mock-api
+
+    Write-Step "[3/5] Starting the KV server ($kvFlavour) and configuring it..."
+    Invoke-Compose up -d kv-server
+    Invoke-Compose run --rm kv-setup
+    # Docker Desktop keeps the owner and mode a container gave a bind-mounted
+    # file: kv-setup wrote the role ID and the secret ID as UID 1000 with mode
+    # 600, which the ferrowarden-kv container (UID 999) cannot read. Rewrite
+    # them from Windows (same bytes). The root token and the unseal key are
+    # not touched.
+    foreach ($name in 'kv_role_id', 'kv_secret_id') {
+        $path = Join-Path $secretsDir $name
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        $tmp = "$path.tmp"
+        [System.IO.File]::WriteAllBytes($tmp, $bytes)
+        Move-Item -Force $tmp $path
+    }
+
+    Write-Step '[4/5] Starting mock-api and ferrowarden-kv...'
+    Invoke-Compose up -d mock-api ferrowarden-kv
+    $adminKey = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($adminKeyFile))
+    Write-Sub 'Waiting for ferrowarden-kv to sign in and start accepting requests...'
+    # 90 s of wall clock; each request is bounded too, so one that hangs
+    # cannot stall the wait.
+    $deadline = (Get-Date).AddSeconds(90)
+    $ready    = $false
+    while (-not $ready -and (Get-Date) -lt $deadline) {
+        try {
+            $null = Invoke-RestMethod "$kvUrl/v1/admin/status" `
+                -Headers @{ 'X-Admin-Key' = $adminKey } `
+                -TimeoutSec 5 `
+                -ErrorAction Stop
+            $ready = $true
+        } catch {
+            Start-Sleep 3
+        }
+    }
+    if (-not $ready) {
+        # Write-Host, not Write-Error: under $ErrorActionPreference = 'Stop' that
+        # would end the script before the logs are shown.
+        Write-Host ''
+        Write-Host 'ERROR: ferrowarden-kv did not become ready within 90s' -ForegroundColor Red
+        Invoke-Compose logs ferrowarden-kv
+        exit 1
+    }
+    Write-Sub 'Stack is healthy.'
+
+    Write-Step '[5/5] Creating the KV test agent key and writing .env.test...'
+    $kvKeyFile = "$secretsDir\test_kv_agent_key"
+    try {
+        $resp = Invoke-RestMethod "$kvUrl/v1/admin/keys" `
+            -Method POST `
+            -Headers @{ 'X-Admin-Key' = $adminKey; 'Content-Type' = 'application/json' } `
+            -Body '{"name":"integration-test-kv-agent","credentials":["*"],"methods":["*"]}' `
+            -ErrorAction Stop
+        $kvKeyVal = $resp.token
+    } catch {
+        Write-Error "Failed to create the agent key at ${kvUrl}: $_"
+        exit 1
+    }
+    if (-not $kvKeyVal) { Write-Error 'The agent key is empty'; exit 1 }
+    Write-Secret $kvKeyFile $kvKeyVal
+    Write-Sub "Agent key written to $kvKeyFile"
+
+    # .env.test: the KV lines sit between two markers. A file that is there
+    # (the native stack's) keeps its other lines; one that is not gets the
+    # lines every suite needs. LF line endings: the file is sourced by sh.
+    $kvBlock = @(
+        "# --- KV backend (FERROWARDEN_TEST_BACKEND=kv): written by scripts\dev-setup.ps1, FERROWARDEN_TEST_KV=$kvFlavour",
+        "FERROWARDEN_TEST_KV_URL=$kvUrl",
+        "FERROWARDEN_TEST_KV_UI_URL=$kvUiUrl",
+        "FERROWARDEN_TEST_KV_AGENT_KEY=$($kvKeyVal.Trim())",
+        "FERROWARDEN_TEST_KV_METRICS_URL=$kvMetricsUrl",
+        "FERROWARDEN_TEST_KV_FLAVOUR=$kvFlavour",
+        "FERROWARDEN_TEST_KV_SERVER_ADDR=$kvServerAddr",
+        '# --- end KV backend'
+    ) -join "`n"
+    $envPath = [System.IO.Path]::GetFullPath('.env.test')
+    if (Test-Path $envPath) {
+        $existing = [System.IO.File]::ReadAllText($envPath) -replace "`r`n", "`n"
+        $existing = [regex]::Replace($existing, '(?s)# --- KV backend.*?# --- end KV backend\n?', '')
+        # The lines both stacks share are set from this run's secrets, so that a
+        # stale value cannot survive; the native-only lines stay as they are.
+        $shared = [ordered]@{
+            'FERROWARDEN_INTEGRATION'        = '1'
+            'FERROWARDEN_TEST_ADMIN_KEY'     = $adminKey.Trim()
+            'FERROWARDEN_TEST_NOTIFY_TOKEN'  = (Get-Content -Raw "$secretsDir\notify_webhook_token").Trim()
+            'FERROWARDEN_TEST_METRICS_TOKEN' = (Get-Content -Raw "$secretsDir\metrics_token").Trim()
+            'MOCK_API_URL'                   = $mockApiUrl
+        }
+        $existing = $existing.TrimEnd("`n") + "`n"
+        foreach ($key in $shared.Keys) {
+            $line = "$key=$($shared[$key])"
+            $pattern = "(?m)^$([regex]::Escape($key))=.*$"
+            if ([regex]::IsMatch($existing, $pattern)) {
+                $existing = [regex]::Replace($existing, $pattern, { param($m) $line })
+            } else {
+                $existing += "$line`n"
+            }
+        }
+        $envContent = $existing.TrimEnd("`n") + "`n" + $kvBlock + "`n"
+    } else {
+        $envContent = @(
+            '# Auto-generated by scripts\dev-setup.ps1 (the KV stack)',
+            '# Load before running the integration tests:',
+            '#   scripts\load-env.ps1; $env:FERROWARDEN_TEST_BACKEND = ''kv''; cargo test --test integration -- --test-threads=1',
+            '',
+            'FERROWARDEN_INTEGRATION=1',
+            "FERROWARDEN_TEST_ADMIN_KEY=$($adminKey.Trim())",
+            "FERROWARDEN_TEST_NOTIFY_TOKEN=$((Get-Content -Raw "$secretsDir\notify_webhook_token").Trim())",
+            "FERROWARDEN_TEST_METRICS_TOKEN=$((Get-Content -Raw "$secretsDir\metrics_token").Trim())",
+            "MOCK_API_URL=$mockApiUrl",
+            $kvBlock
+        ) -join "`n"
+        $envContent += "`n"
+    }
+    [System.IO.File]::WriteAllText($envPath, $envContent, [System.Text.UTF8Encoding]::new($false))
+
+    Write-Host ''
+    Write-Host '=================================================='
+    Write-Host " KV stack ready ($kvFlavour)."
+    Write-Host '=================================================='
+    Write-Host ''
+    Invoke-Compose ps
+    Write-Host ''
+    Write-Host 'To run the suites against it:'
+    Write-Host '  scripts\load-env.ps1'
+    Write-Host '  $env:FERROWARDEN_TEST_BACKEND = ''kv'''
+    Write-Host '  cargo +stable-x86_64-pc-windows-msvc test --test integration --test mcp -- --test-threads=1'
+    Write-Host ''
+    Write-Host 'To reset the test stack (down -v deletes the test stack volumes):'
+    Write-Host '  docker compose -f docker-compose.test.yml down -v'
+    Write-Host '  Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key -ErrorAction SilentlyContinue'
+    exit 0
+    } finally {
+        if ($null -eq $callerKvImage) { Remove-Item Env:KV_SERVER_IMAGE -ErrorAction SilentlyContinue }
+        else { $env:KV_SERVER_IMAGE = $callerKvImage }
+    }
+}
 
 # ── Generate secrets (if not already present) ────────────────────────────────
 
@@ -429,6 +623,15 @@ FERROWARDEN_TEST_HIDDEN_METRICS_URL=$hiddenMetricsUrl
 FERROWARDEN_TEST_CARD_NUMBER=$(([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardNumberFile))).Trim())
 FERROWARDEN_TEST_CARD_CODE=$(([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardCodeFile))).Trim())
 "@
+
+# The KV stack's lines (scripts\dev-setup.ps1 with FERROWARDEN_TEST_KV), when
+# the file has them, are kept.
+$envPathNative = [System.IO.Path]::GetFullPath('.env.test')
+if (Test-Path $envPathNative) {
+    $previous = [System.IO.File]::ReadAllText($envPathNative) -replace "`r`n", "`n"
+    $kvKept = [regex]::Match($previous, '(?s)# --- KV backend.*?# --- end KV backend\n?')
+    if ($kvKept.Success) { $envContent = $envContent.TrimEnd("`r", "`n") + "`n" + $kvKept.Value }
+}
 
 [System.IO.File]::WriteAllText(
     [System.IO.Path]::GetFullPath('.env.test'),

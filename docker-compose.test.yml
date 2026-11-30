@@ -9,6 +9,19 @@
 #   - ferrowarden-hidden: a third Ferrowarden with vault.allow_hidden_passwords
 #     = true (the first one keeps proving that the item whose collection hides
 #     its password is left out by default)
+#   - the KV stack (#75, docs/kv-backend.md), a second, independent way to run
+#     the same suite: kv-server (OpenBao by default, HashiCorp Vault with
+#     KV_SERVER_IMAGE: server mode, raft storage, TLS from the internal CA and
+#     a real init and unseal), kv-seed-prep and kv-setup (one-shots, in that
+#     order: the seed as plain files, then init, unseal, KV v2 at secret/,
+#     AppRole, userpass, the documented read-only policy, the role and the seed
+#     credentials as KV secrets, with the server's own CLI) and ferrowarden-kv (a Ferrowarden with
+#     vault.backend = "kv" and AppRole sign-in, ports 3006, 3007 and 9098). It
+#     needs neither Vaultwarden nor its setup. Run it with
+#     FERROWARDEN_TEST_KV=openbao|vault scripts/dev-setup.sh, then the suites
+#     with FERROWARDEN_TEST_BACKEND=kv (docs/cicd.md).
+#     kv-overpriv is a one-shot of the same instance that signs in with the
+#     root token, so the over-privileged-token refusal can be tested.
 #
 # A project of its own: `name: ferrowarden-test` below keeps this stack's
 # containers, volumes and networks apart from the production stack
@@ -30,6 +43,32 @@
 # This compose file must NEVER be used in production.
 
 name: ferrowarden-test
+
+# The settings of the KV instances (ferrowarden-kv and kv-overpriv) that do not
+# depend on how they sign in.
+x-kv-environment: &kv-environment
+  FERROWARDEN_VAULT__BACKEND: "kv"
+  FERROWARDEN_VAULT__KV__ADDRESS: "https://kv-server:8200"
+  # The only trust anchor for the KV connection (docs/kv-backend.md).
+  FERROWARDEN_VAULT__KV__CA_FILE: "/ca-public/ca.crt"
+  FERROWARDEN_VAULT__KV__MOUNT: "secret"
+  FERROWARDEN_VAULT__KV__PREFIX: "agents/"
+  FERROWARDEN_ADMIN_KEY_FILE: "/run/secrets/ferrowarden_admin_key"
+  FERROWARDEN_BIND_ADDR: "0.0.0.0:3000"
+  # TLS is disabled in the test stack, as on the first instance.
+  FERROWARDEN_TLS_ENABLED: "false"
+  FERROWARDEN_ALLOW_HTTP_CREDENTIALS: "true"
+  FERROWARDEN_ALLOWED_TARGETS: "mock-api"
+  FERROWARDEN_REFRESH_INTERVAL_SECS: "30"
+  FERROWARDEN_AGENT_RATE_LIMIT_BURST: "1000"
+  FERROWARDEN_ADMIN_RATE_LIMIT_BURST: "1000"
+  FERROWARDEN_UI__BIND: "0.0.0.0:3001"
+  FERROWARDEN_UI__INSECURE_HTTP: "true"
+  FERROWARDEN_APPROVAL__WAIT_SECS: "3"
+  FERROWARDEN_APPROVAL__PENDING_TTL_SECS: "15"
+  FERROWARDEN_REMINDERS__CHECK_AT: "23:59"
+  FERROWARDEN_METRICS__BIND: "0.0.0.0:9095"
+  FERROWARDEN_METRICS_TOKEN_FILE: "/run/secrets/metrics_token"
 
 services:
 
@@ -57,8 +96,9 @@ services:
     environment:
       VW_HOSTNAME: "vaultwarden"
       # The mock API serves the card tests over TLS with the same certificate
-      # (a card is only sent over https). Test stack only.
-      VW_EXTRA_SANS: "mock-api"
+      # (a card is only sent over https), and kv-server serves the KV stack's
+      # API with it. Test stack only.
+      VW_EXTRA_SANS: "mock-api,kv-server"
     restart: "no"
 
   # ── Vaultwarden (test override) ──────────────────────────────────────────────
@@ -377,6 +417,219 @@ services:
       retries: 10
       start_period: 30s
 
+  # ── KV server (OpenBao or HashiCorp Vault) ──────────────────────────────────
+  # The KV backend's store (docs/kv-backend.md), in server mode: raft storage on
+  # a volume, TLS with the internal CA's certificate (the name kv-server is one
+  # of its SANs), and a real init and unseal, done by kv-setup. One service for
+  # both servers: KV_SERVER_IMAGE picks the image (openbao/openbao:2.7.2 by
+  # default; scripts/dev-setup.* sets hashicorp/vault:2.2.1 for
+  # FERROWARDEN_TEST_KV=vault) and docker/kv-server-entrypoint.sh starts the
+  # binary the image has (`bao` or `vault`).
+  #   port 8200 (the tests' root-token calls)
+  kv-server:
+    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.2}
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/kv/entrypoint.sh"]
+    # The volume and the certificate are root's; nothing else is needed.
+    user: "0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./docker/kv-server-entrypoint.sh:/kv/entrypoint.sh:ro
+      - ./docker/kv-server.hcl:/kv/config.hcl:ro
+      - kv-server-data:/kv/data
+      - internal-pki:/pki:ro
+    depends_on:
+      internal-certs:
+        condition: service_completed_successfully
+    # Up when the API answers, sealed or not (a sealed or uninitialised server
+    # answers `status` with exit code 2): kv-setup does the init and the unseal.
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "b=$$(command -v bao || command -v vault); \"$$b\" status -address=https://kv-server:8200 -ca-cert=/pki/ca.crt >/dev/null 2>&1; [ $$? -ne 1 ]"
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    networks:
+      - vault-internal
+      # An internal network cannot publish a port: the tests reach the server
+      # from the host through this one.
+      - test-net
+    ports:
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:8200:8200"
+
+  # ── KV Setup (two one-shots) ────────────────────────────────────────────────
+  # Initialises and unseals the server, enables KV v2 at secret/, AppRole and
+  # userpass, writes the documented read-only policy (docs/kv-backend.md, read
+  # from the file itself), creates the Ferrowarden role and seeds the test
+  # credentials (tests/seed/credentials.json, tests/seed/kv.json) under
+  # agents/. It writes the root token, the unseal key, the role ID and the
+  # secret ID to secrets-test/ (mode 600, never printed) and the CA's public
+  # certificate. Re-runnable: it unseals a sealed server, and changes only
+  # what differs. Runs as the invoking user, like vault-setup.
+  #
+  # In two steps, so that no program of ours both reads a credential and
+  # speaks to the server: kv-seed-prep (Node, no network) turns the seed
+  # files and the documentation into plain files, and kv-setup (a shell script
+  # in a container of the server's own image) does every server operation
+  # with the server's CLI. `run kv-setup` starts kv-seed-prep first.
+  #
+  # Run manually: docker compose -f docker-compose.test.yml run --rm kv-setup
+  kv-seed-prep:
+    profiles: ["setup"]
+    # Root, because it replaces the contents of a fresh named volume; it has
+    # nothing else to touch: no network, a read-only root, no capabilities.
+    user: "0"
+    build:
+      context: ./docker
+      dockerfile: setup.Dockerfile
+    entrypoint: ["node", "/usr/local/share/ferrowarden/kv-seed-prep.js"]
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    volumes:
+      - ./tests/seed/credentials.json:/seed/credentials.json:ro
+      - ./tests/seed/kv.json:/seed/kv.json:ro
+      - ./docs/kv-backend.md:/docs/kv-backend.md:ro
+      - kv-seed:/out
+    restart: "no"
+
+  kv-setup:
+    profiles: ["setup"]
+    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.2}
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    entrypoint: ["/bin/sh", "/kv/setup.sh"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    volumes:
+      - ./docker/kv-setup.sh:/kv/setup.sh:ro
+      - ./secrets-test:/secrets
+      - kv-seed:/kvseed:ro
+      - internal-pki:/pki:ro
+    environment:
+      KV_ADDR: "https://kv-server:8200"
+      SECRETS_DIR: "/secrets"
+    networks:
+      - vault-internal
+    depends_on:
+      kv-server:
+        condition: service_healthy
+      kv-seed-prep:
+        condition: service_completed_successfully
+    restart: "no"
+
+  # The fourth instance: vault.backend = "kv" against kv-server, signing in with
+  # AppRole (the role ID and secret ID kv-setup wrote). It needs no Vaultwarden,
+  # so the KV runs of the suite start none. Its own key volume, event file and
+  # ports; the same admin key, rate limits, approval timing and notifier as the
+  # first instance (the tests that watch them run on both backends).
+  #   ports 3006 (API), 3007 (admin UI) and 9098 (metrics)
+  ferrowarden-kv:
+    image: ferrowarden:test
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    pids_limit: 256
+    mem_limit: 1g
+    secrets:
+      - ferrowarden_admin_key
+      - notify_webhook_token
+      - metrics_token
+      - kv_role_id
+      - kv_secret_id
+    volumes:
+      - ferrowarden-kv-keys:/data
+      - internal-ca-public:/ca-public:ro
+    environment:
+      <<: *kv-environment
+      FERROWARDEN_VAULT__KV__AUTH: "approle"
+      FERROWARDEN_VAULT__KV__ROLE_ID_FILE: "/run/secrets/kv_role_id"
+      FERROWARDEN_VAULT__KV__SECRET_ID_FILE: "/run/secrets/kv_secret_id"
+      FERROWARDEN_KEYS_FILE: "/data/agent_keys.json"
+      FERROWARDEN_EVENTS__FILE: "/data/events/events.jsonl"
+      # The KV tests poll the admin API for what a sync did (a sync runs every
+      # 30 s), on top of the calls the shared tests make: the admin bucket
+      # (burst 1000) must refill faster than its default of 30 a minute, or two
+      # runs in a row (a local re-run) find it empty.
+      FERROWARDEN_ADMIN_RATE_LIMIT_PER_MINUTE: "600"
+      FERROWARDEN_UI__PUBLIC_URL: "http://localhost:3007"
+      FERROWARDEN_ALLOWED_TARGETS: "mock-api,notify-sink,mock-alt"
+      FERROWARDEN_NOTIFY__WEBHOOK_URL: "http://notify-sink:7777/notify"
+      FERROWARDEN_NOTIFY__ALLOW_HTTP: "true"
+      FERROWARDEN_NOTIFY_WEBHOOK_TOKEN_FILE: "/run/secrets/notify_webhook_token"
+      FERROWARDEN_NOTIFY__EVENTS: "blocked,auth_failure,vault,system,approval,rotation"
+      FERROWARDEN_NOTIFY__MIN_INTERVAL_SECS: "2"
+      FERROWARDEN_NOTIFY__MAX_PER_HOUR: "100000"
+    networks:
+      - vault-internal
+      - test-net
+    ports:
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:3006:3000"
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:3007:3001"
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:9098:9095"
+    depends_on:
+      internal-certs:
+        condition: service_completed_successfully
+      kv-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/ferrowarden", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Over-privileged token (one-shot, per run) ───────────────────────────────
+  # The same instance, signing in with the ROOT token (a token that can do far
+  # more than read under the prefix): startup must refuse it and say why
+  # (docs/kv-backend.md, "A token that can do more is refused"). The test
+  # `test_kv_an_over_privileged_token_refuses_startup` runs it with
+  #   docker compose -f docker-compose.test.yml run --rm kv-overpriv
+  # and checks that it exits non-zero with the message. It publishes nothing
+  # and touches no volume of the running instance. Runs as the invoking user
+  # because the root token file is private (mode 600).
+  kv-overpriv:
+    profiles: ["setup"]
+    image: ferrowarden:test
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    secrets:
+      - ferrowarden_admin_key
+      - metrics_token
+      - kv_root_token
+    environment:
+      <<: *kv-environment
+      FERROWARDEN_VAULT__KV__AUTH: "token"
+      FERROWARDEN_VAULT__KV__TOKEN_FILE: "/run/secrets/kv_root_token"
+    volumes:
+      - internal-ca-public:/ca-public:ro
+    networks:
+      - vault-internal
+    depends_on:
+      kv-server:
+        condition: service_healthy
+    restart: "no"
+
   # ── Mock API ─────────────────────────────────────────────────────────────────
   # Accepts any HTTP request, logs the full details (method, path, headers,
   # body), and exposes a query endpoint so integration tests can verify exactly
@@ -545,6 +798,11 @@ volumes:
   ferrowarden-keys:
   ferrowarden-cards-keys:
   ferrowarden-hidden-keys:
+  ferrowarden-kv-keys:
+  # The KV server's raft storage (initialised and unsealed by kv-setup).
+  kv-server-data:
+  # kv-seed-prep's output (the seed as plain files), read by kv-setup.
+  kv-seed:
 
 secrets:
   bw_client_id:
@@ -563,3 +821,11 @@ secrets:
   # generated by scripts/dev-setup.*; never reuse it elsewhere.
   metrics_token:
     file: ./secrets-test/metrics_token
+  # The KV stack's credentials, written by kv-setup (docs/kv-backend.md). Test
+  # values; the secret gate checks for all of them.
+  kv_role_id:
+    file: ./secrets-test/kv_role_id
+  kv_secret_id:
+    file: ./secrets-test/kv_secret_id
+  kv_root_token:
+    file: ./secrets-test/kv_root_token

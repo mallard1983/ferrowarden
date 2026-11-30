@@ -35,6 +35,43 @@ const EMAIL: &str = "admin@example.test";
 // Stand-in secrets: made once per test run from the OS random generator, so
 // no literal ever reads as a credential. Each helper returns the same value
 // for the whole run.
+/// Does `text` hold `secret`? A long secret is looked for anywhere. A short,
+/// all-digit one (a six-digit TOTP or email code) is looked for only as a
+/// value of its own, not inside a longer run of letters and digits: a CSRF
+/// token or a timestamp holds six digits in a row now and then by chance, and
+/// a leaked code is a value of its own (in a field, a query or a message).
+fn leaks(text: &str, secret: &str) -> bool {
+    if secret.len() > 8 || !secret.bytes().all(|b| b.is_ascii_digit()) {
+        return text.contains(secret);
+    }
+    text.match_indices(secret).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + secret.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+#[test]
+fn the_leak_check_finds_a_short_code_on_its_own_and_not_inside_a_token() {
+    let code = crate::test_values::random_digits(6);
+    for (i, (text, leaked)) in [
+        (format!(r#"<input value="{code}">"#), true),
+        (format!("?code={code}&x=1"), true),
+        (code.clone(), true),
+        (format!("csrf=ab{code}cd"), false),
+        (format!("t=1{code}"), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(leaks(&text, &code), leaked, "case {i}");
+    }
+    // A long secret is still found anywhere.
+    let long = crate::test_values::random_secret();
+    assert!(leaks(&format!("x{long}y"), &long));
+}
+
 macro_rules! stand_in {
     ($name:ident, $make:expr) => {
         fn $name() -> &'static str {
@@ -662,9 +699,9 @@ impl Harness {
         let events = serde_json::to_string(&self.events()).unwrap();
         let logs = self.logs.text();
         for secret in &secrets {
-            assert!(!responses.contains(secret.as_str()), "secret in a response");
-            assert!(!events.contains(secret.as_str()), "secret in an event");
-            assert!(!logs.contains(secret.as_str()), "secret in a log line");
+            assert!(!leaks(&responses, secret), "secret in a response");
+            assert!(!leaks(&events, secret), "secret in an event");
+            assert!(!leaks(&logs, secret), "secret in a log line");
         }
         // Vaultwarden's own words: logs (debug) may have them, nothing else.
         for message in [VW_MESSAGE, "MOCK-SERVER-TIME", "MOCK-IP"] {
@@ -2104,4 +2141,5 @@ fn the_provider_enum_matches_the_documented_event_names() {
 mod admin;
 mod approvals;
 mod brand;
+mod kv;
 mod notify;

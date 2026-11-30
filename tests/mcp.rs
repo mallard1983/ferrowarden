@@ -388,11 +388,33 @@ impl Stack {
         if std::env::var("FERROWARDEN_INTEGRATION").unwrap_or_default() != "1" {
             return None;
         }
+        // FERROWARDEN_TEST_BACKEND=kv runs the suite against the KV instance
+        // (docs/cicd.md); the bridge itself does not care where credentials live.
+        let kv = match std::env::var("FERROWARDEN_TEST_BACKEND")
+            .unwrap_or_default()
+            .as_str()
+        {
+            "" | "native" => false,
+            "kv" => true,
+            other => panic!("FERROWARDEN_TEST_BACKEND must be `native` or `kv`, not {other:?}"),
+        };
+        let (url_var, key_var, default_url) = if kv {
+            (
+                "FERROWARDEN_TEST_KV_URL",
+                "FERROWARDEN_TEST_KV_AGENT_KEY",
+                "http://localhost:3006",
+            )
+        } else {
+            (
+                "FERROWARDEN_TEST_URL",
+                "FERROWARDEN_TEST_AGENT_KEY",
+                "http://localhost:3000",
+            )
+        };
         Some(Stack {
-            url: std::env::var("FERROWARDEN_TEST_URL")
-                .unwrap_or_else(|_| "http://localhost:3000".to_string()),
-            agent_key: std::env::var("FERROWARDEN_TEST_AGENT_KEY")
-                .expect("FERROWARDEN_TEST_AGENT_KEY must be set when FERROWARDEN_INTEGRATION=1"),
+            url: std::env::var(url_var).unwrap_or_else(|_| default_url.to_string()),
+            agent_key: std::env::var(key_var)
+                .unwrap_or_else(|_| panic!("{key_var} must be set when FERROWARDEN_INTEGRATION=1")),
             mock_url: std::env::var("MOCK_API_URL")
                 .unwrap_or_else(|_| "http://localhost:7777".to_string()),
             mock_internal: std::env::var("MOCK_API_INTERNAL_URL")

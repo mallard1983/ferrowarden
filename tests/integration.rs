@@ -36,6 +36,7 @@
 //! | `MOCK_API_URL` | `http://localhost:7777` | Mock API base URL |
 //! | `FERROWARDEN_TEST_METRICS_URL` | *(required)* | Ferrowarden's metrics listener (`http://localhost:9095`) |
 //! | `FERROWARDEN_TEST_METRICS_TOKEN` | *(required)* | Its bearer token (`secrets-test/metrics_token`) |
+//! | `FERROWARDEN_TEST_BACKEND` | `native` | `kv` runs the suite against the KV instance (OpenBao or HashiCorp Vault, `FERROWARDEN_TEST_KV=openbao\|vault scripts/dev-setup.sh`): it reads `FERROWARDEN_TEST_KV_URL`, `_AGENT_KEY`, `_METRICS_URL`, `_UI_URL`, `_FLAVOUR` and `_SERVER_ADDR` instead, and the tests about Vaultwarden skip (docs/cicd.md) |
 
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -54,7 +55,34 @@ fn describe(value: &str) -> String {
 
 // ── Test harness helpers ──────────────────────────────────────────────────────
 
+/// What the suite runs against: `FERROWARDEN_TEST_BACKEND=native` (the default;
+/// Vaultwarden, the stack `scripts/dev-setup.sh` brings up) or `kv` (OpenBao or
+/// HashiCorp Vault, the stack of `FERROWARDEN_TEST_KV=openbao|vault
+/// scripts/dev-setup.sh`, docs/cicd.md). Most tests are about Ferrowarden, not
+/// about where a credential is stored: they run against either. The few that
+/// are about Vaultwarden (its crypto formats, the independent reader, cards,
+/// hidden passwords, create and rotate, the master-password sign-in) call
+/// [`TestEnv::require_native`] and skip under `kv`, with their reason.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Backend {
+    Native,
+    Kv,
+}
+
+fn backend() -> Backend {
+    match env::var("FERROWARDEN_TEST_BACKEND")
+        .unwrap_or_default()
+        .as_str()
+    {
+        "" | "native" => Backend::Native,
+        "kv" => Backend::Kv,
+        other => panic!("FERROWARDEN_TEST_BACKEND must be `native` or `kv`, not {other:?}"),
+    }
+}
+
+#[derive(Clone)]
 struct TestEnv {
+    backend: Backend,
     fw_url: String,
     admin_key: String,
     agent_key: String,
@@ -65,28 +93,86 @@ struct TestEnv {
 impl TestEnv {
     /// Load configuration from environment variables.
     /// Returns None if FERROWARDEN_INTEGRATION is not set — the calling test
-    /// should skip gracefully in that case.
+    /// should skip gracefully in that case. `FERROWARDEN_TEST_BACKEND` picks
+    /// the instance: the native one (`FERROWARDEN_TEST_URL`, port 3000) or the
+    /// KV one (`FERROWARDEN_TEST_KV_URL`, port 3006), with its agent key.
     fn load() -> Option<Self> {
         if env::var("FERROWARDEN_INTEGRATION").unwrap_or_default() != "1" {
             return None;
         }
 
-        let fw_url = env::var("FERROWARDEN_TEST_URL")
-            .unwrap_or_else(|_| "http://localhost:3000".to_string());
+        let backend = backend();
+        let (url_var, key_var, default_url) = match backend {
+            Backend::Native => (
+                "FERROWARDEN_TEST_URL",
+                "FERROWARDEN_TEST_AGENT_KEY",
+                "http://localhost:3000",
+            ),
+            Backend::Kv => (
+                "FERROWARDEN_TEST_KV_URL",
+                "FERROWARDEN_TEST_KV_AGENT_KEY",
+                "http://localhost:3006",
+            ),
+        };
+        let fw_url = env::var(url_var).unwrap_or_else(|_| default_url.to_string());
         let admin_key = env::var("FERROWARDEN_TEST_ADMIN_KEY")
             .expect("FERROWARDEN_TEST_ADMIN_KEY must be set when FERROWARDEN_INTEGRATION=1");
-        let agent_key = env::var("FERROWARDEN_TEST_AGENT_KEY")
-            .expect("FERROWARDEN_TEST_AGENT_KEY must be set when FERROWARDEN_INTEGRATION=1");
+        let agent_key = env::var(key_var)
+            .unwrap_or_else(|_| panic!("{key_var} must be set when FERROWARDEN_INTEGRATION=1"));
         let mock_url =
             env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".to_string());
 
         Some(Self {
+            backend,
             fw_url,
             admin_key,
             agent_key,
             mock_url,
             client: Client::new(),
         })
+    }
+
+    fn is_kv(&self) -> bool {
+        self.backend == Backend::Kv
+    }
+
+    /// For a test that is about Vaultwarden: `true` on the native stack. Under
+    /// `kv` it says why the test is skipped (one line, counted by the CI jobs
+    /// and docs/cicd.md) and returns `false`, so the test returns:
+    /// `if !env.require_native("reason") { return; }`.
+    fn require_native(&self, reason: &str) -> bool {
+        if self.backend == Backend::Native {
+            return true;
+        }
+        eprintln!("SKIP (native-only, backend kv): {reason}");
+        false
+    }
+
+    /// The compose service of the instance under test.
+    fn service(&self) -> &'static str {
+        match self.backend {
+            Backend::Native => "ferrowarden",
+            Backend::Kv => "ferrowarden-kv",
+        }
+    }
+
+    /// An internal host that resolves on the test network, is not in
+    /// `allowed_targets` and is not the store: the target policy refuses it as
+    /// a private address (the native stack has Vaultwarden, the KV stack none).
+    fn internal_host(&self) -> &'static str {
+        match self.backend {
+            Backend::Native => "vaultwarden",
+            Backend::Kv => "ferrowarden-kv",
+        }
+    }
+
+    /// The host name of the store the instance reads, which agents must never
+    /// be forwarded to.
+    fn store_host(&self) -> &'static str {
+        match self.backend {
+            Backend::Native => "vaultwarden",
+            Backend::Kv => "kv-server",
+        }
     }
 
     /// Forward a request through Ferrowarden to the mock API.
@@ -689,6 +775,21 @@ fn seeded_secrets() -> Vec<String> {
             out.push(s.to_string());
         }
     }
+    // The KV-only secrets (tests/seed/kv.json): none of their values may
+    // appear anywhere either.
+    let kv_only: Vec<Value> =
+        serde_json::from_str(include_str!("seed/kv.json")).expect("the KV seed is not JSON");
+    for entry in &kv_only {
+        for value in entry["data"]
+            .as_object()
+            .into_iter()
+            .flat_map(|d| d.values())
+        {
+            if let Some(s) = value.as_str() {
+                out.push(s.to_string());
+            }
+        }
+    }
     out.retain(|s| s.len() >= 6);
     out
 }
@@ -773,6 +874,8 @@ async fn test_forward_blocks_are_recorded_with_reason_codes() {
     env.reset_mock().await;
 
     // (header value or URL override, expected HTTP status, expected reason)
+    // Vaultwarden's re-prompt and repeated field names do not exist in KV.
+    let native_only = |header: &str| header.contains("test_reprompt") || header.contains(":dup");
     let header_cases = [
         (
             "{{vault:this_credential_does_not_exist}}",
@@ -793,6 +896,9 @@ async fn test_forward_blocks_are_recorded_with_reason_codes() {
         ),
     ];
     for (header, status, reason) in header_cases {
+        if env.is_kv() && native_only(header) {
+            continue;
+        }
         let resp = env
             .forward("GET", "/api/blocked", json!({ "X": header }), None)
             .await;
@@ -806,13 +912,18 @@ async fn test_forward_blocks_are_recorded_with_reason_codes() {
 
     // Outbound policy.
     let resp = env
-        .forward_url("GET", "https://vaultwarden/api/config", json!({}), None)
+        .forward_url(
+            "GET",
+            &format!("https://{}/api/config", env.internal_host()),
+            json!({}),
+            None,
+        )
         .await;
     assert_eq!(resp.status(), 403);
     let e = env.event_for(&request_id(&resp), "forward").await;
     assert_eq!(e["event"]["reason"], "target_blocked");
     assert_eq!(e["event"]["type"], json!(["access", "denied"]));
-    assert_eq!(e["url"]["domain"], "vaultwarden");
+    assert_eq!(e["url"]["domain"], env.internal_host());
 
     // Placeholder in the host.
     let resp = env
@@ -1293,12 +1404,14 @@ async fn test_echoed_credential_is_scrubbed_from_headers() {
 async fn test_vault_backend_is_not_a_valid_target() {
     let Some(env) = TestEnv::load() else { return };
 
-    for url in [
-        "https://vaultwarden/api/sync",
-        "https://vaultwarden/identity/connect/token",
-        "https://VAULTWARDEN/api/config",
-        "http://vaultwarden:8087/api/sync",
-    ] {
+    let host = env.store_host();
+    let urls = [
+        format!("https://{host}/api/sync"),
+        format!("https://{host}/identity/connect/token"),
+        format!("https://{}/api/config", host.to_uppercase()),
+        format!("http://{host}:8087/api/sync"),
+    ];
+    for url in urls.iter().map(String::as_str) {
         let resp = env.forward_url("GET", url, json!({}), None).await;
         assert_eq!(resp.status(), 403, "{url} must be refused");
         let text = resp.text().await.unwrap();
@@ -1318,8 +1431,9 @@ async fn test_vault_backend_is_not_a_valid_target() {
 async fn test_unlisted_internal_target_is_blocked() {
     let Some(env) = TestEnv::load() else { return };
 
+    let internal = format!("http://{}/api/config", env.internal_host());
     for url in [
-        "http://vaultwarden/api/config",
+        internal.as_str(),
         "http://127.0.0.1:3000/health",
         "http://169.254.169.254/latest/meta-data/",
     ] {
@@ -1491,16 +1605,20 @@ async fn test_custom_field_selectors_are_substituted() {
     let Some(env) = TestEnv::load() else { return };
     env.reset_mock().await;
 
+    // A linked field is Vaultwarden's: the KV backend has no such field.
+    let mut request_body = json!({
+        "secret": "{{vault:test_login_full:field:'api secret: v2'}}",
+        "enabled": "{{vault:test_login_full:field:enabled}}",
+    });
+    if !env.is_kv() {
+        request_body["linked"] = json!("{{vault:test_login_full:field:'login name'}}");
+    }
     let resp = env
         .forward(
             "POST",
             "/api/fields",
             json!({ "X-Api-Key": "{{vault:test_login_full:field:api_key}}" }),
-            Some(json!({
-                "secret": "{{vault:test_login_full:field:'api secret: v2'}}",
-                "enabled": "{{vault:test_login_full:field:enabled}}",
-                "linked": "{{vault:test_login_full:field:'login name'}}"
-            })),
+            Some(request_body),
         )
         .await;
     assert_eq!(resp.status(), 200, "forward failed");
@@ -1516,10 +1634,12 @@ async fn test_custom_field_selectors_are_substituted() {
         "quoted field name not substituted"
     );
     assert_eq!(body["enabled"], "true");
-    assert_eq!(
-        body["linked"], FULL_USERNAME,
-        "linked field should resolve to the username"
-    );
+    if !env.is_kv() {
+        assert_eq!(
+            body["linked"], FULL_USERNAME,
+            "linked field should resolve to the username"
+        );
+    }
 }
 
 /// Correctness: an item whose name contains spaces, parentheses and an
@@ -1596,6 +1716,9 @@ async fn test_secure_note_values_and_binding() {
 #[tokio::test]
 async fn test_item_with_a_hidden_password_never_releases_it() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("hidden passwords are a Vaultwarden collection setting") {
+        return;
+    }
     env.reset_mock().await;
     let hidden: Value = serde_json::from_str(include_str!("seed/hidden.json")).unwrap();
     let name = hidden["name"].as_str().unwrap();
@@ -1666,6 +1789,9 @@ async fn test_item_with_a_hidden_password_never_releases_it() {
 #[tokio::test]
 async fn test_reprompt_item_is_refused() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("master password re-prompt is a Vaultwarden item setting") {
+        return;
+    }
     env.reset_mock().await;
 
     let resp = env
@@ -1687,6 +1813,9 @@ async fn test_reprompt_item_is_refused() {
 #[tokio::test]
 async fn test_duplicate_field_is_ambiguous() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("KV data keys are unique: a field name cannot be used twice") {
+        return;
+    }
     env.reset_mock().await;
 
     let resp = env
@@ -1789,13 +1918,15 @@ async fn test_detailed_listing_placeholders_work() {
 
     let spaced = item("Test Login (it's spaced)");
     let full = item("test_login_full");
-    assert_eq!(
-        full["unavailable_fields"]["dup"]
-            .as_str()
-            .map(|s| s.starts_with("ambiguous")),
-        Some(true)
-    );
-    assert!(item("test_reprompt")["unavailable"].is_string());
+    if !env.is_kv() {
+        assert_eq!(
+            full["unavailable_fields"]["dup"]
+                .as_str()
+                .map(|s| s.starts_with("ambiguous")),
+            Some(true)
+        );
+        assert!(item("test_reprompt")["unavailable"].is_string());
+    }
 
     env.reset_mock().await;
     let resp = env
@@ -2667,7 +2798,20 @@ fn ui_email() -> String {
 
 impl TestEnv {
     fn ui_url(&self) -> String {
-        env::var("FERROWARDEN_TEST_UI_URL").unwrap_or_else(|_| "http://localhost:3001".to_string())
+        match self.backend {
+            Backend::Native => env::var("FERROWARDEN_TEST_UI_URL")
+                .unwrap_or_else(|_| "http://localhost:3001".to_string()),
+            Backend::Kv => env::var("FERROWARDEN_TEST_KV_UI_URL")
+                .unwrap_or_else(|_| "http://localhost:3007".to_string()),
+        }
+    }
+
+    /// The `ui.public_url` of the instance (the approval links start with it).
+    fn ui_public_url(&self) -> &'static str {
+        match self.backend {
+            Backend::Native => "http://localhost:3001",
+            Backend::Kv => "http://localhost:3007",
+        }
     }
 
     fn ui_browser(&self) -> UiBrowser {
@@ -2781,6 +2925,9 @@ form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 #[tokio::test]
 async fn test_ui_sign_in_shows_the_status_page() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+        return;
+    }
     let pw = master_password();
     let mut b = env.ui_browser();
 
@@ -2837,6 +2984,9 @@ async fn test_ui_sign_in_shows_the_status_page() {
 #[tokio::test]
 async fn test_ui_wrong_password_fails_and_is_an_event() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+        return;
+    }
     let mut b = env.ui_browser();
     let r = b.sign_in(&random_password()).await;
     assert_eq!(r.status, 401);
@@ -2857,6 +3007,9 @@ async fn test_ui_wrong_password_fails_and_is_an_event() {
 #[tokio::test]
 async fn test_ui_login_rejects_csrf_and_cross_site_posts() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+        return;
+    }
     let mut b = env.ui_browser();
     let page = b.get("/ui/login").await;
     let csrf = page.csrf();
@@ -2900,6 +3053,9 @@ async fn test_ui_login_rejects_csrf_and_cross_site_posts() {
 #[tokio::test]
 async fn test_ui_logout_needs_csrf_and_ends_the_session() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+        return;
+    }
     let mut b = env.ui_browser();
     assert_eq!(b.sign_in(&master_password()).await.status, 303);
     let csrf = b.get("/ui/").await.csrf();
@@ -2943,6 +3099,9 @@ async fn test_ui_logout_needs_csrf_and_ends_the_session() {
 #[tokio::test]
 async fn test_ui_security_headers() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+        return;
+    }
     let mut b = env.ui_browser();
     let login = b.get("/ui/login").await;
     assert_eq!(login.status, 200);
@@ -3075,6 +3234,9 @@ async fn credentials_for(env: &TestEnv, token: &str) -> (u16, Vec<String>) {
 #[tokio::test]
 async fn test_ui_key_lifecycle() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+        return;
+    }
     let mut b = env.ui_browser();
     let r = b.sign_in(&master_password()).await;
     assert_eq!(r.status, 303, "sign-in");
@@ -3507,7 +3669,8 @@ async fn test_openapi_agent_responses_match_the_spec() {
                 None,
             )
             .await,
-            409,
+            // KV data keys are unique: the field is simply not there.
+            if env.is_kv() { 422 } else { 409 },
         ),
         (
             "placeholder in host",
@@ -4254,9 +4417,13 @@ struct MetricsEnv {
 }
 
 fn metrics_env() -> MetricsEnv {
+    let url_var = match backend() {
+        Backend::Native => "FERROWARDEN_TEST_METRICS_URL",
+        Backend::Kv => "FERROWARDEN_TEST_KV_METRICS_URL",
+    };
     MetricsEnv {
-        url: env::var("FERROWARDEN_TEST_METRICS_URL")
-            .expect("FERROWARDEN_TEST_METRICS_URL must be set (run scripts/dev-setup again)")
+        url: env::var(url_var)
+            .unwrap_or_else(|_| panic!("{url_var} must be set (run scripts/dev-setup again)"))
             .trim_end_matches('/')
             .to_string(),
         token: env::var("FERROWARDEN_TEST_METRICS_TOKEN")
@@ -4395,7 +4562,14 @@ fn assert_scrape_is_clean(env: &TestEnv, m: &MetricsEnv, scrape: &Scrape) {
             "
 ",
         );
-    for host in ["mock-api", "notify-sink", "vaultwarden", "localhost"] {
+    for host in [
+        "mock-api",
+        "notify-sink",
+        "vaultwarden",
+        "kv-server",
+        "ferrowarden-kv",
+        "localhost",
+    ] {
         assert!(!samples.contains(host), "a scrape contains the host {host}");
     }
     let ip = regex::Regex::new(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b").unwrap();
@@ -4566,7 +4740,12 @@ async fn test_metrics_show_the_traffic_and_the_state() {
     assert_eq!(ok.status(), 200);
     let ok_id = request_id(&ok);
     let blocked = env
-        .forward_url("GET", "https://vaultwarden/api/config", json!({}), None)
+        .forward_url(
+            "GET",
+            &format!("https://{}/api/config", env.internal_host()),
+            json!({}),
+            None,
+        )
         .await;
     assert_eq!(blocked.status(), 403);
     let unknown = env
@@ -4788,7 +4967,7 @@ async fn test_metrics_never_contain_values_urls_hosts_or_tokens() {
     let blocked = env
         .forward_url(
             "GET",
-            &format!("https://vaultwarden/{marker}?token={marker}"),
+            &format!("https://{}/{marker}?token={marker}", env.internal_host()),
             json!({ header.clone(): marker.clone() }),
             None,
         )
@@ -5765,7 +5944,7 @@ async fn test_container_is_healthy_and_hardened() {
         "docker-compose.test.yml",
         "ps",
         "-q",
-        "ferrowarden",
+        env.service(),
     ])
     .filter(|id| !id.is_empty()) else {
         eprintln!("SKIP: docker or the compose test stack is not available to this test");
@@ -6137,13 +6316,19 @@ fn seed_normalize(mut entry: Value) -> Value {
 /// The expectations of every item the seeders write (the hidden-password item
 /// is not among them: it is left out, see `SEED_HIDDEN`).
 fn seed_items() -> Vec<SeedItem> {
-    seed_files().0.iter().filter_map(seed_expectation).collect()
+    match backend() {
+        Backend::Native => seed_files().0.iter().filter_map(seed_expectation).collect(),
+        Backend::Kv => kv_seed_items(),
+    }
 }
 
 /// Names the seeders write that must not be offered: the item types
 /// Ferrowarden does not offer, and the item whose collection hides its
 /// password from the account.
 fn seed_not_offered() -> Vec<String> {
+    if backend() == Backend::Kv {
+        return kv_not_offered();
+    }
     let (items, hidden) = seed_files();
     let mut names: Vec<String> = items
         .iter()
@@ -6154,6 +6339,274 @@ fn seed_not_offered() -> Vec<String> {
             )
         })
         .map(|i| i["name"].as_str().unwrap().to_string())
+        .collect();
+    names.push(hidden["name"].as_str().unwrap().to_string());
+    names
+}
+
+// ── The seed data as KV secrets (docs/kv-backend.md) ──────────────────────────
+//
+// `docker/kv-seed-prep.js` prepares the native stack's credentials
+// (tests/seed/credentials.json) as KV secrets, plus the KV-only cases of
+// tests/seed/kv.json. The expectation below is derived from the same files by
+// the documented mapping, written again here and not shared with the script:
+//
+//  * value -> `password`, username -> `username`, totp -> `totp`, note ->
+//    `notes`, every custom field -> a data key of its name. A linked field, a
+//    name used twice and the reserved `ferrowarden_*` fields are not data.
+//  * `ferrowarden_uris` -> custom_metadata, the item's URIs separated by a
+//    space (a secret without it is never offered); `ferrowarden_approval` and
+//    the rotation fields likewise.
+//  * Cards, identities, SSH keys, re-prompt items and archived items are
+//    Vaultwarden's: not seeded.
+//  * What a credential offers follows the mapping table: `password`, or the one
+//    key that is not `username`, `totp` or `notes`; a value that is blank is
+//    not offered; every other key that holds text is a field. Every KV
+//    credential lists as a `login`.
+
+type KvMap = serde_json::Map<String, Value>;
+
+/// The data and the `custom_metadata` `docker/kv-seed-prep.js` prepares for a seed
+/// item, or `None` for an item that is Vaultwarden's alone.
+fn seed_as_kv(item: &Value) -> Option<(KvMap, KvMap)> {
+    let kind = item["type"].as_str().unwrap_or("login");
+    if !matches!(kind, "login" | "secure_note")
+        || item["reprompt"].as_bool().unwrap_or(false)
+        || item["archived"].as_bool().unwrap_or(false)
+    {
+        return None;
+    }
+    let login = kind == "login";
+    let empties: Vec<&str> = item["empty_string"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut data = KvMap::new();
+    let mut put = |key: &str, source: &str, builtin: &str| {
+        // A key is written when the seed has the value, or says it is an
+        // empty string.
+        match item[source].as_str() {
+            Some(v) => {
+                data.insert(key.to_string(), json!(v));
+            }
+            None if empties.contains(&builtin) => {
+                data.insert(key.to_string(), json!(""));
+            }
+            None => {}
+        }
+    };
+    if login {
+        put("password", "value", "password");
+        put("username", "username", "username");
+        put("totp", "totp", "totp");
+    }
+    put("notes", "note", "notes");
+
+    let fields: Vec<&Value> = item["fields"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let mut metadata = KvMap::new();
+    let mut reserved_uris: Option<String> = None;
+    for f in &fields {
+        let name = f["name"].as_str().unwrap();
+        let value = f["value"].as_str();
+        match name {
+            "ferrowarden_uris" => {
+                reserved_uris = value.filter(|v| !v.is_empty()).map(str::to_string);
+            }
+            "ferrowarden_approval" | "ferrowarden_rotate_days" | "ferrowarden_rotate_date" => {
+                metadata.insert(name.to_string(), json!(value.unwrap_or("")));
+            }
+            _ => {
+                let used_twice = fields.iter().filter(|g| g["name"] == f["name"]).count() > 1;
+                if f["type"] != "linked" && !used_twice {
+                    if let Some(v) = value {
+                        data.insert(name.to_string(), json!(v));
+                    }
+                }
+            }
+        }
+    }
+    let bound: Vec<String> = match reserved_uris {
+        Some(v) => v
+            .split([',', '\n', '\r'])
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect(),
+        None if login => item["uris"]
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|u| match u {
+                Value::String(s) => Some(s.clone()),
+                other if !matches!(other["match"].as_u64(), Some(4 | 5)) => {
+                    other["uri"].as_str().map(str::to_string)
+                }
+                _ => None,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    if !bound.is_empty() {
+        metadata.insert("ferrowarden_uris".into(), json!(bound.join(" ")));
+    }
+    Some((data, metadata))
+}
+
+/// The KV-only secrets (`tests/seed/kv.json`) as (name, data, custom_metadata,
+/// soft-deleted).
+fn kv_only_secrets() -> Vec<(String, KvMap, KvMap, bool)> {
+    let entries: Vec<Value> =
+        serde_json::from_str(include_str!("seed/kv.json")).expect("the KV seed is not JSON");
+    entries
+        .iter()
+        .map(|e| {
+            (
+                e["name"].as_str().unwrap().to_string(),
+                e["data"].as_object().cloned().unwrap_or_default(),
+                e["custom_metadata"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                e["deleted"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect()
+}
+
+/// What the listing and the placeholders of one KV secret should be, or `None`
+/// for a secret that is not offered (no binding, or soft-deleted).
+fn kv_expectation(name: &str, data: &KvMap, metadata: &KvMap, deleted: bool) -> Option<SeedItem> {
+    if deleted {
+        return None;
+    }
+    let bound: Vec<String> = metadata
+        .get("ferrowarden_uris")
+        .and_then(Value::as_str)
+        .map(|v| v.split_ascii_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+    if bound.is_empty() {
+        return None;
+    }
+    let text = |k: &str| data.get(k).and_then(Value::as_str);
+    // A value is offered when it is text with something in it.
+    let offered = |k: &str| text(k).filter(|v| !v.trim().is_empty());
+    let reserved = |k: &str| k.to_ascii_lowercase().starts_with("ferrowarden_");
+    let builtin = |k: &str| matches!(k, "password" | "username" | "totp" | "notes");
+
+    // The password: the `password` key, or the only key.
+    let password = if data.contains_key("password") {
+        offered("password")
+    } else {
+        let own: Vec<&String> = data.keys().filter(|k| !reserved(k)).collect();
+        match own.as_slice() {
+            [only] if !builtin(only) => offered(only),
+            _ => None,
+        }
+    };
+    let mut detail = serde_json::Map::new();
+    detail.insert("name".into(), json!(name));
+    detail.insert("type".into(), json!("login"));
+    detail.insert("bound_to".into(), json!(bound));
+    let sendable = bound.iter().any(|u| u == SEED_TARGET);
+    let mut probes = Vec::new();
+    let mut add = |label: String, selector: Option<&str>, value: &str| {
+        probes.push(SeedProbe {
+            label,
+            placeholder: seed_placeholder(name, selector),
+            expect: if sendable {
+                SeedExpect::Value(value.to_string())
+            } else {
+                SeedExpect::Refused(403)
+            },
+        });
+    };
+    if let Some(v) = password {
+        detail.insert("placeholder".into(), json!(seed_placeholder(name, None)));
+        add(format!("{name} (password)"), None, v);
+    }
+    if let Some(v) = offered("username") {
+        detail.insert(
+            "username".into(),
+            json!(seed_placeholder(name, Some("username"))),
+        );
+        add(format!("{name} (username)"), Some("username"), v);
+    }
+    let mut totp_spec = None;
+    if let Some(v) = offered("totp") {
+        detail.insert("totp".into(), json!(seed_placeholder(name, Some("totp"))));
+        totp_spec = Some(v.to_string());
+    }
+    if let Some(v) = offered("notes") {
+        detail.insert("notes".into(), json!(seed_placeholder(name, Some("notes"))));
+        add(format!("{name} (notes)"), Some("notes"), v);
+    }
+    let mut fields = serde_json::Map::new();
+    for (key, _) in data.iter() {
+        if builtin(key) || reserved(key) {
+            continue;
+        }
+        if let Some(v) = offered(key) {
+            let selector = format!("field:{key}");
+            fields.insert(key.clone(), json!(seed_placeholder(name, Some(&selector))));
+            add(format!("{name} (field {key})"), Some(&selector), v);
+        }
+    }
+    if !fields.is_empty() {
+        detail.insert("fields".into(), Value::Object(fields));
+    }
+    if let Some(spec) = totp_spec {
+        probes.push(SeedProbe {
+            label: format!("{name} (totp)"),
+            placeholder: seed_placeholder(name, Some("totp")),
+            expect: if sendable {
+                SeedExpect::Totp(spec)
+            } else {
+                SeedExpect::Refused(403)
+            },
+        });
+    }
+    Some(SeedItem {
+        name: name.to_string(),
+        detail: Value::Object(detail),
+        probes,
+        archived: false,
+        approval: metadata
+            .keys()
+            .any(|k| k.trim().eq_ignore_ascii_case("ferrowarden_approval")),
+    })
+}
+
+/// The expectations of every secret the KV stack is seeded with.
+fn kv_seed_items() -> Vec<SeedItem> {
+    let (items, _) = seed_files();
+    let mut out: Vec<SeedItem> = items
+        .iter()
+        .filter_map(|i| {
+            let (data, metadata) = seed_as_kv(i)?;
+            kv_expectation(i["name"].as_str().unwrap(), &data, &metadata, false)
+        })
+        .collect();
+    for (name, data, metadata, deleted) in kv_only_secrets() {
+        out.extend(kv_expectation(&name, &data, &metadata, deleted));
+    }
+    out
+}
+
+/// The names the KV stack is seeded with and must not offer: the seed items
+/// that are Vaultwarden's alone or have no binding, the KV-only cases that are
+/// unbound or deleted, and the hidden-password item.
+fn kv_not_offered() -> Vec<String> {
+    let (items, hidden) = seed_files();
+    let offered: std::collections::BTreeSet<String> =
+        kv_seed_items().into_iter().map(|i| i.name).collect();
+    let mut names: Vec<String> = items
+        .iter()
+        .map(|i| i["name"].as_str().unwrap().to_string())
+        .chain(kv_only_secrets().into_iter().map(|e| e.0))
+        .filter(|n| !offered.contains(n))
         .collect();
     names.push(hidden["name"].as_str().unwrap().to_string());
     names
@@ -6571,9 +7024,15 @@ async fn test_every_offered_placeholder_delivers_the_seeded_value() {
         (
             "ambiguous field",
             "{{vault:test_login_full:field:dup}}",
-            vec![409],
+            vec![if env.is_kv() { 422 } else { 409 }],
         ),
-        ("re-prompt item", "{{vault:test_reprompt}}", vec![403]),
+        // (KV: no re-prompt items, no archived items, no name used twice, and a
+        // secret without a binding is left out of the listing: all unknown.)
+        (
+            "re-prompt item",
+            "{{vault:test_reprompt}}",
+            vec![if env.is_kv() { 422 } else { 403 }],
+        ),
         ("bound to another host", "{{vault:test_unbound}}", vec![403]),
         ("card is not offered", "{{vault:fx_card}}", vec![422]),
         // Cards are off by default: even a card bound to the mock API.
@@ -6598,7 +7057,11 @@ async fn test_every_offered_placeholder_delivers_the_seeded_value() {
             "{{vault:fx_cipherkey_note:password}}",
             vec![422],
         ),
-        ("no URIs", "{{vault:fx_edge_no_uris}}", vec![403]),
+        (
+            "no URIs",
+            "{{vault:fx_edge_no_uris}}",
+            vec![if env.is_kv() { 422 } else { 403 }],
+        ),
         // Neither the password nor anything else of an item whose collection
         // hides it is released.
         (
@@ -6618,6 +7081,19 @@ async fn test_every_offered_placeholder_delivers_the_seeded_value() {
         ),
     ];
     let mut negatives = negatives;
+    if env.is_kv() {
+        // The KV-only cases that are left out.
+        negatives.push((
+            "secret without a binding",
+            "{{vault:kv_no_binding}}",
+            vec![422],
+        ));
+        negatives.push((
+            "soft-deleted secret",
+            "{{vault:kv_soft_deleted}}",
+            vec![422],
+        ));
+    }
     if !archived_listed {
         // Archived on the server: not offered, so not usable.
         negatives.push(("archived item", "{{vault:fx_archived}}", vec![422]));
@@ -7408,11 +7884,12 @@ async fn test_approval_prompt_notification_has_the_request_details_and_no_values
     assert!(a["expires_at"].as_str().unwrap().ends_with('Z'));
     assert_eq!(
         a["link"],
-        format!("http://localhost:3001/approvals/{approval_id}")
+        format!("{}/approvals/{approval_id}", env.ui_public_url())
     );
     let message = b["message"].as_str().unwrap();
     assert!(message.contains(&format!(
-        "Approve or deny: http://localhost:3001/approvals/{approval_id}"
+        "Approve or deny: {}/approvals/{approval_id}",
+        env.ui_public_url()
     )));
     assert!(message.contains("GET mock-api:7777/mock-api/api2/json/nodes"));
 
@@ -7470,6 +7947,9 @@ async fn test_approval_prompt_notification_has_the_request_details_and_no_values
 #[tokio::test]
 async fn test_approval_ui_approve_and_deny() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+        return;
+    }
     env.reset_mock().await;
     let (name, id, token) = env.approval_key("appr-ui", json!([])).await;
     let mut b = env.ui_browser();
@@ -7874,6 +8354,11 @@ async fn use_created_password(env: &TestEnv, token: &str, name: &str) -> (u16, V
 #[tokio::test]
 async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
+    ) {
+        return;
+    }
     let spec = Spec::load();
     let m = metrics_env();
     env.reset_mock().await;
@@ -8034,6 +8519,11 @@ async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
 #[tokio::test]
 async fn test_create_denied_writes_nothing() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.creator_key("create-deny", json!(["agent_*"])).await;
     let name = created_name("denied");
 
@@ -8080,6 +8570,11 @@ async fn test_create_denied_writes_nothing() {
 #[tokio::test]
 async fn test_create_undecided_is_pending_then_the_retry_creates_it_once() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
+    ) {
+        return;
+    }
     let spec = Spec::load();
     let (key_name, key_id, token) = env.creator_key("create-pend", json!(["agent_*"])).await;
     let name = created_name("pending");
@@ -8129,6 +8624,11 @@ async fn test_create_undecided_is_pending_then_the_retry_creates_it_once() {
 #[tokio::test]
 async fn test_create_refusals_come_before_any_prompt() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
+    ) {
+        return;
+    }
     let spec = Spec::load();
     let (key_name, key_id, token) = env.creator_key("create-refuse", json!(["agent_*"])).await;
     let m = metrics_env();
@@ -8264,6 +8764,11 @@ async fn test_create_refusals_come_before_any_prompt() {
 #[tokio::test]
 async fn test_create_approval_required_makes_every_use_need_approval() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.creator_key("create-flag", json!(["agent_*"])).await;
     let name = created_name("flag");
     let mut body = create_body(&name);
@@ -8317,6 +8822,11 @@ async fn test_create_approval_required_makes_every_use_need_approval() {
 #[tokio::test]
 async fn test_create_the_agent_cannot_decide_and_a_duration_is_refused() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.creator_key("create-decide", json!(["agent_*"])).await;
     let name = created_name("decide");
     let held = spawn_create(&token, create_body(&name));
@@ -8362,6 +8872,11 @@ async fn test_create_the_agent_cannot_decide_and_a_duration_is_refused() {
 #[tokio::test]
 async fn test_create_status_and_ui_approval() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
+    ) {
+        return;
+    }
     let spec = Spec::load();
     let r = env.admin_call("GET", "/v1/admin/status", None).await;
     let (s, status) = spec.check("/v1/admin/status", "GET", r).await;
@@ -8707,6 +9222,11 @@ fn rotation_id_of(started: &Value) -> String {
 #[tokio::test]
 async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
+    ) {
+        return;
+    }
     let m = metrics_env();
     env.reset_mock().await;
     let (key_name, key_id, token) = env.rotator_key("rotate-main", json!(["agent_*"])).await;
@@ -8995,6 +9515,11 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
 #[tokio::test]
 async fn test_rotate_abort_leaves_the_password_and_removes_the_field() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.rotator_key("rotate-abort", json!(["agent_*"])).await;
     let name = created_name("abort");
     let old = env.rotatable(&key_name, &token, &name).await;
@@ -9065,6 +9590,11 @@ async fn test_rotate_abort_leaves_the_password_and_removes_the_field() {
 #[tokio::test]
 async fn test_rotate_denied_writes_nothing() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.rotator_key("rotate-deny", json!(["agent_*"])).await;
     let name = created_name("deny");
     let old = env.rotatable(&key_name, &token, &name).await;
@@ -9100,6 +9630,11 @@ async fn test_rotate_denied_writes_nothing() {
 #[tokio::test]
 async fn test_rotate_refusals_come_before_any_prompt() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env
         .rotator_key(
             "rotate-refuse",
@@ -9173,6 +9708,11 @@ async fn test_rotate_refusals_come_before_any_prompt() {
 #[tokio::test]
 async fn test_rotate_a_persons_notes_edit_is_kept_and_the_commit_goes_through() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.rotator_key("rotate-notes", json!(["agent_*"])).await;
     let name = created_name("notes");
     let old = env.rotatable(&key_name, &token, &name).await;
@@ -9251,6 +9791,11 @@ async fn test_rotate_a_persons_password_change_is_never_replaced_by_a_commit() {
     let Some(mut env) = TestEnv::load() else {
         return;
     };
+    if !env.require_native(
+        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.rotator_key("rotate-pw", json!(["agent_*"])).await;
     let name = created_name("pwedit");
     let old = env.rotatable(&key_name, &token, &name).await;
@@ -9356,6 +9901,11 @@ async fn test_rotate_a_persons_replacement_of_the_pending_value_is_never_committ
     let Some(env) = TestEnv::load() else {
         return;
     };
+    if !env.require_native(
+        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.rotator_key("rotate-pend", json!(["agent_*"])).await;
     let name = created_name("pendedit");
     let old = env.rotatable(&key_name, &token, &name).await;
@@ -9437,6 +9987,11 @@ async fn test_rotate_a_persons_replacement_of_the_pending_value_is_never_committ
 #[tokio::test]
 async fn test_rotate_a_finish_names_the_rotation_it_means() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.rotator_key("rotate-names", json!(["agent_*"])).await;
     let name = created_name("names");
     let old = env.rotatable(&key_name, &token, &name).await;
@@ -9484,6 +10039,11 @@ async fn test_rotate_a_finish_names_the_rotation_it_means() {
 #[tokio::test]
 async fn test_rotate_an_operator_can_abort_and_an_agent_key_cannot_use_the_admin_route() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native(
+        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
+    ) {
+        return;
+    }
     let (key_name, key_id, token) = env.rotator_key("rotate-admin", json!(["agent_*"])).await;
     let name = created_name("admin");
     let old = env.rotatable(&key_name, &token, &name).await;
@@ -9589,11 +10149,16 @@ impl TestEnv {
         if env::var("FERROWARDEN_INTEGRATION").unwrap_or_default() != "1" {
             return None;
         }
+        if backend() == Backend::Kv {
+            eprintln!("SKIP (native-only, backend kv): cards are Vaultwarden's: the KV backend has no card type");
+            return None;
+        }
         let need = |name: &str| {
             env::var(name)
                 .unwrap_or_else(|_| panic!("{name} must be set (run scripts/dev-setup again)"))
         };
         Some(Self {
+            backend: Backend::Native,
             fw_url: need("FERROWARDEN_TEST_CARDS_URL"),
             admin_key: need("FERROWARDEN_TEST_ADMIN_KEY"),
             agent_key: need("FERROWARDEN_TEST_CARDS_AGENT_KEY"),
@@ -9682,6 +10247,9 @@ fn spawn_card_forward(
 #[tokio::test]
 async fn test_cards_are_off_by_default() {
     let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("cards are Vaultwarden's: the KV backend has no card type") {
+        return;
+    }
     env.reset_mock().await;
     let r = env.admin_call("GET", "/v1/admin/status", None).await;
     let (s, status) = Spec::load().check("/v1/admin/status", "GET", r).await;
@@ -10074,14 +10642,52 @@ impl TestEnv {
     }
 
     /// Put the five items' reminder fields back to their seeded, far-off values.
-    fn restore_rotation_items(&self) {
+    async fn restore_rotation_items(&self) {
         for name in ROTATION_ITEMS {
             let fields = if name == "test_rotation_days" {
                 json!({ "ferrowarden_rotate_days": "3650" })
             } else {
                 json!({ "ferrowarden_rotate_date": ROTATION_FAR_DATE })
             };
-            self.read_item_setting_fields(name, &fields);
+            self.set_item_fields(name, &fields).await;
+        }
+    }
+
+    /// Set an item's reminder fields as a person would: in the Vaultwarden
+    /// editor, or in the secret's `custom_metadata` in the KV store.
+    async fn set_item_fields(&self, name: &str, fields: &Value) {
+        match self.backend {
+            Backend::Native => {
+                let item = self.read_item_setting_fields(name, fields);
+                assert_eq!(item["edited"], true, "{name} was edited");
+                if let Some(days) = fields["ferrowarden_rotate_days"].as_str() {
+                    assert_eq!(item["rotateDays"], days);
+                }
+            }
+            Backend::Kv => {
+                KvServer::load()
+                    .patch_custom_metadata(name, fields.clone())
+                    .await
+            }
+        }
+    }
+
+    /// The day an item's last password change (its creation while it never
+    /// changed) puts at the start of a `ferrowarden_rotate_days` interval.
+    async fn rotation_base_day(&self, name: &str) -> chrono::NaiveDate {
+        match self.backend {
+            Backend::Native => {
+                let first = self.read_item(name, "");
+                assert_eq!(first["found"], true, "the seeded item is there");
+                first["passwordRevisionDate"]
+                    .as_str()
+                    .or(first["creationDate"].as_str())
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                    .expect("the item has a creation date")
+                    .with_timezone(&chrono::Utc)
+                    .date_naive()
+            }
+            Backend::Kv => KvServer::load().created_day(name).await,
         }
     }
 }
@@ -10096,261 +10702,255 @@ fn event_naming<'a>(events: &'a [Value], credential: &str) -> Option<&'a Value> 
 #[tokio::test]
 async fn test_rotation_reminders_report_what_is_due_overdue_and_unreadable() {
     let Some(env) = TestEnv::load() else { return };
-    let spec = Spec::load();
-    let m = metrics_env();
-    let test_started = chrono::Utc::now() - chrono::Duration::seconds(2);
+    // The five items are put back whether or not an assertion fails.
+    with_cleanup(
+        async {
+            let spec = Spec::load();
+            let m = metrics_env();
+            let test_started = chrono::Utc::now() - chrono::Duration::seconds(2);
 
-    // The check is an operator's call.
-    let url = format!("{}/v1/admin/reminders/run", env.fw_url);
-    for (index, header) in [
-        None,
-        Some(("X-Admin-Key", random_secret("wrong-"))),
-        Some(("X-Agent-Key", env.agent_key.clone())),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut req = env.client.post(&url);
-        if let Some((name, value)) = header {
-            req = req.header(name, value);
-        }
-        let resp = req.send().await.expect("the request failed");
-        assert_eq!(resp.status(), 401, "unauthenticated case {index}");
-    }
+            // The check is an operator's call.
+            let url = format!("{}/v1/admin/reminders/run", env.fw_url);
+            for (index, header) in [
+                None,
+                Some(("X-Admin-Key", random_secret("wrong-"))),
+                Some(("X-Agent-Key", env.agent_key.clone())),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut req = env.client.post(&url);
+                if let Some((name, value)) = header {
+                    req = req.header(name, value);
+                }
+                let resp = req.send().await.expect("the request failed");
+                assert_eq!(resp.status(), 401, "unauthenticated case {index}");
+            }
 
-    // Set the five items relative to today. The interval counts from the
-    // item's last password change (its creation while it never changed).
-    let first = env.read_item("test_rotation_days", "");
-    assert_eq!(first["found"], true, "the seeded item is there");
-    let base = first["passwordRevisionDate"]
-        .as_str()
-        .or(first["creationDate"].as_str())
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .expect("the item has a creation date")
-        .with_timezone(&chrono::Utc)
-        .date_naive();
-    let age = (chrono::Utc::now().date_naive() - base).num_days();
-    let days = age + 1;
-    assert!(
-        (1..=3650).contains(&days),
-        "the seeded item is not that old"
-    );
-    for (name, fields) in [
-        (
-            "test_rotation_due",
-            json!({ "ferrowarden_rotate_date": rotation_day(3) }),
-        ),
-        (
-            "test_rotation_overdue",
-            json!({ "ferrowarden_rotate_date": rotation_day(-2) }),
-        ),
-        (
-            "test_rotation_later",
-            json!({ "ferrowarden_rotate_date": rotation_day(60) }),
-        ),
-        (
-            "test_rotation_days",
-            json!({ "ferrowarden_rotate_days": days.to_string() }),
-        ),
-        (
-            "test_rotation_invalid",
-            json!({ "ferrowarden_rotate_date": "11/12/2026" }),
-        ),
-    ] {
-        let item = env.read_item_setting_fields(name, &fields);
-        assert_eq!(item["edited"], true, "{name} was edited");
-        if name == "test_rotation_days" {
-            assert_eq!(item["rotateDays"], days.to_string());
-            assert_eq!(
-                (&item["passwordRevisionDate"], &item["creationDate"]),
-                (&first["passwordRevisionDate"], &first["creationDate"]),
-                "editing the field does not move what the interval counts from"
+            // Set the five items relative to today. The interval counts from the
+            // item's last password change (its creation while it never changed).
+            let base = env.rotation_base_day("test_rotation_days").await;
+            let age = (chrono::Utc::now().date_naive() - base).num_days();
+            let days = age + 1;
+            assert!(
+                (1..=3650).contains(&days),
+                "the seeded item is not that old"
             );
-        }
-    }
+            for (name, fields) in [
+                (
+                    "test_rotation_due",
+                    json!({ "ferrowarden_rotate_date": rotation_day(3) }),
+                ),
+                (
+                    "test_rotation_overdue",
+                    json!({ "ferrowarden_rotate_date": rotation_day(-2) }),
+                ),
+                (
+                    "test_rotation_later",
+                    json!({ "ferrowarden_rotate_date": rotation_day(60) }),
+                ),
+                (
+                    "test_rotation_days",
+                    json!({ "ferrowarden_rotate_days": days.to_string() }),
+                ),
+                (
+                    "test_rotation_invalid",
+                    json!({ "ferrowarden_rotate_date": "11/12/2026" }),
+                ),
+            ] {
+                env.set_item_fields(name, &fields).await;
+                if name == "test_rotation_days" {
+                    // Editing the field does not move what the interval counts from.
+                    assert_eq!(env.rotation_base_day(name).await, base);
+                }
+            }
 
-    // Run the check. `replay` makes it independent of a check that already
-    // ran today.
-    env.reset_notifications().await;
-    let started = chrono::Utc::now() - chrono::Duration::seconds(2);
-    let resp = env
-        .admin_call("POST", "/v1/admin/reminders/run?replay=true", None)
-        .await;
-    let (status, run) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
-    assert_eq!(status, 200, "the check ran");
-    assert_eq!(run["date"], rotation_day(0));
-    assert_eq!(run["gap_days"], 1);
-    assert!(run["tracked"].as_u64().unwrap() >= 4, "tracked items");
-    assert!(run["due"].as_u64().unwrap() >= 2, "due items");
-    assert!(run["overdue"].as_u64().unwrap() >= 1, "overdue items");
+            // Run the check. `replay` makes it independent of a check that already
+            // ran today.
+            env.reset_notifications().await;
+            let started = chrono::Utc::now() - chrono::Duration::seconds(2);
+            let resp = env
+                .admin_call("POST", "/v1/admin/reminders/run?replay=true", None)
+                .await;
+            let (status, run) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
+            assert_eq!(status, 200, "the check ran");
+            assert_eq!(run["date"], rotation_day(0));
+            assert_eq!(run["gap_days"], 1);
+            assert!(run["tracked"].as_u64().unwrap() >= 4, "tracked items");
+            assert!(run["due"].as_u64().unwrap() >= 2, "due items");
+            assert!(run["overdue"].as_u64().unwrap() >= 1, "overdue items");
 
-    // The events: one per item, with the date and the rule, never a value.
-    let due = env.events_since(started, "rotation_due").await;
-    let overdue = env.events_since(started, "rotation_overdue").await;
-    let by_date = event_naming(&due, "test_rotation_due").expect("rotation_due for the dated item");
-    let d = &by_date["ferrowarden"]["details"];
-    assert_eq!(d["due_date"], rotation_day(3));
-    assert_eq!(d["days_left"], 3);
-    assert_eq!(d["rule"], "date");
-    assert!(d["item_id"].as_str().is_some_and(|id| !id.is_empty()));
-    let by_days =
-        event_naming(&due, "test_rotation_days").expect("rotation_due for the interval item");
-    let d = &by_days["ferrowarden"]["details"];
-    assert_eq!(d["due_date"], rotation_day(1));
-    assert_eq!(d["days_left"], 1);
-    assert_eq!(d["rule"], "days");
-    let late = event_naming(&overdue, "test_rotation_overdue").expect("rotation_overdue");
-    let d = &late["ferrowarden"]["details"];
-    assert_eq!(d["due_date"], rotation_day(-2));
-    assert_eq!(d["days_left"], -2);
-    assert_eq!(d["rule"], "date");
-    for e in [by_date, by_days, late] {
-        // The system's own events: no agent key, no request.
-        assert!(e["ferrowarden"].get("key").is_none());
-        assert_eq!(e["event"]["category"], json!(["iam"]));
-        assert_eq!(e["event"]["outcome"], "success");
-    }
-    // Not due and not readable: nothing reported for them.
-    for name in ["test_rotation_later", "test_rotation_invalid"] {
-        for events in [&due, &overdue] {
-            assert!(event_naming(events, name).is_none(), "{name}");
-        }
-    }
-    let checks = env.events_since(started, "rotation_check").await;
-    assert_eq!(checks.len(), 1, "one summary per check");
-    let c = &checks[0]["ferrowarden"]["details"];
-    assert_eq!(c["trigger"], "api");
-    assert_eq!(c["due_count"], run["due"]);
-    assert_eq!(c["overdue_count"], run["overdue"]);
+            // The events: one per item, with the date and the rule, never a value.
+            let due = env.events_since(started, "rotation_due").await;
+            let overdue = env.events_since(started, "rotation_overdue").await;
+            let by_date =
+                event_naming(&due, "test_rotation_due").expect("rotation_due for the dated item");
+            let d = &by_date["ferrowarden"]["details"];
+            assert_eq!(d["due_date"], rotation_day(3));
+            assert_eq!(d["days_left"], 3);
+            assert_eq!(d["rule"], "date");
+            assert!(d["item_id"].as_str().is_some_and(|id| !id.is_empty()));
+            let by_days = event_naming(&due, "test_rotation_days")
+                .expect("rotation_due for the interval item");
+            let d = &by_days["ferrowarden"]["details"];
+            assert_eq!(d["due_date"], rotation_day(1));
+            assert_eq!(d["days_left"], 1);
+            assert_eq!(d["rule"], "days");
+            let late = event_naming(&overdue, "test_rotation_overdue").expect("rotation_overdue");
+            let d = &late["ferrowarden"]["details"];
+            assert_eq!(d["due_date"], rotation_day(-2));
+            assert_eq!(d["days_left"], -2);
+            assert_eq!(d["rule"], "date");
+            for e in [by_date, by_days, late] {
+                // The system's own events: no agent key, no request.
+                assert!(e["ferrowarden"].get("key").is_none());
+                assert_eq!(e["event"]["category"], json!(["iam"]));
+                assert_eq!(e["event"]["outcome"], "success");
+            }
+            // Not due and not readable: nothing reported for them.
+            for name in ["test_rotation_later", "test_rotation_invalid"] {
+                for events in [&due, &overdue] {
+                    assert!(event_naming(events, name).is_none(), "{name}");
+                }
+            }
+            let checks = env.events_since(started, "rotation_check").await;
+            assert_eq!(checks.len(), 1, "one summary per check");
+            let c = &checks[0]["ferrowarden"]["details"];
+            assert_eq!(c["trigger"], "api");
+            assert_eq!(c["due_count"], run["due"]);
+            assert_eq!(c["overdue_count"], run["overdue"]);
 
-    // The digest: one, to the notifier, severity high (something is overdue).
-    let digest = env
-        .wait_for_notification("the rotation digest", |b| b["category"] == "rotation")
-        .await;
-    assert!(has_notifier_bearer(&digest));
-    let body = notification_json(&digest);
-    assert_eq!(body["severity"], "high");
-    assert_eq!(body["title"], "Ferrowarden: rotation reminders");
-    let listed = |section: &str| -> Vec<String> {
-        body["rotation"][section]
-            .as_array()
-            .unwrap_or_else(|| panic!("the digest has no `{section}` list"))
-            .iter()
-            .map(|i| i["name"].as_str().unwrap().to_string())
-            .collect()
-    };
-    assert!(listed("due").contains(&"test_rotation_due".to_string()));
-    assert!(listed("due").contains(&"test_rotation_days".to_string()));
-    assert!(listed("overdue").contains(&"test_rotation_overdue".to_string()));
-    let item = body["rotation"]["overdue"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["name"] == "test_rotation_overdue")
-        .unwrap();
-    assert_eq!(item["days_left"], -2);
-    assert_eq!(item["due_date"], rotation_day(-2));
-    let message = body["message"].as_str().unwrap();
-    assert!(message.contains("test_rotation_overdue") && message.contains("Overdue:"));
-    for name in ["test_rotation_later", "test_rotation_invalid"] {
-        assert!(!message.contains(name), "{name} is not in the digest");
-    }
-    // Names and dates only: not the vault item ids of the events.
-    for e in [by_date, by_days, late] {
-        let id = e["ferrowarden"]["details"]["item_id"].as_str().unwrap();
-        assert!(!digest["body"].as_str().unwrap().contains(id));
-    }
-    let digests = env
-        .notifications()
-        .await
-        .iter()
-        .filter(|n| notification_json(n)["category"] == "rotation")
-        .count();
-    assert_eq!(digests, 1, "one digest per check, not one per item");
+            // The digest: one, to the notifier, severity high (something is overdue).
+            let digest = env
+                .wait_for_notification("the rotation digest", |b| b["category"] == "rotation")
+                .await;
+            assert!(has_notifier_bearer(&digest));
+            let body = notification_json(&digest);
+            assert_eq!(body["severity"], "high");
+            assert_eq!(body["title"], "Ferrowarden: rotation reminders");
+            let listed = |section: &str| -> Vec<String> {
+                body["rotation"][section]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("the digest has no `{section}` list"))
+                    .iter()
+                    .map(|i| i["name"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            assert!(listed("due").contains(&"test_rotation_due".to_string()));
+            assert!(listed("due").contains(&"test_rotation_days".to_string()));
+            assert!(listed("overdue").contains(&"test_rotation_overdue".to_string()));
+            let item = body["rotation"]["overdue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["name"] == "test_rotation_overdue")
+                .unwrap();
+            assert_eq!(item["days_left"], -2);
+            assert_eq!(item["due_date"], rotation_day(-2));
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("test_rotation_overdue") && message.contains("Overdue:"));
+            for name in ["test_rotation_later", "test_rotation_invalid"] {
+                assert!(!message.contains(name), "{name} is not in the digest");
+            }
+            // Names and dates only: not the vault item ids of the events.
+            for e in [by_date, by_days, late] {
+                let id = e["ferrowarden"]["details"]["item_id"].as_str().unwrap();
+                assert!(!digest["body"].as_str().unwrap().contains(id));
+            }
+            let digests = env
+                .notifications()
+                .await
+                .iter()
+                .filter(|n| notification_json(n)["category"] == "rotation")
+                .count();
+            assert_eq!(digests, 1, "one digest per check, not one per item");
 
-    // The gauges count states, with no name anywhere.
-    let scrape = m.scrape(&env).await;
-    assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "due")]) >= 2.0);
-    assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "overdue")]) >= 1.0);
-    let series = scrape.series("ferrowarden_rotation_items");
-    let mut states: Vec<&str> = series.iter().map(|(labels, _)| labels.as_str()).collect();
-    states.sort_unstable();
-    assert_eq!(
-        states,
-        ["state=\"due\"", "state=\"overdue\"", "state=\"pending\""]
-    );
-    assert_scrape_is_clean(&env, &m, &scrape);
+            // The gauges count states, with no name anywhere.
+            let scrape = m.scrape(&env).await;
+            assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "due")]) >= 2.0);
+            assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "overdue")]) >= 1.0);
+            let series = scrape.series("ferrowarden_rotation_items");
+            let mut states: Vec<&str> = series.iter().map(|(labels, _)| labels.as_str()).collect();
+            states.sort_unstable();
+            assert_eq!(
+                states,
+                ["state=\"due\"", "state=\"overdue\"", "state=\"pending\""]
+            );
+            assert_scrape_is_clean(&env, &m, &scrape);
 
-    // The listing an agent sees.
-    let listing = env.agent_get_json("/v1/credentials?detail=true").await;
-    let entry = |name: &str| -> Value {
-        listing
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["name"] == name)
-            .cloned()
-            .unwrap_or_else(|| panic!("{name} is not listed"))
-    };
-    let (due_item, late_item) = (entry("test_rotation_due"), entry("test_rotation_overdue"));
-    assert_eq!(due_item["due_date"], rotation_day(3));
-    assert_eq!(due_item["rotation_due"], true);
-    assert!(due_item.get("rotation_overdue").is_none());
-    assert_eq!(late_item["due_date"], rotation_day(-2));
-    assert_eq!(late_item["rotation_due"], true);
-    assert_eq!(late_item["rotation_overdue"], true);
-    let later = entry("test_rotation_later");
-    assert_eq!(later["due_date"], rotation_day(60));
-    assert!(later.get("rotation_due").is_none() && later.get("rotation_overdue").is_none());
-    let by_interval = entry("test_rotation_days");
-    assert_eq!(by_interval["due_date"], rotation_day(1));
-    assert_eq!(by_interval["rotation_due"], true);
-    // The unreadable date: not tracked, and not offered as a field either.
-    let invalid = entry("test_rotation_invalid");
-    for key in ["due_date", "rotation_due", "rotation_overdue", "fields"] {
-        assert!(invalid.get(key).is_none(), "{key}");
-    }
-    assert!(entry("test_login_full").get("due_date").is_none());
+            // The listing an agent sees.
+            let listing = env.agent_get_json("/v1/credentials?detail=true").await;
+            let entry = |name: &str| -> Value {
+                listing
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["name"] == name)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{name} is not listed"))
+            };
+            let (due_item, late_item) =
+                (entry("test_rotation_due"), entry("test_rotation_overdue"));
+            assert_eq!(due_item["due_date"], rotation_day(3));
+            assert_eq!(due_item["rotation_due"], true);
+            assert!(due_item.get("rotation_overdue").is_none());
+            assert_eq!(late_item["due_date"], rotation_day(-2));
+            assert_eq!(late_item["rotation_due"], true);
+            assert_eq!(late_item["rotation_overdue"], true);
+            let later = entry("test_rotation_later");
+            assert_eq!(later["due_date"], rotation_day(60));
+            assert!(later.get("rotation_due").is_none() && later.get("rotation_overdue").is_none());
+            let by_interval = entry("test_rotation_days");
+            assert_eq!(by_interval["due_date"], rotation_day(1));
+            assert_eq!(by_interval["rotation_due"], true);
+            // The unreadable date: not tracked, and not offered as a field either.
+            let invalid = entry("test_rotation_invalid");
+            for key in ["due_date", "rotation_due", "rotation_overdue", "fields"] {
+                assert!(invalid.get(key).is_none(), "{key}");
+            }
+            assert!(entry("test_login_full").get("due_date").is_none());
 
-    // The sync reported the unreadable field: a count and the random item
-    // ids, never a name.
-    let syncs = env.events_since(test_started, "vault_sync").await;
-    let warned = syncs
-        .iter()
-        .find(|e| {
-            e["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"]
-                .as_u64()
-                .is_some_and(|n| n >= 1)
-        })
-        .expect("a vault_sync event warns about the unreadable rotation field");
-    assert!(
-        warned["ferrowarden"]["details"]["rotation_field_invalid_ids"]
-            .as_array()
-            .is_some_and(|ids| !ids.is_empty())
-    );
-    assert!(!warned.to_string().contains("test_rotation_invalid"));
+            // The sync reported the unreadable field: a count and the random item
+            // ids, never a name.
+            let syncs = env.events_since(test_started, "vault_sync").await;
+            let warned = syncs
+                .iter()
+                .find(|e| {
+                    e["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"]
+                        .as_u64()
+                        .is_some_and(|n| n >= 1)
+                })
+                .expect("a vault_sync event warns about the unreadable rotation field");
+            assert!(
+                warned["ferrowarden"]["details"]["rotation_field_invalid_ids"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty())
+            );
+            assert!(!warned.to_string().contains("test_rotation_invalid"));
 
-    // Today is recorded: the same check again repeats no stage but still
-    // reports what is overdue.
-    let resp = env
-        .admin_call("POST", "/v1/admin/reminders/run", None)
-        .await;
-    let (status, again) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
-    assert_eq!(status, 200, "the second check ran");
-    assert_eq!(again["gap_days"], 0, "today is recorded");
-    assert_eq!(again["due"], 0);
-    assert!(again["overdue"].as_u64().unwrap() >= 1);
+            // Today is recorded: the same check again repeats no stage but still
+            // reports what is overdue.
+            let resp = env
+                .admin_call("POST", "/v1/admin/reminders/run", None)
+                .await;
+            let (status, again) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
+            assert_eq!(status, 200, "the second check ran");
+            assert_eq!(again["gap_days"], 0, "today is recorded");
+            assert_eq!(again["due"], 0);
+            assert!(again["overdue"].as_u64().unwrap() >= 1);
 
-    // A query the endpoint does not know is refused.
-    for query in ["?replay=maybe", "?replay=true&replay=true", "?other=1"] {
-        let resp = env
-            .admin_call("POST", &format!("/v1/admin/reminders/run{query}"), None)
-            .await;
-        let (status, _) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
-        assert_eq!(status, 400, "{query}");
-    }
-
-    env.restore_rotation_items();
+            // A query the endpoint does not know is refused.
+            for query in ["?replay=maybe", "?replay=true&replay=true", "?other=1"] {
+                let resp = env
+                    .admin_call("POST", &format!("/v1/admin/reminders/run{query}"), None)
+                    .await;
+                let (status, _) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
+                assert_eq!(status, 400, "{query}");
+            }
+        },
+        env.restore_rotation_items(),
+    )
+    .await;
 }
 
 // ── Hidden passwords allowed (docs/native-vault.md, "Hidden passwords") ───────
@@ -10370,11 +10970,16 @@ impl TestEnv {
         if env::var("FERROWARDEN_INTEGRATION").unwrap_or_default() != "1" {
             return None;
         }
+        if backend() == Backend::Kv {
+            eprintln!("SKIP (native-only, backend kv): hidden passwords are a Vaultwarden collection setting: KV has no collections");
+            return None;
+        }
         let need = |name: &str| {
             env::var(name)
                 .unwrap_or_else(|_| panic!("{name} must be set (run scripts/dev-setup again)"))
         };
         Some(Self {
+            backend: Backend::Native,
             fw_url: need("FERROWARDEN_TEST_HIDDEN_URL"),
             admin_key: need("FERROWARDEN_TEST_ADMIN_KEY"),
             agent_key: need("FERROWARDEN_TEST_HIDDEN_AGENT_KEY"),
@@ -10651,4 +11256,927 @@ async fn test_hidden_password_item_is_not_counted_as_excluded_with_the_opt_in() 
         "the default instance must refuse the placeholder"
     );
     assert!(default.all_captured_requests().await.is_empty());
+}
+
+// ── The KV backend against a real server (#75, docs/kv-backend.md) ────────────
+//
+// `FERROWARDEN_TEST_BACKEND=kv` runs the suite against OpenBao or HashiCorp
+// Vault (docs/cicd.md). The tests below are about what only a real KV server
+// can show: a token that is renewed and replaced, a binding that is narrowed
+// in the store between two requests, secrets that are deleted or left out, a
+// warning that comes from the server's own metadata, a token that can do too
+// much, and which server it is. They change the server through its API with
+// the root token (secrets-test/kv_root_token, which the stack's setup wrote
+// and only the tests and the setup read), the way an operator would, and put
+// back what they changed. Secret values they write are random and go to the
+// secret gate. They skip on the native stack.
+
+/// The KV server, as the root: for what an operator does in the store.
+#[derive(Clone)]
+struct KvServer {
+    client: Client,
+    base: String,
+    token: String,
+}
+
+impl KvServer {
+    /// The server through its published port. Its certificate is the internal
+    /// CA's, for the name `kv-server`: the CA's public certificate the setup
+    /// copied to secrets-test/kv_ca.crt is the only trust anchor added, and
+    /// the name is resolved to the published address.
+    fn load() -> Self {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let ca_file = env::var("FERROWARDEN_TEST_KV_CA_FILE")
+            .unwrap_or_else(|_| format!("{root}/secrets-test/kv_ca.crt"));
+        let token_file = env::var("FERROWARDEN_TEST_KV_ROOT_TOKEN_FILE")
+            .unwrap_or_else(|_| format!("{root}/secrets-test/kv_root_token"));
+        let addr: std::net::SocketAddr = env::var("FERROWARDEN_TEST_KV_SERVER_ADDR")
+            .unwrap_or_else(|_| "127.0.0.1:8200".to_string())
+            .parse()
+            .expect("FERROWARDEN_TEST_KV_SERVER_ADDR is not an address");
+        let ca = reqwest::Certificate::from_pem(
+            &std::fs::read(&ca_file).expect("secrets-test/kv_ca.crt must exist (run dev-setup)"),
+        )
+        .expect("kv_ca.crt is not a certificate");
+        let client = Client::builder()
+            // Only the test CA is trusted, not the built-in roots.
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca)
+            .resolve("kv-server", addr)
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .expect("the KV client could not be built");
+        let token = std::fs::read_to_string(&token_file)
+            .expect("secrets-test/kv_root_token must exist (run dev-setup)")
+            .trim()
+            .to_string();
+        Self {
+            client,
+            base: format!("https://kv-server:{}", addr.port()),
+            token,
+        }
+    }
+
+    /// One call to the server's API as the root. `PATCH` sends a JSON merge
+    /// patch. Returns the status and the JSON body (`null` when empty).
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let mut req = self
+            .client
+            .request(method.clone(), format!("{}/v1/{path}", self.base))
+            .header("X-Vault-Token", &self.token);
+        if let Some(body) = body {
+            let kind = if method == reqwest::Method::PATCH {
+                "application/merge-patch+json"
+            } else {
+                "application/json"
+            };
+            req = req.header("Content-Type", kind).body(body.to_string());
+        }
+        let resp = req.send().await.expect("the KV server did not answer");
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// Write a secret: its data, then its `custom_metadata`.
+    async fn write_secret(&self, name: &str, data: Value, custom_metadata: Value) {
+        let (status, _) = self
+            .call(
+                "POST",
+                &format!("secret/data/agents/{name}"),
+                Some(json!({ "data": data })),
+            )
+            .await;
+        assert!(
+            status == 200 || status == 204,
+            "writing {name}: HTTP {status}"
+        );
+        let (status, _) = self
+            .call(
+                "POST",
+                &format!("secret/metadata/agents/{name}"),
+                Some(json!({ "custom_metadata": custom_metadata })),
+            )
+            .await;
+        assert!(
+            status == 200 || status == 204,
+            "metadata of {name}: HTTP {status}"
+        );
+    }
+
+    /// Change some of a secret's `custom_metadata` (a merge: `null` removes a key).
+    async fn patch_custom_metadata(&self, name: &str, patch: Value) {
+        let (status, _) = self
+            .call(
+                "PATCH",
+                &format!("secret/metadata/agents/{name}"),
+                Some(json!({ "custom_metadata": patch })),
+            )
+            .await;
+        assert!(
+            status == 200 || status == 204,
+            "patching {name}: HTTP {status}"
+        );
+    }
+
+    /// Soft-delete a secret's current version.
+    async fn soft_delete(&self, name: &str) {
+        let (status, _) = self
+            .call("DELETE", &format!("secret/data/agents/{name}"), None)
+            .await;
+        assert!(
+            status == 200 || status == 204,
+            "deleting {name}: HTTP {status}"
+        );
+    }
+
+    /// Remove a secret with all its versions and its metadata (cleanup).
+    async fn destroy(&self, name: &str) {
+        let (status, _) = self
+            .call("DELETE", &format!("secret/metadata/agents/{name}"), None)
+            .await;
+        assert!(
+            status == 200 || status == 204,
+            "removing {name}: HTTP {status}"
+        );
+    }
+
+    /// The day the current version of a secret was written (what a
+    /// `ferrowarden_rotate_days` counts from).
+    async fn created_day(&self, name: &str) -> chrono::NaiveDate {
+        let (status, meta) = self
+            .call("GET", &format!("secret/metadata/agents/{name}"), None)
+            .await;
+        assert_eq!(status, 200, "metadata of {name}");
+        let current = meta["data"]["current_version"].as_u64().unwrap();
+        let created = meta["data"]["versions"][current.to_string()]["created_time"]
+            .as_str()
+            .expect("the version has a creation time");
+        chrono::DateTime::parse_from_rfc3339(created)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+            .date_naive()
+    }
+
+    /// The accessors of the tokens the role `ferrowarden` signed in.
+    async fn ferrowarden_token_accessors(&self) -> Vec<String> {
+        let (status, listed) = self
+            .call("GET", "auth/token/accessors?list=true", None)
+            .await;
+        assert_eq!(status, 200, "listing the token accessors");
+        let mut out = Vec::new();
+        for accessor in listed["data"]["keys"].as_array().into_iter().flatten() {
+            let (status, info) = self
+                .call(
+                    "POST",
+                    "auth/token/lookup-accessor",
+                    Some(json!({ "accessor": accessor })),
+                )
+                .await;
+            // A token that ended between the two calls is gone: not an error.
+            if status == 200
+                && info["data"]["path"] == "auth/approle/login"
+                && info["data"]["meta"]["role_name"] == "ferrowarden"
+            {
+                out.push(accessor.as_str().unwrap().to_string());
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// When the token with this accessor expires, as the server says (`None`
+    /// once the token is gone). A renewal moves it later; reading it does not.
+    async fn token_expiry(&self, accessor: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        let (status, info) = self
+            .call(
+                "POST",
+                "auth/token/lookup-accessor",
+                Some(json!({ "accessor": accessor })),
+            )
+            .await;
+        if status != 200 {
+            return None;
+        }
+        let expiry = info["data"]["expire_time"].as_str()?;
+        chrono::DateTime::parse_from_rfc3339(expiry)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc))
+    }
+
+    /// The role Ferrowarden signs in with: the setup's settings, with the
+    /// given lifetimes.
+    async fn set_role_lifetimes(&self, ttl: &str, max_ttl: &str) {
+        let (status, _) = self
+            .call(
+                "POST",
+                "auth/approle/role/ferrowarden",
+                Some(json!({
+                    "token_policies": ["ferrowarden-read"],
+                    "token_no_default_policy": true,
+                    "token_ttl": ttl,
+                    "token_max_ttl": max_ttl,
+                    "token_type": "service",
+                })),
+            )
+            .await;
+        assert!(
+            status == 200 || status == 204,
+            "writing the role: HTTP {status}"
+        );
+    }
+
+    /// End every token the role has signed in, so that the instance has to
+    /// sign in again.
+    async fn revoke_ferrowarden_tokens(&self) {
+        for accessor in self.ferrowarden_token_accessors().await {
+            let (status, _) = self
+                .call(
+                    "POST",
+                    "auth/token/revoke-accessor",
+                    Some(json!({ "accessor": accessor })),
+                )
+                .await;
+            assert!(
+                status == 200 || status == 204,
+                "revoking a token: HTTP {status}"
+            );
+        }
+    }
+}
+
+/// The test for the KV backend only: loads the environment and skips on the
+/// native stack, with its reason.
+fn load_kv(reason: &str) -> Option<TestEnv> {
+    let env = TestEnv::load()?;
+    if env.is_kv() {
+        Some(env)
+    } else {
+        eprintln!("SKIP (kv-only, backend native): {reason}");
+        None
+    }
+}
+
+/// Poll `probe` every five seconds until it gives `Some`, for at most `secs`
+/// seconds (a sync runs every 30 s in the test stack). Not faster: many probes
+/// are admin calls, and the admin limiter refills 30 a minute.
+async fn eventually<T, F, Fut>(what: &str, secs: u64, mut probe: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        // One deadline for the probe and the wait between probes: a probe
+        // that stalls is cut off when it is reached, and an answer that
+        // comes after it does not count.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(Some(found)) = tokio::time::timeout(remaining, probe()).await {
+            if Instant::now() <= deadline {
+                return found;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out after {secs}s waiting for {what}"
+        );
+        tokio::time::sleep(remaining.min(Duration::from_secs(5))).await;
+    }
+}
+
+impl TestEnv {
+    /// The names `GET /v1/credentials` offers.
+    async fn listed_names(&self) -> Vec<String> {
+        self.agent_get_json("/v1/credentials")
+            .await
+            .as_array()
+            .expect("the listing is an array")
+            .iter()
+            .filter_map(|n| n.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Wait until the next sync has made `name` offered (`true`) or not (`false`).
+    async fn wait_listed(&self, name: &str, listed: bool) {
+        eventually(
+            &format!(
+                "a sync to make a secret {}",
+                if listed { "offered" } else { "disappear" }
+            ),
+            60,
+            || async {
+                (self.listed_names().await.iter().any(|n| n == name) == listed).then_some(())
+            },
+        )
+        .await;
+    }
+
+    /// The one-line status of the KV backend (`GET /v1/admin/status`).
+    async fn kv_status(&self) -> Value {
+        let resp = self.admin_call("GET", "/v1/admin/status", None).await;
+        assert_eq!(resp.status(), 200, "the admin status");
+        resp.json().await.expect("the status is JSON")
+    }
+
+    /// What the last sync left out (`GET /v1/admin/vault/excluded`).
+    async fn excluded(&self) -> Vec<Value> {
+        let resp = self
+            .admin_call("GET", "/v1/admin/vault/excluded", None)
+            .await;
+        assert_eq!(resp.status(), 200, "the excluded list");
+        resp.json::<Value>()
+            .await
+            .expect("the list is JSON")
+            .as_array()
+            .expect("the list is an array")
+            .clone()
+    }
+
+    /// A forward of the mock API that uses `credential`'s password in a header.
+    async fn forward_with(&self, credential: &str) -> reqwest::Response {
+        self.forward(
+            "GET",
+            "/api/kv-check",
+            json!({ "Authorization": format!("Bearer {{{{vault:{credential}}}}}") }),
+            None,
+        )
+        .await
+    }
+}
+
+/// Run `body`, then `cleanup`, whether or not `body` (or the cleanup) panics,
+/// and then raise the first panic again: a failed assertion must not leave a
+/// secret behind in the store. The futures may borrow from the test.
+async fn with_cleanup<T>(
+    body: impl std::future::Future<Output = T>,
+    cleanup: impl std::future::Future<Output = ()>,
+) -> T {
+    let outcome = catching(body).await;
+    let cleaned = catching(cleanup).await;
+    match (outcome, cleaned) {
+        (Ok(value), Ok(())) => value,
+        (Err(panic), _) | (Ok(_), Err(panic)) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Poll a future and turn its panic into an `Err` (`catch_unwind` for async).
+async fn catching<F: std::future::Future>(fut: F) -> std::thread::Result<F::Output> {
+    let mut fut = Box::pin(fut);
+    std::future::poll_fn(move |cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(value)) => std::task::Poll::Ready(Ok(value)),
+            Err(panic) => std::task::Poll::Ready(Err(panic)),
+        }
+    })
+    .await
+}
+
+/// A name for a secret one test creates and removes.
+fn kv_test_name(label: &str) -> String {
+    format!("test_kv_{label}_{}", unique_suffix())
+}
+
+/// Renewal and sign-in again, with a role that lives 15 seconds and can be
+/// renewed for 45: the instance renews at two thirds of the lease, signs in
+/// again when the token nears its maximum lifetime (or has been revoked), and
+/// never stops serving requests. The role is put back at the end, and the
+/// token of the short role is ended, so the rest of the suite runs on a token
+/// that lasts an hour.
+#[tokio::test]
+async fn test_kv_token_renewal_and_sign_in_again_with_a_short_lived_role() {
+    let Some(env) = load_kv("the token's lifetime is the KV backend's") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let started = chrono::Utc::now() - chrono::Duration::seconds(5);
+
+    let body = {
+        let (env, kv) = (env.clone(), kv.clone());
+        tokio::spawn(async move {
+            kv.set_role_lifetimes("15s", "45s").await;
+            let first = kv.ferrowarden_token_accessors().await;
+            assert!(!first.is_empty(), "the instance holds a token of the role");
+            kv.revoke_ferrowarden_tokens().await;
+
+            // The instance's token is gone: its next read is refused, it asks
+            // whether the token is still good, signs in once with AppRole and
+            // repeats the read.
+            eventually("the instance to sign in again", 60, || async {
+                let resp = env.forward_with("test_api_token").await;
+                (resp.status() == 200).then_some(())
+            })
+            .await;
+            let signed_in = kv.ferrowarden_token_accessors().await;
+            assert_eq!(signed_in.len(), 1, "one token of the role");
+            assert!(first.iter().all(|a| !signed_in.contains(a)), "a new token");
+
+            // Over the next minute: the lease is the role's, the token the
+            // instance signed in with is renewed, and, at the maximum
+            // lifetime, a new token replaces it. Requests work all along.
+            //
+            // Renewal is proved of that token, by its accessor, on the
+            // server: the same token's own expiry moves later. A second
+            // sign-in has a new accessor and cannot satisfy this.
+            let original = signed_in[0].clone();
+            let first_expiry = kv
+                .token_expiry(&original)
+                .await
+                .expect("the token the instance signed in with has an expiry");
+            let mut renewed = false;
+            for _ in 0..16 {
+                let status = env.kv_status().await;
+                let ttl = status["kv"]["token_ttl_secs"]
+                    .as_u64()
+                    .expect("the status shows the time the token has left");
+                assert!(ttl <= 15, "the lease is the role's");
+                assert_eq!(
+                    env.forward_with("test_api_token").await.status(),
+                    200,
+                    "a request is served while the token is renewed"
+                );
+                if !renewed {
+                    renewed = kv
+                        .token_expiry(&original)
+                        .await
+                        .is_some_and(|expiry| expiry > first_expiry);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            }
+            assert!(
+                renewed,
+                "the token the instance signed in with was renewed: its own expiry moved later"
+            );
+            // Then, separately: at its maximum lifetime that token was
+            // replaced by a new sign-in (a token with another accessor).
+            let later = kv.ferrowarden_token_accessors().await;
+            assert!(
+                later.iter().any(|a| !signed_in.contains(a)),
+                "at its maximum lifetime the token was replaced by a new sign-in"
+            );
+            let locks = env.events_since(started, "vault_lock").await;
+            assert!(locks.is_empty(), "the backend never locked");
+        })
+        .await
+    };
+
+    // Whatever happened: the role as it was set up, and a token that lasts.
+    kv.set_role_lifetimes("1h", "24h").await;
+    kv.revoke_ferrowarden_tokens().await;
+    eventually(
+        "the instance to sign in with the normal role",
+        60,
+        || async {
+            let status = env.kv_status().await;
+            (env.forward_with("test_api_token").await.status() == 200
+                && status["kv"]["token_ttl_secs"]
+                    .as_u64()
+                    .is_some_and(|t| t > 600))
+            .then_some(())
+        },
+    )
+    .await;
+    if let Err(e) = body {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+/// A binding narrowed in the store is refused at once: the host binding is
+/// checked against the store when a value is read, so the request after the
+/// change is `409 credential_changed` and nothing reaches the target, without
+/// waiting for a sync.
+#[tokio::test]
+async fn test_kv_a_narrowed_binding_is_refused_at_once() {
+    let Some(env) = load_kv("binding settings in custom_metadata are the KV backend's") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let name = kv_test_name("narrowed");
+    let value = random_secret("kv-narrowed-");
+
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": value }),
+                json!({ "ferrowarden_uris": SEED_TARGET }),
+            )
+            .await;
+            env.wait_listed(&name, true).await;
+            env.reset_mock().await;
+            let resp = env.forward_with(&name).await;
+            assert_eq!(resp.status(), 200, "the bound secret is used");
+            let captured = env.last_captured_request().await;
+            assert!(
+                captured_header(&captured, "Authorization")
+                    .is_some_and(|h| h == format!("Bearer {value}")),
+                "the value reached the target"
+            );
+
+            // Narrow the binding to another host and ask again, at once.
+            kv.patch_custom_metadata(
+                &name,
+                json!({ "ferrowarden_uris": "https://api.example.com" }),
+            )
+            .await;
+            env.reset_mock().await;
+            let resp = env.forward_with(&name).await;
+            assert_eq!(resp.status(), 409, "the narrowed binding is refused");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["code"], "credential_changed");
+            assert!(
+                env.all_captured_requests().await.is_empty(),
+                "nothing was sent"
+            );
+        },
+        kv.destroy(&name),
+    )
+    .await;
+}
+
+/// A secret that is deleted in the store is not offered after the next sync:
+/// not listed, its placeholder is unknown, and the sync counts it as deleted.
+#[tokio::test]
+async fn test_kv_a_deleted_secret_disappears_after_a_sync() {
+    let Some(env) = load_kv("deleting a secret is the KV backend's") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let name = kv_test_name("gone");
+
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": random_secret("kv-gone-") }),
+                json!({ "ferrowarden_uris": SEED_TARGET }),
+            )
+            .await;
+            env.wait_listed(&name, true).await;
+            kv.soft_delete(&name).await;
+            env.wait_listed(&name, false).await;
+
+            env.reset_mock().await;
+            let resp = env.forward_with(&name).await;
+            assert_eq!(
+                resp.status(),
+                422,
+                "a deleted secret is an unknown credential"
+            );
+            assert!(env.all_captured_requests().await.is_empty());
+            let left_out = env
+                .excluded()
+                .await
+                .into_iter()
+                .find(|e| e["name"] == name.as_str())
+                .expect("the deleted secret is among those left out");
+            assert_eq!(left_out["reason"], "deleted");
+        },
+        kv.destroy(&name),
+    )
+    .await;
+}
+
+/// A secret without a host binding is never offered, whether it was seeded
+/// without one or the binding was taken away: not listed (plain or detailed),
+/// and its placeholder is refused with nothing sent.
+#[tokio::test]
+async fn test_kv_an_unbound_secret_is_never_offered() {
+    let Some(env) = load_kv("host binding in custom_metadata is the KV backend's") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let name = kv_test_name("unbound");
+
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": random_secret("kv-unbound-") }),
+                json!({ "ferrowarden_uris": SEED_TARGET }),
+            )
+            .await;
+            env.wait_listed(&name, true).await;
+            // The binding is taken away: the next sync leaves it out.
+            kv.patch_custom_metadata(&name, json!({ "ferrowarden_uris": null }))
+                .await;
+            env.wait_listed(&name, false).await;
+
+            let detailed = env.agent_get_json("/v1/credentials?detail=true").await;
+            for unbound in [name.as_str(), "kv_no_binding"] {
+                assert!(
+                    detailed
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|d| d["name"] != unbound),
+                    "{unbound} is offered in detail"
+                );
+                assert!(!env.listed_names().await.iter().any(|n| n == unbound));
+                env.reset_mock().await;
+                let resp = env.forward_with(unbound).await;
+                assert_eq!(resp.status(), 422, "{unbound} is an unknown credential");
+                assert!(env.all_captured_requests().await.is_empty());
+            }
+            let reasons: Vec<Value> = env.excluded().await;
+            assert!(
+                reasons
+                    .iter()
+                    .any(|e| e["name"] == "kv_no_binding" && e["reason"] == "no_binding"),
+                "the seeded unbound secret is counted as no_binding"
+            );
+        },
+        kv.destroy(&name),
+    )
+    .await;
+}
+
+/// A reminder value that cannot be read is a warning of the sync that sees it:
+/// the secret is still offered, with no due date, and the `vault_sync` event
+/// counts it (`rotation_field_invalid`) with ids and no name.
+#[tokio::test]
+async fn test_kv_a_bad_reminder_value_reaches_the_sync_warning() {
+    let Some(env) = load_kv("reminder settings in custom_metadata are the KV backend's") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let started = chrono::Utc::now() - chrono::Duration::seconds(5);
+
+    // The seeded one: offered, not tracked.
+    let listing = env.agent_get_json("/v1/credentials?detail=true").await;
+    let seeded = listing
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "kv_bad_reminder")
+        .expect("the seeded secret with a bad reminder is offered");
+    for key in ["due_date", "rotation_due", "rotation_overdue"] {
+        assert!(seeded.get(key).is_none(), "{key}");
+    }
+
+    // Another one, so that the sync has a change to report.
+    let name = kv_test_name("reminder");
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": random_secret("kv-reminder-") }),
+                json!({
+                    "ferrowarden_uris": SEED_TARGET,
+                    "ferrowarden_rotate_date": "11/12/2026",
+                }),
+            )
+            .await;
+            let warned = eventually("a vault_sync that warns about the reminder", 70, || async {
+                env.events_since(started, "vault_sync")
+                    .await
+                    .into_iter()
+                    .find(|e| {
+                        e["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"]
+                            .as_u64()
+                            .is_some_and(|n| n >= 2)
+                    })
+            })
+            .await;
+            let ids = warned["ferrowarden"]["details"]["rotation_field_invalid_ids"]
+                .as_array()
+                .expect("the event lists the ids");
+            assert!(!ids.is_empty());
+            let text = warned.to_string();
+            for named in [name.as_str(), "kv_bad_reminder"] {
+                assert!(!text.contains(named), "the event names a secret");
+            }
+        },
+        kv.destroy(&name),
+    )
+    .await;
+}
+
+/// What the sync leaves out can be found by name, and only by an operator: the
+/// excluded list says the name, the reason and a keyed id, and the
+/// `vault_sync` event has the same id and no name.
+#[tokio::test]
+async fn test_kv_excluded_secrets_are_listed_by_name_with_keyed_ids() {
+    let Some(env) = load_kv("excluded secrets and their keyed ids are the KV backend's") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let started = chrono::Utc::now() - chrono::Duration::seconds(5);
+    // A new unbound secret, so that the sync reports a change.
+    let name = kv_test_name("excluded");
+
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": random_secret("kv-excl-") }),
+                json!({}),
+            )
+            .await;
+            let entry = eventually("the new secret among those left out", 70, || async {
+                env.excluded()
+                    .await
+                    .into_iter()
+                    .find(|e| e["name"] == name.as_str())
+            })
+            .await;
+            assert_eq!(entry["reason"], "no_binding");
+            let id = entry["id"].as_str().unwrap().to_string();
+            let hex_id = regex::Regex::new(r"^kv_[0-9a-f]{16}$").unwrap();
+            assert!(hex_id.is_match(&id), "an id is kv_ and 16 hex digits");
+
+            // Keyed: it is not the plain hash of the name that anyone could compute.
+            use sha2::Digest;
+            let plain: String = sha2::Sha256::digest(name.as_bytes())[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_ne!(id, format!("kv_{plain}"), "the id is not an unkeyed hash");
+
+            // The seeded cases are there too, by name, with their reasons.
+            let all = env.excluded().await;
+            for (seeded, reason) in [
+                ("kv_no_binding", "no_binding"),
+                ("kv_soft_deleted", "deleted"),
+            ] {
+                let e = all
+                    .iter()
+                    .find(|e| e["name"] == seeded)
+                    .unwrap_or_else(|| panic!("{seeded} is not among those left out"));
+                assert_eq!(e["reason"], reason);
+                assert!(hex_id.is_match(e["id"].as_str().unwrap()));
+            }
+
+            // The event has the id and none of the names.
+            let event = eventually("the vault_sync event with the id", 70, || async {
+                env.events_since(started, "vault_sync")
+                    .await
+                    .into_iter()
+                    .find(|e| {
+                        e["ferrowarden"]["details"]["excluded_ids"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(|i| i == id.as_str()))
+                    })
+            })
+            .await;
+            let details = &event["ferrowarden"]["details"];
+            assert!(details["excluded_reasons"]["no_binding"].as_u64().unwrap() >= 1);
+            let text = event.to_string();
+            for named in [name.as_str(), "kv_no_binding", "kv_soft_deleted"] {
+                assert!(!text.contains(named), "the vault_sync event names a secret");
+            }
+        },
+        kv.destroy(&name),
+    )
+    .await;
+}
+
+/// The `startup` event says which server it is: `kv_flavour` is `openbao` or
+/// `vault`, as the stack was started, and so does the admin status. The event
+/// names no address, token or path.
+#[tokio::test]
+async fn test_kv_the_startup_event_names_the_flavour() {
+    let Some(env) = load_kv("the KV flavour is the KV backend's") else {
+        return;
+    };
+    // What the stack runs: the setup's word, or what the image is.
+    let expected = env::var("FERROWARDEN_TEST_KV_FLAVOUR")
+        .ok()
+        .filter(|f| !f.is_empty())
+        .or_else(|| {
+            let image = docker(&[
+                "compose",
+                "-f",
+                "docker-compose.test.yml",
+                "ps",
+                "-q",
+                "kv-server",
+            ])
+            .filter(|id| !id.is_empty())
+            .and_then(|id| docker(&["inspect", "-f", "{{.Config.Image}}", &id]))?;
+            Some(
+                if image.contains("openbao") {
+                    "openbao"
+                } else {
+                    "vault"
+                }
+                .to_string(),
+            )
+        });
+    let Some(expected) = expected else {
+        eprintln!("SKIP: FERROWARDEN_TEST_KV_FLAVOUR is not set and docker is not available");
+        return;
+    };
+
+    let status = env.kv_status().await;
+    assert_eq!(status["vault_backend"], "kv");
+    assert_eq!(status["kv"]["flavour"], expected.as_str());
+    assert_eq!(status["kv"]["auth"], "approle");
+    let rendered = status.to_string();
+    assert!(
+        !rendered.contains("kv-server"),
+        "the status names the address"
+    );
+
+    // The startup event, from the container's own log (the audit window may
+    // hold newer events only): the newest one.
+    let Some(log) = docker(&[
+        "compose",
+        "-f",
+        "docker-compose.test.yml",
+        "logs",
+        "--no-color",
+        "ferrowarden-kv",
+    ]) else {
+        eprintln!("SKIP: docker or the compose test stack is not available to this test");
+        return;
+    };
+    let startup = log
+        .lines()
+        .filter(|l| l.contains("\"action\":\"startup\""))
+        .filter_map(|l| serde_json::from_str::<Value>(l.split_once("| ")?.1).ok())
+        .next_back()
+        .expect("the log holds a startup event");
+    let d = &startup["ferrowarden"]["details"];
+    assert_eq!(d["vault_backend"], "kv");
+    assert_eq!(d["kv_flavour"], expected.as_str());
+    assert_eq!(d["kv_auth"], "approle");
+    assert_eq!(d["kv_mount"], "secret");
+    assert_eq!(d["kv_namespace_set"], false);
+    assert_eq!(d["unlock_mode"], "approle");
+    let text = startup.to_string();
+    for forbidden in ["kv-server", "8200", "agents/", "kv_role_id", "kv_secret_id"] {
+        assert!(
+            !text.contains(forbidden),
+            "the startup event holds {forbidden}"
+        );
+    }
+}
+
+/// `docker` with its exit status and both output streams, for a command whose
+/// failure is the point. `None` when docker cannot be run.
+fn docker_status(args: &[&str]) -> Option<(i32, String)> {
+    let mut cmd = std::process::Command::new("docker");
+    cmd.args(args);
+    // The one-shot runs as the user that owns the private root token file.
+    for (var, flag) in [("HOST_UID", "-u"), ("HOST_GID", "-g")] {
+        if env::var(var).is_err() {
+            if let Some(id) = std::process::Command::new("id")
+                .arg(flag)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+            {
+                cmd.env(var, String::from_utf8_lossy(&id.stdout).trim());
+            }
+        }
+    }
+    let out = cmd.output().ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some((out.status.code().unwrap_or(-1), text))
+}
+
+/// A token that can do more than read the prefix refuses the start. The
+/// one-shot `kv-overpriv` is the instance's configuration with the ROOT token:
+/// it must exit with an error that says what is too much, and the token is not
+/// in the message. The running instance is not touched.
+#[tokio::test]
+async fn test_kv_an_over_privileged_token_refuses_startup() {
+    let Some(_env) = load_kv("the token check is the KV backend's") else {
+        return;
+    };
+    let Some((code, output)) = docker_status(&[
+        "compose",
+        "-f",
+        "docker-compose.test.yml",
+        "run",
+        "--rm",
+        "-T",
+        "--no-deps",
+        "kv-overpriv",
+    ]) else {
+        eprintln!("SKIP: docker is not available to this test");
+        return;
+    };
+    if output.contains("no configuration file provided") {
+        eprintln!("SKIP: the compose test stack is not available to this test");
+        return;
+    }
+    assert_ne!(code, 0, "the start with the root token must fail");
+    assert!(
+        output.contains("can do more than read and list"),
+        "the refusal says why (exit {code})"
+    );
+    let root_token = KvServer::load().token;
+    assert!(
+        !output.contains(&root_token),
+        "the output holds the root token"
+    );
+    // The instance that is running did not notice.
+    let env = TestEnv::load().unwrap();
+    assert_eq!(env.kv_status().await["vault_backend"], "kv");
 }

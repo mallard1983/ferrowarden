@@ -36,6 +36,8 @@ The stack runs three Ferrowarden instances against the same vault: the default o
 
 The test stack is its own Compose project, `ferrowarden-test`, with its secrets in `secrets-test/`, so it never touches a production stack or `secrets/` in the same checkout ([docs/cicd.md](docs/cicd.md#the-test-stack-its-own-project-and-secrets)). To start over: `docker compose -f docker-compose.test.yml down -v` (this deletes the test stack's volumes), delete `secrets-test/bw_client_id`, `secrets-test/bw_client_secret`, `secrets-test/test_agent_key` and `secrets-test/test_cards_agent_key`, and run the setup script again.
 
+The **KV backend** has a stack of its own (OpenBao or HashiCorp Vault in server mode, no Vaultwarden): `FERROWARDEN_TEST_KV=openbao ./scripts/dev-setup.sh` (or `vault`; the `.ps1` takes the same variable). It adds the `FERROWARDEN_TEST_KV_*` lines to `.env.test`; run the suites against it with `FERROWARDEN_TEST_BACKEND=kv` ([docs/cicd.md](docs/cicd.md#the-kv-stack-in-ci)).
+
 ## Checks — run these before opening a pull request
 
 CI runs all of them on every push and pull request.
@@ -58,6 +60,13 @@ bash scripts/ci-deploy-check.sh
 set -a; . ./.env.test; set +a                # PowerShell: .\scripts\load-env.ps1
 cargo test --test integration -- --test-threads=1
 cargo test --test mcp -- --test-threads=1
+bash scripts/check-no-secrets.sh             # the secret gate
+
+# The same suites against the KV backend (FERROWARDEN_TEST_KV=openbao|vault
+# ./scripts/dev-setup.sh first; tests about Vaultwarden skip and say so)
+FERROWARDEN_TEST_BACKEND=kv cargo test --test integration -- --nocapture --test-threads=1
+FERROWARDEN_TEST_BACKEND=kv cargo test --test mcp -- --test-threads=1
+FERROWARDEN_TEST_BACKEND=kv bash scripts/check-no-secrets.sh
 ```
 
 ## Guidelines for changes

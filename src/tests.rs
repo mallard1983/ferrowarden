@@ -256,3 +256,104 @@ async fn the_metrics_listener_without_tls_is_plain_http_and_stops_gracefully() {
         .unwrap()
         .unwrap();
 }
+
+// ── The startup event with the KV backend ────────────────────────────────────
+
+fn kv_config(extra: serde_json::Value) -> Config {
+    let mut kv = serde_json::json!({
+        "address": "https://kvuser:KVPASS@openbao.internal:8200/base",
+        "ca_file": "/run/ca/openbao.crt",
+        "mount": "kv",
+        "prefix": "agents/team-secret-prefix",
+        "namespace": "team-a",
+        "auth": "token",
+        "token_file": "/run/secrets/kv-token-file",
+    });
+    kv.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    serde_json::from_value(serde_json::json!({
+        "unlock_mode": "file",
+        "admin_key": "a".repeat(32),
+        "vault": { "backend": "kv", "kv": kv },
+    }))
+    .unwrap()
+}
+
+#[test]
+fn the_startup_event_names_the_kv_backend_and_nothing_secret_about_it() {
+    let config = kv_config(serde_json::json!({}));
+    let event = startup_event(&config, 0, 0);
+    let v = serde_json::to_value(&event).unwrap();
+    let d = &v["ferrowarden"]["details"];
+    assert_eq!(d["vault_backend"], "kv");
+    assert_eq!(d["kv_mount"], "kv");
+    assert_eq!(d["kv_auth"], "token");
+    assert_eq!(d["kv_namespace_set"], true);
+    // Until the server has said which it is.
+    assert_eq!(d["kv_flavour"], "unknown");
+    // The unlock mode is the sign-in method: there is no master password.
+    assert_eq!(d["unlock_mode"], "token");
+    // Cards and hidden passwords are not a thing here.
+    assert_eq!(d["cards_enabled"], false);
+
+    let text = serde_json::to_string(&event).unwrap();
+    for needle in [
+        "openbao.internal",
+        "KVPASS",
+        "kvuser",
+        "/base",
+        "team-a",
+        "team-secret-prefix",
+        "kv-token-file",
+        "openbao.crt",
+    ] {
+        assert!(!text.contains(needle), "the startup event holds {needle}");
+    }
+}
+
+#[test]
+fn the_kv_flavour_is_added_when_the_server_has_said_it() {
+    let config = kv_config(serde_json::json!({"auth": "approle", "namespace": ""}));
+    let base = || startup_event(&config, 0, 0);
+    for flavour in ["openbao", "vault", "unknown"] {
+        let v = serde_json::to_value(with_kv_flavour(base(), Some(flavour))).unwrap();
+        assert_eq!(v["ferrowarden"]["details"]["kv_flavour"], flavour);
+    }
+    // The native backend has no flavour to say.
+    let v = serde_json::to_value(with_kv_flavour(base(), None)).unwrap();
+    let d = &v["ferrowarden"]["details"];
+    assert_eq!(d["kv_flavour"], "unknown");
+    assert_eq!(d["kv_auth"], "approle");
+    assert_eq!(d["kv_namespace_set"], false);
+    assert_eq!(d["unlock_mode"], "approle");
+}
+
+#[test]
+fn the_native_startup_event_has_no_kv_details_and_keeps_its_unlock_mode() {
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "unlock_mode": "manual", "admin_key": "a".repeat(32)
+    }))
+    .unwrap();
+    let v = serde_json::to_value(startup_event(&config, 0, 0)).unwrap();
+    let d = v["ferrowarden"]["details"].as_object().unwrap();
+    assert_eq!(d["vault_backend"], "native");
+    assert_eq!(d["unlock_mode"], "manual");
+    assert!(d.keys().all(|k| !k.starts_with("kv_")));
+}
+
+#[test]
+fn the_ca_of_the_startup_event_is_the_one_in_use() {
+    // The KV CA is the one whose expiry is reported with the KV backend.
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.crt");
+    std::fs::write(&ca, include_str!("testdata/tls-test-ca.crt")).unwrap();
+    let config = kv_config(serde_json::json!({"ca_file": ca.to_str().unwrap()}));
+    let v = serde_json::to_value(startup_event(&config, 0, 0)).unwrap();
+    assert_eq!(v["ferrowarden"]["details"]["vault_ca_certs"], 1);
+    // `vault.ca_file` is the Vaultwarden one: ignored with KV.
+    let mut config = kv_config(serde_json::json!({"ca_file": ""}));
+    config.vault.ca_file = ca.to_str().unwrap().to_string();
+    let v = serde_json::to_value(startup_event(&config, 0, 0)).unwrap();
+    assert_eq!(v["ferrowarden"]["details"]["vault_ca_certs"], 0);
+}

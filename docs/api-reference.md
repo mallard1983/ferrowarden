@@ -184,6 +184,7 @@ Only a login with a password, no master password re-prompt and a unique name, **
 | `403` | `approval_pending` / `approval_denied` | Start only. Retry the **identical** request after your human approves / stop and tell them |
 | `409` | `rotation_in_progress` | Start only: a rotation is already pending on the item |
 | `409` | `no_rotation_pending` | Commit or abort with none pending |
+| `409` | `credential_changed` | A forward, with the KV backend: the credential's host binding or approval setting changed in the store after the request was checked. **Nothing was sent.** Ferrowarden refreshes its cache; send the request again |
 | `409` | `rotation_mismatch` | Commit or abort: the pending value is not the one `rotation_id` names (finished or replaced since). **Nothing was written**: read the credential again for its current `rotation_id` |
 | `409` | `vault_conflict` | Someone changed or deleted the item, replaced it while the approval was pending, or changed its **password** after the rotation started (commit only); or it needs a person to fix it. **Nothing was overwritten**: read the credential again and retry |
 | `409` | | The managed collection has the name and another vault item (in or out of the collection) shares it |
@@ -738,7 +739,26 @@ Current operational status.
 
 `cards_enabled` is `vault.allow_cards` (read at startup only): `false` by default, when cards are never offered and no card value is read.
 
-`vault_backend` is always `native` (`vault.backend`, [native-vault.md](native-vault.md)); the field stays so that dashboards and SIEM rules keep working.
+`vault_backend` is `native` (the default, `vault.backend`, [native-vault.md](native-vault.md)) or `kv` ([kv-backend.md](kv-backend.md)).
+
+With the KV backend the answer also has a `kv` object: `mount` (the KV version 2 mount), `auth` (`approle` or `token`), `flavour` (`openbao`, `vault` or `unknown`) and `token_ttl_secs` (seconds the token has left; `null` when the vault is locked or the token never expires). Never the token or the address:
+
+```json
+"kv": { "mount": "secret", "auth": "approle", "flavour": "openbao", "token_ttl_secs": 2874 }
+```
+
+### `GET /v1/admin/vault/excluded`
+
+What the last vault sync left out, so that an operator can find it. Admin key required. At most 20 items (as many as `excluded_ids` of the `vault_sync` event). `503` when the vault is locked.
+
+**Response `200 OK`**
+```json
+[
+  { "id": "kv_3f9a1c07d2b8e645", "reason": "no_binding", "name": "apps/proxmox" }
+]
+```
+
+`id` and `reason` are what the `vault_sync` event reports (`excluded_ids`, `excluded_reasons`). `name` is there only when the backend knows it: **always with the KV backend**, whose ids are keyed hashes of the name ([kv-backend.md](kv-backend.md#secrets-that-are-left-out)); **never with the native backend**, whose excluded items are the ones it could not read (its ids are Vaultwarden's, which you can look up there). The read is recorded as a `status_read` event with the `count`, never a name.
 
 ---
 

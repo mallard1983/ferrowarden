@@ -27,7 +27,6 @@ pub mod enc;
 pub mod hardening;
 pub mod keys;
 pub mod rotate;
-pub mod totp;
 pub mod write;
 
 use std::collections::HashMap;
@@ -44,8 +43,8 @@ use self::api::{
 use self::cipher::{KeyRing, Keys};
 use self::keys::{derive_user_key, load_rsa_key, unwrap_org_key, UnlockError};
 use super::model::{
-    Builtin, CredentialMap, ExclusionReport, Listing, ManagedProblem, ManagedState, NewLogin,
-    VaultStatus,
+    Builtin, CredentialMap, ExcludedItem, ExclusionReport, Listing, ManagedProblem, ManagedState,
+    NewLogin, VaultStatus,
 };
 use super::Vault;
 use crate::config::Config;
@@ -120,6 +119,8 @@ struct Unlocked {
     last_full_sync: Instant,
     /// Exclusions from the last rebuild, handed out once.
     pending_report: Option<ExclusionReport>,
+    /// The items the last rebuild left out, kept for `excluded_items`.
+    last_excluded: Vec<ExcludedItem>,
     /// How many items the last rebuild left out (kept, for the metrics).
     excluded_count: usize,
 }
@@ -748,6 +749,7 @@ impl Vault for NativeVault {
             last_sync: Utc::now(),
             last_full_sync: now,
             excluded_count: report.total(),
+            last_excluded: report.items.clone(),
             pending_report: (!report.is_empty()).then_some(report),
         }));
         self.set_cause("vault_locked");
@@ -839,6 +841,7 @@ impl Vault for NativeVault {
         u.last_sync = Utc::now();
         u.last_full_sync = Instant::now();
         u.excluded_count = report.total();
+        u.last_excluded = report.items.clone();
         u.pending_report = (!report.is_empty()).then_some(report);
         Ok(())
     }
@@ -902,6 +905,15 @@ impl Vault for NativeVault {
             return Err(FerroError::CredentialNotFound(label.to_string()));
         }
         cipher::field_value(&u.ring.view(), c, field, label)
+    }
+
+    async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>> {
+        match &*self.state.read().await {
+            State::Locked => Err(FerroError::VaultLocked),
+            // Ids and reasons only: an item that could not be read has no
+            // name Ferrowarden can show.
+            State::Unlocked(u) => Ok(u.last_excluded.clone()),
+        }
     }
 
     async fn managed_collection(&self) -> FerroResult<ManagedState> {

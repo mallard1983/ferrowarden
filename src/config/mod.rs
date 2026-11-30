@@ -6,7 +6,9 @@ use zeroize::Zeroizing;
 
 use crate::error::{FerroError, FerroResult};
 
+pub mod kv;
 pub mod secrets;
+pub use kv::{KvAuth, KvConfig};
 use secrets::Both;
 
 /// How the vault master password is supplied at startup.
@@ -748,15 +750,18 @@ impl EventsConfig {
 
 // ── Vault backend ─────────────────────────────────────────────────────────────
 
-/// The vault backend, chosen once at startup. `native` is the only one; the
-/// setting stays so that configs that name it keep working, and so that a
-/// config that still names the removed `bw-serve` fails loudly.
+/// The vault backend, chosen once at startup. `native` (Vaultwarden) is the
+/// default; `kv` reads a KV version 2 secrets engine of OpenBao or HashiCorp
+/// Vault. A config that still names the removed `bw-serve` fails loudly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VaultBackend {
     /// The Bitwarden client protocol implemented in Rust directly against
     /// Vaultwarden: no `bw`, no Node. Needs `vault.url` and an API key.
     #[default]
     Native,
+    /// The KV v2 secrets engine of OpenBao or HashiCorp Vault, over its HTTP
+    /// API (docs/kv-backend.md). Needs `[vault.kv]`.
+    Kv,
 }
 
 /// Startup error for `vault.backend = "bw-serve"` (deprecated in 0.2.0,
@@ -768,9 +773,10 @@ impl<'de> Deserialize<'de> for VaultBackend {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
             "native" => Ok(VaultBackend::Native),
+            "kv" => Ok(VaultBackend::Kv),
             "bw-serve" => Err(serde::de::Error::custom(BW_SERVE_REMOVED)),
             other => Err(serde::de::Error::custom(format!(
-                "unknown vault.backend {other:?}: the only value is \"native\""
+                "unknown vault.backend {other:?}: the values are \"native\" and \"kv\""
             ))),
         }
     }
@@ -780,6 +786,7 @@ impl VaultBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             VaultBackend::Native => "native",
+            VaultBackend::Kv => "kv",
         }
     }
 }
@@ -829,8 +836,9 @@ impl VaultCredentials {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct VaultConfig {
-    /// `native`, the only backend (`bw-serve` was removed in 0.3.0 and is a
-    /// startup error).
+    /// `native` (Vaultwarden, the default) or `kv` (OpenBao or HashiCorp
+    /// Vault, `[vault.kv]`). `bw-serve` was removed in 0.3.0 and is a startup
+    /// error.
     pub backend: VaultBackend,
     /// Vaultwarden base URL: how Ferrowarden reaches the server. Used by the
     /// native backend and, with the admin UI, to verify the master password at
@@ -859,6 +867,9 @@ pub struct VaultConfig {
     /// The one collection Ferrowarden may create items in
     /// (`[vault.managed]`, docs/managed-credentials.md).
     pub managed: ManagedConfig,
+    /// The KV backend (`[vault.kv]`, docs/kv-backend.md). Used only with
+    /// `backend = "kv"`.
+    pub kv: KvConfig,
     /// The native backend's API key (`FERROWARDEN_VAULT_CLIENT_ID[_FILE]`,
     /// `FERROWARDEN_VAULT_CLIENT_SECRET[_FILE]`).
     #[serde(skip)]
@@ -876,6 +887,7 @@ impl Default for VaultConfig {
             allow_hidden_passwords: false,
             allow_cards: false,
             managed: ManagedConfig::default(),
+            kv: KvConfig::default(),
             credentials: VaultCredentials::default(),
         }
     }
@@ -991,8 +1003,26 @@ impl VaultConfig {
         notes
     }
 
-    /// The native settings are required. Returns warnings for settings that
-    /// are set but ignored.
+    /// The address of the store Ferrowarden reads: Vaultwarden's `vault.url`,
+    /// or `vault.kv.address`. Agents may never be forwarded to it.
+    pub fn protected_url(&self) -> &str {
+        match self.backend {
+            VaultBackend::Native => &self.url,
+            VaultBackend::Kv => self.kv.address(),
+        }
+    }
+
+    /// The CA file the store's certificate is checked against: `vault.ca_file`
+    /// or `vault.kv.ca_file`.
+    pub fn ca_file_in_use(&self) -> &str {
+        match self.backend {
+            VaultBackend::Native => &self.ca_file,
+            VaultBackend::Kv => &self.kv.ca_file,
+        }
+    }
+
+    /// The chosen backend's settings are required. Returns warnings for
+    /// settings that are set but ignored.
     pub(crate) fn validate(&self, bw_serve_url_set: bool) -> FerroResult<Vec<String>> {
         let mut warnings = Vec::new();
         self.managed.validate()?;
@@ -1002,19 +1032,46 @@ impl VaultConfig {
                 if self.credentials.client_id.is_none() || self.credentials.client_secret.is_none()
                 {
                     return Err(FerroError::Config(format!(
-                        "the native vault backend requires the Vaultwarden API key: set \
-                         {ENV_VAULT_CLIENT_ID} (or {ENV_VAULT_CLIENT_ID}_FILE) and \
-                         {ENV_VAULT_CLIENT_SECRET} (or {ENV_VAULT_CLIENT_SECRET}_FILE), and \
-                         vault.url (FERROWARDEN_VAULT__URL) if Vaultwarden is not at \
-                         {DEFAULT_VAULT_URL}. See docs/native-vault.md"
+                        "the native vault backend requires the Vaultwarden API key: set                          {ENV_VAULT_CLIENT_ID} (or {ENV_VAULT_CLIENT_ID}_FILE) and                          {ENV_VAULT_CLIENT_SECRET} (or {ENV_VAULT_CLIENT_SECRET}_FILE), and                          vault.url (FERROWARDEN_VAULT__URL) if Vaultwarden is not at                          {DEFAULT_VAULT_URL}. See docs/native-vault.md"
                     )));
+                }
+            }
+            VaultBackend::Kv => {
+                // Cards and the hidden-password rule are Vaultwarden's. They
+                // are errors, not ignored settings: a switch that does
+                // nothing would still be reported (the startup event, the
+                // status, the card warnings) as if it did, and an operator
+                // who moved from Vaultwarden would believe cards work.
+                if self.allow_cards {
+                    return Err(FerroError::Config(
+                        "vault.allow_cards cannot be used with vault.backend = \"kv\": KV has no                          card items. Remove the setting (FERROWARDEN_VAULT__ALLOW_CARDS)"
+                            .to_string(),
+                    ));
+                }
+                if self.allow_hidden_passwords {
+                    return Err(FerroError::Config(
+                        "vault.allow_hidden_passwords cannot be used with vault.backend = \"kv\": it                          belongs to Vaultwarden collections. Remove the setting                          (FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS)"
+                            .to_string(),
+                    ));
+                }
+                warnings.extend(self.kv.validate()?);
+                if self.managed.setting().is_some() {
+                    warnings.push(
+                        "vault.managed.collection is ignored with vault.backend = \"kv\" (it names                          a Vaultwarden collection)"
+                            .to_string(),
+                    );
+                }
+                if self.url != DEFAULT_VAULT_URL || !self.ca_file.is_empty() {
+                    warnings.push(
+                        "vault.url and vault.ca_file are ignored with vault.backend = \"kv\"                          (use vault.kv.address and vault.kv.ca_file)"
+                            .to_string(),
+                    );
                 }
             }
         }
         if bw_serve_url_set {
             warnings.push(
-                "bw_serve_url (FERROWARDEN_BW_SERVE_URL) is ignored: the bw-serve backend was \
-                 removed in 0.3.0; delete the setting"
+                "bw_serve_url (FERROWARDEN_BW_SERVE_URL) is ignored: the bw-serve backend was                  removed in 0.3.0; delete the setting"
                     .to_string(),
             );
         }
@@ -1402,6 +1459,23 @@ impl Config {
             .build()
             .map_err(|e| FerroError::Config(e.to_string()))?;
 
+        // The KV backend signs in with its own files, so `unlock_mode` (the
+        // master password's source) is not required with it: it is `file`
+        // unless the operator says otherwise, and `manual` is refused by
+        // `validate`.
+        let settings = if matches!(settings.get_string("vault.backend").as_deref(), Ok("kv"))
+            && settings.get_string("unlock_mode").is_err()
+        {
+            config::Config::builder()
+                .add_source(settings)
+                .set_default("unlock_mode", "file")
+                .map_err(|e| FerroError::Config(e.to_string()))?
+                .build()
+                .map_err(|e| FerroError::Config(e.to_string()))?
+        } else {
+            settings
+        };
+
         // Before the defaults fill in: was vault.url given at all?
         let vault_url_set = settings.get_string("vault.url").is_ok();
         let mut cfg: Config = settings
@@ -1453,7 +1527,19 @@ impl Config {
         for note in &notes {
             tracing::warn!("{note}");
         }
-        cfg.vault.credentials = VaultCredentials::load(get, &read)?;
+        if cfg.vault.backend == VaultBackend::Kv {
+            // The Vaultwarden API key is not used here: its files are not
+            // read (an unreadable one must not stop a KV start), and an
+            // operator who left the variables behind is told they are ignored.
+            let set = |name: &str| get(name).is_some() || get(&format!("{name}_FILE")).is_some();
+            if set(ENV_VAULT_CLIENT_ID) || set(ENV_VAULT_CLIENT_SECRET) {
+                tracing::warn!(
+                    "The Vaultwarden API key ({ENV_VAULT_CLIENT_ID}, {ENV_VAULT_CLIENT_SECRET} and their _FILE variants) is ignored with vault.backend = \"kv\""
+                );
+            }
+        } else {
+            cfg.vault.credentials = VaultCredentials::load(get, &read)?;
+        }
 
         cfg.validate()?;
 
@@ -1502,7 +1588,19 @@ impl Config {
     }
 
     fn validate(&self) -> FerroResult<()> {
-        if self.unlock_mode == UnlockMode::File && self.unlock_file.is_none() {
+        if self.vault.backend == VaultBackend::Kv {
+            if self.unlock_mode == UnlockMode::Manual {
+                return Err(FerroError::Config(
+                    "unlock_mode = manual cannot be used with vault.backend = \"kv\": there is no                      master password to POST. Ferrowarden signs in with the AppRole or token files                      of vault.kv. Remove unlock_mode, or set it to file"
+                        .to_string(),
+                ));
+            }
+            if self.unlock_file.is_some() {
+                tracing::warn!(
+                    "unlock_file is ignored with vault.backend = \"kv\": there is no master password"
+                );
+            }
+        } else if self.unlock_mode == UnlockMode::File && self.unlock_file.is_none() {
             return Err(FerroError::Config(
                 "unlock_mode = file requires unlock_file to be set".to_string(),
             ));

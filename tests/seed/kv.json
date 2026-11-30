@@ -1,0 +1,44 @@
+[
+  {
+    "name": "kv_no_binding",
+    "data": {
+      "password": "kv-nobind-pass-7a8b9c"
+    },
+    "custom_metadata": {},
+    "comment": "No ferrowarden_uris: the secret is never offered (excluded as no_binding)"
+  },
+  {
+    "name": "kv_soft_deleted",
+    "data": {
+      "password": "kv-deleted-pass-1d2e3f"
+    },
+    "custom_metadata": {
+      "ferrowarden_uris": "http://mock-api:7777"
+    },
+    "deleted": true,
+    "comment": "Its current version is soft-deleted: not offered (excluded as deleted)"
+  },
+  {
+    "name": "kv_bad_reminder",
+    "data": {
+      "password": "kv-badrem-pass-4a5b6c"
+    },
+    "custom_metadata": {
+      "ferrowarden_uris": "http://mock-api:7777",
+      "ferrowarden_rotate_days": "soon"
+    },
+    "comment": "An unreadable reminder value: offered, not tracked, and the sync warns (rotation_field_invalid)"
+  },
+  {
+    "name": "kv_folder/nested_secret",
+    "data": {
+      "password": "kv-nested-pass-8d9e0f",
+      "username": "kv-nested-user",
+      "api_token": "kv-nested-token-2b3c4d"
+    },
+    "custom_metadata": {
+      "ferrowarden_uris": "http://mock-api:7777"
+    },
+    "comment": "A name with a folder: the credential name is the path below the prefix"
+  }
+]

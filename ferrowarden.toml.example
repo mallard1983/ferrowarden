@@ -24,44 +24,7 @@
 bind_addr = "0.0.0.0:3000"
 
 
-# ── Vault ────────────────────────────────────────────────────────────────────
-
-# The vault backend is "native", the only one: Ferrowarden speaks the Bitwarden
-# protocol to Vaultwarden itself (no bw CLI, no Node): it keeps the vault as
-# ciphertext and decrypts one value per request. It needs [vault] url and the
-# Vaultwarden API key (FERROWARDEN_VAULT_CLIENT_ID_FILE /
-# FERROWARDEN_VAULT_CLIENT_SECRET_FILE). See docs/native-vault.md and the
-# trade-off in docs/security.md.
-# backend = "bw-serve" was removed in 0.3.0 and stops the start with an error
-# that points to docs/native-vault.md#upgrading-from-bw-serve. A leftover
-# bw_serve_url is ignored, with a warning: delete it.
-# [vault]
-# backend = "native"                      # FERROWARDEN_VAULT__BACKEND (the only value, and the default)
-# url = "https://vaultwarden"             # FERROWARDEN_VAULT__URL; https:// (http only for localhost)
-# ca_file = "/ca-public/ca.crt"           # FERROWARDEN_VAULT__CA_FILE; extra CA (PEM), never the CA key
-#                                         # (replaces ui.vaultwarden_url / ui.vaultwarden_ca_file)
-# allow_hidden_passwords = false          # FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS
-# allow_cards = false                     # FERROWARDEN_VAULT__ALLOW_CARDS: off by default; read at startup only.
-#                                         # On, agents can use bound payment cards, each use with a human's
-#                                         # approval of that exact request (docs/approvals.md)
-#   An organisation collection can be shared with this account as "Hide
-#   passwords" (the server marks its items viewPassword = false). By default
-#   such items are left out (reason hidden_password in the vault_sync event);
-#   true makes them usable by agents (a startup warning and the startup event
-#   say so). See docs/native-vault.md.
-#
-# [vault.managed]
-# collection = "Ferrowarden managed"      # FERROWARDEN_VAULT__MANAGED__COLLECTION
-#   The one organisation collection Ferrowarden may CREATE credentials in, by
-#   id (a UUID) or by name (a name that matches more than one collection is
-#   refused: use the id). Unset (the default): creating is off, and Ferrowarden
-#   only reads the vault. When it is set, the account needs "Can edit" on the
-#   collection and must not have "Hide passwords"; with unlock_mode = "file"
-#   Ferrowarden does not start if it is not usable. An agent key also needs a
-#   `create` pattern, and a human approves every create. See
-#   docs/managed-credentials.md.
-# The API key comes only from the environment or secret files, never from this
-# file.
+# ── Unlocking the vault ─────────────────────────────────────────────────────
 
 # How the vault master password is supplied at startup.
 # "file"   — ferrowarden reads the password from unlock_file once at boot,
@@ -143,6 +106,121 @@ max_response_bytes = 10485760
 # admin_rate_limit_per_minute = 30
 # admin_rate_limit_burst = 5
 
+
+# ── API path prefix ─────────────────────────────────────────────────────────
+
+# Serve every API route except /health under this prefix, e.g. "/k7f3q9"
+# moves /v1/forward to /k7f3q9/v1/forward and makes /v1/... return 404.
+# Path segments of letters, digits, '-' and '_'. Obscurity, not
+# authentication — useful for reverse-proxy bypass rules and scanner noise.
+# api_prefix = "/k7f3q9"
+
+
+# ── TLS ──────────────────────────────────────────────────────────────────────
+#
+# TLS is ENABLED by default. You must supply a certificate and key before
+# starting ferrowarden, or it will refuse to start.
+#
+# See certs/README.md for instructions on generating certificates.
+
+# Whether to enable TLS. Default: true.
+#
+# Set to false ONLY when both conditions are met:
+#   1. ferrowarden and the agent run on the same host (no network hop).
+#   2. You fully accept that credential values will be transmitted as
+#      plaintext and are comfortable with the risk.
+#
+# When false, ferrowarden will log a prominent multi-line warning at startup.
+# This is intentional — plaintext HTTP is a security downgrade that should
+# never happen silently.
+tls_enabled = true
+
+# Path to the TLS certificate (PEM format). Required when tls_enabled = true.
+# Docker Compose: mount certs/ as a bind volume and set to /run/certs/server.crt
+# Bare host:      path to the cert file, e.g. /etc/ferrowarden/certs/server.crt
+tls_cert_file = "/run/certs/server.crt"
+
+# Path to the TLS private key (PEM format). Required when tls_enabled = true.
+# The key must correspond to the certificate above.
+# File permissions: chmod 400, owned by the ferrowarden process user.
+# Docker Compose: /run/certs/server.key
+tls_key_file = "/run/certs/server.key"
+
+
+# ── Tables ──────────────────────────────────────────────────────────────────
+#
+# Every table below is optional and commented out. They come last on purpose:
+# in TOML, every key after a [table] header belongs to that table, so a table
+# that is uncommented above a root setting would swallow it. Uncomment a table
+# here, and nothing above is affected. Keep any root setting you add above this
+# line.
+
+# ── Vault ────────────────────────────────────────────────────────────────────
+
+# The vault backend is "native" (the default): Ferrowarden speaks the Bitwarden
+# protocol to Vaultwarden itself (no bw CLI, no Node): it keeps the vault as
+# ciphertext and decrypts one value per request. It needs [vault] url and the
+# Vaultwarden API key (FERROWARDEN_VAULT_CLIENT_ID_FILE /
+# FERROWARDEN_VAULT_CLIENT_SECRET_FILE). See docs/native-vault.md and the
+# trade-off in docs/security.md. The other backend, "kv", reads OpenBao or
+# HashiCorp Vault: see [vault.kv] below.
+# backend = "bw-serve" was removed in 0.3.0 and stops the start with an error
+# that points to docs/native-vault.md#upgrading-from-bw-serve. A leftover
+# bw_serve_url is ignored, with a warning: delete it.
+# [vault]
+# backend = "native"                      # FERROWARDEN_VAULT__BACKEND: "native" (the default) or "kv"
+# url = "https://vaultwarden"             # FERROWARDEN_VAULT__URL; https:// (http only for localhost)
+# ca_file = "/ca-public/ca.crt"           # FERROWARDEN_VAULT__CA_FILE; extra CA (PEM), never the CA key
+#                                         # (replaces ui.vaultwarden_url / ui.vaultwarden_ca_file)
+# allow_hidden_passwords = false          # FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS
+# allow_cards = false                     # FERROWARDEN_VAULT__ALLOW_CARDS: off by default; read at startup only.
+#                                         # On, agents can use bound payment cards, each use with a human's
+#                                         # approval of that exact request (docs/approvals.md)
+#   An organisation collection can be shared with this account as "Hide
+#   passwords" (the server marks its items viewPassword = false). By default
+#   such items are left out (reason hidden_password in the vault_sync event);
+#   true makes them usable by agents (a startup warning and the startup event
+#   say so). See docs/native-vault.md.
+#
+# ── The KV backend: OpenBao or HashiCorp Vault (docs/kv-backend.md) ───────────
+#
+# backend = "kv" reads the KV version 2 secrets engine instead of Vaultwarden
+# (read-only in this release; the default stays "native"). There is no master
+# password: unlock_mode is optional (file) and "manual" is an error;
+# allow_cards and allow_hidden_passwords are errors; vault.url and the
+# Vaultwarden API key are ignored. Every secret is read from a file. Set
+# backend = "kv" in [vault] above, and:
+#
+# [vault.kv]
+# address   = "https://openbao.internal:8200"   # https:// only; FERROWARDEN_VAULT__KV__ADDRESS
+# ca_file   = "/ca/openbao-ca.crt"              # the only CA trusted for the store
+# mount     = "secret"                          # the KV version 2 mount
+# prefix    = "agents/"                         # only secrets under it are visible
+# namespace = ""                                # optional X-Vault-Namespace
+# auth      = "approle"                         # "approle" (recommended) or "token"
+# role_id_file   = "/run/secrets/kv_role_id"
+# secret_id_file = "/run/secrets/kv_secret_id"
+# token_file     = "/run/secrets/kv_token"      # auth = "token"
+# managed_prefix = "agents/managed/"            # part 3 (create and rotate): checked, no effect yet
+# allow_extra_privilege = false                 # true: start although the token can do more than read and list
+#   A secret is offered only with a `ferrowarden_uris` key in its
+#   custom_metadata (space-separated URIs). Its data keys are the values:
+#   password (or the only key), username, totp, notes, and any other key as a
+#   field. Settings: ferrowarden_approval, ferrowarden_rotate_days,
+#   ferrowarden_rotate_date. See docs/kv-backend.md.
+
+# [vault.managed]
+# collection = "Ferrowarden managed"      # FERROWARDEN_VAULT__MANAGED__COLLECTION
+#   The one organisation collection Ferrowarden may CREATE credentials in, by
+#   id (a UUID) or by name (a name that matches more than one collection is
+#   refused: use the id). Unset (the default): creating is off, and Ferrowarden
+#   only reads the vault. When it is set, the account needs "Can edit" on the
+#   collection and must not have "Hide passwords"; with unlock_mode = "file"
+#   Ferrowarden does not start if it is not usable. An agent key also needs a
+#   `create` pattern, and a human approves every create. See
+#   docs/managed-credentials.md.
+# The API key comes only from the environment or secret files, never from this
+# file.
 
 # ── Security events ─────────────────────────────────────────────────────────
 #
@@ -282,46 +360,6 @@ max_response_bytes = 10485760
 # session_idle_minutes = 15
 # session_max_hours = 8
 # public_url = "https://ferrowarden-admin.example.com"   # the address you reach the UI at: approval prompts link to <public_url>/approvals/<id>
-
-
-# ── API path prefix ─────────────────────────────────────────────────────────
-
-# Serve every API route except /health under this prefix, e.g. "/k7f3q9"
-# moves /v1/forward to /k7f3q9/v1/forward and makes /v1/... return 404.
-# Path segments of letters, digits, '-' and '_'. Obscurity, not
-# authentication — useful for reverse-proxy bypass rules and scanner noise.
-# api_prefix = "/k7f3q9"
-
-
-# ── TLS ──────────────────────────────────────────────────────────────────────
-#
-# TLS is ENABLED by default. You must supply a certificate and key before
-# starting ferrowarden, or it will refuse to start.
-#
-# See certs/README.md for instructions on generating certificates.
-
-# Whether to enable TLS. Default: true.
-#
-# Set to false ONLY when both conditions are met:
-#   1. ferrowarden and the agent run on the same host (no network hop).
-#   2. You fully accept that credential values will be transmitted as
-#      plaintext and are comfortable with the risk.
-#
-# When false, ferrowarden will log a prominent multi-line warning at startup.
-# This is intentional — plaintext HTTP is a security downgrade that should
-# never happen silently.
-tls_enabled = true
-
-# Path to the TLS certificate (PEM format). Required when tls_enabled = true.
-# Docker Compose: mount certs/ as a bind volume and set to /run/certs/server.crt
-# Bare host:      path to the cert file, e.g. /etc/ferrowarden/certs/server.crt
-tls_cert_file = "/run/certs/server.crt"
-
-# Path to the TLS private key (PEM format). Required when tls_enabled = true.
-# The key must correspond to the certificate above.
-# File permissions: chmod 400, owned by the ferrowarden process user.
-# Docker Compose: /run/certs/server.key
-tls_key_file = "/run/certs/server.key"
 
 
 # ── Logging ──────────────────────────────────────────────────────────────────

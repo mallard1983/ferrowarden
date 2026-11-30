@@ -4,7 +4,8 @@
 //! the account's key changes. The refresher periodically syncs, reloads the
 //! credential cache and keeps ferrowarden's lock state honest. In file unlock
 //! mode it also re-unlocks the vault after it was locked by re-reading the
-//! password file.
+//! password file. With the KV backend "unlock" is signing in with its own
+//! credential files, and "re-unlock" is signing in again.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -209,9 +210,12 @@ fn emit_sync_failed(state: &AppState, stage: &'static str) {
 
 /// Unlock the vault using the configured password file (file mode only),
 /// then refresh the cache and mark the state unlocked. Emits `vault_unlock`
-/// with the given `mode` (`"file"` at startup, `"reunlock"` afterwards).
+/// with the given `mode` (`"file"` at startup, `"reunlock"` afterwards). A
+/// backend that signs in with its own credentials (KV) reports the method
+/// instead (`approle` or `token`), at startup and afterwards alike.
 pub async fn unlock_from_file(state: &AppState, mode: &'static str) -> FerroResult<()> {
     let result = unlock_from_file_inner(state).await;
+    let mode = state.vault.self_unlock_mode().unwrap_or(mode);
     let event = SecurityEvent::new(Action::VaultUnlock).detail("mode", mode);
     state.events.emit(match &result {
         Ok(()) => event,
@@ -221,6 +225,27 @@ pub async fn unlock_from_file(state: &AppState, mode: &'static str) -> FerroResu
 }
 
 async fn unlock_from_file_inner(state: &AppState) -> FerroResult<()> {
+    if state.vault.self_unlock_mode().is_some() {
+        state.vault.self_unlock().await?;
+        // A first sync that did not work is not an unlock: with no listing
+        // the vault would be "unlocked" and empty, and no success event
+        // would be true. Lock the backend again (its token is dropped) and
+        // fail, so that the next attempt (the refresher, or the next
+        // request) signs in and tries again.
+        match refresh_synced(state).await {
+            Ok(true) => {}
+            Ok(false) => {
+                state.set_locked("vault_locked").await;
+                return Err(FerroError::VaultUnavailable);
+            }
+            Err(e) => {
+                state.set_locked("vault_locked").await;
+                return Err(e);
+            }
+        }
+        state.set_unlocked().await;
+        return Ok(());
+    }
     let path = state
         .config
         .unlock_file

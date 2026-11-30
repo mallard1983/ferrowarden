@@ -412,6 +412,17 @@ pub struct ExclusionReport {
     pub counts: std::collections::BTreeMap<&'static str, usize>,
     /// Up to [`ExclusionReport::MAX_IDS`] ids of excluded items.
     pub ids: Vec<String>,
+    /// The same items with their reason, and their name where the backend
+    /// knows it. Only for `GET /v1/admin/vault/excluded`: never in an event.
+    pub items: Vec<ExcludedItem>,
+}
+
+/// One item a sync left out: its id, why, and (KV only) its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcludedItem {
+    pub id: String,
+    pub reason: &'static str,
+    pub name: Option<String>,
 }
 
 impl ExclusionReport {
@@ -426,9 +437,24 @@ impl ExclusionReport {
     }
 
     pub fn add(&mut self, reason: &'static str, id: &str) {
+        self.add_item(reason, id, None);
+    }
+
+    /// [`add`](Self::add) with the item's name, for a backend whose ids are
+    /// not something an operator can look up (KV).
+    pub fn add_named(&mut self, reason: &'static str, id: &str, name: &str) {
+        self.add_item(reason, id, Some(name.to_string()));
+    }
+
+    fn add_item(&mut self, reason: &'static str, id: &str, name: Option<String>) {
         *self.counts.entry(reason).or_default() += 1;
         if self.ids.len() < Self::MAX_IDS {
             self.ids.push(id.to_string());
+            self.items.push(ExcludedItem {
+                id: id.to_string(),
+                reason,
+                name,
+            });
         }
     }
 }

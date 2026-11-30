@@ -413,3 +413,28 @@ async fn a_failed_lookup_keeps_the_addresses_a_protected_name_last_had() {
         .await
         .is_ok());
 }
+
+#[tokio::test]
+async fn the_kv_store_is_never_a_target_and_vaultwardens_default_name_is_not_in_the_way() {
+    // With the KV backend the protected endpoint is `vault.kv.address`, not
+    // `vault.url` (whose default, `vaultwarden`, resolves nowhere and would
+    // pause all forwarding).
+    let mut c = cfg("127.0.0.0/8", true);
+    c.vault.url = crate::config::DEFAULT_VAULT_URL.to_string();
+    c.vault.backend = crate::config::VaultBackend::Kv;
+    c.vault.kv.address = "https://127.0.0.1:8200".to_string();
+    let p = TargetPolicy::from_config(&c);
+    let store = Url::parse("https://127.0.0.1:8200/v1/secret/data/agents/x").unwrap();
+    assert!(matches!(
+        p.check_url(&store).await,
+        Err(FerroError::TargetBlocked(m)) if m.contains("vault backend")
+    ));
+    // Another port of the same host is another service.
+    let other = Url::parse("http://127.0.0.1:9000/").unwrap();
+    assert!(p.check_url(&other).await.is_ok());
+    // By name, too.
+    c.vault.kv.address = "https://openbao.internal:8200".to_string();
+    let p = TargetPolicy::from_config(&c);
+    assert_eq!(p.vault_host.as_deref(), Some("openbao.internal"));
+    assert_eq!(p.vault_port, Some(8200));
+}

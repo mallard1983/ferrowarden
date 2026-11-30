@@ -1,7 +1,7 @@
 # The image of the test stack's one-shot setup and seed containers
-# (docker-compose.test.yml: vault-setup and vault-seeder). It is only a Node.js
-# runtime for the scripts below, which use Node's built-in crypto and HTTP
-# client and nothing else: no npm packages and no Bitwarden CLI. Nothing in
+# (docker-compose.test.yml: vault-setup, vault-seeder and kv-seed-prep). It is
+# only a Node.js runtime for the scripts below, which use Node's built-in crypto
+# and HTTP client and nothing else: no npm packages and no Bitwarden CLI. Nothing in
 # the default deployment runs Node; the internal CA is made by
 # `ferrowarden internal-certs`.
 FROM node:26-slim
@@ -48,6 +48,12 @@ COPY bw-seed-hidden.js /usr/local/share/ferrowarden/bw-seed-hidden.js
 # test expects, never printing one (docs/native-vault.md). In its editor mode
 # it also edits an item's notes as a person would, for the conflict test.
 COPY bw-read-item.js /usr/local/share/ferrowarden/bw-read-item.js
+
+# kv-seed-prep.js: turns the seed files and the KV documentation's policy into
+# plain files for the KV test stack's setup (docker-compose.test.yml,
+# kv-seed-prep; docs/kv-backend.md). It has no network and no environment; the
+# server itself is set up by docker/kv-setup.sh, in the server's own image.
+COPY kv-seed-prep.js /usr/local/share/ferrowarden/kv-seed-prep.js
 
 # node:*-slim images ship with a non-root "node" user (UID 1000).
 USER node

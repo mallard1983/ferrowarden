@@ -1,10 +1,11 @@
 //! The vault Ferrowarden reads credentials from.
 //!
-//! The [`Vault`] trait is what the rest of Ferrowarden sees. Its one
-//! production implementation is [`native::NativeVault`]: the Bitwarden client
-//! protocol and cryptography implemented in Rust directly against Vaultwarden
-//! (docs/native-vault.md). The trait stays so that another backend can be
-//! added later without touching its callers.
+//! The [`Vault`] trait is what the rest of Ferrowarden sees. It has two
+//! production implementations, chosen by `vault.backend`:
+//! [`native::NativeVault`], the Bitwarden client protocol and cryptography
+//! implemented in Rust directly against Vaultwarden (docs/native-vault.md),
+//! and [`kv::KvVault`], the KV version 2 engine of OpenBao and HashiCorp
+//! Vault over their HTTP API (docs/kv-backend.md).
 //!
 //! Everything else (the proxy, the refresher, the unlock endpoint, the admin
 //! UI, events) talks to [`ActiveVault`]. The surface: lock and unlock, sync
@@ -13,24 +14,28 @@
 
 #[cfg(test)]
 pub mod fake;
+pub mod kv;
 pub mod model;
 pub mod native;
 pub mod refresh;
 pub mod rotation;
+pub mod totp;
 pub mod unlock;
 
 use zeroize::Zeroizing;
 
 use crate::config::{Config, VaultBackend};
-use crate::error::FerroResult;
+use crate::error::{FerroError, FerroResult};
 
-pub use model::{Builtin, CredentialMap, Listing, ManagedState, NewLogin, VaultStatus};
+pub use model::{
+    Builtin, CredentialMap, ExcludedItem, Listing, ManagedState, NewLogin, VaultStatus,
+};
 pub use unlock::read_password_file;
 
 /// What a vault backend offers the rest of Ferrowarden.
 #[allow(async_fn_in_trait)] // only used inside this binary, through `ActiveVault`
 pub trait Vault: Send + Sync {
-    /// `native`, as reported in events and on the status page.
+    /// `native` or `kv`, as reported in events and on the status page.
     fn name(&self) -> &'static str;
 
     /// The `cause` of the `vault_lock` event when this backend reports the
@@ -41,7 +46,44 @@ pub trait Vault: Send + Sync {
     async fn status(&self) -> FerroResult<VaultStatus>;
 
     /// Unlock with the master password. The password is consumed and wiped.
+    /// A backend that has none (KV) refuses.
     async fn unlock(&self, password: Zeroizing<String>) -> FerroResult<()>;
+
+    /// How this backend unlocks by itself, without a password file: the mode
+    /// reported in the `vault_unlock` event (`approle` or `token` for KV).
+    /// `None`: it needs the master password (the native backend).
+    fn self_unlock_mode(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Sign in with the credentials the backend was configured with, and run
+    /// its startup checks. Only for a backend with a
+    /// [`self_unlock_mode`](Self::self_unlock_mode); it is also what
+    /// "log in again" means after the vault locked.
+    async fn self_unlock(&self) -> FerroResult<()> {
+        Err(FerroError::UnlockFailed(
+            "this backend unlocks with the master password".to_string(),
+        ))
+    }
+
+    /// What the last sync left out, with the reason and, where the backend
+    /// knows it, the name (at most [`model::ExclusionReport::MAX_IDS`]).
+    /// `Err(VaultLocked)` when the vault is locked.
+    async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>> {
+        Ok(Vec::new())
+    }
+
+    /// Which server a KV backend talks to: `openbao`, `vault` or `unknown`.
+    /// `None` for a backend that has no such thing. Needs no token.
+    async fn server_flavour(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// What the admin status adds about the backend (the KV mount, the
+    /// token's time left). Never a secret. `None`: nothing to add.
+    async fn backend_status(&self) -> Option<serde_json::Value> {
+        None
+    }
 
     /// Drop everything the backend holds that could decrypt the vault.
     async fn lock(&self);
@@ -115,6 +157,7 @@ pub trait Vault: Send + Sync {
 /// The backend chosen at startup by `vault.backend`.
 pub enum ActiveVault {
     Native(Box<native::NativeVault>),
+    Kv(Box<kv::KvVault>),
     /// An in-memory stand-in for tests that need an `AppState` without a
     /// Vaultwarden. Compiled only into the test build; no configuration value
     /// selects it, and [`ActiveVault::from_config`] never builds it.
@@ -130,6 +173,7 @@ impl ActiveVault {
             VaultBackend::Native => {
                 ActiveVault::Native(Box::new(native::NativeVault::new(config)?))
             }
+            VaultBackend::Kv => ActiveVault::Kv(Box::new(kv::KvVault::new(config)?)),
         })
     }
 }
@@ -139,6 +183,10 @@ macro_rules! delegate {
         match $self {
             ActiveVault::Native(boxed) => {
                 let $v: &native::NativeVault = boxed;
+                $call
+            }
+            ActiveVault::Kv(boxed) => {
+                let $v: &kv::KvVault = boxed;
                 $call
             }
             #[cfg(test)]
@@ -165,6 +213,26 @@ impl Vault for ActiveVault {
 
     async fn unlock(&self, password: Zeroizing<String>) -> FerroResult<()> {
         delegate!(self, v => Vault::unlock(v, password).await)
+    }
+
+    fn self_unlock_mode(&self) -> Option<&'static str> {
+        delegate!(self, v => Vault::self_unlock_mode(v))
+    }
+
+    async fn self_unlock(&self) -> FerroResult<()> {
+        delegate!(self, v => Vault::self_unlock(v).await)
+    }
+
+    async fn server_flavour(&self) -> Option<&'static str> {
+        delegate!(self, v => Vault::server_flavour(v).await)
+    }
+
+    async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>> {
+        delegate!(self, v => Vault::excluded_items(v).await)
+    }
+
+    async fn backend_status(&self) -> Option<serde_json::Value> {
+        delegate!(self, v => Vault::backend_status(v).await)
     }
 
     async fn lock(&self) {
