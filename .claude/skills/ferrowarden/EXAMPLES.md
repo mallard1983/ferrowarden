@@ -176,8 +176,8 @@ Send the login as a JSON object, not a form string. Ferrowarden puts a credentia
     "method": "POST",
     "url": "https://pve.lan:8006/api2/json/access/ticket",
     "body": {
-      "username": "{{vault:proxmox:username}}",
-      "password": "{{vault:proxmox}}"
+      "username": "{{vault:proxmox_write:username}}",
+      "password": "{{vault:proxmox_write}}"
     }
   },
   "capture": [

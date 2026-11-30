@@ -7198,6 +7198,10 @@ static APPROVER_POOLS: std::sync::Mutex<Option<std::collections::HashMap<String,
 
 const TOTP_STEP: u64 = 30;
 
+/// Approval id to the approver name its latest approve call carried.
+static APPROVED_BY: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7244,21 +7248,14 @@ fn load_approver_pool(var: &str) -> ApproverPool {
     }
 }
 
-/// `code` with its last digit changed: a code of the right shape that is not
-/// the right one.
-fn wrong_approver_code(code: &str) -> String {
-    let mut bytes = code.as_bytes().to_vec();
-    let last = bytes.len() - 1;
-    bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
-    String::from_utf8(bytes).unwrap()
-}
-
 impl TestEnv {
     /// An approver of this instance that has not been used in the current
     /// step, and the code it shows now: (name, code). Waits for the next
     /// step only when every approver has been used in this one.
     async fn approver_code(&self) -> (String, String) {
         loop {
+            // The step the scan below saw: the wait is for the end of that one.
+            let observed;
             {
                 let mut guard = APPROVER_POOLS.lock().unwrap();
                 let pools = guard.get_or_insert_with(Default::default);
@@ -7267,6 +7264,7 @@ impl TestEnv {
                     .or_insert_with(|| load_approver_pool(self.approvers_var));
                 let now = unix_now();
                 let step = now / TOTP_STEP;
+                observed = step;
                 let len = pool.approvers.len();
                 for k in 0..len {
                     let i = (pool.next + k) % len;
@@ -7279,13 +7277,50 @@ impl TestEnv {
                     }
                 }
             }
-            // The whole pool was used in this step: the next one.
-            let into = unix_now() % TOTP_STEP;
-            tokio::time::sleep(std::time::Duration::from_millis(
-                (TOTP_STEP - into) * 1000 + 500,
-            ))
-            .await;
+            // The whole pool was used in the step the scan saw. If the clock has
+            // moved on since, scan again at once; otherwise wait for that
+            // step to end.
+            let now = unix_now();
+            if now / TOTP_STEP == observed {
+                let left = (observed + 1) * TOTP_STEP - now;
+                tokio::time::sleep(std::time::Duration::from_millis(left * 1000 + 500)).await;
+            }
         }
+    }
+
+    /// A code of the right shape that is not the code of any step near now for
+    /// the approver `name`: it can never be accepted, and never matches by
+    /// chance.
+    fn wrong_code_for(&self, name: &str) -> String {
+        let mut guard = APPROVER_POOLS.lock().unwrap();
+        let pools = guard.get_or_insert_with(Default::default);
+        let pool = pools
+            .entry(self.approvers_var.to_string())
+            .or_insert_with(|| load_approver_pool(self.approvers_var));
+        let secret = &pool
+            .approvers
+            .iter()
+            .find(|(n, _)| n == name)
+            .expect("an approver of the pool")
+            .1;
+        let now = unix_now();
+        let live: Vec<String> = (-2i64..=2)
+            .filter_map(|k| seed_totp_code(secret, now.checked_add_signed(k * 30)?))
+            .collect();
+        (0..1_000_000u32)
+            .map(|n| format!("{n:06}"))
+            .find(|c| !live.contains(c))
+            .unwrap()
+    }
+
+    /// The approver whose code was last sent for the approval `id`.
+    fn approver_of(&self, id: &str) -> String {
+        APPROVED_BY
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .expect("an approval this test sent a code for")
     }
 
     /// Approve `id` through the admin API as the approver `name` with `code`.
@@ -7301,6 +7336,10 @@ impl TestEnv {
             Some(Value::Object(m)) => Value::Object(m),
             _ => json!({}),
         };
+        APPROVED_BY
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), name.to_string());
         body["approver"] = json!(name);
         body["code"] = json!(code);
         self.admin_call(
@@ -7463,10 +7502,10 @@ async fn test_approval_held_request_is_approved_while_waiting() {
         .await;
     assert_eq!(s, 200);
     // The approver recorded is the one whose code was accepted.
-    assert!(approved["grant"]["approver"]
-        .as_str()
-        .unwrap()
-        .starts_with("test-approver-"));
+    assert_eq!(
+        approved["grant"]["approver"],
+        env.approver_of(&approval_id).as_str()
+    );
     assert_eq!(approved["grant"]["credentials"], json!([APPROVAL_ITEM]));
     let (status, _) = held.await.unwrap();
     assert_eq!(status, 200, "the held request went through");
@@ -7517,10 +7556,10 @@ async fn test_approval_held_request_is_approved_while_waiting() {
         "/mock-api/api/held"
     );
     let granted = env.approval_events("approval_granted", &approval_id).await;
-    assert!(granted[0]["ferrowarden"]["details"]["approver"]
-        .as_str()
-        .unwrap()
-        .starts_with("test-approver-"));
+    assert_eq!(
+        granted[0]["ferrowarden"]["details"]["approver"],
+        env.approver_of(&approval_id).as_str()
+    );
     assert_eq!(granted[0]["ferrowarden"]["details"]["minutes"], 5);
     let results: Vec<String> = env
         .events(300)
@@ -8634,10 +8673,10 @@ async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
     );
     let granted = env.approval_events("approval_granted", &approval_id).await;
     assert_eq!(granted[0]["ferrowarden"]["details"]["kind"], "create");
-    assert!(granted[0]["ferrowarden"]["details"]["approver"]
-        .as_str()
-        .unwrap()
-        .starts_with("test-approver-"));
+    assert_eq!(
+        granted[0]["ferrowarden"]["details"]["approver"],
+        env.approver_of(&approval_id).as_str()
+    );
     assert!(granted[0]["ferrowarden"]["details"]
         .get("grant_id")
         .is_none());
@@ -12654,8 +12693,9 @@ async fn test_approval_an_unreadable_cap_is_zero_and_the_sync_warns() {
 /// neither the code nor the secret. A code that was used is refused for
 /// another approval.
 ///
-/// (Two wrong codes here: the lockout of the instance is 5 wrong codes per
-/// client address and 10 in all in 15 minutes, so a run adds few.)
+/// (Wrong codes count towards a lockout: a successful approval clears the
+/// failures of the client address only, and the instance-wide limit of 10
+/// failures in 15 minutes persists across runs on the same stack.)
 #[tokio::test]
 async fn test_approving_needs_an_approvers_code() {
     let Some(env) = TestEnv::load() else { return };
@@ -12686,7 +12726,7 @@ async fn test_approving_needs_an_approvers_code() {
     // 2. A wrong code for a real approver: 403 approver_code_invalid, and the
     // same answer for a name nobody has.
     let (approver, right) = env.approver_code().await;
-    let wrong = wrong_approver_code(&right);
+    let wrong = env.wrong_code_for(&approver);
     let r = env
         .approve_as(
             &approval_id,
@@ -12700,6 +12740,11 @@ async fn test_approving_needs_an_approvers_code() {
     assert_eq!(refused["code"], "approver_code_invalid", "{refused}");
     assert_eq!(env.pending_of(&name).await.len(), 1, "still open");
 
+    // A second approval, open at the same time (before anything is approved).
+    let (name2, id2, token2) = env.approval_key("appr-replay", json!([])).await;
+    let held2 = spawn_forward(&token2, APPROVAL_ITEM, "/api/replay");
+    let open2 = env.wait_for_pending(&name2, 1).await.remove(0);
+    let approval_id2 = open2["id"].as_str().unwrap().to_string();
     // 3. The right code approves; the grant and the event name the approver.
     let r = env
         .approve_as(
@@ -12734,12 +12779,9 @@ async fn test_approving_needs_an_approvers_code() {
         assert!(!holds_code(&events, code), "a code is in an event");
     }
 
-    // 4. The code that was used does not approve a second approval.
-    env.reset_mock().await;
-    let (name2, id2, token2) = env.approval_key("appr-replay", json!([])).await;
-    let held2 = spawn_forward(&token2, APPROVAL_ITEM, "/api/replay");
-    let open2 = env.wait_for_pending(&name2, 1).await.remove(0);
-    let approval_id2 = open2["id"].as_str().unwrap().to_string();
+    // 4. The code that was used does not approve a second approval, which was
+    // opened before the first was approved, so that no expiry can stand in for
+    // the replay protection.
     let r = env
         .approve_as(
             &approval_id2,
@@ -12924,7 +12966,8 @@ async fn test_the_ui_enrols_and_removes_an_approver() {
     let r = b
         .post("/ui/approvers", &[("csrf", &csrf), ("name", &name)])
         .await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    // The body holds the secret: say only which request failed.
+    assert_eq!(r.status, 200, "request {}", r.request_id());
     let marker = format!("otpauth://totp/Ferrowarden:{name}?secret=");
     let start = r.body.find(&marker).expect("the URI is shown once") + marker.len();
     let secret: String = r.body[start..]

@@ -63,15 +63,16 @@ async fn render(
     enrolled: Option<&approvers::Enrolment>,
 ) -> Reply {
     let email = ui.account_email().await.unwrap_or_default();
-    let rows = match ui.app.approvers.list() {
-        Ok(list) => list
+    let listed = crate::approvers::blocking(&ui.app.approvers, |s| s.list()).await;
+    let rows = match listed {
+        Some(Ok(list)) => list
             .into_iter()
             .map(|a| ApproverRow {
                 name: a.name,
                 created: fmt_time(a.created_at),
             })
             .collect(),
-        Err(_) => {
+        _ => {
             return ui
                 .message_in(
                     view,
@@ -160,7 +161,13 @@ pub async fn approvers_post(
         .take("name")
         .map(|n| Zeroizing::new(n.trim().to_string()))
         .unwrap_or_default();
-    match ui.app.approvers.enrol(&name, chrono::Utc::now()) {
+    let wanted = name.to_string();
+    let enrolled = crate::approvers::blocking(&ui.app.approvers, move |s| {
+        s.enrol(&wanted, chrono::Utc::now())
+    })
+    .await
+    .unwrap_or(Err(EnrolError::Unavailable));
+    match enrolled {
         Ok(enrolled) => {
             ui.app.events.emit(
                 SecurityEvent::new(Action::ApproverEnrol)
@@ -228,7 +235,11 @@ pub async fn approver_remove_post(
     if !approvers::valid_name(&name) {
         return not_found(&ui, &view).await;
     }
-    match ui.app.approvers.remove(&name) {
+    let wanted = name.clone();
+    let removed = crate::approvers::blocking(&ui.app.approvers, move |s| s.remove(&wanted))
+        .await
+        .unwrap_or_else(|| Err(std::io::Error::other("task lost")));
+    match removed {
         Ok(true) => {
             ui.app.events.emit(
                 SecurityEvent::new(Action::ApproverRemove)

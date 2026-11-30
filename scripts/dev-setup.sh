@@ -148,6 +148,9 @@ enrol_approvers() {
         echo "  Skipping: $(basename "$file") already holds $count approvers"
         return
     fi
+    # Invalidate the old file before the first change on the server: an
+    # interrupted run must not leave URIs that the next run takes as current.
+    rm -f "$file"
     ( umask 077; : > "$file.tmp" )
     chmod 600 "$file.tmp"
     i=1

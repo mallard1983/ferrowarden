@@ -137,11 +137,16 @@ fn gone(ui: &UiState, status: StatusCode) -> Reply {
     )
 }
 
-fn form_page(ui: &UiState, v: &PendingView, status: StatusCode, error: Option<&str>) -> Reply {
+fn form_page(
+    ui: &UiState,
+    v: &PendingView,
+    no_approvers: bool,
+    status: StatusCode,
+    error: Option<&str>,
+) -> Reply {
     let Some(token) = fresh_token(ui, &v.id) else {
         return ui.internal_error();
     };
-    let no_approvers = matches!(ui.app.approvers.count(), Ok(0));
     page(
         status,
         ApproveLinkPage {
@@ -158,13 +163,43 @@ fn form_page(ui: &UiState, v: &PendingView, status: StatusCode, error: Option<&s
     )
 }
 
+/// Is no approver enrolled? (Read off the async workers.)
+async fn no_approvers(ui: &UiState) -> bool {
+    matches!(
+        crate::approvers::blocking(&ui.app.approvers, |s| s.count()).await,
+        Some(Ok(0))
+    )
+}
+
+/// Spend a token of this client's budget for the page, or answer 429.
+fn limited(ui: &UiState, ctx: &RequestContext) -> Option<Reply> {
+    ui.link_limiter.check_key(&ctx.client_ip).err().map(|_| {
+        ui.message(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests",
+            "Too many requests to this page. Wait a minute and try again.",
+            None,
+        )
+    })
+}
+
 /// `GET /ui/approve/{id}`: the request and the form, while it is pending.
-pub async fn link_get(State(ui): State<Arc<UiState>>, Path(id): Path<String>) -> Reply {
+pub async fn link_get(
+    State(ui): State<Arc<UiState>>,
+    ctx: RequestContext,
+    Path(id): Path<String>,
+) -> Reply {
+    if let Some(reply) = limited(&ui, &ctx) {
+        return reply;
+    }
     if !approvals::valid_id(&id) {
         return gone(&ui, StatusCode::NOT_FOUND);
     }
     match ui.app.approvals.get(&id, Utc::now()) {
-        Some(v) => form_page(&ui, &v, StatusCode::OK, None),
+        Some(v) => {
+            let none = no_approvers(&ui).await;
+            form_page(&ui, &v, none, StatusCode::OK, None)
+        }
         None => gone(&ui, StatusCode::NOT_FOUND),
     }
 }
@@ -220,6 +255,9 @@ pub async fn link_approve_post(
     Path(id): Path<String>,
     request: Request,
 ) -> Reply {
+    if let Some(reply) = limited(&ui, &ctx) {
+        return reply;
+    }
     let mut form = match begin(
         &ui,
         &ctx,
@@ -238,7 +276,8 @@ pub async fn link_approve_post(
     let Some(open) = ui.app.approvals.get(&id, Utc::now()) else {
         return gone(&ui, StatusCode::CONFLICT);
     };
-    let again = |status: StatusCode, text: &str| form_page(&ui, &open, status, Some(text));
+    let none = no_approvers(&ui).await;
+    let again = |status: StatusCode, text: &str| form_page(&ui, &open, none, status, Some(text));
 
     let name = form.take("approver").map(|n| n.trim().to_string());
     let code = form.take("code").map(|c| c.trim().to_string());
@@ -288,7 +327,7 @@ pub async fn link_approve_post(
         }
     };
 
-    match approval_service::verify_approver_code(&ui.app, caller(&ctx), &id, &name, &code) {
+    match approval_service::verify_approver_code(&ui.app, caller(&ctx), &id, &name, &code).await {
         Ok(()) => {}
         Err(FerroError::ApproverLocked) => return again(StatusCode::TOO_MANY_REQUESTS, MSG_LOCKED),
         Err(FerroError::ApproverCodeInvalid) => {
@@ -342,6 +381,9 @@ pub async fn link_deny_post(
     Path(id): Path<String>,
     request: Request,
 ) -> Reply {
+    if let Some(reply) = limited(&ui, &ctx) {
+        return reply;
+    }
     if let Err(reply) = begin(
         &ui,
         &ctx,

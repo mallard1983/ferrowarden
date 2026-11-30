@@ -303,7 +303,7 @@ impl std::fmt::Debug for ApproveBody {
 /// said that tells whether the approver exists. A failure is an
 /// `approval_granted` event (outcome failure) naming the approval and the
 /// name that was given, if it can be one; never the code.
-pub fn verify_approver_code(
+pub async fn verify_approver_code(
     state: &AppState,
     caller: Caller<'_>,
     id: &str,
@@ -312,18 +312,16 @@ pub fn verify_approver_code(
 ) -> FerroResult<()> {
     let ip = caller.ctx.client_ip;
     let now = std::time::Instant::now();
-    let result = {
-        let mut lockouts = state
-            .approver_lockouts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    let (lockouts, approvers) = (state.approver_lockouts.clone(), state.approvers.clone());
+    let (name_owned, code_owned) = (name.to_string(), Zeroizing::new(code.to_string()));
+    // The file-backed store is read and written under a file lock: off the
+    // async workers. The lockout is held throughout, as before.
+    let checked = tokio::task::spawn_blocking(move || {
+        let mut lockouts = lockouts.lock().unwrap_or_else(|e| e.into_inner());
         if lockouts.check_password(ip, now).is_err() {
             Err(FerroError::ApproverLocked)
         } else {
-            match state
-                .approvers
-                .verify(name, code, crate::approvers::unix_now())
-            {
+            match approvers.verify(&name_owned, &code_owned, crate::approvers::unix_now()) {
                 Ok(()) => {
                     lockouts.record_success(ip);
                     Ok(())
@@ -341,7 +339,13 @@ pub fn verify_approver_code(
                 }
             }
         }
-    };
+    })
+    .await;
+    let result = checked.unwrap_or_else(|_| {
+        Err(FerroError::Internal(
+            "the approver check did not finish".to_string(),
+        ))
+    });
     if let Err(e) = &result {
         let mut event = caller
             .event(Action::ApprovalGranted)
@@ -484,7 +488,7 @@ pub async fn approve_approval(
         }
     };
     // The body is right: now the code, which is used up by this.
-    verify_approver_code(&state, caller, &id, approver, code)?;
+    verify_approver_code(&state, caller, &id, approver, code).await?;
     match plan {
         Plan::Once(kind) => {
             approve_create(&state, caller, &id, approver)?;

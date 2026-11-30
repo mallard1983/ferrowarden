@@ -58,6 +58,11 @@ use session::{PendingSlot, SessionStore};
 use vw_login::VwClient;
 use web::Transport;
 
+/// The page behind a notification link: requests per minute and burst, per
+/// client address.
+pub(crate) const LINK_REQUESTS_PER_MINUTE: u32 = 60;
+pub(crate) const LINK_BURST: u32 = 20;
+
 pub(crate) const CSS: &str = include_str!("app.css");
 /// Inter (variable, latin subset; SIL OFL, see `assets/fonts/OFL-Inter.txt`).
 pub(crate) const FONT_FILE: &str = "inter-latin-wght.woff2";
@@ -107,6 +112,9 @@ pub struct UiState {
     /// (`link_pages`): made at start, never stored, so a restart ends every
     /// open form.
     pub(crate) form_key: zeroize::Zeroizing<[u8; 32]>,
+    /// Per-client limit on the page behind a notification link, which needs no
+    /// sign-in: every GET and POST of it spends a token.
+    pub(crate) link_limiter: Arc<crate::middleware::rate_limit::IpRateLimiter>,
     insecure_events: Mutex<InsecureThrottle>,
     /// Added to the clock so tests can move through time.
     #[cfg(test)]
@@ -153,6 +161,10 @@ impl UiState {
             insecure_http: ui.insecure_http,
             css_path: format!("/ui/static/app-{hash}.css"),
             form_key,
+            link_limiter: crate::middleware::rate_limit::new_limiter(
+                LINK_REQUESTS_PER_MINUTE,
+                LINK_BURST,
+            ),
             insecure_events: Mutex::new(InsecureThrottle::default()),
             #[cfg(test)]
             skew: Mutex::new(Duration::ZERO),

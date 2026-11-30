@@ -184,9 +184,7 @@ fn a_wrong_or_malformed_code_is_refused() {
     let (secret, now) = enrolled(&store, "alice");
     let right = code_at(&secret, now);
     // Another code of the right shape: change one digit.
-    let mut wrong = right.clone().into_bytes();
-    wrong[5] = if wrong[5] == b'0' { b'1' } else { b'0' };
-    let wrong = String::from_utf8(wrong).unwrap();
+    let wrong = wrong_code_for(&secret, now);
     for bad in [wrong.as_str(), "", "12345", "1234567", " 123456", "abcdef"] {
         assert!(store.verify("alice", bad, now).is_err(), "{bad:?}");
     }
@@ -293,7 +291,9 @@ fn nobody_enrolled_or_an_unknown_name_is_the_same_refusal() {
     );
     // And a wrong code for a real one is a refusal as well; the callers say the
     // same thing for both.
-    assert!(store.verify("alice", "000000", now).is_err());
+    assert!(store
+        .verify("alice", &wrong_code_for(&secret, now), now)
+        .is_err());
 }
 
 #[test]
@@ -549,4 +549,53 @@ fn the_cli_does_not_print_a_secret_from_a_store_it_cannot_read() {
     assert_eq!(code, 1);
     assert!(out.is_empty());
     assert!(!err.contains("broken"));
+}
+
+#[test]
+fn names_made_only_of_dots_are_not_names() {
+    for bad in [".", "..", "..."] {
+        assert!(!valid_name(bad), "{bad}");
+    }
+    assert!(valid_name("ops.v2") && valid_name(".a") && valid_name("a."));
+    let (store, _dir, _path) = file_store();
+    assert_eq!(
+        store.enrol("..", Utc::now()).err(),
+        Some(EnrolError::InvalidName)
+    );
+}
+
+#[test]
+fn a_store_with_a_duplicate_name_or_too_many_entries_is_refused_on_load() {
+    let (store, _dir, path) = file_store();
+    let entry = |name: &str| {
+        format!(
+            r#"{{"name":"{name}","secret":"MZXW6YTBMZXW6YTB","created_at":"2026-01-01T00:00:00Z"}}"#
+        )
+    };
+    // The same name twice, in two cases.
+    std::fs::write(&path, format!("[{},{}]", entry("alice"), entry("ALICE"))).unwrap();
+    assert!(store.check().is_err());
+    // Exactly the limit loads; one more does not.
+    let many = |n: usize| {
+        let list: Vec<String> = (0..n).map(|i| entry(&format!("a{i}"))).collect();
+        format!("[{}]", list.join(","))
+    };
+    std::fs::write(&path, many(MAX_APPROVERS)).unwrap();
+    assert!(store.check().is_ok());
+    std::fs::write(&path, many(MAX_APPROVERS + 1)).unwrap();
+    assert!(store.check().is_err());
+}
+
+#[test]
+fn the_store_is_never_the_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("approvers.json");
+    std::fs::write(&keys, "[]").unwrap();
+    // The default (`approvers.json` beside the key file) is the key file here.
+    let default = store_path(None, Some(&keys)).unwrap();
+    assert!(same_file(&keys, &default));
+    // Explicit, spelled another way.
+    let sneaky = dir.path().join(".").join("approvers.json");
+    assert!(same_file(&keys, &sneaky));
+    assert!(!same_file(&keys, &dir.path().join("other.json")));
 }

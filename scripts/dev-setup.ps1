@@ -124,6 +124,9 @@ function Add-TestApprovers([string]$service, [string]$file) {
         Write-Sub "Skipping: $(Split-Path $file -Leaf) already holds $count approvers"
         return
     }
+    # Invalidate the old file before the first change on the server: an
+    # interrupted run must not leave URIs that the next run takes as current.
+    Remove-Item -Force -ErrorAction SilentlyContinue $fullPath
     $uris = New-Object System.Collections.Generic.List[string]
     foreach ($i in 1..$count) {
         $name = "test-approver-$i"

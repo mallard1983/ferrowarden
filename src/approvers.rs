@@ -71,6 +71,9 @@ pub fn valid_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        // `.` and `..` are not names: they read as path segments in the
+        // remove route.
+        && !name.bytes().all(|b| b == b'.')
 }
 
 /// The name for an event: the name as given when it is one an approver can
@@ -201,6 +204,40 @@ pub fn store_path(approvers_file: Option<&Path>, keys_file: Option<&Path>) -> Op
             .unwrap_or_else(|| Path::new("."))
             .join("approvers.json"),
     )
+}
+
+/// Run `f` on the store on a blocking thread: the store reads and writes a file
+/// under a file lock, which must not stall an async worker. `None` only if the
+/// task was lost (a panic), which callers treat as the store being unavailable.
+pub async fn blocking<T: Send + 'static>(
+    store: &std::sync::Arc<ApproverStore>,
+    f: impl FnOnce(&ApproverStore) -> T + Send + 'static,
+) -> Option<T> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || f(&store)).await.ok()
+}
+
+/// Do two paths name the same file? Compared as written and, when both
+/// exist, by their canonical form (so a link or `..` does not hide it).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        // One does not exist yet: compare the canonical directory and name.
+        _ => {
+            let norm = |p: &Path| {
+                let name = p.file_name()?.to_os_string();
+                let dir = p
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                Some(std::fs::canonicalize(dir).ok()?.join(name))
+            };
+            matches!((norm(a), norm(b)), (Some(x), Some(y)) if x == y)
+        }
+    }
 }
 
 fn lock_of(c: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
@@ -459,7 +496,22 @@ fn load(path: &Path) -> io::Result<Vec<StoredApprover>> {
     let raw = Zeroizing::new(raw);
     let list: Vec<StoredApprover> = crate::api::strict_json::parse_strict(&raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("approver file: {e}")))?;
-    for a in &list {
+    if list.len() > MAX_APPROVERS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "approver file: more approvers than the store allows",
+        ));
+    }
+    for (i, a) in list.iter().enumerate() {
+        if list[..i]
+            .iter()
+            .any(|b| b.name.eq_ignore_ascii_case(&a.name))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "approver file: two entries have the same name",
+            ));
+        }
         if !valid_name(&a.name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -483,6 +535,22 @@ fn save(path: &Path, list: &[StoredApprover]) -> io::Result<()> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
     );
     crate::keys::write_atomic(path, json.as_bytes())
+}
+
+/// A code of the right shape that is not the code of any step near `now` (two
+/// either side, to cover a step that turns while a test runs), so it can never
+/// be accepted and never collides by chance. Tests only.
+#[cfg(test)]
+pub fn wrong_code_for(secret: &str, now: u64) -> String {
+    let step = now / STEP_SECS;
+    let live: Vec<String> = (step.saturating_sub(2)..=step + 2)
+        .filter_map(|s| totp::code(secret, s * STEP_SECS))
+        .map(|c| c.to_string())
+        .collect();
+    (0..1_000_000u32)
+        .map(|n| format!("{n:06}"))
+        .find(|c| !live.contains(c))
+        .expect("a million codes, five live")
 }
 
 /// Seconds since the epoch.
@@ -513,6 +581,12 @@ pub fn run_cli(args: &[String]) -> i32 {
         config.approvers_file.as_deref(),
         config.keys_file.as_deref(),
     );
+    if let (Some(keys), Some(p)) = (config.keys_file.as_deref(), path.as_deref()) {
+        if same_file(keys, p) {
+            eprintln!("ferrowarden approver: the approver store resolves to the key file: set approvers_file to another path");
+            return 1;
+        }
+    }
     run_cli_at(args, path, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
@@ -536,7 +610,14 @@ pub fn run_cli_at(
     match rest.as_slice() {
         ["add", name] => match store.enrol(name, Utc::now()) {
             Ok(enrolment) => {
-                let _ = writeln!(out, "{}", *enrolment.uri);
+                let shown = writeln!(out, "{}", *enrolment.uri).and_then(|()| out.flush());
+                if shown.is_err() {
+                    let _ = writeln!(
+                        err,
+                        "ferrowarden approver: {name} was enrolled but its link could not be written. Remove it (approver remove {name}) before enrolling again."
+                    );
+                    return 1;
+                }
                 let _ = writeln!(
                     err,
                     "Enrolled {name}. The line above is shown once: add it to an authenticator app (SHA-1, 6 digits, 30 seconds)."

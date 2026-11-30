@@ -1614,6 +1614,20 @@ impl Config {
             ));
         }
 
+        // The approver store holds TOTP secrets and the key store holds token
+        // hashes: one file must never be both.
+        if let (Some(keys), Some(approvers)) = (
+            self.keys_file.as_deref(),
+            crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref()),
+        ) {
+            if crate::approvers::same_file(keys, &approvers) {
+                return Err(FerroError::Config(
+                    "approvers_file resolves to the same file as keys_file: set approvers_file to a different path"
+                        .to_string(),
+                ));
+            }
+        }
+
         if self.admin_key.len() < 32 {
             return Err(FerroError::Config(
                 "FERROWARDEN_ADMIN_KEY must be at least 32 characters".to_string(),

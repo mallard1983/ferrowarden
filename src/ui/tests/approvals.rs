@@ -2102,6 +2102,9 @@ async fn an_every_use_forward_has_no_duration_and_approving_it_makes_no_grant() 
     let r = b.post(&h, &path, &[("csrf", &csrf)]).await;
     assert_eq!(r.location(), "/ui/approvals?m=approved_once");
     assert_eq!(counts(&h), (0, 0), "no grant was made");
+    let now = chrono::Utc::now();
+    assert!(h.app.approvals.consume_create("agent-a-id", "fp-ui-1", now));
+    assert!(!h.app.approvals.consume_create("agent-a-id", "fp-ui-1", now));
     let notice = b.get(&h, "/ui/approvals?m=approved_once").await;
     assert!(notice.body.contains("that one request only"));
     let e = &h.events_of("approval_granted")[0];
@@ -2128,10 +2131,8 @@ fn code_now(secret: &str) -> String {
 }
 
 /// A code of the right shape that is not the one `right`.
-fn wrong_code(right: &str) -> String {
-    let mut bytes = right.as_bytes().to_vec();
-    bytes[0] = if bytes[0] == b'0' { b'1' } else { b'0' };
-    String::from_utf8(bytes).unwrap()
+fn wrong_code(secret: &str) -> String {
+    crate::approvers::wrong_code_for(secret, crate::approvers::unix_now())
 }
 
 /// The form token in a link page.
@@ -2253,7 +2254,7 @@ async fn the_link_alone_approves_nothing() {
     assert_eq!(counts(&h), (1, 0), "nothing was approved");
     assert!(h.events_of("approval_granted").is_empty());
     // A wrong code and an unknown name: 403 and the same page text.
-    let wrong = wrong_code(&code_now(&secret));
+    let wrong = wrong_code(&secret);
     let r1 = anon
         .post(
             &h,
@@ -2281,7 +2282,7 @@ async fn the_link_alone_approves_nothing() {
     assert_eq!(r1.status, StatusCode::FORBIDDEN);
     assert_eq!(r2.status, StatusCode::FORBIDDEN);
     assert!(r1.body.contains("were not accepted"));
-    assert!(!r1.body.contains(&wrong), "the code is not echoed");
+    assert!(!leaks(&r1.body, &wrong), "the code is not echoed");
     assert_eq!(counts(&h), (1, 0));
     let failures = h.events_of("approval_granted");
     assert_eq!(failures.len(), 2);
@@ -2456,7 +2457,7 @@ async fn too_many_wrong_codes_lock_the_link_and_the_right_code_with_it() {
     let id = open_approval(&h, "agent-a", &["pve_root"], URL);
     let secret = enrol_approver(&h, "alice");
     let right = code_now(&secret);
-    let wrong = wrong_code(&right);
+    let wrong = wrong_code(&secret);
     let mut anon = Browser::new();
     let token = link_token(&link_page(&h, &mut anon, &id).await);
     let path = format!("/ui/approve/{id}/approve");
@@ -2628,6 +2629,10 @@ async fn an_approval_for_one_request_has_no_duration_on_the_link_page_either() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(counts(&h), (0, 0), "one request, no grant");
+    // Exactly one matching request is released, and then no more.
+    let now = chrono::Utc::now();
+    assert!(h.app.approvals.consume_create("agent-a-id", "fp-ui-1", now));
+    assert!(!h.app.approvals.consume_create("agent-a-id", "fp-ui-1", now));
     let granted = h.events_of("approval_granted");
     assert_eq!(granted[0]["ferrowarden"]["details"]["one_shot"], true);
     assert_eq!(granted[0]["ferrowarden"]["details"]["approver"], "alice");
@@ -2797,4 +2802,37 @@ async fn removing_an_approver_needs_csrf_and_ends_its_codes() {
             .status,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn the_link_page_is_rate_limited_per_client_for_get_and_post() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let mut one = Browser::new();
+    let mut limited = false;
+    for _ in 0..(crate::ui::LINK_BURST + 5) {
+        let r = one.get(&h, &format!("/ui/approve/{id}")).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            assert!(r.body.contains("Too many requests"));
+            break;
+        }
+    }
+    assert!(limited, "a flood of GETs is refused");
+    // POSTs spend the same budget, so they are refused too, and decide nothing.
+    let r = one
+        .post(&h, &format!("/ui/approve/{id}/deny"), &[("token", "x")])
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    let r = one
+        .post(&h, &format!("/ui/approve/{id}/approve"), &[("token", "x")])
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(counts(&h), (1, 0));
+    // Another client address has a budget of its own.
+    assert!(h
+        .ui
+        .link_limiter
+        .check_key(&std::net::IpAddr::from([10, 0, 0, 9]))
+        .is_ok());
 }

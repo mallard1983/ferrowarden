@@ -1260,9 +1260,8 @@ async fn a_wrong_code_is_refused_the_same_whoever_it_is_for_and_is_counted() {
     let id = held_forward(&s, "agent-a").await;
     let secret = enrol(&s.state, "alice");
     let right = code_now(&secret);
-    let mut wrong = right.clone().into_bytes();
-    wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
-    let wrong = String::from_utf8(wrong).unwrap();
+    // Not the code of any step near now: it can never be accepted.
+    let wrong = crate::approvers::wrong_code_for(&secret, crate::approvers::unix_now());
     let path = format!("/v1/admin/approvals/{id}/approve");
 
     // A wrong code for a real approver, a right code under another name, and
@@ -1381,7 +1380,17 @@ async fn an_approval_that_is_gone_is_a_409_only_after_a_good_code() {
     let s = setup(|_| {}).await;
     let secret = enrol(&s.state, "alice");
     let path = "/v1/admin/approvals/nope/approve";
-    let (st, resp) = admin(&s.app, "POST", path, Some(&with_code("alice", "000000", 5))).await;
+    let (st, resp) = admin(
+        &s.app,
+        "POST",
+        path,
+        Some(&with_code(
+            "alice",
+            &crate::approvers::wrong_code_for(&secret, crate::approvers::unix_now()),
+            5,
+        )),
+    )
+    .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
     let (st, _) = admin(
         &s.app,
@@ -1400,15 +1409,19 @@ async fn no_approver_secret_or_code_is_in_an_event_a_response_or_a_debug_line() 
     let secret = enrol(&s.state, "alice");
     let code = code_now(&secret);
     let body = with_code("alice", &code, 5);
-    let (_, resp) = admin(
+    let (st, resp) = admin(
         &s.app,
         "POST",
         &format!("/v1/admin/approvals/{id}/approve"),
         Some(&body),
     )
     .await;
+    assert_eq!(st, StatusCode::OK, "the approval must succeed first");
+    assert_eq!(resp["grant"]["approver"], "alice");
     assert!(!resp.to_string().contains(&code) && !resp.to_string().contains(&secret));
-    let (_, listing) = admin(&s.app, "GET", "/v1/admin/approvals", None).await;
+    let (st, listing) = admin(&s.app, "GET", "/v1/admin/approvals", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listing["grants"].as_array().unwrap().len(), 1);
     assert!(!listing.to_string().contains(&code) && !listing.to_string().contains(&secret));
     let text = all_events_text(&s.state);
     assert!(!text.contains(&code) && !text.contains(&secret));

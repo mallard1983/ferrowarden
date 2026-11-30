@@ -125,6 +125,7 @@ The code is checked after the rest of the body, so a mistyped length does not sp
 - A grant is bound to the agent key, the credentials and the origin, not to the request that was shown. Within the cap, anything that key sends to that host with those credentials passes. Use short caps for write credentials.
 - The approver decides from what the agent sent. An agent that disguises a destructive call as an innocent one is not stopped by Ferrowarden.
 - The code protects against the admin key alone. It does not protect against someone who has both the key and the volume, or the approver's phone.
+- Anyone who can reach the notification page can use up the instance-wide lockout (10 wrong codes in 15 minutes) and so stop code approvals for 15 minutes. That is fail-closed, and approving in the admin UI still works: do not expose the UI port publicly ([approvals.md](approvals.md#deciding)).
 - The page behind a notification link is reachable by anyone who can reach the UI listener and knows an approval id (unguessable, at least 128 bits). Its protections are the code, the lockout and the form token; keep the UI on an internal address, with TLS ([admin-ui.md](admin-ui.md)).
 - Enrolling or removing with `ferrowarden approver` on the host is not recorded as an event, because it is a separate process from the server. Enrolling and removing in the admin UI is (`approver_enrol`, `approver_remove`).
 
