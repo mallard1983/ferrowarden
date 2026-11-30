@@ -108,11 +108,13 @@ struct Unlocked {
 }
 
 /// What a request's checks were made against: where the secret may be sent
-/// (sorted) and whether a person has to approve it.
+/// (sorted), whether a person has to approve it and the longest grant for it
+/// (`ferrowarden_approval_max_minutes`).
 #[derive(Clone, PartialEq, Eq)]
 struct Served {
     uris: Vec<String>,
     approval: bool,
+    cap: crate::vault::model::ApprovalCap,
 }
 
 enum State {
@@ -974,7 +976,9 @@ impl Inner {
         let unchanged = map::read_custom_metadata(Some(&live)).is_ok_and(|now| {
             let mut uris = now.uris;
             uris.sort();
-            uris == served.uris && now.approval_required == served.approval
+            uris == served.uris
+                && now.approval_required == served.approval
+                && now.approval_cap == served.cap
         });
         if unchanged {
             Ok(())
@@ -1207,6 +1211,7 @@ impl Vault for KvVault {
                     Served {
                         uris,
                         approval: e.approval_required,
+                        cap: e.approval_cap,
                     },
                 )
             })

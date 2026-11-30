@@ -756,8 +756,12 @@ fn seeded_secrets() -> Vec<String> {
         for field in item["fields"].as_array().into_iter().flatten() {
             // `ferrowarden_uris` is metadata (the item's allowed hosts), not a
             // secret: its value is a URL that legitimately appears in events.
-            // `ferrowarden_approval` is a switch (`required`), not a secret.
-            if field["name"] == "ferrowarden_uris" || field["name"] == "ferrowarden_approval" {
+            // `ferrowarden_approval` is a switch (`required`), and its cap a
+            // number of minutes: neither is a secret.
+            if field["name"] == "ferrowarden_uris"
+                || field["name"] == "ferrowarden_approval"
+                || field["name"] == "ferrowarden_approval_max_minutes"
+            {
                 continue;
             }
             if let Some(s) = field["value"].as_str() {
@@ -6219,6 +6223,7 @@ fn seed_expectation(item: &Value) -> Option<SeedItem> {
         // The reserved fields are metadata, not fields an agent can use.
         if fname == "ferrowarden_uris"
             || fname == "ferrowarden_approval"
+            || fname == "ferrowarden_approval_max_minutes"
             || fname == "ferrowarden_rotate_days"
             || fname == "ferrowarden_rotate_date"
             || offered.contains_key(fname)
@@ -6415,7 +6420,10 @@ fn seed_as_kv(item: &Value) -> Option<(KvMap, KvMap)> {
             "ferrowarden_uris" => {
                 reserved_uris = value.filter(|v| !v.is_empty()).map(str::to_string);
             }
-            "ferrowarden_approval" | "ferrowarden_rotate_days" | "ferrowarden_rotate_date" => {
+            "ferrowarden_approval"
+            | "ferrowarden_approval_max_minutes"
+            | "ferrowarden_rotate_days"
+            | "ferrowarden_rotate_date" => {
                 metadata.insert(name.to_string(), json!(value.unwrap_or("")));
             }
             _ => {
@@ -12179,4 +12187,309 @@ async fn test_kv_an_over_privileged_token_refuses_startup() {
     // The instance that is running did not notice.
     let env = TestEnv::load().unwrap();
     assert_eq!(env.kv_status().await["vault_backend"], "kv");
+}
+
+// ── Write credentials: sessions inherit approval, and a cap bounds the grant (#76) ──
+//
+// docs/approvals.md and docs/sessions.md. Three seeded items need approval:
+// `test_write_capped` (a grant lasts 15 minutes at most),
+// `test_write_once` (a cap of 0: every use needs its own approval) and
+// `test_write_bad_cap` (an unreadable cap, which fails closed as 0). The login
+// is the Portainer-like one of the session tests, with the item carried in a
+// header the mock ignores, so that the request needs approval and the session
+// it captures inherits it. The property under test: a captured session is
+// never write access without a human, whatever grants came before.
+
+const WRITE_CAPPED: &str = "test_write_capped";
+const WRITE_ONCE: &str = "test_write_once";
+const WRITE_BAD_CAP: &str = "test_write_bad_cap";
+
+/// The Portainer-like login that also uses the approval-required `item`.
+fn write_login(base: &str, item: &str, session: &str) -> Value {
+    let mut payload = portainer_login(base, session);
+    payload["request"]["headers"] = json!({ "X-Write-Token": format!("{{{{vault:{item}}}}}") });
+    payload
+}
+
+/// A forward with a whole payload as `token`, held for approval in the background.
+fn spawn_payload(token: &str, payload: Value) -> tokio::task::JoinHandle<(u16, Value)> {
+    let token = token.to_string();
+    tokio::spawn(async move {
+        let env = TestEnv::load().expect("integration environment");
+        let resp = env.forward_payload_as(&token, payload).await;
+        (
+            resp.status().as_u16(),
+            resp.json().await.unwrap_or(Value::Null),
+        )
+    })
+}
+
+impl TestEnv {
+    /// Approve with a body of the test's choosing (`None`: no body).
+    async fn approve_raw(&self, id: &str, body: Option<Value>) -> reqwest::Response {
+        self.admin_call("POST", &format!("/v1/admin/approvals/{id}/approve"), body)
+            .await
+    }
+
+    /// The live grants of the key called `name`.
+    async fn grants_of(&self, name: &str) -> Vec<Value> {
+        self.approvals().await["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["key"]["name"] == name)
+            .cloned()
+            .collect()
+    }
+}
+
+/// A session captured from an approval-required login is held without a grant
+/// and passes with one, and a revoked grant holds it again. The prompt says
+/// which session and which credential, and the grant cannot be longer than
+/// the credential's cap.
+#[tokio::test]
+async fn test_approval_a_session_from_a_write_login_needs_the_grant() {
+    let Some(env) = TestEnv::load() else { return };
+    let spec = Spec::load();
+    env.reset_mock().await;
+    let (name, _id, token) = env.approval_key("appr-sess", json!([])).await;
+    let base = env.mock_url_via_ferrowarden();
+
+    // The login is held, and says how long a grant for it may be.
+    let held = spawn_payload(&token, write_login(&base, WRITE_CAPPED, "sess"));
+    let pending = env.wait_for_pending(&name, 1).await.remove(0);
+    let id = pending["id"].as_str().unwrap().to_string();
+    assert_eq!(pending["max_minutes"], 15);
+    assert_eq!(pending["max_minutes_credential"], WRITE_CAPPED);
+    assert_eq!(pending["one_shot"], false);
+    assert_eq!(env.all_captured_requests().await.len(), 0, "nothing sent");
+
+    // Longer than the cap: refused, naming the maximum; the approval stays open.
+    let r = env.approve_api(&id, 16).await;
+    let (status, body) = spec
+        .check("/v1/admin/approvals/{id}/approve", "POST", r)
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["code"], "grant_too_long");
+    assert!(body["error"].as_str().unwrap().contains("15 minutes"));
+    assert_eq!(env.pending_of(&name).await.len(), 1);
+    assert!(env.grants_of(&name).await.is_empty());
+
+    // The cap itself is fine.
+    let r = env.approve_api(&id, 15).await;
+    let (status, approved) = spec
+        .check("/v1/admin/approvals/{id}/approve", "POST", r)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(approved["minutes"], 15);
+    assert_eq!(approved["max_minutes"], 15);
+    let (status, login) = held.await.unwrap();
+    assert_eq!(status, 200, "{login}");
+    assert_eq!(login["captures"][0]["status"], "captured");
+    let jwt = env.latest_issued("portainer_jwt").await;
+    record_secret_for_gate(&jwt);
+    let tokens = vec![jwt];
+
+    // With the grant live, the session is used with no further ask.
+    let url = format!("{base}/api/portainer/endpoints");
+    let r = env
+        .forward_payload_as(&token, bearer_get(&url, "sess"))
+        .await;
+    let (status, used) = spec.check("/v1/forward", "POST", r).await;
+    assert_eq!(status, 200, "{used}");
+    assert_eq!(used["status"], 200, "the target accepted the session");
+    assert!(env.pending_of(&name).await.is_empty());
+
+    // The grant is revoked: the same request is held again, and the prompt
+    // says which session it came in through and from which credential.
+    let grant = env.grants_of(&name).await.remove(0);
+    let r = env
+        .admin_call(
+            "DELETE",
+            &format!("/v1/admin/grants/{}", grant["id"].as_str().unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let r = env
+        .forward_payload_as(&token, bearer_get(&url, "sess"))
+        .await;
+    let (status, refused) = spec.check("/v1/forward", "POST", r).await;
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(refused["code"], "approval_pending");
+    let open = env.pending_of(&name).await;
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        open[0]["sessions"],
+        json!([{ "session": "sess", "credential": WRITE_CAPPED }])
+    );
+    assert_eq!(open[0]["credentials"][0]["credential"], WRITE_CAPPED);
+    assert_eq!(open[0]["max_minutes"], 15, "the session takes its cap");
+    let r = env.approve_api(open[0]["id"].as_str().unwrap(), 5).await;
+    assert_eq!(r.status(), 200);
+    let r = env
+        .forward_payload_as(&token, bearer_get(&url, "sess"))
+        .await;
+    let (status, used) = spec.check("/v1/forward", "POST", r).await;
+    assert_eq!(status, 200, "{used}");
+    assert_eq!(used["status"], 200);
+
+    // The use records which credentials the session carried, never a value.
+    let events = env.events(1000).await;
+    assert!(events.iter().any(|e| {
+        e["event"]["action"] == "session_use"
+            && e["ferrowarden"]["details"]["source_items"] == json!([WRITE_CAPPED])
+    }));
+    for text in [
+        env.all_events_text().await,
+        env.approvals().await.to_string(),
+        refused.to_string(),
+    ] {
+        assert_hidden("an event or a listing", &text, &tokens);
+    }
+}
+
+/// A cap of 0 means every use needs its own approval: no grant, one request
+/// (the held one, or its identical retry), and a session captured from it asks
+/// every time too.
+#[tokio::test]
+async fn test_approval_a_cap_of_zero_means_every_use_asks() {
+    let Some(env) = TestEnv::load() else { return };
+    let spec = Spec::load();
+    env.reset_mock().await;
+    let (name, _id, token) = env.approval_key("appr-once", json!([])).await;
+    let base = env.mock_url_via_ferrowarden();
+
+    let held = spawn_payload(&token, write_login(&base, WRITE_ONCE, "once"));
+    let pending = env.wait_for_pending(&name, 1).await.remove(0);
+    let id = pending["id"].as_str().unwrap().to_string();
+    assert_eq!(pending["max_minutes"], 0);
+    assert_eq!(pending["one_shot"], true);
+    assert_eq!(pending["max_minutes_credential"], WRITE_ONCE);
+
+    // No length is allowed, and the approval stays open.
+    let r = env.approve_api(&id, 5).await;
+    let (status, body) = spec
+        .check("/v1/admin/approvals/{id}/approve", "POST", r)
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["code"], "grant_too_long");
+    assert_eq!(env.pending_of(&name).await.len(), 1);
+
+    // No body approves exactly this request, and makes no grant.
+    let r = env.approve_raw(&id, None).await;
+    let (status, approved) = spec
+        .check("/v1/admin/approvals/{id}/approve", "POST", r)
+        .await;
+    assert_eq!(status, 200, "{approved}");
+    assert_eq!(approved["one_shot"], true);
+    assert_eq!(approved["max_minutes"], 0);
+    assert!(approved.get("grant").is_none());
+    let (status, login) = held.await.unwrap();
+    assert_eq!(status, 200, "{login}");
+    assert!(env.grants_of(&name).await.is_empty(), "no grant was made");
+    let jwt = env.latest_issued("portainer_jwt").await;
+    record_secret_for_gate(&jwt);
+    let tokens = vec![jwt];
+
+    // The next identical request asks again (`{"minutes": 0}` is the same as no body).
+    let held = spawn_payload(&token, write_login(&base, WRITE_ONCE, "once"));
+    let pending = env.wait_for_pending(&name, 1).await.remove(0);
+    let r = env
+        .approve_raw(
+            pending["id"].as_str().unwrap(),
+            Some(json!({ "minutes": 0 })),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(held.await.unwrap().0, 200);
+
+    // The session it captured needs the same, every time.
+    let url = format!("{base}/api/portainer/endpoints");
+    for _ in 0..2 {
+        let r = env
+            .forward_payload_as(&token, bearer_get(&url, "once"))
+            .await;
+        let (status, refused) = spec.check("/v1/forward", "POST", r).await;
+        assert_eq!(status, 403, "{refused}");
+        assert_eq!(refused["code"], "approval_pending");
+        let open = env.pending_of(&name).await;
+        assert_eq!(open[0]["max_minutes"], 0);
+        assert_eq!(open[0]["sessions"][0]["credential"], WRITE_ONCE);
+        let r = env.approve_raw(open[0]["id"].as_str().unwrap(), None).await;
+        assert_eq!(r.status(), 200);
+        let r = env
+            .forward_payload_as(&token, bearer_get(&url, "once"))
+            .await;
+        let (status, used) = spec.check("/v1/forward", "POST", r).await;
+        assert_eq!(status, 200, "{used}");
+        assert_eq!(used["status"], 200);
+        assert!(env.grants_of(&name).await.is_empty());
+    }
+    assert_hidden("the events", &env.all_events_text().await, &tokens);
+}
+
+/// An unreadable cap is treated as 0 (every use asks), and the sync says so
+/// with a count and no name. The same warning follows the cap being edited.
+#[tokio::test]
+async fn test_approval_an_unreadable_cap_is_zero_and_the_sync_warns() {
+    let Some(env) = TestEnv::load() else { return };
+    env.reset_mock().await;
+    let (name, _id, token) = env.approval_key("appr-badcap", json!([])).await;
+
+    let held = spawn_forward(&token, WRITE_BAD_CAP, "/api/held");
+    let pending = env.wait_for_pending(&name, 1).await.remove(0);
+    assert_eq!(pending["max_minutes"], 0);
+    assert_eq!(pending["one_shot"], true);
+    assert_eq!(pending["max_minutes_credential"], WRITE_BAD_CAP);
+    let r = env.approve_raw(pending["id"].as_str().unwrap(), None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(held.await.unwrap().0, 200);
+
+    // A second unreadable cap is news to the sync (the count changes).
+    let started = chrono::Utc::now() - chrono::Duration::seconds(5);
+    env.set_item_fields(
+        WRITE_ONCE,
+        &json!({ "ferrowarden_approval_max_minutes": "soon" }),
+    )
+    .await;
+    let warned = eventually(
+        "a vault_sync that counts two unreadable caps",
+        70,
+        || async {
+            env.events_since(started, "vault_sync")
+                .await
+                .into_iter()
+                .find(|e| {
+                    e["ferrowarden"]["details"]["warnings"]["approval_max_minutes_invalid"]
+                        .as_u64()
+                        .is_some_and(|n| n >= 2)
+                })
+        },
+    )
+    .await;
+    let text = warned.to_string();
+    for named in [WRITE_ONCE, WRITE_BAD_CAP] {
+        assert!(!text.contains(named), "the event names {named}");
+    }
+    // Put it back, and the count falls again (reported once more).
+    let restored = chrono::Utc::now() - chrono::Duration::seconds(1);
+    env.set_item_fields(
+        WRITE_ONCE,
+        &json!({ "ferrowarden_approval_max_minutes": "0" }),
+    )
+    .await;
+    eventually(
+        "a vault_sync that counts one unreadable cap",
+        70,
+        || async {
+            env.events_since(restored, "vault_sync")
+                .await
+                .into_iter()
+                .find(|e| {
+                    e["ferrowarden"]["details"]["warnings"]["approval_max_minutes_invalid"] == 1
+                })
+        },
+    )
+    .await;
 }

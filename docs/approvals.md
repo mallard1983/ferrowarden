@@ -11,6 +11,7 @@ This page describes what it does, how to turn it on and where it stops. For the 
 - [Two kinds of approval](#two-kinds-of-approval)
 - [Cards: every use](#cards-every-use)
 - [Which credentials need approval](#which-credentials-need-approval)
+- [Write credentials: sessions and the cap on a grant](#write-credentials-sessions-and-the-cap-on-a-grant)
 - [What the agent sees](#what-the-agent-sees)
 - [Deciding](#deciding)
 - [Grants](#grants)
@@ -75,9 +76,39 @@ curl -s -X POST https://ferrowarden.lan:3000/v1/admin/keys \
 
 A key policy can **never exempt** an item that carries the vault field. A policy that removes or narrows approval patterns is treated as a **widening** of access: the admin UI asks you to confirm it, as it does for more credentials or more methods.
 
-Approval is granted per **agent key**, **vault item** and **target origin** (scheme, host and port). The selector does not matter: approving `proxmox` covers `{{vault:proxmox}}`, `{{vault:proxmox:username}}` and `{{vault:proxmox:field:x}}` for that key at that origin. Captured sessions (`{{session:...}}`) never need approval themselves: the login that produced them did.
+Approval is granted per **agent key**, **vault item** and **target origin** (scheme, host and port). The selector does not matter: approving `proxmox` covers `{{vault:proxmox}}`, `{{vault:proxmox:username}}` and `{{vault:proxmox:field:x}}` for that key at that origin. A captured session (`{{session:...}}`) **inherits the approval of the request that produced it**: see [Write credentials](#write-credentials-sessions-and-the-cap-on-a-grant).
 
 The policy preview (`POST /v1/admin/keys/{id}/preview`) says which credentials the draft reaches would need approval and why (`vault_field`, `key_policy` or both), and, for a request you give it, which of its credentials would. A preview never creates an approval.
+
+## Write credentials: sessions and the cap on a grant
+
+Many services issue separate credentials for reading and for writing (Proxmox has a read-only API token and a login or token that can change things). The agent uses the read-only one freely. **Any use of the write one needs a person**, and nothing gets around that: not the agent, not its key policy, not a login's session.
+
+**Sessions inherit approval.** A request can [capture](sessions.md) a login's ticket or token from the answer and use it later as `{{session:NAME}}`. For a write credential, that session **is** write access. So a session remembers the items of the request that produced it which needed approval (its **source items**), with the reasons and the cap of each. Using the session goes through the approval gate for those items, exactly as if the request used them:
+
+- An active **grant** for that key, origin and item allows it.
+- Otherwise the request is held for approval like any other. The prompt (the admin UI, `GET /v1/admin/approvals` and the notification) says which session it came in through and from which credential: "session `pve_ticket`, from `proxmox_write`".
+- A request that uses **only sessions**, with no `{{vault:...}}` placeholder at all, goes through the gate too when a session has source items.
+- A **one-shot approval** (a card, an item whose cap is `0`) covers one request only, and does not carry over to a later use of the session.
+- A session made from a request that needed no approval behaves as it always did. A session made by a request that itself used a session inherits that session's sources too.
+- The reasons are the **union** of the stored ones and what the item and the key's policy say now: removing the `ferrowarden_approval` field after the login does not free its sessions. The cap is the **smaller** of the stored one and the item's now.
+- **A session never outlives its source being allowed.** If the source item is gone from the vault, replaced by another item of the same name, no longer bound to the session's host, hidden from the key by its policy or set to ask for the master password again, the session is dropped (a `session_delete` event with the cause `source_changed`) at the vault sync that sees it, or at the use that finds it, whichever comes first. A key revoke, a policy change and a vault lock already drop every session of the key.
+- A request that uses a payment card cannot capture a session, as before.
+
+**The cap on a grant.** An item can say how long a grant for it may be, with the reserved field **`ferrowarden_approval_max_minutes`** (a custom field on a Vaultwarden item, a `custom_metadata` key on a [KV secret](kv-backend.md)): a whole number of minutes from `0` to `approval.max_grant_minutes`. A write token might allow 15 minutes while other items allow a day.
+
+- **`0` means every use needs its own approval**, like a card: no grant, exactly one request (below).
+- **An unreadable or out-of-range value is treated as `0`** (fail closed): not a whole number (`15m`, `-1`, `1.5`, empty), above `approval.max_grant_minutes`, or given twice. The sync reports the count as `warnings.approval_max_minutes_invalid` in the `vault_sync` event, and logs a warning.
+- **A cap does not make an item need approval.** An item with a cap and no `ferrowarden_approval` field is not asked about because of it: set the field too (or list the item in a key's `approval` patterns, where the cap then applies). The sync counts such items as `warnings.approval_max_minutes_without_approval` so the missing field is noticed.
+- **The effective maximum** of an approval is the **smallest cap among the items it covers**, the sessions' source items included, and never more than `approval.max_grant_minutes`. The prompt, the admin UI and `GET /v1/admin/approvals` show it (`max_minutes`) and which credential set it (`max_minutes_credential`); the grant's event records the minutes chosen and the maximum.
+- The cap bounds a grant **when it is given**: lowering it later does not shorten a grant that exists. A cap that comes down while a request waits for approval is applied to that approval, and a request that was approved as a grant when its cap has since become `0` is refused (`400`: send it again).
+
+**The approver chooses the length, up to the maximum.**
+
+- **Admin web UI:** the form shows the effective maximum and which item set it, offers only the presets (5, 15, 60, 240 minutes) that fit, and refuses a longer number with a message that names the maximum. Nothing is cut to fit.
+- **Admin API:** `POST /v1/admin/approvals/{id}/approve` with `{ "minutes": N }`. Longer than the effective maximum is `400` with `code` `grant_too_long`, naming the maximum; the approval stays open.
+
+**With an effective maximum of `0`** (a covered item needs approval for every use) approving lets exactly the request through that was held, or its identical retry if it was not held (within `approval.pending_ttl_secs`), and makes no grant. It is the mechanism of [cards](#cards-every-use): identified by a fingerprint of the request as the agent sent it (key, method, URL, headers, body, `capture` entries, the items and the sessions it uses). The next use asks again. In the UI there is no duration field: the button approves this one request, and the page says so. In the API the body is **absent, `{}` or `{ "minutes": 0 }`** (any `minutes` above 0 is `400` `grant_too_long`), and the answer has `"one_shot": true` and `"max_minutes": 0`. The approval's `kind` stays `forward`; `one_shot` and `max_minutes` tell them apart. The `forward` event's `approval` detail is `one_shot`.
 
 ## What the agent sees
 
@@ -111,7 +142,7 @@ These codes are stable, and are also the event reason codes ([events.md](events.
 
 ## Deciding
 
-**Admin web UI.** The **Approvals** page lists the approvals waiting for a decision and the live grants. The navigation shows how many are waiting. The page of one approval shows the agent key, the credentials and why each needs approval, the method, the target's scheme, host and port, the path, the full URL **as the agent sent it** (with placeholders, never values), the request id and when the approval was opened and closes. Approve takes a duration: presets of 5, 15, 60 and 240 minutes, or a number of minutes from 1 to `approval.max_grant_minutes`. Deny needs nothing more.
+**Admin web UI.** The **Approvals** page lists the approvals waiting for a decision and the live grants. The navigation shows how many are waiting. The page of one approval shows the agent key, the credentials and why each needs approval, the method, the target's scheme, host and port, the path, the full URL **as the agent sent it** (with placeholders, never values), the request id and when the approval was opened and closes. Approve takes a duration: presets of 5, 15, 60 and 240 minutes (only those up to the approval's maximum), or a number of minutes from 1 to the approval's maximum (`approval.max_grant_minutes`, or less when an item's `ferrowarden_approval_max_minutes` is lower: the page says which). With a maximum of 0 there is no duration: the button approves this one request. Deny needs nothing more.
 
 Approve, Deny and Revoke are **sensitive actions**, like creating a key: they need a sign-in with the vault master password within the last 10 minutes, the session's CSRF token and a same-origin request. A link in a notification opens the approval page; it asks you to sign in first when needed, and brings you back. The id in a link is **not** a capability: it is unguessable (at least 128 bits), but approving always needs a signed-in session. The approver recorded in events is the vault account you signed in as.
 
@@ -120,7 +151,7 @@ Approve, Deny and Revoke are **sensitive actions**, like creating a key: they ne
 | Route | |
 |---|---|
 | `GET /v1/admin/approvals` | the pending approvals and the live grants |
-| `POST /v1/admin/approvals/{id}/approve` | a `forward` approval: body `{ "minutes": N }`, required, 1 to `approval.max_grant_minutes`, strict JSON, no default. A `create` or `rotate` approval: **no body** (or `{}`); a `minutes` there is a `400`. The answer says the `kind` |
+| `POST /v1/admin/approvals/{id}/approve` | a `forward` approval: body `{ "minutes": N }`, required, 1 to the approval's `max_minutes` (at most `approval.max_grant_minutes`), strict JSON, no default; longer is `400` `grant_too_long`. A `forward` approval whose `max_minutes` is `0`, a `create`, a `rotate` and a `card_use` approval: **no body** (or `{}`; a `forward` one also takes `{ "minutes": 0 }`); a `minutes` on a create, rotate or card use is a `400`. The answer says the `kind` |
 | `POST /v1/admin/approvals/{id}/deny` | no body |
 | `DELETE /v1/admin/grants/{id}` | end a grant early |
 
@@ -181,7 +212,7 @@ When Ferrowarden stops, held requests are answered `approval_pending` at once in
 
 ## Events and metrics
 
-Events (never a value): every approval event carries `kind` (`forward`, `create`, `rotate` or `card_use`; a card use has a `card_use` object with the card names and the names of the values used, and the `forward` event's `approval` detail is `card_use` once the gate let it through, with `card_use: true` on every forward that reached the card gate). `approval_requested` (key, credentials, reasons, method, host, path without query, approval id, expiry, link; for a create, the `create` object instead of the request; for a rotation, the `rotate` object), `approval_granted` (approver, minutes, grant expiry), `approval_denied` (approver), `approval_expired` (with `cause`: `timeout`, `key_revoke`, `key_policy_change` or `vault_lock`), `grant_revoked` (approver, grant id) and `grant_expired`. The `forward` event has an `approval` detail when the gate ran: `granted_by_grant`, `approved_while_waiting`, `pending`, `denied` or `limit_reached`. See [events.md](events.md).
+Events (never a value): every approval event carries `kind` (`forward`, `create`, `rotate` or `card_use`; a card use has a `card_use` object with the card names and the names of the values used, and the `forward` event's `approval` detail is `card_use` once the gate let it through, with `card_use: true` on every forward that reached the card gate). `approval_requested` (key, credentials, reasons, method, host, path without query, approval id, expiry, link; for a create, the `create` object instead of the request; for a rotation, the `rotate` object), `approval_granted` (approver, minutes, the maximum it could have been, grant expiry), `approval_denied` (approver), `approval_expired` (with `cause`: `timeout`, `key_revoke`, `key_policy_change` or `vault_lock`), `grant_revoked` (approver, grant id) and `grant_expired`. The `forward` event has an `approval` detail when the gate ran: `granted_by_grant`, `approved_while_waiting`, `one_shot` (an item that needs approval for every use, approved for that one request), `card_use`, `pending`, `denied` or `limit_reached`. See [events.md](events.md).
 
 Metrics: `ferrowarden_card_uses_total{outcome}` (`approved`, `denied`, `pending`, `limit_reached`; `ferrowarden_forward_approval_total{result}` also gains `card_use`), `ferrowarden_approval_requests_total{outcome}` (`granted`, `denied`, `expired`, `limit_reached`), `ferrowarden_approvals_pending`, `ferrowarden_approval_grants_active` and `ferrowarden_forward_approval_total{result}`. See [metrics.md](metrics.md).
 

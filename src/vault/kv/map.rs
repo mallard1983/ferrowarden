@@ -36,8 +36,9 @@ use zeroize::{Zeroize, Zeroizing};
 use super::api::{obj, Obj, SecretMetadata};
 use crate::error::{FerroError, FerroResult};
 use crate::vault::model::{
-    approval_field_valid, is_approval_field_name, is_next_field_name, is_rotation_field_name,
-    CredentialEntry, FieldInfo, FieldKind, ItemKind, BINDINGS_FIELD, CREATED_BY_FIELD,
+    approval_field_valid, is_approval_field_name, is_approval_max_field_name, is_next_field_name,
+    is_rotation_field_name, ApprovalCap, CredentialEntry, FieldInfo, FieldKind, ItemKind,
+    BINDINGS_FIELD, CREATED_BY_FIELD,
 };
 use crate::vault::rotation::{
     is_rotate_date_field_name, is_rotate_days_field_name, is_rotation_reminder_field_name, resolve,
@@ -205,6 +206,7 @@ pub fn is_reserved_key(key: &str) -> bool {
     is_next_field_name(key)
         || is_rotation_field_name(key)
         || is_approval_field_name(key)
+        || is_approval_max_field_name(key)
         || is_rotation_reminder_field_name(key)
         || key == BINDINGS_FIELD
         || key == CREATED_BY_FIELD
@@ -221,6 +223,8 @@ pub struct Reserved {
     pub approval_required: bool,
     /// ... and its value is not `required`.
     pub approval_invalid: bool,
+    /// `ferrowarden_approval_max_minutes`: the longest grant for the secret.
+    pub approval_cap: ApprovalCap,
     pub rotate_days: FieldValue,
     pub rotate_date: FieldValue,
 }
@@ -258,6 +262,8 @@ pub fn read_custom_metadata(
             if !approval_field_valid(value) {
                 out.approval_invalid = true;
             }
+        } else if is_approval_max_field_name(key) {
+            out.approval_cap = out.approval_cap.again(value);
         } else if is_rotate_days_field_name(key) {
             out.rotate_days = reminder(&out.rotate_days, value);
         } else if is_rotate_date_field_name(key) {
@@ -658,6 +664,7 @@ pub fn build_entry(
         reprompt: false,
         approval_required: reserved.approval_required,
         approval_field_invalid: reserved.approval_invalid,
+        approval_cap: reserved.approval_cap,
         // Rotation is part 3: the pending value is not offered yet.
         has_next: false,
         rotation_id: None,

@@ -29,6 +29,72 @@ pub fn approval_field_valid(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case("required")
 }
 
+/// Name of the reserved custom field (a `custom_metadata` key on KV) that caps
+/// how long a grant for the credential can last, in minutes
+/// (docs/approvals.md). `0` means every use needs its own approval. It never
+/// makes an item need approval by itself. Not offered as a selectable field.
+pub const APPROVAL_MAX_MINUTES_FIELD: &str = "ferrowarden_approval_max_minutes";
+
+/// Is a custom field named `name` the grant-cap field? Trimmed and in any
+/// letter case, like [`is_approval_field_name`].
+pub fn is_approval_max_field_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(APPROVAL_MAX_MINUTES_FIELD)
+}
+
+/// What an item's `ferrowarden_approval_max_minutes` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalCap {
+    /// No such field: the global `approval.max_grant_minutes` applies.
+    #[default]
+    Absent,
+    /// A whole number of minutes (the range is checked against the global
+    /// maximum by [`ApprovalCap::effective`]).
+    Minutes(u32),
+    /// There, but not a whole number (or given twice): fail closed.
+    Invalid,
+}
+
+impl ApprovalCap {
+    /// Read a field's value: digits only, once trimmed, and small enough for
+    /// a `u32`. Anything else is [`ApprovalCap::Invalid`].
+    pub fn parse(value: &str) -> Self {
+        let text = value.trim();
+        if text.is_empty() || text.len() > 10 || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return ApprovalCap::Invalid;
+        }
+        text.parse()
+            .map_or(ApprovalCap::Invalid, ApprovalCap::Minutes)
+    }
+
+    /// A second field of the same name: ambiguous, so unusable.
+    pub fn again(self, value: &str) -> Self {
+        match self {
+            ApprovalCap::Absent => Self::parse(value),
+            _ => ApprovalCap::Invalid,
+        }
+    }
+
+    /// The cap in force, in minutes, under the global maximum `global`: the
+    /// field's number, or `global` with no field. An unreadable value or one
+    /// above `global` is `0` (every use needs its own approval).
+    pub fn effective(self, global: u32) -> u32 {
+        match self {
+            ApprovalCap::Absent => global,
+            ApprovalCap::Minutes(n) if n <= global => n,
+            ApprovalCap::Minutes(_) | ApprovalCap::Invalid => 0,
+        }
+    }
+
+    /// The field is there but unusable under `global` (the sync warns).
+    pub fn unusable(self, global: u32) -> bool {
+        match self {
+            ApprovalCap::Absent => false,
+            ApprovalCap::Minutes(n) => n > global,
+            ApprovalCap::Invalid => true,
+        }
+    }
+}
+
 /// Name of the reserved custom field that records which agent key created an
 /// item (docs/managed-credentials.md). A plain text field, written when
 /// Ferrowarden creates an item; shown like any other field.
@@ -297,6 +363,9 @@ pub struct CredentialEntry {
     /// The field's value is not `required`: it still means required, and the
     /// sync reports it as a warning so the operator can fix the spelling.
     pub approval_field_invalid: bool,
+    /// The item's `ferrowarden_approval_max_minutes`: the longest grant for
+    /// it ([`ApprovalCap`]).
+    pub approval_cap: ApprovalCap,
     /// A rotation has started and is waiting to be committed or aborted: the
     /// item has a `ferrowarden_next` field.
     pub has_next: bool,
@@ -343,6 +412,7 @@ impl CredentialEntry {
             reprompt: false,
             approval_required: false,
             approval_field_invalid: false,
+            approval_cap: ApprovalCap::Absent,
             has_next: false,
             rotation_id: None,
             next_replaced: false,
@@ -484,6 +554,12 @@ pub struct SyncStats {
     /// Items whose `ferrowarden_approval` value is not `required`, as of the
     /// last listing (to report a change once, not on every refresh).
     approval_invalid: std::sync::atomic::AtomicU64,
+    /// Items whose `ferrowarden_approval_max_minutes` cannot be used, as of the
+    /// last listing (to report a change once, not on every refresh).
+    cap_invalid: std::sync::atomic::AtomicU64,
+    /// Items with a `ferrowarden_approval_max_minutes` but no
+    /// `ferrowarden_approval`, as of the last listing.
+    cap_orphan: std::sync::atomic::AtomicU64,
     /// Items with an unusable rotation reminder field, as of the last
     /// listing (to report a change once, not on every refresh).
     rotation_invalid: std::sync::atomic::AtomicU64,
@@ -510,6 +586,24 @@ impl SyncStats {
     /// is not `required`; returns the number before.
     pub fn swap_approval_invalid(&self, n: usize) -> u64 {
         self.approval_invalid.swap(
+            u64::try_from(n).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        )
+    }
+
+    /// Record how many items have an unusable grant cap; returns the number
+    /// before.
+    pub fn swap_cap_invalid(&self, n: usize) -> u64 {
+        self.cap_invalid.swap(
+            u64::try_from(n).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        )
+    }
+
+    /// Record how many items have a grant cap but no approval field; returns
+    /// the number before.
+    pub fn swap_cap_orphan(&self, n: usize) -> u64 {
+        self.cap_orphan.swap(
             u64::try_from(n).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         )

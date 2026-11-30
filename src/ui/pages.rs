@@ -357,6 +357,9 @@ pub struct ApprovalListRow {
     pub is_rotate: bool,
     /// A payment card is used: this one request needs approval, every time.
     pub is_card: bool,
+    /// A forward with a credential that needs approval for every use: this one
+    /// request, no grant.
+    pub is_once: bool,
     pub key_name: String,
     pub credentials: Vec<ApprovalRow>,
     /// For a create or a rotation: the collection involved.
@@ -417,6 +420,17 @@ pub struct ApprovalDetail {
     /// The other credentials a card use also uses (names): decided by the
     /// same one approval.
     pub card_also: Vec<String>,
+    /// A forward with a credential that needs approval for every use: approving
+    /// lets this one request through and makes no grant, so there is no
+    /// duration to choose.
+    pub is_once: bool,
+    /// The longest grant this approval may give, in minutes (0: no grant).
+    pub max_minutes: u32,
+    /// The credential whose cap set `max_minutes` (empty: only the global
+    /// maximum applies).
+    pub max_item: String,
+    /// The sessions the request uses whose source credentials need approval.
+    pub sessions: Vec<SessionRow>,
     /// What a create asks for (empty strings and lists otherwise).
     pub create: CreateRow,
     /// What a rotation asks for (empty strings otherwise).
@@ -432,6 +446,12 @@ pub struct ApprovalDetail {
     pub request_id: String,
     pub created: String,
     pub expires: String,
+}
+
+/// A session the request uses and the credential it was captured from.
+pub struct SessionRow {
+    pub session: String,
+    pub item: String,
 }
 
 /// One card item of a card use, with the values the request uses

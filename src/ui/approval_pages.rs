@@ -34,7 +34,7 @@ use crate::ui::admin_pages::{begin_post, caller, fmt_time, nav};
 use crate::ui::handlers::{page, Reply};
 use crate::ui::pages::{
     ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, CardUseRow,
-    CreateRow, GrantRow, Preset, RotateRow, RotationRow,
+    CreateRow, GrantRow, Preset, RotateRow, RotationRow, SessionRow,
 };
 use crate::ui::session::SessionView;
 use crate::ui::web::{parse_form, Transport};
@@ -61,6 +61,9 @@ fn notice_text(code: &str) -> Option<&'static str> {
         ),
         "approved_card" => Some(
             "Approved. Ferrowarden sends that one request now, with the card's values filled in; the agent never sees them. This approval covers that one request only: the next use of the card asks again.",
+        ),
+        "approved_once" => Some(
+            "Approved. Ferrowarden sends that one request now, with the credentials filled in; the agent never sees them. This approval covers that one request only: the next use asks again.",
         ),
         "rotation_aborted" => Some(
             "Rotation aborted. The pending new password was removed and the item's password is unchanged. The discarded value is kept in the item's password history in the vault.",
@@ -94,6 +97,13 @@ fn row(need: &ApprovalNeed) -> ApprovalRow {
         name: need.item.clone(),
         why: why.join(" and "),
     }
+}
+
+/// A forward whose approval covers one request and makes no grant: a
+/// credential it covers needs approval for every use (a card has its own
+/// page).
+fn is_once(v: &PendingView) -> bool {
+    v.kind == approvals::ApprovalKind::Forward && v.is_one_shot()
 }
 
 /// `scheme://host[:port]`.
@@ -150,6 +160,7 @@ fn pending_row(v: &PendingView) -> ApprovalListRow {
         is_create: v.create.is_some(),
         is_rotate: v.rotate.is_some(),
         is_card: v.card.is_some(),
+        is_once: is_once(v),
         key_name: v.key_name.clone(),
         collection: v
             .create
@@ -341,12 +352,21 @@ async fn pending_rotations(ui: &UiState) -> Vec<RotationRow> {
 
 // -- The detail page --------------------------------------------------------------
 
-fn presets(selected: Option<u32>) -> Vec<Preset> {
-    PRESETS
-        .iter()
+/// The presets that fit under `max` minutes, the longest of the allowed ones
+/// being selected when the default is too long.
+fn presets(selected: Option<u32>, max: u32) -> Vec<Preset> {
+    let allowed: Vec<u32> = PRESETS.iter().copied().filter(|m| *m <= max).collect();
+    let wanted = selected.or(Some(DEFAULT_PRESET));
+    let checked = if allowed.iter().any(|m| Some(*m) == wanted) {
+        wanted
+    } else {
+        allowed.last().copied()
+    };
+    allowed
+        .into_iter()
         .map(|m| Preset {
-            minutes: *m,
-            checked: Some(*m) == selected.or(Some(DEFAULT_PRESET)),
+            minutes: m,
+            checked: Some(m) == checked,
         })
         .collect()
 }
@@ -375,6 +395,17 @@ fn detail_page(
                 is_card: v.card.is_some(),
                 card_uses: card_rows(v),
                 card_also: v.card.iter().flat_map(|c| c.others.clone()).collect(),
+                is_once: is_once(v),
+                max_minutes: v.max_minutes,
+                max_item: v.max_item.clone().unwrap_or_default(),
+                sessions: v
+                    .via
+                    .iter()
+                    .map(|s| SessionRow {
+                        session: s.session.clone(),
+                        item: s.item.clone(),
+                    })
+                    .collect(),
                 create: create_row(v),
                 rotate: rotate_row(v),
                 key_id: v.key_id.clone(),
@@ -388,8 +419,8 @@ fn detail_page(
                 created: fmt_time(v.created),
                 expires: fmt_time(v.expires),
             },
-            presets: presets(None),
-            max_minutes: ui.app.config.approval.max_grant_minutes,
+            presets: presets(None, v.max_minutes),
+            max_minutes: v.max_minutes,
         }
         .render(),
     )
@@ -451,6 +482,29 @@ fn minutes_of(preset: Option<&str>, custom: Option<&str>) -> Result<u64, &'stati
     text.parse().map_err(|_| BAD)
 }
 
+/// Why a length was not accepted.
+enum Refusal {
+    /// Not a number, or nothing chosen.
+    Text(&'static str),
+    /// Longer than the approval may give.
+    TooLong,
+    /// Zero, or otherwise out of range.
+    Range,
+}
+
+/// The message for a length above the maximum: it says what the maximum is
+/// and which credential sets it (nothing is cut to fit).
+fn too_long_text(max: u32, item: Option<&str>) -> String {
+    match item {
+        Some(item) => format!(
+            "That is too long: this approval may last at most {max} minutes, the cap of the credential {item}. Choose {max} minutes or fewer."
+        ),
+        None => format!(
+            "That is too long: this approval may last at most {max} minutes (approval.max_grant_minutes). Choose {max} minutes or fewer."
+        ),
+    }
+}
+
 pub async fn approve_post(
     State(ui): State<Arc<UiState>>,
     ctx: RequestContext,
@@ -477,31 +531,31 @@ pub async fn approve_post(
     if let Err(redirect) = ui.require_sudo(&view, &format!("/ui/approvals/{id}")) {
         return redirect;
     }
-    // An approval to create a credential, to rotate one or to use a card has
-    // no duration: it allows exactly one operation, once. Approve or deny,
-    // nothing else.
-    let one_shot = ui.app.approvals.kind_of(&id, Utc::now());
-    if matches!(
-        one_shot,
-        Some(
-            approvals::ApprovalKind::Create
-                | approvals::ApprovalKind::Rotate
-                | approvals::ApprovalKind::CardUse
-        )
-    ) {
+    // An approval to create a credential, to rotate one, to use a card or to
+    // use a credential that needs approval for every use has no duration: it
+    // allows exactly one operation, once. Approve or deny, nothing else.
+    let open = ui.app.approvals.get(&id, Utc::now());
+    let one_shot = open.as_ref().filter(|v| v.is_one_shot()).map(|v| v.kind);
+    if let Some(kind) = one_shot {
         if form.take("preset").is_some() || form.take("minutes").is_some() {
             let email = ui.account_email().await.unwrap_or_default();
-            return match ui.app.approvals.get(&id, Utc::now()) {
+            return match &open {
                 Some(v) => detail_page(
                     &ui,
                     &view,
                     &email,
-                    &v,
+                    v,
                     StatusCode::BAD_REQUEST,
-                    Some(if one_shot == Some(approvals::ApprovalKind::CardUse) {
-                        "An approval to use a card has no duration: it covers that one request."
-                    } else {
-                        "An approval to create a credential has no duration: it covers that one credential."
+                    Some(match kind {
+                        approvals::ApprovalKind::CardUse => {
+                            "An approval to use a card has no duration: it covers that one request."
+                        }
+                        approvals::ApprovalKind::Forward => {
+                            "This approval has no duration: a credential in the request needs approval for every use, so it covers that one request."
+                        }
+                        _ => {
+                            "An approval to create a credential has no duration: it covers that one credential."
+                        }
                     }),
                 ),
                 None => no_longer_pending(&ui, &view).await,
@@ -513,11 +567,14 @@ pub async fn approve_post(
             &id,
             &approver(&ui).await,
         ) {
-            Ok(_) if one_shot == Some(approvals::ApprovalKind::Rotate) => {
+            Ok(_) if kind == approvals::ApprovalKind::Rotate => {
                 Reply::redirect("/ui/approvals?m=approved_rotate")
             }
-            Ok(_) if one_shot == Some(approvals::ApprovalKind::CardUse) => {
+            Ok(_) if kind == approvals::ApprovalKind::CardUse => {
                 Reply::redirect("/ui/approvals?m=approved_card")
+            }
+            Ok(_) if kind == approvals::ApprovalKind::Forward => {
+                Reply::redirect("/ui/approvals?m=approved_once")
             }
             Ok(_) => Reply::redirect("/ui/approvals?m=approved_create"),
             Err(e) => failed(&ui, &view, &e).await,
@@ -525,25 +582,30 @@ pub async fn approve_post(
     }
     let preset = form.take("preset");
     let custom = form.take("minutes");
+    // The longest this approval may give: the smallest cap among its
+    // credentials. A longer length is refused with the maximum named, never
+    // cut to fit.
+    let max = open.as_ref().map_or(1, |v| v.max_minutes);
+    let max_item = open.as_ref().and_then(|v| v.max_item.clone());
     let minutes = minutes_of(
         preset.as_ref().map(|p| p.as_str()),
         custom.as_ref().map(|c| c.as_str()),
     )
+    .map_err(Refusal::Text)
     .and_then(|m| {
-        approval_service::check_minutes(ui.app.config.approval.max_grant_minutes, m)
-            .map_err(|_| "out of range")
+        approval_service::check_minutes(max, m).map_err(|e| match e {
+            FerroError::GrantTooLong { .. } => Refusal::TooLong,
+            _ => Refusal::Range,
+        })
     });
     let email = ui.account_email().await.unwrap_or_default();
     let minutes = match minutes {
         Ok(m) => m,
         Err(text) => {
-            let text = if text == "out of range" {
-                format!(
-                    "The grant must last from 1 to {} minutes.",
-                    ui.app.config.approval.max_grant_minutes
-                )
-            } else {
-                text.to_string()
+            let text = match text {
+                Refusal::Text(text) => text.to_string(),
+                Refusal::TooLong => too_long_text(max, max_item.as_deref()),
+                Refusal::Range => format!("The grant must last from 1 to {max} minutes."),
             };
             return match ui.app.approvals.get(&id, Utc::now()) {
                 Some(v) => {

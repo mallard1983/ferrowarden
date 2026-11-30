@@ -68,6 +68,30 @@ pub async fn refresh_synced(state: &AppState) -> FerroResult<bool> {
             let warn_approval = state.sync_stats.swap_approval_invalid(approval_invalid)
                 != approval_invalid as u64
                 && approval_invalid > 0;
+            // Items whose `ferrowarden_approval_max_minutes` cannot be used (not
+            // a whole number, given twice, or above `approval.max_grant_minutes`)
+            // are treated as `0` (every use needs its own approval), and an item
+            // with a cap but no `ferrowarden_approval` field is not made to need
+            // approval by it. Both reported when the number changes.
+            let global_max = state.config.approval.max_grant_minutes;
+            let cap_invalid = map
+                .values()
+                .flatten()
+                .filter(|e| e.approval_cap.unusable(global_max))
+                .count();
+            let warn_cap_invalid = state.sync_stats.swap_cap_invalid(cap_invalid)
+                != cap_invalid as u64
+                && cap_invalid > 0;
+            let cap_orphan = map
+                .values()
+                .flatten()
+                .filter(|e| {
+                    e.approval_cap != crate::vault::model::ApprovalCap::Absent
+                        && !e.approval_required
+                })
+                .count();
+            let warn_cap_orphan =
+                state.sync_stats.swap_cap_orphan(cap_orphan) != cap_orphan as u64 && cap_orphan > 0;
             // Items with a rotation reminder field that cannot be used (a
             // value that does not parse, a repeated field): reported when the
             // number changes, so the operator can fix it. The item is simply
@@ -89,9 +113,19 @@ pub async fn refresh_synced(state: &AppState) -> FerroResult<bool> {
                 .collect();
             let previous = std::mem::replace(&mut *state.credentials.write().await, map).len();
             report_managed(state).await;
+            // A session never outlives its source being allowed: the vault
+            // just changed, so the ones whose source item is gone, replaced,
+            // unbound or hidden from the key are dropped now.
+            crate::sessions::sources::prune(state).await;
             tracing::debug!(credential_count = count, "Credential cache refreshed");
             let excluded = listing.excluded.filter(|r| !r.is_empty());
-            if count != previous || excluded.is_some() || warn_approval || warn_rotation {
+            if count != previous
+                || excluded.is_some()
+                || warn_approval
+                || warn_rotation
+                || warn_cap_invalid
+                || warn_cap_orphan
+            {
                 let mut event = SecurityEvent::new(Action::VaultSync)
                     .detail("credential_count", count)
                     .detail("previous", previous);
@@ -116,6 +150,26 @@ pub async fn refresh_synced(state: &AppState) -> FerroResult<bool> {
                     warnings.insert(
                         "approval_field_invalid".to_string(),
                         approval_invalid.into(),
+                    );
+                }
+                if warn_cap_invalid {
+                    tracing::warn!(
+                        items = cap_invalid,
+                        "Vault items have a ferrowarden_approval_max_minutes that is not a whole number from 0 to approval.max_grant_minutes; it is treated as 0 (every use needs its own approval)"
+                    );
+                    warnings.insert(
+                        "approval_max_minutes_invalid".to_string(),
+                        cap_invalid.into(),
+                    );
+                }
+                if warn_cap_orphan {
+                    tracing::warn!(
+                        items = cap_orphan,
+                        "Vault items have a ferrowarden_approval_max_minutes but no ferrowarden_approval field; the cap does not make them need approval"
+                    );
+                    warnings.insert(
+                        "approval_max_minutes_without_approval".to_string(),
+                        cap_orphan.into(),
                     );
                 }
                 if warn_rotation {

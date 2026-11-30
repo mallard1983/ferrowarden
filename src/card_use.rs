@@ -47,6 +47,9 @@ struct Canonical<'a> {
     others: &'a [String],
     /// Name -> vault item id, for every item the request uses.
     items: &'a std::collections::BTreeMap<String, String>,
+    /// Session name -> the item it came from, for every session the request
+    /// uses (the approval covers those items too).
+    sessions: &'a [(String, String)],
 }
 
 /// The fingerprint of `req` as `agent_id` sent it, using the card items and
@@ -60,6 +63,43 @@ pub fn fingerprint(
     capture: Option<&[CaptureSpec]>,
     cards: &CardDetail,
     item_ids: &std::collections::BTreeMap<String, String>,
+    sessions: &[(String, String)],
+) -> FerroResult<String> {
+    fingerprint_of(
+        "card_use", agent_id, req, capture, cards, item_ids, sessions,
+    )
+}
+
+/// The fingerprint of a request that needs approval for every use but uses no
+/// card (an item whose `ferrowarden_approval_max_minutes` is `0`, here or in a
+/// session's source): made like a card's, and kept apart from it.
+pub fn once_fingerprint(
+    agent_id: &str,
+    req: &ProxyRequest,
+    capture: Option<&[CaptureSpec]>,
+    others: &CardDetail,
+    item_ids: &std::collections::BTreeMap<String, String>,
+    sessions: &[(String, String)],
+) -> FerroResult<String> {
+    fingerprint_of(
+        "forward_once",
+        agent_id,
+        req,
+        capture,
+        others,
+        item_ids,
+        sessions,
+    )
+}
+
+fn fingerprint_of(
+    purpose: &'static str,
+    agent_id: &str,
+    req: &ProxyRequest,
+    capture: Option<&[CaptureSpec]>,
+    cards: &CardDetail,
+    item_ids: &std::collections::BTreeMap<String, String>,
+    sessions: &[(String, String)],
 ) -> FerroResult<String> {
     let mut headers: Vec<(&str, &str)> = req
         .headers
@@ -68,7 +108,7 @@ pub fn fingerprint(
         .collect();
     headers.sort_unstable();
     let canonical = Canonical {
-        purpose: "card_use",
+        purpose,
         agent: agent_id,
         method: &req.method,
         url: &req.url,
@@ -86,6 +126,7 @@ pub fn fingerprint(
             .collect(),
         others: &cards.others,
         items: item_ids,
+        sessions,
     };
     let text = serde_json::to_string(&canonical)
         .map_err(|_| FerroError::Internal("a card request could not be identified".to_string()))?;

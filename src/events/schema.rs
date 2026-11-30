@@ -691,7 +691,9 @@ impl From<&FerroError> for Reason {
             FerroError::ApprovalPending { .. } => Reason::ApprovalPending,
             FerroError::ApprovalDenied => Reason::ApprovalDenied,
             FerroError::ApprovalLimitReached => Reason::ApprovalLimitReached,
-            FerroError::ApprovalNotPending | FerroError::GrantNotFound => Reason::InvalidRequest,
+            FerroError::ApprovalNotPending
+            | FerroError::GrantNotFound
+            | FerroError::GrantTooLong { .. } => Reason::InvalidRequest,
             FerroError::CredentialCreateDisabled => Reason::CredentialCreateDisabled,
             FerroError::CredentialCreateOutOfScope(_) => Reason::CredentialCreateOutOfScope,
             FerroError::CredentialExists(_) => Reason::CredentialExists,

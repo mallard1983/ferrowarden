@@ -39,6 +39,11 @@
 //!   covers starting the rotation; committing or aborting it needs no second
 //!   approval.
 //!
+//! * a forward request that needs approval **for every use**: an item whose
+//!   `ferrowarden_approval_max_minutes` is `0`. The same one-shot approval as a
+//!   card (kind `forward`, `max_minutes` 0): it covers exactly that request,
+//!   is identified by a fingerprint of it, and makes no grant.
+//!
 //! * `card_use`: a forward request that uses a **payment card** (only possible
 //!   when `vault.allow_cards` is on). **Every single use** of a card needs a
 //!   human's approval of that exact request, whatever the key's policy or the
@@ -47,6 +52,11 @@
 //!   (key, method, URL, headers, body, the card items) and is consumed by the
 //!   first request that matches: it never becomes a grant, and a second
 //!   identical request needs a new approval. Grants never cover a card.
+//!
+//! **Sessions** (`sessions::sources`): a request that uses `{{session:NAME}}`
+//! needs approval for the items the session was captured from, as if it used
+//! them. **Caps** ([`Limits`]): an approval is never longer than the smallest
+//! `ferrowarden_approval_max_minutes` among the items it covers.
 //!
 //! Decisions (approve, deny, revoke a grant) are made by
 //! `api::approval_service`, which only the admin API and the admin UI call.
@@ -190,6 +200,125 @@ pub fn needs(required: &Required) -> Vec<ApprovalNeed> {
         .map(|(item, reasons)| ApprovalNeed {
             item: item.clone(),
             reasons: *reasons,
+        })
+        .collect()
+}
+
+/// A session a request uses and the item it came from (docs/sessions.md): the
+/// prompt says "session `NAME`, from `ITEM`".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionVia {
+    pub session: String,
+    pub item: String,
+}
+
+impl SessionVia {
+    pub fn to_json(&self) -> Value {
+        json!({ "session": self.session, "credential": self.item })
+    }
+}
+
+/// What limits and explains the approval of one request, besides the reasons:
+/// each item's cap, and the sessions the request uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Item -> the longest grant it allows, in minutes (`0`: every use needs
+    /// its own approval). An item not listed has no cap of its own.
+    pub caps: BTreeMap<String, u32>,
+    /// The sessions the request uses whose source items need approval.
+    pub via: Vec<SessionVia>,
+}
+
+impl Limits {
+    /// The cap of `item` under the global maximum `global_max`.
+    pub fn cap_of(&self, item: &str, global_max: u32) -> u32 {
+        self.caps
+            .get(item)
+            .map_or(global_max, |cap| (*cap).min(global_max))
+    }
+
+    /// The effective maximum of an approval covering `items`: the smallest
+    /// cap among them, never more than `global_max`, and the item that set it
+    /// (`None` when no item is stricter than the global maximum).
+    pub fn effective<'a>(
+        &self,
+        items: impl IntoIterator<Item = &'a str>,
+        global_max: u32,
+    ) -> (u32, Option<String>) {
+        let mut best = (global_max, None);
+        for item in items {
+            let cap = self.cap_of(item, global_max);
+            if cap < best.0 {
+                best = (cap, Some(item.to_string()));
+            }
+        }
+        best
+    }
+
+    /// Does one of `required` allow no grant at all (every use needs its own
+    /// approval)?
+    pub fn every_use(&self, required: &Required, global_max: u32) -> bool {
+        required
+            .keys()
+            .any(|item| self.cap_of(item, global_max) == 0)
+    }
+}
+
+/// What a request needs approval for: the items of its own placeholders (the
+/// vault field, the key policy) united with the source items of the sessions
+/// it uses, and the caps and sessions that go with them.
+///
+/// For a source item that is also used directly, the reasons are united and
+/// the smaller cap wins.
+pub fn requirements(
+    policy: &KeyPolicy,
+    plan: &crate::proxy::CredentialPlan,
+    inherited: &crate::sessions::Inherited,
+    global_max: u32,
+) -> (Required, Limits) {
+    let mut required = required_items(policy, &plan.approval_fields());
+    let mut caps = plan.approval_caps(global_max);
+    for (item, inh) in &inherited.items {
+        let reasons = required.entry(item.clone()).or_default();
+        reasons.vault_field |= inh.reasons.vault_field;
+        reasons.key_policy |= inh.reasons.key_policy;
+        reasons.every_use |= inh.reasons.every_use;
+        caps.entry(item.clone())
+            .and_modify(|c| *c = (*c).min(inh.cap))
+            .or_insert(inh.cap);
+    }
+    (
+        required,
+        Limits {
+            caps,
+            via: inherited.via.clone(),
+        },
+    )
+}
+
+/// The source items of a new session: the items of the request that needed
+/// approval, each with its reasons, its vault item id and its cap. Empty when
+/// the request needed none.
+pub fn session_sources(
+    required: &Required,
+    limits: &Limits,
+    item_ids: &BTreeMap<String, String>,
+    inherited: &crate::sessions::Inherited,
+    global_max: u32,
+) -> Vec<crate::sessions::ApprovalSource> {
+    required
+        .iter()
+        .filter(|(_, reasons)| reasons.any())
+        .filter_map(|(item, reasons)| {
+            let id = item_ids
+                .get(item)
+                .or_else(|| inherited.items.get(item).map(|i| &i.id))?;
+            Some(crate::sessions::ApprovalSource {
+                item: item.clone(),
+                item_id: id.clone(),
+                reasons: *reasons,
+                cap: limits.cap_of(item, global_max),
+            })
         })
         .collect()
 }
@@ -354,9 +483,24 @@ pub struct PendingView {
     pub request_id: String,
     pub created: DateTime<Utc>,
     pub expires: DateTime<Utc>,
+    /// The longest grant this approval may give, in minutes: the smallest cap
+    /// among its items, at most `approval.max_grant_minutes`. `0`: it covers
+    /// one request or operation only (every create, rotate and card use, and
+    /// a forward with an item that needs approval for every use).
+    pub max_minutes: u32,
+    /// The item whose cap set `max_minutes`, when it is below the global
+    /// maximum.
+    pub max_item: Option<String>,
+    /// The sessions the request uses whose source items need approval.
+    pub via: Vec<SessionVia>,
 }
 
 impl PendingView {
+    /// Approving makes no grant: it covers one request or operation.
+    pub fn is_one_shot(&self) -> bool {
+        self.max_minutes == 0
+    }
+
     pub fn item_names(&self) -> Vec<&str> {
         self.items.iter().map(|n| n.item.as_str()).collect()
     }
@@ -396,6 +540,13 @@ impl PendingView {
                 body["origin"] =
                     json!({ "scheme": self.scheme, "host": self.host, "port": self.port });
                 body["url"] = json!(self.url);
+                body["max_minutes"] = json!(self.max_minutes);
+                body["max_minutes_credential"] = json!(self.max_item);
+                body["one_shot"] = json!(self.is_one_shot());
+                if !self.via.is_empty() {
+                    body["sessions"] =
+                        Value::Array(self.via.iter().map(SessionVia::to_json).collect());
+                }
             }
         }
         body
@@ -532,6 +683,8 @@ pub struct AskFor<'a> {
     /// The URL as the agent sent it.
     pub url: &'a str,
     pub request_id: &'a str,
+    /// The caps of the request's items and the sessions it uses.
+    pub limits: &'a Limits,
 }
 
 /// The create request an approval is asked for.
@@ -592,6 +745,37 @@ struct OneShot<'a> {
     card: Option<CardDetail>,
     /// The request a card use is for: method, origin and URL.
     target: Option<(&'a str, &'a Origin, &'a str)>,
+    /// The item that allows no grant (a forward for every use), and the
+    /// sessions the request uses.
+    max_item: Option<String>,
+    via: Vec<SessionVia>,
+}
+
+/// The forward request that needs approval for every use, as an approval is
+/// asked for it.
+pub struct OnceAsk<'a> {
+    pub key_id: &'a str,
+    pub key_name: &'a str,
+    pub request_id: &'a str,
+    /// Identifies this one request (see `card_use::once_fingerprint`).
+    pub fingerprint: &'a str,
+    pub origin: &'a Origin,
+    pub method: &'a str,
+    /// The URL as the agent sent it (placeholders, never values).
+    pub url: &'a str,
+    pub required: &'a Required,
+    pub limits: &'a Limits,
+    pub global_max: u32,
+}
+
+/// The request a forward gate for every use decides on.
+pub struct OnceRequest<'a> {
+    pub fingerprint: &'a str,
+    pub required: &'a Required,
+    pub limits: &'a Limits,
+    pub method: &'a str,
+    pub url: &'a str,
+    pub origin: &'a Origin,
 }
 
 /// A held request counts against its key's `max_waiters_per_key` until this
@@ -636,6 +820,15 @@ pub enum Check {
 /// The approval is not pending (decided, expired or cleared): 409.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NotPending;
+
+/// Why [`ApprovalStore::approve`] gave no grant.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApproveError {
+    /// The approval is not pending, or is not one that gives a grant.
+    NotPending,
+    /// The grant is longer than the items allow; the approval stays open.
+    TooLong { max: u32 },
+}
 
 /// Approvals and grants removed together (a key revoked or changed, the vault
 /// locked), for the events that record them.
@@ -690,12 +883,19 @@ impl ApprovalStore {
             return Ok(Check::Denied);
         }
 
+        // The longest grant covering these items, and what set it.
+        let (max_minutes, max_item) = ask.limits.effective(
+            needed.iter().map(|item| item.as_str()),
+            cfg.max_grant_minutes,
+        );
+
         // 3. An open approval for exactly this key, origin and item set.
         let found = inner
             .pending
-            .values()
+            .values_mut()
             .find(|p| {
                 p.view.kind == ApprovalKind::Forward
+                    && p.fingerprint.is_none()
                     && p.view.key_id == ask.key_id
                     && p.origin.as_ref() == Some(ask.origin)
                     && p.view.expires > now
@@ -706,7 +906,21 @@ impl ApprovalStore {
                         .zip(&needed)
                         .all(|(n, item)| n.item == **item)
             })
-            .map(|p| (p.view.clone(), p.tx.subscribe()));
+            .map(|p| {
+                // A cap that came down since the prompt opened applies to it
+                // too (never the other way round), and a session that came
+                // in through another request is shown.
+                if max_minutes < p.view.max_minutes {
+                    p.view.max_minutes = max_minutes;
+                    p.view.max_item = max_item.clone();
+                }
+                for via in &ask.limits.via {
+                    if !p.view.via.contains(via) {
+                        p.view.via.push(via.clone());
+                    }
+                }
+                (p.view.clone(), p.tx.subscribe())
+            });
         let (view, rx, created) = match found {
             Some((view, rx)) => (view, rx, false),
             None => {
@@ -745,6 +959,9 @@ impl ApprovalStore {
                     request_id: truncate(ask.request_id, 64),
                     created: now,
                     expires: now + ttl,
+                    max_minutes,
+                    max_item,
+                    via: ask.limits.via.clone(),
                 };
                 let (tx, rx) = watch::channel(Decision::Pending);
                 inner.pending.insert(
@@ -786,6 +1003,8 @@ impl ApprovalStore {
             rotate: None,
             card: None,
             target: None,
+            max_item: None,
+            via: Vec::new(),
         };
         self.check_one_shot(&one, cfg, now)
     }
@@ -812,6 +1031,8 @@ impl ApprovalStore {
             rotate: Some(ask.detail.clone()),
             card: None,
             target: None,
+            max_item: None,
+            via: Vec::new(),
         };
         self.check_one_shot(&one, cfg, now)
     }
@@ -848,6 +1069,38 @@ impl ApprovalStore {
             rotate: None,
             card: Some(ask.detail.clone()),
             target: Some((ask.method, ask.origin, ask.url)),
+            max_item: None,
+            via: Vec::new(),
+        };
+        self.check_one_shot(&one, cfg, now)
+    }
+
+    /// The same for **one forward request that needs approval for every
+    /// use** (an item whose cap is `0`, here or in a session's source): the
+    /// same one-shot approval as a card, with the same limits and the same
+    /// denial cooldown. No grant is made, and no existing grant is looked at.
+    pub fn check_forward_once(
+        self: &Arc<Self>,
+        ask: &OnceAsk<'_>,
+        cfg: &ApprovalConfig,
+        now: DateTime<Utc>,
+    ) -> FerroResult<Check> {
+        let (_, max_item) = ask
+            .limits
+            .effective(ask.required.keys().map(String::as_str), ask.global_max);
+        let one = OneShot {
+            key_id: ask.key_id,
+            key_name: ask.key_name,
+            request_id: ask.request_id,
+            fingerprint: ask.fingerprint,
+            kind: ApprovalKind::Forward,
+            items: needs(ask.required),
+            create: None,
+            rotate: None,
+            card: None,
+            target: Some((ask.method, ask.origin, ask.url)),
+            max_item,
+            via: ask.limits.via.clone(),
         };
         self.check_one_shot(&one, cfg, now)
     }
@@ -925,6 +1178,9 @@ impl ApprovalStore {
                     request_id: truncate(ask.request_id, 64),
                     created: now,
                     expires: now + ttl,
+                    max_minutes: 0,
+                    max_item: ask.max_item.clone(),
+                    via: ask.via.clone(),
                 };
                 let (tx, rx) = watch::channel(Decision::Pending);
                 inner.pending.insert(
@@ -977,6 +1233,7 @@ impl ApprovalStore {
     }
 
     /// The kind of an open approval, if `id` is one.
+    #[cfg(test)]
     pub fn kind_of(&self, id: &str, now: DateTime<Utc>) -> Option<ApprovalKind> {
         self.lock()
             .pending
@@ -1009,17 +1266,30 @@ impl ApprovalStore {
         minutes: u32,
         approver: &str,
         now: DateTime<Utc>,
-    ) -> Result<(PendingView, GrantView), NotPending> {
+    ) -> Result<(PendingView, GrantView), ApproveError> {
         let mut inner = self.lock();
-        // Only a forward approval gives a grant: a create is approved with
-        // `approve_create`.
-        if !inner.pending.get(id).is_some_and(|p| {
-            p.view.expires > now && p.view.kind == ApprovalKind::Forward && p.origin.is_some()
-        }) {
-            return Err(NotPending);
+        // Only a forward approval with a grant gives one: a create, a card
+        // use or a forward for every use is approved with `approve_create`.
+        let Some(max) = inner
+            .pending
+            .get(id)
+            .filter(|p| {
+                p.view.expires > now
+                    && p.view.kind == ApprovalKind::Forward
+                    && p.origin.is_some()
+                    && p.fingerprint.is_none()
+            })
+            .map(|p| p.view.max_minutes)
+        else {
+            return Err(ApproveError::NotPending);
+        };
+        // The length is the approver's choice, up to the most the items allow:
+        // never silently cut, and refused while the approval stays open.
+        if minutes > max {
+            return Err(ApproveError::TooLong { max });
         }
         let Some(pending) = inner.pending.remove(id) else {
-            return Err(NotPending);
+            return Err(ApproveError::NotPending);
         };
         let view = &pending.view;
         let grant = GrantView {
@@ -1044,14 +1314,14 @@ impl ApprovalStore {
             grant.id.clone(),
             Grant {
                 view: grant.clone(),
-                origin: pending.origin.clone().ok_or(NotPending)?,
+                origin: pending.origin.clone().ok_or(ApproveError::NotPending)?,
             },
         );
         let _ = pending.tx.send(Decision::Approved);
         Ok((pending.view, grant))
     }
 
-    /// Approve the create, rotate or card-use approval `id`: **one** operation, the one it was
+    /// Approve the create, rotate, card-use or every-use forward approval `id`: **one** operation, the one it was
     /// opened for, may now proceed. It replaces any denial of it, wakes the
     /// held requests, and is kept for `ttl` for a retry to use; the first
     /// request that matches uses it up. It never becomes a grant.
@@ -1066,7 +1336,10 @@ impl ApprovalStore {
             p.view.expires > now
                 && matches!(
                     p.view.kind,
-                    ApprovalKind::Create | ApprovalKind::Rotate | ApprovalKind::CardUse
+                    ApprovalKind::Create
+                        | ApprovalKind::Rotate
+                        | ApprovalKind::CardUse
+                        | ApprovalKind::Forward
                 )
                 && p.fingerprint.is_some()
         }) {
@@ -1362,6 +1635,10 @@ pub enum GateResult {
     /// The request used a payment card, and a human approved this exact
     /// request (it was held, or retried after the approval). Used up.
     CardUse,
+    /// An item of the request needs approval for every use, and a human
+    /// approved this exact request (it was held, or retried after the
+    /// approval). Used up.
+    OneShot,
 }
 
 impl GateResult {
@@ -1372,6 +1649,7 @@ impl GateResult {
             GateResult::GrantedByGrant => "granted_by_grant",
             GateResult::ApprovedWhileWaiting => "approved_while_waiting",
             GateResult::CardUse => "card_use",
+            GateResult::OneShot => "one_shot",
         }
     }
 }
@@ -1384,6 +1662,10 @@ impl GateResult {
 pub struct GateTrace {
     pub passed: Option<GateResult>,
     pub card: bool,
+    /// The items the request's sessions inherit approval from (names).
+    pub session_items: Vec<String>,
+    /// The items the request's new sessions inherit approval from (names).
+    pub capture_items: Vec<String>,
 }
 
 /// The `approval` detail of a `forward` event that was stopped by the gate, or
@@ -1432,7 +1714,7 @@ pub async fn gate(
     method: &str,
     url: &str,
     origin: &Origin,
-    required: &Required,
+    (required, limits): (&Required, &Limits),
 ) -> FerroResult<GateResult> {
     let cfg = &state.config.approval;
     let store = &state.approvals;
@@ -1443,6 +1725,7 @@ pub async fn gate(
         method,
         url,
         request_id: &ctx.request_id,
+        limits,
     };
     match store.check(&ask, required, cfg, Utc::now())? {
         Check::Granted => Ok(GateResult::GrantedByGrant),
@@ -1576,6 +1859,37 @@ pub async fn gate_card_use(
     gate_one_shot(state, agent, ctx, fingerprint, check).await
 }
 
+/// The approval gate of a forward request with an item that needs approval
+/// for every use (`ferrowarden_approval_max_minutes` of `0`, on the item or on
+/// a session's source). Runs after every other check and **before any value is
+/// fetched or any connection is opened**, like [`gate_card_use`]: the request
+/// is held, and only a human's approval of exactly this request lets it go on.
+/// No grant is made or consulted: the approval is used up by the request it
+/// was given for.
+pub async fn gate_forward_once(
+    state: &Arc<AppState>,
+    agent: &AgentKey,
+    ctx: &RequestContext,
+    request: &OnceRequest<'_>,
+) -> FerroResult<()> {
+    let ask = OnceAsk {
+        key_id: &agent.id,
+        key_name: &agent.name,
+        request_id: &ctx.request_id,
+        fingerprint: request.fingerprint,
+        origin: request.origin,
+        method: request.method,
+        url: request.url,
+        required: request.required,
+        limits: request.limits,
+        global_max: state.config.approval.max_grant_minutes,
+    };
+    let check = state
+        .approvals
+        .check_forward_once(&ask, &state.config.approval, Utc::now())?;
+    gate_one_shot(state, agent, ctx, request.fingerprint, check).await
+}
+
 /// What happens after the store has decided for a one-shot operation.
 async fn gate_one_shot(
     state: &Arc<AppState>,
@@ -1683,12 +1997,26 @@ pub fn requested_event(
             .detail("card_use", card.to_json())
             .detail("host", v.host.as_str())
             .detail("path", v.path()),
-        (None, None, None) => event
-            .method(&v.method)
-            .url(&v.url)
-            .detail("reasons", reasons_json(&v.items))
-            .detail("host", v.host.as_str())
-            .detail("path", v.path()),
+        (None, None, None) => {
+            let mut event = event
+                .method(&v.method)
+                .url(&v.url)
+                .detail("reasons", reasons_json(&v.items))
+                .detail("host", v.host.as_str())
+                .detail("path", v.path())
+                .detail("max_minutes", v.max_minutes)
+                .detail("one_shot", v.is_one_shot());
+            if let Some(item) = &v.max_item {
+                event = event.detail_str("max_minutes_credential", item);
+            }
+            if !v.via.is_empty() {
+                event = event.detail(
+                    "sessions",
+                    Value::Array(v.via.iter().map(SessionVia::to_json).collect()),
+                );
+            }
+            event
+        }
     };
     if let Some(link) = link {
         event = event.detail("link", link);

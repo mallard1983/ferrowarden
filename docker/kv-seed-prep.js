@@ -31,7 +31,8 @@
 //   `notes`; every custom field -> a data key of its name (a linked field, a
 //   field whose name is used twice, and the reserved `ferrowarden_*` fields are
 //   not data); `ferrowarden_uris` -> custom_metadata (the item's URIs, space
-//   separated), `ferrowarden_approval` and the two rotation fields likewise.
+//   separated), `ferrowarden_approval`, `ferrowarden_approval_max_minutes` and the
+//   two rotation fields likewise.
 //   Cards, identities, SSH keys, re-prompt items and archived items are
 //   Vaultwarden's: not seeded. tests/integration.rs derives the expected
 //   listing from the same files with the same mapping, written on its own.
@@ -60,7 +61,12 @@ function fail(msg) {
 }
 
 // The ferrowarden_* custom fields of a Vaultwarden item are KV custom_metadata.
-const METADATA_FIELDS = ['ferrowarden_approval', 'ferrowarden_rotate_days', 'ferrowarden_rotate_date'];
+const METADATA_FIELDS = [
+  'ferrowarden_approval',
+  'ferrowarden_approval_max_minutes',
+  'ferrowarden_rotate_days',
+  'ferrowarden_rotate_date',
+];
 
 // A seed item as { name, data, metadata }, or null when the item is
 // Vaultwarden's alone (see the header).

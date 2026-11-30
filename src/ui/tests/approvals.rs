@@ -50,6 +50,7 @@ fn open_approval(h: &Harness, key: &str, items: &[&str], url: &str) -> String {
         method: "DELETE",
         url,
         request_id: "0193abcd-0000-7000-8000-000000000001",
+        limits: &crate::approvals::Limits::default(),
     };
     let cfg = crate::config::ApprovalConfig {
         max_pending_per_key: 50,
@@ -1867,4 +1868,237 @@ async fn the_status_page_says_whether_cards_are_on() {
     assert!(r.body.contains("Payment cards"));
     assert!(r.body.contains("Every single use needs a human"));
     assert!(!r.body.contains("Off (the default)"));
+}
+
+// ── Caps: the approver chooses up to the maximum ──────────────────────────────
+
+/// Open an approval for `items` with the given caps and sessions, as the gate
+/// does for a request that is not an every-use one.
+fn open_capped(h: &Harness, items: &[&str], caps: &[(&str, u32)], via: &[(&str, &str)]) -> String {
+    let origin =
+        Origin::of(&reqwest::Url::parse("https://pve.example.com:8006/x").unwrap()).unwrap();
+    let required = items
+        .iter()
+        .map(|i| {
+            (
+                (*i).to_string(),
+                Reasons {
+                    vault_field: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let limits = crate::approvals::Limits {
+        caps: caps.iter().map(|(i, c)| ((*i).to_string(), *c)).collect(),
+        via: via
+            .iter()
+            .map(|(s, i)| crate::approvals::SessionVia {
+                session: (*s).to_string(),
+                item: (*i).to_string(),
+            })
+            .collect(),
+    };
+    let ask = AskFor {
+        key_id: "agent-a-id",
+        key_name: "agent-a",
+        origin: &origin,
+        method: "POST",
+        url: "https://pve.example.com:8006/api2/json/nodes",
+        request_id: "0193abcd-0000-7000-8000-000000000001",
+        limits: &limits,
+    };
+    let cfg = crate::config::ApprovalConfig {
+        max_pending_per_key: 50,
+        max_requests_per_key_per_hour: 1000,
+        ..Default::default()
+    };
+    match h
+        .app
+        .approvals
+        .check(&ask, &required, &cfg, chrono::Utc::now())
+        .unwrap()
+    {
+        Check::Wait { view, .. } | Check::Pending { view, .. } => view.id,
+        _ => panic!("not opened"),
+    }
+}
+
+#[tokio::test]
+async fn the_form_shows_the_maximum_hides_longer_presets_and_refuses_a_longer_length() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let id = open_capped(
+        &h,
+        &["pve_write", "nas_admin"],
+        &[("pve_write", 15), ("nas_admin", 60)],
+        &[("pve_ticket", "pve_write")],
+    );
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    // The maximum, and which credential set it.
+    assert!(r.body.contains("(1 to 15)"), "{}", r.body);
+    assert!(r.body.contains("Longest grant"));
+    assert!(r.body.contains("15 minutes"));
+    assert!(r.body.contains("the cap of <code>pve_write</code>"));
+    // The session the request came in through, and the credential behind it.
+    assert!(r.body.contains("pve_ticket") && r.body.contains("pve_write"));
+    // Only the presets that fit.
+    assert!(r.body.contains("name=\"preset\" value=\"5\""));
+    assert!(r.body.contains("name=\"preset\" value=\"15\""));
+    assert!(!r.body.contains("value=\"60\""));
+    assert!(!r.body.contains("value=\"240\""));
+    assert!(r.body.contains("max=\"15\""));
+
+    // Longer than the maximum: refused with a clear message, not cut to fit.
+    let csrf = r.csrf();
+    let path = format!("/ui/approvals/{id}/approve");
+    for fields in [
+        vec![("csrf", csrf.as_str()), ("preset", "60")],
+        vec![("csrf", csrf.as_str()), ("preset", "5"), ("minutes", "16")],
+        vec![("csrf", csrf.as_str()), ("minutes", "480")],
+    ] {
+        let r = b.post(&h, &path, &fields).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{fields:?}");
+        assert!(r.body.contains("at most 15 minutes"), "{}", r.body);
+        assert!(r.body.contains("the cap of the credential pve_write"));
+        assert_eq!(counts(&h), (1, 0), "{fields:?}");
+    }
+    // The maximum itself is fine.
+    let r = b
+        .post(&h, &path, &[("csrf", &csrf), ("minutes", "15")])
+        .await;
+    assert_eq!(r.location(), "/ui/approvals?m=approved");
+    let grant = &h.app.approvals.list(chrono::Utc::now()).1[0];
+    assert_eq!(grant.expires - grant.created, chrono::Duration::minutes(15));
+    let e = &h.events_of("approval_granted")[0];
+    assert_eq!(e["ferrowarden"]["details"]["minutes"], 15);
+    assert_eq!(e["ferrowarden"]["details"]["max_minutes"], 15);
+    assert_eq!(
+        e["ferrowarden"]["details"]["max_minutes_credential"],
+        "pve_write"
+    );
+}
+
+#[tokio::test]
+async fn a_maximum_below_the_smallest_preset_leaves_only_the_number_field() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let id = open_capped(&h, &["pve_write"], &[("pve_write", 3)], &[]);
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert!(r.body.contains("(1 to 3)"));
+    assert!(!r.body.contains("name=\"preset\""));
+    assert!(r.body.contains("name=\"minutes\""));
+    let csrf = r.csrf();
+    let path = format!("/ui/approvals/{id}/approve");
+    let r = b
+        .post(&h, &path, &[("csrf", &csrf), ("minutes", "4")])
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("at most 3 minutes"));
+    let r = b
+        .post(&h, &path, &[("csrf", &csrf), ("minutes", "3")])
+        .await;
+    assert_eq!(r.location(), "/ui/approvals?m=approved");
+}
+
+#[tokio::test]
+async fn without_a_cap_the_form_offers_every_preset_up_to_the_global_maximum() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let id = open_capped(&h, &["pve_write"], &[], &[]);
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert!(r.body.contains("(1 to 480)"));
+    for preset in ["5", "15", "60", "240"] {
+        assert!(r
+            .body
+            .contains(&format!("name=\"preset\" value=\"{preset}\"")));
+    }
+    assert!(r.body.contains("approval.max_grant_minutes"));
+}
+
+/// Open an every-use forward approval (a cap of 0), as the gate does.
+fn open_every_use(h: &Harness, items: &[&str]) -> String {
+    let origin =
+        Origin::of(&reqwest::Url::parse("https://pve.example.com:8006/x").unwrap()).unwrap();
+    let required: crate::approvals::Required = items
+        .iter()
+        .map(|i| {
+            (
+                (*i).to_string(),
+                Reasons {
+                    vault_field: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let limits = crate::approvals::Limits {
+        caps: items.iter().map(|i| ((*i).to_string(), 0)).collect(),
+        via: vec![crate::approvals::SessionVia {
+            session: "pve_ticket".into(),
+            item: items[0].into(),
+        }],
+    };
+    let ask = crate::approvals::OnceAsk {
+        key_id: "agent-a-id",
+        key_name: "agent-a",
+        request_id: "0193abcd-0000-7000-8000-000000000001",
+        fingerprint: "fp-ui-1",
+        origin: &origin,
+        method: "POST",
+        url: "https://pve.example.com:8006/api2/json/nodes",
+        required: &required,
+        limits: &limits,
+        global_max: 480,
+    };
+    match h
+        .app
+        .approvals
+        .check_forward_once(
+            &ask,
+            &crate::config::ApprovalConfig::default(),
+            chrono::Utc::now(),
+        )
+        .unwrap()
+    {
+        Check::Wait { view, .. } | Check::Pending { view, .. } => view.id,
+        _ => panic!("not opened"),
+    }
+}
+
+#[tokio::test]
+async fn an_every_use_forward_has_no_duration_and_approving_it_makes_no_grant() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let id = open_every_use(&h, &["pve_write"]);
+    let list = b.get(&h, "/ui/approvals").await;
+    assert!(list.body.contains("Every use"));
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Approve this one request"));
+    assert!(r.body.contains("no approval window"));
+    assert!(r.body.contains("pve_ticket") && r.body.contains("pve_write"));
+    // No duration to choose.
+    assert!(!r.body.contains("name=\"preset\"") && !r.body.contains("name=\"minutes\""));
+    let csrf = r.csrf();
+    let path = format!("/ui/approvals/{id}/approve");
+    // A duration is refused; nothing is decided.
+    for fields in [
+        vec![("csrf", csrf.as_str()), ("minutes", "5")],
+        vec![("csrf", csrf.as_str()), ("preset", "15")],
+    ] {
+        let r = b.post(&h, &path, &fields).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{fields:?}");
+        assert!(r.body.contains("has no duration"));
+        assert_eq!(counts(&h), (1, 0));
+    }
+    let r = b.post(&h, &path, &[("csrf", &csrf)]).await;
+    assert_eq!(r.location(), "/ui/approvals?m=approved_once");
+    assert_eq!(counts(&h), (0, 0), "no grant was made");
+    let notice = b.get(&h, "/ui/approvals?m=approved_once").await;
+    assert!(notice.body.contains("that one request only"));
+    let e = &h.events_of("approval_granted")[0];
+    assert_eq!(e["ferrowarden"]["details"]["one_shot"], true);
+    assert_eq!(e["ferrowarden"]["details"]["max_minutes"], 0);
 }

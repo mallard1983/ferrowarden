@@ -5,7 +5,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{FerroError, FerroResult};
 use crate::proxy::placeholder::{scan, Placeholder, Selector, Token};
-use crate::vault::model::{CardValue, CredentialEntry, FieldKind, FieldLookup, ItemKind};
+use crate::vault::model::{
+    ApprovalCap, CardValue, CredentialEntry, FieldKind, FieldLookup, ItemKind,
+};
 use crate::vault::{Builtin, CredentialMap, Vault};
 
 /// A resolved placeholder value. `scrub` says whether exact-value scrubbing
@@ -241,6 +243,23 @@ impl CredentialPlan {
         out
     }
 
+    /// For every item name the plan uses, the longest grant its vault item
+    /// allows under the global maximum `global_max`, in minutes (`0`: every
+    /// use needs its own approval). From the item's
+    /// `ferrowarden_approval_max_minutes`; an unreadable or out-of-range value
+    /// is `0`. Whether the item needs approval at all is
+    /// [`approval_fields`](Self::approval_fields)' business.
+    pub fn approval_caps(&self, global_max: u32) -> BTreeMap<String, u32> {
+        let mut out = BTreeMap::new();
+        for item in &self.items {
+            let cap = item.approval_cap.effective(global_max);
+            out.entry(item.placeholder.item.clone())
+                .and_modify(|c: &mut u32| *c = (*c).min(cap))
+                .or_insert(cap);
+        }
+        out
+    }
+
     /// The vault item id behind each name the request uses. A card approval
     /// is bound to these, so an item replaced under the same name is not the
     /// one a human approved.
@@ -284,6 +303,8 @@ struct PlannedItem {
     card: bool,
     /// The vault item has a `ferrowarden_approval` field.
     approval_field: bool,
+    /// The item's `ferrowarden_approval_max_minutes`.
+    approval_cap: ApprovalCap,
 }
 
 /// Check phase: validate every placeholder for a request to `target` against
@@ -352,6 +373,7 @@ pub fn check_credentials(
             scrub,
             card,
             approval_field: entry.approval_required,
+            approval_cap: entry.approval_cap,
         });
     }
     Ok(CredentialPlan { items })

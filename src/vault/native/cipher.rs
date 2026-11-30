@@ -28,9 +28,10 @@ use super::enc::{EncError, EncString, RsaKey, SymKey};
 use super::keys::unwrap_sym_key;
 use crate::error::{FerroError, FerroResult};
 use crate::vault::model::{
-    approval_field_valid, is_approval_field_name, is_next_field_name, is_rotation_field_name,
-    match_type_is_binding, split_uris, Builtin, CardParts, CardValue, CredentialEntry, FieldInfo,
-    FieldKind, ItemKind, RotationRecord, BINDINGS_FIELD, CREATED_BY_FIELD, NEXT_FIELD,
+    approval_field_valid, is_approval_field_name, is_approval_max_field_name, is_next_field_name,
+    is_rotation_field_name, match_type_is_binding, split_uris, ApprovalCap, Builtin, CardParts,
+    CardValue, CredentialEntry, FieldInfo, FieldKind, ItemKind, RotationRecord, BINDINGS_FIELD,
+    CREATED_BY_FIELD, NEXT_FIELD,
 };
 use crate::vault::rotation::{
     is_rotate_days_field_name, is_rotation_reminder_field_name, last_change_date, parse_timestamp,
@@ -179,6 +180,7 @@ pub fn build_metadata(
     let mut bindings_override = None;
     let mut approval_required = false;
     let mut approval_field_invalid = false;
+    let mut approval_cap = ApprovalCap::Absent;
     let mut has_next = false;
     let mut rotate_days = FieldValue::Absent;
     let mut rotate_date = FieldValue::Absent;
@@ -227,6 +229,17 @@ pub fn build_metadata(
             // `{{vault:NAME:next}}`, never offered as a field.
             has_next = true;
             pending_ciphertexts.push(f.value.as_deref().unwrap_or_default());
+            continue;
+        }
+        if is_approval_max_field_name(&field_name) {
+            // The longest grant for the item, in minutes. Metadata, never
+            // offered as a field; an unreadable one is flagged and fails
+            // closed (every use needs approval).
+            let value = match f.value.as_deref().filter(|v| !v.is_empty()) {
+                Some(v) => dec(&key, v)?,
+                None => Zeroizing::new(String::new()),
+            };
+            approval_cap = approval_cap.again(&value);
             continue;
         }
         if is_approval_field_name(&field_name) {
@@ -336,6 +349,7 @@ pub fn build_metadata(
         reprompt: c.reprompt != 0,
         approval_required,
         approval_field_invalid,
+        approval_cap,
         has_next,
         rotation_id: rotation.as_ref().map(|(id, _)| id.clone()),
         next_replaced: rotation.as_ref().is_some_and(|(_, replaced)| *replaced),

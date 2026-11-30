@@ -37,14 +37,28 @@ fn rfc3339(t: chrono::DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// Check the length of a grant: 1 to `max` (`approval.max_grant_minutes`)
-/// minutes.
+/// Check the length of a grant against the longest this approval may give,
+/// `max` minutes (the smallest `ferrowarden_approval_max_minutes` among its
+/// credentials, at most `approval.max_grant_minutes`: `PendingView::max_minutes`).
+/// Nothing is cut to fit: zero is [`FerroError::InvalidRequest`], and a length
+/// above `max` is [`FerroError::GrantTooLong`], which names `max`.
 pub fn check_minutes(max: u32, minutes: u64) -> FerroResult<u32> {
-    match u32::try_from(minutes) {
-        Ok(m) if (1..=max).contains(&m) => Ok(m),
-        _ => Err(FerroError::InvalidRequest(format!(
+    if minutes == 0 {
+        return Err(FerroError::InvalidRequest(format!(
             "`minutes` must be a whole number from 1 to {max}"
-        ))),
+        )));
+    }
+    match u32::try_from(minutes) {
+        Ok(m) if m <= max => Ok(m),
+        _ => Err(FerroError::GrantTooLong { max }),
+    }
+}
+
+/// The store's refusal to approve, as the error the caller sees.
+fn approve_error(e: approvals::ApproveError) -> FerroError {
+    match e {
+        approvals::ApproveError::NotPending => FerroError::ApprovalNotPending,
+        approvals::ApproveError::TooLong { max } => FerroError::GrantTooLong { max },
     }
 }
 
@@ -75,6 +89,13 @@ pub fn approve(
                 .detail("host", pending.host.as_str())
                 .detail_str("approver", approver)
                 .detail("minutes", minutes)
+                // The most this approval could give: the smallest cap among
+                // its credentials, and the credential that set it.
+                .detail("max_minutes", pending.max_minutes)
+                .detail(
+                    "max_minutes_credential",
+                    pending.max_item.clone().map_or(Value::Null, Value::from),
+                )
                 .detail("grant_expires_at", rfc3339(grant.expires)),
         ),
         Err(e) => state.events.emit(
@@ -102,15 +123,17 @@ fn approve_inner(
     state
         .approvals
         .approve(id, grant_id, minutes, approver, Utc::now())
-        .map_err(|_| FerroError::ApprovalNotPending)
+        .map_err(approve_error)
 }
 
-/// Approve the pending **create**, **rotate** or **card use** approval `id`:
+/// Approve the pending **create**, **rotate**, **card use** or **every-use
+/// forward** approval `id` (a forward with a credential whose cap is `0`):
 /// exactly one operation, the one it was opened for, may proceed. There is no
 /// duration and no grant: the approval is used up by the first request that
 /// matches it (the held one, or a retry within `approval.pending_ttl_secs`).
 /// Wakes the held requests and emits `approval_granted` with `kind` `create`,
-/// `rotate` or `card_use`.
+/// `rotate`, `card_use` or `forward` (with `one_shot` true and `max_minutes`
+/// 0).
 pub fn approve_create(
     state: &AppState,
     caller: Caller<'_>,
@@ -135,6 +158,12 @@ pub fn approve_create(
                 .credentials(pending.item_names())
                 .detail("kind", pending.kind.as_str())
                 .detail("approval_id", pending.id.as_str())
+                .detail("one_shot", true)
+                .detail("max_minutes", 0)
+                .detail(
+                    "max_minutes_credential",
+                    pending.max_item.clone().map_or(Value::Null, Value::from),
+                )
                 .detail_str("approver", approver),
         ),
         Err(e) => state.events.emit(
@@ -232,9 +261,11 @@ pub fn revoke_grant(
 
 /// The body of `POST /v1/admin/approvals/{id}/approve`: a JSON object, or no
 /// body. `minutes` is required to approve a **forward** (it is the length of
-/// the grant) and refused for a **create**, **rotate** or **card use**, which
-/// allow one operation once and have no duration. `null` is refused, like everywhere in
-/// the API.
+/// the grant, at most the approval's `max_minutes`) and refused for a
+/// **create**, **rotate** or **card use**, which allow one operation once and
+/// have no duration. A forward whose `max_minutes` is `0` (a credential it
+/// covers needs approval for every use) takes no `minutes`, or `0`. `null` is
+/// refused, like everywhere in the API.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApproveBody {
@@ -264,7 +295,17 @@ pub async fn list_approvals(
 ///
 /// * `forward`: `{ "minutes": N }`. Creates a grant for `minutes`; held
 ///   requests proceed at once, and a request retried within the grant passes.
-///   The answer is `{ "status": "approved", "kind": "forward", "grant": {...} }`.
+///   `minutes` may be up to the approval's `max_minutes` (the smallest
+///   `ferrowarden_approval_max_minutes` among its credentials, at most
+///   `approval.max_grant_minutes`); a longer one is `400 grant_too_long`,
+///   which names the maximum, and nothing is cut to fit. The answer is
+///   `{ "status": "approved", "kind": "forward", "minutes": N, "max_minutes":
+///   M, "grant": {...} }`.
+/// * `forward` with `max_minutes` 0 (**every use** needs approval): no body,
+///   `{}` or `{"minutes": 0}`. Allows exactly the held request, plus one
+///   identical retry if it was not held; no grant is made, and the answer is
+///   `{ "status": "approved", "kind": "forward", "one_shot": true,
+///   "max_minutes": 0 }`. Any `minutes` above 0 is `400 grant_too_long`.
 /// * `create`, `rotate` and `card_use`: **no body** (an empty body or `{}`).
 ///   Allows exactly one operation, once (for a card: this one request, as the
 ///   agent sent it); there is no duration, and a `minutes` is refused
@@ -287,11 +328,12 @@ pub async fn approve_approval(
     };
     // The kind decides what the body may be. An approval that is not open
     // takes the ordinary 409 path below, whatever was sent.
-    let kind = if approvals::valid_id(&id) {
-        state.approvals.kind_of(&id, Utc::now())
+    let open = if approvals::valid_id(&id) {
+        state.approvals.get(&id, Utc::now())
     } else {
         None
     };
+    let kind = open.as_ref().map(|v| v.kind);
     let reject = |e: FerroError| {
         emit_rejected(&state.events, &ctx, None, ENDPOINT, &e);
         e
@@ -321,14 +363,31 @@ pub async fn approve_approval(
                 json!({ "status": "approved", "kind": one_shot.as_str() }),
             ))
         }
+        // A forward that needs approval for every use: this one request, no
+        // grant. `minutes` may be left out, or 0; anything longer is too long.
+        Some(approvals::ApprovalKind::Forward)
+            if open.as_ref().is_some_and(|v| v.is_one_shot()) =>
+        {
+            if body.minutes.is_some_and(|m| m > 0) {
+                return Err(reject(FerroError::GrantTooLong { max: 0 }));
+            }
+            approve_create(&state, caller, &id, API_APPROVER)?;
+            Ok(Json(json!({
+                "status": "approved",
+                "kind": "forward",
+                "one_shot": true,
+                "max_minutes": 0,
+            })))
+        }
         Some(approvals::ApprovalKind::Forward) | None => {
+            let max = open.as_ref().map_or(1, |v| v.max_minutes);
             let minutes = if kind.is_some() {
                 let minutes = body.minutes.ok_or_else(|| {
                     reject(FerroError::InvalidRequest(
                         "`minutes` is required to approve a forward".to_string(),
                     ))
                 })?;
-                check_minutes(state.config.approval.max_grant_minutes, minutes).map_err(reject)?
+                check_minutes(max, minutes).map_err(reject)?
             } else {
                 // Not open: the decision fails as not pending.
                 1
@@ -337,6 +396,8 @@ pub async fn approve_approval(
             Ok(Json(json!({
                 "status": "approved",
                 "kind": "forward",
+                "minutes": minutes,
+                "max_minutes": max,
                 "grant": grant.to_json(),
             })))
         }

@@ -2854,6 +2854,7 @@ mod create;
 mod excluded;
 mod reminders;
 mod rotate;
+mod session_approvals;
 
 #[tokio::test]
 async fn patch_with_a_base_is_refused_when_the_policy_changed_and_without_one_still_works() {

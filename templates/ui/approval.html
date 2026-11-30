@@ -2,7 +2,7 @@
 {% block title %}Approval{% endblock %}
 {% block main_class %}wide{% endblock %}
 {% block content %}
-<h1>{% if d.is_create %}Create this credential?{% else if d.is_rotate %}Rotate this password?{% else if d.is_card %}Use this card for this request?{% else %}Approve this request?{% endif %}</h1>
+<h1>{% if d.is_create %}Create this credential?{% else if d.is_rotate %}Rotate this password?{% else if d.is_card %}Use this card for this request?{% else if d.is_once %}Approve this one request?{% else %}Approve this request?{% endif %}</h1>
 {% if let Some(message) = error %}<p class="alert error" role="alert">{{ message }}</p>{% endif %}
 {% include "ui/_sudo.html" %}
 {% if d.is_create %}
@@ -135,6 +135,54 @@
 <a class="button secondary" href="/ui/approvals">Back to approvals</a></p>
 </form>
 </section>
+{% else if d.is_once %}
+<p class="alert warn" role="note">An agent is waiting to use credentials that need <strong>approval for every use</strong>. The request is shown as the agent sent it, with placeholders: Ferrowarden has not read any credential value. If you approve, Ferrowarden sends <strong>this one request</strong> now; the agent never sees the values. The approval is used up by that request. <strong>There is no approval window for it</strong>: the next use, even of an identical request, asks again.</p>
+<dl class="facts">
+<dt>Kind</dt>
+<dd><code>{{ d.kind }}</code></dd>
+<dt>Agent key</dt>
+<dd>{{ d.key_name }} <span class="muted">(<code>{{ d.key_id }}</code>)</span></dd>
+<dt>Credentials</dt>
+<dd>{% for c in d.credentials %}<code>{{ c.name }}</code> <span class="muted">(needs approval: {{ c.why }})</span><br>{% endfor %}</dd>
+{% if !d.max_item.is_empty() %}<dt>Every use needs approval because of</dt>
+<dd><code>{{ d.max_item }}</code> <span class="muted">(its <code>ferrowarden_approval_max_minutes</code> is 0)</span></dd>
+{% endif %}{% for s in d.sessions %}<dt>Session</dt>
+<dd><code>{{ s.session }}</code> <span class="muted">from</span> <code>{{ s.item }}</code></dd>
+{% endfor %}<dt>Method</dt>
+<dd><code>{{ d.method }}</code></dd>
+<dt>Target</dt>
+<dd><code>{{ d.target }}</code></dd>
+<dt>Path</dt>
+<dd><code>{{ d.path }}</code></dd>
+<dt>Full URL as sent</dt>
+<dd><code>{{ d.url }}</code></dd>
+<dt>Request id</dt>
+<dd><code>{{ d.request_id }}</code></dd>
+<dt>Approval id</dt>
+<dd><code>{{ d.id }}</code></dd>
+<dt>Asked</dt>
+<dd>{{ d.created }}</dd>
+<dt>Open until</dt>
+<dd>{{ d.expires }}</dd>
+</dl>
+
+<section aria-labelledby="approve-h">
+<h2 id="approve-h">Approve</h2>
+<form method="post" action="/ui/approvals/{{ d.id }}/approve">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p class="actions"><button type="submit">Approve this one request</button></p>
+</form>
+</section>
+
+<section aria-labelledby="deny-h">
+<h2 id="deny-h">Deny</h2>
+<p class="muted">Nothing is sent and no value is read. The agent is refused this same request for the next few minutes, and asked to tell its human.</p>
+<form method="post" action="/ui/approvals/{{ d.id }}/deny">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p class="actions"><button type="submit" class="danger">Deny</button>
+<a class="button secondary" href="/ui/approvals">Back to approvals</a></p>
+</form>
+</section>
 {% else %}
 <p class="alert warn" role="note">An agent is waiting to use the credentials below. The request is shown as the agent sent it, with placeholders: Ferrowarden has not read any credential value. Approving lets <strong>this key</strong> use these credentials at <strong>this target</strong> until the grant ends, for any request, not only this one.</p>
 <dl class="facts">
@@ -144,6 +192,10 @@
 <dd>{{ d.key_name }} <span class="muted">(<code>{{ d.key_id }}</code>)</span></dd>
 <dt>Credentials</dt>
 <dd>{% for c in d.credentials %}<code>{{ c.name }}</code> <span class="muted">(needs approval: {{ c.why }})</span><br>{% endfor %}</dd>
+{% for s in d.sessions %}<dt>Session</dt>
+<dd><code>{{ s.session }}</code> <span class="muted">from</span> <code>{{ s.item }}</code> <span class="muted">(a session carries the approval of the request that produced it)</span></dd>
+{% endfor %}<dt>Longest grant</dt>
+<dd>{{ d.max_minutes }} minutes{% if !d.max_item.is_empty() %} <span class="muted">(the cap of <code>{{ d.max_item }}</code>, the smallest among these credentials)</span>{% else %} <span class="muted">(<code>approval.max_grant_minutes</code>)</span>{% endif %}</dd>
 <dt>Method</dt>
 <dd><code>{{ d.method }}</code></dd>
 <dt>Target</dt>
@@ -166,13 +218,13 @@
 <h2 id="approve-h">Approve</h2>
 <form method="post" action="/ui/approvals/{{ d.id }}/approve">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<fieldset>
+{% if !presets.is_empty() %}<fieldset>
 <legend>How long should the grant last?</legend>
 <div class="checks">
 {% for p in presets %}<label class="check"><input type="radio" name="preset" value="{{ p.minutes }}"{% if p.checked %} checked{% endif %}> {{ p.minutes }} minutes</label>
 {% endfor %}</div>
 </fieldset>
-<div class="field">
+{% endif %}<div class="field">
 <label for="minutes">Or a number of minutes (1 to {{ max_minutes }})</label>
 <input id="minutes" name="minutes" type="number" min="1" max="{{ max_minutes }}" step="1" inputmode="numeric" autocomplete="off">
 <p class="muted hint">If you enter a number it is used instead of the selection above.</p>
