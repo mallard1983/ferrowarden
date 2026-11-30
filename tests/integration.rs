@@ -2936,7 +2936,7 @@ form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 #[tokio::test]
 async fn test_ui_sign_in_shows_the_status_page() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in has its own tests: test_kv_ui_*)") {
         return;
     }
     let pw = master_password();
@@ -2995,7 +2995,7 @@ async fn test_ui_sign_in_shows_the_status_page() {
 #[tokio::test]
 async fn test_ui_wrong_password_fails_and_is_an_event() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in has its own tests: test_kv_ui_*)") {
         return;
     }
     let mut b = env.ui_browser();
@@ -3018,7 +3018,7 @@ async fn test_ui_wrong_password_fails_and_is_an_event() {
 #[tokio::test]
 async fn test_ui_login_rejects_csrf_and_cross_site_posts() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in has its own tests: test_kv_ui_*)") {
         return;
     }
     let mut b = env.ui_browser();
@@ -3064,7 +3064,7 @@ async fn test_ui_login_rejects_csrf_and_cross_site_posts() {
 #[tokio::test]
 async fn test_ui_logout_needs_csrf_and_ends_the_session() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in has its own tests: test_kv_ui_*)") {
         return;
     }
     let mut b = env.ui_browser();
@@ -3110,7 +3110,7 @@ async fn test_ui_logout_needs_csrf_and_ends_the_session() {
 #[tokio::test]
 async fn test_ui_security_headers() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in has its own tests: test_kv_ui_*)") {
         return;
     }
     let mut b = env.ui_browser();
@@ -3245,7 +3245,7 @@ async fn credentials_for(env: &TestEnv, token: &str) -> (u16, Vec<String>) {
 #[tokio::test]
 async fn test_ui_key_lifecycle() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in has its own tests: test_kv_ui_*)") {
         return;
     }
     let mut b = env.ui_browser();
@@ -8166,7 +8166,7 @@ async fn test_approval_prompt_notification_has_the_request_details_and_no_values
 #[tokio::test]
 async fn test_approval_ui_approve_and_deny() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in has its own tests: test_kv_ui_*)") {
         return;
     }
     env.reset_mock().await;
@@ -12947,7 +12947,7 @@ async fn test_the_notification_page_denies_without_a_code() {
 #[tokio::test]
 async fn test_the_ui_enrols_and_removes_an_approver() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in is part 2 of #75)") {
+    if !env.require_native("the admin UI signs in with the Vaultwarden master password (the KV sign-in has its own tests: test_kv_ui_*)") {
         return;
     }
     let mut b = env.ui_browser();
@@ -13000,4 +13000,527 @@ async fn test_the_ui_enrols_and_removes_an_approver() {
         .await;
     assert_eq!(r.status, 303);
     assert!(!b.get("/ui/approvers").await.body.contains(&name));
+}
+
+// ── Admin UI sign-in through the KV store (#75 part 2, docs/admin-ui.md) ─────
+//
+// The KV instance's UI signs in with the store's userpass accounts, which
+// docker/kv-setup.sh made with random passwords: `fw-ui-admin` (may administer,
+// TOTP login MFA), `fw-ui-nomfa` (may administer, no MFA) and `fw-ui-reader`
+// (may not, MFA). Their passwords and TOTP links are in
+// secrets-test/test_kv_ui_users, read here inside the process and never
+// printed. The store refuses a TOTP code it has seen, so a sign-in with
+// MFA takes a code of a step that this process has not used for the account
+// (`next_code`).
+
+struct KvUiAccount {
+    name: String,
+    password: String,
+    /// The `otpauth://` link, for the accounts with login MFA.
+    totp: Option<String>,
+}
+
+fn kv_ui_account(name: &str) -> KvUiAccount {
+    let path = env::var("FERROWARDEN_TEST_KV_UI_USERS_FILE")
+        .unwrap_or_else(|_| "secrets-test/test_kv_ui_users".to_string());
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!("the admin UI accounts file cannot be read (run FERROWARDEN_TEST_KV=openbao scripts/dev-setup.sh again)")
+    });
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut parts = line.split_whitespace();
+        let (Some(n), Some(password), Some(link)) = (parts.next(), parts.next(), parts.next())
+        else {
+            panic!("a malformed line in the admin UI accounts file");
+        };
+        if n != name {
+            continue;
+        }
+        record_secret_for_gate(password);
+        let totp = (link != "-").then(|| {
+            let secret = link
+                .split_once("secret=")
+                .map(|(_, rest)| rest.split('&').next().unwrap_or("").to_string())
+                .unwrap_or_default();
+            assert!(secret.len() >= 16, "an account's link has no TOTP secret");
+            record_secret_for_gate(&secret);
+            link.to_string()
+        });
+        return KvUiAccount {
+            name: n.to_string(),
+            password: password.to_string(),
+            totp,
+        };
+    }
+    panic!("the admin UI accounts file has no account {name}");
+}
+
+/// Serialises the picks of codes within this process.
+static KV_UI_CODES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The file of the (account, step) pairs whose code has been used, by any run
+/// of the suite: the store refuses a code it has seen, whoever sent it. Steps
+/// are not secrets. It is in `target/`, which a clean build removes.
+fn kv_ui_codes_file() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/kv-ui-codes-used.txt")
+}
+
+/// Claim the first of `steps` that no run has used for `name`.
+fn kv_ui_claim_step(name: &str, steps: [u64; 3]) -> Option<u64> {
+    use std::io::Write;
+    let _one_at_a_time = KV_UI_CODES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = kv_ui_codes_file();
+    let used = std::fs::read_to_string(&path).unwrap_or_default();
+    let taken = |step: u64| {
+        used.lines()
+            .any(|l| l.split_once(' ') == Some((name, &step.to_string())))
+    };
+    let step = steps.into_iter().find(|s| !taken(*s))?;
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .expect("the used-codes file can be written");
+    writeln!(f, "{name} {step}").expect("the used-codes file can be written");
+    Some(step)
+}
+
+impl KvUiAccount {
+    /// A code the store has not seen from any run of the suite: the code of
+    /// the current 30-second step, or (the store accepts one step either side)
+    /// of the one before or after it. Waits for the next step when all three
+    /// have been used.
+    async fn next_code(&self) -> String {
+        let link = self.totp.as_deref().expect("an account with login MFA");
+        loop {
+            let now = unix_now();
+            let step = now / TOTP_STEP;
+            if let Some(s) = kv_ui_claim_step(&self.name, [step, step - 1, step + 1]) {
+                let code = seed_totp_code(link, s * TOTP_STEP).expect("a code for the account");
+                record_secret_for_gate(&code);
+                return code;
+            }
+            let left = (step + 1) * TOTP_STEP - now;
+            tokio::time::sleep(std::time::Duration::from_millis(left * 1000 + 500)).await;
+        }
+    }
+}
+
+impl UiBrowser {
+    /// The KV sign-in form: the login page, then the username and password.
+    async fn kv_password_step(&mut self, account: &str, password: &str) -> UiResp {
+        let page = self.get("/ui/login").await;
+        assert_eq!(page.status, 200, "login page");
+        assert!(page.body.contains("name=\"username\""), "the KV form");
+        let csrf = page.csrf();
+        self.post(
+            "/ui/login",
+            &[
+                ("csrf", &csrf),
+                ("username", account),
+                ("password", password),
+            ],
+        )
+        .await
+    }
+
+    /// The code step: the second-factor page, then the code.
+    async fn kv_code_step(&mut self, code: &str) -> UiResp {
+        let page = self.get("/ui/login/2fa").await;
+        assert_eq!(page.status, 200, "the code page");
+        let csrf = page.csrf();
+        self.post(
+            "/ui/login/2fa",
+            &[("csrf", &csrf), ("action", "verify"), ("code", code)],
+        )
+        .await
+    }
+
+    /// Sign in as an account with login MFA, all the way to the session.
+    async fn kv_sign_in(&mut self, account: &KvUiAccount) -> UiResp {
+        let r = self
+            .kv_password_step(&account.name, &account.password)
+            .await;
+        assert!(
+            r.status != 429,
+            "locked out: the instance counts five failures per address (and ten in all) in 15 minutes; wait, or `docker compose -f docker-compose.test.yml restart ferrowarden-kv`"
+        );
+        assert_eq!(r.status, 303, "the password step: {}", r.body);
+        assert_eq!(r.header("location"), "/ui/login/2fa");
+        let done = self.kv_code_step(&account.next_code().await).await;
+        assert_eq!(done.status, 303, "the code step: {}", done.body);
+        done
+    }
+}
+
+/// A 6-digit code that none of the codes near now would be, for the secret of
+/// `link`: it can never be accepted.
+fn kv_ui_wrong_code(link: &str) -> String {
+    let now = unix_now();
+    let live: Vec<String> = (-3i64..=3)
+        .filter_map(|k| seed_totp_code(link, now.checked_add_signed(k * 30)?))
+        .collect();
+    (0..1_000_000u32)
+        .map(|n| format!("{n:06}"))
+        .find(|c| !live.contains(c))
+        .unwrap()
+}
+
+/// A sign-in that works, and a sign-out: the lockout forgets the failures of
+/// the address that signs in. A test that makes a failure first calls it, so
+/// that the failures of the tests before it (five lock an address for 15
+/// minutes) do not count against it. The suite makes five counted failures per
+/// run, and the instance locks every sign-in at ten in all: two runs within 15
+/// minutes need a restart of `ferrowarden-kv` in between.
+async fn kv_ui_forget_failures(env: &TestEnv) {
+    let admin = kv_ui_account("fw-ui-admin");
+    let mut b = env.ui_browser();
+    b.kv_sign_in(&admin).await;
+    let csrf = b.get("/ui/").await.csrf();
+    assert_eq!(b.post("/ui/logout", &[("csrf", &csrf)]).await.status, 303);
+}
+
+/// No password, code or token of the sign-in in any event the instance holds.
+async fn assert_kv_ui_not_in_events(env: &TestEnv, secrets: &[&str]) {
+    let events = serde_json::to_string(&env.events(1000).await).unwrap();
+    for s in secrets {
+        assert!(!events.contains(s), "a secret is in an event");
+    }
+}
+
+/// Signing in through the store: the username and password, the TOTP code, and
+/// the status page names the account. The session is the only thing kept: the
+/// event says how and who, and holds no secret.
+#[tokio::test]
+async fn test_kv_ui_sign_in_with_a_password_and_a_code_shows_the_status_page() {
+    let Some(env) = load_kv("the admin UI signs in through the KV store") else {
+        return;
+    };
+    let admin = kv_ui_account("fw-ui-admin");
+    let mut b = env.ui_browser();
+
+    // Nothing without a session.
+    assert_eq!(b.get("/ui/").await.status, 303);
+    let login = b.get("/ui/login").await;
+    assert_eq!(login.status, 200);
+    assert_ui_security_headers(&login);
+    assert!(login.body.contains("name=\"username\"") && login.body.contains("name=\"password\""));
+    let store = match env::var("FERROWARDEN_TEST_KV_FLAVOUR").as_deref() {
+        Ok("vault") => "HashiCorp Vault",
+        _ => "OpenBao",
+    };
+    assert!(
+        login.body.contains(&format!("{store} account")),
+        "the page names the store"
+    );
+
+    // Step one: the password. The store asks for the code; no session yet.
+    let step1 = b.kv_password_step(&admin.name, &admin.password).await;
+    assert_eq!(step1.status, 303);
+    assert_eq!(step1.header("location"), "/ui/login/2fa");
+    assert!(b.cookie("__Host-fw_session").is_none());
+    let e = env.event_for(&step1.request_id(), "ui_login").await;
+    assert_eq!(e["event"]["outcome"], "unknown");
+    assert_eq!(e["event"]["reason"], "two_factor_required");
+    assert_eq!(e["ferrowarden"]["details"]["method"], "kv_userpass");
+
+    // Step two: the code.
+    let code = admin.next_code().await;
+    let done = b.kv_code_step(&code).await;
+    assert_eq!(done.status, 303, "{}", done.body);
+    assert_eq!(done.header("location"), "/ui/");
+    let cookie = done
+        .set_cookie("__Host-fw_session")
+        .expect("session cookie");
+    for attr in ["Path=/", "HttpOnly", "Secure", "SameSite=Strict"] {
+        assert!(cookie.contains(attr), "session cookie lacks {attr}");
+    }
+    let e = env.event_for(&done.request_id(), "ui_login").await;
+    assert_eq!(e["event"]["outcome"], "success");
+    assert_eq!(e["ferrowarden"]["details"]["method"], "kv_userpass");
+    assert_eq!(e["ferrowarden"]["details"]["account"], "fw-ui-admin");
+    assert_eq!(e["ferrowarden"]["details"]["provider"], "authenticator");
+
+    let status = b.get("/ui/").await;
+    assert_eq!(status.status, 200);
+    assert_ui_security_headers(&status);
+    assert!(status.body.contains("fw-ui-admin"), "the account is named");
+    assert!(!status.body.contains(&admin.password));
+
+    // The same numbers as GET /v1/admin/status.
+    let api: Value = env
+        .client
+        .get(format!("{}/v1/admin/status", env.fw_url))
+        .header("X-Admin-Key", &env.admin_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status.body.contains(&format!(
+        "<dt>Credentials</dt>\n<dd>{}</dd>",
+        api["credential_count"]
+    )));
+
+    assert_kv_ui_not_in_events(&env, &[&admin.password, &code]).await;
+
+    // Sign out ends it.
+    let csrf = status.csrf();
+    let out = b.post("/ui/logout", &[("csrf", &csrf)]).await;
+    assert_eq!(out.status, 303);
+    assert!(b.cookie("__Host-fw_session").is_none());
+    assert_eq!(b.get("/ui/").await.status, 303);
+}
+
+/// A wrong password is a 401 with the one message and no account in the event.
+/// (A password typed into the username box is a unit test: it would be a
+/// second counted failure here.)
+#[tokio::test]
+async fn test_kv_ui_a_wrong_password_is_401() {
+    let Some(env) = load_kv("the admin UI signs in through the KV store") else {
+        return;
+    };
+    kv_ui_forget_failures(&env).await;
+    let mut b = env.ui_browser();
+    let wrong = random_password();
+    let r = b.kv_password_step("fw-ui-admin", &wrong).await;
+    assert_eq!(r.status, 401);
+    assert!(r.body.contains("Invalid password or code."));
+    assert!(r.body.contains("name=\"username\""), "the form again");
+    assert!(b.cookie("__Host-fw_session").is_none());
+    assert_eq!(b.get("/ui/").await.status, 303, "still no access");
+    let e = env.event_for(&r.request_id(), "ui_login").await;
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert_eq!(e["event"]["reason"], "invalid_credentials");
+    assert_eq!(e["http"]["response"]["status_code"], 401);
+    assert_eq!(e["ferrowarden"]["details"]["method"], "kv_userpass");
+    assert!(e["ferrowarden"]["details"]["account"].is_null());
+    // The store's own words are not in the page.
+    assert!(!r.body.to_lowercase().contains("invalid username"));
+
+    assert_kv_ui_not_in_events(&env, &[&wrong]).await;
+}
+
+/// A wrong code is refused (401), and the third ends the pending login: the
+/// right code finds nothing to complete.
+#[tokio::test]
+async fn test_kv_ui_a_wrong_code_is_refused_and_the_pending_login_dies_after_three() {
+    let Some(env) = load_kv("the admin UI signs in through the KV store") else {
+        return;
+    };
+    let admin = kv_ui_account("fw-ui-admin");
+    let link = admin.totp.clone().unwrap();
+    kv_ui_forget_failures(&env).await;
+    let mut b = env.ui_browser();
+    let r = b.kv_password_step(&admin.name, &admin.password).await;
+    assert_eq!(r.header("location"), "/ui/login/2fa");
+
+    let wrong = kv_ui_wrong_code(&link);
+    for attempt in 1..=2 {
+        let r = b.kv_code_step(&wrong).await;
+        assert_eq!(r.status, 401, "attempt {attempt}");
+        assert!(r.body.contains("Invalid password or code."));
+        let e = env.event_for(&r.request_id(), "ui_login").await;
+        assert_eq!(e["event"]["reason"], "two_factor_failed");
+        assert_eq!(e["ferrowarden"]["details"]["method"], "kv_userpass");
+        assert!(e["ferrowarden"]["details"]["account"].is_null());
+    }
+    let r = b.kv_code_step(&wrong).await;
+    assert_eq!(r.status, 303);
+    assert_eq!(r.header("location"), "/ui/login?m=failed");
+    // Gone: not even the right code gets in.
+    let page = b.get("/ui/login/2fa").await;
+    assert_eq!(page.status, 303);
+    assert_eq!(page.header("location"), "/ui/login?m=expired");
+    assert!(b.cookie("__Host-fw_session").is_none());
+    assert_kv_ui_not_in_events(&env, &[&admin.password, &wrong]).await;
+}
+
+/// An account that may not update the sentinel is refused (403
+/// `not_authorized`), and the event names the account.
+#[tokio::test]
+async fn test_kv_ui_an_account_without_the_policy_is_not_authorized() {
+    let Some(env) = load_kv("the admin UI signs in through the KV store") else {
+        return;
+    };
+    let reader = kv_ui_account("fw-ui-reader");
+    kv_ui_forget_failures(&env).await;
+    let mut b = env.ui_browser();
+    let r = b.kv_password_step(&reader.name, &reader.password).await;
+    assert_eq!(r.status, 303);
+    assert_eq!(r.header("location"), "/ui/login/2fa");
+    let code = reader.next_code().await;
+    let r = b.kv_code_step(&code).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r
+        .body
+        .contains("This account may not administer Ferrowarden"));
+    assert!(b.cookie("__Host-fw_session").is_none());
+    assert_eq!(b.get("/ui/").await.status, 303);
+    let e = env.event_for(&r.request_id(), "ui_login").await;
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert_eq!(e["event"]["reason"], "not_authorized");
+    assert_eq!(e["http"]["response"]["status_code"], 403);
+    assert_eq!(e["ferrowarden"]["details"]["account"], "fw-ui-reader");
+    assert_kv_ui_not_in_events(&env, &[&reader.password, &code]).await;
+}
+
+/// An account without login MFA is refused while `ui.kv_require_mfa` holds (the
+/// default), even with the right password.
+#[tokio::test]
+async fn test_kv_ui_an_account_without_mfa_is_refused() {
+    let Some(env) = load_kv("the admin UI signs in through the KV store") else {
+        return;
+    };
+    let nomfa = kv_ui_account("fw-ui-nomfa");
+    let mut b = env.ui_browser();
+    let r = b.kv_password_step(&nomfa.name, &nomfa.password).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.body.contains("second factor"));
+    assert!(b.cookie("__Host-fw_session").is_none());
+    assert_eq!(b.get("/ui/").await.status, 303);
+    let e = env.event_for(&r.request_id(), "ui_login").await;
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert_eq!(e["event"]["reason"], "second_factor_missing");
+    assert_eq!(e["ferrowarden"]["details"]["method"], "kv_userpass");
+    assert!(e["ferrowarden"]["details"]["account"].is_null());
+    assert_kv_ui_not_in_events(&env, &[&nomfa.password]).await;
+}
+
+/// A POST of the form without the CSRF token, or from another site, is
+/// refused before anything reaches the store.
+#[tokio::test]
+async fn test_kv_ui_login_rejects_csrf_and_cross_site_posts() {
+    let Some(env) = load_kv("the admin UI signs in through the KV store") else {
+        return;
+    };
+    let admin = kv_ui_account("fw-ui-admin");
+    let mut b = env.ui_browser();
+    let page = b.get("/ui/login").await;
+    let csrf = page.csrf();
+    let r = b
+        .post(
+            "/ui/login",
+            &[("username", &admin.name), ("password", &admin.password)],
+        )
+        .await;
+    assert_eq!(r.status, 403, "missing csrf");
+    let form = [
+        ("csrf", csrf.as_str()),
+        ("username", admin.name.as_str()),
+        ("password", admin.password.as_str()),
+    ];
+    for headers in [
+        vec![("sec-fetch-site", "cross-site")],
+        vec![("origin", "https://evil.example")],
+        vec![],
+    ] {
+        let r = b
+            .send(reqwest::Method::POST, "/ui/login", &headers, Some(&form))
+            .await;
+        assert_eq!(r.status, 403, "{headers:?}");
+        assert!(!r.body.contains(&admin.password));
+    }
+    assert!(b.cookie("__Host-fw_session").is_none());
+}
+
+/// A page that needs a recent sign-in sends the browser to the KV form, and
+/// signing in there lands on the page. (The window is ten minutes of real
+/// time: the expiry is a unit test; this is the round trip through the form.)
+#[tokio::test]
+async fn test_kv_ui_the_sudo_flow_signs_in_through_the_kv_form() {
+    let Some(env) = load_kv("the admin UI signs in through the KV store") else {
+        return;
+    };
+    let admin = kv_ui_account("fw-ui-admin");
+    let mut b = env.ui_browser();
+    let page = b.get("/ui/login?m=sudo&next=/ui/keys/new").await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("Sign in again to continue."));
+    assert!(page.body.contains("name=\"next\" value=\"/ui/keys/new\""));
+    assert!(page.body.contains("name=\"username\""));
+
+    let csrf = page.csrf();
+    let r = b
+        .post(
+            "/ui/login",
+            &[
+                ("csrf", &csrf),
+                ("username", &admin.name),
+                ("password", &admin.password),
+                ("next", "/ui/keys/new"),
+            ],
+        )
+        .await;
+    assert_eq!(r.header("location"), "/ui/login/2fa");
+    let done = b.kv_code_step(&admin.next_code().await).await;
+    assert_eq!(done.status, 303);
+    assert_eq!(done.header("location"), "/ui/keys/new");
+    let new_key = b.get("/ui/keys/new").await;
+    assert_eq!(new_key.status, 200, "the sign-in is recent: the page opens");
+    let csrf = new_key.csrf();
+    b.post("/ui/logout", &[("csrf", &csrf)]).await;
+}
+
+/// An approval is decided in the UI by a session that signed in through the
+/// store: the held request goes through, and the approver on record is the
+/// account.
+#[tokio::test]
+async fn test_kv_ui_an_approval_is_approved_by_the_signed_in_account() {
+    let Some(env) = load_kv("the admin UI signs in through the KV store") else {
+        return;
+    };
+    env.reset_mock().await;
+    let admin = kv_ui_account("fw-ui-admin");
+    let (name, id, token) = env.approval_key("appr-kv-ui", json!([])).await;
+    let mut b = env.ui_browser();
+
+    // Not signed in: an approval page asks for the sign-in.
+    let r = b.get("/ui/approvals/some-id").await;
+    assert_eq!(r.status, 303);
+    assert_eq!(r.header("location"), "/ui/login");
+    // Signed in first: a request is held only a few seconds in this stack
+    // (`approval.wait_secs`), and a sign-in with a code can take longer.
+    assert_eq!(b.kv_sign_in(&admin).await.header("location"), "/ui/");
+
+    let held = spawn_forward(&token, APPROVAL_ITEM, "/api/kvui1");
+    let open = env.wait_for_pending(&name, 1).await.remove(0);
+    let approval_id = open["id"].as_str().unwrap().to_string();
+    let page = b.get(&format!("/ui/approvals/{approval_id}")).await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains(APPROVAL_ITEM));
+    assert!(!page.body.contains(APPROVAL_ITEM_VALUE));
+    let path = format!("/ui/approvals/{approval_id}/approve");
+    let r = b
+        .post(&path, &[("csrf", &page.csrf()), ("preset", "5")])
+        .await;
+    assert_eq!(r.status, 303);
+    assert_eq!(r.header("location"), "/ui/approvals?m=approved");
+    assert_eq!(held.await.unwrap().0, 200);
+
+    let grants = env.approvals().await["grants"].as_array().unwrap().clone();
+    let grant = grants
+        .iter()
+        .find(|g| g["key"]["name"] == name.as_str())
+        .expect("a grant");
+    assert_eq!(grant["approver"], "fw-ui-admin", "the signed-in account");
+    let granted = env.approval_events("approval_granted", &approval_id).await;
+    assert_eq!(granted[0]["ferrowarden"]["details"]["via"], "ui");
+    assert_eq!(
+        granted[0]["ferrowarden"]["details"]["approver"],
+        "fw-ui-admin"
+    );
+
+    // Revoke the grant, and the key.
+    let listed = b.get("/ui/approvals").await;
+    let r = b
+        .post(
+            &format!("/ui/grants/{}/revoke", grant["id"].as_str().unwrap()),
+            &[("csrf", &listed.csrf())],
+        )
+        .await;
+    assert_eq!(r.header("location"), "/ui/approvals?m=revoked");
+    env.revoke_key(&id).await;
+    assert_kv_ui_not_in_events(&env, &[&admin.password]).await;
 }

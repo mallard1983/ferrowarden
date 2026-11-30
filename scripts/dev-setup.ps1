@@ -54,7 +54,7 @@
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
 #   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers -ErrorAction SilentlyContinue
-#   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers, secrets-test\test_kv_ui_users, secrets-test\kv_ui_mfa_method -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
 # (A server that is reset has new keys, so the KV stack's files go with the
 # same `down -v`.)
@@ -294,6 +294,7 @@ if ($env:FERROWARDEN_TEST_KV) {
         "FERROWARDEN_TEST_KV_FLAVOUR=$kvFlavour",
         "FERROWARDEN_TEST_KV_SERVER_ADDR=$kvServerAddr",
         'FERROWARDEN_TEST_KV_APPROVERS_FILE=secrets-test/test_kv_approvers',
+        'FERROWARDEN_TEST_KV_UI_USERS_FILE=secrets-test/test_kv_ui_users',
         '# --- end KV backend'
     ) -join "`n"
     $envPath = [System.IO.Path]::GetFullPath('.env.test')
@@ -351,7 +352,7 @@ if ($env:FERROWARDEN_TEST_KV) {
     Write-Host ''
     Write-Host 'To reset the test stack (down -v deletes the test stack volumes):'
     Write-Host '  docker compose -f docker-compose.test.yml down -v'
-    Write-Host '  Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers -ErrorAction SilentlyContinue'
+    Write-Host '  Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers, secrets-test\test_kv_ui_users, secrets-test\kv_ui_mfa_method -ErrorAction SilentlyContinue'
     exit 0
     } finally {
         if ($null -eq $callerKvImage) { Remove-Item Env:KV_SERVER_IMAGE -ErrorAction SilentlyContinue }

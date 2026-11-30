@@ -53,7 +53,9 @@
 #      kv_unseal_key (mode 600), kv_role_id and kv_secret_id to secrets-test/
 #   4. starts mock-api and ferrowarden-kv (vault.backend = "kv", AppRole), waits
 #      for it, creates its agent key (secrets-test/test_kv_agent_key) and enrols
-#      its test approvers (secrets-test/test_kv_approvers)
+#      its test approvers (secrets-test/test_kv_approvers). kv-setup also made
+#      the admin UI's test accounts (docs/admin-ui.md): their passwords and
+#      TOTP links are in secrets-test/test_kv_ui_users (mode 600)
 #   5. adds the FERROWARDEN_TEST_KV_* lines to .env.test (the native lines, if
 #      the file has them, stay). Run the suites with FERROWARDEN_TEST_BACKEND=kv:
 #        set -a; . ./.env.test; set +a
@@ -68,7 +70,7 @@
 #   docker compose -f docker-compose.test.yml down -v
 #   rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key
 #   rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers
-#   rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key secrets-test/test_kv_approvers
+#   rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key secrets-test/test_kv_approvers secrets-test/test_kv_ui_users secrets-test/kv_ui_mfa_method
 #   ./scripts/dev-setup.sh
 # (A server that is reset has new keys, so the KV stack's files go with the
 # same `down -v`. When the UID that runs the script differs from the one that
@@ -270,8 +272,8 @@ print(json.load(sys.stdin).get('token', ''), end='')
     chmod 600 "$SECRETS_DIR/test_kv_agent_key"
     echo "  Agent key written to $SECRETS_DIR/test_kv_agent_key"
 
-    # The KV backend has no admin UI sign-in yet (#75 part 2), so the CLI is
-    # how it gets its approvers: the tests approve with their codes.
+    # The approvers come from the CLI: the tests approve with their codes (the
+    # admin UI signs in through the store, with the accounts kv-setup made).
     enrol_approvers ferrowarden-kv "$SECRETS_DIR/test_kv_approvers"
 
     # .env.test: the KV lines sit between two markers. A file that is there
@@ -286,6 +288,7 @@ FERROWARDEN_TEST_KV_METRICS_URL=$FERROWARDEN_KV_METRICS_URL
 FERROWARDEN_TEST_KV_FLAVOUR=$flavour
 FERROWARDEN_TEST_KV_SERVER_ADDR=$FERROWARDEN_KV_SERVER_ADDR
 FERROWARDEN_TEST_KV_APPROVERS_FILE=secrets-test/test_kv_approvers
+FERROWARDEN_TEST_KV_UI_USERS_FILE=secrets-test/test_kv_ui_users
 # --- end KV backend"
     if [ -f .env.test ]; then
         # The file's other lines stay (the native stack's), but the lines the
@@ -357,7 +360,7 @@ EOF
     echo ""
     echo "To reset the test stack (down -v deletes the test stack's volumes):"
     echo "  docker compose -f docker-compose.test.yml down -v"
-    echo "  rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key secrets-test/test_kv_approvers"
+    echo "  rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key secrets-test/test_kv_approvers secrets-test/test_kv_ui_users secrets-test/kv_ui_mfa_method"
 }
 
 echo "=================================================="
@@ -499,7 +502,7 @@ fi
 # (The KV stack's root token and unseal key are the exception: they stay 600.)
 for f in "$SECRETS_DIR"/*; do
     case "$(basename "$f")" in
-        kv_root_token|kv_unseal_key) ;;
+        kv_root_token|kv_unseal_key|test_kv_ui_users) ;;
         *) chmod 644 "$f" 2>/dev/null || true ;;
     esac
 done

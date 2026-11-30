@@ -19,7 +19,7 @@
 #      Initialised but without those files: stops and says how to start over.
 #   2. Unseals it when it is sealed.
 #   3. Enables KV version 2 at `secret/`, the AppRole auth method and
-#      `userpass` (part 2 of #75 will sign in with it), when they are not.
+#      `userpass` (the admin UI signs in through it), when they are not.
 #   4. Writes the policy `ferrowarden-read`, taken from the first ```hcl block
 #      of docs/kv-backend.md: the documented minimal read-only policy, so that
 #      the documentation is what is tested.
@@ -30,7 +30,16 @@
 #      cases of tests/seed/kv.json as KV secrets under `agents/` (the mapping
 #      is in docker/kv-seed-prep.js). A secret that already holds what it
 #      should is not written again.
-#   7. Copies the CA's public certificate to $SECRETS_DIR/kv_ca.crt, for the
+#   7. Sets up the admin UI's sign-in (docs/admin-ui.md): the policy
+#      `ferrowarden-ui-admin` (`update` on the sentinel secret, nothing else),
+#      a TOTP login-MFA method with its enforcement, and three userpass
+#      accounts with random passwords: `fw-ui-admin` (the policy, MFA),
+#      `fw-ui-nomfa` (the policy, no MFA) and `fw-ui-reader` (no policy, MFA).
+#      The passwords and the TOTP links go to $SECRETS_DIR/test_kv_ui_users
+#      (mode 600, one `name password otpauth-link-or-dash` line per account;
+#      kept as they are on a rerun while the server still has them) and the
+#      method ID to kv_ui_mfa_method. Never printed.
+#   8. Copies the CA's public certificate to $SECRETS_DIR/kv_ca.crt, for the
 #      tests that call the server from the host.
 #
 # How a credential is handled: the CLI reads the root token from the
@@ -332,6 +341,141 @@ seed_secrets() {
     log "seeded $total secrets under $mount/$prefix/ ($written written, $kept already as wanted)"
 }
 
+# ── Admin UI sign-in (docs/admin-ui.md) ───────────────────────────────────────
+
+ui_policy=ferrowarden-ui-admin
+ui_users_file=test_kv_ui_users
+ui_method_file=kv_ui_mfa_method
+ui_enforcement=ferrowarden-ui-test
+
+# A random password: letters and digits, never printed.
+random_password() {
+    tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32
+}
+
+# The policy that lets an account administer Ferrowarden: `update` on the
+# sentinel secret and nothing else (the token's own `default` policy is what
+# lets it ask `sys/capabilities-self` and revoke itself).
+ensure_ui_policy() {
+    printf 'path "%s/data/%s/.ferrowarden-admin" {\n  capabilities = ["update"]\n}\n' "$mount" "$prefix" > "$work/ui-policy.hcl"
+    "$bin" policy write "$ui_policy" "$work/ui-policy.hcl" > /dev/null
+}
+
+# The TOTP login-MFA method (issuer ferrowarden-test, 30 s, 6 digits, SHA1).
+# Its ID is kept in a file of secrets-test/ (it is not a secret): a method that
+# the server still has is kept, any other is made again. Sets $method_id and
+# $method_new (1 when it was made now, and so every TOTP secret is stale).
+ensure_ui_mfa_method() {
+    method_new=0
+    method_id=$(read_secret "$ui_method_file")
+    if [ -n "$method_id" ] && "$bin" read "identity/mfa/method/totp/$method_id" > /dev/null 2>&1; then
+        return 0
+    fi
+    method_id=$("$bin" write -field=method_id identity/mfa/method/totp \
+        issuer=ferrowarden-test period=30 key_size=20 algorithm=SHA1 digits=6 skew=1 qr_size=0) ||
+        fail "could not make the TOTP login MFA method"
+    if [ -z "$method_id" ]; then
+        fail "the server made no login MFA method"
+    fi
+    put_private "$ui_method_file" "$method_id"
+    method_new=1
+    log "made the TOTP login MFA method"
+}
+
+# One account: name, whether it may administer Ferrowarden (1/0) and whether
+# login MFA applies to it (1/0). Adds its line to $new_users and, for an MFA
+# account, its entity ID to $mfa_entities. A password and an otpauth link that
+# a run before wrote (and the server still has) are kept.
+ensure_ui_user() {
+    u=$1
+    admin=$2
+    mfa=$3
+    line=$(printf '%s\n' "$old_users" | awk -v n="$u" '$1 == n { print; exit }')
+    pw=$(printf '%s' "$line" | awk '{ print $2 }')
+    url=$(printf '%s' "$line" | awk '{ print $3 }')
+    if [ -z "$pw" ]; then
+        pw=$(random_password)
+        url=-
+    fi
+    if ! "$bin" read "auth/userpass/users/$u" > /dev/null 2>&1; then
+        # A server that was made again has no secret of this account.
+        url=-
+    fi
+    if [ "$method_new" -eq 1 ]; then
+        url=-
+    fi
+    policies=default
+    if [ "$admin" -eq 1 ]; then
+        policies=$ui_policy
+    fi
+    printf '%s' "$pw" > "$work/ui-pw"
+    "$bin" write "auth/userpass/users/$u" password=@"$work/ui-pw" token_policies="$policies" > /dev/null
+    rm -f "$work/ui-pw"
+
+    if [ "$mfa" -eq 1 ]; then
+        # The entity and its alias on the userpass mount are made here, not by
+        # a first login: the enforcement names the entity.
+        eid=$("$bin" read -field=id "identity/entity/name/$u" 2> /dev/null || true)
+        if [ -z "$eid" ]; then
+            eid=$("$bin" write -field=id identity/entity name="$u") ||
+                fail "could not make the entity of an admin UI account"
+        fi
+        # An alias that is there already is not an error (the server says so
+        # in words that carry no secret).
+        if ! alias_out=$("$bin" write identity/entity-alias name="$u" canonical_id="$eid" mount_accessor="$ui_accessor" 2>&1); then
+            case $alias_out in
+                *"already in use"* | *"already exists"* | *"same mount"*) ;;
+                *) fail "could not make the alias of an admin UI account" ;;
+            esac
+        fi
+        if [ -z "$url" ] || [ "$url" = "-" ]; then
+            # A secret is made once per entity: an earlier one goes first.
+            "$bin" write identity/mfa/method/totp/admin-destroy method_id="$method_id" entity_id="$eid" > /dev/null 2>&1 || true
+            url=$("$bin" write -field=url identity/mfa/method/totp/admin-generate method_id="$method_id" entity_id="$eid") ||
+                fail "could not make the TOTP secret of an admin UI account"
+            if [ -z "$url" ]; then
+                fail "the server made no TOTP secret"
+            fi
+        fi
+        # Kept as the inside of a JSON list: the CLI sends `key=a,b` as one
+        # string, and the enforcement takes lists.
+        mfa_entities="${mfa_entities}${mfa_entities:+,}\"$eid\""
+    else
+        url=-
+    fi
+    new_users="${new_users}${u} ${pw} ${url}
+"
+    pw=
+    url=
+    line=
+}
+
+ensure_ui_users() {
+    ensure_ui_policy
+    ensure_ui_mfa_method
+    ui_accessor=$("$bin" read -field=accessor sys/auth/userpass) ||
+        fail "could not read the userpass mount"
+    old_users=$(read_secret "$ui_users_file")
+    new_users=
+    mfa_entities=
+    # fw-ui-admin: may administer, with login MFA. fw-ui-nomfa: may
+    # administer, no MFA (the `ui.kv_require_mfa` refusal). fw-ui-reader: no
+    # admin policy, with login MFA (the `not_authorized` refusal).
+    ensure_ui_user fw-ui-admin 1 1
+    ensure_ui_user fw-ui-nomfa 1 0
+    ensure_ui_user fw-ui-reader 0 1
+    # The enforcement names the two MFA accounts' entities and nobody else.
+    printf '{"mfa_method_ids": ["%s"], "identity_entity_ids": [%s]}' "$method_id" "$mfa_entities" |
+        "$bin" write "identity/mfa/login-enforcement/$ui_enforcement" - > /dev/null ||
+        fail "could not write the login MFA enforcement"
+    # One line per account: `name password otpauth-link-or-dash`. Written
+    # last, so that a run that stopped half way makes the missing secrets again.
+    put_private "$ui_users_file" "$new_users"
+    old_users=
+    new_users=
+    log "configured the admin UI test accounts (3 users, login MFA on 2)"
+}
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 log "waiting for the KV server"
@@ -348,6 +492,7 @@ ensure_unsealed
 ensure_mounts
 ensure_policy_and_role
 seed_secrets
+ensure_ui_users
 # Public: the CA the server's certificate is signed by.
 tmp="$secrets/.kv-setup.tmp.$$"
 rm -f "$tmp"

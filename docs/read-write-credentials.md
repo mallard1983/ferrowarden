@@ -73,7 +73,7 @@ With no approver enrolled, nothing can be approved by API or by link. The admin 
 There are two ways, and neither is the admin API: **holding the admin key must not be enough to make an approver**, or the code would protect nothing.
 
 - **In the admin UI.** Sign in, open **Approvers**, type a name and press Enrol. The page shows the `otpauth://` link and the secret **once**: scan or type it into your authenticator app before you leave the page. (This build draws no QR code, because the project has no QR library; every authenticator app can take the link or the secret as text.) The page needs a sign-in within the last 10 minutes. It also lists the approvers (names and dates, never a secret) and removes them.
-- **On the host, in the container.** Access to the container is more than the admin key. This is also the way for the KV backend, whose admin UI has no sign-in yet ([kv-backend.md](kv-backend.md)):
+- **On the host, in the container.** Access to the container is more than the admin key. This is also the way to enrol the first approver on the KV backend ([kv-backend.md](kv-backend.md)):
 
   ```sh
   docker compose exec ferrowarden /app/ferrowarden approver add alice     # prints the otpauth:// link, once, on stdout

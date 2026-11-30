@@ -367,6 +367,9 @@ tls_key_file = "/run/certs/server.key"
 # session_idle_minutes = 15
 # session_max_hours = 8
 # public_url = "https://ferrowarden-admin.example.com"   # the address you reach the UI at: approval prompts link to <public_url>/approvals/<id>
+# vault.backend = "kv" only: the UI signs in with a userpass account of the store (docs/admin-ui.md).
+# kv_login_mount = "userpass"                    # the userpass auth mount
+# kv_require_mfa = true                          # refuse a sign-in that has no login MFA (false = warning at start)
 
 
 # ── Logging ──────────────────────────────────────────────────────────────────
