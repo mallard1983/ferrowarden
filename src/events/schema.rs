@@ -440,12 +440,13 @@ pub enum Reason {
     VaultConflict,
     RotationMismatch,
     PolicyChanged,
+    CredentialChanged,
 }
 
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 53] = [
+    pub const ALL: [Reason; 54] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -499,6 +500,7 @@ impl Reason {
         Reason::VaultConflict,
         Reason::RotationMismatch,
         Reason::PolicyChanged,
+        Reason::CredentialChanged,
     ];
 
     /// The wire code (`event.reason`), the same text serde writes.
@@ -557,6 +559,7 @@ impl Reason {
             Reason::VaultConflict => "vault_conflict",
             Reason::RotationMismatch => "rotation_mismatch",
             Reason::PolicyChanged => "policy_changed",
+            Reason::CredentialChanged => "credential_changed",
         }
     }
 
@@ -651,6 +654,9 @@ impl Reason {
             Reason::VaultConflict => "the item was changed in the vault by someone else",
             Reason::RotationMismatch => "the pending rotation is not the one the request names",
             Reason::PolicyChanged => "the key's policy changed after the save was based on it",
+            Reason::CredentialChanged => {
+                "the credential's host binding or approval setting changed in the vault since it was last read"
+            }
         }
     }
 }
@@ -703,6 +709,7 @@ impl From<&FerroError> for Reason {
             | FerroError::VaultPasswordChanged => Reason::VaultConflict,
             FerroError::RotationMismatch(_) => Reason::RotationMismatch,
             FerroError::PolicyChanged => Reason::PolicyChanged,
+            FerroError::CredentialChanged(_) => Reason::CredentialChanged,
             FerroError::Config(_) => Reason::InternalError,
             FerroError::UnlockEndpointDisabled => Reason::InvalidRequest,
             FerroError::InvalidRequest(_) => Reason::InvalidRequest,

@@ -184,6 +184,7 @@ Only a login with a password, no master password re-prompt and a unique name, **
 | `403` | `approval_pending` / `approval_denied` | Start only. Retry the **identical** request after your human approves / stop and tell them |
 | `409` | `rotation_in_progress` | Start only: a rotation is already pending on the item |
 | `409` | `no_rotation_pending` | Commit or abort with none pending |
+| `409` | `credential_changed` | A forward, with the KV backend: the credential's host binding or approval setting changed in the store after the request was checked. **Nothing was sent.** Ferrowarden refreshes its cache; send the request again |
 | `409` | `rotation_mismatch` | Commit or abort: the pending value is not the one `rotation_id` names (finished or replaced since). **Nothing was written**: read the credential again for its current `rotation_id` |
 | `409` | `vault_conflict` | Someone changed or deleted the item, replaced it while the approval was pending, or changed its **password** after the rotation started (commit only); or it needs a person to fix it. **Nothing was overwritten**: read the credential again and retry |
 | `409` | | The managed collection has the name and another vault item (in or out of the collection) shares it |

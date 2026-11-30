@@ -30,7 +30,7 @@ Both servers speak the same API for everything Ferrowarden uses. Only one thing 
 
 The version number cannot say which server it is: both projects are at 2.x. The flavour comes from what each answers without a token:
 
-- `GET sys/health`: HashiCorp Vault sends `enterprise`, `performance_standby` and `echo_duration_ms`; OpenBao sends none of them. Any of the three means `vault`.
+- `GET sys/health`: HashiCorp Vault sends `enterprise` and `echo_duration_ms`; OpenBao sends neither. Either means `vault`. (`performance_standby` is not a signal: OpenBao 2.5 sends it too.)
 - `GET sys/seal-status`: OpenBao sends a `commit_date`, HashiCorp Vault a `build_date`. Without a Vault member in the health answer, a `commit_date` and no `build_date` means `openbao`.
 - Anything else is `unknown`, which changes nothing else.
 
@@ -118,9 +118,16 @@ bao auth enable approle
 bao write auth/approle/role/ferrowarden \
   token_policies=ferrowarden-read token_no_default_policy=true \
   token_ttl=1h token_max_ttl=24h token_type=service
-bao read  -field=role_id   auth/approle/role/ferrowarden/role-id          > kv_role_id
-bao write -f -field=secret_id auth/approle/role/ferrowarden/secret-id     > kv_secret_id
+# The role ID and the secret ID are credentials: make the files private
+# before anything is written to them (a subshell keeps umask 077 to itself).
+(
+  umask 077
+  bao read  -field=role_id      auth/approle/role/ferrowarden/role-id      > kv_role_id
+  bao write -f -field=secret_id auth/approle/role/ferrowarden/secret-id    > kv_secret_id
+)
 ```
+
+Files that already exist (from an earlier run, or made with the default umask) may be readable by others: `chmod 600 kv_role_id kv_secret_id` them, and check who can read the directory they are in.
 
 Keep the secret ID reusable (no `secret_id_num_uses`): Ferrowarden signs in again when the token reaches its maximum lifetime. The token must be a **service** token (a batch token cannot be renewed).
 
@@ -145,7 +152,7 @@ the token can do more than read and list under vault.kv.prefix: `delete` on `sec
 Ferrowarden only reads here, so a token that can write is more than it needs ...
 ```
 
-Narrow the policy, or set `vault.kv.allow_extra_privilege = true` to start anyway. A root token is over-privileged by this rule. Capabilities that are missing stop the start too (`no read capability on ...`). A policy for one exact secret path (not a prefix) cannot be seen from outside: this check is a tripwire for a mistake, not an audit of the policy.
+Narrow the policy, or set `vault.kv.allow_extra_privilege = true` to start anyway. A root token is over-privileged by this rule. Capabilities that are missing stop the start too (`no read capability on ...`). **This is a tripwire for a mistake, not least-privilege enforcement and not an audit of the policy.** It asks the server about four paths only (the prefix itself and `prefix*`, under `metadata` and under `data`), so a capability granted on another path (another prefix, `sys/...`, one exact secret) is not seen. Keep the policy narrow yourself.
 
 ## How a secret becomes a credential
 
@@ -172,7 +179,7 @@ Details of the table:
 | `custom_metadata` key | Meaning |
 |---|---|
 | `ferrowarden_uris` | **Host binding**, as a space-separated list of URIs. **Required:** a secret without it (or with an empty one) is not offered and is counted as `no_binding`. The name is matched exactly |
-| `ferrowarden_approval` | `required`: a human approves each use. Any other value, an empty one included, also means required (so a typo can only make a credential stricter) and is reported as `approval_field_invalid`. The name matches in any letter case |
+| `ferrowarden_approval` | `required`: a human has to approve a request that uses the credential. What an approval allows is the same as for a Vaultwarden item: a **grant** to the agent key for that origin, for the minutes the approver chose ([grants](approvals.md#grants)). Any other value, an empty one included, also means required (so a typo can only make a credential stricter) and is reported as `approval_field_invalid`. The name matches in any letter case |
 | `ferrowarden_rotate_days`, `ferrowarden_rotate_date` | [Rotation reminders](managed-credentials.md#rotation-reminders). "Last change" is the `created_time` of the **current version**. An invalid value is reported (`rotation_field_invalid`) and the secret is not tracked by that key |
 
 Example, with OpenBao's `bao` (Vault's `vault` is the same). Put the value in from standard input, not the command line:
@@ -226,7 +233,9 @@ There is no master password. The backend is **unlocked while Ferrowarden holds a
 - A renewal the server **refuses**, or one that comes back with a lease shorter than 90% of the longest seen (the token's **maximum lifetime** is near), makes an AppRole backend **log in again** at once, before the token ends.
 - A static token cannot log in again: when it can no longer be renewed it is used until it ends, and then the backend locks.
 - A renewal that fails because the server is unreachable is tried again in ten seconds, and before the token ends.
-- A token with no lease (it never expires) is never renewed.
+- A token with no lease (it never expires) is never renewed. A lookup that says `ttl: 0` but gives an `expire_time` is a token that ends then (renewed and watched as any other); one with nothing left of it is refused.
+- The timer sleeps until the earliest deadline (a renewal, a retry or the token's end), never past one that is still ahead, and is woken at once when a session is installed or cleared (a sign-in, a lock).
+- **A new token passes the same checks as the first.** An AppRole login that replaces a token runs the startup checks on it (the mount, the capabilities, the extra-privilege refusal) before it is used. A token that fails them is not installed and the backend locks; a check that could not be made because the server was busy is tried again and the backend stays as it was. A login that finishes after `lock()`, or after a newer sign-in, installs nothing.
 
 **A refused read.** A `403` from the server on a data or metadata read makes Ferrowarden ask whether the token is still good (`lookup-self`). If it is, the policy refuses that secret: the request fails, the vault stays unlocked (a look-up is not repeated for 30 seconds, so a policy that refuses many secrets does not cost one each). If it is not, the token expired or was revoked: an AppRole backend logs in **once** and repeats the read; otherwise the backend is **locked**.
 
@@ -245,14 +254,14 @@ Signing in, at startup and at every login after a lock, runs these in order, and
 
 1. **The token can read its own lease:** `GET auth/token/lookup-self`.
 2. **The mount is KV version 2:** `GET sys/internal/ui/mounts/<mount>` must say type `kv` (or the older name `generic`) with `options.version = "2"`, and the mount's own path. A version 1 mount, another engine, or a mount the token cannot see is a startup error.
-3. **The capabilities:** `POST sys/capabilities-self` for `<mount>/metadata/<prefix>`, `<mount>/metadata/<prefix>*`, `<mount>/data/<prefix>` and `<mount>/data/<prefix>*`. `read` and `list` on `metadata/<prefix>*` and `read` on `data/<prefix>*` are required; anything beyond `read` and `list` on the four paths [refuses the start](#a-token-that-can-do-more-is-refused).
+3. **The capabilities:** `POST sys/capabilities-self` for `<mount>/metadata/<prefix>`, `<mount>/metadata/<prefix>*`, `<mount>/data/<prefix>` and `<mount>/data/<prefix>*`. `list` on `metadata/<prefix>`, `read` and `list` on `metadata/<prefix>*` and `read` on `data/<prefix>*` are required; anything beyond `read` and `list` on the four paths [refuses the start](#a-token-that-can-do-more-is-refused).
 
 **Why `sys/internal/ui/mounts/<mount>` and not `sys/mounts`.** Reading `sys/mounts` or `sys/mounts/<mount>/tune` needs a capability that the default policy does not grant and that a read-only token should not have. `sys/internal/ui/mounts/<mount>` is what the web UI uses: it answers any token that has access to something under the mount, and says the mount's `type`, `options` and `path`. It was checked against OpenBao 2.7.2 and HashiCorp Vault 2.2.1 with a token that has only the policy above (and no default policy). The flavour is detected before the token is used ([above](#openbao-and-hashicorp-vault)).
 
 ## Sync and reading values
 
-- **Sync** (the refresher's tick, every `refresh_interval_secs`): `GET <mount>/metadata/<prefix>?list=true` for the prefix, **recursively**, then `GET <mount>/metadata/<path>` for each secret, and the data's key names when a secret's version changed. The depth is limited to 16 folders, the count to 5,000 secrets and 5,000 folders. A limit that is hit is reported (a log warning and the `limit_reached` and `too_deep` reasons), never silent. A sync that fails (the server is down, a listing that is not the documented shape) keeps the previous copy and is reported as `sync_failed`.
-- **A value is read only when a request uses it:** `GET <mount>/data/<path>`, once per forwarded request that names it, returned in a wiped string and dropped after substitution. Ferrowarden holds no value between requests. A change in the store applies on the next request, not the next sync; a secret changed since the sync is fine because the binding is checked as always; one deleted since the sync is "not found".
+- **Sync** (the refresher's tick, every `refresh_interval_secs`): `GET <mount>/metadata/<prefix>?list=true` for the prefix, **recursively**, then `GET <mount>/metadata/<path>` for each secret, and the data's key names when a secret's version changed. The depth is limited to 16 folders, the count to 5,000 secrets and 5,000 folders. A limit that is hit is reported (a log warning and the `limit_reached` and `too_deep` reasons), never silent. A sync that fails (the server is down, a listing that is not the documented shape) keeps the previous copy and is reported as `sync_failed`. **The first sync has to work:** signing in is not an unlock until the first listing succeeded. If it fails, the token is dropped, the `vault_unlock` event says `failure`, and the next attempt (the refresher, or the next request) signs in again.
+- **A value is read only when a request uses it:** `GET <mount>/data/<path>`, once per forwarded request that names it, returned in a wiped string and dropped after substitution. Ferrowarden holds no value between requests. A change in the store applies on the next request, not the next sync; one deleted since the sync is "not found". **The binding is checked against the store at that moment:** the data answer carries the version's `custom_metadata` (a read of the metadata follows when it does not), and if `ferrowarden_uris` or `ferrowarden_approval` differs from what the request was checked against, the request is refused with `409 credential_changed` before the value leaves, nothing is sent, and the cache is refreshed. Narrowing a binding takes effect on the next request.
 - **The cost** is a round trip per credential per request, which is acceptable for agent traffic.
 - `vault_sync` is emitted when the credential count changes, when what is left out changes, or on failure.
 

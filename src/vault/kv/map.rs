@@ -33,7 +33,7 @@ use serde::Deserialize;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::api::SecretMetadata;
+use super::api::{obj, Obj, SecretMetadata};
 use crate::error::{FerroError, FerroResult};
 use crate::vault::model::{
     approval_field_valid, is_approval_field_name, is_next_field_name, is_rotation_field_name,
@@ -481,8 +481,21 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for Keyed<V> {
 
 /// `GET :mount/data/:path`: `{"data": {"data": {...}, "metadata": {...}}}`.
 #[derive(Deserialize)]
+#[serde(bound(deserialize = "V: Deserialize<'de>"))]
 struct DataEnvelope<V> {
+    #[serde(deserialize_with = "obj")]
     data: DataInner<V>,
+}
+
+/// The `metadata` of a data answer, as far as the live check needs it.
+#[derive(Deserialize)]
+struct LiveMeta {
+    #[serde(default)]
+    custom_metadata: Option<BTreeMap<String, String>>,
+}
+
+fn live_meta<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LiveMeta>, D::Error> {
+    Option::<Obj<LiveMeta>>::deserialize(d).map(|o| o.map(|o| o.0))
 }
 
 #[derive(Deserialize)]
@@ -491,6 +504,9 @@ struct DataInner<V> {
     /// `null` for a version that was deleted; the member itself is required.
     #[serde(deserialize_with = "nullable")]
     data: Option<Keyed<V>>,
+    /// Absent from an answer that does not carry it.
+    #[serde(default, deserialize_with = "live_meta")]
+    metadata: Option<LiveMeta>,
 }
 
 fn nullable<'de, D, V>(d: D) -> Result<Option<Keyed<V>>, D::Error>
@@ -510,24 +526,41 @@ pub enum DataError {
     NoData,
 }
 
-fn parse_data<V>(body: &[u8]) -> Result<BTreeMap<String, V>, DataError>
+/// The data, and the `custom_metadata` the answer carried: `None` when it
+/// had no `metadata` at all, an empty map when its `custom_metadata` was null.
+type Parsed<V> = (BTreeMap<String, V>, Option<BTreeMap<String, String>>);
+
+fn parse_data<V>(body: &[u8]) -> Result<Parsed<V>, DataError>
 where
     V: for<'de> Deserialize<'de>,
 {
-    let envelope: DataEnvelope<V> =
-        serde_json::from_slice(body).map_err(|_| DataError::Malformed)?;
-    envelope.data.data.map(|k| k.0).ok_or(DataError::NoData)
+    let envelope: DataEnvelope<V> = serde_json::from_slice::<Obj<DataEnvelope<V>>>(body)
+        .map(|o| o.0)
+        .map_err(|_| DataError::Malformed)?;
+    let live = envelope
+        .data
+        .metadata
+        .map(|m| m.custom_metadata.unwrap_or_default());
+    let data = envelope.data.data.map(|k| k.0).ok_or(DataError::NoData)?;
+    Ok((data, live))
 }
 
 /// The keys of a secret's data and what each holds, **without keeping any
 /// value** (see the module documentation).
 pub fn parse_shape(body: &[u8]) -> Result<BTreeMap<String, Shape>, DataError> {
-    parse_data::<Shape>(body)
+    parse_data::<Shape>(body).map(|(data, _)| data)
 }
 
 /// The keys and the values of a secret's data, the text in `Zeroizing`
 /// strings. For one request: the caller takes what it needs and drops it.
+#[cfg(test)]
 pub fn parse_values(body: &[u8]) -> Result<BTreeMap<String, Value>, DataError> {
+    parse_data::<Value>(body).map(|(data, _)| data)
+}
+
+/// [`parse_values`] with the `custom_metadata` of the version just read (the
+/// secret's live settings), when the answer carries it.
+pub fn parse_values_live(body: &[u8]) -> Result<Parsed<Value>, DataError> {
     parse_data::<Value>(body)
 }
 

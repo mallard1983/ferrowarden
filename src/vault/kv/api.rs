@@ -113,9 +113,9 @@ pub struct MountInfo {
 pub struct Health {
     pub sealed: bool,
     /// The answer has a member that only HashiCorp Vault sends:
-    /// `enterprise`, `performance_standby` or `echo_duration_ms`. OpenBao,
-    /// which has no enterprise edition and no performance standbys, sends
-    /// none of them.
+    /// `enterprise` or `echo_duration_ms`. OpenBao has no enterprise edition
+    /// and sends neither. (`performance_standby` says nothing: OpenBao 2.5
+    /// sends it too.)
     pub vault_members: bool,
 }
 
@@ -160,13 +160,46 @@ impl SecretMetadata {
     }
 }
 
+/// A JSON **object** read as `T`. A derived struct also reads a JSON array
+/// (field by field, in order), so a body that is the wrong kind of value
+/// would be taken for the right one: this takes only an object.
+pub(crate) struct Obj<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Obj<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+            type Value = Obj<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Obj<T>, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Obj)
+            }
+        }
+        d.deserialize_map(V(std::marker::PhantomData))
+    }
+}
+
+/// `deserialize_with` for a member that must be an object.
+pub(crate) fn obj<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Obj::<T>::deserialize(d).map(|o| o.0)
+}
+
 #[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct Envelope<T> {
+    #[serde(deserialize_with = "obj")]
     data: T,
 }
 
 #[derive(Deserialize)]
 struct AuthEnvelope {
+    #[serde(deserialize_with = "obj")]
     auth: AuthBody,
 }
 
@@ -183,6 +216,10 @@ struct LookupBody {
     /// Absent (not `false`) for a root token.
     #[serde(default)]
     renewable: bool,
+    /// When the token ends; `null` for one that never does. A token can have
+    /// `ttl: 0` and still end at this time.
+    #[serde(default)]
+    expire_time: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -204,8 +241,6 @@ struct HealthBody {
     sealed: bool,
     #[serde(default)]
     enterprise: Option<bool>,
-    #[serde(default)]
-    performance_standby: Option<bool>,
     #[serde(default)]
     echo_duration_ms: Option<serde_json::Number>,
 }
@@ -347,8 +382,11 @@ impl Api {
         Self::read_body(resp, limit).await
     }
 
+    /// The body as `T`: a JSON object, never an array.
     fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
-        serde_json::from_slice(body).map_err(|_| ApiError::BadResponse)
+        serde_json::from_slice::<Obj<T>>(body)
+            .map(|o| o.0)
+            .map_err(|_| ApiError::BadResponse)
     }
 
     fn grant(body: &[u8]) -> Result<TokenGrant, ApiError> {
@@ -386,9 +424,7 @@ impl Api {
         let h: HealthBody = Self::parse(&body)?;
         Ok(Health {
             sealed: h.sealed,
-            vault_members: h.enterprise.is_some()
-                || h.performance_standby.is_some()
-                || h.echo_duration_ms.is_some(),
+            vault_members: h.enterprise.is_some() || h.echo_duration_ms.is_some(),
         })
     }
 
@@ -501,8 +537,30 @@ impl Api {
         )
         .await?;
         let Envelope { data }: Envelope<LookupBody> = Self::parse(&body)?;
+        let ttl_secs = match (
+            data.ttl,
+            data.expire_time.as_deref().filter(|t| !t.is_empty()),
+        ) {
+            (ttl, _) if ttl > 0 => ttl,
+            // No end at all.
+            (_, None) => 0,
+            // `ttl: 0` and an end: a finite token, with what is left of it. One
+            // with nothing left is not a token to use.
+            (_, Some(at)) => {
+                let at =
+                    chrono::DateTime::parse_from_rfc3339(at).map_err(|_| ApiError::BadResponse)?;
+                let left = at
+                    .with_timezone(&chrono::Utc)
+                    .signed_duration_since(chrono::Utc::now())
+                    .num_seconds();
+                u64::try_from(left)
+                    .ok()
+                    .filter(|l| *l > 0)
+                    .ok_or(ApiError::Forbidden)?
+            }
+        };
         Ok(TokenInfo {
-            ttl_secs: data.ttl,
+            ttl_secs,
             renewable: data.renewable,
         })
     }

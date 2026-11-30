@@ -103,6 +103,12 @@ pub(crate) struct MockState {
     /// The `X-Vault-Request` header was on every request.
     pub all_marked: bool,
     pub minted: u32,
+    /// Every token minted, in order.
+    pub issued: Vec<String>,
+    /// The next AppRole login waits here before it is answered (once).
+    pub login_hold: Option<Arc<tokio::sync::Notify>>,
+    /// A data answer leaves out its `metadata` member.
+    pub omit_data_metadata: bool,
 }
 
 pub(crate) struct Mock {
@@ -116,6 +122,15 @@ pub(crate) fn openbao_health() -> Value {
     json!({"initialized": true, "sealed": false, "standby": false,
         "replication_performance_mode": "disabled", "replication_dr_mode": "disabled",
         "server_time_utc": 1, "version": "2.7.2", "cluster_name": "c", "cluster_id": "i"})
+}
+
+/// OpenBao 2.5's health: the same, with `performance_standby`, which makes
+/// it look like Vault to a check that trusts that member.
+pub(crate) fn openbao_health_25() -> Value {
+    let mut health = openbao_health();
+    health["performance_standby"] = json!(false);
+    health["version"] = json!("2.5.0");
+    health
 }
 
 pub(crate) fn openbao_seal_status() -> Value {
@@ -161,6 +176,9 @@ impl MockState {
             namespaces: Vec::new(),
             all_marked: true,
             minted: 0,
+            issued: Vec::new(),
+            login_hold: None,
+            omit_data_metadata: false,
         }
     }
 
@@ -168,6 +186,7 @@ impl MockState {
     pub fn mint(&mut self, lease: u64, renewable: bool) -> String {
         self.minted += 1;
         let token = format!("{}{}", crate::test_values::random_secret(), self.minted);
+        self.issued.push(token.clone());
         self.tokens.insert(
             token.clone(),
             Token {
@@ -341,6 +360,13 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
     let body = axum::body::to_bytes(req.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
+    // A login a test holds back until it says so.
+    if uri.path().ends_with("auth/approle/login") {
+        let hold = state.lock().unwrap().login_hold.take();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
+    }
     let mut s = state.lock().unwrap();
 
     let path = uri.path().to_string();
@@ -535,6 +561,9 @@ fn data_response(s: &MockState, name: &str) -> Response {
             json!({"data": {"data": null, "metadata": meta}}),
         );
     }
+    if s.omit_data_metadata {
+        return json_response(StatusCode::OK, json!({"data": {"data": secret.data}}));
+    }
     json_response(
         StatusCode::OK,
         json!({"data": {"data": secret.data, "metadata": meta}}),
@@ -563,5 +592,14 @@ impl ManualClock {
 impl crate::vault::kv::auth::Clock for ManualClock {
     fn now(&self) -> std::time::Instant {
         self.base + *self.offset.lock().unwrap()
+    }
+
+    /// A calendar time that moves with the clock and does not depend on the
+    /// day the test runs: 10 November 2026, plus what was advanced.
+    fn utc_now(&self) -> chrono::DateTime<chrono::Utc> {
+        let start = chrono::DateTime::parse_from_rfc3339("2026-11-10T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        start + chrono::Duration::from_std(*self.offset.lock().unwrap()).unwrap()
     }
 }

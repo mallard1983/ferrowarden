@@ -549,3 +549,48 @@ fn names_are_checked_segment_by_segment() {
     let long = vec!["abcdefghij"; 110].join("/");
     assert!(long.len() > 1024 && !valid_name(&long));
 }
+
+// ── Review: the data envelope is an object at both levels ─────────────────────
+
+#[test]
+fn the_data_envelope_is_an_object_at_both_levels() {
+    for body in [
+        &br#"[{"data":{"data":{"a":"b"}}}]"#[..],
+        br#"{"data":[{"a":"b"},null]}"#,
+        br#"{"data":{"data":{"a":"b"},"metadata":[1]}}"#,
+        br#"{"data":["x"]}"#,
+        br#"["x"]"#,
+    ] {
+        assert_eq!(parse_shape(body).unwrap_err(), DataError::Malformed);
+        assert_eq!(parse_values(body).err(), Some(DataError::Malformed));
+    }
+    // `data: null` is a version with no data, as before.
+    assert_eq!(
+        parse_shape(br#"{"data":{"data":null}}"#).unwrap_err(),
+        DataError::NoData
+    );
+    // The inner `data` must be there, and an object or null: not an array.
+    assert_eq!(
+        parse_shape(br#"{"data":{"data":["a"]}}"#).unwrap_err(),
+        DataError::Malformed
+    );
+}
+
+#[test]
+fn the_live_custom_metadata_is_read_from_the_answer_when_it_is_there() {
+    let body = br#"{"data":{"data":{"k":"v"},"metadata":{"custom_metadata":{"ferrowarden_uris":"https://a.example"},"version":3}}}"#;
+    let (_, live) = parse_values_live(body).unwrap();
+    assert_eq!(live.unwrap()["ferrowarden_uris"], "https://a.example");
+    // `custom_metadata: null` is none; a missing `metadata` is not known.
+    let (_, live) =
+        parse_values_live(br#"{"data":{"data":{"k":"v"},"metadata":{"custom_metadata":null}}}"#)
+            .unwrap();
+    assert_eq!(live, Some(BTreeMap::new()));
+    let (_, live) = parse_values_live(br#"{"data":{"data":{"k":"v"}}}"#).unwrap();
+    assert_eq!(live, None);
+    // Values that are not text in `custom_metadata`: not the documented shape.
+    assert!(parse_values_live(
+        br#"{"data":{"data":{"k":"v"},"metadata":{"custom_metadata":{"a":1}}}}"#
+    )
+    .is_err());
+}

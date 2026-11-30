@@ -29,6 +29,12 @@ use crate::config::{KvAuth, KvConfig};
 /// A source of the current time.
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Instant;
+
+    /// The calendar time, for what the store dates (a version's deletion
+    /// time). The tests move it with `now`.
+    fn utc_now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
 }
 
 /// The real clock.
@@ -43,10 +49,12 @@ impl Clock for SystemClock {
 /// How long after a renewal that could not be made (the server was
 /// unreachable) the next try is.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
-/// The renewal timer wakes at least this often, so that a new session, or a
-/// moved deadline, is noticed.
+/// The renewal timer wakes at least this often, even when a deadline is
+/// further away (and at once when a session is installed or cleared).
 pub const MAX_SLEEP: Duration = Duration::from_secs(30);
-/// ... and never sooner than this, so a deadline in the past is not a busy loop.
+/// How long it waits when a deadline has already passed and could not be
+/// acted on (the server is down): not a busy loop. A deadline still ahead is
+/// never slept past, however close.
 pub const MIN_SLEEP: Duration = Duration::from_secs(1);
 
 /// When to renew a token of `lease`: two thirds of the way through it.
@@ -156,15 +164,18 @@ impl Session {
         self.renew_at = None;
     }
 
-    /// How long the renewal timer sleeps from `now`: until the next deadline,
-    /// between [`MIN_SLEEP`] and [`MAX_SLEEP`].
+    /// How long the renewal timer sleeps from `now`: until the earliest
+    /// deadline (a renewal, a retry or the token's end), at most
+    /// [`MAX_SLEEP`], never past a deadline that is still ahead. A deadline
+    /// that has passed without being met waits [`MIN_SLEEP`].
     pub fn next_wake(&self, now: Instant) -> Duration {
-        let next = [self.renew_at, self.expires_at]
-            .into_iter()
-            .flatten()
-            .min()
-            .map_or(MAX_SLEEP, |t| t.saturating_duration_since(now));
-        next.clamp(MIN_SLEEP, MAX_SLEEP)
+        match [self.renew_at, self.expires_at].into_iter().flatten().min() {
+            None => MAX_SLEEP,
+            Some(t) => match t.saturating_duration_since(now) {
+                d if d.is_zero() => MIN_SLEEP,
+                d => d.min(MAX_SLEEP),
+            },
+        }
     }
 }
 

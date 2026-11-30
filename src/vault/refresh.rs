@@ -227,7 +227,22 @@ pub async fn unlock_from_file(state: &AppState, mode: &'static str) -> FerroResu
 async fn unlock_from_file_inner(state: &AppState) -> FerroResult<()> {
     if state.vault.self_unlock_mode().is_some() {
         state.vault.self_unlock().await?;
-        refresh_credentials(state).await?;
+        // A first sync that did not work is not an unlock: with no listing
+        // the vault would be "unlocked" and empty, and no success event
+        // would be true. Lock the backend again (its token is dropped) and
+        // fail, so that the next attempt (the refresher, or the next
+        // request) signs in and tries again.
+        match refresh_synced(state).await {
+            Ok(true) => {}
+            Ok(false) => {
+                state.set_locked("vault_locked").await;
+                return Err(FerroError::VaultUnavailable);
+            }
+            Err(e) => {
+                state.set_locked("vault_locked").await;
+                return Err(e);
+            }
+        }
         state.set_unlocked().await;
         return Ok(());
     }

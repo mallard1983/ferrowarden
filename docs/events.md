@@ -222,6 +222,7 @@ The startup event (shown formatted):
 | `rotation_in_progress` | 409 | A rotation of the item is already pending |
 | `no_rotation_pending` | 409 | A commit or abort with no rotation pending |
 | `vault_conflict` | 409 | The item was changed in the vault by someone else (or needs a person to fix it); nothing was overwritten |
+| `credential_changed` | 409 | A credential's host binding or approval setting changed in the vault (KV backend) after the request was checked; nothing was sent, and Ferrowarden refreshes at once: send the request again |
 | `policy_changed` | 409 | A key policy save named the policy it was based on (the admin UI always does, the API with `base`) and the stored policy is no longer that one; nothing was saved |
 | `credential_out_of_scope` | 403 | A placeholder names a credential the agent key's policy does not allow. Identical whether or not the credential exists. `ferrowarden.credentials` lists the placeholders the agent sent |
 | `method_not_allowed` | 403 | The request method is not in the agent key's `methods` |

@@ -284,3 +284,91 @@ async fn the_ids_are_the_same_after_a_restart_with_a_keys_file() {
         b"short"
     );
 }
+
+#[tokio::test]
+async fn a_binding_narrowed_in_the_store_sends_nothing_and_the_cache_catches_up() {
+    let (upstream, seen) = echo_upstream().await;
+    let (other, other_seen) = echo_upstream().await;
+    let r = rig().await;
+    let pw = random_secret();
+    r.mock.put(
+        "agents/svc/api",
+        json!({"password": pw}),
+        bound(&format!("http://{upstream} http://{other}")),
+    );
+    let state = state_with(
+        &r,
+        json!({"allow_private_targets": true, "allow_http_credentials": true}),
+    );
+    crate::vault::refresh::unlock_from_file(&state, "file")
+        .await
+        .unwrap();
+    let app = crate::api::router(state.clone());
+    let (_, key) = call(
+        &app,
+        "POST",
+        "/v1/admin/keys",
+        &ADMIN,
+        Some(r#"{"name":"agent","credentials":["*"],"methods":["*"]}"#),
+    )
+    .await;
+    let token = key["token"].as_str().unwrap().to_string();
+    let agent = [("x-agent-key", token.as_str())];
+    let body = |host: std::net::SocketAddr| {
+        format!(
+            r#"{{"request":{{"method":"GET","url":"http://{host}/x","headers":{{"Authorization":"Bearer {{{{vault:'svc/api'}}}}"}}}}}}"#
+        )
+    };
+    let (status, _) = call(&app, "POST", "/v1/forward", &agent, Some(&body(other))).await;
+    assert_eq!(status, 200, "the second host is bound");
+    assert_eq!(other_seen.lock().unwrap().len(), 1);
+
+    // The operator narrows the binding to the first host. The cache of the
+    // service still says both: the request is checked against it, and the
+    // value is about to go to the second host.
+    r.mock.with(|s| {
+        s.secrets.get_mut("agents/svc/api").unwrap().custom =
+            Some(bound(&format!("http://{upstream}")));
+    });
+    let (status, answer) = call(&app, "POST", "/v1/forward", &agent, Some(&body(other))).await;
+    assert_eq!(status, 409);
+    assert_eq!(answer["code"], "credential_changed");
+    assert_eq!(
+        other_seen.lock().unwrap().len(),
+        1,
+        "nothing was sent to the host that is no longer bound"
+    );
+    let e = &actions(&state, "forward")[0];
+    assert_eq!(e["event"]["reason"], "credential_changed");
+
+    // The refresh the refusal started brings the cache up to date: until it
+    // has, the same request is refused again; after it, by the binding.
+    until_changed(&state).await;
+    let (status, _) = call(&app, "POST", "/v1/forward", &agent, Some(&body(other))).await;
+    assert_eq!(status, 403, "the host binding refuses it now");
+    assert_eq!(other_seen.lock().unwrap().len(), 1);
+    // The host that is still bound works, with the value read live.
+    let (status, _) = call(&app, "POST", "/v1/forward", &agent, Some(&body(upstream))).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &format!("Bearer {pw}")
+    );
+}
+
+/// Wait until the service's credential cache has one URI.
+async fn until_changed(state: &crate::state::AppState) {
+    for _ in 0..500 {
+        let one = state
+            .credentials
+            .read()
+            .await
+            .get("svc/api")
+            .is_some_and(|e| e[0].uris.len() == 1);
+        if one {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the cache was not refreshed within five seconds");
+}

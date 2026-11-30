@@ -1061,13 +1061,9 @@ impl VaultConfig {
                             .to_string(),
                     );
                 }
-                if self.url != DEFAULT_VAULT_URL
-                    || !self.ca_file.is_empty()
-                    || self.credentials.client_id.is_some()
-                    || self.credentials.client_secret.is_some()
-                {
+                if self.url != DEFAULT_VAULT_URL || !self.ca_file.is_empty() {
                     warnings.push(
-                        "vault.url, vault.ca_file and the Vaultwarden API key are ignored with                          vault.backend = \"kv\" (use vault.kv.address and vault.kv.ca_file)"
+                        "vault.url and vault.ca_file are ignored with vault.backend = \"kv\"                          (use vault.kv.address and vault.kv.ca_file)"
                             .to_string(),
                     );
                 }
@@ -1531,7 +1527,19 @@ impl Config {
         for note in &notes {
             tracing::warn!("{note}");
         }
-        cfg.vault.credentials = VaultCredentials::load(get, &read)?;
+        if cfg.vault.backend == VaultBackend::Kv {
+            // The Vaultwarden API key is not used here: its files are not
+            // read (an unreadable one must not stop a KV start), and an
+            // operator who left the variables behind is told they are ignored.
+            let set = |name: &str| get(name).is_some() || get(&format!("{name}_FILE")).is_some();
+            if set(ENV_VAULT_CLIENT_ID) || set(ENV_VAULT_CLIENT_SECRET) {
+                tracing::warn!(
+                    "The Vaultwarden API key ({ENV_VAULT_CLIENT_ID}, {ENV_VAULT_CLIENT_SECRET} and their _FILE variants) is ignored with vault.backend = \"kv\""
+                );
+            }
+        } else {
+            cfg.vault.credentials = VaultCredentials::load(get, &read)?;
+        }
 
         cfg.validate()?;
 

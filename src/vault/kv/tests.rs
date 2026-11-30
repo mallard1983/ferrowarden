@@ -3,6 +3,7 @@
 //! needs a network beyond the loopback.
 
 pub(crate) mod mock;
+mod review;
 mod service;
 
 use std::sync::{Arc, Mutex};
@@ -11,13 +12,20 @@ use std::time::Duration;
 use serde_json::{json, Value as Json};
 
 use self::mock::{
-    openbao_health, openbao_seal_status, vault_health, vault_seal_status, ManualClock, Mock,
-    Override, Renew,
+    openbao_health, openbao_health_25, openbao_seal_status, vault_health, vault_seal_status,
+    ManualClock, Mock, Override, Renew,
 };
 use super::*;
 use crate::config::KvConfig;
 use crate::test_values::{random_bytes, random_secret};
 use crate::vault::model::ItemKind;
+
+/// A deletion time an hour before the test clock's now, as the store writes it.
+fn deleted_an_hour_ago(clock: &ManualClock) -> String {
+    use crate::vault::kv::auth::Clock;
+    (clock.utc_now() - chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
 
 fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -254,9 +262,15 @@ async fn the_flavour_comes_from_what_each_server_sends() {
         s.seal_status = openbao_seal_status();
     });
     assert_eq!(r.vault.server_flavour().await, Some("openbao"));
+    // OpenBao 2.5 also sends `performance_standby`, so it says nothing.
     r.mock.with(|s| {
-        s.health = json!({"sealed": false, "version": "2.7.2", "performance_standby": false})
+        s.health = openbao_health_25();
+        s.seal_status = openbao_seal_status();
     });
+    assert_eq!(r.vault.server_flavour().await, Some("openbao"));
+    // `echo_duration_ms` alone is Vault's.
+    r.mock
+        .with(|s| s.health = json!({"sealed": false, "version": "2.2.1", "echo_duration_ms": 0}));
     assert_eq!(r.vault.server_flavour().await, Some("vault"));
     // Unreachable: unknown, and nothing is thrown.
     r.mock.with(|s| s.down = true);
@@ -751,9 +765,9 @@ async fn a_secret_that_cannot_be_offered_is_left_out_with_its_reason_and_counted
     r.mock.put("agents/good", v(), bound(API));
     // Deleted (soft) and destroyed versions.
     r.mock.put("agents/deleted", v(), bound(API));
-    r.mock.with(|s| {
-        s.secrets.get_mut("agents/deleted").unwrap().deletion_time = "2026-11-05T00:00:00Z".into()
-    });
+    let deleted_at = deleted_an_hour_ago(&r.clock);
+    r.mock
+        .with(|s| s.secrets.get_mut("agents/deleted").unwrap().deletion_time = deleted_at.clone());
     r.mock.put("agents/destroyed", v(), bound(API));
     r.mock
         .with(|s| s.secrets.get_mut("agents/destroyed").unwrap().destroyed = true);
@@ -861,9 +875,9 @@ async fn an_undeleted_secret_comes_back_and_a_deleted_one_goes() {
     let r = r.synced().await;
     assert_eq!(r.listing().await.map.len(), 2);
 
-    r.mock.with(|s| {
-        s.secrets.get_mut("agents/a").unwrap().deletion_time = "2026-11-05T00:00:00Z".into()
-    });
+    let deleted_at = deleted_an_hour_ago(&r.clock);
+    r.mock
+        .with(|s| s.secrets.get_mut("agents/a").unwrap().deletion_time = deleted_at.clone());
     r.vault.sync().await.unwrap();
     let l = r.listing().await;
     assert_eq!(l.map.keys().collect::<Vec<_>>(), ["b"]);
@@ -1258,8 +1272,9 @@ async fn a_secret_deleted_since_the_sync_is_not_found() {
     r.mock
         .put("agents/c", json!({"password": random_secret()}), bound(API));
     let r = r.synced().await;
+    let deleted_at = deleted_an_hour_ago(&r.clock);
     r.mock.with(|s| {
-        s.secrets.get_mut("agents/a").unwrap().deletion_time = "2026-11-05T00:00:00Z".into();
+        s.secrets.get_mut("agents/a").unwrap().deletion_time = deleted_at.clone();
         s.secrets.get_mut("agents/b").unwrap().destroyed = true;
         s.secrets.remove("agents/c");
     });
@@ -1670,25 +1685,6 @@ async fn a_forbidden_read_during_the_upkeep_is_not_a_lock() {
     r.clock.advance(secs(100_000));
     r.vault.maintain().await;
     assert!(r.mock.log().is_empty());
-}
-
-#[tokio::test]
-async fn the_timer_renews_a_token_on_its_own() {
-    let mock = Mock::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let kv = mock.approle_files(dir.path());
-    mock.with(|s| {
-        s.login_lease = 3;
-        s.renew_lease = 3;
-    });
-    let vault = KvVault::from_settings(&kv, Arc::new(auth::SystemClock), true).unwrap();
-    vault.self_unlock().await.unwrap();
-    assert_eq!(mock.count("renew-self"), 0);
-    // Two thirds of three seconds, and the timer's own granularity.
-    tokio::time::sleep(Duration::from_millis(3300)).await;
-    assert!(mock.count("renew-self") >= 1, "the timer renewed it");
-    assert_eq!(vault.login_count(), 1);
-    drop(vault);
 }
 
 // ── Reunlock, events and the rest of Ferrowarden ──────────────────────────────

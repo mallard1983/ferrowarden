@@ -1872,6 +1872,7 @@ components:
             - vault_conflict
             - vault_write_unknown
             - policy_changed
+            - credential_changed
         approval_id:
           type: string
           description: With `approval_pending`, the id of the approval the human has to decide. Quote it when you ask them.
@@ -2956,6 +2957,7 @@ components:
         - vault_conflict
         - rotation_mismatch
         - policy_changed
+        - credential_changed
     SecurityEvent:
       type: object
       description: |

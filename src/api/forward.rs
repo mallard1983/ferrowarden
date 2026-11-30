@@ -119,6 +119,16 @@ pub async fn forward(
         Err(e) => Err(e),
     };
 
+    // A value was refused because the store's binding or approval setting no
+    // longer matches what the request was checked against: refresh the cache
+    // now, so that the next request is checked against the store as it is.
+    if let Err(FerroError::CredentialChanged(_)) = &result {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _ = crate::vault::refresh::refresh_credentials(&state).await;
+        });
+    }
+
     if let Err(FerroError::VaultLocked) = &result {
         // The vault is locked (the account's key changed, or it was locked
         // behind our back). Reflect that so

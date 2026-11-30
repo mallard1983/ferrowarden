@@ -474,3 +474,25 @@ fn the_kv_backend_is_not_started_without_its_address() {
     let err = load(dir.path(), "", &[("FERROWARDEN_VAULT__BACKEND", "kv")]).unwrap_err();
     assert!(err.contains("vault.kv.address"), "{err}");
 }
+
+#[test]
+fn the_vaultwarden_api_key_files_are_not_read_with_the_kv_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-file").display().to_string();
+    let vars = [
+        ("FERROWARDEN_VAULT_CLIENT_ID_FILE", missing.as_str()),
+        ("FERROWARDEN_VAULT_CLIENT_SECRET_FILE", missing.as_str()),
+    ];
+    // KV: the files are ignored, not opened, so they cannot stop the start.
+    let cfg = load(dir.path(), KV_TOML, &vars).unwrap();
+    assert!(cfg.vault.credentials.client_id.is_none());
+    assert!(cfg.vault.credentials.client_secret.is_none());
+    // Native: the same files are read, and a missing one is an error.
+    let err = load(
+        dir.path(),
+        "",
+        &[("FERROWARDEN_UNLOCK_MODE", "manual"), vars[0], vars[1]],
+    )
+    .unwrap_err();
+    assert!(err.contains("FERROWARDEN_VAULT_CLIENT_ID_FILE"), "{err}");
+}

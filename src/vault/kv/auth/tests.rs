@@ -110,7 +110,22 @@ fn the_timer_sleeps_until_the_next_deadline_within_bounds() {
     assert_eq!(s.next_wake(now), MAX_SLEEP);
     // Close: until it.
     assert_eq!(s.next_wake(now + secs(2400) - secs(7)), secs(7));
-    // Past: not a busy loop.
+    // A deadline closer than the old one-second floor is not slept past, so
+    // a retry or the token's end is met on time.
+    assert_eq!(
+        s.next_wake(now + secs(2400) - Duration::from_millis(300)),
+        Duration::from_millis(300)
+    );
+    let mut retrying = session(3000, true, now);
+    retrying.retry_renewal(now + secs(2000));
+    assert_eq!(retrying.next_wake(now + secs(2000)), secs(10));
+    let mut ending = session(100, true, now);
+    ending.stop_renewing();
+    assert_eq!(
+        ending.next_wake(now + secs(100) - Duration::from_millis(40)),
+        Duration::from_millis(40)
+    );
+    // Past, and not met: not a busy loop.
     assert_eq!(s.next_wake(now + secs(2500)), MIN_SLEEP);
     // Nothing to wait for.
     assert_eq!(session(0, false, now).next_wake(now), MAX_SLEEP);

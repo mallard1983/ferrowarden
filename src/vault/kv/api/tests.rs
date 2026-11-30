@@ -563,3 +563,123 @@ fn the_debug_output_of_a_grant_shows_no_token() {
     );
     assert!(!format!("{session:?}").contains(&t));
 }
+
+// ── Review: objects only, tokens that end, and the Vault-only members ─────────
+
+#[test]
+fn a_grant_prints_without_its_token() {
+    let token = crate::test_values::random_secret();
+    let grant = TokenGrant {
+        token: token.clone().into(),
+        lease_secs: 3600,
+        renewable: true,
+    };
+    let shown = format!("{grant:?} {grant:#?}");
+    assert!(!shown.contains(&token), "the token is redacted");
+    assert!(shown.contains("lease_secs") && shown.contains("renewable"));
+}
+
+#[tokio::test]
+async fn only_json_objects_are_taken_for_the_auth_response_and_the_envelopes() {
+    let mock = Mock::start().await;
+    let a = api(&mock).await;
+    let t = token(&mock);
+    let (role, secret) = mock.with(|s| (s.role_id.clone(), s.secret_id.clone()));
+    // An array reads as a struct field by field: the token, lease, renewable.
+    for body in [
+        r#"{"auth":["a-token",3600,true]}"#,
+        r#"[{"client_token":"a-token","lease_duration":3600,"renewable":true}]"#,
+    ] {
+        canned(&mock, "auth/approle/login", 200, body);
+        assert_eq!(
+            a.approle_login(&role, &secret).await.err(),
+            Some(ApiError::BadResponse),
+            "{body}"
+        );
+        mock.with(|s| s.overrides.clear());
+    }
+    for body in [r#"{"data":[3600,true]}"#, r#"[{"ttl":1}]"#] {
+        canned(&mock, "auth/token/lookup-self", 200, body);
+        assert_eq!(
+            a.lookup_self(&t).await.unwrap_err(),
+            ApiError::BadResponse,
+            "{body}"
+        );
+        mock.with(|s| s.overrides.clear());
+    }
+    canned(&mock, "secret/metadata/", 200, r#"{"data":[1,{},{}]}"#);
+    assert_eq!(
+        a.metadata(&t, "secret", "agents/a").await.unwrap_err(),
+        ApiError::BadResponse
+    );
+}
+
+#[tokio::test]
+async fn a_token_with_no_ttl_but_an_end_keeps_that_end() {
+    let mock = Mock::start().await;
+    let a = api(&mock).await;
+    let t = token(&mock);
+    let in_a_minute = (chrono::Utc::now() + chrono::Duration::seconds(90)).to_rfc3339();
+    let long_ago = (chrono::Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
+    let body = |ttl: u64, expire: &str| {
+        format!(r#"{{"data":{{"ttl":{ttl},"renewable":true,"expire_time":{expire}}}}}"#)
+    };
+
+    // `ttl: 0` with an end: finite, with what is left.
+    canned(
+        &mock,
+        "auth/token/lookup-self",
+        200,
+        &body(0, &format!("\"{in_a_minute}\"")),
+    );
+    let info = a.lookup_self(&t).await.unwrap();
+    assert!((60..=90).contains(&info.ttl_secs), "{}", info.ttl_secs);
+    // Nothing left: not a token to use.
+    mock.with(|s| s.overrides.clear());
+    canned(
+        &mock,
+        "auth/token/lookup-self",
+        200,
+        &body(0, &format!("\"{long_ago}\"")),
+    );
+    assert_eq!(a.lookup_self(&t).await.unwrap_err(), ApiError::Forbidden);
+    // An end that is not a time.
+    mock.with(|s| s.overrides.clear());
+    canned(&mock, "auth/token/lookup-self", 200, &body(0, "\"soon\""));
+    assert_eq!(a.lookup_self(&t).await.unwrap_err(), ApiError::BadResponse);
+    // No end, and no ttl: it does not expire.
+    for expire in ["null", "\"\""] {
+        mock.with(|s| s.overrides.clear());
+        canned(&mock, "auth/token/lookup-self", 200, &body(0, expire));
+        let info = a.lookup_self(&t).await.unwrap();
+        assert_eq!(info.ttl_secs, 0, "expire_time {expire}");
+    }
+    // A ttl is the ttl.
+    mock.with(|s| s.overrides.clear());
+    canned(
+        &mock,
+        "auth/token/lookup-self",
+        200,
+        &body(120, &format!("\"{in_a_minute}\"")),
+    );
+    assert_eq!(a.lookup_self(&t).await.unwrap().ttl_secs, 120);
+}
+
+#[tokio::test]
+async fn performance_standby_does_not_make_a_server_vault() {
+    use crate::vault::kv::tests::mock::openbao_health_25;
+    let mock = Mock::start().await;
+    let a = api(&mock).await;
+    mock.with(|s| s.health = openbao_health_25());
+    assert_eq!(
+        a.health().await.unwrap(),
+        Health {
+            sealed: false,
+            vault_members: false
+        }
+    );
+    mock.with(|s| s.health = json!({"sealed": false, "enterprise": false}));
+    assert!(a.health().await.unwrap().vault_members);
+    mock.with(|s| s.health = json!({"sealed": false, "echo_duration_ms": 1}));
+    assert!(a.health().await.unwrap().vault_members);
+}

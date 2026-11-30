@@ -31,12 +31,12 @@ pub mod map;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use zeroize::Zeroizing;
 
 use self::api::{Api, ApiError, SecretMetadata};
@@ -101,6 +101,18 @@ struct Unlocked {
     /// Exclusions from the last sync, handed out once.
     pending_report: Option<ExclusionReport>,
     excluded_count: usize,
+    /// The bindings and approval of each secret as the listing last handed
+    /// them out, which is what the requests in flight were checked against:
+    /// a value is released only while the store still says the same.
+    served: HashMap<String, Served>,
+}
+
+/// What a request's checks were made against: where the secret may be sent
+/// (sorted) and whether a person has to approve it.
+#[derive(Clone, PartialEq, Eq)]
+struct Served {
+    uris: Vec<String>,
+    approval: bool,
 }
 
 enum State {
@@ -161,11 +173,21 @@ struct Inner {
     flavour: StdMutex<&'static str>,
     spawn_renewer: bool,
     renewer: AtomicBool,
+    /// Counts every session installed or cleared. A login that finishes after
+    /// a lock or a newer unlock sees the number moved and installs nothing.
+    generation: AtomicU64,
+    /// Wakes the renewal timer when a session is installed or cleared, so it
+    /// never sleeps by the schedule of a token that is gone.
+    wake: Arc<Notify>,
+    /// Passes of the renewal timer, for the tests.
+    #[cfg(test)]
+    ticks: std::sync::atomic::AtomicUsize,
     /// Logins since start, for the tests.
     #[cfg(test)]
     logins: std::sync::atomic::AtomicUsize,
 }
 
+#[derive(Clone)]
 pub struct KvVault {
     inner: Arc<Inner>,
 }
@@ -259,6 +281,10 @@ impl KvVault {
                 flavour: StdMutex::new("unknown"),
                 spawn_renewer,
                 renewer: AtomicBool::new(false),
+                generation: AtomicU64::new(0),
+                wake: Arc::new(Notify::new()),
+                #[cfg(test)]
+                ticks: Default::default(),
                 #[cfg(test)]
                 logins: Default::default(),
             }),
@@ -279,6 +305,26 @@ impl KvVault {
         map::secret_id(&self.inner.id_key, name)
     }
 
+    /// The token held now (tests compare it with what the mock issued).
+    #[cfg(test)]
+    pub(crate) fn current_token(&self) -> Option<String> {
+        lock(&self.inner.session)
+            .as_ref()
+            .map(|s| s.token.as_str().to_string())
+    }
+
+    /// Wake the renewal timer, as installing a session does.
+    #[cfg(test)]
+    pub(crate) fn wake_timer(&self) {
+        self.inner.wake.notify_one();
+    }
+
+    /// How many times the renewal timer has gone round.
+    #[cfg(test)]
+    pub(crate) fn timer_ticks(&self) -> usize {
+        self.inner.ticks.load(Ordering::SeqCst)
+    }
+
     #[cfg(test)]
     pub(crate) fn login_count(&self) -> usize {
         self.inner.logins.load(Ordering::SeqCst)
@@ -297,9 +343,18 @@ impl KvVault {
                     return;
                 };
                 inner.maintain().await;
+                #[cfg(test)]
+                inner.ticks.fetch_add(1, Ordering::SeqCst);
                 let wait = inner.sleep_for();
+                let wake = inner.wake.clone();
                 drop(inner);
-                tokio::time::sleep(wait).await;
+                // Until the deadline, or until a session is installed or
+                // cleared (a stored wake-up is not lost). Only a weak
+                // reference is held while asleep.
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = wake.notified() => {}
+                }
             }
         });
     }
@@ -353,6 +408,8 @@ impl Inner {
             }
         };
         if cleared {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.wake.notify_one();
             self.set_cause(cause);
             *self.state.write().await = State::Locked;
         }
@@ -362,6 +419,8 @@ impl Inner {
     async fn lock_inner(&self, cause: &'static str) {
         self.set_cause(cause);
         *lock(&self.session) = None;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.wake.notify_one();
         *self.state.write().await = State::Locked;
     }
 
@@ -369,6 +428,7 @@ impl Inner {
     /// meanwhile, which is then the answer.
     async fn relogin(&self, failed: &str) -> Result<Zeroizing<String>, LoginError> {
         let _login = self.login_gate.lock().await;
+        let generation = self.generation.load(Ordering::SeqCst);
         match &*lock(&self.session) {
             None => return Err(LoginError::Rejected),
             Some(s) if s.token.as_str() != failed => return Ok(s.token.clone()),
@@ -377,8 +437,39 @@ impl Inner {
         let session = self.creds.login(&self.api, &*self.clock).await?;
         #[cfg(test)]
         self.logins.fetch_add(1, Ordering::SeqCst);
+        // The same checks as at start, on the new token, before anything uses
+        // it: a policy that has since gained a write capability, or a mount
+        // that is no longer KV 2, is not carried over by signing in again. A
+        // check that failed for a reason that may pass (the server is busy)
+        // can be tried again.
+        match self.preflight(&session.token).await {
+            Ok(()) => {}
+            Err(FerroError::Config(why)) => {
+                tracing::warn!("A new KV token was refused: {why}");
+                return Err(LoginError::Rejected);
+            }
+            Err(_) => return Err(LoginError::Unavailable),
+        }
+        // Install it only if nothing was locked or unlocked while it was
+        // being made: a token that arrives after `lock()`, or after a newer
+        // unlock, must not bring a locked backend back.
         let token = session.token.clone();
-        *lock(&self.session) = Some(session);
+        {
+            let mut current = lock(&self.session);
+            match &*current {
+                Some(s)
+                    if s.token.as_str() == failed
+                        && self.generation.load(Ordering::SeqCst) == generation =>
+                {
+                    *current = Some(session);
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                }
+                // A newer session is in place: it is the answer.
+                Some(s) => return Ok(s.token.clone()),
+                None => return Err(LoginError::Rejected),
+            }
+        }
+        self.wake.notify_one();
         tracing::info!("Signed in to the KV store again");
         Ok(token)
     }
@@ -722,7 +813,7 @@ impl Inner {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let created = match map::version_of(&metadata, Utc::now()) {
+            let created = match map::version_of(&metadata, self.clock.utc_now()) {
                 Err(code) => {
                     out.report.add_named(code, &id, &name);
                     continue;
@@ -828,10 +919,71 @@ impl Inner {
             Err(Fail::Api(ApiError::BadResponse)) => return Err(unreadable("bad_response")),
             Err(e) => return Err(e.into()),
         };
-        match map::parse_values(&body) {
-            Ok(values) => Ok(values),
-            Err(map::DataError::NoData) => Err(FerroError::CredentialNotFound(label.to_string())),
-            Err(map::DataError::Malformed) => Err(unreadable("malformed_data")),
+        let (values, live) = match map::parse_values_live(&body) {
+            Ok(parsed) => parsed,
+            Err(map::DataError::NoData) => {
+                return Err(FerroError::CredentialNotFound(label.to_string()))
+            }
+            Err(map::DataError::Malformed) => return Err(unreadable("malformed_data")),
+        };
+        self.check_unchanged(id, label, &path, live).await?;
+        Ok(values)
+    }
+
+    /// The binding and the approval setting that were checked for this
+    /// request are the ones in the store **now**. The data answer carries the
+    /// version's `custom_metadata`; an answer that does not is followed by a
+    /// read of the metadata. A difference (a host removed from
+    /// `ferrowarden_uris`, approval switched on, a setting that no longer
+    /// parses) refuses the request before any value leaves, and starts a
+    /// refresh through the caller.
+    async fn check_unchanged(
+        &self,
+        id: &str,
+        label: &str,
+        path: &str,
+        live: Option<BTreeMap<String, String>>,
+    ) -> FerroResult<()> {
+        let live = match live {
+            Some(live) => live,
+            None => {
+                let mount = self.mount.as_str();
+                match self
+                    .authed(|t| async move { self.api.metadata(&t, mount, path).await })
+                    .await
+                {
+                    Ok(meta) => meta.custom_metadata.unwrap_or_default(),
+                    Err(Fail::Api(ApiError::NotFound)) => {
+                        return Err(FerroError::CredentialNotFound(label.to_string()))
+                    }
+                    Err(Fail::Api(ApiError::Forbidden)) => {
+                        return Err(unreadable("permission_denied"))
+                    }
+                    Err(Fail::Api(ApiError::BadResponse)) => {
+                        return Err(unreadable("bad_response"))
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        let served = match &*self.state.read().await {
+            State::Locked => return Err(FerroError::VaultLocked),
+            State::Unlocked(u) => u.served.get(id).cloned(),
+        }
+        .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        let unchanged = map::read_custom_metadata(Some(&live)).is_ok_and(|now| {
+            let mut uris = now.uris;
+            uris.sort();
+            uris == served.uris && now.approval_required == served.approval
+        });
+        if unchanged {
+            Ok(())
+        } else {
+            tracing::warn!(
+                reason = "binding_or_approval_changed",
+                "A KV secret's host binding or approval setting changed since the last sync; the request is refused"
+            );
+            Err(FerroError::CredentialChanged(label.to_string()))
         }
     }
 }
@@ -878,9 +1030,9 @@ fn check_capabilities(
     let has = |i: usize, cap: &str| {
         caps[i].iter().any(|c| c == cap || c == "root") && !caps[i].iter().any(|c| c == "deny")
     };
-    // (the probe, the capability): read and list on the metadata of the
-    // prefix, read on its data.
-    for (i, cap) in [(1usize, "read"), (1, "list"), (3, "read")] {
+    // (the probe, the capability): list on the prefix itself, read and list
+    // under it on the metadata, read on the data under it.
+    for (i, cap) in [(0usize, "list"), (1, "read"), (1, "list"), (3, "read")] {
         if !has(i, cap) {
             return Err(FerroError::Config(format!(
                 "the token has no `{cap}` capability on `{}`, which Ferrowarden needs to read the \
@@ -914,7 +1066,8 @@ fn check_capabilities(
         "the token can do more than read and list under vault.kv.prefix: {}. Ferrowarden only reads \
          here, so a token that can write is more than it needs and more than a leak should give. \
          Use a policy that grants read and list only (docs/kv-backend.md), or set \
-         vault.kv.allow_extra_privilege = true to start anyway",
+         vault.kv.allow_extra_privilege = true to start anyway. This check asks the server about \
+         four paths only: it catches a mistake, it does not audit the policy",
         extra.join("; ")
     )))
 }
@@ -984,6 +1137,7 @@ impl Vault for KvVault {
         inner.preflight(&session.token).await?;
 
         *lock(&inner.session) = Some(session);
+        inner.generation.fetch_add(1, Ordering::SeqCst);
         *inner.state.write().await = State::Unlocked(Box::new(Unlocked {
             meta: CredentialMap::new(),
             paths: HashMap::new(),
@@ -992,8 +1146,10 @@ impl Vault for KvVault {
             last_report: None,
             pending_report: None,
             excluded_count: 0,
+            served: HashMap::new(),
         }));
         inner.set_cause("vault_locked");
+        inner.wake.notify_one();
         if inner.managed_prefix_set {
             tracing::warn!(
                 "vault.kv.managed_prefix is set, but creating and rotating credentials with the KV backend are not available yet (part 3 of #75)"
@@ -1039,6 +1195,22 @@ impl Vault for KvVault {
         let State::Unlocked(u) = &mut *guard else {
             return Err(FerroError::VaultLocked);
         };
+        u.served = u
+            .meta
+            .values()
+            .flatten()
+            .map(|e| {
+                let mut uris = e.uris.clone();
+                uris.sort();
+                (
+                    e.id.clone(),
+                    Served {
+                        uris,
+                        approval: e.approval_required,
+                    },
+                )
+            })
+            .collect();
         Ok(Listing {
             map: u.meta.clone(),
             excluded: u.pending_report.take(),
