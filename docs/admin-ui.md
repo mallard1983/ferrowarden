@@ -225,7 +225,7 @@ echo '{"mfa_method_ids": ["<method id>"], "identity_entity_ids": ["<entity id>"]
 
 ### What is recorded
 
-Every `ui_login` event has `details.method`: `kv_userpass` here (`vaultwarden` for the master password). On a success and on a `not_authorized` refusal (the password was right) it also has `details.account`, the username. **Never on another failure**: the username is not shown in a failure that may have been a password typed into the wrong box. The reasons the KV sign-in adds are `second_factor_missing` and `not_authorized` (see [events.md](events.md)). The session shows the username in the navigation and records it as the approver of a decision made in the UI (`approval_granted` `details.approver`, `approver_enrol` `details.by`), where the Vaultwarden sign-in shows the vault account's email.
+Every `ui_login` event has `details.method`: `kv_userpass` here (`vaultwarden` for the master password). On a success and on a `not_authorized` refusal (the password was right) it also has `details.account`, the username. **Never on another failure**: the username is not shown in a failure that may have been a password typed into the wrong box. The reasons the KV sign-in adds are `second_factor_missing` and `not_authorized` (see [events.md](events.md)). The session shows the username in the navigation and records it, as `name (kv)`, as the approver of a decision made in the UI (`approval_granted` `details.approver`, `approver_enrol` `details.by`), where the Vaultwarden sign-in records the vault account's email. A local account is recorded as `name (local)`, so the two kinds are told apart.
 
 A stale sign-in (the [ten-minute window](#recent-sign-in-for-sensitive-actions)) sends the browser back to the form of the method that signed it in, and brings it back to the page it wanted.
 
@@ -412,8 +412,8 @@ Every UI action is a [security event](events.md) with a request ID and the clien
 | `ui_logout` | Signed out |
 | `ui_session_expired` | An expired session was detected |
 | `key_create`, `key_revoke`, `key_policy_change`, `policy_preview`, `key_list`, `audit_read` | The same events as the admin API, with `ferrowarden.details.via` set to `"ui"` (the API sets `"api"`), so a SIEM can tell them apart. Never a token |
-| `approval_granted`, `approval_denied`, `grant_revoked` | A decision on the Approvals pages, with `details.approver` (the vault account, or the KV username) and `details.via` `"ui"`. From the notification-link page, `details.via` is `"link"` and `details.approver` the approver's name (a refused code is the same event with outcome `failure`) |
-| `approver_enrol`, `approver_remove` | An approver enrolled or removed on the Approvers page, with `details.approver` (the name), `details.by` (the vault account) and `details.via` `"ui"`. Never a secret |
+| `approval_granted`, `approval_denied`, `grant_revoked` | A decision on the Approvals pages, with `details.approver` (the vault account's email, or `name (kv)` / `name (local)`) and `details.via` `"ui"`. From the notification-link page, `details.via` is `"link"` and `details.approver` the approver's name (a refused code is the same event with outcome `failure`) |
+| `approver_enrol`, `approver_remove` | An approver enrolled or removed on the Approvers page, with `details.approver` (the name), `details.by` (the signed-in account, as above) and `details.via` `"ui"`. Never a secret |
 | `credential_rotate_abort` | An **Abort rotation** on the Approvals page, with `details.by` `"admin"`, `details.approver` and `details.via` `"ui"` |
 | `request_rejected` | A UI POST refused for CSRF or origin (`details.error`: `csrf_check_failed`, `origin_check_failed`) |
 

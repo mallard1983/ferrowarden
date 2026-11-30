@@ -13536,12 +13536,15 @@ async fn test_kv_ui_an_approval_is_approved_by_the_signed_in_account() {
         .iter()
         .find(|g| g["key"]["name"] == name.as_str())
         .expect("a grant");
-    assert_eq!(grant["approver"], "fw-ui-admin", "the signed-in account");
+    assert_eq!(
+        grant["approver"], "fw-ui-admin (kv)",
+        "the signed-in account, with how it signed in"
+    );
     let granted = env.approval_events("approval_granted", &approval_id).await;
     assert_eq!(granted[0]["ferrowarden"]["details"]["via"], "ui");
     assert_eq!(
         granted[0]["ferrowarden"]["details"]["approver"],
-        "fw-ui-admin"
+        "fw-ui-admin (kv)"
     );
 
     // Revoke the grant, and the key.
