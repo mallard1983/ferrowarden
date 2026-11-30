@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::approvals::PendingView;
+use crate::error::FerroError;
 use crate::vault::fake::FakeVault;
 use crate::vault::model::ApprovalCap;
 
@@ -169,6 +170,18 @@ impl S {
     }
 }
 
+/// The test key, as the store holds it.
+fn agent_of(s: &S) -> crate::state::AgentKey {
+    s.state
+        .agent_keys
+        .try_read()
+        .unwrap()
+        .values()
+        .next()
+        .cloned()
+        .unwrap()
+}
+
 // ── A session inherits the approval of what produced it ──────────────────────
 
 #[tokio::test]
@@ -312,6 +325,87 @@ async fn a_session_is_dropped_when_its_source_item_is_gone_unbound_or_replaced()
         let (st, body) = s.send(s.use_session()).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {body}");
     }
+}
+
+#[tokio::test]
+async fn a_session_replaced_during_the_check_is_not_dropped_with_the_old_one() {
+    // The use reads the session's sources, a fresh login stores a session of
+    // the same name from the same item, and only then is the first judged: the
+    // item is gone, so the old capture is dropped, but the new one is not
+    // touched by this call.
+    let s = setup(|_| {}).await;
+    s.approved(s.login("write_login"), 30).await;
+    let origin = crate::sessions::Origin::of(&reqwest::Url::parse(&s.up.base()).unwrap()).unwrap();
+    let names: std::collections::BTreeSet<String> = ["pve_ticket".to_string()].into();
+    let (_, old_sources) = s
+        .state
+        .sessions
+        .resolve_with_sources(&agent_of(&s).id, &names, &origin, chrono::Utc::now())
+        .unwrap();
+    // The replacement (the grant covers its login).
+    let (st, body) = s.send(s.login("write_login")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    s.state.credentials.write().await.remove("write_login");
+    let agent = agent_of(&s);
+    let target = reqwest::Url::parse(&format!("{}/me", s.up.base())).unwrap();
+    let err = super::super::forward::inherit_sessions(&s.state, &agent, &target, &old_sources)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FerroError::UnknownSession(_)));
+    assert_eq!(s.sessions().await, ["pve_ticket"], "the replacement stays");
+    assert!(events_of(&s.state, "session_delete").is_empty());
+    // Judged on its own sources, the replacement is dropped.
+    let (_, new_sources) = s
+        .state
+        .sessions
+        .resolve_with_sources(&agent.id, &names, &origin, chrono::Utc::now())
+        .unwrap();
+    assert_ne!(new_sources[0].revision, old_sources[0].revision);
+    let err = super::super::forward::inherit_sessions(&s.state, &agent, &target, &new_sources)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FerroError::UnknownSession(_)));
+    assert!(s.sessions().await.is_empty());
+    assert_eq!(events_of(&s.state, "session_delete").len(), 1);
+}
+
+#[tokio::test]
+async fn a_new_session_records_the_item_ids_of_the_plan_that_was_sent() {
+    // The login waits for approval; meanwhile the item is replaced by another
+    // under the same name. The request is sent with the new item, so the
+    // session it captures is bound to the new item, not to the one that was
+    // approved.
+    let s = Arc::new(setup(|c| c.approval.wait_secs = 10).await);
+    let waiting = {
+        let s = s.clone();
+        tokio::spawn(async move { s.send(s.login("write_login")).await })
+    };
+    let mut open = Vec::new();
+    for _ in 0..100 {
+        open = s.pending();
+        if !open.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(open.len(), 1, "the login is held");
+    fake(&s.state).set_password("id_replaced", &crate::test_values::random_secret());
+    s.edit_item("write_login", |e| e.id = "id_replaced".to_string())
+        .await;
+    let (st, body) = s.approve(&open[0].id, Some(r#"{"minutes":15}"#)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, body) = waiting.await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["captures"][0]["status"], "captured", "{body}");
+    let origin = crate::sessions::Origin::of(&reqwest::Url::parse(&s.up.base()).unwrap()).unwrap();
+    let names: std::collections::BTreeSet<String> = ["pve_ticket".to_string()].into();
+    let (_, sources) = s
+        .state
+        .sessions
+        .resolve_with_sources(&agent_of(&s).id, &names, &origin, chrono::Utc::now())
+        .unwrap();
+    assert_eq!(sources[0].source.item, "write_login");
+    assert_eq!(sources[0].source.item_id, "id_replaced");
 }
 
 #[tokio::test]

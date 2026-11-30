@@ -49,7 +49,7 @@ use crate::proxy::UpstreamResponse;
 use crate::state::AppState;
 
 pub mod sources;
-pub use sources::{ApprovalSource, Inherited, SessionSource};
+pub use sources::{revision_of, ApprovalSource, Inherited, SessionSource};
 
 /// Most `capture` entries in one request.
 pub const MAX_CAPTURES: usize = 8;
@@ -648,6 +648,10 @@ struct Entry {
     expires: DateTime<Utc>,
     /// The approval-required items of the request that produced it.
     sources: Vec<ApprovalSource>,
+    /// Which capture stored it: every insert takes a new one, so a replacement
+    /// is told from the session it replaced even when both have the same
+    /// sources.
+    revision: u64,
 }
 
 /// One live session as `GET /v1/sessions` lists it. Never the value.
@@ -656,6 +660,17 @@ pub struct SessionInfo {
     pub name: String,
     pub host: String,
     pub expires_at: String,
+}
+
+/// A session with sources, as [`SessionStore::snapshot_sources`] reads it.
+#[derive(Debug, Clone)]
+pub struct SourceSnapshot {
+    pub key_id: String,
+    pub name: String,
+    pub origin: Origin,
+    pub sources: Vec<ApprovalSource>,
+    /// The capture it was read from.
+    pub revision: u64,
 }
 
 /// A session removed from the store, for the event that records it.
@@ -675,6 +690,9 @@ pub struct SessionStore {
     /// and compared only while `map` is locked, so a capture from one
     /// unlocked period can never be stored into the next.
     generation: std::sync::atomic::AtomicU64,
+    /// The last capture revision handed out. Changed only while `map` is
+    /// locked.
+    revision: std::sync::atomic::AtomicU64,
 }
 
 /// Never prints a value (or a name): counts only.
@@ -729,6 +747,10 @@ impl SessionStore {
                 return Err(NotStored::LimitReached);
             }
         }
+        let revision = self
+            .revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         map.insert(
             slot,
             Entry {
@@ -737,6 +759,7 @@ impl SessionStore {
                 origin: owner.origin.clone(),
                 expires,
                 sources: owner.sources.to_vec(),
+                revision,
             },
         );
         Ok(())
@@ -785,39 +808,46 @@ impl SessionStore {
             sources.extend(entry.sources.iter().map(|source| SessionSource {
                 session: name.clone(),
                 source: source.clone(),
+                revision: entry.revision,
             }));
         }
         Ok((out, sources))
     }
 
-    /// Every session that has source items: key id, name, origin and the
-    /// sources. Never a value.
-    pub fn snapshot_sources(&self) -> Vec<(String, String, Origin, Vec<ApprovalSource>)> {
+    /// Every session that has source items: key id, name, origin, the
+    /// sources and the capture revision. Never a value.
+    pub fn snapshot_sources(&self) -> Vec<SourceSnapshot> {
         self.lock()
             .iter()
             .filter(|(_, e)| !e.sources.is_empty())
-            .map(|((key, name), e)| {
-                (
-                    key.clone(),
-                    name.clone(),
-                    e.origin.clone(),
-                    e.sources.clone(),
-                )
+            .map(|((key, name), e)| SourceSnapshot {
+                key_id: key.clone(),
+                name: name.clone(),
+                origin: e.origin.clone(),
+                sources: e.sources.clone(),
+                revision: e.revision,
             })
             .collect()
     }
 
-    /// Remove the session, but only while it still has `sources` (it was not
-    /// replaced by a newer capture since they were read).
-    pub fn remove_if_sources(
+    /// Remove the session, but only while it is still the capture of
+    /// `revision` (it was not replaced by a newer capture, with whatever
+    /// sources, since that was read), and only while it is live: one that has
+    /// expired is left for [`sweep`](Self::sweep), as [`remove`](Self::remove)
+    /// does.
+    pub fn remove_if_revision(
         &self,
         key_id: &str,
         name: &str,
-        sources: &[ApprovalSource],
+        revision: u64,
+        now: DateTime<Utc>,
     ) -> Option<Removed> {
         let mut map = self.lock();
         let slot = (key_id.to_string(), name.to_string());
-        if map.get(&slot).is_none_or(|e| e.sources != sources) {
+        if map
+            .get(&slot)
+            .is_none_or(|e| e.revision != revision || e.expires <= now)
+        {
             return None;
         }
         map.remove(&slot).map(|e| Removed {

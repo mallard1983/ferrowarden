@@ -17,6 +17,7 @@
 //!
 //! Nothing here holds or shows a value: item names, ids, reasons and minutes.
 
+use chrono::Utc;
 use reqwest::Url;
 use std::collections::BTreeMap;
 
@@ -46,6 +47,17 @@ pub struct ApprovalSource {
 pub struct SessionSource {
     pub session: String,
     pub source: ApprovalSource,
+    /// The capture of the session these sources were read from: a session
+    /// replaced since is a different one, whatever its sources.
+    pub revision: u64,
+}
+
+/// The capture revision of `session` among `sources` (they all share it).
+pub fn revision_of(sources: &[SessionSource], session: &str) -> Option<u64> {
+    sources
+        .iter()
+        .find(|s| s.session == session)
+        .map(|s| s.revision)
 }
 
 /// What a request's sessions add to what it needs approval for.
@@ -163,27 +175,31 @@ pub async fn prune(state: &AppState) {
     let mut doomed = Vec::new();
     {
         let credentials = state.credentials.read().await;
-        for (key_id, session, origin, sources) in snapshot {
-            let live = state.live_key(&key_id).await;
-            let ok = match (live, origin.to_url()) {
-                (Some(key), Some(target)) => sources.iter().all(|source| {
+        for snap in snapshot {
+            let live = state.live_key(&snap.key_id).await;
+            let ok = match (live, snap.origin.to_url()) {
+                (Some(key), Some(target)) => snap.sources.iter().all(|source| {
                     let one = [SessionSource {
-                        session: session.clone(),
+                        session: snap.name.clone(),
                         source: source.clone(),
+                        revision: snap.revision,
                     }];
                     inherit(&credentials, &key.policy, rules, global, &target, &one).is_ok()
                 }),
                 _ => false,
             };
             if !ok {
-                doomed.push((key_id, session, sources));
+                doomed.push(snap);
             }
         }
     }
-    for (key_id, session, sources) in doomed {
-        if let Some(removed) = state
-            .sessions
-            .remove_if_sources(&key_id, &session, &sources)
+    for snap in doomed {
+        // Only the capture that was checked: one that replaced it since has
+        // not been judged.
+        if let Some(removed) =
+            state
+                .sessions
+                .remove_if_revision(&snap.key_id, &snap.name, snap.revision, Utc::now())
         {
             super::emit_deleted(state, &removed, DeleteCause::SourceChange);
         }

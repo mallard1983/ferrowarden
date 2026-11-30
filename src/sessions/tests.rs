@@ -1244,6 +1244,7 @@ mod inheriting {
                 },
                 cap,
             },
+            revision: 0,
         }
     }
 
@@ -1364,7 +1365,7 @@ mod inheriting {
         assert_eq!(snap.len(), 1);
         assert!(!format!("{snap:?}").contains("a-session-value"));
         // A session replaced by a newer capture is not removed by the old
-        // snapshot.
+        // snapshot, whatever sources the newer one has.
         let newer = Owner {
             sources: &[],
             ..owner
@@ -1380,8 +1381,97 @@ mod inheriting {
             )
             .unwrap();
         assert!(store
-            .remove_if_sources("k1", "pve_ticket", &snap[0].3)
+            .remove_if_revision("k1", "pve_ticket", snap[0].revision, now())
             .is_none());
         assert_eq!(store.active(now()), 1);
+    }
+
+    fn approved_source() -> [ApprovalSource; 1] {
+        [ApprovalSource {
+            item: "pve".to_string(),
+            item_id: "i1".to_string(),
+            reasons: Reasons {
+                vault_field: true,
+                ..Reasons::default()
+            },
+            cap: 15,
+        }]
+    }
+
+    fn capture_with(store: &SessionStore, o: &Origin, sources: &[ApprovalSource], value: &str) {
+        let owner = Owner {
+            key_id: "k1",
+            key_name: "agent",
+            origin: o,
+            generation: 0,
+            sources,
+        };
+        store
+            .insert(
+                &owner,
+                "pve_ticket",
+                Zeroizing::new(value.to_string()),
+                now() + secs(60),
+                now(),
+                32,
+            )
+            .unwrap();
+    }
+
+    /// The race both `prune` and `inherit_sessions` guard against: the session
+    /// is judged, a fresh login stores a session of the same name with the
+    /// very same sources, and only then is the judged one removed. The fresh
+    /// one must survive; the judged one goes while it is still stored.
+    #[test]
+    fn a_replacement_with_the_same_sources_survives_the_removal_of_the_old_capture() {
+        let store = SessionStore::default();
+        let o = origin("https://pve.example.com:8006/api2/json/access/ticket");
+        let sources = approved_source();
+        capture_with(&store, &o, &sources, "the-first-session-value-long");
+        let snap = store.snapshot_sources();
+        let (_, seen) = store
+            .resolve_with_sources("k1", &names(&["pve_ticket"]), &o, now())
+            .unwrap();
+        assert_eq!(seen[0].revision, snap[0].revision);
+
+        // The replacement lands between the snapshot and the removal.
+        capture_with(&store, &o, &sources, "the-second-session-value-lg");
+        assert!(store
+            .remove_if_revision("k1", "pve_ticket", snap[0].revision, now())
+            .is_none());
+        assert_eq!(store.active(now()), 1);
+        let (values, again) = store
+            .resolve_with_sources("k1", &names(&["pve_ticket"]), &o, now())
+            .unwrap();
+        assert_ne!(again[0].revision, snap[0].revision);
+        assert_eq!(values["pve_ticket"].as_str(), "the-second-session-value-lg");
+
+        // The capture that was judged is removed while it is still stored.
+        let removed = store
+            .remove_if_revision("k1", "pve_ticket", again[0].revision, now())
+            .unwrap();
+        assert_eq!(removed.name, "pve_ticket");
+        assert_eq!(store.active(now()), 0);
+        assert!(store
+            .remove_if_revision("k1", "pve_ticket", again[0].revision, now())
+            .is_none());
+    }
+
+    #[test]
+    fn an_expired_session_is_left_to_the_sweep() {
+        let store = SessionStore::default();
+        let o = origin("https://pve.example.com:8006/");
+        capture_with(
+            &store,
+            &o,
+            &approved_source(),
+            "the-first-session-value-long",
+        );
+        let snap = store.snapshot_sources();
+        let later = now() + secs(120);
+        assert!(store
+            .remove_if_revision("k1", "pve_ticket", snap[0].revision, later)
+            .is_none());
+        assert_eq!(store.sweep(later).len(), 1);
     }
 }

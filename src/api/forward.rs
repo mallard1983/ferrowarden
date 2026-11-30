@@ -370,7 +370,7 @@ fn approval_parts(plan: &CredentialPlan, inherited: &Inherited) -> Parts {
 /// The sessions' source items as they stand now (the vault, and the key's
 /// policy). A session whose source can no longer be used is dropped and the
 /// request is refused as for an unknown session.
-async fn inherit_sessions(
+pub(super) async fn inherit_sessions(
     state: &AppState,
     agent: &AgentKey,
     target: &Url,
@@ -394,17 +394,18 @@ async fn inherit_sessions(
         Ok(inherited) => Ok(inherited),
         Err(dropped) => {
             // A session must never outlive its source being allowed.
+            // Only the capture whose sources were judged: one that replaced it
+            // since (a fresh login) is left alone.
             for name in &dropped {
-                if state.sessions.remove(&agent.id, name, Utc::now()) {
-                    sessions::emit_deleted(
-                        state,
-                        &sessions::Removed {
-                            key_id: agent.id.clone(),
-                            key_name: agent.name.clone(),
-                            name: name.clone(),
-                        },
-                        sessions::DeleteCause::SourceChange,
-                    );
+                let Some(revision) = sessions::revision_of(sources, name) else {
+                    continue;
+                };
+                if let Some(removed) =
+                    state
+                        .sessions
+                        .remove_if_revision(&agent.id, name, revision, Utc::now())
+                {
+                    sessions::emit_deleted(state, &removed, sessions::DeleteCause::SourceChange);
                 }
             }
             Err(FerroError::UnknownSession(dropped[0].clone()))
@@ -430,7 +431,7 @@ async fn recheck_after_approval(
     capture_specs: Option<&[CaptureSpec]>,
     approved: &Approved,
     session_sources: &[SessionSource],
-) -> FerroResult<CredentialPlan> {
+) -> FerroResult<(CredentialPlan, BTreeMap<String, String>)> {
     let live = state
         .live_key(&agent.id)
         .await
@@ -495,7 +496,7 @@ async fn recheck_after_approval(
             ));
         }
     }
-    Ok(plan)
+    Ok((plan, ids))
 }
 
 async fn run_forward(
@@ -627,7 +628,7 @@ async fn run_forward(
     // the host bindings may have changed meanwhile: run every check again on
     // them as they are now, and fetch from that plan. A request that the
     // checks now refuse is refused before any value is read.
-    let (plan, session_values) = if gate.passed.is_some() {
+    let (plan, session_values, parts_ids) = if gate.passed.is_some() {
         // The sessions first: one that expired, was deleted or was replaced
         // (a new value, or a new source) while the request waited is not what
         // was approved to be sent.
@@ -641,7 +642,10 @@ async fn run_forward(
                     .to_string(),
             ));
         }
-        let plan = recheck_after_approval(
+        // The item ids come back with the plan: the sources a new capture
+        // records are those of the plan the request is sent with, not of the
+        // one that was approved.
+        let (plan, ids) = recheck_after_approval(
             state,
             agent,
             req,
@@ -651,9 +655,9 @@ async fn run_forward(
             &sources_now,
         )
         .await?;
-        (plan, now)
+        (plan, now, ids)
     } else {
-        (plan, session_values)
+        (plan, session_values, parts_ids)
     };
 
     let values = fetch_credentials(&plan, &*state.vault).await?;
