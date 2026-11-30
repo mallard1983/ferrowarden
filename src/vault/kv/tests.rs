@@ -660,8 +660,12 @@ async fn the_first_sync_lists_the_secrets_under_the_prefix_by_their_path_below_i
     assert!(!deep.has_password && deep.has_notes);
     assert_eq!(deep.fields.len(), 1);
     assert_eq!(deep.fields[0].name, "k");
-    // The id is opaque.
-    assert!(db.id.starts_with("kv_") && !db.id.contains("db"));
+    // The id is opaque: `kv_` and 16 hex digits of a keyed hash (whether it
+    // can be guessed from the name is the keyed-id tests' job). Not "does not
+    // contain the name": `d` and `b` are hex digits, so 16 random hex digits
+    // hold "db" now and then.
+    let hex = db.id.strip_prefix("kv_").unwrap_or_default();
+    assert!(hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(db.id, r.vault.id_for("db"));
     assert_eq!(
         db.revision_date.unwrap().to_rfc3339(),
