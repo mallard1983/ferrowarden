@@ -277,7 +277,9 @@ for kind, tokens in sorted(issued.items()):
                 n += 1
                 print(f"issued_{kind}_{n}\t{form}")
 PY
-    issued_n="$(grep -c '^issued_' "$secrets" || true)"
+    # Session tokens only: a generated or rotated password in the list must not
+    # satisfy this (those kinds are counted on their own below, in native mode).
+    issued_n="$(grep -v -e '^issued_created_password_' -e '^issued_rotating_password_' -e '^issued_rotated_password_' "$secrets" | grep -c '^issued_' || true)"
     [ "$issued_n" -ge 1 ] || fail "the mock API has issued no session tokens; run the integration tests first (nothing meaningful to check)"
     echo "Including $issued_n issued session token form(s) from the mock API."
     # The credential-create tests deliver each generated password to the mock's

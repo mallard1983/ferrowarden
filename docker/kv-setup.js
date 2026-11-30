@@ -372,6 +372,13 @@ async function seed(token) {
   for (const e of kvOnly) {
     entries.push({ name: e.name, data: e.data, metadata: e.custom_metadata || {}, deleted: e.deleted === true });
   }
+  // Check every name before the first write: a duplicate (from either file or
+  // across them) would silently overwrite an earlier entry, so write nothing.
+  const seen = new Set();
+  for (const entry of entries) {
+    if (seen.has(entry.name)) fail(`the seed has the secret name ${JSON.stringify(entry.name)} more than once; nothing was written`);
+    seen.add(entry.name);
+  }
   let written = 0;
   let kept = 0;
   for (const entry of entries) {

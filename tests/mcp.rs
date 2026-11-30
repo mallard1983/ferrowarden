@@ -390,7 +390,14 @@ impl Stack {
         }
         // FERROWARDEN_TEST_BACKEND=kv runs the suite against the KV instance
         // (docs/cicd.md); the bridge itself does not care where credentials live.
-        let kv = std::env::var("FERROWARDEN_TEST_BACKEND").unwrap_or_default() == "kv";
+        let kv = match std::env::var("FERROWARDEN_TEST_BACKEND")
+            .unwrap_or_default()
+            .as_str()
+        {
+            "" | "native" => false,
+            "kv" => true,
+            other => panic!("FERROWARDEN_TEST_BACKEND must be `native` or `kv`, not {other:?}"),
+        };
         let (url_var, key_var, default_url) = if kv {
             (
                 "FERROWARDEN_TEST_KV_URL",

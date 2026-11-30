@@ -10702,248 +10702,255 @@ fn event_naming<'a>(events: &'a [Value], credential: &str) -> Option<&'a Value> 
 #[tokio::test]
 async fn test_rotation_reminders_report_what_is_due_overdue_and_unreadable() {
     let Some(env) = TestEnv::load() else { return };
-    let spec = Spec::load();
-    let m = metrics_env();
-    let test_started = chrono::Utc::now() - chrono::Duration::seconds(2);
+    // The five items are put back whether or not an assertion fails.
+    with_cleanup(
+        async {
+            let spec = Spec::load();
+            let m = metrics_env();
+            let test_started = chrono::Utc::now() - chrono::Duration::seconds(2);
 
-    // The check is an operator's call.
-    let url = format!("{}/v1/admin/reminders/run", env.fw_url);
-    for (index, header) in [
-        None,
-        Some(("X-Admin-Key", random_secret("wrong-"))),
-        Some(("X-Agent-Key", env.agent_key.clone())),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut req = env.client.post(&url);
-        if let Some((name, value)) = header {
-            req = req.header(name, value);
-        }
-        let resp = req.send().await.expect("the request failed");
-        assert_eq!(resp.status(), 401, "unauthenticated case {index}");
-    }
+            // The check is an operator's call.
+            let url = format!("{}/v1/admin/reminders/run", env.fw_url);
+            for (index, header) in [
+                None,
+                Some(("X-Admin-Key", random_secret("wrong-"))),
+                Some(("X-Agent-Key", env.agent_key.clone())),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut req = env.client.post(&url);
+                if let Some((name, value)) = header {
+                    req = req.header(name, value);
+                }
+                let resp = req.send().await.expect("the request failed");
+                assert_eq!(resp.status(), 401, "unauthenticated case {index}");
+            }
 
-    // Set the five items relative to today. The interval counts from the
-    // item's last password change (its creation while it never changed).
-    let base = env.rotation_base_day("test_rotation_days").await;
-    let age = (chrono::Utc::now().date_naive() - base).num_days();
-    let days = age + 1;
-    assert!(
-        (1..=3650).contains(&days),
-        "the seeded item is not that old"
-    );
-    for (name, fields) in [
-        (
-            "test_rotation_due",
-            json!({ "ferrowarden_rotate_date": rotation_day(3) }),
-        ),
-        (
-            "test_rotation_overdue",
-            json!({ "ferrowarden_rotate_date": rotation_day(-2) }),
-        ),
-        (
-            "test_rotation_later",
-            json!({ "ferrowarden_rotate_date": rotation_day(60) }),
-        ),
-        (
-            "test_rotation_days",
-            json!({ "ferrowarden_rotate_days": days.to_string() }),
-        ),
-        (
-            "test_rotation_invalid",
-            json!({ "ferrowarden_rotate_date": "11/12/2026" }),
-        ),
-    ] {
-        env.set_item_fields(name, &fields).await;
-        if name == "test_rotation_days" {
-            // Editing the field does not move what the interval counts from.
-            assert_eq!(env.rotation_base_day(name).await, base);
-        }
-    }
+            // Set the five items relative to today. The interval counts from the
+            // item's last password change (its creation while it never changed).
+            let base = env.rotation_base_day("test_rotation_days").await;
+            let age = (chrono::Utc::now().date_naive() - base).num_days();
+            let days = age + 1;
+            assert!(
+                (1..=3650).contains(&days),
+                "the seeded item is not that old"
+            );
+            for (name, fields) in [
+                (
+                    "test_rotation_due",
+                    json!({ "ferrowarden_rotate_date": rotation_day(3) }),
+                ),
+                (
+                    "test_rotation_overdue",
+                    json!({ "ferrowarden_rotate_date": rotation_day(-2) }),
+                ),
+                (
+                    "test_rotation_later",
+                    json!({ "ferrowarden_rotate_date": rotation_day(60) }),
+                ),
+                (
+                    "test_rotation_days",
+                    json!({ "ferrowarden_rotate_days": days.to_string() }),
+                ),
+                (
+                    "test_rotation_invalid",
+                    json!({ "ferrowarden_rotate_date": "11/12/2026" }),
+                ),
+            ] {
+                env.set_item_fields(name, &fields).await;
+                if name == "test_rotation_days" {
+                    // Editing the field does not move what the interval counts from.
+                    assert_eq!(env.rotation_base_day(name).await, base);
+                }
+            }
 
-    // Run the check. `replay` makes it independent of a check that already
-    // ran today.
-    env.reset_notifications().await;
-    let started = chrono::Utc::now() - chrono::Duration::seconds(2);
-    let resp = env
-        .admin_call("POST", "/v1/admin/reminders/run?replay=true", None)
-        .await;
-    let (status, run) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
-    assert_eq!(status, 200, "the check ran");
-    assert_eq!(run["date"], rotation_day(0));
-    assert_eq!(run["gap_days"], 1);
-    assert!(run["tracked"].as_u64().unwrap() >= 4, "tracked items");
-    assert!(run["due"].as_u64().unwrap() >= 2, "due items");
-    assert!(run["overdue"].as_u64().unwrap() >= 1, "overdue items");
+            // Run the check. `replay` makes it independent of a check that already
+            // ran today.
+            env.reset_notifications().await;
+            let started = chrono::Utc::now() - chrono::Duration::seconds(2);
+            let resp = env
+                .admin_call("POST", "/v1/admin/reminders/run?replay=true", None)
+                .await;
+            let (status, run) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
+            assert_eq!(status, 200, "the check ran");
+            assert_eq!(run["date"], rotation_day(0));
+            assert_eq!(run["gap_days"], 1);
+            assert!(run["tracked"].as_u64().unwrap() >= 4, "tracked items");
+            assert!(run["due"].as_u64().unwrap() >= 2, "due items");
+            assert!(run["overdue"].as_u64().unwrap() >= 1, "overdue items");
 
-    // The events: one per item, with the date and the rule, never a value.
-    let due = env.events_since(started, "rotation_due").await;
-    let overdue = env.events_since(started, "rotation_overdue").await;
-    let by_date = event_naming(&due, "test_rotation_due").expect("rotation_due for the dated item");
-    let d = &by_date["ferrowarden"]["details"];
-    assert_eq!(d["due_date"], rotation_day(3));
-    assert_eq!(d["days_left"], 3);
-    assert_eq!(d["rule"], "date");
-    assert!(d["item_id"].as_str().is_some_and(|id| !id.is_empty()));
-    let by_days =
-        event_naming(&due, "test_rotation_days").expect("rotation_due for the interval item");
-    let d = &by_days["ferrowarden"]["details"];
-    assert_eq!(d["due_date"], rotation_day(1));
-    assert_eq!(d["days_left"], 1);
-    assert_eq!(d["rule"], "days");
-    let late = event_naming(&overdue, "test_rotation_overdue").expect("rotation_overdue");
-    let d = &late["ferrowarden"]["details"];
-    assert_eq!(d["due_date"], rotation_day(-2));
-    assert_eq!(d["days_left"], -2);
-    assert_eq!(d["rule"], "date");
-    for e in [by_date, by_days, late] {
-        // The system's own events: no agent key, no request.
-        assert!(e["ferrowarden"].get("key").is_none());
-        assert_eq!(e["event"]["category"], json!(["iam"]));
-        assert_eq!(e["event"]["outcome"], "success");
-    }
-    // Not due and not readable: nothing reported for them.
-    for name in ["test_rotation_later", "test_rotation_invalid"] {
-        for events in [&due, &overdue] {
-            assert!(event_naming(events, name).is_none(), "{name}");
-        }
-    }
-    let checks = env.events_since(started, "rotation_check").await;
-    assert_eq!(checks.len(), 1, "one summary per check");
-    let c = &checks[0]["ferrowarden"]["details"];
-    assert_eq!(c["trigger"], "api");
-    assert_eq!(c["due_count"], run["due"]);
-    assert_eq!(c["overdue_count"], run["overdue"]);
+            // The events: one per item, with the date and the rule, never a value.
+            let due = env.events_since(started, "rotation_due").await;
+            let overdue = env.events_since(started, "rotation_overdue").await;
+            let by_date =
+                event_naming(&due, "test_rotation_due").expect("rotation_due for the dated item");
+            let d = &by_date["ferrowarden"]["details"];
+            assert_eq!(d["due_date"], rotation_day(3));
+            assert_eq!(d["days_left"], 3);
+            assert_eq!(d["rule"], "date");
+            assert!(d["item_id"].as_str().is_some_and(|id| !id.is_empty()));
+            let by_days = event_naming(&due, "test_rotation_days")
+                .expect("rotation_due for the interval item");
+            let d = &by_days["ferrowarden"]["details"];
+            assert_eq!(d["due_date"], rotation_day(1));
+            assert_eq!(d["days_left"], 1);
+            assert_eq!(d["rule"], "days");
+            let late = event_naming(&overdue, "test_rotation_overdue").expect("rotation_overdue");
+            let d = &late["ferrowarden"]["details"];
+            assert_eq!(d["due_date"], rotation_day(-2));
+            assert_eq!(d["days_left"], -2);
+            assert_eq!(d["rule"], "date");
+            for e in [by_date, by_days, late] {
+                // The system's own events: no agent key, no request.
+                assert!(e["ferrowarden"].get("key").is_none());
+                assert_eq!(e["event"]["category"], json!(["iam"]));
+                assert_eq!(e["event"]["outcome"], "success");
+            }
+            // Not due and not readable: nothing reported for them.
+            for name in ["test_rotation_later", "test_rotation_invalid"] {
+                for events in [&due, &overdue] {
+                    assert!(event_naming(events, name).is_none(), "{name}");
+                }
+            }
+            let checks = env.events_since(started, "rotation_check").await;
+            assert_eq!(checks.len(), 1, "one summary per check");
+            let c = &checks[0]["ferrowarden"]["details"];
+            assert_eq!(c["trigger"], "api");
+            assert_eq!(c["due_count"], run["due"]);
+            assert_eq!(c["overdue_count"], run["overdue"]);
 
-    // The digest: one, to the notifier, severity high (something is overdue).
-    let digest = env
-        .wait_for_notification("the rotation digest", |b| b["category"] == "rotation")
-        .await;
-    assert!(has_notifier_bearer(&digest));
-    let body = notification_json(&digest);
-    assert_eq!(body["severity"], "high");
-    assert_eq!(body["title"], "Ferrowarden: rotation reminders");
-    let listed = |section: &str| -> Vec<String> {
-        body["rotation"][section]
-            .as_array()
-            .unwrap_or_else(|| panic!("the digest has no `{section}` list"))
-            .iter()
-            .map(|i| i["name"].as_str().unwrap().to_string())
-            .collect()
-    };
-    assert!(listed("due").contains(&"test_rotation_due".to_string()));
-    assert!(listed("due").contains(&"test_rotation_days".to_string()));
-    assert!(listed("overdue").contains(&"test_rotation_overdue".to_string()));
-    let item = body["rotation"]["overdue"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["name"] == "test_rotation_overdue")
-        .unwrap();
-    assert_eq!(item["days_left"], -2);
-    assert_eq!(item["due_date"], rotation_day(-2));
-    let message = body["message"].as_str().unwrap();
-    assert!(message.contains("test_rotation_overdue") && message.contains("Overdue:"));
-    for name in ["test_rotation_later", "test_rotation_invalid"] {
-        assert!(!message.contains(name), "{name} is not in the digest");
-    }
-    // Names and dates only: not the vault item ids of the events.
-    for e in [by_date, by_days, late] {
-        let id = e["ferrowarden"]["details"]["item_id"].as_str().unwrap();
-        assert!(!digest["body"].as_str().unwrap().contains(id));
-    }
-    let digests = env
-        .notifications()
-        .await
-        .iter()
-        .filter(|n| notification_json(n)["category"] == "rotation")
-        .count();
-    assert_eq!(digests, 1, "one digest per check, not one per item");
+            // The digest: one, to the notifier, severity high (something is overdue).
+            let digest = env
+                .wait_for_notification("the rotation digest", |b| b["category"] == "rotation")
+                .await;
+            assert!(has_notifier_bearer(&digest));
+            let body = notification_json(&digest);
+            assert_eq!(body["severity"], "high");
+            assert_eq!(body["title"], "Ferrowarden: rotation reminders");
+            let listed = |section: &str| -> Vec<String> {
+                body["rotation"][section]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("the digest has no `{section}` list"))
+                    .iter()
+                    .map(|i| i["name"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            assert!(listed("due").contains(&"test_rotation_due".to_string()));
+            assert!(listed("due").contains(&"test_rotation_days".to_string()));
+            assert!(listed("overdue").contains(&"test_rotation_overdue".to_string()));
+            let item = body["rotation"]["overdue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["name"] == "test_rotation_overdue")
+                .unwrap();
+            assert_eq!(item["days_left"], -2);
+            assert_eq!(item["due_date"], rotation_day(-2));
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("test_rotation_overdue") && message.contains("Overdue:"));
+            for name in ["test_rotation_later", "test_rotation_invalid"] {
+                assert!(!message.contains(name), "{name} is not in the digest");
+            }
+            // Names and dates only: not the vault item ids of the events.
+            for e in [by_date, by_days, late] {
+                let id = e["ferrowarden"]["details"]["item_id"].as_str().unwrap();
+                assert!(!digest["body"].as_str().unwrap().contains(id));
+            }
+            let digests = env
+                .notifications()
+                .await
+                .iter()
+                .filter(|n| notification_json(n)["category"] == "rotation")
+                .count();
+            assert_eq!(digests, 1, "one digest per check, not one per item");
 
-    // The gauges count states, with no name anywhere.
-    let scrape = m.scrape(&env).await;
-    assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "due")]) >= 2.0);
-    assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "overdue")]) >= 1.0);
-    let series = scrape.series("ferrowarden_rotation_items");
-    let mut states: Vec<&str> = series.iter().map(|(labels, _)| labels.as_str()).collect();
-    states.sort_unstable();
-    assert_eq!(
-        states,
-        ["state=\"due\"", "state=\"overdue\"", "state=\"pending\""]
-    );
-    assert_scrape_is_clean(&env, &m, &scrape);
+            // The gauges count states, with no name anywhere.
+            let scrape = m.scrape(&env).await;
+            assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "due")]) >= 2.0);
+            assert!(scrape.sum("ferrowarden_rotation_items", &[("state", "overdue")]) >= 1.0);
+            let series = scrape.series("ferrowarden_rotation_items");
+            let mut states: Vec<&str> = series.iter().map(|(labels, _)| labels.as_str()).collect();
+            states.sort_unstable();
+            assert_eq!(
+                states,
+                ["state=\"due\"", "state=\"overdue\"", "state=\"pending\""]
+            );
+            assert_scrape_is_clean(&env, &m, &scrape);
 
-    // The listing an agent sees.
-    let listing = env.agent_get_json("/v1/credentials?detail=true").await;
-    let entry = |name: &str| -> Value {
-        listing
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["name"] == name)
-            .cloned()
-            .unwrap_or_else(|| panic!("{name} is not listed"))
-    };
-    let (due_item, late_item) = (entry("test_rotation_due"), entry("test_rotation_overdue"));
-    assert_eq!(due_item["due_date"], rotation_day(3));
-    assert_eq!(due_item["rotation_due"], true);
-    assert!(due_item.get("rotation_overdue").is_none());
-    assert_eq!(late_item["due_date"], rotation_day(-2));
-    assert_eq!(late_item["rotation_due"], true);
-    assert_eq!(late_item["rotation_overdue"], true);
-    let later = entry("test_rotation_later");
-    assert_eq!(later["due_date"], rotation_day(60));
-    assert!(later.get("rotation_due").is_none() && later.get("rotation_overdue").is_none());
-    let by_interval = entry("test_rotation_days");
-    assert_eq!(by_interval["due_date"], rotation_day(1));
-    assert_eq!(by_interval["rotation_due"], true);
-    // The unreadable date: not tracked, and not offered as a field either.
-    let invalid = entry("test_rotation_invalid");
-    for key in ["due_date", "rotation_due", "rotation_overdue", "fields"] {
-        assert!(invalid.get(key).is_none(), "{key}");
-    }
-    assert!(entry("test_login_full").get("due_date").is_none());
+            // The listing an agent sees.
+            let listing = env.agent_get_json("/v1/credentials?detail=true").await;
+            let entry = |name: &str| -> Value {
+                listing
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["name"] == name)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{name} is not listed"))
+            };
+            let (due_item, late_item) =
+                (entry("test_rotation_due"), entry("test_rotation_overdue"));
+            assert_eq!(due_item["due_date"], rotation_day(3));
+            assert_eq!(due_item["rotation_due"], true);
+            assert!(due_item.get("rotation_overdue").is_none());
+            assert_eq!(late_item["due_date"], rotation_day(-2));
+            assert_eq!(late_item["rotation_due"], true);
+            assert_eq!(late_item["rotation_overdue"], true);
+            let later = entry("test_rotation_later");
+            assert_eq!(later["due_date"], rotation_day(60));
+            assert!(later.get("rotation_due").is_none() && later.get("rotation_overdue").is_none());
+            let by_interval = entry("test_rotation_days");
+            assert_eq!(by_interval["due_date"], rotation_day(1));
+            assert_eq!(by_interval["rotation_due"], true);
+            // The unreadable date: not tracked, and not offered as a field either.
+            let invalid = entry("test_rotation_invalid");
+            for key in ["due_date", "rotation_due", "rotation_overdue", "fields"] {
+                assert!(invalid.get(key).is_none(), "{key}");
+            }
+            assert!(entry("test_login_full").get("due_date").is_none());
 
-    // The sync reported the unreadable field: a count and the random item
-    // ids, never a name.
-    let syncs = env.events_since(test_started, "vault_sync").await;
-    let warned = syncs
-        .iter()
-        .find(|e| {
-            e["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"]
-                .as_u64()
-                .is_some_and(|n| n >= 1)
-        })
-        .expect("a vault_sync event warns about the unreadable rotation field");
-    assert!(
-        warned["ferrowarden"]["details"]["rotation_field_invalid_ids"]
-            .as_array()
-            .is_some_and(|ids| !ids.is_empty())
-    );
-    assert!(!warned.to_string().contains("test_rotation_invalid"));
+            // The sync reported the unreadable field: a count and the random item
+            // ids, never a name.
+            let syncs = env.events_since(test_started, "vault_sync").await;
+            let warned = syncs
+                .iter()
+                .find(|e| {
+                    e["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"]
+                        .as_u64()
+                        .is_some_and(|n| n >= 1)
+                })
+                .expect("a vault_sync event warns about the unreadable rotation field");
+            assert!(
+                warned["ferrowarden"]["details"]["rotation_field_invalid_ids"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty())
+            );
+            assert!(!warned.to_string().contains("test_rotation_invalid"));
 
-    // Today is recorded: the same check again repeats no stage but still
-    // reports what is overdue.
-    let resp = env
-        .admin_call("POST", "/v1/admin/reminders/run", None)
-        .await;
-    let (status, again) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
-    assert_eq!(status, 200, "the second check ran");
-    assert_eq!(again["gap_days"], 0, "today is recorded");
-    assert_eq!(again["due"], 0);
-    assert!(again["overdue"].as_u64().unwrap() >= 1);
+            // Today is recorded: the same check again repeats no stage but still
+            // reports what is overdue.
+            let resp = env
+                .admin_call("POST", "/v1/admin/reminders/run", None)
+                .await;
+            let (status, again) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
+            assert_eq!(status, 200, "the second check ran");
+            assert_eq!(again["gap_days"], 0, "today is recorded");
+            assert_eq!(again["due"], 0);
+            assert!(again["overdue"].as_u64().unwrap() >= 1);
 
-    // A query the endpoint does not know is refused.
-    for query in ["?replay=maybe", "?replay=true&replay=true", "?other=1"] {
-        let resp = env
-            .admin_call("POST", &format!("/v1/admin/reminders/run{query}"), None)
-            .await;
-        let (status, _) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
-        assert_eq!(status, 400, "{query}");
-    }
-
-    env.restore_rotation_items().await;
+            // A query the endpoint does not know is refused.
+            for query in ["?replay=maybe", "?replay=true&replay=true", "?other=1"] {
+                let resp = env
+                    .admin_call("POST", &format!("/v1/admin/reminders/run{query}"), None)
+                    .await;
+                let (status, _) = spec.check("/v1/admin/reminders/run", "POST", resp).await;
+                assert_eq!(status, 400, "{query}");
+            }
+        },
+        env.restore_rotation_items(),
+    )
+    .await;
 }
 
 // ── Hidden passwords allowed (docs/native-vault.md, "Hidden passwords") ───────
@@ -11292,6 +11299,8 @@ impl KvServer {
         )
         .expect("kv_ca.crt is not a certificate");
         let client = Client::builder()
+            // Only the test CA is trusted, not the built-in roots.
+            .tls_built_in_root_certs(false)
             .add_root_certificate(ca)
             .resolve("kv-server", addr)
             .timeout(std::time::Duration::from_secs(20))
@@ -11437,6 +11446,25 @@ impl KvServer {
         out
     }
 
+    /// When the token with this accessor expires, as the server says (`None`
+    /// once the token is gone). A renewal moves it later; reading it does not.
+    async fn token_expiry(&self, accessor: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        let (status, info) = self
+            .call(
+                "POST",
+                "auth/token/lookup-accessor",
+                Some(json!({ "accessor": accessor })),
+            )
+            .await;
+        if status != 200 {
+            return None;
+        }
+        let expiry = info["data"]["expire_time"].as_str()?;
+        chrono::DateTime::parse_from_rfc3339(expiry)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc))
+    }
+
     /// The role Ferrowarden signs in with: the setup's settings, with the
     /// given lifetimes.
     async fn set_role_lifetimes(&self, ttl: &str, max_ttl: &str) {
@@ -11498,16 +11526,24 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Option<T>>,
 {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        if let Some(found) = probe().await {
-            return found;
+        // One deadline for the probe and the wait between probes: a probe
+        // that stalls is cut off when it is reached, and an answer that
+        // comes after it does not count.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(Some(found)) = tokio::time::timeout(remaining, probe()).await {
+            if Instant::now() <= deadline {
+                return found;
+            }
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
-            std::time::Instant::now() < deadline,
+            !remaining.is_zero(),
             "timed out after {secs}s waiting for {what}"
         );
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tokio::time::sleep(remaining.min(Duration::from_secs(5))).await;
     }
 }
 
@@ -11571,6 +11607,34 @@ impl TestEnv {
     }
 }
 
+/// Run `body`, then `cleanup`, whether or not `body` (or the cleanup) panics,
+/// and then raise the first panic again: a failed assertion must not leave a
+/// secret behind in the store. The futures may borrow from the test.
+async fn with_cleanup<T>(
+    body: impl std::future::Future<Output = T>,
+    cleanup: impl std::future::Future<Output = ()>,
+) -> T {
+    let outcome = catching(body).await;
+    let cleaned = catching(cleanup).await;
+    match (outcome, cleaned) {
+        (Ok(value), Ok(())) => value,
+        (Err(panic), _) | (Ok(_), Err(panic)) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Poll a future and turn its panic into an `Err` (`catch_unwind` for async).
+async fn catching<F: std::future::Future>(fut: F) -> std::thread::Result<F::Output> {
+    let mut fut = Box::pin(fut);
+    std::future::poll_fn(move |cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(value)) => std::task::Poll::Ready(Ok(value)),
+            Err(panic) => std::task::Poll::Ready(Err(panic)),
+        }
+    })
+    .await
+}
+
 /// A name for a secret one test creates and removes.
 fn kv_test_name(label: &str) -> String {
     format!("test_kv_{label}_{}", unique_suffix())
@@ -11610,28 +11674,44 @@ async fn test_kv_token_renewal_and_sign_in_again_with_a_short_lived_role() {
             assert_eq!(signed_in.len(), 1, "one token of the role");
             assert!(first.iter().all(|a| !signed_in.contains(a)), "a new token");
 
-            // Over the next minute: the lease is the role's, it is renewed
-            // (the time left goes back up) and, at the maximum lifetime, a new
-            // token replaces it. Requests work all along.
-            let mut left = Vec::new();
+            // Over the next minute: the lease is the role's, the token the
+            // instance signed in with is renewed, and, at the maximum
+            // lifetime, a new token replaces it. Requests work all along.
+            //
+            // Renewal is proved of that token, by its accessor, on the
+            // server: the same token's own expiry moves later. A second
+            // sign-in has a new accessor and cannot satisfy this.
+            let original = signed_in[0].clone();
+            let first_expiry = kv
+                .token_expiry(&original)
+                .await
+                .expect("the token the instance signed in with has an expiry");
+            let mut renewed = false;
             for _ in 0..16 {
                 let status = env.kv_status().await;
                 let ttl = status["kv"]["token_ttl_secs"]
                     .as_u64()
                     .expect("the status shows the time the token has left");
                 assert!(ttl <= 15, "the lease is the role's");
-                left.push(ttl);
                 assert_eq!(
                     env.forward_with("test_api_token").await.status(),
                     200,
                     "a request is served while the token is renewed"
                 );
+                if !renewed {
+                    renewed = kv
+                        .token_expiry(&original)
+                        .await
+                        .is_some_and(|expiry| expiry > first_expiry);
+                }
                 tokio::time::sleep(std::time::Duration::from_secs(4)).await;
             }
             assert!(
-                left.windows(2).any(|w| w[1] > w[0]),
-                "the token was renewed: its time left went back up ({left:?})"
+                renewed,
+                "the token the instance signed in with was renewed: its own expiry moved later"
             );
+            // Then, separately: at its maximum lifetime that token was
+            // replaced by a new sign-in (a token with another accessor).
             let later = kv.ferrowarden_token_accessors().await;
             assert!(
                 later.iter().any(|a| !signed_in.contains(a)),
@@ -11676,44 +11756,45 @@ async fn test_kv_a_narrowed_binding_is_refused_at_once() {
     let kv = KvServer::load();
     let name = kv_test_name("narrowed");
     let value = random_secret("kv-narrowed-");
-    kv.write_secret(
-        &name,
-        json!({ "password": value }),
-        json!({ "ferrowarden_uris": SEED_TARGET }),
+
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": value }),
+                json!({ "ferrowarden_uris": SEED_TARGET }),
+            )
+            .await;
+            env.wait_listed(&name, true).await;
+            env.reset_mock().await;
+            let resp = env.forward_with(&name).await;
+            assert_eq!(resp.status(), 200, "the bound secret is used");
+            let captured = env.last_captured_request().await;
+            assert!(
+                captured_header(&captured, "Authorization")
+                    .is_some_and(|h| h == format!("Bearer {value}")),
+                "the value reached the target"
+            );
+
+            // Narrow the binding to another host and ask again, at once.
+            kv.patch_custom_metadata(
+                &name,
+                json!({ "ferrowarden_uris": "https://api.example.com" }),
+            )
+            .await;
+            env.reset_mock().await;
+            let resp = env.forward_with(&name).await;
+            assert_eq!(resp.status(), 409, "the narrowed binding is refused");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["code"], "credential_changed");
+            assert!(
+                env.all_captured_requests().await.is_empty(),
+                "nothing was sent"
+            );
+        },
+        kv.destroy(&name),
     )
     .await;
-
-    let outcome = async {
-        env.wait_listed(&name, true).await;
-        env.reset_mock().await;
-        let resp = env.forward_with(&name).await;
-        assert_eq!(resp.status(), 200, "the bound secret is used");
-        let captured = env.last_captured_request().await;
-        assert!(
-            captured_header(&captured, "Authorization")
-                .is_some_and(|h| h == format!("Bearer {value}")),
-            "the value reached the target"
-        );
-
-        // Narrow the binding to another host and ask again, at once.
-        kv.patch_custom_metadata(
-            &name,
-            json!({ "ferrowarden_uris": "https://api.example.com" }),
-        )
-        .await;
-        env.reset_mock().await;
-        let resp = env.forward_with(&name).await;
-        assert_eq!(resp.status(), 409, "the narrowed binding is refused");
-        let body: Value = resp.json().await.unwrap();
-        assert_eq!(body["code"], "credential_changed");
-        assert!(
-            env.all_captured_requests().await.is_empty(),
-            "nothing was sent"
-        );
-    }
-    .await;
-    kv.destroy(&name).await;
-    outcome
 }
 
 /// A secret that is deleted in the store is not offered after the next sync:
@@ -11725,37 +11806,38 @@ async fn test_kv_a_deleted_secret_disappears_after_a_sync() {
     };
     let kv = KvServer::load();
     let name = kv_test_name("gone");
-    kv.write_secret(
-        &name,
-        json!({ "password": random_secret("kv-gone-") }),
-        json!({ "ferrowarden_uris": SEED_TARGET }),
+
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": random_secret("kv-gone-") }),
+                json!({ "ferrowarden_uris": SEED_TARGET }),
+            )
+            .await;
+            env.wait_listed(&name, true).await;
+            kv.soft_delete(&name).await;
+            env.wait_listed(&name, false).await;
+
+            env.reset_mock().await;
+            let resp = env.forward_with(&name).await;
+            assert_eq!(
+                resp.status(),
+                422,
+                "a deleted secret is an unknown credential"
+            );
+            assert!(env.all_captured_requests().await.is_empty());
+            let left_out = env
+                .excluded()
+                .await
+                .into_iter()
+                .find(|e| e["name"] == name.as_str())
+                .expect("the deleted secret is among those left out");
+            assert_eq!(left_out["reason"], "deleted");
+        },
+        kv.destroy(&name),
     )
     .await;
-
-    let outcome = async {
-        env.wait_listed(&name, true).await;
-        kv.soft_delete(&name).await;
-        env.wait_listed(&name, false).await;
-
-        env.reset_mock().await;
-        let resp = env.forward_with(&name).await;
-        assert_eq!(
-            resp.status(),
-            422,
-            "a deleted secret is an unknown credential"
-        );
-        assert!(env.all_captured_requests().await.is_empty());
-        let left_out = env
-            .excluded()
-            .await
-            .into_iter()
-            .find(|e| e["name"] == name.as_str())
-            .expect("the deleted secret is among those left out");
-        assert_eq!(left_out["reason"], "deleted");
-    }
-    .await;
-    kv.destroy(&name).await;
-    outcome
 }
 
 /// A secret without a host binding is never offered, whether it was seeded
@@ -11768,47 +11850,48 @@ async fn test_kv_an_unbound_secret_is_never_offered() {
     };
     let kv = KvServer::load();
     let name = kv_test_name("unbound");
-    kv.write_secret(
-        &name,
-        json!({ "password": random_secret("kv-unbound-") }),
-        json!({ "ferrowarden_uris": SEED_TARGET }),
+
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": random_secret("kv-unbound-") }),
+                json!({ "ferrowarden_uris": SEED_TARGET }),
+            )
+            .await;
+            env.wait_listed(&name, true).await;
+            // The binding is taken away: the next sync leaves it out.
+            kv.patch_custom_metadata(&name, json!({ "ferrowarden_uris": null }))
+                .await;
+            env.wait_listed(&name, false).await;
+
+            let detailed = env.agent_get_json("/v1/credentials?detail=true").await;
+            for unbound in [name.as_str(), "kv_no_binding"] {
+                assert!(
+                    detailed
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|d| d["name"] != unbound),
+                    "{unbound} is offered in detail"
+                );
+                assert!(!env.listed_names().await.iter().any(|n| n == unbound));
+                env.reset_mock().await;
+                let resp = env.forward_with(unbound).await;
+                assert_eq!(resp.status(), 422, "{unbound} is an unknown credential");
+                assert!(env.all_captured_requests().await.is_empty());
+            }
+            let reasons: Vec<Value> = env.excluded().await;
+            assert!(
+                reasons
+                    .iter()
+                    .any(|e| e["name"] == "kv_no_binding" && e["reason"] == "no_binding"),
+                "the seeded unbound secret is counted as no_binding"
+            );
+        },
+        kv.destroy(&name),
     )
     .await;
-
-    let outcome = async {
-        env.wait_listed(&name, true).await;
-        // The binding is taken away: the next sync leaves it out.
-        kv.patch_custom_metadata(&name, json!({ "ferrowarden_uris": null }))
-            .await;
-        env.wait_listed(&name, false).await;
-
-        let detailed = env.agent_get_json("/v1/credentials?detail=true").await;
-        for unbound in [name.as_str(), "kv_no_binding"] {
-            assert!(
-                detailed
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|d| d["name"] != unbound),
-                "{unbound} is offered in detail"
-            );
-            assert!(!env.listed_names().await.iter().any(|n| n == unbound));
-            env.reset_mock().await;
-            let resp = env.forward_with(unbound).await;
-            assert_eq!(resp.status(), 422, "{unbound} is an unknown credential");
-            assert!(env.all_captured_requests().await.is_empty());
-        }
-        let reasons: Vec<Value> = env.excluded().await;
-        assert!(
-            reasons
-                .iter()
-                .any(|e| e["name"] == "kv_no_binding" && e["reason"] == "no_binding"),
-            "the seeded unbound secret is counted as no_binding"
-        );
-    }
-    .await;
-    kv.destroy(&name).await;
-    outcome
 }
 
 /// A reminder value that cannot be read is a warning of the sync that sees it:
@@ -11836,39 +11919,40 @@ async fn test_kv_a_bad_reminder_value_reaches_the_sync_warning() {
 
     // Another one, so that the sync has a change to report.
     let name = kv_test_name("reminder");
-    kv.write_secret(
-        &name,
-        json!({ "password": random_secret("kv-reminder-") }),
-        json!({
-            "ferrowarden_uris": SEED_TARGET,
-            "ferrowarden_rotate_date": "11/12/2026",
-        }),
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": random_secret("kv-reminder-") }),
+                json!({
+                    "ferrowarden_uris": SEED_TARGET,
+                    "ferrowarden_rotate_date": "11/12/2026",
+                }),
+            )
+            .await;
+            let warned = eventually("a vault_sync that warns about the reminder", 70, || async {
+                env.events_since(started, "vault_sync")
+                    .await
+                    .into_iter()
+                    .find(|e| {
+                        e["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"]
+                            .as_u64()
+                            .is_some_and(|n| n >= 2)
+                    })
+            })
+            .await;
+            let ids = warned["ferrowarden"]["details"]["rotation_field_invalid_ids"]
+                .as_array()
+                .expect("the event lists the ids");
+            assert!(!ids.is_empty());
+            let text = warned.to_string();
+            for named in [name.as_str(), "kv_bad_reminder"] {
+                assert!(!text.contains(named), "the event names a secret");
+            }
+        },
+        kv.destroy(&name),
     )
     .await;
-    let outcome = async {
-        let warned = eventually("a vault_sync that warns about the reminder", 70, || async {
-            env.events_since(started, "vault_sync")
-                .await
-                .into_iter()
-                .find(|e| {
-                    e["ferrowarden"]["details"]["warnings"]["rotation_field_invalid"]
-                        .as_u64()
-                        .is_some_and(|n| n >= 2)
-                })
-        })
-        .await;
-        let ids = warned["ferrowarden"]["details"]["rotation_field_invalid_ids"]
-            .as_array()
-            .expect("the event lists the ids");
-        assert!(!ids.is_empty());
-        let text = warned.to_string();
-        for named in [name.as_str(), "kv_bad_reminder"] {
-            assert!(!text.contains(named), "the event names a secret");
-        }
-    }
-    .await;
-    kv.destroy(&name).await;
-    outcome
 }
 
 /// What the sync leaves out can be found by name, and only by an operator: the
@@ -11883,70 +11967,71 @@ async fn test_kv_excluded_secrets_are_listed_by_name_with_keyed_ids() {
     let started = chrono::Utc::now() - chrono::Duration::seconds(5);
     // A new unbound secret, so that the sync reports a change.
     let name = kv_test_name("excluded");
-    kv.write_secret(
-        &name,
-        json!({ "password": random_secret("kv-excl-") }),
-        json!({}),
+
+    with_cleanup(
+        async {
+            kv.write_secret(
+                &name,
+                json!({ "password": random_secret("kv-excl-") }),
+                json!({}),
+            )
+            .await;
+            let entry = eventually("the new secret among those left out", 70, || async {
+                env.excluded()
+                    .await
+                    .into_iter()
+                    .find(|e| e["name"] == name.as_str())
+            })
+            .await;
+            assert_eq!(entry["reason"], "no_binding");
+            let id = entry["id"].as_str().unwrap().to_string();
+            let hex_id = regex::Regex::new(r"^kv_[0-9a-f]{16}$").unwrap();
+            assert!(hex_id.is_match(&id), "an id is kv_ and 16 hex digits");
+
+            // Keyed: it is not the plain hash of the name that anyone could compute.
+            use sha2::Digest;
+            let plain: String = sha2::Sha256::digest(name.as_bytes())[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_ne!(id, format!("kv_{plain}"), "the id is not an unkeyed hash");
+
+            // The seeded cases are there too, by name, with their reasons.
+            let all = env.excluded().await;
+            for (seeded, reason) in [
+                ("kv_no_binding", "no_binding"),
+                ("kv_soft_deleted", "deleted"),
+            ] {
+                let e = all
+                    .iter()
+                    .find(|e| e["name"] == seeded)
+                    .unwrap_or_else(|| panic!("{seeded} is not among those left out"));
+                assert_eq!(e["reason"], reason);
+                assert!(hex_id.is_match(e["id"].as_str().unwrap()));
+            }
+
+            // The event has the id and none of the names.
+            let event = eventually("the vault_sync event with the id", 70, || async {
+                env.events_since(started, "vault_sync")
+                    .await
+                    .into_iter()
+                    .find(|e| {
+                        e["ferrowarden"]["details"]["excluded_ids"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(|i| i == id.as_str()))
+                    })
+            })
+            .await;
+            let details = &event["ferrowarden"]["details"];
+            assert!(details["excluded_reasons"]["no_binding"].as_u64().unwrap() >= 1);
+            let text = event.to_string();
+            for named in [name.as_str(), "kv_no_binding", "kv_soft_deleted"] {
+                assert!(!text.contains(named), "the vault_sync event names a secret");
+            }
+        },
+        kv.destroy(&name),
     )
     .await;
-
-    let outcome = async {
-        let entry = eventually("the new secret among those left out", 70, || async {
-            env.excluded()
-                .await
-                .into_iter()
-                .find(|e| e["name"] == name.as_str())
-        })
-        .await;
-        assert_eq!(entry["reason"], "no_binding");
-        let id = entry["id"].as_str().unwrap().to_string();
-        let hex_id = regex::Regex::new(r"^kv_[0-9a-f]{16}$").unwrap();
-        assert!(hex_id.is_match(&id), "an id is kv_ and 16 hex digits");
-
-        // Keyed: it is not the plain hash of the name that anyone could compute.
-        use sha2::Digest;
-        let plain: String = sha2::Sha256::digest(name.as_bytes())[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_ne!(id, format!("kv_{plain}"), "the id is not an unkeyed hash");
-
-        // The seeded cases are there too, by name, with their reasons.
-        let all = env.excluded().await;
-        for (seeded, reason) in [
-            ("kv_no_binding", "no_binding"),
-            ("kv_soft_deleted", "deleted"),
-        ] {
-            let e = all
-                .iter()
-                .find(|e| e["name"] == seeded)
-                .unwrap_or_else(|| panic!("{seeded} is not among those left out"));
-            assert_eq!(e["reason"], reason);
-            assert!(hex_id.is_match(e["id"].as_str().unwrap()));
-        }
-
-        // The event has the id and none of the names.
-        let event = eventually("the vault_sync event with the id", 70, || async {
-            env.events_since(started, "vault_sync")
-                .await
-                .into_iter()
-                .find(|e| {
-                    e["ferrowarden"]["details"]["excluded_ids"]
-                        .as_array()
-                        .is_some_and(|ids| ids.iter().any(|i| i == id.as_str()))
-                })
-        })
-        .await;
-        let details = &event["ferrowarden"]["details"];
-        assert!(details["excluded_reasons"]["no_binding"].as_u64().unwrap() >= 1);
-        let text = event.to_string();
-        for named in [name.as_str(), "kv_no_binding", "kv_soft_deleted"] {
-            assert!(!text.contains(named), "the vault_sync event names a secret");
-        }
-    }
-    .await;
-    kv.destroy(&name).await;
-    outcome
 }
 
 /// The `startup` event says which server it is: `kv_flavour` is `openbao` or

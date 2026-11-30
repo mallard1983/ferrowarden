@@ -146,8 +146,13 @@ New-Item -ItemType Directory -Force -Path '.\certs'   | Out-Null
 
 if ($env:FERROWARDEN_TEST_KV) {
     $kvFlavour = $env:FERROWARDEN_TEST_KV
+    # The image is set for both flavours, so that a value left in the caller's
+    # environment cannot pick the wrong server; the caller's own value (or its
+    # absence) is put back by the `finally` that closes this block.
+    $callerKvImage = $env:KV_SERVER_IMAGE
+    try {
     switch ($kvFlavour) {
-        'openbao' { }   # the compose file's default image
+        'openbao' { $env:KV_SERVER_IMAGE = 'openbao/openbao:2.7.2' }
         'vault'   { $env:KV_SERVER_IMAGE = 'hashicorp/vault:2.2.1' }
         default   { Write-Error "FERROWARDEN_TEST_KV must be openbao or vault, not '$kvFlavour'"; exit 1 }
     }
@@ -206,8 +211,10 @@ if ($env:FERROWARDEN_TEST_KV) {
         }
     }
     if (-not $ready) {
+        # Write-Host, not Write-Error: under $ErrorActionPreference = 'Stop' that
+        # would end the script before the logs are shown.
         Write-Host ''
-        Write-Error 'ferrowarden-kv did not become ready within 90s'
+        Write-Host 'ERROR: ferrowarden-kv did not become ready within 90s' -ForegroundColor Red
         Invoke-Compose logs ferrowarden-kv
         exit 1
     }
@@ -247,6 +254,25 @@ if ($env:FERROWARDEN_TEST_KV) {
     if (Test-Path $envPath) {
         $existing = [System.IO.File]::ReadAllText($envPath) -replace "`r`n", "`n"
         $existing = [regex]::Replace($existing, '(?s)# --- KV backend.*?# --- end KV backend\n?', '')
+        # The lines both stacks share are set from this run's secrets, so that a
+        # stale value cannot survive; the native-only lines stay as they are.
+        $shared = [ordered]@{
+            'FERROWARDEN_INTEGRATION'        = '1'
+            'FERROWARDEN_TEST_ADMIN_KEY'     = $adminKey.Trim()
+            'FERROWARDEN_TEST_NOTIFY_TOKEN'  = (Get-Content -Raw "$secretsDir\notify_webhook_token").Trim()
+            'FERROWARDEN_TEST_METRICS_TOKEN' = (Get-Content -Raw "$secretsDir\metrics_token").Trim()
+            'MOCK_API_URL'                   = $mockApiUrl
+        }
+        $existing = $existing.TrimEnd("`n") + "`n"
+        foreach ($key in $shared.Keys) {
+            $line = "$key=$($shared[$key])"
+            $pattern = "(?m)^$([regex]::Escape($key))=.*$"
+            if ([regex]::IsMatch($existing, $pattern)) {
+                $existing = [regex]::Replace($existing, $pattern, { param($m) $line })
+            } else {
+                $existing += "$line`n"
+            }
+        }
         $envContent = $existing.TrimEnd("`n") + "`n" + $kvBlock + "`n"
     } else {
         $envContent = @(
@@ -281,6 +307,10 @@ if ($env:FERROWARDEN_TEST_KV) {
     Write-Host '  docker compose -f docker-compose.test.yml down -v'
     Write-Host '  Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key -ErrorAction SilentlyContinue'
     exit 0
+    } finally {
+        if ($null -eq $callerKvImage) { Remove-Item Env:KV_SERVER_IMAGE -ErrorAction SilentlyContinue }
+        else { $env:KV_SERVER_IMAGE = $callerKvImage }
+    }
 }
 
 # ── Generate secrets (if not already present) ────────────────────────────────
