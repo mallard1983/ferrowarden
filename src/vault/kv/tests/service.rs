@@ -200,3 +200,87 @@ async fn the_unlock_endpoint_is_off_for_a_backend_without_a_password() {
     assert!(state.is_locked().await);
     assert_eq!(r.mock.log().len(), 0, "nothing was asked of the store");
 }
+
+#[tokio::test]
+async fn the_operator_finds_an_excluded_secret_by_its_id_and_the_list_is_bounded() {
+    let r = rig().await;
+    let secret_name = format!("hr/{}", random_secret());
+    r.mock.put(
+        &format!("agents/{secret_name}"),
+        json!({"password": random_secret()}),
+        json!({}),
+    );
+    // More than the list holds.
+    for i in 0..25 {
+        r.mock.put(
+            &format!("agents/bulk/n{i:02}"),
+            json!({"password": random_secret()}),
+            json!({}),
+        );
+    }
+    let state = state_for(&r);
+    crate::vault::refresh::unlock_from_file(&state, "file")
+        .await
+        .unwrap();
+    let app = crate::api::router(state.clone());
+
+    let (status, list) = call(&app, "GET", "/v1/admin/vault/excluded", &ADMIN, None).await;
+    assert_eq!(status, 200);
+    let items = list.as_array().unwrap();
+    assert_eq!(items.len(), 20, "bounded like excluded_ids");
+    for i in items {
+        assert_eq!(i["reason"], "no_binding");
+        assert!(i["id"].as_str().unwrap().starts_with("kv_"));
+        assert_eq!(i["id"], id_in(&state, i["name"].as_str().unwrap()));
+    }
+    // The ids of the event are the ids of the list, and the event has no name.
+    let sync = &actions(&state, "vault_sync")[0]["ferrowarden"]["details"];
+    assert_eq!(sync["excluded"], 26);
+    assert_eq!(sync["excluded_ids"].as_array().unwrap().len(), 20);
+    assert!(!events_text(&state).contains("bulk/"));
+    let reads = actions(&state, "status_read");
+    let e = &reads[0]["ferrowarden"]["details"];
+    assert_eq!(
+        (e["view"].clone(), e["count"].clone()),
+        (json!("excluded"), json!(20))
+    );
+    for i in items {
+        assert!(!events_text(&state).contains(i["name"].as_str().unwrap()));
+    }
+
+    // A locked vault answers 503, with nothing to look up.
+    state.set_locked("vault_locked").await;
+    let (status, _) = call(&app, "GET", "/v1/admin/vault/excluded", &ADMIN, None).await;
+    assert_eq!(status, 503);
+    let _ = secret_name;
+}
+
+#[tokio::test]
+async fn the_ids_are_the_same_after_a_restart_with_a_keys_file() {
+    let r = rig().await;
+    r.mock
+        .put("agents/a", json!({"password": random_secret()}), json!({}));
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys.json");
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let state = state_with(&r, json!({"keys_file": keys.to_str().unwrap()}));
+        crate::vault::refresh::unlock_from_file(&state, "file")
+            .await
+            .unwrap();
+        let items = state.vault.excluded_items().await.unwrap();
+        ids.push(items[0].id.clone());
+    }
+    assert_eq!(ids[0], ids[1]);
+    assert!(dir.path().join(map::ID_KEY_FILE).exists());
+    // A corrupt key file stops the start with its name, and is not replaced.
+    std::fs::write(dir.path().join(map::ID_KEY_FILE), b"short").unwrap();
+    let err = state_result(&r, json!({"keys_file": keys.to_str().unwrap()}))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains(map::ID_KEY_FILE));
+    assert_eq!(
+        std::fs::read(dir.path().join(map::ID_KEY_FILE)).unwrap(),
+        b"short"
+    );
+}

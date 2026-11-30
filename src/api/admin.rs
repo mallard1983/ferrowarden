@@ -376,6 +376,38 @@ pub async fn get_status(
     Ok(Json(status))
 }
 
+/// GET /v1/admin/vault/excluded
+///
+/// What the last sync left out, so an operator can find it: `[{ "id",
+/// "reason", "name" }]`, at most as many as `excluded_ids` has. `name` is
+/// there only when the backend knows it (KV: always; the native backend's
+/// excluded items are the ones it could not read, so it gives ids and
+/// reasons). The event says how many, never which. Admin auth required.
+pub async fn list_excluded(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    headers: HeaderMap,
+) -> FerroResult<Json<serde_json::Value>> {
+    authenticate_admin(&state, &ctx, &headers, "/v1/admin/vault/excluded")?;
+    let items = state.vault.excluded_items().await?;
+    state.events.emit(
+        SecurityEvent::new(Action::StatusRead)
+            .request(&ctx)
+            .status(200)
+            .detail("view", "excluded")
+            .detail("count", items.len()),
+    );
+    Ok(Json(serde_json::Value::Array(
+        items
+            .into_iter()
+            .map(|i| match i.name {
+                Some(name) => serde_json::json!({"id": i.id, "reason": i.reason, "name": name}),
+                None => serde_json::json!({"id": i.id, "reason": i.reason}),
+            })
+            .collect(),
+    )))
+}
+
 /// The managed collection for the status endpoint and the status page: whether
 /// one is configured, and if so its name and id and whether it can be written
 /// to (or why not). A locked vault says so: nothing is known until it is

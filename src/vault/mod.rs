@@ -27,7 +27,9 @@ use zeroize::Zeroizing;
 use crate::config::{Config, VaultBackend};
 use crate::error::{FerroError, FerroResult};
 
-pub use model::{Builtin, CredentialMap, Listing, ManagedState, NewLogin, VaultStatus};
+pub use model::{
+    Builtin, CredentialMap, ExcludedItem, Listing, ManagedState, NewLogin, VaultStatus,
+};
 pub use unlock::read_password_file;
 
 /// What a vault backend offers the rest of Ferrowarden.
@@ -62,6 +64,13 @@ pub trait Vault: Send + Sync {
         Err(FerroError::UnlockFailed(
             "this backend unlocks with the master password".to_string(),
         ))
+    }
+
+    /// What the last sync left out, with the reason and, where the backend
+    /// knows it, the name (at most [`model::ExclusionReport::MAX_IDS`]).
+    /// `Err(VaultLocked)` when the vault is locked.
+    async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>> {
+        Ok(Vec::new())
     }
 
     /// Which server a KV backend talks to: `openbao`, `vault` or `unknown`.
@@ -216,6 +225,10 @@ impl Vault for ActiveVault {
 
     async fn server_flavour(&self) -> Option<&'static str> {
         delegate!(self, v => Vault::server_flavour(v).await)
+    }
+
+    async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>> {
+        delegate!(self, v => Vault::excluded_items(v).await)
     }
 
     async fn backend_status(&self) -> Option<serde_json::Value> {

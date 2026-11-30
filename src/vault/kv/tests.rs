@@ -648,7 +648,7 @@ async fn the_first_sync_lists_the_secrets_under_the_prefix_by_their_path_below_i
     assert_eq!(deep.fields[0].name, "k");
     // The id is opaque.
     assert!(db.id.starts_with("kv_") && !db.id.contains("db"));
-    assert_eq!(db.id, map::secret_id("db"));
+    assert_eq!(db.id, r.vault.id_for("db"));
     assert_eq!(
         db.revision_date.unwrap().to_rfc3339(),
         "2026-11-01T10:00:00+00:00"
@@ -830,7 +830,7 @@ async fn a_secret_that_cannot_be_offered_is_left_out_with_its_reason_and_counted
     }
     for n in names {
         assert!(
-            report.ids.contains(&map::secret_id(n)),
+            report.ids.contains(&r.vault.id_for(n)),
             "the id of {n} is reported"
         );
     }
@@ -869,7 +869,7 @@ async fn an_undeleted_secret_comes_back_and_a_deleted_one_goes() {
     assert_eq!(l.map.keys().collect::<Vec<_>>(), ["b"]);
     assert_eq!(l.excluded.unwrap().counts[map::reason::DELETED], 1);
     // The id of a secret that is gone answers "not found".
-    let gone = map::secret_id("a");
+    let gone = r.vault.id_for("a");
     assert!(matches!(
         r.vault.get_value(Builtin::Password, &gone, "a").await,
         Err(FerroError::CredentialNotFound(_))
@@ -911,7 +911,7 @@ async fn folders_are_followed_and_the_bounds_are_reported() {
     );
     let report = l.excluded.unwrap();
     assert_eq!(report.counts[map::reason::TOO_DEEP], 1);
-    assert_eq!(report.ids, [map::secret_id("f1/f2/f3")]);
+    assert_eq!(report.ids, [vault.id_for("f1/f2/f3")]);
 
     // Too many secrets: the first ones, in name order, are read.
     let limits = Limits {
@@ -1264,7 +1264,7 @@ async fn a_secret_deleted_since_the_sync_is_not_found() {
         s.secrets.remove("agents/c");
     });
     for n in ["a", "b", "c"] {
-        let id = map::secret_id(n);
+        let id = r.vault.id_for(n);
         assert!(
             matches!(
                 r.vault.get_value(Builtin::Password, &id, n).await,
@@ -1645,7 +1645,7 @@ async fn locking_drops_the_token_and_revokes_nothing() {
     assert!(matches!(r.vault.sync().await, Err(FerroError::VaultLocked)));
     assert!(matches!(
         r.vault
-            .get_value(Builtin::Password, &map::secret_id("a"), "a")
+            .get_value(Builtin::Password, &r.vault.id_for("a"), "a")
             .await,
         Err(FerroError::VaultLocked)
     ));
@@ -1700,6 +1700,11 @@ fn state_for(r: &Rig) -> Arc<crate::state::AppState> {
 /// The state of the whole service over this backend; `extra` adds settings of
 /// the top level.
 fn state_with(r: &Rig, extra: Json) -> Arc<crate::state::AppState> {
+    state_result(r, extra).unwrap()
+}
+
+/// [`state_with`], and the error when the state cannot be built.
+fn state_result(r: &Rig, extra: Json) -> FerroResult<Arc<crate::state::AppState>> {
     let mut cfg = json!({
         "unlock_mode": "file",
         "admin_key": "a".repeat(32),
@@ -1722,10 +1727,16 @@ fn state_with(r: &Rig, extra: Json) -> Arc<crate::state::AppState> {
     let mut cfg: crate::config::Config = serde_json::from_value(cfg).unwrap();
     // Never read from a config file: set as the loader would.
     cfg.admin_key = "a".repeat(32).into();
-    Arc::new(
-        crate::state::AppState::try_new(cfg, Arc::new(crate::events::EventLog::buffer_only(200)))
-            .unwrap(),
-    )
+    crate::state::AppState::try_new(cfg, Arc::new(crate::events::EventLog::buffer_only(200)))
+        .map(Arc::new)
+}
+
+/// The id the KV backend of `state` gives a secret of this name.
+fn id_in(state: &crate::state::AppState, name: &str) -> String {
+    match &*state.vault {
+        crate::vault::ActiveVault::Kv(v) => v.id_for(name),
+        _ => panic!("not the KV backend"),
+    }
 }
 
 fn events_text(state: &crate::state::AppState) -> String {
@@ -1777,7 +1788,7 @@ async fn unlocking_runs_through_the_refresher_and_reports_the_method() {
     assert_eq!(d["credential_count"], 1);
     assert_eq!(d["excluded"], 1);
     assert_eq!(d["excluded_reasons"]["no_binding"], 1);
-    assert_eq!(d["excluded_ids"], json!([map::secret_id("unbound-thing")]));
+    assert_eq!(d["excluded_ids"], json!([id_in(&state, "unbound-thing")]));
 
     // Not a name, not a path, not a value, not a token, in any event.
     let text = events_text(&state);
@@ -1974,7 +1985,7 @@ async fn no_token_value_or_credential_is_in_any_error_event_or_log_line() {
     crate::vault::refresh::unlock_from_file(&state, "file")
         .await
         .unwrap();
-    let id = map::secret_id("payments/stripe");
+    let id = id_in(&state, "payments/stripe");
     for which in [
         Builtin::Password,
         Builtin::Username,
@@ -1998,7 +2009,7 @@ async fn no_token_value_or_credential_is_in_any_error_event_or_log_line() {
             .vault
             .get_value(
                 Builtin::Password,
-                &map::secret_id("payments/denied"),
+                &id_in(&state, "payments/denied"),
                 "payments/denied",
             )
             .await

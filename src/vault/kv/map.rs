@@ -30,10 +30,11 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::api::SecretMetadata;
+use crate::error::{FerroError, FerroResult};
 use crate::vault::model::{
     approval_field_valid, is_approval_field_name, is_next_field_name, is_rotation_field_name,
     CredentialEntry, FieldInfo, FieldKind, ItemKind, BINDINGS_FIELD, CREATED_BY_FIELD,
@@ -88,14 +89,94 @@ pub const KEY_USERNAME: &str = "username";
 pub const KEY_TOTP: &str = "totp";
 pub const KEY_NOTES: &str = "notes";
 
-/// The opaque id of a secret: `kv_` and 16 hex digits of the SHA-256 of its
-/// name (the path under the prefix). The same secret has the same id in every
-/// sync and every run, so a `vault_sync` event can say *which* secrets were
-/// left out without saying what they are called: a path is a name, and names
-/// never go into events. An operator finds the secret by computing the id of
-/// a name, `printf %s NAME | sha256sum | cut -c1-16`.
-pub fn secret_id(name: &str) -> String {
-    let digest = Sha256::digest(name.as_bytes());
+/// The key that makes secret ids unguessable: 32 bytes from the operating
+/// system's random generator, wiped when dropped, never printed.
+///
+/// An id is a keyed hash of a name, so that someone who reads the event log
+/// cannot confirm that `hr/payroll` exists by hashing guesses: paths are
+/// low-entropy, and an unkeyed hash of one is a dictionary oracle.
+pub struct IdKey(Zeroizing<[u8; 32]>);
+
+/// The file that holds the key, beside the agent key file.
+pub const ID_KEY_FILE: &str = "kv_id_key";
+
+impl IdKey {
+    /// A fresh key. Ids made with it last as long as the process.
+    pub fn random() -> FerroResult<Self> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut bytes[..])
+            .map_err(|_| FerroError::Internal("the system has no randomness".to_string()))?;
+        Ok(Self(bytes))
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// The key kept beside the agent key file (`kv_id_key`), so that ids stay
+    /// the same across restarts. Missing: created, once, with
+    /// [`crate::keys::write_atomic`] (an owner-only file, renamed into
+    /// place). Unreadable or not 32 bytes: an error naming the file, and the
+    /// file is left as it is: replacing it would change every id.
+    pub fn load_or_create(keys_file: &std::path::Path) -> FerroResult<Self> {
+        let dir = match keys_file.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        let path = dir.join(ID_KEY_FILE);
+        match std::fs::read(&path).map(Zeroizing::new) {
+            Ok(bytes) => {
+                let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                    FerroError::Config(format!(
+                        "{} is not a 32-byte key. Ferrowarden will not replace it, because every                          id in the vault_sync event would change: restore it, or delete it to                          start new ids",
+                        path.display()
+                    ))
+                })?;
+                Ok(Self::from_bytes(key))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let key = Self::random()?;
+                crate::keys::write_atomic(&path, &key.0[..]).map_err(|e| {
+                    FerroError::Config(format!("cannot write {} ({:?})", path.display(), e.kind()))
+                })?;
+                Ok(key)
+            }
+            Err(e) => Err(FerroError::Config(format!(
+                "cannot read {} ({:?})",
+                path.display(),
+                e.kind()
+            ))),
+        }
+    }
+
+    /// The key for this run: the file beside `keys_file`, or, without an agent
+    /// key file, a key for this process alone (ids then change at a restart).
+    pub fn for_run(keys_file: Option<&std::path::Path>) -> FerroResult<Self> {
+        match keys_file {
+            Some(path) => Self::load_or_create(path),
+            None => {
+                tracing::info!(
+                    "No keys_file is set: the ids of excluded KV secrets in vault_sync events change at every restart"
+                );
+                Self::random()
+            }
+        }
+    }
+}
+
+/// The opaque id of a secret: `kv_` and 16 hex digits of the HMAC-SHA256 of
+/// its name (the path under the prefix) under the instance key. The same
+/// secret has the same id in every sync, and, with a keys file, in every run,
+/// so a `vault_sync` event can say *which* secrets were left out without
+/// saying what they are called: a path is a name, and names never go into
+/// events. An operator finds the secret behind an id with
+/// `GET /v1/admin/vault/excluded`.
+pub fn secret_id(key: &IdKey, name: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key.0[..])
+        .expect("HMAC takes a key of any length");
+    mac.update(name.as_bytes());
+    let digest = mac.finalize().into_bytes();
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("kv_{hex}")
 }

@@ -746,6 +746,19 @@ With the KV backend the answer also has a `kv` object: `mount` (the KV version 2
 "kv": { "mount": "secret", "auth": "approle", "flavour": "openbao", "token_ttl_secs": 2874 }
 ```
 
+### `GET /v1/admin/vault/excluded`
+
+What the last vault sync left out, so that an operator can find it. Admin key required. At most 20 items (as many as `excluded_ids` of the `vault_sync` event). `503` when the vault is locked.
+
+**Response `200 OK`**
+```json
+[
+  { "id": "kv_3f9a1c07d2b8e645", "reason": "no_binding", "name": "apps/proxmox" }
+]
+```
+
+`id` and `reason` are what the `vault_sync` event reports (`excluded_ids`, `excluded_reasons`). `name` is there only when the backend knows it: **always with the KV backend**, whose ids are keyed hashes of the name ([kv-backend.md](kv-backend.md#secrets-that-are-left-out)); **never with the native backend**, whose excluded items are the ones it could not read (its ids are Vaultwarden's, which you can look up there). The read is recorded as a `status_read` event with the `count`, never a name.
+
 ---
 
 ## Placeholder Syntax

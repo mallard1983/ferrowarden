@@ -1307,6 +1307,41 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "429":
           $ref: "#/components/responses/RateLimited"
+  /v1/admin/vault/excluded:
+    get:
+      operationId: listExcludedItems
+      tags: [admin]
+      summary: List what the last sync left out
+      description: |
+        The items the last vault sync left out, so an operator can find them: each with the `id` the `vault_sync` event reports, the `reason` code and, where the backend knows it, the `name`. With the KV backend `name` is always there (its ids are keyed hashes of the name, which nobody can read back). With the native backend it is absent: the items it leaves out are the ones it could not read. At most 20 items, like `excluded_ids` of the event. The event this read leaves (`status_read`) has a count and never a name.
+      security:
+        - adminKey: []
+        - adminBearer: []
+      responses:
+        "200":
+          description: The items, possibly none.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 20
+                items:
+                  $ref: "#/components/schemas/ExcludedItem"
+              examples:
+                kv:
+                  value:
+                    - id: kv_3f9a1c07d2b8e645
+                      reason: no_binding
+                      name: apps/proxmox
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/VaultLocked"
   /v1/admin/notify/test:
     post:
       operationId: sendTestNotification
@@ -2794,6 +2829,20 @@ components:
         cards_enabled:
           type: boolean
           description: "`vault.allow_cards`, read at startup only. `false` (the default): cards are never offered to agents and no card value is read. `true`: agents can use cards, each use with a human's approval of that exact request."
+    ExcludedItem:
+      type: object
+      required: [id, reason]
+      description: An item the last sync left out.
+      properties:
+        id:
+          type: string
+          description: The id the `vault_sync` event reports (`excluded_ids`).
+        reason:
+          type: string
+          description: The reason code (`excluded_reasons` of the event).
+        name:
+          type: string
+          description: The credential name. Only with the KV backend.
     ReminderRunResponse:
       type: object
       required: [date, gap_days, tracked, due, overdue, pending]

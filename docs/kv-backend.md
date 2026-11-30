@@ -209,11 +209,10 @@ A sync leaves out, and counts by reason in the `vault_sync` event (`excluded`, `
 
 A secret with a metadata entry and no version yet is not counted: nothing was ever written.
 
-**The ids in `excluded_ids` are not paths.** A path is a name, and names never go into events. The id of a secret is `kv_` and the first 16 hex digits of the SHA-256 of its name (its path below the prefix), the same every sync and every run. To find the secret behind an id, compute the id of a name:
+**The ids in `excluded_ids` are not paths, and not guessable.** A path is a name, and names never go into events. An unkeyed hash of a path would not help: paths are short and predictable (`apps/proxmox`, `hr/payroll`), so anyone who reads the event log could hash guesses and confirm that a secret exists. The id of a secret is `kv_` and the first 16 hex digits of the **HMAC-SHA256 of its name (its path below the prefix) under an instance key**: the same every sync, and not computable without the key.
 
-```sh
-printf %s 'apps/db-admin' | sha256sum | cut -c1-16     # prefix the result with kv_
-```
+- **The instance key** is 32 random bytes from the operating system, wiped when dropped. With `keys_file` set, it is kept in a file `kv_id_key` **beside the agent key file**, created once (owner-only, written atomically) and read again at every start, so ids stay the same across restarts. A `kv_id_key` that cannot be read, or is not 32 bytes, **stops the start** and names the file; Ferrowarden never replaces it, because every id would change. Delete it yourself to start new ids. Without `keys_file` the key lives for the process only: the ids change at each restart (one `info` line says so). Keep the file out of backups that leave your hands: with it, someone can confirm guessed names.
+- **To find the secret behind an id**, ask Ferrowarden: `GET /v1/admin/vault/excluded` (admin key) answers with what the last sync left out as `[{ "id", "reason", "name" }]`, at most 20 (as many as `excluded_ids` has). With the KV backend `name` is always there. The read leaves a `status_read` event with the count, never a name. See [api-reference.md](api-reference.md#get-v1adminvaultexcluded).
 
 ## Authentication and renewal
 
@@ -264,7 +263,7 @@ Signing in, at startup and at every login after a lock, runs these in order, and
 | `startup` | `vault_backend` = `kv`, `kv_mount`, `kv_auth` (`approle` or `token`), `kv_namespace_set` (bool) and `kv_flavour` (`openbao`, `vault` or `unknown`). `unlock_mode` is the sign-in method (`approle` or `token`). **Never** the address, a token, a path, the prefix or a file name |
 | `vault_unlock` | `mode` = `approle` or `token` |
 | `vault_lock` | `cause` = `token_expired` or `token_revoked` (also `vault_locked` and `forward_vault_locked` as for any backend) |
-| `vault_sync` | as for Vaultwarden, with the reasons above and ids that are hashes |
+| `vault_sync` | as for Vaultwarden, with the reasons above and ids that are keyed hashes (no path, and none a dictionary could confirm) |
 | `GET /v1/admin/status` | `vault_backend` = `kv`, and `kv`: `mount`, `auth`, `flavour` and `token_ttl_secs` (seconds the token has left; `null` when locked or when it never expires). **Never** the token or the address |
 | `ferrowarden_build_info` | `vault_backend="kv"` |
 

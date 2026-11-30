@@ -43,7 +43,8 @@ use self::api::{Api, ApiError, SecretMetadata};
 use self::auth::{Clock, Credentials, LoginError, Renewal, Session, SystemClock};
 use self::map::{reason, Mapping, Shape, Value};
 use super::model::{
-    Builtin, CredentialMap, ExclusionReport, Listing, ManagedState, NewLogin, VaultStatus,
+    Builtin, CredentialMap, ExcludedItem, ExclusionReport, Listing, ManagedState, NewLogin,
+    VaultStatus,
 };
 use super::{totp, Vault};
 use crate::config::{Config, KvAuth, KvConfig};
@@ -148,6 +149,8 @@ struct Inner {
     allow_extra_privilege: bool,
     managed_prefix_set: bool,
     limits: Limits,
+    /// Makes the ids of secrets unguessable (see [`map::IdKey`]).
+    id_key: map::IdKey,
     /// Serializes unlock, lock and sync, like the native backend.
     gate: Mutex<()>,
     /// One login at a time.
@@ -180,28 +183,60 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl KvVault {
     /// Build the backend from the configuration. Fails when its settings
-    /// cannot be used (an unreadable CA file).
+    /// cannot be used (an unreadable CA file, an unusable id key file).
     pub fn new(config: &Config) -> FerroResult<Self> {
-        Self::from_settings(&config.vault.kv, Arc::new(SystemClock), true)
+        Self::for_run(config)
     }
 
-    /// [`new`](Self::new) with the clock given and the renewal timer optional
-    /// (the tests drive renewal by hand).
+    /// A backend with a key of its own, the clock given and the renewal timer
+    /// optional (the tests drive renewal by hand).
+    #[cfg(test)]
     pub fn from_settings(
         kv: &KvConfig,
         clock: Arc<dyn Clock>,
         spawn_renewer: bool,
     ) -> FerroResult<Self> {
-        Self::with_limits(kv, clock, spawn_renewer, Limits::default())
+        Self::build(
+            kv,
+            clock,
+            spawn_renewer,
+            Limits::default(),
+            map::IdKey::random()?,
+        )
+    }
+
+    /// The backend for a run of the service: its ids are made with the key
+    /// kept beside `keys_file`, or a key of this process alone without one.
+    pub fn for_run(config: &Config) -> FerroResult<Self> {
+        let key = map::IdKey::for_run(config.keys_file.as_deref())?;
+        Self::build(
+            &config.vault.kv,
+            Arc::new(SystemClock),
+            true,
+            Limits::default(),
+            key,
+        )
     }
 
     /// [`from_settings`](Self::from_settings) with the bounds of a sync given
     /// (the tests make them small).
+    #[cfg(test)]
     pub fn with_limits(
         kv: &KvConfig,
         clock: Arc<dyn Clock>,
         spawn_renewer: bool,
         limits: Limits,
+    ) -> FerroResult<Self> {
+        Self::build(kv, clock, spawn_renewer, limits, map::IdKey::random()?)
+    }
+
+    /// [`with_limits`](Self::with_limits) with the id key given.
+    pub fn build(
+        kv: &KvConfig,
+        clock: Arc<dyn Clock>,
+        spawn_renewer: bool,
+        limits: Limits,
+        id_key: map::IdKey,
     ) -> FerroResult<Self> {
         let api =
             Api::new(kv.address(), &kv.ca_file, kv.namespace()).map_err(FerroError::Config)?;
@@ -215,6 +250,7 @@ impl KvVault {
                 allow_extra_privilege: kv.allow_extra_privilege,
                 managed_prefix_set: !kv.managed_prefix.trim().is_empty(),
                 limits,
+                id_key,
                 gate: Mutex::new(()),
                 login_gate: Mutex::new(()),
                 session: StdMutex::new(None),
@@ -235,6 +271,12 @@ impl KvVault {
     #[cfg(test)]
     pub(crate) async fn maintain(&self) {
         self.inner.maintain().await;
+    }
+
+    /// The id this backend gives a secret of this name.
+    #[cfg(test)]
+    pub(crate) fn id_for(&self, name: &str) -> String {
+        map::secret_id(&self.inner.id_key, name)
     }
 
     #[cfg(test)]
@@ -580,7 +622,11 @@ impl Inner {
         while let Some((folder, depth)) = folders.pop_front() {
             listed += 1;
             if listed > self.limits.max_folders {
-                report.add(reason::LIMIT_REACHED, &map::secret_id(&folder));
+                report.add_named(
+                    reason::LIMIT_REACHED,
+                    &map::secret_id(&self.id_key, &folder),
+                    &folder,
+                );
                 continue;
             }
             let path = format!("{}{folder}", self.prefix);
@@ -596,24 +642,40 @@ impl Inner {
                 };
                 let name = format!("{folder}{entry}");
                 if !map::valid_segment(entry) {
-                    report.add(reason::INVALID_PATH, &map::secret_id(&name));
+                    report.add_named(
+                        reason::INVALID_PATH,
+                        &map::secret_id(&self.id_key, &name),
+                        &name,
+                    );
                 } else if is_folder {
                     if depth + 1 > self.limits.max_depth {
-                        report.add(reason::TOO_DEEP, &map::secret_id(&name));
+                        report.add_named(
+                            reason::TOO_DEEP,
+                            &map::secret_id(&self.id_key, &name),
+                            &name,
+                        );
                     } else {
                         folders.push_back((format!("{name}/"), depth + 1));
                     }
                 } else if map::valid_name(&name) {
                     names.push(name);
                 } else {
-                    report.add(reason::INVALID_PATH, &map::secret_id(&name));
+                    report.add_named(
+                        reason::INVALID_PATH,
+                        &map::secret_id(&self.id_key, &name),
+                        &name,
+                    );
                 }
             }
         }
         names.sort();
         if names.len() > self.limits.max_secrets {
             for extra in names.split_off(self.limits.max_secrets) {
-                report.add(reason::LIMIT_REACHED, &map::secret_id(&extra));
+                report.add_named(
+                    reason::LIMIT_REACHED,
+                    &map::secret_id(&self.id_key, &extra),
+                    &extra,
+                );
             }
         }
         if report.counts.contains_key(reason::LIMIT_REACHED)
@@ -635,10 +697,10 @@ impl Inner {
         };
         out.report = report;
         for name in names {
-            let id = map::secret_id(&name);
+            let id = map::secret_id(&self.id_key, &name);
             if out.paths.contains_key(&id) {
                 // The same id for two names: not a thing to guess about.
-                out.report.add(reason::INVALID_PATH, &id);
+                out.report.add_named(reason::INVALID_PATH, &id, &name);
                 continue;
             }
             let path = format!("{}{name}", self.prefix);
@@ -651,24 +713,24 @@ impl Inner {
                 // Gone since it was listed.
                 Err(Fail::Api(ApiError::NotFound)) => continue,
                 Err(Fail::Api(ApiError::Forbidden)) => {
-                    out.report.add(reason::UNREADABLE, &id);
+                    out.report.add_named(reason::UNREADABLE, &id, &name);
                     continue;
                 }
                 Err(Fail::Api(ApiError::BadResponse)) => {
-                    out.report.add(reason::MALFORMED_METADATA, &id);
+                    out.report.add_named(reason::MALFORMED_METADATA, &id, &name);
                     continue;
                 }
                 Err(e) => return Err(e.into()),
             };
             let created = match map::version_of(&metadata, Utc::now()) {
                 Err(code) => {
-                    out.report.add(code, &id);
+                    out.report.add_named(code, &id, &name);
                     continue;
                 }
                 // No data was ever written: nothing to offer, nothing to say.
                 Ok(map::Version::None) => continue,
                 Ok(map::Version::Gone) => {
-                    out.report.add(reason::DELETED, &id);
+                    out.report.add_named(reason::DELETED, &id, &name);
                     continue;
                 }
                 Ok(map::Version::Live { created }) => created,
@@ -676,13 +738,13 @@ impl Inner {
             let reserved = match map::read_custom_metadata(metadata.custom_metadata.as_ref()) {
                 Ok(r) => r,
                 Err(code) => {
-                    out.report.add(code, &id);
+                    out.report.add_named(code, &id, &name);
                     continue;
                 }
             };
             // Bound to no host: never offered, and its data is not read.
             if reserved.uris.is_empty() {
-                out.report.add(reason::NO_BINDING, &id);
+                out.report.add_named(reason::NO_BINDING, &id, &name);
                 continue;
             }
             let mapping = match cache.get(&name).filter(|c| is_current(c, &metadata)) {
@@ -690,15 +752,15 @@ impl Inner {
                 None => match self.read_mapping(path).await {
                     Ok(m) => m,
                     Err(Skip::Gone) => {
-                        out.report.add(reason::DELETED, &id);
+                        out.report.add_named(reason::DELETED, &id, &name);
                         continue;
                     }
                     Err(Skip::Unreadable) => {
-                        out.report.add(reason::UNREADABLE, &id);
+                        out.report.add_named(reason::UNREADABLE, &id, &name);
                         continue;
                     }
                     Err(Skip::Malformed) => {
-                        out.report.add(reason::MALFORMED_DATA, &id);
+                        out.report.add_named(reason::MALFORMED_DATA, &id, &name);
                         continue;
                     }
                     Err(Skip::Fail(e)) => return Err(e.into()),
@@ -1082,6 +1144,19 @@ impl Vault for KvVault {
 
     async fn rotate_abort(&self, _id: &str, _label: &str, _rotation_id: &str) -> FerroResult<()> {
         Err(FerroError::CredentialCreateDisabled)
+    }
+
+    async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>> {
+        match &*self.inner.state.read().await {
+            State::Locked => Err(FerroError::VaultLocked),
+            // This backend knows every name: an id is a keyed hash, so the
+            // operator needs the name to find the secret.
+            State::Unlocked(u) => Ok(u
+                .last_report
+                .as_ref()
+                .map(|r| r.items.clone())
+                .unwrap_or_default()),
+        }
     }
 
     async fn server_flavour(&self) -> Option<&'static str> {

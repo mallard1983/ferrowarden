@@ -67,6 +67,8 @@ pub struct FakeVault {
     /// Where every id this fake issues comes from: one monotonic counter, so
     /// two items never share an id, whatever their names.
     next_id: AtomicUsize,
+    /// What `excluded_items` answers.
+    excluded: Mutex<Vec<super::model::ExcludedItem>>,
 }
 
 /// One item `create_login` wrote (the value is kept apart, in `values`, and
@@ -240,6 +242,11 @@ impl FakeVault {
         *self.managed.lock().unwrap() = state;
     }
 
+    /// What the fake says the last sync left out.
+    pub fn set_excluded(&self, items: Vec<super::model::ExcludedItem>) {
+        *self.excluded.lock().unwrap() = items;
+    }
+
     /// Report the vault locked (or unlocked again).
     pub fn set_locked(&self, locked: bool) {
         self.locked.store(locked, Ordering::SeqCst);
@@ -324,6 +331,13 @@ impl FakeVault {
 impl Vault for FakeVault {
     fn name(&self) -> &'static str {
         "native"
+    }
+
+    async fn excluded_items(&self) -> FerroResult<Vec<super::model::ExcludedItem>> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(FerroError::VaultLocked);
+        }
+        Ok(self.excluded.lock().unwrap().clone())
     }
 
     fn lock_cause(&self) -> &'static str {

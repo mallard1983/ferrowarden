@@ -58,6 +58,7 @@ enum Op {
     PreviewKeyPolicy,
     ListAuditEvents,
     GetStatus,
+    ListExcluded,
     SendTestNotification,
     ListApprovals,
     ApproveApproval,
@@ -83,7 +84,7 @@ pub struct Route {
 /// router from this table, and a unit test compares it with `docs/openapi.yaml`,
 /// so a route cannot be added without being described there.
 #[rustfmt::skip]
-pub const ROUTES: [Route; 25] = [
+pub const ROUTES: [Route; 26] = [
     Route { method: "GET", path: "/health", group: Group::Public, op: Op::Health },
     Route { method: "GET", path: "/v1/openapi.json", group: Group::Agent, op: Op::OpenApi },
     Route { method: "GET", path: "/v1/credentials", group: Group::Agent, op: Op::ListCredentials },
@@ -102,6 +103,7 @@ pub const ROUTES: [Route; 25] = [
     Route { method: "POST", path: "/v1/admin/keys/{id}/preview", group: Group::Admin, op: Op::PreviewKeyPolicy },
     Route { method: "GET", path: "/v1/admin/audit", group: Group::Admin, op: Op::ListAuditEvents },
     Route { method: "GET", path: "/v1/admin/status", group: Group::Admin, op: Op::GetStatus },
+    Route { method: "GET", path: "/v1/admin/vault/excluded", group: Group::Admin, op: Op::ListExcluded },
     Route { method: "POST", path: "/v1/admin/notify/test", group: Group::Admin, op: Op::SendTestNotification },
     Route { method: "GET", path: "/v1/admin/approvals", group: Group::Admin, op: Op::ListApprovals },
     Route { method: "POST", path: "/v1/admin/approvals/{id}/approve", group: Group::Admin, op: Op::ApproveApproval },
@@ -144,6 +146,7 @@ fn handler(route: &Route) -> MethodRouter<Arc<AppState>> {
         Op::PreviewKeyPolicy => on(f, admin::preview_key),
         Op::ListAuditEvents => on(f, admin::get_audit),
         Op::GetStatus => on(f, admin::get_status),
+        Op::ListExcluded => on(f, admin::list_excluded),
         Op::SendTestNotification => on(f, admin::send_test_notification),
         Op::ListApprovals => on(f, approval_service::list_approvals),
         Op::ApproveApproval => on(f, approval_service::approve_approval),

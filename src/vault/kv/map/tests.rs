@@ -415,14 +415,102 @@ fn the_entry_says_which_values_exist_and_offers_every_field_as_a_secret() {
 
 // ── Ids and names ─────────────────────────────────────────────────────────────
 
+fn key(seed: u8) -> IdKey {
+    IdKey::from_bytes([seed; 32])
+}
+
 #[test]
-fn an_id_is_stable_and_does_not_hold_the_name() {
-    let id = secret_id("apps/db-admin");
-    assert_eq!(id, secret_id("apps/db-admin"));
-    assert_ne!(id, secret_id("apps/db-admin2"));
+fn an_id_is_stable_for_one_key_and_does_not_hold_the_name() {
+    let k = key(1);
+    let id = secret_id(&k, "apps/db-admin");
+    assert_eq!(id, secret_id(&k, "apps/db-admin"));
+    assert_ne!(id, secret_id(&k, "apps/db-admin2"));
     assert!(id.starts_with("kv_") && id.len() == 3 + 16);
     assert!(id[3..].bytes().all(|b| b.is_ascii_hexdigit()));
     assert!(!id.contains("db-admin") && !id.contains("apps"));
+}
+
+#[test]
+fn ids_differ_across_keys_and_are_not_the_unkeyed_hash() {
+    use sha2::{Digest, Sha256};
+    let names = ["apps/db-admin", "hr/payroll", "a"];
+    for name in names {
+        let plain: String = Sha256::digest(name.as_bytes())[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let random = IdKey::random().unwrap();
+        for k in [key(1), key(2), random] {
+            assert_ne!(
+                secret_id(&k, name)[3..],
+                plain,
+                "a dictionary could confirm {name}"
+            );
+        }
+        assert_ne!(secret_id(&key(1), name), secret_id(&key(2), name));
+    }
+    assert_ne!(
+        secret_id(&IdKey::random().unwrap(), "x"),
+        secret_id(&IdKey::random().unwrap(), "x")
+    );
+}
+
+fn keys_file(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("keys.json")
+}
+
+#[test]
+fn the_key_file_is_created_once_and_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = IdKey::for_run(Some(&keys_file(dir.path()))).unwrap();
+    let path = dir.path().join(ID_KEY_FILE);
+    assert_eq!(std::fs::read(&path).unwrap().len(), 32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    // A restart: the same key, so the same ids.
+    let again = IdKey::for_run(Some(&keys_file(dir.path()))).unwrap();
+    assert_eq!(secret_id(&first, "apps/x"), secret_id(&again, "apps/x"));
+    // Nothing else was left in the directory.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_corrupt_or_unreadable_key_file_is_a_startup_error_and_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(ID_KEY_FILE);
+    for bytes in [vec![], vec![7u8; 31], vec![7u8; 33], b"not a key".to_vec()] {
+        std::fs::write(&path, &bytes).unwrap();
+        let err = IdKey::for_run(Some(&keys_file(dir.path())))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains(ID_KEY_FILE) && err.contains("32-byte"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "never replaced");
+    }
+    // A directory where the file should be cannot be read.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let err = IdKey::for_run(Some(&keys_file(dir.path())))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains(ID_KEY_FILE), "{err}");
+}
+
+#[test]
+fn without_a_keys_file_the_key_is_for_this_process_and_nothing_is_written() {
+    let a = IdKey::for_run(None).unwrap();
+    let b = IdKey::for_run(None).unwrap();
+    assert_ne!(secret_id(&a, "x"), secret_id(&b, "x"));
 }
 
 #[test]
