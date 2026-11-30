@@ -412,31 +412,41 @@ pub async fn link_deny_post(
 mod token_tests {
     use super::*;
 
-    const KEY: [u8; 32] = [7u8; 32];
+    /// A fresh random key for each test, so no key is written in the source.
+    fn random_key() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).expect("random key");
+        key
+    }
 
     #[test]
     fn a_token_is_good_for_its_approval_until_it_expires() {
-        let t = form_token(&KEY, "abc", 2_000).unwrap();
-        assert!(form_token_ok(&KEY, "abc", &t, 1_000));
-        assert!(form_token_ok(&KEY, "abc", &t, 2_000));
-        assert!(!form_token_ok(&KEY, "abc", &t, 2_001), "expired");
-        assert!(!form_token_ok(&KEY, "abd", &t, 1_000), "another approval");
-        assert!(!form_token_ok(&[8u8; 32], "abc", &t, 1_000), "another key");
+        let key = random_key();
+        let t = form_token(&key, "abc", 2_000).unwrap();
+        assert!(form_token_ok(&key, "abc", &t, 1_000));
+        assert!(form_token_ok(&key, "abc", &t, 2_000));
+        assert!(!form_token_ok(&key, "abc", &t, 2_001), "expired");
+        assert!(!form_token_ok(&key, "abd", &t, 1_000), "another approval");
+        assert!(
+            !form_token_ok(&random_key(), "abc", &t, 1_000),
+            "another key"
+        );
     }
 
     #[test]
     fn a_changed_or_malformed_token_is_refused() {
-        let t = form_token(&KEY, "abc", 2_000).unwrap();
+        let key = random_key();
+        let t = form_token(&key, "abc", 2_000).unwrap();
         let (_, tag) = t.split_once('.').unwrap();
         // The expiry cannot be moved.
-        assert!(!form_token_ok(&KEY, "abc", &format!("9999.{tag}"), 1_000));
+        assert!(!form_token_ok(&key, "abc", &format!("9999.{tag}"), 1_000));
         // One digit of the tag changed.
         let mut flipped = tag.to_string();
         let last = if flipped.ends_with('0') { '1' } else { '0' };
         flipped.pop();
         flipped.push(last);
         assert!(!form_token_ok(
-            &KEY,
+            &key,
             "abc",
             &format!("2000.{flipped}"),
             1_000
@@ -450,7 +460,7 @@ mod token_tests {
             "2000.zz",
             &format!("2000.{}", "g".repeat(64)),
         ] {
-            assert!(!form_token_ok(&KEY, "abc", bad, 1_000), "{bad}");
+            assert!(!form_token_ok(&key, "abc", bad, 1_000), "{bad}");
         }
     }
 }
