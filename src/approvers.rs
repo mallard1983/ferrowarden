@@ -475,23 +475,55 @@ impl ApproverStore {
 
 // ── The file ──────────────────────────────────────────────────────────────────
 
+/// Read a file that holds secrets. On Unix the opened file must not grant any
+/// access to group or other (`mode & 0o077 == 0`): a restored copy with mode
+/// 0644 would otherwise be read, and keep exposing its secrets until the next
+/// write. A missing file is `NotFound`; every other failure carries a message
+/// naming the file (and, for the mode, the chmod that fixes it), never its
+/// contents.
+pub(crate) fn read_private(path: &Path, what: &str) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let cannot = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("{what} {}: cannot read: {}", path.display(), e.kind()),
+        )
+    };
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            e
+        } else {
+            cannot(e)
+        }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata().map_err(cannot)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{what} {}: mode {mode:03o} lets other users read it, refusing to use it. Run: chmod 600 {}",
+                    path.display(),
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(cannot)?;
+    Ok(raw)
+}
+
 /// Read the store. A file that is not there is an empty store; any other
 /// failure, or a file that is not valid, is an error (the store is never
 /// treated as empty because it could not be read).
 fn load(path: &Path) -> io::Result<Vec<StoredApprover>> {
-    let raw = match std::fs::read(path) {
+    let raw = match read_private(path, "approver file") {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "approver file {}: cannot read: {}",
-                    path.display(),
-                    e.kind()
-                ),
-            ));
-        }
+        Err(e) => return Err(e),
     };
     let raw = Zeroizing::new(raw);
     let list: Vec<StoredApprover> = crate::api::strict_json::parse_strict(&raw)

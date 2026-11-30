@@ -357,6 +357,11 @@ pub struct PendingLogin {
     attempts: u8,
     #[zeroize(skip)]
     last_email_sent: Option<Instant>,
+    /// A KV code check is in flight. A second one is refused (`Busy`) until the
+    /// first has a verdict: two overlapping checks could otherwise use up the
+    /// attempts, and remove the login before the first answer is known.
+    #[zeroize(skip)]
+    checking: bool,
     /// Where to go after the sign-in: already validated by
     /// `web::safe_next`, kept here (not in a URL) through the second step.
     #[zeroize(skip)]
@@ -382,6 +387,7 @@ impl PendingLogin {
             created: now,
             attempts: 0,
             last_email_sent: None,
+            checking: false,
             next: None,
         }
     }
@@ -404,6 +410,7 @@ impl PendingLogin {
             created: now,
             attempts: 0,
             last_email_sent: None,
+            checking: false,
             next: None,
         }
     }
@@ -454,6 +461,8 @@ pub enum PendingCheck {
     WrongIp,
     /// The TTL ran out; it was removed.
     Expired,
+    /// A code check of this login is still running: refused, kept, not counted.
+    Busy,
 }
 
 /// The single, global pending sign-in. A new password step replaces an older
@@ -561,13 +570,41 @@ impl PendingSlot {
         ip: IpAddr,
         now: Instant,
     ) -> Result<(Zeroizing<String>, String, String), PendingCheck> {
+        match self.check(id, ip, now) {
+            PendingCheck::Ok => {}
+            other => return Err(other),
+        }
+        // Before the attempts are looked at: a check in flight is the first
+        // answer to wait for, and a refused second one costs nothing.
+        if self
+            .slot
+            .as_ref()
+            .is_some_and(|(_, p)| p.is_kv() && p.checking)
+        {
+            return Err(PendingCheck::Busy);
+        }
         let p = self.reserve_attempt(id, ip, now)?;
         match &p.kind {
             PendingKind::Kv {
                 method_id,
                 username,
-            } => Ok((p.secret.clone(), method_id.clone(), username.clone())),
+            } => {
+                let parts = (p.secret.clone(), method_id.clone(), username.clone());
+                p.checking = true;
+                Ok(parts)
+            }
             PendingKind::Vaultwarden { .. } => Err(PendingCheck::Missing),
+        }
+    }
+
+    /// The check of `id` ended (verdict, no verdict, or the request went
+    /// away): the next one may start. Does nothing if `id` is not the pending
+    /// login any more.
+    pub fn finish_check(&mut self, id: &str) {
+        if let Some((key, p)) = self.slot.as_mut() {
+            if bool::from(key.ct_eq(&digest(id))) {
+                p.checking = false;
+            }
         }
     }
 
@@ -603,6 +640,7 @@ impl PendingSlot {
         if let Some((key, p)) = self.slot.as_mut() {
             if bool::from(key.ct_eq(&digest(id))) {
                 p.attempts = p.attempts.saturating_sub(1);
+                p.checking = false;
             }
         }
     }
@@ -610,6 +648,7 @@ impl PendingSlot {
     /// A wrong code was counted. Removes (and zeroizes) the login when the
     /// attempts are used up; returns whether it did.
     pub fn code_rejected(&mut self, id: &str) -> bool {
+        self.finish_check(id);
         let used_up = self.slot.as_ref().is_some_and(|(key, p)| {
             bool::from(key.ct_eq(&digest(id))) && p.attempts >= MAX_CODE_ATTEMPTS
         });
@@ -649,8 +688,21 @@ impl PendingSlot {
     }
 
     /// Remove and wipe the pending login (success, logout, abandonment).
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.slot = None;
+    }
+
+    /// Remove and wipe the pending login that the cookie value `id` names, and
+    /// only that one: a pending login of another browser stays.
+    pub fn clear_if(&mut self, id: &str) {
+        let mine = self
+            .slot
+            .as_ref()
+            .is_some_and(|(key, _)| bool::from(key.ct_eq(&digest(id))));
+        if mine {
+            self.slot = None;
+        }
     }
 
     #[cfg(test)]

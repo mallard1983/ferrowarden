@@ -680,11 +680,15 @@ impl UiState {
         let Some((id, _csrf)) = created else {
             return self.internal_error();
         };
-        // The password-only path ends any pending sign-in. The second-factor
-        // path has already consumed its own, and must not clear one that a
-        // newer password step has stored since.
+        // The password-only path ends the pending sign-in of THIS browser (the
+        // one its pending cookie names), if it has one, and no other: another
+        // browser's pending login stays. The second-factor path has already
+        // consumed its own, and must not clear one that a newer password step
+        // has stored since.
         if clear_pending {
-            lock(&self.pending).clear();
+            if let Some(own) = cookie_value(headers, PENDING_COOKIE) {
+                lock(&self.pending).clear_if(own);
+            }
         }
         lock(&self.lockouts).record_success(ctx.client_ip);
         self.login_event_as(
@@ -1637,8 +1641,7 @@ async fn kv_login_post(
             if kv.require_mfa {
                 // The sign-in completed without a second factor: not
                 // accepted, and the token is not kept.
-                kv.revoke(&token).await;
-                drop(token);
+                kv_revoke_detached(kv, token).await;
                 ui.login_event_as(
                     ctx,
                     Method::KvUserpass,
@@ -1789,6 +1792,16 @@ fn kv_upstream_failure(ui: &UiState, ctx: &RequestContext, error: KvError) -> Re
     }
 }
 
+/// Revoke a token the store issued, in a task of its own that owns (and wipes)
+/// it, so that the revocation does not depend on the request staying open.
+async fn kv_revoke_detached(kv: &Arc<kv_login::KvLogin>, token: Zeroizing<String>) {
+    let kv = kv.clone();
+    let _ = tokio::spawn(async move {
+        kv.revoke(&token).await;
+    })
+    .await;
+}
+
 /// The store accepted the sign-in and gave a token. Is the account allowed to
 /// administer Ferrowarden? Then, in every case, revoke the token: Ferrowarden
 /// keeps none, the session only proves that the sign-in was accepted. The
@@ -1796,7 +1809,7 @@ fn kv_upstream_failure(ui: &UiState, ctx: &RequestContext, error: KvError) -> Re
 #[allow(clippy::too_many_arguments)]
 async fn kv_complete(
     ui: &UiState,
-    kv: &kv_login::KvLogin,
+    kv: &Arc<kv_login::KvLogin>,
     ctx: &RequestContext,
     headers: &HeaderMap,
     token: Zeroizing<String>,
@@ -1805,9 +1818,19 @@ async fn kv_complete(
     next: Option<&str>,
     clear_pending: bool,
 ) -> Reply {
-    let allowed = kv.authorized(&token).await;
-    let revoked = kv.revoke(&token).await;
-    drop(token);
+    // The check and the revocation run in a task of their own that owns the
+    // token: a client that disconnects drops this future, and the token must
+    // still be revoked. A task that was lost (a panic) is an upstream failure.
+    let (allowed, revoked) = {
+        let kv = kv.clone();
+        tokio::spawn(async move {
+            let allowed = kv.authorized(&token).await;
+            let revoked = kv.revoke(&token).await;
+            (allowed, revoked)
+        })
+        .await
+        .unwrap_or((Err(KvError::Upstream), false))
+    };
     match allowed {
         Ok(true) => {
             if !revoked {
@@ -1844,6 +1867,18 @@ async fn kv_complete(
             .clear(PENDING_COOKIE)
         }
         Err(error) => kv_upstream_failure(ui, ctx, error).clear(PENDING_COOKIE),
+    }
+}
+
+/// Ends the in-flight mark of a pending KV login when dropped.
+struct CheckGuard<'a> {
+    ui: &'a UiState,
+    id: &'a str,
+}
+
+impl Drop for CheckGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.ui.pending).finish_check(self.id);
     }
 }
 
@@ -1891,8 +1926,23 @@ async fn kv_verify_code(
     let begun = lock(&ui.pending).begin_kv_code_attempt(pending_id, ip, ui.now());
     let (request_id, method_id, username) = match begun {
         Ok(parts) => parts,
+        // A check of this login is still running: wait for its answer. Not a
+        // wrong code, not counted, and the login stays.
+        Err(PendingCheck::Busy) => {
+            return ui.twofa_page(
+                ctx,
+                headers,
+                Some(provider),
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("A code is already being checked. Wait a moment and try again."),
+                None,
+            );
+        }
         Err(check) => return ui.pending_gone(&check),
     };
+    // The in-flight mark ends with every outcome, and also when this request
+    // is dropped before one.
+    let _in_flight = CheckGuard { ui, id: pending_id };
 
     let result = kv.validate(&request_id, &method_id, &code).await;
     drop(code);
@@ -1931,8 +1981,7 @@ async fn kv_verify_code(
                     .await
                 }
                 Err(_) => {
-                    kv.revoke(&token).await;
-                    drop(token);
+                    kv_revoke_detached(kv, token).await;
                     lock(&ui.lockouts).record_failure(ip, ui.now());
                     rejected(StatusCode::UNAUTHORIZED);
                     Reply::redirect("/ui/login?m=failed").clear(PENDING_COOKIE)
@@ -2124,7 +2173,7 @@ pub async fn local_login_post(
     .await;
     let (password_ok, _verifying) = match checked {
         Ok((Ok(ok), permit)) => (ok, permit),
-        _ => return local_store_failure(&ui, &ctx),
+        _ => return local_store_failure(&ui, &ctx, headers, next.as_deref()),
     };
     if !password_ok {
         return local_invalid_credentials(&ui, &ctx, headers, next.as_deref());
@@ -2148,13 +2197,26 @@ pub async fn local_login_post(
         Some(Err(local_accounts::CodeError::Invalid | local_accounts::CodeError::Replay)) => {
             local_invalid_credentials(&ui, &ctx, headers, next.as_deref())
         }
-        Some(Err(local_accounts::CodeError::Unavailable)) | None => local_store_failure(&ui, &ctx),
+        Some(Err(local_accounts::CodeError::Unavailable)) | None => {
+            local_store_failure(&ui, &ctx, headers, next.as_deref())
+        }
     }
 }
 
 /// The store of the local accounts could not be read or written: nothing was
 /// accepted, and it is not a wrong password (no lockout failure).
-fn local_store_failure(ui: &UiState, ctx: &RequestContext) -> Reply {
+///
+/// The answer is a page whose link goes back to the LOCAL sign-in, with the
+/// validated `next` (and `m=sudo` when the request came from a signed-in
+/// session, i.e. a re-authentication): the generic page would send the
+/// operator to `/ui/login`, where a still-valid session lands on Status
+/// instead of the task that was asked for.
+fn local_store_failure(
+    ui: &UiState,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    next: Option<&str>,
+) -> Reply {
     ui.login_event_as(
         ctx,
         Method::Local,
@@ -2164,7 +2226,26 @@ fn local_store_failure(ui: &UiState, ctx: &RequestContext) -> Reply {
         None,
         StatusCode::INTERNAL_SERVER_ERROR,
     );
-    ui.internal_error()
+    let signed_in = cookie_value(headers, SESSION_COOKIE)
+        .is_some_and(|id| matches!(lock(&ui.sessions).lookup(id, ui.now()), Lookup::Valid(_)));
+    let mut query = Vec::new();
+    if signed_in {
+        query.push("m=sudo".to_string());
+    }
+    if let Some(next) = next.and_then(safe_next) {
+        query.push(format!("next={next}"));
+    }
+    let retry = if query.is_empty() {
+        "/ui/login/local".to_string()
+    } else {
+        format!("/ui/login/local?{}", query.join("&"))
+    };
+    ui.message(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Something went wrong",
+        "Ferrowarden could not process the request. Try again.",
+        Some((&retry, "Try signing in again")),
+    )
 }
 
 pub async fn logout_post(
@@ -2198,7 +2279,9 @@ pub async fn logout_post(
     if let Some(id) = cookie_value(headers, SESSION_COOKIE) {
         lock(&ui.sessions).destroy(id);
     }
-    lock(&ui.pending).clear();
+    if let Some(own) = cookie_value(headers, PENDING_COOKIE) {
+        lock(&ui.pending).clear_if(own);
+    }
     ui.app.events.emit(
         SecurityEvent::new(Action::UiLogout)
             .request(&ctx)

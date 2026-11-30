@@ -116,28 +116,27 @@ struct ConstraintMethod {
     id: String,
 }
 
-/// The one TOTP method that satisfies every enforcement, or `None`. Each
-/// enforcement lists the methods that satisfy it (`any`); the ids of its TOTP
-/// methods are what Ferrowarden can complete. A sign-in is completed with one
-/// code for one method, so exactly one method id must be in all of the lists.
+/// The one TOTP method Ferrowarden can complete, or `None`. Exactly one
+/// enforcement may apply, and its `any` list must hold exactly one TOTP method.
+/// With two enforcements the store validates the code once per enforcement
+/// (OpenBao marks a TOTP code used on the first check and rejects the replay on
+/// the second), so even two enforcements on the same method cannot be completed
+/// with one code and are refused.
 fn single_totp_method(constraints: &BTreeMap<String, Obj<Constraint>>) -> Option<String> {
-    let mut common: Option<Vec<String>> = None;
-    for Obj(constraint) in constraints.values() {
-        let mut ids: Vec<String> = constraint
-            .any
-            .iter()
-            .filter(|m| m.kind == "totp" && !m.id.is_empty())
-            .map(|m| m.id.clone())
-            .collect();
-        ids.sort();
-        ids.dedup();
-        common = Some(match common {
-            None => ids,
-            Some(so_far) => so_far.into_iter().filter(|id| ids.contains(id)).collect(),
-        });
-    }
-    match common?.as_slice() {
-        [only] => Some(only.clone()),
+    let mut all = constraints.values();
+    let (Some(Obj(constraint)), None) = (all.next(), all.next()) else {
+        return None;
+    };
+    let mut ids: Vec<&str> = constraint
+        .any
+        .iter()
+        .filter(|m| m.kind == "totp" && !m.id.is_empty())
+        .map(|m| m.id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    match ids.as_slice() {
+        [only] => Some((*only).to_string()),
         _ => None,
     }
 }

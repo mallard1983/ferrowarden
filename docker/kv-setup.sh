@@ -377,6 +377,16 @@ ensure_ui_mfa_method() {
     if [ -z "$method_id" ]; then
         fail "the server made no login MFA method"
     fi
+    # The saved enrolment links belong to the method that is gone. Drop them
+    # durably BEFORE the new id is saved: a run that stops between the two
+    # writes then finds no stale link, and makes the secrets again.
+    stale_users=$(read_secret "$ui_users_file")
+    if [ -n "$stale_users" ]; then
+        stale_users=$(printf '%s\n' "$stale_users" | awk 'NF >= 2 { print $1, $2, "-" }')
+        put_private "$ui_users_file" "$stale_users
+"
+    fi
+    stale_users=
     put_private "$ui_method_file" "$method_id"
     method_new=1
     log "made the TOTP login MFA method"

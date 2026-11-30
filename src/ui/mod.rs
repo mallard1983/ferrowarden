@@ -90,7 +90,7 @@ pub struct UiState {
     pub(crate) app: Arc<AppState>,
     pub(crate) vw: VwClient,
     /// The sign-in through the KV store: `Some` with `vault.backend = "kv"`.
-    pub(crate) kv: Option<KvLogin>,
+    pub(crate) kv: Option<Arc<KvLogin>>,
     /// The local accounts (`ui.local_accounts`): `Some` when they are on.
     pub(crate) local: Option<Arc<local_accounts::LocalAccounts>>,
     pub(crate) sessions: Mutex<SessionStore>,
@@ -143,7 +143,7 @@ impl UiState {
         let ui = &app.config.ui;
         let vw = VwClient::new(ui)?;
         let kv = (app.config.vault.backend == crate::config::VaultBackend::Kv)
-            .then(|| KvLogin::new(&app.config.vault.kv, ui))
+            .then(|| KvLogin::new(&app.config.vault.kv, ui).map(Arc::new))
             .transpose()?;
         let local = ui
             .local_accounts
@@ -261,6 +261,26 @@ impl UiState {
         Some(self.session_account(view).await)
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| fallback.to_string())
+    }
+
+    /// Who to record as the actor of a decision: the account with the way it
+    /// signed in (`alice (kv)`, `alice (local)`), so that a KV and a local
+    /// account of the same name can be told apart. A Vaultwarden session keeps
+    /// the vault account's email. `fallback` when none is known.
+    pub(crate) async fn session_actor_or(
+        &self,
+        view: &session::SessionView,
+        fallback: &str,
+    ) -> String {
+        if let Some(account) = view.account.as_ref().filter(|a| !a.is_empty()) {
+            let via = match view.method {
+                session::Method::KvUserpass => "kv",
+                session::Method::Local => "local",
+                session::Method::Vaultwarden => return account.clone(),
+            };
+            return format!("{account} ({via})");
+        }
+        self.session_account_or(view, fallback).await
     }
 
     /// `ui_login` / `insecure_transport`, at most one per interval.

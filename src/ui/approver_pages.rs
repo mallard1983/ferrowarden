@@ -107,7 +107,7 @@ async fn render(
 
 /// The signed-in account, for the events.
 async fn account(ui: &UiState, view: &SessionView) -> String {
-    ui.session_account_or(view, "ui").await
+    ui.session_actor_or(view, "ui").await
 }
 
 pub async fn approvers_get(

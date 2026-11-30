@@ -190,7 +190,7 @@ fn grant_row(g: &GrantView) -> GrantRow {
 
 /// The signed-in vault account, as the approver recorded in events.
 async fn approver(ui: &UiState, view: &SessionView) -> String {
-    ui.session_account_or(view, "ui").await
+    ui.session_actor_or(view, "ui").await
 }
 
 async fn no_longer_pending(ui: &UiState, view: &SessionView) -> Reply {

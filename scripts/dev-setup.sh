@@ -196,6 +196,7 @@ enrol_ui_account() {
     local cli="/app/ferrowarden"
     listed="$(MSYS_NO_PATHCONV=1 $COMPOSE exec -T "$service" $cli ui-account list 2>/dev/null | cut -f1 | tr -d '\r' | grep -cx "$name" || true)"
     if [ -s "$file" ] && grep -q "^$name .* otpauth://" "$file" && [ "$listed" = "1" ]; then
+        chmod 600 "$file" 2>/dev/null || true
         echo "  Skipping: $(basename "$file") already holds the account"
         return
     fi
@@ -552,7 +553,7 @@ fi
 # (The KV stack's root token and unseal key are the exception: they stay 600.)
 for f in "$SECRETS_DIR"/*; do
     case "$(basename "$f")" in
-        kv_root_token|kv_unseal_key|test_kv_ui_users) ;;
+        kv_root_token|kv_unseal_key|test_kv_ui_users|test_hidden_ui_accounts) ;;
         *) chmod 644 "$f" 2>/dev/null || true ;;
     esac
 done

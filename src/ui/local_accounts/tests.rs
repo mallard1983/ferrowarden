@@ -23,6 +23,33 @@ fn mid_step() -> u64 {
     1_700_000_000 / STEP_SECS * STEP_SECS + 15
 }
 
+/// Add an account whose secret is random, but whose codes at the steps
+/// `now + k * STEP_SECS` (for each `k` in `offsets`) are all different. Six
+/// digits repeat now and then, and a test that asserts "this step is accepted"
+/// or "that step is refused" is wrong when two steps share a code. The secret
+/// is made again until they differ, so the test never depends on luck.
+fn add_with_distinct_codes(store: &LocalAccounts, name: &str, now: u64, offsets: &[i64]) -> String {
+    loop {
+        let secret = secret_of(&store.add(name, &random_password(), Utc::now()).unwrap().uri);
+        let codes: Vec<String> = offsets
+            .iter()
+            .map(|k| {
+                code_at(
+                    &secret,
+                    now.checked_add_signed(*k * STEP_SECS as i64).unwrap(),
+                )
+            })
+            .collect();
+        let mut unique = codes.clone();
+        unique.sort();
+        unique.dedup();
+        if unique.len() == codes.len() {
+            return secret;
+        }
+        assert!(store.remove(name).unwrap());
+    }
+}
+
 fn file_store() -> (LocalAccounts, tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ui_accounts.json");
@@ -171,9 +198,8 @@ fn the_password_and_the_code_are_each_checked() {
 #[test]
 fn a_code_is_good_once_and_the_step_is_kept_across_a_restart() {
     let (store, _dir, path) = file_store();
-    let pw = random_password();
-    let secret = secret_of(&store.add("alice", &pw, Utc::now()).unwrap().uri);
     let now = mid_step();
+    let secret = add_with_distinct_codes(&store, "alice", now, &[-1, 0, 1]);
     let code = code_at(&secret, now);
     store.verify_code("alice", &code, now).unwrap();
     assert_eq!(
@@ -200,8 +226,8 @@ fn a_code_is_good_once_and_the_step_is_kept_across_a_restart() {
 #[test]
 fn the_accepted_steps_are_the_one_before_this_one_and_the_next() {
     let (store, _dir, _path) = file_store();
-    let secret = secret_of(&store.add("a", &random_password(), Utc::now()).unwrap().uri);
     let now = mid_step();
+    let secret = add_with_distinct_codes(&store, "a", now, &[-1, 0, 1, 2]);
     assert_eq!(
         store.verify_code("a", &code_at(&secret, now + 2 * STEP_SECS), now),
         Err(CodeError::Invalid)
@@ -458,4 +484,21 @@ fn a_password_stream_without_a_newline_is_bounded() {
         store.add("alice", &read, Utc::now()).err(),
         Some(AddError::BadPassword)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_others_can_read_is_refused_with_the_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let (store, _dir, path) = file_store();
+    store.add("alice", &random_password(), Utc::now()).unwrap();
+    for mode in [0o644, 0o640, 0o604, 0o660] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let err = store.list().err().expect("an unsafe mode is refused");
+        let text = err.to_string();
+        assert!(text.contains("chmod 600"), "{text}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
 }

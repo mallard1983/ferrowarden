@@ -198,7 +198,7 @@ vault write auth/userpass/users/alice password=@alice-password token_policies=fe
 
 Ferrowarden requires the account's sign-in to go through the store's **login MFA** with **one TOTP method**: the page then asks for the code of the authenticator app, in one field. `sys/mfa/validate` is called with the request id the login returned, the method's id and the code, and **without a token**: the request id is what ties the call to the login (checked against OpenBao 2.7.2; the call is the same in the HashiCorp Vault API documentation). The pending sign-in is the same as for Vaultwarden: 3 minutes, your client IP, **3 wrong codes**, one at a time, wiped on success and expiry. A code is 6 to 8 digits; a malformed one costs no attempt. A TOTP code can be used once: the store refuses a second sign-in with the same code, so wait for the next one.
 
-What the login MFA of the account may ask for: every enforcement that applies must list a TOTP method, and together they must need **exactly one** TOTP method. An account whose login needs anything else (Duo, Okta, PingID, two different TOTP methods) is refused with the same message as an account with an unsupported second factor (`two_factor_required`, `422`).
+What the login MFA of the account may ask for: **exactly one** login enforcement may apply to the account, and it must list **exactly one** TOTP method. With two enforcements the store checks the code once for each, and a TOTP code can be used once, so the second check rejects a correct code as a replay; that holds even when both enforcements name the same method. An account whose login needs anything else (Duo, Okta, PingID, two TOTP methods, two enforcements) is refused with the same message as an account with an unsupported second factor (`two_factor_required`, `422`).
 
 Setting it up, for one user (`vault` or `bao`; the API is the same on both):
 
@@ -429,6 +429,6 @@ Events never contain the password, the hash, a code, a token, a cookie or anythi
 - No second-factor "remember this device" (Ferrowarden never sends `twoFactorRemember`).
 - WebAuthn, Duo and recovery-code sign-in are not supported.
 - The UI needs the vault backend to know the account email (the native backend looks it up from Vaultwarden). With the KV backend the account is the username that signed in.
-- The KV sign-in supports userpass and one TOTP login-MFA method. Other auth methods of the store (LDAP, OIDC), other MFA types and local Ferrowarden accounts are not supported.
+- The KV sign-in supports userpass and one TOTP login-MFA method. Other auth methods of the store (LDAP, OIDC), and other MFA types are not supported. Local Ferrowarden accounts are a separate, opt-in sign-in: see [Local accounts](#local-accounts) and its security warning.
 
 See also [Security Model §16](security.md#16-the-admin-web-ui) and [Operations](operations.md).

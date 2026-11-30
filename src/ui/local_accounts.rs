@@ -464,19 +464,10 @@ pub async fn blocking<T: Send + 'static>(
 /// Read the store. A file that is not there is an empty store; any other
 /// failure, or a file that is not valid, is an error (never an empty store).
 fn load(path: &Path) -> io::Result<Vec<StoredAccount>> {
-    let raw = match std::fs::read(path) {
+    let raw = match crate::approvers::read_private(path, "local accounts file") {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "local accounts file {}: cannot read: {}",
-                    path.display(),
-                    e.kind()
-                ),
-            ));
-        }
+        Err(e) => return Err(e),
     };
     let raw = Zeroizing::new(raw);
     let list: Vec<StoredAccount> = crate::api::strict_json::parse_strict(&raw).map_err(|e| {

@@ -599,3 +599,20 @@ fn the_store_is_never_the_key_file() {
     assert!(same_file(&keys, &sneaky));
     assert!(!same_file(&keys, &dir.path().join("other.json")));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_others_can_read_is_refused_with_the_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let (store, _dir, path) = file_store();
+    store.enrol("alice", Utc::now()).unwrap();
+    for mode in [0o644, 0o640, 0o604, 0o660] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let err = store.list().err().expect("an unsafe mode is refused");
+        let text = err.to_string();
+        assert!(text.contains("chmod 600"), "{text}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+}

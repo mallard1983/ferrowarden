@@ -635,6 +635,50 @@ async fn the_gate_refuses_a_second_submission_while_one_is_being_checked() {
     );
 }
 
+#[tokio::test]
+async fn a_password_only_sign_in_leaves_the_pending_login_of_another_browser_alone() {
+    let r = rig_with(false, |_| {}).await;
+    // Browser one waits at the code step.
+    let mut waiting = Browser::new();
+    let step1 = r.sign_in(&mut waiting, &r.admin, &r.admin_pw).await;
+    assert_eq!(step1.location(), "/ui/login/2fa");
+    // Browser two signs in with a password alone.
+    let mut other = Browser::new();
+    let resp = r.sign_in(&mut other, &r.nomfa, &r.nomfa_pw).await;
+    assert_eq!(resp.location(), "/ui/", "{}", resp.body);
+    assert!(!crate::ui::lock(&r.h.ui.pending).is_empty());
+    // Browser one still gets its session.
+    let resp = r.code_step(&mut waiting, &r.code()).await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+    assert_eq!(resp.location(), "/ui/");
+}
+
+#[tokio::test]
+async fn a_code_that_is_being_checked_refuses_a_second_submission_and_keeps_the_login() {
+    let r = rig().await;
+    let mut b = Browser::new();
+    let step1 = r.sign_in(&mut b, &r.admin, &r.admin_pw).await;
+    assert_eq!(step1.location(), "/ui/login/2fa");
+    // Two wrong codes are spent; a check of the third is running.
+    for _ in 0..2 {
+        let resp = r.code_step(&mut b, "000000").await;
+        assert_eq!(resp.status, StatusCode::UNAUTHORIZED, "{}", resp.body);
+    }
+    let id = b.cookie("__Host-fw_pending").unwrap().to_string();
+    crate::ui::lock(&r.h.ui.pending)
+        .begin_kv_code_attempt(&id, "127.0.0.1".parse().unwrap(), r.h.ui.now())
+        .unwrap();
+    // A duplicate while it runs: refused as busy, not as a wrong code.
+    let resp = r.code_step(&mut b, "000000").await;
+    assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS, "{}", resp.body);
+    assert!(resp.body.contains("already being checked"));
+    assert!(!crate::ui::lock(&r.h.ui.pending).is_empty());
+    // The first check ends: the login can still be completed.
+    crate::ui::lock(&r.h.ui.pending).finish_check(&id);
+    let resp = r.code_step(&mut b, &r.code()).await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+}
+
 // ── Sessions ──────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -711,6 +755,17 @@ async fn an_approval_is_decided_by_the_signed_in_account() {
     assert_eq!(list.status, StatusCode::OK, "{}", list.body);
     let page = b.get(&r.h, "/ui/approvers").await;
     assert_eq!(page.status, StatusCode::OK);
+    // The recorded actor names the sign-in method; the plain name is for the nav.
+    let id = b.cookie("__Host-fw_session").unwrap().to_string();
+    let view = match crate::ui::lock(&r.h.ui.sessions).lookup(&id, r.h.ui.now()) {
+        crate::ui::session::Lookup::Valid(v) => v,
+        _ => panic!("a live session"),
+    };
+    assert_eq!(r.h.ui.session_account(&view).await, r.admin);
+    assert_eq!(
+        r.h.ui.session_actor_or(&view, "ui").await,
+        format!("{} (kv)", r.admin)
+    );
 }
 
 #[tokio::test]

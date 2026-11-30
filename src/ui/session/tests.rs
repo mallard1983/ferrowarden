@@ -450,6 +450,8 @@ fn a_kv_pending_login_gives_its_request_id_and_counts_attempts() {
             (request.as_str(), method.as_str(), user.as_str()),
             (pending_hash(), "method-1", "admin")
         );
+        // Each check ends before the next one starts.
+        slot.finish_check(&id);
     }
     assert!(slot.begin_kv_code_attempt(&id, ip(1), t0).is_err());
     assert!(slot.is_empty(), "the fourth attempt ends it");
@@ -482,4 +484,85 @@ fn a_kv_pending_login_is_taken_once_and_only_by_its_own_address() {
     let login = slot.take(&id, ip(1), t0).unwrap();
     assert_eq!(login.next.as_deref(), Some("/ui/keys"));
     assert!(slot.take(&id, ip(1), t0).is_err());
+}
+
+#[test]
+fn a_second_code_check_is_refused_while_one_is_in_flight_and_costs_nothing() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let id = slot.set(kv_pending(t0)).unwrap();
+    // Two failed checks first: one attempt is left.
+    for _ in 0..MAX_CODE_ATTEMPTS - 1 {
+        slot.begin_kv_code_attempt(&id, ip(1), t0).unwrap();
+        assert!(!slot.code_rejected(&id));
+    }
+    slot.begin_kv_code_attempt(&id, ip(1), t0).unwrap();
+    // The last attempt is running: a duplicate is refused, does not use up the
+    // attempts and does not remove the login (the first may still succeed).
+    for _ in 0..3 {
+        assert!(matches!(
+            slot.begin_kv_code_attempt(&id, ip(1), t0),
+            Err(PendingCheck::Busy)
+        ));
+    }
+    assert_eq!(
+        slot.peek(&id, ip(1), t0).unwrap().attempts(),
+        MAX_CODE_ATTEMPTS
+    );
+    // The first one succeeds: the login is taken.
+    assert!(slot.take(&id, ip(1), t0).is_ok());
+}
+
+#[test]
+fn the_in_flight_mark_ends_with_every_outcome() {
+    let t0 = Instant::now();
+    let busy = |slot: &mut PendingSlot, id: &str| {
+        matches!(
+            slot.begin_kv_code_attempt(id, ip(1), t0),
+            Err(PendingCheck::Busy)
+        )
+    };
+    let mut slot = PendingSlot::new();
+    let id = slot.set(kv_pending(t0)).unwrap();
+
+    // No verdict: the attempt is given back and the mark ends.
+    slot.begin_kv_code_attempt(&id, ip(1), t0).unwrap();
+    assert!(busy(&mut slot, &id));
+    slot.refund_code_attempt(&id);
+    assert_eq!(slot.peek(&id, ip(1), t0).unwrap().attempts(), 0);
+
+    // A wrong code: counted, and the mark ends.
+    slot.begin_kv_code_attempt(&id, ip(1), t0).unwrap();
+    assert!(busy(&mut slot, &id));
+    assert!(!slot.code_rejected(&id));
+    assert_eq!(slot.peek(&id, ip(1), t0).unwrap().attempts(), 1);
+
+    // The request went away: the mark ends without a verdict.
+    slot.begin_kv_code_attempt(&id, ip(1), t0).unwrap();
+    assert!(busy(&mut slot, &id));
+    slot.finish_check(&id);
+    assert!(slot.begin_kv_code_attempt(&id, ip(1), t0).is_ok());
+
+    // A replaced login is not touched by the old one's end.
+    let newer = slot.set(kv_pending(t0)).unwrap();
+    slot.begin_kv_code_attempt(&newer, ip(1), t0).unwrap();
+    slot.finish_check(&id);
+    assert!(busy(&mut slot, &newer));
+}
+
+#[test]
+fn clearing_takes_only_the_login_of_the_cookie_presented() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let id = slot.set(kv_pending(t0)).unwrap();
+    // Another browser's cookie, or none that matches: the login stays.
+    slot.clear_if("not-the-cookie-of-this-login");
+    assert!(!slot.is_empty());
+    slot.clear_if(&id);
+    assert!(slot.is_empty());
+    // A newer login is not removed by the older one's cookie.
+    let old = slot.set(kv_pending(t0)).unwrap();
+    let newer = slot.set(kv_pending(t0)).unwrap();
+    slot.clear_if(&old);
+    assert!(slot.peek(&newer, ip(1), t0).is_ok());
 }

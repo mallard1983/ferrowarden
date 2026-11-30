@@ -125,10 +125,11 @@ fn one_totp_method_is_what_the_ui_completes() {
         ok(json!({"e1": {"any": [totp("m1")]}})).as_deref(),
         Some("m1")
     );
-    // Two enforcements that need the same method.
+    // Two enforcements, even on the same method: the store checks the code once
+    // per enforcement and rejects the second check as a replay.
     assert_eq!(
-        ok(json!({"e1": {"any": [totp("m1")]}, "e2": {"any": [totp("m1")]}})).as_deref(),
-        Some("m1")
+        ok(json!({"e1": {"any": [totp("m1")]}, "e2": {"any": [totp("m1")]}})),
+        None
     );
     // A TOTP method beside others that the UI cannot do: the TOTP one.
     assert_eq!(
@@ -391,17 +392,25 @@ async fn rate_limiting_and_failures_are_their_own_classes() {
 #[tokio::test]
 async fn a_redirect_is_not_followed() {
     let r = rig().await;
+    // A reachable target (same CA): if the client followed, it would arrive.
+    let target = Mock::start().await;
+    let location = format!("{}/v1/auth/userpass/login/admin", target.address());
     r.mock.with(|s| {
         s.overrides.push(crate::vault::kv::tests::mock::Override {
             prefix: "auth/userpass/login/".to_string(),
             status: 307,
             body: String::new(),
-            location: Some("https://elsewhere.invalid/".to_string()),
+            location: Some(location),
         });
     });
     assert_eq!(
         r.kv.login("admin", "x").await.err(),
         Some(KvError::Upstream)
+    );
+    assert!(
+        target.log().is_empty(),
+        "the redirect target got a request: {:?}",
+        target.log()
     );
 }
 

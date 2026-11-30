@@ -159,6 +159,11 @@ async fn the_approver_recorded_for_a_decision_is_the_local_account() {
     };
     assert_eq!(h.ui.session_account(&view).await, "alice");
     assert_eq!(h.ui.session_account_or(&view, "fallback").await, "alice");
+    // The recorded actor names the method, and the navigation name does not.
+    assert_eq!(
+        h.ui.session_actor_or(&view, "fallback").await,
+        "alice (local)"
+    );
 }
 
 #[tokio::test]
@@ -491,4 +496,30 @@ async fn a_session_that_ran_out_gets_the_local_form_back() {
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.contains("action=\"/ui/login/local\""));
     assert!(r.body.contains("Your session ended."));
+}
+
+#[tokio::test]
+async fn a_local_sign_in_leaves_the_pending_login_of_another_browser_alone() {
+    let h = harness(Opts {
+        two_fa: Some(TwoFa::totp()),
+        local_accounts: true,
+        ..Opts::default()
+    })
+    .await;
+    // Browser one has given its password and waits at the second step.
+    let mut waiting = Browser::new();
+    let step1 = waiting.sign_in(&h, password()).await;
+    assert_eq!(step1.location(), "/ui/login/2fa");
+    // Browser two signs in with a local account meanwhile.
+    let a = add_account(&h, "alice").await;
+    let mut other = Browser::new();
+    let r = other
+        .local_sign_in(&h, &a.name, &a.password, &a.code(0))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(!crate::ui::lock(&h.ui.pending).is_empty());
+    // Browser one still completes its sign-in.
+    let r = waiting.second_factor(&h, "0", "verify", totp()).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/ui/");
 }
