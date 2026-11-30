@@ -24,13 +24,35 @@
 #   8. Writes .env.test with ready-to-use environment variable exports
 #
 # Usage:
-#   ./scripts/dev-setup.sh
+#   ./scripts/dev-setup.sh                                the native stack (above)
+#   FERROWARDEN_TEST_KV=openbao ./scripts/dev-setup.sh    the KV stack, OpenBao
+#   FERROWARDEN_TEST_KV=vault   ./scripts/dev-setup.sh    the KV stack, HashiCorp Vault
 #
 # Environment (all optional; they reach docker-compose.test.yml):
 #   VAULTWARDEN_VERSION  Vaultwarden release to run (default: the one in the
 #                        compose file, 1.37.5)
 #   TEST_KDF             pbkdf2 (default) or argon2id: the KDF the test accounts
 #                        are registered with (64 MiB, 3 iterations, parallelism 4)
+#   FERROWARDEN_TEST_KV  openbao or vault: bring up the KV stack instead of the
+#                        native one (docs/kv-backend.md, docs/cicd.md). Unset:
+#                        the native stack, exactly as above.
+#
+# The KV stack (FERROWARDEN_TEST_KV set) needs no Vaultwarden. It:
+#   1. generates the admin key, the notifier token and the metrics token if
+#      they are missing
+#   2. starts kv-server (OpenBao 2.7.2 or HashiCorp Vault 2.2.1: server mode,
+#      raft storage, TLS from the internal CA)
+#   3. runs kv-setup: init and unseal, KV v2 at secret/, AppRole, userpass, the
+#      documented read-only policy, the Ferrowarden role, and the seed
+#      credentials as KV secrets under agents/. It writes kv_root_token and
+#      kv_unseal_key (mode 600), kv_role_id and kv_secret_id to secrets-test/
+#   4. starts mock-api and ferrowarden-kv (vault.backend = "kv", AppRole), waits
+#      for it, and creates its agent key (secrets-test/test_kv_agent_key)
+#   5. adds the FERROWARDEN_TEST_KV_* lines to .env.test (the native lines, if
+#      the file has them, stay). Run the suites with FERROWARDEN_TEST_BACKEND=kv:
+#        set -a; . ./.env.test; set +a
+#        FERROWARDEN_TEST_BACKEND=kv cargo test --test integration --test mcp -- --test-threads=1
+#        FERROWARDEN_TEST_BACKEND=kv scripts/check-no-secrets.sh
 #
 # The test stack is a Compose project of its own (`name: ferrowarden-test` in
 # docker-compose.test.yml) with its own secrets directory, secrets-test/. It
@@ -39,7 +61,11 @@
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
 #   rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key
+#   rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key
 #   ./scripts/dev-setup.sh
+# (A server that is reset has new keys, so the KV stack's files go with the
+# same `down -v`. When the UID that runs the script differs from the one that
+# wrote secrets-test/, remove those files first, as above.)
 
 # Windows users: run scripts\dev-setup.ps1 instead (PowerShell 7+).
 # This script requires python3 (secrets, agent-key parsing). openssl is optional:
@@ -66,9 +92,164 @@ FERROWARDEN_CARDS_METRICS_URL="${FERROWARDEN_CARDS_METRICS_URL:-http://localhost
 FERROWARDEN_HIDDEN_URL="${FERROWARDEN_HIDDEN_URL:-http://localhost:3004}"
 FERROWARDEN_HIDDEN_UI_URL="${FERROWARDEN_HIDDEN_UI_URL:-http://localhost:3005}"
 FERROWARDEN_HIDDEN_METRICS_URL="${FERROWARDEN_HIDDEN_METRICS_URL:-http://localhost:9097}"
+# The fourth instance, with the KV backend (FERROWARDEN_TEST_KV), and the KV
+# server's published address, which the tests call with the root token.
+FERROWARDEN_KV_URL="${FERROWARDEN_KV_URL:-http://localhost:3006}"
+FERROWARDEN_KV_UI_URL="${FERROWARDEN_KV_UI_URL:-http://localhost:3007}"
+FERROWARDEN_KV_METRICS_URL="${FERROWARDEN_KV_METRICS_URL:-http://localhost:9098}"
+FERROWARDEN_KV_SERVER_ADDR="${FERROWARDEN_KV_SERVER_ADDR:-127.0.0.1:8200}"
 # The mock API, published on 7777. GitLab CI sets these to the dind service's
 # host name (and FERROWARDEN_TEST_PUBLISH=0.0.0.0, read by the compose file).
 MOCK_API_URL="${MOCK_API_URL:-http://localhost:7777}"
+
+# ── The KV stack (FERROWARDEN_TEST_KV=openbao|vault) ──────────────────────────
+# A second way to run the suites (docs/kv-backend.md, docs/cicd.md): the KV
+# backend against a real OpenBao or HashiCorp Vault server. It needs no
+# Vaultwarden. Defined here, run below once the prerequisites are checked.
+
+# A random alphanumeric token of $2 characters in the file $1, unless it exists.
+gen_token_file() {
+    if [ -f "$1" ]; then
+        echo "  Skipping: $(basename "$1") already exists"
+        return
+    fi
+    if command -v openssl > /dev/null 2>&1; then
+        openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c "$2" > "$1"
+    else
+        python3 -c "
+import secrets, string
+chars = string.ascii_letters + string.digits
+print(''.join(secrets.choice(chars) for _ in range($2)), end='')
+" > "$1"
+    fi
+    echo "  Generated: $(basename "$1")"
+}
+
+# Wait until an instance answers /v1/admin/status, for at most 90 s of wall
+# clock. Each request is bounded too, so one that hangs cannot stall the wait.
+wait_ready() {
+    local name="$1" url="$2" deadline=$(( $(date +%s) + 90 ))
+    until curl -sf --max-time 5 "$url/v1/admin/status"         -H "X-Admin-Key: $(cat "$SECRETS_DIR/ferrowarden_admin_key")" > /dev/null 2>&1; do
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "  ERROR: $name did not become ready within 90s" >&2
+            $COMPOSE logs "$name" >&2
+            exit 1
+        fi
+        sleep 3
+    done
+}
+
+setup_kv() {
+    local flavour="$1"
+    case "$flavour" in
+        openbao) ;;   # the compose file's default image
+        vault) KV_SERVER_IMAGE="hashicorp/vault:2.2.1"; export KV_SERVER_IMAGE ;;
+        *)
+            echo "ERROR: FERROWARDEN_TEST_KV must be openbao or vault, not '$flavour'" >&2
+            exit 1
+            ;;
+    esac
+
+    echo "[1/5] Generating secrets..."
+    gen_token_file "$SECRETS_DIR/ferrowarden_admin_key" 48
+    gen_token_file "$SECRETS_DIR/notify_webhook_token" 40
+    gen_token_file "$SECRETS_DIR/metrics_token" 40
+    # TEST FIXTURES ONLY: readable to every UID, as in the native stack (the
+    # containers run as other UIDs). The KV root token and unseal key are not
+    # touched: they stay mode 600.
+    chmod 644 "$SECRETS_DIR/ferrowarden_admin_key" "$SECRETS_DIR/notify_webhook_token" "$SECRETS_DIR/metrics_token"
+
+    echo ""
+    echo "[2/5] Building the images..."
+    $COMPOSE --profile setup build kv-setup ferrowarden-kv mock-api
+
+    echo ""
+    echo "[3/5] Starting the KV server ($flavour) and configuring it..."
+    $COMPOSE up -d kv-server
+    $COMPOSE run --rm kv-setup
+    # The ferrowarden-kv container (UID 999) reads these two as docker secrets;
+    # the root token and the unseal key stay private. Rewritten by this script
+    # (same bytes), so that Docker Desktop, which keeps the owner and mode a
+    # container gave a bind-mounted file, makes them readable too.
+    for f in kv_role_id kv_secret_id; do
+        cat "$SECRETS_DIR/$f" > "$SECRETS_DIR/$f.tmp"
+        mv -f "$SECRETS_DIR/$f.tmp" "$SECRETS_DIR/$f"
+        chmod 644 "$SECRETS_DIR/$f"
+    done
+
+    echo ""
+    echo "[4/5] Starting mock-api and ferrowarden-kv..."
+    $COMPOSE up -d mock-api ferrowarden-kv
+    echo "  Waiting for ferrowarden-kv to sign in and start accepting requests..."
+    wait_ready ferrowarden-kv "$FERROWARDEN_KV_URL"
+    echo "  Stack is healthy."
+
+    echo ""
+    echo "[5/5] Creating the KV test agent key and writing .env.test..."
+    local admin_key response token
+    admin_key="$(cat "$SECRETS_DIR/ferrowarden_admin_key")"
+    response=$(curl -sf -X POST "$FERROWARDEN_KV_URL/v1/admin/keys"         -H "X-Admin-Key: $admin_key"         -H "Content-Type: application/json"         -d '{"name": "integration-test-kv-agent", "credentials": ["*"], "methods": ["*"]}')
+    token=$(printf '%s' "$response" | python3 -c "
+import sys, json
+print(json.load(sys.stdin).get('token', ''), end='')
+" 2>/dev/null)
+    if [ -z "$token" ]; then
+        echo "  ERROR: failed to create the agent key at $FERROWARDEN_KV_URL - check the ferrowarden-kv logs" >&2
+        exit 1
+    fi
+    printf '%s' "$token" > "$SECRETS_DIR/test_kv_agent_key"
+    chmod 600 "$SECRETS_DIR/test_kv_agent_key"
+    echo "  Agent key written to $SECRETS_DIR/test_kv_agent_key"
+
+    # .env.test: the KV lines sit between two markers. A file that is there
+    # (the native stack's) keeps its other lines; one that is not gets the
+    # lines every suite needs.
+    local kv_block
+    kv_block="# --- KV backend (FERROWARDEN_TEST_BACKEND=kv): written by scripts/dev-setup.sh, FERROWARDEN_TEST_KV=$flavour
+FERROWARDEN_TEST_KV_URL=$FERROWARDEN_KV_URL
+FERROWARDEN_TEST_KV_UI_URL=$FERROWARDEN_KV_UI_URL
+FERROWARDEN_TEST_KV_AGENT_KEY=$token
+FERROWARDEN_TEST_KV_METRICS_URL=$FERROWARDEN_KV_METRICS_URL
+FERROWARDEN_TEST_KV_FLAVOUR=$flavour
+FERROWARDEN_TEST_KV_SERVER_ADDR=$FERROWARDEN_KV_SERVER_ADDR
+# --- end KV backend"
+    if [ -f .env.test ]; then
+        sed '/^# --- KV backend/,/^# --- end KV backend/d' .env.test > .env.test.new
+    else
+        cat > .env.test.new <<EOF
+# Auto-generated by scripts/dev-setup.sh (the KV stack)
+# Source this file to configure the integration tests:
+#   set -a; . ./.env.test; set +a
+#   FERROWARDEN_TEST_BACKEND=kv cargo test --test integration --test mcp -- --test-threads=1
+#
+# These values are for the test environment only. Never use in production.
+
+FERROWARDEN_INTEGRATION=1
+FERROWARDEN_TEST_ADMIN_KEY=$admin_key
+FERROWARDEN_TEST_NOTIFY_TOKEN=$(cat "$SECRETS_DIR/notify_webhook_token")
+FERROWARDEN_TEST_METRICS_TOKEN=$(cat "$SECRETS_DIR/metrics_token")
+MOCK_API_URL=$MOCK_API_URL
+EOF
+    fi
+    printf '%s\n' "$kv_block" >> .env.test.new
+    mv .env.test.new .env.test
+
+    echo ""
+    echo "=================================================="
+    echo " KV stack ready ($flavour)."
+    echo "=================================================="
+    echo ""
+    $COMPOSE ps
+    echo ""
+    echo "To run the suites against it:"
+    echo "  set -a; . ./.env.test; set +a"
+    echo "  FERROWARDEN_TEST_BACKEND=kv cargo test --test integration --test mcp -- --test-threads=1"
+    echo "  FERROWARDEN_TEST_BACKEND=kv scripts/check-no-secrets.sh"
+    echo ""
+    echo "To reset the test stack (down -v deletes the test stack's volumes):"
+    echo "  docker compose -f docker-compose.test.yml down -v"
+    echo "  rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key"
+}
 
 echo "=================================================="
 echo " Ferrowarden Dev Environment Setup"
@@ -97,6 +278,12 @@ fi
 
 mkdir -p "$SECRETS_DIR"
 mkdir -p ./certs
+
+# The KV stack, when asked for: nothing of the native stack runs.
+if [ -n "${FERROWARDEN_TEST_KV:-}" ]; then
+    setup_kv "$FERROWARDEN_TEST_KV"
+    exit 0
+fi
 
 # ── Generate secrets (if not already present) ────────────────────────────────
 
@@ -200,7 +387,13 @@ fi
 # their host owner and mode, so make them readable to every UID. These
 # protect only fake credentials. Production uses chown instead — see
 # docs/setup.md.
-chmod 644 "$SECRETS_DIR"/* 2>/dev/null || true
+# (The KV stack's root token and unseal key are the exception: they stay 600.)
+for f in "$SECRETS_DIR"/*; do
+    case "$(basename "$f")" in
+        kv_root_token|kv_unseal_key) ;;
+        *) chmod 644 "$f" 2>/dev/null || true ;;
+    esac
+done
 
 # ── Generate self-signed TLS certificate (if not already present) ────────────
 
@@ -292,20 +485,6 @@ echo ""
 echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api)..."
 $COMPOSE up -d mock-api ferrowarden ferrowarden-cards ferrowarden-hidden
 
-# Wait until an instance answers /v1/admin/status, for at most 90 s of wall
-# clock. Each request is bounded too, so one that hangs cannot stall the wait.
-wait_ready() {
-    local name="$1" url="$2" deadline=$(( $(date +%s) + 90 ))
-    until curl -sf --max-time 5 "$url/v1/admin/status"         -H "X-Admin-Key: $(cat "$SECRETS_DIR/ferrowarden_admin_key")" > /dev/null 2>&1; do
-        if [ "$(date +%s)" -ge "$deadline" ]; then
-            echo "  ERROR: $name did not become ready within 90s" >&2
-            $COMPOSE logs "$name" >&2
-            exit 1
-        fi
-        sleep 3
-    done
-}
-
 echo "  Waiting for ferrowarden to unlock and start accepting requests..."
 wait_ready ferrowarden "$FERROWARDEN_URL"
 
@@ -375,6 +554,13 @@ fi
 
 # ── Write .env.test ───────────────────────────────────────────────────────────
 
+# The KV stack's lines (scripts/dev-setup.sh with FERROWARDEN_TEST_KV), when
+# the file has them, are kept.
+kv_lines=""
+if [ -f .env.test ]; then
+    kv_lines="$(sed -n '/^# --- KV backend/,/^# --- end KV backend/p' .env.test)"
+fi
+
 cat > .env.test <<EOF
 # Auto-generated by scripts/dev-setup.sh
 # Source this file to configure integration tests:
@@ -406,6 +592,9 @@ FERROWARDEN_TEST_HIDDEN_METRICS_URL=$FERROWARDEN_HIDDEN_METRICS_URL
 FERROWARDEN_TEST_CARD_NUMBER=$(cat "$SECRETS_DIR/test_card_number")
 FERROWARDEN_TEST_CARD_CODE=$(cat "$SECRETS_DIR/test_card_code")
 EOF
+if [ -n "$kv_lines" ]; then
+    printf '%s\n' "$kv_lines" >> .env.test
+fi
 
 echo ""
 echo "=================================================="

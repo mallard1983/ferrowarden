@@ -49,6 +49,11 @@ COPY bw-seed-hidden.js /usr/local/share/ferrowarden/bw-seed-hidden.js
 # it also edits an item's notes as a person would, for the conflict test.
 COPY bw-read-item.js /usr/local/share/ferrowarden/bw-read-item.js
 
+# kv-setup.js: initialises, unseals and configures the KV server of the KV
+# test stack (OpenBao or HashiCorp Vault) and seeds its credentials
+# (docker-compose.test.yml, kv-setup; docs/kv-backend.md).
+COPY kv-setup.js /usr/local/share/ferrowarden/kv-setup.js
+
 # node:*-slim images ship with a non-root "node" user (UID 1000).
 USER node
 WORKDIR /home/node

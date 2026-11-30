@@ -51,10 +51,27 @@
 #   cargo test --test integration -- --test-threads=1
 #   scripts/check-no-secrets.sh
 #
+# With FERROWARDEN_TEST_BACKEND=kv it checks the KV stack instead
+# (docs/kv-backend.md, docs/cicd.md): the service `ferrowarden-kv` (its log,
+# its event file and its metrics on port 9098), and as secrets
+#   - every seeded KV value: the data of the seed items that the KV stack holds
+#     (tests/seed/credentials.json, mapped as docker/kv-setup.js maps them) and
+#     of the KV-only secrets (tests/seed/kv.json)
+#   - the KV server's root token and unseal key, the AppRole role ID and secret
+#     ID (secrets-test/kv_root_token, kv_unseal_key, kv_role_id, kv_secret_id)
+#   - the KV instance's agent key, the admin key, the notifier token and the
+#     metrics token, the run-generated secrets and the issued session tokens
+# The Ferrowarden token the AppRole login returned is held in memory only and
+# the tests never learn it, so it cannot be searched for. Cards, the
+# hidden-password item, the Vaultwarden credentials and the credentials that
+# agents create and rotate are the native stack's and are not looked for.
+#
 # Usage: scripts/check-no-secrets.sh [extra-file ...]
+#   FERROWARDEN_TEST_BACKEND=kv     check the KV stack (default: native)
 #   FERROWARDEN_GATE_SKIP_DOCKER=1  scan only the extra files (self-test)
 #   FERROWARDEN_GATE_SERVICES="a b" the compose services to scan (default:
-#                                   "ferrowarden ferrowarden-cards ferrowarden-hidden")
+#                                   "ferrowarden ferrowarden-cards ferrowarden-hidden",
+#                                   or "ferrowarden-kv" with the KV backend)
 #   FERROWARDEN_GATE_METRICS_HOST   host the metrics port is published on
 #                                   (default: localhost)
 #   FERROWARDEN_GATE_MOCK_URL       where the mock API is published, for the
@@ -72,7 +89,14 @@ SEED_FILE="tests/seed/credentials.json"
 HIDDEN_FILE="tests/seed/hidden.json"
 ENV_FILE=".env.test"
 MASTER_PW_FILE="secrets-test/bw_master_password"
-SERVICES="${FERROWARDEN_GATE_SERVICES:-ferrowarden ferrowarden-cards ferrowarden-hidden}"
+BACKEND="${FERROWARDEN_TEST_BACKEND:-native}"
+case "$BACKEND" in
+    native) DEFAULT_SERVICES="ferrowarden ferrowarden-cards ferrowarden-hidden" ;;
+    kv) DEFAULT_SERVICES="ferrowarden-kv" ;;
+    *) echo "check-no-secrets: FERROWARDEN_TEST_BACKEND must be native or kv, not '$BACKEND'" >&2; exit 2 ;;
+esac
+SERVICES="${FERROWARDEN_GATE_SERVICES:-$DEFAULT_SERVICES}"
+KV_ONLY_FILE="tests/seed/kv.json"
 CONTAINER_EVENTS_DIR="/data/events"
 METRICS_TOKEN_FILE="secrets-test/metrics_token"
 METRICS_HOST="${FERROWARDEN_GATE_METRICS_HOST:-localhost}"
@@ -84,6 +108,7 @@ metrics_port_for() {
         ferrowarden) echo 9095 ;;
         ferrowarden-cards) echo 9096 ;;
         ferrowarden-hidden) echo 9097 ;;
+        ferrowarden-kv) echo 9098 ;;
         *) echo "" ;;
     esac
 }
@@ -101,6 +126,7 @@ native_path() {
 
 [ -f "$SEED_FILE" ] || fail "$SEED_FILE not found"
 [ -f "$HIDDEN_FILE" ] || fail "$HIDDEN_FILE not found"
+[ -f "$KV_ONLY_FILE" ] || fail "$KV_ONLY_FILE not found"
 [ -f "$ENV_FILE" ] || fail "$ENV_FILE not found (run scripts/dev-setup.sh first)"
 
 PYTHON="$(command -v python3 || command -v python || true)"
@@ -108,7 +134,7 @@ PYTHON="$(command -v python3 || command -v python || true)"
 
 # ── 1. Collect secrets: one "label<TAB>value" per line ───────────────────────
 secrets="$work/secrets.tsv"
-"$PYTHON" -I - "$SEED_FILE" "$HIDDEN_FILE" <<'PY' | tr -d '\r' > "$secrets"
+"$PYTHON" -I - "$SEED_FILE" "$HIDDEN_FILE" "$KV_ONLY_FILE" "$BACKEND" <<'PY' | tr -d '\r' > "$secrets"
 import json, sys
 
 sys.stdout.reconfigure(newline="\n", encoding="utf-8")  # no CRLF on Windows: it would break the match
@@ -130,7 +156,19 @@ with open(sys.argv[1], encoding="utf-8") as f:
     items = json.load(f)
 with open(sys.argv[2], encoding="utf-8") as f:
     hidden = json.load(f)  # the item whose collection hides passwords
-items.append(hidden)
+with open(sys.argv[3], encoding="utf-8") as f:
+    kv_only = json.load(f)  # the secrets only the KV stack holds
+kv = sys.argv[4] == "kv"
+if not kv:
+    items.append(hidden)
+else:
+    # The KV stack holds the data of the seed items it was given (cards,
+    # identities and SSH keys are Vaultwarden's: their values are not there,
+    # and the card values are not even in .env.test), and the KV-only secrets.
+    items = [i for i in items if i.get("type", "login") in ("login", "secure_note")]
+    for entry in kv_only:
+        for key, value in sorted(entry.get("data", {}).items()):
+            emit(f"{entry['name']}: data {key}", value)
 for item in items:
     name = item.get("name", "?")
     emit(f"{name}: value", item.get("value"))
@@ -155,36 +193,52 @@ for item in items:
         emit(f"{name}: field {field.get('name', '?')}", field.get("value"))
 # Its username is kept out of logs and events like a secret (the other
 # items' usernames are deliberately not treated as secret).
-emit(f"{hidden.get('name', '?')}: username", hidden.get("username"))
+if not kv:
+    emit(f"{hidden.get('name', '?')}: username", hidden.get("username"))
 PY
 
 env_value() { sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1 | tr -d '\r'; }
-for var in FERROWARDEN_TEST_AGENT_KEY FERROWARDEN_TEST_CARDS_AGENT_KEY FERROWARDEN_TEST_HIDDEN_AGENT_KEY FERROWARDEN_TEST_ADMIN_KEY FERROWARDEN_TEST_NOTIFY_TOKEN FERROWARDEN_TEST_CARD_NUMBER; do
-    v="$(env_value "$var")"
-    [ -n "$v" ] || fail "$var is not set in $ENV_FILE"
-    printf '%s\t%s\n' "$var" "$v" >> "$secrets"
-done
-# The seeded card's security code: searched next to a name that says it is one
-# (see the header). The code is digits; anything else is searched as it is.
-card_code="$(env_value FERROWARDEN_TEST_CARD_CODE)"
-[ -n "$card_code" ] || fail "FERROWARDEN_TEST_CARD_CODE is not set in $ENV_FILE"
 code_patterns="$work/code-patterns.tsv"
 : > "$code_patterns"
-case "$card_code" in
-    *[!0-9]*) printf 'FERROWARDEN_TEST_CARD_CODE\t%s\n' "$card_code" >> "$secrets" ;;
-    *) printf 'FERROWARDEN_TEST_CARD_CODE\t(cvv|cvc|security[_-]?code|card[_-]?code|code)[^0-9A-Za-z]{0,8}%s([^0-9]|$)\n' "$card_code" >> "$code_patterns" ;;
-esac
-if [ -f "$MASTER_PW_FILE" ]; then
-    v="$(tr -d '\r\n' < "$MASTER_PW_FILE")"
-    [ -z "$v" ] || printf 'bw_master_password\t%s\n' "$v" >> "$secrets"
-fi
-# The Vaultwarden API key Ferrowarden holds, and the metrics token.
-for f in bw_client_id bw_client_secret metrics_token; do
-    if [ -f "secrets-test/$f" ]; then
+if [ "$BACKEND" = "kv" ]; then
+    for var in FERROWARDEN_TEST_KV_AGENT_KEY FERROWARDEN_TEST_ADMIN_KEY FERROWARDEN_TEST_NOTIFY_TOKEN; do
+        v="$(env_value "$var")"
+        [ -n "$v" ] || fail "$var is not set in $ENV_FILE"
+        printf '%s\t%s\n' "$var" "$v" >> "$secrets"
+    done
+    # The KV server's and the AppRole's secrets, and the metrics token. All
+    # are required: the gate must not pass because a file is missing.
+    for f in kv_root_token kv_unseal_key kv_role_id kv_secret_id metrics_token; do
+        [ -s "secrets-test/$f" ] || fail "secrets-test/$f not found (run FERROWARDEN_TEST_KV=openbao scripts/dev-setup.sh first)"
         v="$(tr -d '\r\n' < "secrets-test/$f")"
-        [ -z "$v" ] || printf '%s\t%s\n' "$f" "$v" >> "$secrets"
+        printf '%s\t%s\n' "$f" "$v" >> "$secrets"
+    done
+else
+    for var in FERROWARDEN_TEST_AGENT_KEY FERROWARDEN_TEST_CARDS_AGENT_KEY FERROWARDEN_TEST_HIDDEN_AGENT_KEY FERROWARDEN_TEST_ADMIN_KEY FERROWARDEN_TEST_NOTIFY_TOKEN FERROWARDEN_TEST_CARD_NUMBER; do
+        v="$(env_value "$var")"
+        [ -n "$v" ] || fail "$var is not set in $ENV_FILE"
+        printf '%s\t%s\n' "$var" "$v" >> "$secrets"
+    done
+    # The seeded card's security code: searched next to a name that says it is one
+    # (see the header). The code is digits; anything else is searched as it is.
+    card_code="$(env_value FERROWARDEN_TEST_CARD_CODE)"
+    [ -n "$card_code" ] || fail "FERROWARDEN_TEST_CARD_CODE is not set in $ENV_FILE"
+    case "$card_code" in
+        *[!0-9]*) printf 'FERROWARDEN_TEST_CARD_CODE\t%s\n' "$card_code" >> "$secrets" ;;
+        *) printf 'FERROWARDEN_TEST_CARD_CODE\t(cvv|cvc|security[_-]?code|card[_-]?code|code)[^0-9A-Za-z]{0,8}%s([^0-9]|$)\n' "$card_code" >> "$code_patterns" ;;
+    esac
+    if [ -f "$MASTER_PW_FILE" ]; then
+        v="$(tr -d '\r\n' < "$MASTER_PW_FILE")"
+        [ -z "$v" ] || printf 'bw_master_password\t%s\n' "$v" >> "$secrets"
     fi
-done
+    # The Vaultwarden API key Ferrowarden holds, and the metrics token.
+    for f in bw_client_id bw_client_secret metrics_token; do
+        if [ -f "secrets-test/$f" ]; then
+            v="$(tr -d '\r\n' < "secrets-test/$f")"
+            [ -z "$v" ] || printf '%s\t%s\n' "$f" "$v" >> "$secrets"
+        fi
+    done
+fi
 
 # Secrets generated during the run (agent tokens created through the UI by the
 # integration tests): one value per line, in a file the tests write. Set
@@ -228,7 +282,9 @@ PY
     echo "Including $issued_n issued session token form(s) from the mock API."
     # The credential-create tests deliver each generated password to the mock's
     # setup API; without at least one the check below would prove nothing about
-    # generated values.
+    # generated values. (Creating and rotating are the native stack's: the KV
+    # backend is read-only in part 1 of #75.)
+    if [ "$BACKEND" = "native" ]; then
     created_n="$(grep -c '^issued_created_password' "$secrets" || true)"
     [ "$created_n" -ge 1 ] || fail "the mock API received no generated password; run the credential-create integration tests first (nothing meaningful to check)"
     echo "Including $created_n generated-password form(s) from the mock API."
@@ -238,6 +294,7 @@ PY
     rotated_n="$(grep -c '^issued_rotated_password' "$secrets" || true)"
     [ "$rotated_n" -ge 1 ] || fail "the mock API received no replacement password from a rotation; run the credential-rotation integration tests first (nothing meaningful to check)"
     echo "Including $rotated_n replacement password form(s) a rotation generated, from the mock API."
+    fi
 fi
 
 count="$(wc -l < "$secrets" | tr -d ' ')"

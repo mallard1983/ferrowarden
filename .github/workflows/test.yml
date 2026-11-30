@@ -285,3 +285,87 @@ jobs:
       - name: Tear down stack
         if: always()
         run: docker compose -f docker-compose.test.yml down -v
+
+  # ── Integration tests on the KV backend ───────────────────────────────────────
+  # The same suites against a real OpenBao and a real HashiCorp Vault (#75,
+  # docs/kv-backend.md, docs/cicd.md "The KV stack in CI"): one stack per
+  # matrix entry, with no Vaultwarden in it. Both names are required status
+  # checks on main once they have passed here: until each is added to the
+  # ruleset (docs/cicd.md, "Required checks"), do not rename them.
+  #
+  # FERROWARDEN_TEST_KV (read by scripts/dev-setup.sh) picks the server;
+  # FERROWARDEN_TEST_BACKEND=kv points the suites and the secret gate at the
+  # KV instance. Tests that are about Vaultwarden skip and say so.
+  integration-kv:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    # Only run on PRs and the default branch to save runner minutes
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
+    strategy:
+      # One failing server must not hide the result of the other.
+      fail-fast: false
+      matrix:
+        include:
+          - name: Integration tests (OpenBao)
+            kv: openbao
+          - name: Integration tests (HashiCorp Vault)
+            kv: vault
+    env:
+      FERROWARDEN_TEST_KV: ${{ matrix.kv }}
+      FERROWARDEN_TEST_BACKEND: kv
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Verify Docker Compose available
+        run: docker compose version
+
+      - name: Clean up any previous run
+        run: docker compose -f docker-compose.test.yml down -v 2>/dev/null || true
+
+      # Brings up kv-server, runs kv-setup (init, unseal, policy, role, seed) and
+      # starts ferrowarden-kv with its mock API, as the runner user (UID 1001).
+      - name: Run dev setup (starts the KV stack)
+        run: |
+          chmod +x scripts/dev-setup.sh
+          scripts/dev-setup.sh
+
+      - name: Run integration tests
+        run: |
+          rm -f target/integration-secrets.txt
+          set -a; source .env.test; set +a
+          export FERROWARDEN_KEEP_GATE_SECRETS=1
+          cargo test --test integration -- --nocapture --test-threads=1
+
+      - name: Run MCP integration tests
+        run: |
+          set -a; source .env.test; set +a
+          cargo test --test mcp -- --nocapture --test-threads=1
+
+      # The KV instance's log, event file and metrics, searched for the root
+      # token, the unseal key, the role ID and secret ID, the agent key and
+      # every seeded value.
+      - name: Check logs and events for secret values
+        run: bash scripts/check-no-secrets.sh
+
+      - name: Collect logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.test.yml logs
+
+      - name: Tear down stack
+        if: always()
+        run: docker compose -f docker-compose.test.yml down -v

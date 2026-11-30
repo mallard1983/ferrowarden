@@ -14,6 +14,7 @@ Ferrowarden can read its credentials from the **KV version 2 secrets engine** of
 - [Events and status](#events-and-status)
 - [The admin UI](#the-admin-ui)
 - [Security properties and limits](#security-properties-and-limits)
+- [How it is tested](#how-it-is-tested)
 - [Provenance and licence](#provenance-and-licence)
 
 ## What it is, and what it is not
@@ -288,6 +289,26 @@ The admin UI signs in with the Vaultwarden master password, which a KV store doe
 - **Agents never reach the store:** `vault.kv.address` is on the outbound deny list as Vaultwarden's address is, whatever `allow_private_targets` says.
 - Values are read per request and not cached, so revoking a secret takes effect on the next request.
 - **Limits:** the HTTP stack keeps its own copy of the request bytes of a login (the secret ID), and a value with JSON escapes may be copied once into the parser's buffer, neither of which can be wiped from here. A value is returned to the caller in a wiped string and substituted into the request, which the HTTP stack copies as for any backend. Only text values are offered. A secret is limited by what the server limits (512 KiB per value by default). A sealed or standby server is "unavailable": the cache is kept and the next refresh tries again.
+
+## How it is tested
+
+Two layers, like the native backend.
+
+**Unit tests** (`cargo test --bins`, `src/vault/kv/`) run the backend against a mock KV server, in process: the parsing, the mapping table, the renewal timer's arithmetic, the checks and every failure path.
+
+**The live suite** runs the **integration suite against real servers**, to the same standard as Vaultwarden: the two required CI jobs **`Integration tests (OpenBao)`** and **`Integration tests (HashiCorp Vault)`** ([cicd.md](cicd.md#the-kv-stack-in-ci)). Each brings up a stack of its own with no Vaultwarden in it:
+
+- **`kv-server`**: OpenBao `2.7.2` or HashiCorp Vault `2.2.1` (one compose service, the image comes from `KV_SERVER_IMAGE`; the two binaries, `bao` and `vault`, are told apart by one entrypoint script). **Server mode, not dev mode**: storage on a volume (the integrated `raft` storage on one node, because OpenBao 2.7 no longer has the `file` backend and raft keeps its data in files just the same), **TLS with a certificate from the internal CA** (the same one Vaultwarden serves in the native stack), and a **real init and unseal** (one key share).
+- **`kv-setup`**, a one-shot that enables KV version 2 at `secret/`, AppRole and `userpass` (part 2 will sign in with it), writes **the policy of this page, as written here** (the first `hcl` block of this file is read by the setup, so a policy in the documentation that does not work fails the suite), creates the `ferrowarden` role as documented (`token_ttl=1h`, `token_max_ttl=24h`, a service token), and seeds the **same credentials as the native stack** (`tests/seed/credentials.json`) as secrets under `agents/`: values as data keys, `ferrowarden_uris`, `ferrowarden_approval` and the reminder fields as `custom_metadata`. Cards, identities, SSH keys, re-prompt items and archived items are Vaultwarden's and are left out. It also seeds the KV-only cases of `tests/seed/kv.json`: a secret without a binding, a soft-deleted one, one with a reminder value that cannot be read, and one with a folder in its name. It can be run again on a configured server and changes only what differs. The root token, the unseal key, the role ID and the secret ID go to `secrets-test/` (mode 600, never printed); they are test values.
+- **`ferrowarden-kv`**, a Ferrowarden with `vault.backend = "kv"`, AppRole sign-in and the internal CA, on ports 3006 (API), 3007 (admin UI) and 9098 (metrics), with the same admin key, rate limits, approval timing and notifier as the instance the native stack tests.
+
+**What runs against it.** `FERROWARDEN_TEST_BACKEND=kv` points the suite at that instance. Most of the suite is about Ferrowarden, not about where a credential is stored, and runs unchanged: policies, host binding, placeholders, approvals and grants, sessions, scrubbing, rate limits, events, metrics, reminders and the admin API. The two seed-derived checks (the listing and every offered placeholder) derive what they expect from the same seed files with the KV mapping of [this page](#how-a-secret-becomes-a-credential), written again in the test and not shared with the setup script. The tests that are about Vaultwarden skip under `kv`, each with a one-line reason: its encryption formats and the independent reader, cards, hidden passwords, the managed collection (create and rotate), and the admin UI's master-password sign-in. The MCP suite runs against the KV instance too.
+
+**What only a real server can show** (`test_kv_*`): the token is renewed at two thirds of its lease and replaced at its maximum lifetime (a role with a 15 second lease, and requests served all along); a binding narrowed in the store is refused at once with `409 credential_changed`; a deleted secret is not offered after the next sync; a secret without a binding never is; a reminder value that cannot be read reaches the sync warning; a token that can do more than read (the root token) stops the start, with the message, and is not in it; `GET /v1/admin/vault/excluded` names what was left out with keyed ids while the `vault_sync` event has the ids and no name; and the `startup` event's `kv_flavour` is the server that is running. The tests change the server with its API and the root token, as an operator would, and put back what they changed.
+
+**The secret gate** (`scripts/check-no-secrets.sh` with `FERROWARDEN_TEST_BACKEND=kv`) scans the log, the event file and the metrics of `ferrowarden-kv` for the root token, the unseal key, the role ID and the secret ID, the agent, admin, notifier and metrics tokens, and every seeded value. The token the AppRole login returned is in Ferrowarden's memory only and the tests never learn it, so it cannot be searched for.
+
+To run it yourself, see [cicd.md](cicd.md#running-the-kv-stack-locally): `FERROWARDEN_TEST_KV=openbao scripts/dev-setup.sh` (or `vault`), then `FERROWARDEN_TEST_BACKEND=kv cargo test --test integration --test mcp -- --test-threads=1`.
 
 ## Provenance and licence
 
