@@ -77,8 +77,7 @@ pub enum Method {
     Vaultwarden,
     /// A userpass account of the KV store (OpenBao, HashiCorp Vault).
     KvUserpass,
-    /// A local Ferrowarden account (stage B).
-    #[allow(dead_code)]
+    /// A local Ferrowarden account (`ui.local_accounts`).
     Local,
 }
 

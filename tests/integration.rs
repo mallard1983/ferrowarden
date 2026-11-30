@@ -13055,26 +13055,40 @@ fn kv_ui_account(name: &str) -> KvUiAccount {
 }
 
 /// Serialises the picks of codes within this process.
-static KV_UI_CODES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static UI_CODES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The file of the (account, step) pairs whose code has been used, by any run
-/// of the suite: the store refuses a code it has seen, whoever sent it. Steps
-/// are not secrets. It is in `target/`, which a clean build removes.
-fn kv_ui_codes_file() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/kv-ui-codes-used.txt")
+/// of the suite: the KV store and the local accounts both refuse a code they
+/// have seen, whoever sent it. Steps are not secrets, and the account names
+/// differ between the two kinds. It is in `target/`, which a clean build
+/// removes.
+fn ui_codes_file() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ui-codes-used.txt")
 }
 
-/// Claim the first of `steps` that no run has used for `name`.
-fn kv_ui_claim_step(name: &str, steps: [u64; 3]) -> Option<u64> {
+/// Claim the first of `steps` that no run has used for `name`. With
+/// `monotonic` (the local accounts, which keep the step of the last accepted
+/// code and refuse any step at or before it) the step must also be later than
+/// every step used for the name.
+fn ui_claim_step(name: &str, steps: &[u64], monotonic: bool) -> Option<u64> {
     use std::io::Write;
-    let _one_at_a_time = KV_UI_CODES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = kv_ui_codes_file();
+    let _one_at_a_time = UI_CODES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = ui_codes_file();
     let used = std::fs::read_to_string(&path).unwrap_or_default();
     let taken = |step: u64| {
         used.lines()
             .any(|l| l.split_once(' ') == Some((name, &step.to_string())))
     };
-    let step = steps.into_iter().find(|s| !taken(*s))?;
+    let newest = used
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(n, _)| *n == name)
+        .filter_map(|(_, step)| step.parse::<u64>().ok())
+        .max();
+    let step = steps
+        .iter()
+        .copied()
+        .find(|s| !taken(*s) && (!monotonic || newest.is_none_or(|n| *s > n)))?;
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -13085,24 +13099,36 @@ fn kv_ui_claim_step(name: &str, steps: [u64; 3]) -> Option<u64> {
     Some(step)
 }
 
+/// A code for the account `name` (whose `otpauth://` link is `link`) that no
+/// run of the suite has used: the code of the current 30-second step, or (the
+/// server accepts one step either side) of the one before or after it. Waits
+/// for the next step when none is left. With `monotonic` (the local accounts)
+/// only a step later than every one used before qualifies: the current step,
+/// then the next.
+async fn ui_next_code(name: &str, link: &str, monotonic: bool) -> String {
+    loop {
+        let now = unix_now();
+        let step = now / TOTP_STEP;
+        let steps: &[u64] = if monotonic {
+            &[step, step + 1]
+        } else {
+            &[step, step - 1, step + 1]
+        };
+        if let Some(s) = ui_claim_step(name, steps, monotonic) {
+            let code = seed_totp_code(link, s * TOTP_STEP).expect("a code for the account");
+            record_secret_for_gate(&code);
+            return code;
+        }
+        let left = (step + 1) * TOTP_STEP - now;
+        tokio::time::sleep(std::time::Duration::from_millis(left * 1000 + 500)).await;
+    }
+}
+
 impl KvUiAccount {
-    /// A code the store has not seen from any run of the suite: the code of
-    /// the current 30-second step, or (the store accepts one step either side)
-    /// of the one before or after it. Waits for the next step when all three
-    /// have been used.
+    /// A code the store has not seen from any run of the suite ([`ui_next_code`]).
     async fn next_code(&self) -> String {
         let link = self.totp.as_deref().expect("an account with login MFA");
-        loop {
-            let now = unix_now();
-            let step = now / TOTP_STEP;
-            if let Some(s) = kv_ui_claim_step(&self.name, [step, step - 1, step + 1]) {
-                let code = seed_totp_code(link, s * TOTP_STEP).expect("a code for the account");
-                record_secret_for_gate(&code);
-                return code;
-            }
-            let left = (step + 1) * TOTP_STEP - now;
-            tokio::time::sleep(std::time::Duration::from_millis(left * 1000 + 500)).await;
-        }
+        ui_next_code(&self.name, link, false).await
     }
 }
 
@@ -13523,4 +13549,318 @@ async fn test_kv_ui_an_approval_is_approved_by_the_signed_in_account() {
     assert_eq!(r.header("location"), "/ui/approvals?m=revoked");
     env.revoke_key(&id).await;
     assert_kv_ui_not_in_events(&env, &[&admin.password]).await;
+}
+
+// ── Local accounts of the admin UI (docs/admin-ui.md) ────────────────────────
+//
+// The third instance (`ferrowarden-hidden`) runs with ui.local_accounts on;
+// scripts/dev-setup.* add the account `test-ui-admin` to it with a generated
+// password. Its line (`name password otpauth-uri`) is in
+// secrets-test/test_hidden_ui_accounts, read here inside the process and never
+// printed. The store refuses a code it has seen, so a sign-in takes a code of a
+// step that no run has used (`ui_next_code`). The instance counts five failed
+// sign-ins per address and ten in all in 15 minutes (the lockouts are shared
+// with every sign-in method), so a test that fails on purpose first forgets the
+// failures of the tests before it (`local_ui_forget_failures`), and the suite
+// makes three counted failures per run: three runs in 15 minutes lock it, which
+// `docker compose -f docker-compose.test.yml restart ferrowarden-hidden` clears.
+
+struct LocalUiAccount {
+    name: String,
+    password: String,
+    /// The `otpauth://` link.
+    totp: String,
+}
+
+fn local_ui_account() -> LocalUiAccount {
+    let path = env::var("FERROWARDEN_TEST_HIDDEN_UI_ACCOUNTS_FILE")
+        .unwrap_or_else(|_| "secrets-test/test_hidden_ui_accounts".to_string());
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!("the local UI account file cannot be read (run scripts/dev-setup.sh again)")
+    });
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .expect("the local UI account file is empty");
+    let mut parts = line.split_whitespace();
+    let (Some(name), Some(password), Some(link)) = (parts.next(), parts.next(), parts.next())
+    else {
+        panic!("a malformed line in the local UI account file");
+    };
+    record_secret_for_gate(password);
+    let secret = link
+        .split_once("secret=")
+        .map(|(_, rest)| rest.split('&').next().unwrap_or("").to_string())
+        .unwrap_or_default();
+    assert!(secret.len() >= 16, "the account's link has no TOTP secret");
+    record_secret_for_gate(&secret);
+    LocalUiAccount {
+        name: name.to_string(),
+        password: password.to_string(),
+        totp: link.to_string(),
+    }
+}
+
+impl LocalUiAccount {
+    async fn next_code(&self) -> String {
+        ui_next_code(&self.name, &self.totp, true).await
+    }
+}
+
+/// A browser on the admin UI of the instance with local accounts on.
+fn local_ui_browser() -> UiBrowser {
+    UiBrowser {
+        client: Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        base: env::var("FERROWARDEN_TEST_HIDDEN_UI_URL")
+            .unwrap_or_else(|_| "http://localhost:3005".to_string()),
+        cookies: Vec::new(),
+    }
+}
+
+const LOCAL_WARNING: &str = "Local accounts are on. They are less secure than signing in through the vault and are not the recommended setup.";
+
+impl UiBrowser {
+    /// The local form: the page, then the name, the password and the code.
+    async fn local_sign_in_with(&mut self, name: &str, password: &str, code: &str) -> UiResp {
+        let page = self.get("/ui/login/local").await;
+        assert_eq!(page.status, 200, "the local login page");
+        let csrf = page.csrf();
+        self.post(
+            "/ui/login/local",
+            &[
+                ("csrf", &csrf),
+                ("username", name),
+                ("password", password),
+                ("code", code),
+            ],
+        )
+        .await
+    }
+
+    /// Sign in as the account, with a fresh code, all the way to the session.
+    async fn local_sign_in(&mut self, account: &LocalUiAccount) -> UiResp {
+        let code = account.next_code().await;
+        let r = self
+            .local_sign_in_with(&account.name, &account.password, &code)
+            .await;
+        assert!(
+            r.status != 429,
+            "locked out: the instance counts five failures per address (and ten in all) in 15 minutes; wait, or `docker compose -f docker-compose.test.yml restart ferrowarden-hidden`"
+        );
+        assert_eq!(r.status, 303, "the local sign-in: {}", r.body);
+        r
+    }
+}
+
+/// A sign-in that works, and a sign-out: the lockout forgets the failures of
+/// the address that signs in (see the notes above).
+async fn local_ui_forget_failures() {
+    let account = local_ui_account();
+    let mut b = local_ui_browser();
+    b.local_sign_in(&account).await;
+    let csrf = b.get("/ui/").await.csrf();
+    assert_eq!(b.post("/ui/logout", &[("csrf", &csrf)]).await.status, 303);
+}
+
+/// No password, secret or code of the sign-in in any event the instance holds.
+async fn assert_local_ui_not_in_events(env: &TestEnv, secrets: &[&str]) {
+    let events = serde_json::to_string(&env.events(1000).await).unwrap();
+    for s in secrets {
+        assert!(!events.contains(s), "a secret is in an event");
+    }
+}
+
+/// Signing in with a local account: the name, the password and a code. The
+/// status page names the account and carries the banner, the event says how
+/// and who, and holds no secret.
+#[tokio::test]
+async fn test_local_ui_sign_in_with_a_password_and_a_code_shows_the_status_page_with_the_banner() {
+    let Some(env) = TestEnv::load_hidden() else {
+        return;
+    };
+    let account = local_ui_account();
+    let mut b = local_ui_browser();
+
+    // Nothing without a session.
+    assert_eq!(b.get("/ui/").await.status, 303);
+    let form = b.get("/ui/login/local").await;
+    assert_eq!(form.status, 200);
+    assert_ui_security_headers(&form);
+    for field in ["name=\"username\"", "name=\"password\"", "name=\"code\""] {
+        assert!(form.body.contains(field), "{field}");
+    }
+    assert!(form.body.contains(LOCAL_WARNING), "the form warns");
+
+    let code = account.next_code().await;
+    let done = b
+        .local_sign_in_with(&account.name, &account.password, &code)
+        .await;
+    assert_eq!(done.status, 303, "{}", done.body);
+    assert_eq!(done.header("location"), "/ui/");
+    let cookie = done
+        .set_cookie("__Host-fw_session")
+        .expect("session cookie");
+    for attr in ["Path=/", "HttpOnly", "Secure", "SameSite=Strict"] {
+        assert!(cookie.contains(attr), "session cookie lacks {attr}");
+    }
+    let e = env.event_for(&done.request_id(), "ui_login").await;
+    assert_eq!(e["event"]["outcome"], "success");
+    assert_eq!(e["ferrowarden"]["details"]["method"], "local");
+    assert_eq!(e["ferrowarden"]["details"]["account"], account.name);
+
+    let status = b.get("/ui/").await;
+    assert_eq!(status.status, 200);
+    assert_ui_security_headers(&status);
+    assert!(status.body.contains(&account.name), "the account is named");
+    assert!(status.body.contains(LOCAL_WARNING), "the banner");
+    assert!(!status.body.contains(&account.password));
+    let keys = b.get("/ui/keys").await;
+    assert_eq!(keys.status, 200);
+    assert!(
+        keys.body.contains(LOCAL_WARNING),
+        "the banner on every page"
+    );
+
+    assert_local_ui_not_in_events(&env, &[&account.password, &code]).await;
+
+    // Sign out ends it.
+    let csrf = status.csrf();
+    let out = b.post("/ui/logout", &[("csrf", &csrf)]).await;
+    assert_eq!(out.status, 303);
+    assert!(b.cookie("__Host-fw_session").is_none());
+    assert_eq!(b.get("/ui/").await.status, 303);
+}
+
+/// A wrong password is a 401 with the one message, and the event has no
+/// account and no reason that tells it from a wrong code.
+#[tokio::test]
+async fn test_local_ui_a_wrong_password_is_401() {
+    let Some(env) = TestEnv::load_hidden() else {
+        return;
+    };
+    local_ui_forget_failures().await;
+    let account = local_ui_account();
+    let mut b = local_ui_browser();
+    let wrong = random_password();
+    let r = b
+        .local_sign_in_with(&account.name, &wrong, &kv_ui_wrong_code(&account.totp))
+        .await;
+    assert_eq!(r.status, 401);
+    assert!(r.body.contains("Invalid password or code."));
+    assert!(r.body.contains("name=\"username\""), "the form again");
+    assert!(b.cookie("__Host-fw_session").is_none());
+    assert_eq!(b.get("/ui/").await.status, 303, "still no access");
+    let e = env.event_for(&r.request_id(), "ui_login").await;
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert_eq!(e["event"]["reason"], "invalid_credentials");
+    assert_eq!(e["http"]["response"]["status_code"], 401);
+    assert_eq!(e["ferrowarden"]["details"]["method"], "local");
+    assert!(e["ferrowarden"]["details"]["account"].is_null());
+    assert_local_ui_not_in_events(&env, &[&wrong]).await;
+}
+
+/// A wrong code with the right password is the same 401, the same page and
+/// the same event reason.
+#[tokio::test]
+async fn test_local_ui_a_wrong_code_is_401() {
+    let Some(env) = TestEnv::load_hidden() else {
+        return;
+    };
+    local_ui_forget_failures().await;
+    let account = local_ui_account();
+    let mut b = local_ui_browser();
+    let wrong = kv_ui_wrong_code(&account.totp);
+    let r = b
+        .local_sign_in_with(&account.name, &account.password, &wrong)
+        .await;
+    assert_eq!(r.status, 401);
+    assert!(r.body.contains("Invalid password or code."));
+    assert!(b.cookie("__Host-fw_session").is_none());
+    let e = env.event_for(&r.request_id(), "ui_login").await;
+    assert_eq!(e["event"]["reason"], "invalid_credentials");
+    assert_eq!(e["ferrowarden"]["details"]["method"], "local");
+    assert!(e["ferrowarden"]["details"]["account"].is_null());
+    assert_local_ui_not_in_events(&env, &[&account.password]).await;
+}
+
+/// A code is good once: the second sign-in with the same code is the same 401
+/// as any other failure.
+#[tokio::test]
+async fn test_local_ui_a_replayed_code_is_refused() {
+    let Some(env) = TestEnv::load_hidden() else {
+        return;
+    };
+    local_ui_forget_failures().await;
+    let account = local_ui_account();
+    let code = account.next_code().await;
+    let mut first = local_ui_browser();
+    let r = first
+        .local_sign_in_with(&account.name, &account.password, &code)
+        .await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    let csrf = first.get("/ui/").await.csrf();
+    assert_eq!(
+        first.post("/ui/logout", &[("csrf", &csrf)]).await.status,
+        303
+    );
+
+    let mut again = local_ui_browser();
+    let r = again
+        .local_sign_in_with(&account.name, &account.password, &code)
+        .await;
+    assert_eq!(r.status, 401, "the code was used already");
+    assert!(r.body.contains("Invalid password or code."));
+    assert!(again.cookie("__Host-fw_session").is_none());
+    let e = env.event_for(&r.request_id(), "ui_login").await;
+    assert_eq!(e["event"]["reason"], "invalid_credentials");
+    assert_local_ui_not_in_events(&env, &[&account.password, &code]).await;
+}
+
+/// The default instance has local accounts off: the form is a 404 (for a GET
+/// and a POST), and its login page has neither the link nor the warning.
+#[tokio::test]
+async fn test_local_ui_is_404_on_the_instance_that_has_it_off() {
+    let Some(env) = TestEnv::load() else {
+        return;
+    };
+    if !env.require_native("the default native instance is the one with local accounts off") {
+        return;
+    }
+    let mut b = env.ui_browser();
+    assert_eq!(b.get("/ui/login/local").await.status, 404);
+    let r = b
+        .post(
+            "/ui/login/local",
+            &[
+                ("csrf", "x"),
+                ("username", "a"),
+                ("password", "b"),
+                ("code", "123456"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, 404);
+    let login = b.get("/ui/login").await;
+    assert_eq!(login.status, 200);
+    assert!(!login.body.contains("/ui/login/local"));
+    assert!(!login.body.contains("Local accounts are on"));
+}
+
+/// The instance that has local accounts on says so on its usual login page,
+/// with a link to the local form.
+#[tokio::test]
+async fn test_local_ui_the_warning_and_the_link_are_on_the_usual_login_page() {
+    if TestEnv::load_hidden().is_none() {
+        return;
+    }
+    let mut b = local_ui_browser();
+    let login = b.get("/ui/login").await;
+    assert_eq!(login.status, 200);
+    assert!(login.body.contains(LOCAL_WARNING));
+    assert!(login.body.contains("href=\"/ui/login/local\""));
+    assert!(login.body.contains("Sign in with a local account"));
 }

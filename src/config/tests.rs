@@ -2016,3 +2016,66 @@ fn switching_the_mfa_requirement_off_is_allowed_with_the_kv_backend() {
         .unwrap()
         .is_empty());
 }
+
+// ── ui.local_accounts and ui.local_accounts_file ───────────────────────────
+
+#[test]
+fn local_accounts_are_off_by_default_and_come_from_the_file_and_the_environment() {
+    let ui = UiConfig::default();
+    assert!(!ui.local_accounts);
+    assert!(ui.local_accounts_file.is_none());
+    let from_file = from_toml(
+        r#"
+        unlock_mode = "manual"
+        [ui]
+        local_accounts = true
+        local_accounts_file = "/data/accounts.json"
+        "#,
+    )
+    .unwrap();
+    assert!(from_file.ui.local_accounts);
+    assert_eq!(
+        from_file.ui.local_accounts_file,
+        Some(PathBuf::from("/data/accounts.json"))
+    );
+    let from_env = from_env(&[
+        ("FERROWARDEN_UNLOCK_MODE", "manual"),
+        ("FERROWARDEN_UI__LOCAL_ACCOUNTS", "true"),
+        ("FERROWARDEN_UI__LOCAL_ACCOUNTS_FILE", "/data/other.json"),
+    ])
+    .unwrap();
+    assert!(from_env.ui.local_accounts);
+    assert_eq!(
+        from_env.ui.local_accounts_file,
+        Some(PathBuf::from("/data/other.json"))
+    );
+}
+
+#[test]
+fn the_local_accounts_store_may_not_be_the_key_file_or_the_approver_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("agent_keys.json");
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(keys.clone());
+    // The default is its own file next to the approvers'.
+    assert!(c.validate().is_ok());
+    c.ui.local_accounts_file = Some(keys.clone());
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("ui.local_accounts_file") && err.contains("keys_file"),
+        "{err}"
+    );
+    // A path that only resolves to it.
+    c.ui.local_accounts_file = Some(dir.path().join("sub").join("..").join("agent_keys.json"));
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(&keys, "[]").unwrap();
+    assert!(c.validate().is_err());
+    // The approver store.
+    let approvers = dir.path().join("approvers.json");
+    c.approvers_file = Some(approvers.clone());
+    c.ui.local_accounts_file = Some(approvers);
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("approver store"), "{err}");
+    c.ui.local_accounts_file = Some(dir.path().join("accounts.json"));
+    assert!(c.validate().is_ok());
+}

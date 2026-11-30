@@ -450,6 +450,14 @@ pub struct UiConfig {
     /// login-MFA step is refused (`second_factor_missing`) and its token
     /// revoked. Default `true`; `false` is logged at startup.
     pub kv_require_mfa: bool,
+    /// Local accounts: sign in to the admin UI with a name, a password
+    /// (Argon2id) and an authenticator code, kept in a file of Ferrowarden's
+    /// own, with either backend. Off by default; less secure than signing in
+    /// through the vault. `FERROWARDEN_UI__LOCAL_ACCOUNTS`.
+    pub local_accounts: bool,
+    /// The file of the local accounts. Default: `ui_accounts.json` in the
+    /// directory of the approver store. `FERROWARDEN_UI__LOCAL_ACCOUNTS_FILE`.
+    pub local_accounts_file: Option<PathBuf>,
 }
 
 /// The userpass mount the admin UI signs in through unless `ui.kv_login_mount`
@@ -468,6 +476,8 @@ impl Default for UiConfig {
             public_url: String::new(),
             kv_login_mount: DEFAULT_KV_LOGIN_MOUNT.to_string(),
             kv_require_mfa: true,
+            local_accounts: false,
+            local_accounts_file: None,
         }
     }
 }
@@ -1668,6 +1678,38 @@ impl Config {
             if crate::approvers::same_file(keys, &approvers) {
                 return Err(FerroError::Config(
                     "approvers_file resolves to the same file as keys_file: set approvers_file to a different path"
+                        .to_string(),
+                ));
+            }
+        }
+
+        // The local accounts hold password hashes and TOTP secrets: never the
+        // file of the agent keys or of the approvers.
+        if let Some(accounts) = crate::ui::local_accounts::store_path(
+            self.ui.local_accounts_file.as_deref(),
+            self.approvers_file.as_deref(),
+            self.keys_file.as_deref(),
+        ) {
+            let approvers = crate::approvers::store_path(
+                self.approvers_file.as_deref(),
+                self.keys_file.as_deref(),
+            );
+            if self
+                .keys_file
+                .as_deref()
+                .is_some_and(|keys| crate::approvers::same_file(keys, &accounts))
+            {
+                return Err(FerroError::Config(
+                    "ui.local_accounts_file resolves to the same file as keys_file: set ui.local_accounts_file to a different path"
+                        .to_string(),
+                ));
+            }
+            if approvers
+                .as_deref()
+                .is_some_and(|a| crate::approvers::same_file(a, &accounts))
+            {
+                return Err(FerroError::Config(
+                    "ui.local_accounts_file resolves to the same file as the approver store: set ui.local_accounts_file to a different path"
                         .to_string(),
                 ));
             }

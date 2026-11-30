@@ -62,8 +62,10 @@ The two `ui.vaultwarden_*` names still work as deprecated aliases (a warning is 
 | `ui.session_max_hours` | `FERROWARDEN_UI__SESSION_MAX_HOURS` | `8` |
 | `ui.kv_login_mount` (KV backend only) | `FERROWARDEN_UI__KV_LOGIN_MOUNT` | `userpass` |
 | `ui.kv_require_mfa` (KV backend only) | `FERROWARDEN_UI__KV_REQUIRE_MFA` | `true` |
+| `ui.local_accounts` | `FERROWARDEN_UI__LOCAL_ACCOUNTS` | `false` (see [Local accounts](#local-accounts)) |
+| `ui.local_accounts_file` | `FERROWARDEN_UI__LOCAL_ACCOUNTS_FILE` | `ui_accounts.json` next to the approver store |
 
-The last two apply only with `vault.backend = "kv"` and are checked at startup: `kv_login_mount` is the path of the userpass auth method (the same path rules as `vault.kv.mount`), and setting either to something other than its default with the native backend is a startup error. See [Signing in through the KV store](#signing-in-through-the-kv-store).
+The last two apply only with `vault.backend = "kv"` and are checked at startup: `kv_login_mount` is the path of the userpass auth method (the same path rules as `vault.kv.mount`), and setting either to something other than its default with the native backend is a startup error. See [Signing in through the KV store](#signing-in-through-the-kv-store). `ui.local_accounts` and `ui.local_accounts_file` work with either backend; read [Local accounts](#local-accounts) before switching them on.
 
 Then publish the port. In `docker-compose.yml` the mapping is commented out; for a reverse proxy on the same host, bind it to loopback:
 
@@ -226,6 +228,57 @@ echo '{"mfa_method_ids": ["<method id>"], "identity_entity_ids": ["<entity id>"]
 Every `ui_login` event has `details.method`: `kv_userpass` here (`vaultwarden` for the master password). On a success and on a `not_authorized` refusal (the password was right) it also has `details.account`, the username. **Never on another failure**: the username is not shown in a failure that may have been a password typed into the wrong box. The reasons the KV sign-in adds are `second_factor_missing` and `not_authorized` (see [events.md](events.md)). The session shows the username in the navigation and records it as the approver of a decision made in the UI (`approval_granted` `details.approver`, `approver_enrol` `details.by`), where the Vaultwarden sign-in shows the vault account's email.
 
 A stale sign-in (the [ten-minute window](#recent-sign-in-for-sensitive-actions)) sends the browser back to the form of the method that signed it in, and brings it back to the page it wanted.
+
+---
+
+## Local accounts
+
+> **Local accounts are less secure than signing in through the vault, and are not the recommended setup.** They exist for deployments that have no other way to sign in. They are **off by default**, and every page they touch says so.
+
+With `ui.local_accounts = true` (either backend) the UI also accepts a **local account**: a name, a password and the code of an authenticator app, kept in a file of Ferrowarden's own. Why it is weaker than the vault sign-in:
+
+- The vault (Vaultwarden, OpenBao, HashiCorp Vault) has its own lockouts, audit trail and policy for its accounts, and a person's access there ends when the account does. A local account is a second list of people, in a file on the data volume, that you have to keep.
+- The file holds a password hash **and the TOTP secret**, which the server needs in a usable form: it is **not encrypted at rest**. Whoever can read the volume can try passwords offline and, with the secret, make codes. (The approvers' secrets have the same property: [read-write-credentials.md](read-write-credentials.md).)
+
+What it does to keep the risk down:
+
+- The password is stored as an **Argon2id** hash (m = 64 MiB, t = 3, p = 1, a random salt), checked on a blocking thread under the sign-in gate (one verification at a time). A name that does not exist costs the same hash, against a fixed dummy, so the time taken does not say which names exist.
+- The second factor is mandatory: a TOTP code (SHA-1, 6 digits, 30 seconds, the step before and after accepted, compared in constant time), and **a code works once**: the step of the last accepted code is kept in the file, also across a restart.
+- The [lockouts](#lockouts), the sign-in gate, the CSRF token, the same-origin proof and the `__Host-` cookies are the ones of the other sign-ins, shared. Every way of failing (unknown name, wrong password, wrong code, a replayed code, a name or a code of the wrong shape) gives the **same page** (`401`, "Invalid password or code.") and counts as **one** failure. The event says `invalid_credentials` for all of them, and never carries the name.
+- The file is JSON, mode 0600, written atomically under a file lock ([the approver store's code](read-write-credentials.md)). A file that is there and is not valid, or that holds a hash that is not Argon2id with exactly those parameters, stops the start. It may not be the key file or the approver store: that is a startup error.
+
+### Settings
+
+| Config key | Environment variable | Default |
+|---|---|---|
+| `ui.local_accounts` | `FERROWARDEN_UI__LOCAL_ACCOUNTS` | `false` |
+| `ui.local_accounts_file` | `FERROWARDEN_UI__LOCAL_ACCOUNTS_FILE` | `ui_accounts.json` in the directory of the approver store (itself next to `keys_file`) |
+
+With neither `keys_file` nor `local_accounts_file` there is no file: the store is in memory, and the command line below cannot reach it. Keep `keys_file` on a volume, as for the approvers.
+
+### The command line
+
+Accounts are made, listed and removed from inside the container, like [approvers](read-write-credentials.md#approvers-and-their-codes); there is no admin API and no page for it.
+
+```bash
+# The password is read from standard input (one line, at least 12 characters),
+# never from an argument, so it stays out of the process list and the shell history.
+printf '%s\n' "$PASSWORD" | docker compose exec -T ferrowarden /app/ferrowarden ui-account add alice
+docker compose exec ferrowarden /app/ferrowarden ui-account list
+docker compose exec ferrowarden /app/ferrowarden ui-account remove alice
+```
+
+`add` prints the `otpauth://` link on **stdout, once** (add it to an authenticator app: SHA-1, 6 digits, 30 seconds) and its instructions on stderr. The name follows the same rule as a KV username: 1 to 64 characters from `A-Za-z0-9._@-`. The store holds up to 32 accounts. The commands work whether or not `ui.local_accounts` is on; when it is off, they say so on stderr.
+
+### Signing in
+
+The usual sign-in page then shows the warning and a link, **Sign in with a local account**, to `GET /ui/login/local`: one form with the username, the password and the authenticator code. The route exists only when `ui.local_accounts` is on; otherwise it is a `404`. The POST runs in the usual order: same-origin proof, CSRF token, the strict form (`csrf`, `username`, `password`, `code`, `next`), the lockouts, empty or malformed fields (a `400` for an empty one, not counted), the sign-in gate, the Argon2id check, and then the code. A session of this kind shows the username in the navigation, records it as the approver of a decision made in the UI, and sends a stale sign-in (the [ten-minute window](#recent-sign-in-for-sensitive-actions)) back to `/ui/login/local`.
+
+### What it warns about
+
+- A **startup log warning**, and `ui_local_accounts: true` in the `startup` event (`false` when they are off, or the UI is).
+- A **banner** on every signed-in page and on both sign-in pages: "Local accounts are on. They are less secure than signing in through the vault and are not the recommended setup."
+- `ui_login` events with `details.method` `local`, and `details.account` on a success only.
 
 ---
 

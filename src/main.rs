@@ -107,6 +107,10 @@ fn startup_event_at(
             config.ui.enabled() && config.ui.insecure_http,
         )
         .detail(
+            "ui_local_accounts",
+            config.ui.enabled() && config.ui.local_accounts,
+        )
+        .detail(
             "managed_collection_set",
             config.vault.managed.setting().is_some(),
         )
@@ -186,6 +190,9 @@ enum Cli {
     /// inside the container (docs/read-write-credentials.md). The arguments
     /// after `approver`.
     Approver(Vec<String>),
+    /// `ui-account add NAME | list | remove NAME`: manage the local accounts
+    /// of the admin UI (docs/admin-ui.md). The arguments after `ui-account`.
+    UiAccount(Vec<String>),
     /// An argument that is not recognised.
     Unknown(String),
 }
@@ -207,6 +214,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
             Some(extra) => Cli::Unknown(extra),
         },
         Some("approver") => Cli::Approver(args.collect()),
+        Some("ui-account") => Cli::UiAccount(args.collect()),
         Some(other) => Cli::Unknown(other.to_string()),
     }
 }
@@ -214,7 +222,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
 const USAGE: &str = "\
 Ferrowarden \u{2014} proxy authenticated API calls for agents using named vault credentials.
 
-Usage: ferrowarden [healthcheck | internal-certs | approver ... | --help | --version]
+Usage: ferrowarden [healthcheck | internal-certs | approver ... | ui-account ... | --help | --version]
 
 Ferrowarden takes no other options. Configuration comes from ferrowarden.toml
 and FERROWARDEN_* environment variables; see docs/setup.md for the full list.
@@ -241,6 +249,17 @@ Commands:
                    approver list         Print the names and dates
                    approver remove NAME  Remove NAME
                  See docs/read-write-credentials.md.
+  ui-account     Manage the local accounts of the admin UI (off unless
+                 ui.local_accounts is set; less secure than signing in through
+                 the vault). Run it inside the container:
+                   ui-account add NAME     Add NAME with the password read from
+                                           standard input (one line, at least
+                                           12 characters, never an argument);
+                                           prints its otpauth:// URI, once,
+                                           on stdout
+                   ui-account list         Print the names and dates
+                   ui-account remove NAME  Remove NAME
+                 See docs/admin-ui.md.
 
 Options:
   -h, --help     Print this help and exit
@@ -262,6 +281,7 @@ async fn main() -> anyhow::Result<()> {
         Cli::Healthcheck => std::process::exit(healthcheck::run().await),
         Cli::InternalCerts => std::process::exit(pki::run_from_env()),
         Cli::Approver(args) => std::process::exit(approvers::run_cli(&args)),
+        Cli::UiAccount(args) => std::process::exit(ui::local_accounts::run_cli(&args)),
         Cli::Unknown(arg) => {
             eprintln!("ferrowarden: unrecognized argument {arg:?}\n\n{USAGE}");
             std::process::exit(2);
@@ -460,6 +480,20 @@ async fn main() -> anyhow::Result<()> {
         let addr: SocketAddr = config.ui.bind.trim().parse()?;
         let ui_state = ui::UiState::new(state.clone()).map_err(|e| anyhow::anyhow!(e))?;
         ui_for_metrics = Some(ui_state.clone());
+        if config.ui.local_accounts {
+            if ui_state
+                .local
+                .as_ref()
+                .is_some_and(|l| l.count().unwrap_or(0) == 0)
+            {
+                tracing::info!(
+                    "No local account exists yet: add one with `ferrowarden ui-account add NAME` (the password is read from standard input)"
+                );
+            }
+            tracing::warn!(
+                "ui.local_accounts = true: the admin UI accepts sign-in with a local account                  (a name, a password and an authenticator code kept in Ferrowarden's own file).                  This is less secure than signing in through the vault and is not the                  recommended setup"
+            );
+        }
         if config.ui.insecure_http {
             tracing::warn!(
                 "ui.insecure_http = true: the admin UI serves its sign-in form over plain HTTP. \

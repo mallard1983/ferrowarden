@@ -303,6 +303,8 @@ struct Opts {
     cards: bool,
     /// Notifier settings (started against whatever URLs they name).
     notify: Option<crate::config::NotifyConfig>,
+    /// `ui.local_accounts` (the store is in memory: no file).
+    local_accounts: bool,
 }
 
 impl Default for Opts {
@@ -315,6 +317,7 @@ impl Default for Opts {
             keys_file: false,
             cards: false,
             notify: None,
+            local_accounts: false,
         }
     }
 }
@@ -375,6 +378,7 @@ async fn harness(opts: Opts) -> Harness {
             bind: "127.0.0.1:3001".to_string(),
             vaultwarden_url: base,
             insecure_http: opts.insecure_http,
+            local_accounts: opts.local_accounts,
             ..UiConfig::default()
         },
         notify: opts.notify.clone().unwrap_or_default(),
@@ -2143,4 +2147,5 @@ mod admin;
 mod approvals;
 mod brand;
 mod kv;
+mod local;
 mod notify;

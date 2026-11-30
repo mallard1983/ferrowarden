@@ -245,7 +245,7 @@ fn lock_of(c: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
 }
 
 /// RFC 4648 base32 without padding.
-fn base32_encode(bytes: &[u8]) -> String {
+pub(crate) fn base32_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
     let (mut bits, mut have) = (0u32, 0u32);
@@ -281,7 +281,7 @@ fn candidate_steps(now: u64) -> [u64; 3] {
 /// computed and compared in constant time, none skipped; when more than one
 /// matches (one chance in a million), the latest wins, which can only make the
 /// code harder to use again.
-fn matching_step(secret: &str, code: &str, now: u64) -> Option<u64> {
+pub(crate) fn matching_step(secret: &str, code: &str, now: u64) -> Option<u64> {
     let mut found: Option<u64> = None;
     for step in candidate_steps(now) {
         let expected = totp::code(secret, step * STEP_SECS);

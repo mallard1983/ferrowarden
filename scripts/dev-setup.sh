@@ -26,6 +26,11 @@
 #      secrets-test/ (an approval needs an approver's one-time code,
 #      docs/read-write-credentials.md; the tests read the files, nothing prints
 #      them)
+#   7c. Adds one local account of the admin UI (ui.local_accounts, on this
+#      instance only) to ferrowarden-hidden, through `ferrowarden ui-account
+#      add` inside the container, with a generated password piped on stdin;
+#      the name, password and otpauth:// URI go to
+#      secrets-test/test_hidden_ui_accounts (mode 600, never printed)
 #   8. Writes .env.test with ready-to-use environment variable exports
 #
 # Usage:
@@ -69,7 +74,7 @@
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
 #   rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key
-#   rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers
+#   rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers secrets-test/test_hidden_ui_accounts
 #   rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key secrets-test/test_kv_approvers secrets-test/test_kv_ui_users secrets-test/kv_ui_mfa_method
 #   ./scripts/dev-setup.sh
 # (A server that is reset has new keys, so the KV stack's files go with the
@@ -178,6 +183,51 @@ enrol_approvers() {
     mv -f "$file.tmp" "$file"
     chmod 600 "$file"
     echo "  Enrolled $count test approvers on $service (URIs in $(basename "$file"), not printed)"
+}
+
+# Add one local account of the admin UI to a running instance that has
+# ui.local_accounts on, through the CLI inside its container: the password is
+# generated here and piped on stdin (never an argument), `ui-account add` prints
+# the otpauth:// URI once on stdout. The file $2 gets one line, mode 600:
+# `name password otpauth-uri`. All of it is secret: held in variables and in
+# that file, never printed. A file whose account the container still has is kept.
+enrol_ui_account() {
+    local service="$1" file="$2" name="test-ui-admin" pw uri listed
+    local cli="/app/ferrowarden"
+    listed="$(MSYS_NO_PATHCONV=1 $COMPOSE exec -T "$service" $cli ui-account list 2>/dev/null | cut -f1 | tr -d '\r' | grep -cx "$name" || true)"
+    if [ -s "$file" ] && grep -q "^$name .* otpauth://" "$file" && [ "$listed" = "1" ]; then
+        echo "  Skipping: $(basename "$file") already holds the account"
+        return
+    fi
+    rm -f "$file"
+    if command -v openssl > /dev/null 2>&1; then
+        pw="$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 32)"
+    else
+        pw="$(python3 -c "
+import secrets, string
+chars = string.ascii_letters + string.digits
+print(''.join(secrets.choice(chars) for _ in range(32)), end='')
+")"
+    fi
+    # An account of this name from an earlier setup has lost its password and
+    # URI with the file: replace it.
+    MSYS_NO_PATHCONV=1 $COMPOSE exec -T "$service" $cli ui-account remove "$name" > /dev/null 2>&1 || true
+    if ! uri="$(printf '%s\n' "$pw" | MSYS_NO_PATHCONV=1 $COMPOSE exec -T "$service" $cli ui-account add "$name" 2> "$file.err")"; then
+        echo "  ERROR: could not add the local account on $service:" >&2
+        cat "$file.err" >&2
+        rm -f "$file.err"
+        exit 1
+    fi
+    rm -f "$file.err"
+    uri="$(printf '%s' "$uri" | tr -d '\r')"
+    case "$uri" in
+        otpauth://totp/*) ;;
+        *) echo "  ERROR: the ui-account CLI of $service printed no otpauth:// URI" >&2; exit 1 ;;
+    esac
+    ( umask 077; printf '%s %s %s\n' "$name" "$pw" "$uri" > "$file.tmp" )
+    chmod 600 "$file.tmp"
+    mv -f "$file.tmp" "$file"
+    echo "  Added the local account $name on $service (name, password and URI in $(basename "$file"), not printed)"
 }
 
 # Wait until an instance answers /v1/admin/status, for at most 90 s of wall
@@ -684,6 +734,14 @@ enrol_approvers ferrowarden "$SECRETS_DIR/test_approvers"
 enrol_approvers ferrowarden-cards "$SECRETS_DIR/test_cards_approvers"
 enrol_approvers ferrowarden-hidden "$SECRETS_DIR/test_hidden_approvers"
 
+# ── Add the local account of the admin UI ─────────────────────────────────────
+# ferrowarden-hidden runs with ui.local_accounts on (docs/admin-ui.md); the
+# test_local_ui_* tests sign in with this account.
+
+echo ""
+echo "[7c/7] Adding the local UI account on ferrowarden-hidden..."
+enrol_ui_account ferrowarden-hidden "$SECRETS_DIR/test_hidden_ui_accounts"
+
 # ── Write .env.test ───────────────────────────────────────────────────────────
 
 # The KV stack's lines (scripts/dev-setup.sh with FERROWARDEN_TEST_KV), when
@@ -728,6 +786,10 @@ FERROWARDEN_TEST_CARD_CODE=$(cat "$SECRETS_DIR/test_card_code")
 FERROWARDEN_TEST_APPROVERS_FILE=secrets-test/test_approvers
 FERROWARDEN_TEST_CARDS_APPROVERS_FILE=secrets-test/test_cards_approvers
 FERROWARDEN_TEST_HIDDEN_APPROVERS_FILE=secrets-test/test_hidden_approvers
+# The local account of the admin UI on the third instance: one line of the
+# name, the password and the otpauth:// URI, space separated (secrets: never
+# printed).
+FERROWARDEN_TEST_HIDDEN_UI_ACCOUNTS_FILE=secrets-test/test_hidden_ui_accounts
 EOF
 if [ -n "$kv_lines" ]; then
     printf '%s\n' "$kv_lines" >> .env.test
@@ -750,5 +812,5 @@ echo ""
 echo "To reset everything (down -v deletes the test stack's volumes):"
 echo "  docker compose -f docker-compose.test.yml down -v"
 echo "  rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key"
-echo "  rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers"
+echo "  rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers secrets-test/test_hidden_ui_accounts"
 echo "  ./scripts/dev-setup.sh"

@@ -25,6 +25,7 @@ mod drafts;
 mod handlers;
 pub mod kv_login;
 mod link_pages;
+pub mod local_accounts;
 pub mod lockout;
 mod pages;
 pub mod session;
@@ -90,6 +91,8 @@ pub struct UiState {
     pub(crate) vw: VwClient,
     /// The sign-in through the KV store: `Some` with `vault.backend = "kv"`.
     pub(crate) kv: Option<KvLogin>,
+    /// The local accounts (`ui.local_accounts`): `Some` when they are on.
+    pub(crate) local: Option<Arc<local_accounts::LocalAccounts>>,
     pub(crate) sessions: Mutex<SessionStore>,
     pub(crate) pending: Mutex<PendingSlot>,
     pub(crate) lockouts: Mutex<Lockouts>,
@@ -142,6 +145,22 @@ impl UiState {
         let kv = (app.config.vault.backend == crate::config::VaultBackend::Kv)
             .then(|| KvLogin::new(&app.config.vault.kv, ui))
             .transpose()?;
+        let local = ui
+            .local_accounts
+            .then(|| {
+                let store = local_accounts::LocalAccounts::new(local_accounts::store_path(
+                    ui.local_accounts_file.as_deref(),
+                    app.config.approvers_file.as_deref(),
+                    app.config.keys_file.as_deref(),
+                ));
+                // A file that is there and is not a valid store stops the
+                // start, as the approver store does.
+                store
+                    .check()
+                    .map_err(|e| format!("local accounts store: {e}"))?;
+                Ok::<_, String>(Arc::new(store))
+            })
+            .transpose()?;
         let trusted = Arc::new(
             split_list(&app.config.trusted_proxies)
                 .iter()
@@ -179,6 +198,7 @@ impl UiState {
             derive_hook: Mutex::new(None),
             vw,
             kv,
+            local,
             app,
         }))
     }
@@ -303,7 +323,7 @@ async fn gate(State(ui): State<Arc<UiState>>, mut request: Request, next: Next) 
 /// (request id and client IP, as on the API router) outermost.
 pub fn router(ui: Arc<UiState>) -> Router {
     let trusted = TrustedProxies(ui.trusted.clone());
-    Router::new()
+    let router = Router::new()
         .route("/", get(handlers::root))
         .route("/ui", get(handlers::root))
         .route("/ui/", get(handlers::index))
@@ -315,7 +335,18 @@ pub fn router(ui: Arc<UiState>) -> Router {
             "/ui/login/2fa",
             get(handlers::twofa_get).post(handlers::twofa_post),
         )
-        .route("/ui/logout", post(handlers::logout_post))
+        .route("/ui/logout", post(handlers::logout_post));
+    // The local-account sign-in exists only when the accounts are on; without
+    // them the path is a plain 404 (see `handlers::fallback`).
+    let router = if ui.local.is_some() {
+        router.route(
+            "/ui/login/local",
+            get(handlers::local_login_get).post(handlers::local_login_post),
+        )
+    } else {
+        router
+    };
+    router
         .route("/ui/keys", get(admin_pages::keys_list))
         .route(
             "/ui/keys/new",

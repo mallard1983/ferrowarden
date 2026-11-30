@@ -10,6 +10,7 @@
 {% else %}
 <p class="muted">Use the master password of the vault account Ferrowarden serves. Vaultwarden checks it; Ferrowarden does not store it.</p>
 {% endif %}
+{% if local_accounts %}<p class="alert warn" role="note">{% include "ui/_local_warning.html" %} <a href="/ui/login/local">Sign in with a local account</a></p>{% endif %}
 {% if let Some(message) = error %}<p class="alert error" role="alert">{{ message }}</p>{% endif %}
 {% if let Some(message) = notice %}<p class="alert" role="status">{{ message }}</p>{% endif %}
 <form method="post" action="/ui/login">

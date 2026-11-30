@@ -128,6 +128,7 @@ pub(super) fn nav<'a>(
         pending_approvals: ui.pending_approvals(),
         account_email: email,
         csrf: &view.csrf,
+        local_accounts: ui.local.is_some(),
     })
 }
 

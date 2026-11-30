@@ -25,10 +25,11 @@ use crate::events::{Action, Outcome, Reason, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::ui::crypto::{self, Kdf};
 use crate::ui::kv_login::{self, KvError, Login};
+use crate::ui::local_accounts;
 use crate::ui::lockout::LockedBy;
 use crate::ui::pages::{
-    InsecurePage, LoginPage, ManagedView, MessagePage, Nav, NotifySenderRow, NotifyTestView,
-    NotifyView, ProviderOption, RotationView, StatusPage, SudoInfo, TwoFactorPage,
+    InsecurePage, LocalLoginPage, LoginPage, ManagedView, MessagePage, Nav, NotifySenderRow,
+    NotifyTestView, NotifyView, ProviderOption, RotationView, StatusPage, SudoInfo, TwoFactorPage,
 };
 use crate::ui::session::{
     random_token, secrets_equal, Lookup, Method, PendingCheck, PendingLogin, SessionView,
@@ -365,6 +366,51 @@ impl UiState {
         }
     }
 
+    /// The sign-in form of the local accounts: a name, a password and a code.
+    fn local_login_page(
+        &self,
+        headers: &HeaderMap,
+        status: StatusCode,
+        error: Option<&str>,
+        notice: Option<&str>,
+        next: Option<&str>,
+    ) -> Reply {
+        let Some(token) = Self::login_token(headers) else {
+            return self.internal_error();
+        };
+        page(
+            status,
+            LocalLoginPage {
+                css_path: &self.css_path,
+                csrf: &token,
+                error,
+                notice,
+                next,
+            }
+            .render(),
+        )
+        .cookie(set_cookie(LOGIN_COOKIE, &token, Some(LOGIN_COOKIE_MAX_AGE)))
+    }
+
+    /// The form of the sign-in the browser is on: the local one, or the
+    /// backend's.
+    async fn form_page(
+        &self,
+        local: bool,
+        headers: &HeaderMap,
+        status: StatusCode,
+        error: Option<&str>,
+        notice: Option<&str>,
+        next: Option<&str>,
+    ) -> Reply {
+        if local {
+            self.local_login_page(headers, status, error, notice, next)
+        } else {
+            self.sign_in_page(headers, status, error, notice, next)
+                .await
+        }
+    }
+
     /// What the store is called on the page: the server's own name, learned
     /// from it (unauthenticated) when it was not known yet.
     async fn kv_store_name(&self) -> &'static str {
@@ -407,6 +453,7 @@ impl UiState {
                 notice,
                 next,
                 kv_store,
+                local_accounts: self.local.is_some(),
             }
             .render(),
         )
@@ -575,6 +622,7 @@ impl UiState {
                     pending_approvals: self.pending_approvals(),
                     account_email: &email,
                     csrf: &view.csrf,
+                    local_accounts: self.local.is_some(),
                 }),
                 heading,
                 message,
@@ -708,6 +756,16 @@ pub async fn fallback(
     headers: HeaderMap,
 ) -> Reply {
     let path = uri.path();
+    // The local sign-in is routed only when the accounts are on: without
+    // them it is a 404 for everyone, signed in or not.
+    if path == "/ui/login/local" {
+        return ui.message(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            "There is nothing here.",
+            None,
+        );
+    }
     if path == "/ui" || path.starts_with("/ui/") {
         return match ui.require_session(&headers, &ctx) {
             Ok(view) => {
@@ -794,6 +852,7 @@ pub(super) async fn status_page(
         pending_approvals: ui.pending_approvals(),
         account_email: &email,
         csrf: &view.csrf,
+        local_accounts: ui.local.is_some(),
     };
     let vault_locked = ui.app.is_locked().await;
     let credential_count = ui.app.credentials.read().await.len();
@@ -927,6 +986,17 @@ pub async fn login_get(
     headers: HeaderMap,
     uri: Uri,
 ) -> Reply {
+    login_get_for(&ui, &ctx, &headers, &uri, false).await
+}
+
+/// GET of a sign-in page: the backend's (`local` false) or the local one.
+async fn login_get_for(
+    ui: &UiState,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    uri: &Uri,
+    local: bool,
+) -> Reply {
     // `?m=` picks a fixed message; `?next=` is where to go after signing in.
     // Anything else, or a bad `next`, is ignored.
     let (code, next) = match uri
@@ -936,7 +1006,7 @@ pub async fn login_get(
         Some(mut f) => (f.take("m"), f.take("next").and_then(|n| safe_next(&n))),
         None => (None, None),
     };
-    match ui.authenticate(&headers, &ctx) {
+    match ui.authenticate(headers, ctx) {
         Auth::Session(view) => {
             // A current sign-in needs no form. A stale one does when the
             // browser came for a specific page that needs a recent sign-in.
@@ -948,8 +1018,9 @@ pub async fn login_get(
         }
         Auth::Expired => {
             return ui
-                .sign_in_page(
-                    &headers,
+                .form_page(
+                    local,
+                    headers,
                     StatusCode::OK,
                     None,
                     login_notice("session"),
@@ -961,8 +1032,15 @@ pub async fn login_get(
         Auth::None => {}
     }
     let notice = code.and_then(|m| login_notice(&m));
-    ui.sign_in_page(&headers, StatusCode::OK, None, notice, next.as_deref())
-        .await
+    ui.form_page(
+        local,
+        headers,
+        StatusCode::OK,
+        None,
+        notice,
+        next.as_deref(),
+    )
+    .await
 }
 
 pub async fn login_post(
@@ -1889,6 +1967,205 @@ async fn kv_verify_code(
 }
 
 // ── Sign-out ──────────────────────────────────────────────────────────────────
+
+// ── Sign-in: local account ───────────────────────────────────────────────────
+
+pub async fn local_login_get(
+    State(ui): State<Arc<UiState>>,
+    ctx: RequestContext,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Reply {
+    login_get_for(&ui, &ctx, &headers, &uri, true).await
+}
+
+/// A sign-in that was not accepted, whatever the reason (an unknown name, a
+/// wrong password, a wrong or a replayed code, a name or a code of the wrong
+/// shape): one lockout failure, one event without the name, one page. Nothing
+/// in the answer tells which of them it was.
+fn local_invalid_credentials(
+    ui: &UiState,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    next: Option<&str>,
+) -> Reply {
+    lock(&ui.lockouts).record_failure(ctx.client_ip, ui.now());
+    ui.login_event_as(
+        ctx,
+        Method::Local,
+        None,
+        Outcome::Failure,
+        Some(Reason::InvalidCredentials),
+        None,
+        StatusCode::UNAUTHORIZED,
+    );
+    ui.local_login_page(
+        headers,
+        StatusCode::UNAUTHORIZED,
+        Some(MSG_INVALID),
+        None,
+        next,
+    )
+}
+
+/// The authenticator code as typed: apps show `123 456`, so spaces go.
+fn normalise_local_code(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+pub async fn local_login_post(
+    State(ui): State<Arc<UiState>>,
+    ctx: RequestContext,
+    Extension(transport): Extension<Transport>,
+    request: Request,
+) -> Reply {
+    let Some(store) = ui.local.clone() else {
+        return ui.internal_error();
+    };
+    let (parts, body) = request.into_parts();
+    let headers = &parts.headers;
+
+    if !origin_ok(headers, &transport) {
+        return ui.forbidden(&ctx, "/ui/login/local", "origin_check_failed");
+    }
+    let mut form = match ui
+        .read_form(
+            headers,
+            body,
+            &["csrf", "username", "password", "code", "next"],
+        )
+        .await
+    {
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    let csrf = form.take("csrf");
+    if !login_csrf_ok(headers, csrf.as_ref()) {
+        return ui.forbidden(&ctx, "/ui/login/local", "csrf_check_failed");
+    }
+    let (Some(username), Some(password), Some(code)) = (
+        form.take("username"),
+        form.take("password"),
+        form.take("code"),
+    ) else {
+        return ui.back_to_login(StatusCode::BAD_REQUEST, "Bad request", MSG_BAD_REQUEST);
+    };
+    // Validated again: the hidden field is as tamperable as a query string.
+    let next = form.take("next").and_then(|n| safe_next(&n));
+    drop(form);
+
+    // Lockouts come first: no hash, no file access.
+    let ip = ctx.client_ip;
+    let locked = lock(&ui.lockouts).check_password(ip, ui.now());
+    if let Err(by) = locked {
+        ui.locked_event_as(&ctx, Method::Local, by, None);
+        return ui.message(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts",
+            MSG_LOCKED,
+            None,
+        );
+    }
+
+    if username.is_empty() || password.is_empty() || code.trim().is_empty() {
+        return ui.local_login_page(
+            headers,
+            StatusCode::BAD_REQUEST,
+            Some("Enter the username, the password and the code."),
+            None,
+            next.as_deref(),
+        );
+    }
+    // Refused here, as a wrong password: nothing is hashed, and the event does
+    // not say what was typed (it may be a password).
+    let code = Zeroizing::new(normalise_local_code(&code));
+    if !kv_login::valid_username(&username)
+        || !crate::approvers::valid_code_shape(&code)
+        || password.len() > local_accounts::MAX_PASSWORD_BYTES
+    {
+        return local_invalid_credentials(&ui, &ctx, headers, next.as_deref());
+    }
+
+    // One verification at a time, as for the master password (see
+    // `UiState::login_gate`): a burst is refused before any work and is not
+    // counted as a failure.
+    let Ok(verifying) = ui.login_gate.clone().try_acquire_owned() else {
+        ui.login_event_as(
+            &ctx,
+            Method::Local,
+            None,
+            Outcome::Failure,
+            Some(Reason::LoginLockedOut),
+            None,
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+        return ui.message(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Sign-in busy",
+            MSG_BUSY,
+            None,
+        );
+    };
+
+    // Argon2id is CPU- and memory-heavy: off the async workers. The closure
+    // owns the password and wipes it when it returns, and it owns the gate
+    // permit. A blocking task cannot be stopped, so if this request is dropped
+    // (the client went away) the hash runs on, and the permit must stay with
+    // it: it is released when the closure's result is dropped, i.e. when the
+    // hash is over, not when this future is. On the normal path the permit
+    // comes back with the answer, so the gate still covers the code check
+    // below. An unknown name costs the same hash (against a fixed dummy), so
+    // the time taken does not say which names exist.
+    let name = username.to_string();
+    let store_for_hash = store.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        (store_for_hash.check_password(&name, &password), verifying)
+    })
+    .await;
+    let (password_ok, _verifying) = match checked {
+        Ok((Ok(ok), permit)) => (ok, permit),
+        _ => return local_store_failure(&ui, &ctx),
+    };
+    if !password_ok {
+        return local_invalid_credentials(&ui, &ctx, headers, next.as_deref());
+    }
+
+    // The code, with replay protection: the step is written to the store
+    // before the code is accepted.
+    let name = username.to_string();
+    let now = crate::approvers::unix_now();
+    let verdict = local_accounts::blocking(&store, move |s| s.verify_code(&name, &code, now)).await;
+    match verdict {
+        Some(Ok(())) => ui.start_session_as(
+            &ctx,
+            headers,
+            Method::Local,
+            Some(&username),
+            None,
+            next.as_deref(),
+            true,
+        ),
+        Some(Err(local_accounts::CodeError::Invalid | local_accounts::CodeError::Replay)) => {
+            local_invalid_credentials(&ui, &ctx, headers, next.as_deref())
+        }
+        Some(Err(local_accounts::CodeError::Unavailable)) | None => local_store_failure(&ui, &ctx),
+    }
+}
+
+/// The store of the local accounts could not be read or written: nothing was
+/// accepted, and it is not a wrong password (no lockout failure).
+fn local_store_failure(ui: &UiState, ctx: &RequestContext) -> Reply {
+    ui.login_event_as(
+        ctx,
+        Method::Local,
+        None,
+        Outcome::Failure,
+        Some(Reason::InternalError),
+        None,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    );
+    ui.internal_error()
+}
 
 pub async fn logout_post(
     State(ui): State<Arc<UiState>>,
