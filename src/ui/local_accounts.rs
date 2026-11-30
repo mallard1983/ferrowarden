@@ -12,7 +12,7 @@
 //! * **The password** is stored as an Argon2id PHC string (m = 64 MiB, t = 3,
 //!   p = 1, a random salt). It is checked on a blocking thread, holding the
 //!   login gate, with the same work for a name that does not exist (against a
-//!   fixed dummy hash), so the time taken does not say which names exist.
+//!   dummy hash of a random password), so the time taken does not say which names exist.
 //! * **The second factor** is a TOTP secret (RFC 6238: SHA-1, 6 digits, 30
 //!   seconds, 160 random bits), checked with the code the approvers use
 //!   ([`crate::approvers`]): the step of the last accepted code is kept and a
@@ -35,7 +35,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 use crate::approvers::{base32_encode, matching_step, same_file, valid_code_shape};
@@ -60,9 +60,36 @@ pub const ISSUER: &str = "Ferrowarden-UI";
 /// The file name used next to the approver store.
 pub const DEFAULT_FILE_NAME: &str = "ui_accounts.json";
 
-/// A hash of a throwaway password, with the parameters above. A name that is
-/// not in the store is checked against it, so that the work is the same.
-const DUMMY_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$hujW/yzh6kwsXO6r3S/t0Q$trRoxEca4YO5fKfykUqOdKW3Z22R3xBccqZZ6M+8D2s";
+/// A hash of a random throwaway password, with the parameters above, made
+/// once per process. A name that is not in the store is checked against it,
+/// so that the work is the same. Nothing about it is written in the source.
+fn dummy_hash() -> &'static str {
+    static HASH: OnceLock<Zeroizing<String>> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let mut raw = Zeroizing::new([0u8; 24]);
+        if getrandom::fill(&mut *raw).is_err() {
+            return Zeroizing::new(String::new());
+        }
+        let password = Zeroizing::new(base32_encode(&*raw));
+        hash_password(&password).unwrap_or_default()
+    })
+    .as_str()
+}
+
+/// A random TOTP secret, made once per process, that a code for a name not in
+/// the store is checked against, so that the work is the same.
+fn dummy_secret() -> &'static str {
+    static SECRET: OnceLock<Zeroizing<String>> = OnceLock::new();
+    SECRET
+        .get_or_init(|| {
+            let mut raw = Zeroizing::new([0u8; SECRET_BYTES]);
+            if getrandom::fill(&mut *raw).is_err() {
+                return Zeroizing::new(String::new());
+            }
+            Zeroizing::new(base32_encode(&*raw))
+        })
+        .as_str()
+}
 
 /// The store's file: the setting if there is one, else `ui_accounts.json` in
 /// the directory of the approver store (which is itself next to the key
@@ -390,7 +417,7 @@ impl LocalAccounts {
         let matched = match &found {
             Some(hash) => password_matches(password, hash),
             None => {
-                let _ = password_matches(password, DUMMY_HASH);
+                let _ = password_matches(password, dummy_hash());
                 false
             }
         };
@@ -402,11 +429,10 @@ impl LocalAccounts {
     /// in constant time; a code at or before the last accepted step is
     /// refused; accepted only after the step is written to the store).
     pub fn verify_code(&self, name: &str, code: &str, now: u64) -> Result<(), CodeError> {
-        const DUMMY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let shaped = valid_code_shape(code);
         self.with_list(|list| {
             let found = list.iter_mut().find(|a| a.name == name);
-            let secret = found.as_ref().map_or(DUMMY, |a| a.secret.as_str());
+            let secret = found.as_ref().map_or(dummy_secret(), |a| a.secret.as_str());
             let step = matching_step(secret, code, now);
             let (Some(account), Some(step), true) = (found, step, shaped) else {
                 return Err(Err(CodeError::Invalid));

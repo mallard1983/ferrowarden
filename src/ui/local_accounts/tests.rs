@@ -287,8 +287,8 @@ fn nothing_secret_shows_in_debug_output() {
 
 #[test]
 fn the_dummy_hash_is_a_valid_hash_with_our_parameters() {
-    assert!(hash_is_ours(DUMMY_HASH));
-    assert!(!password_matches(&random_password(), DUMMY_HASH));
+    assert!(hash_is_ours(dummy_hash()));
+    assert!(!password_matches(&random_password(), dummy_hash()));
 }
 
 // ── The command line ──────────────────────────────────────────────────────────
