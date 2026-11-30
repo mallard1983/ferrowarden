@@ -220,8 +220,9 @@ impl TargetPolicy {
             }
         }
         // The vault endpoint agents may never reach: Vaultwarden itself, which
-        // holds the whole encrypted vault.
-        let vault = Url::parse(&cfg.vault.url).ok();
+        // holds the whole encrypted vault, or the KV store (`vault.kv.address`),
+        // which holds the secrets and would take Ferrowarden's own token.
+        let vault = Url::parse(cfg.vault.protected_url()).ok();
         Self {
             allow_private: cfg.allow_private_targets,
             allowed_cidrs,

@@ -33,6 +33,7 @@ use config::{split_list, Config, UnlockMode};
 use events::{Action, EventLog, SecurityEvent};
 use state::AppState;
 use vault::refresh::{spawn_refresher, unlock_from_file};
+use vault::Vault;
 
 /// The one `startup` event: security-relevant settings, never secrets.
 /// `keys_without_policy` counts 0.1.0 key entries that run deny-all.
@@ -56,7 +57,7 @@ fn startup_event_at(
     keys_without_policy: usize,
     now: std::time::SystemTime,
 ) -> SecurityEvent {
-    let ca = pki::ca_file_status(&config.vault.ca_file, now);
+    let ca = pki::ca_file_status(config.vault.ca_file_in_use(), now);
     let mut event = SecurityEvent::new(Action::Startup)
         .detail("version", env!("CARGO_PKG_VERSION"))
         .detail("tls_enabled", config.tls_enabled)
@@ -68,9 +69,12 @@ fn startup_event_at(
         .detail("cards_enabled", config.vault.allow_cards)
         .detail(
             "unlock_mode",
-            match config.unlock_mode {
-                UnlockMode::File => "file",
-                UnlockMode::Manual => "manual",
+            match (config.vault.backend, &config.unlock_mode) {
+                // The KV backend has no master password: it signs in with
+                // the AppRole or token files.
+                (config::VaultBackend::Kv, _) => config.vault.kv.auth.as_str(),
+                (_, UnlockMode::File) => "file",
+                (_, UnlockMode::Manual) => "manual",
             },
         )
         .detail("keys_without_policy", keys_without_policy)
@@ -139,7 +143,26 @@ fn startup_event_at(
     {
         event = event.detail("vault_ca_not_after", not_after);
     }
+    if config.vault.backend == config::VaultBackend::Kv {
+        // What the operator configured about the KV store: never its address
+        // (it can name an internal host), never a token. `kv_flavour` is
+        // learned from the server, so `main` adds it ([`with_kv_flavour`]).
+        event = event
+            .detail("kv_mount", config.vault.kv.mount())
+            .detail("kv_auth", config.vault.kv.auth.as_str())
+            .detail("kv_namespace_set", config.vault.kv.namespace().is_some())
+            .detail("kv_flavour", "unknown");
+    }
     event
+}
+
+/// The `startup` event with the KV server's flavour (`openbao`, `vault` or
+/// `unknown`), which only the server can say.
+fn with_kv_flavour(event: SecurityEvent, flavour: Option<&str>) -> SecurityEvent {
+    match flavour {
+        Some(flavour) => event.detail("kv_flavour", flavour),
+        None => event,
+    }
 }
 
 /// What the command line asks for. Ferrowarden takes no options: configuration
@@ -276,9 +299,10 @@ async fn main() -> anyhow::Result<()> {
     // `metrics.bind` is set.
     let metrics = metrics::start(&config.metrics, config.vault.backend.as_str(), &events);
 
-    if config.vault.backend == config::VaultBackend::Native {
-        // The native backend keeps the vault's keys in this process: no core
-        // dumps, no ptrace by other unprivileged processes (Linux; best effort).
+    {
+        // Either backend keeps its secrets in this process (the native one the
+        // vault's keys, the KV one its token): no core dumps, no ptrace by
+        // other unprivileged processes (Linux; best effort).
         let failed = vault::native::hardening::apply();
         if failed.is_empty() {
             tracing::info!("Process hardened: core dumps disabled");
@@ -315,29 +339,39 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let ca_status = pki::ca_file_status(&config.vault.ca_file, std::time::SystemTime::now());
+    let ca_status =
+        pki::ca_file_status(config.vault.ca_file_in_use(), std::time::SystemTime::now());
     pki::record_startup_ca_status(ca_status.clone());
     if ca_status.is_some_and(|c| c.renewal_due) {
         tracing::warn!(
-            "the newest CA in vault.ca_file ends within a year and has not been renewed. If it is the generated CA, check that the internal-certs service runs; if it is your own, renew it and update the configured bundle (docs/tls.md)"
+            "the newest CA in vault.ca_file (vault.kv.ca_file with the KV backend) ends within a year and has not been renewed. If it is the generated CA, check that the internal-certs service runs; if it is your own, renew it and update the configured bundle (docs/tls.md)"
         );
     }
 
     // One startup event with the security-relevant settings (never secrets;
     // the API prefix is reported only as set / not set).
-    events.emit(startup_event(
-        &config,
-        state.agent_keys.read().await.len(),
-        keys_without_policy,
+    let kv_flavour = state.vault.server_flavour().await;
+    events.emit(with_kv_flavour(
+        startup_event(
+            &config,
+            state.agent_keys.read().await.len(),
+            keys_without_policy,
+        ),
+        kv_flavour,
     ));
 
     // File mode: read and use the password before accepting any requests.
     // unlock_from_file also syncs the vault and loads the credential cache.
     if config.unlock_mode == UnlockMode::File {
-        tracing::info!(
-            "File unlock mode: reading password from {:?}",
-            config.unlock_file
-        );
+        match state.vault.self_unlock_mode() {
+            Some(method) => tracing::info!(
+                "Signing in to the KV store ({method}) and checking the mount and the token's capabilities"
+            ),
+            None => tracing::info!(
+                "File unlock mode: reading password from {:?}",
+                config.unlock_file
+            ),
+        }
         if let Err(e) = unlock_from_file(&state, "file").await {
             // The failure event is already queued; get it out before exiting.
             events.flush().await;

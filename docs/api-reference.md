@@ -738,7 +738,13 @@ Current operational status.
 
 `cards_enabled` is `vault.allow_cards` (read at startup only): `false` by default, when cards are never offered and no card value is read.
 
-`vault_backend` is always `native` (`vault.backend`, [native-vault.md](native-vault.md)); the field stays so that dashboards and SIEM rules keep working.
+`vault_backend` is `native` (the default, `vault.backend`, [native-vault.md](native-vault.md)) or `kv` ([kv-backend.md](kv-backend.md)).
+
+With the KV backend the answer also has a `kv` object: `mount` (the KV version 2 mount), `auth` (`approle` or `token`), `flavour` (`openbao`, `vault` or `unknown`) and `token_ttl_secs` (seconds the token has left; `null` when the vault is locked or the token never expires). Never the token or the address:
+
+```json
+"kv": { "mount": "secret", "auth": "approle", "flavour": "openbao", "token_ttl_secs": 2874 }
+```
 
 ---
 

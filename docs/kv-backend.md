@@ -1,0 +1,286 @@
+# The KV backend: OpenBao and HashiCorp Vault
+
+Ferrowarden can read its credentials from the **KV version 2 secrets engine** of [OpenBao](https://openbao.org) or HashiCorp Vault, instead of from Vaultwarden. Agents, keys, policies, host binding, placeholders, approvals, sessions, scrubbing, events, metrics and notifications work as they do with Vaultwarden: only where a credential is stored changes.
+
+> **Status: read-only, part 1 of [#75](https://github.com/mallard1983/ferrowarden/issues/75).** This release reads secrets, binds them to hosts, asks for approval and tracks rotation reminders. It does **not** create or rotate credentials (part 3), and the admin UI cannot sign in with it yet (part 2). **The default stays Vaultwarden:** nothing changes unless you set `vault.backend = "kv"`.
+
+- [What it is, and what it is not](#what-it-is-and-what-it-is-not)
+- [Configuration](#configuration)
+- [The token's policy](#the-tokens-policy)
+- [How a secret becomes a credential](#how-a-secret-becomes-a-credential)
+- [Authentication and renewal](#authentication-and-renewal)
+- [Startup checks](#startup-checks)
+- [Sync and reading values](#sync-and-reading-values)
+- [Events and status](#events-and-status)
+- [The admin UI](#the-admin-ui)
+- [Security properties and limits](#security-properties-and-limits)
+- [Provenance and licence](#provenance-and-licence)
+
+## What it is, and what it is not
+
+- **In:** KV version 2 on OpenBao and on HashiCorp Vault, over the HTTP API. Reading, host binding, approvals and rotation reminders.
+- **Out for now:** other secrets engines (dynamic database credentials, PKI, Transit), KV version 1, and **card items** (KV has no card type, and card handling is tied to Vaultwarden). Creating and rotating through KV (`vault.kv.managed_prefix`) is part 3.
+- **No new dependency.** Ferrowarden uses its existing HTTP client. No OpenBao or Vault client library is used, and no code is copied from one.
+
+A KV secret is **bound to hosts by a setting in its `custom_metadata`** (`ferrowarden_uris`). A secret without it is never offered to an agent.
+
+## OpenBao and HashiCorp Vault
+
+Both servers speak the same API for everything Ferrowarden uses. Only one thing is told apart: the `startup` event and the admin status say `openbao`, `vault` or `unknown` (`kv_flavour`). HashiCorp Vault has been under the BSL since 2023. Ferrowarden only talks to it over HTTP, with no linked code and no SDK, so its licence does not affect Ferrowarden's. OpenBao (MPL-2.0) is the target the project tests and documents first.
+
+The version number cannot say which server it is: both projects are at 2.x. The flavour comes from what each answers without a token:
+
+- `GET sys/health`: HashiCorp Vault sends `enterprise`, `performance_standby` and `echo_duration_ms`; OpenBao sends none of them. Any of the three means `vault`.
+- `GET sys/seal-status`: OpenBao sends a `commit_date`, HashiCorp Vault a `build_date`. Without a Vault member in the health answer, a `commit_date` and no `build_date` means `openbao`.
+- Anything else is `unknown`, which changes nothing else.
+
+Checked against OpenBao 2.7.2 and HashiCorp Vault 2.2.1.
+
+## Configuration
+
+```toml
+[vault]
+backend = "kv"                      # "native" (Vaultwarden, the default) or "kv"
+
+[vault.kv]
+address   = "https://openbao.internal:8200"
+ca_file   = "/ca/openbao-ca.crt"    # the only trust anchor for this connection
+mount     = "secret"                # the KV version 2 mount
+prefix    = "agents/"               # only secrets under this path are visible
+namespace = ""                      # optional, sent as X-Vault-Namespace
+auth      = "approle"               # "approle" (recommended) or "token"
+role_id_file   = "/run/secrets/kv_role_id"
+secret_id_file = "/run/secrets/kv_secret_id"
+# token_file   = "/run/secrets/kv_token"     # auth = "token"
+# managed_prefix = "agents/managed/"         # parsed and checked; no effect before part 3
+# allow_extra_privilege = false
+```
+
+| Config key | Environment variable | Default |
+|---|---|---|
+| `vault.backend` | `FERROWARDEN_VAULT__BACKEND` | `native`. `kv` reads OpenBao or HashiCorp Vault |
+| `vault.kv.address` | `FERROWARDEN_VAULT__KV__ADDRESS` | *(required)* `https://` only. Plain `http://` is refused, loopback included |
+| `vault.kv.ca_file` | `FERROWARDEN_VAULT__KV__CA_FILE` | *(empty: the public roots)*. When set, **only** this CA is trusted for the store |
+| `vault.kv.mount` | `FERROWARDEN_VAULT__KV__MOUNT` | `secret` |
+| `vault.kv.prefix` | `FERROWARDEN_VAULT__KV__PREFIX` | *(empty: the whole mount)*. A trailing `/` is added |
+| `vault.kv.namespace` | `FERROWARDEN_VAULT__KV__NAMESPACE` | *(empty)* |
+| `vault.kv.auth` | `FERROWARDEN_VAULT__KV__AUTH` | `approle` or `token` |
+| `vault.kv.role_id_file`, `vault.kv.secret_id_file` | `FERROWARDEN_VAULT__KV__ROLE_ID_FILE`, `FERROWARDEN_VAULT__KV__SECRET_ID_FILE` | *(required with `approle`)* files holding the role ID and the secret ID |
+| `vault.kv.token_file` | `FERROWARDEN_VAULT__KV__TOKEN_FILE` | *(required with `token`)* |
+| `vault.kv.managed_prefix` | `FERROWARDEN_VAULT__KV__MANAGED_PREFIX` | *(unset)*. Part 3: where creating and rotating will be allowed. It must be under `prefix`. Set now, it is checked and ignored (a warning at startup), and create and rotate requests are refused as when no managed collection is set |
+| `vault.kv.allow_extra_privilege` | `FERROWARDEN_VAULT__KV__ALLOW_EXTRA_PRIVILEGE` | `false`. `true` starts even when the token can do more than read and list under the prefix (a warning) |
+
+**Secrets are files.** The role ID, the secret ID and the token are read from the files named here, as with every other Ferrowarden secret (a Docker secret, a `chmod 400` bind mount): never from the configuration or the environment. Ferrowarden reads them itself, holds them in memory that is wiped when dropped, and never logs them. The role ID and secret ID files are read **again at each login**, so a secret ID replaced on disk is used the next time Ferrowarden signs in.
+
+**Checked at startup** (a failure is a startup error that says what to fix):
+
+- `vault.kv.address` is an `https://` URL without a user name, a password, a query or a fragment.
+- The mount and the prefix are paths of letters, digits, `_`, `.` and `-`, with no `..`, no empty part and no `%`: what you wrote is what is asked of the server. The prefix gets its trailing `/`.
+- The files the chosen method needs are set. Those of the other method are ignored, with a warning.
+- **`unlock_mode = manual` is an error** with the KV backend: there is no master password to POST. `unlock_mode` is not required with KV and is `file` unless you say otherwise; `unlock_file` is ignored.
+- **`vault.allow_cards` and `vault.allow_hidden_passwords` are errors** with the KV backend, not ignored settings. Both are Vaultwarden's: KV has no cards and no collections. A setting that is accepted and does nothing would still be reported as if it worked (the startup event and the status say `cards_enabled`), and someone who moved from Vaultwarden would believe cards are available. Remove them.
+- `vault.url`, `vault.ca_file`, the Vaultwarden API key and `vault.managed.collection` are ignored with the KV backend (a warning when they are set). The address that agents may never be forwarded to is `vault.kv.address`.
+
+## The token's policy
+
+The token Ferrowarden holds should be able to **read and list under the prefix, and nothing more**. A minimal policy for `mount = "secret"` and `prefix = "agents/"` (change the paths to yours):
+
+```hcl
+# Ferrowarden, read-only (this release).
+path "secret/metadata/agents/*" {
+  capabilities = ["read", "list"]
+}
+path "secret/data/agents/*" {
+  capabilities = ["read"]
+}
+
+# What Ferrowarden asks about itself. They are in the default policy; they are
+# listed here so that a token created without it (token_no_default_policy) works.
+path "sys/internal/ui/mounts/secret" {
+  capabilities = ["read"]
+}
+path "sys/capabilities-self" {
+  capabilities = ["update"]
+}
+path "auth/token/lookup-self" {
+  capabilities = ["read"]
+}
+path "auth/token/renew-self" {
+  capabilities = ["update"]
+}
+```
+
+The same policy, with a role that signs in with AppRole (OpenBao's `bao` has the same commands as Vault's `vault`):
+
+```sh
+bao policy write ferrowarden-read ferrowarden-read.hcl
+bao auth enable approle
+bao write auth/approle/role/ferrowarden \
+  token_policies=ferrowarden-read token_no_default_policy=true \
+  token_ttl=1h token_max_ttl=24h token_type=service
+bao read  -field=role_id   auth/approle/role/ferrowarden/role-id          > kv_role_id
+bao write -f -field=secret_id auth/approle/role/ferrowarden/secret-id     > kv_secret_id
+```
+
+Keep the secret ID reusable (no `secret_id_num_uses`): Ferrowarden signs in again when the token reaches its maximum lifetime. The token must be a **service** token (a batch token cannot be renewed).
+
+**Part 3 (not available yet; do not use it today).** Creating and rotating will need `create` and `update` on `data/<managed_prefix>*` only, and Ferrowarden will refuse to write outside `managed_prefix`, whatever an agent key's policy says:
+
+```hcl
+# Part 3 of #75: read plus create and rotate.
+path "secret/data/agents/managed/*" {
+  capabilities = ["create", "read", "update"]
+}
+path "secret/metadata/agents/managed/*" {
+  capabilities = ["create", "read", "update", "list"]
+}
+```
+
+### A token that can do more is refused
+
+At startup Ferrowarden asks the server what the token may do (`sys/capabilities-self`). Anything beyond `read` and `list` on the prefix (`create`, `update`, `patch`, `delete`, `sudo`, `root`) **stops the start**, naming the capability and the path:
+
+```text
+the token can do more than read and list under vault.kv.prefix: `delete` on `secret/data/agents/*`.
+Ferrowarden only reads here, so a token that can write is more than it needs ...
+```
+
+Narrow the policy, or set `vault.kv.allow_extra_privilege = true` to start anyway. A root token is over-privileged by this rule. Capabilities that are missing stop the start too (`no read capability on ...`). A policy for one exact secret path (not a prefix) cannot be seen from outside: this check is a tripwire for a mistake, not an audit of the policy.
+
+## How a secret becomes a credential
+
+**The credential name is the secret's path below the prefix.** `secret/agents/apps/db-admin` with `prefix = "agents/"` is `apps/db-admin`. Placeholders take such a name quoted: `{{vault:'apps/db-admin'}}`.
+
+**Values come from the secret's data.** Reserved key names give the built-in values:
+
+| Placeholder | Data key |
+|---|---|
+| `{{vault:NAME}}`, `{{vault:NAME:password}}` | `password`, or the **only key** if the secret has exactly one |
+| `{{vault:NAME:username}}` | `username` |
+| `{{vault:NAME:totp}}` | `totp`: an `otpauth://` URI or a base32 secret. The code is generated, the secret never leaves |
+| `{{vault:NAME:notes}}` | `notes` |
+| `{{vault:NAME:field:KEY}}` | any other key |
+
+Details of the table:
+
+- "The only key" counts the keys that are not Ferrowarden's own, and does not apply when that one key is `username`, `totp` or `notes` (a secret with only a user name has no password). With a `password` key that holds nothing, the other keys are not used instead.
+- A value counts only when it is **text with something in it**: a number, a boolean, a list, an object, `null`, an empty string and a string of white space are not offered, as a built-in value or as a field. Store values as strings.
+- `ferrowarden_next` and `ferrowarden_rotation` (part 3's pending password and record) and the other `ferrowarden_*` names are **never offered as fields**, in any letter case.
+
+**Ferrowarden's settings for a secret live in its `custom_metadata`.** That is plain, non-secret text, readable with access to the metadata alone:
+
+| `custom_metadata` key | Meaning |
+|---|---|
+| `ferrowarden_uris` | **Host binding**, as a space-separated list of URIs. **Required:** a secret without it (or with an empty one) is not offered and is counted as `no_binding`. The name is matched exactly |
+| `ferrowarden_approval` | `required`: a human approves each use. Any other value, an empty one included, also means required (so a typo can only make a credential stricter) and is reported as `approval_field_invalid`. The name matches in any letter case |
+| `ferrowarden_rotate_days`, `ferrowarden_rotate_date` | [Rotation reminders](managed-credentials.md#rotation-reminders). "Last change" is the `created_time` of the **current version**. An invalid value is reported (`rotation_field_invalid`) and the secret is not tracked by that key |
+
+Example, with OpenBao's `bao` (Vault's `vault` is the same). Put the value in from standard input, not the command line:
+
+```sh
+bao kv put -mount=secret agents/apps/db-admin - <<'JSON'
+{"username": "svc-admin", "password": "<the password>", "api_key": "<another secret>"}
+JSON
+bao kv metadata patch -mount=secret \
+  -custom-metadata=ferrowarden_uris="https://db.example.com https://admin.example.com" \
+  -custom-metadata=ferrowarden_approval=required \
+  -custom-metadata=ferrowarden_rotate_days=90 \
+  apps/db-admin
+```
+
+Then an agent writes `{{vault:'apps/db-admin'}}` for the password, `{{vault:'apps/db-admin':username}}` for the user name and `{{vault:'apps/db-admin':field:api_key}}` for the other key.
+
+**Which values exist is learned from the data's key names.** KV cannot list a secret's keys without reading the secret, and the listing, the placeholder checks and the agent's `detail` view need to know which values a credential has (`has_username`, `has_password`, `has_totp`, `has_notes` and the fields). So the sync reads the data of each **bound** secret **only to learn its key names and whether each holds text**, and drops the values at once: they go through the parser, are never stored, and appear in no log, event or error. An unchanged secret (the same version) is not read again at the next sync. The alternative is a `ferrowarden_keys` metadata key listing the data keys. It needs no read of any value, but it is one more thing every operator has to write and keep in step with the data, and it can lie. The design said "sync reads no secret values"; this is the one deviation, and it is the reason `read` on the data path is needed at sync as well as per request. A secret without `ferrowarden_uris` is never read.
+
+### Secrets that are left out
+
+A sync leaves out, and counts by reason in the `vault_sync` event (`excluded`, `excluded_reasons`, `excluded_ids`), a secret that:
+
+| Reason | Why |
+|---|---|
+| `deleted` | its current version is deleted (its deletion time has passed) or destroyed |
+| `no_binding` | has no `ferrowarden_uris`, or none that is a URI |
+| `malformed_metadata` | its metadata is not the documented shape, or its `custom_metadata` is beyond KV's own limits (64 keys, 128-byte keys, 512-byte values) |
+| `malformed_data` | its data is not a map of keys (too many keys, a repeated key) |
+| `unreadable` | the token may list it but not read its metadata or data (a policy narrower than the prefix) |
+| `invalid_path` | its name has an empty part, a `.` or `..` part, a control character, or is too long |
+| `limit_reached` | the prefix has more than 5,000 secrets, or 5,000 folders: the rest are left out |
+| `too_deep` | a folder is more than 16 levels below the prefix: what is under it is left out |
+
+A secret with a metadata entry and no version yet is not counted: nothing was ever written.
+
+**The ids in `excluded_ids` are not paths.** A path is a name, and names never go into events. The id of a secret is `kv_` and the first 16 hex digits of the SHA-256 of its name (its path below the prefix), the same every sync and every run. To find the secret behind an id, compute the id of a name:
+
+```sh
+printf %s 'apps/db-admin' | sha256sum | cut -c1-16     # prefix the result with kv_
+```
+
+## Authentication and renewal
+
+There is no master password. The backend is **unlocked while Ferrowarden holds a token the server accepts.**
+
+- **AppRole** (recommended): `POST auth/approle/login` with the role ID and the secret ID from their files, read at each login and wiped at once.
+- **Token:** the token from its file, looked up (`auth/token/lookup-self`) for its lease. A static token cannot be replaced.
+
+**Renewal.** `auth/token/renew-self` runs on a timer at **two thirds of the token's lease**. Then:
+
+- A renewal the server **refuses**, or one that comes back with a lease shorter than 90% of the longest seen (the token's **maximum lifetime** is near), makes an AppRole backend **log in again** at once, before the token ends.
+- A static token cannot log in again: when it can no longer be renewed it is used until it ends, and then the backend locks.
+- A renewal that fails because the server is unreachable is tried again in ten seconds, and before the token ends.
+- A token with no lease (it never expires) is never renewed.
+
+**A refused read.** A `403` from the server on a data or metadata read makes Ferrowarden ask whether the token is still good (`lookup-self`). If it is, the policy refuses that secret: the request fails, the vault stays unlocked (a look-up is not repeated for 30 seconds, so a policy that refuses many secrets does not cost one each). If it is not, the token expired or was revoked: an AppRole backend logs in **once** and repeats the read; otherwise the backend is **locked**.
+
+**Locked.** The `vault_lock` event's `cause` is `token_expired` (the token reached its end, or an AppRole login that followed was rejected) or `token_revoked` (the server stopped accepting it before its end). Then:
+
+- the credential map, captured sessions and approval grants are cleared, as for any lock;
+- `lock()` revokes nothing at the server and drops the token from memory;
+- the existing re-unlock path means **"log in again"**: with AppRole, the next request or the next refresh signs in with the files; with a token, it reads the token file again (so a token replaced on disk recovers it, and the same token that was revoked does not);
+- `POST /v1/unlock` does not exist for this backend (`unlock_mode` is `file`), and a password is refused if one is offered to the backend: KV does not unlock with a password.
+
+The `vault_unlock` event's `mode` is `approle` or `token`, at startup and after a lock.
+
+## Startup checks
+
+Signing in, at startup and at every login after a lock, runs these in order, and a failure stops the start with a message that names what to fix:
+
+1. **The token can read its own lease:** `GET auth/token/lookup-self`.
+2. **The mount is KV version 2:** `GET sys/internal/ui/mounts/<mount>` must say type `kv` (or the older name `generic`) with `options.version = "2"`, and the mount's own path. A version 1 mount, another engine, or a mount the token cannot see is a startup error.
+3. **The capabilities:** `POST sys/capabilities-self` for `<mount>/metadata/<prefix>`, `<mount>/metadata/<prefix>*`, `<mount>/data/<prefix>` and `<mount>/data/<prefix>*`. `read` and `list` on `metadata/<prefix>*` and `read` on `data/<prefix>*` are required; anything beyond `read` and `list` on the four paths [refuses the start](#a-token-that-can-do-more-is-refused).
+
+**Why `sys/internal/ui/mounts/<mount>` and not `sys/mounts`.** Reading `sys/mounts` or `sys/mounts/<mount>/tune` needs a capability that the default policy does not grant and that a read-only token should not have. `sys/internal/ui/mounts/<mount>` is what the web UI uses: it answers any token that has access to something under the mount, and says the mount's `type`, `options` and `path`. It was checked against OpenBao 2.7.2 and HashiCorp Vault 2.2.1 with a token that has only the policy above (and no default policy). The flavour is detected before the token is used ([above](#openbao-and-hashicorp-vault)).
+
+## Sync and reading values
+
+- **Sync** (the refresher's tick, every `refresh_interval_secs`): `GET <mount>/metadata/<prefix>?list=true` for the prefix, **recursively**, then `GET <mount>/metadata/<path>` for each secret, and the data's key names when a secret's version changed. The depth is limited to 16 folders, the count to 5,000 secrets and 5,000 folders. A limit that is hit is reported (a log warning and the `limit_reached` and `too_deep` reasons), never silent. A sync that fails (the server is down, a listing that is not the documented shape) keeps the previous copy and is reported as `sync_failed`.
+- **A value is read only when a request uses it:** `GET <mount>/data/<path>`, once per forwarded request that names it, returned in a wiped string and dropped after substitution. Ferrowarden holds no value between requests. A change in the store applies on the next request, not the next sync; a secret changed since the sync is fine because the binding is checked as always; one deleted since the sync is "not found".
+- **The cost** is a round trip per credential per request, which is acceptable for agent traffic.
+- `vault_sync` is emitted when the credential count changes, when what is left out changes, or on failure.
+
+## Events and status
+
+| Where | What |
+|---|---|
+| `startup` | `vault_backend` = `kv`, `kv_mount`, `kv_auth` (`approle` or `token`), `kv_namespace_set` (bool) and `kv_flavour` (`openbao`, `vault` or `unknown`). `unlock_mode` is the sign-in method (`approle` or `token`). **Never** the address, a token, a path, the prefix or a file name |
+| `vault_unlock` | `mode` = `approle` or `token` |
+| `vault_lock` | `cause` = `token_expired` or `token_revoked` (also `vault_locked` and `forward_vault_locked` as for any backend) |
+| `vault_sync` | as for Vaultwarden, with the reasons above and ids that are hashes |
+| `GET /v1/admin/status` | `vault_backend` = `kv`, and `kv`: `mount`, `auth`, `flavour` and `token_ttl_secs` (seconds the token has left; `null` when locked or when it never expires). **Never** the token or the address |
+| `ferrowarden_build_info` | `vault_backend="kv"` |
+
+## The admin UI
+
+The admin UI signs in with the Vaultwarden master password, which a KV store does not have. With the KV backend its sign-in page and its sign-in POST **refuse clearly** (HTTP 501, "Sign-in is not available ... part 2 of #75") and read nothing from the form; no session can be started. Signing in through the store (userpass with login MFA, and local accounts as a fallback) is part 2. Until then use the admin API with the admin key: approvals can be decided there ([approvals.md](approvals.md)).
+
+## Security properties and limits
+
+- The token, the role ID and the secret ID stay in memory only, are wiped when dropped and are never logged, evented, put in an error or shown in the UI or the API. The process is hardened as for the native backend (no core dumps on Linux).
+- **TLS is required.** `https://` only, the CA from a file, and when `ca_file` is set it is the **only** trust anchor for the store. No proxy is used for the store, **redirects are not followed** (a standby node's `307` would send the token to a host you did not name; point `address` at the active node or at a load balancer that forwards requests), and every body has a size limit and every request a timeout.
+- **Fail closed:** a secret without `ferrowarden_uris` is never offered; an unexpected response shape is an error, not a guess; a token that can do more than read refuses the start.
+- **Agents never reach the store:** `vault.kv.address` is on the outbound deny list as Vaultwarden's address is, whatever `allow_private_targets` says.
+- Values are read per request and not cached, so revoking a secret takes effect on the next request.
+- **Limits:** the HTTP stack keeps its own copy of the request bytes of a login (the secret ID), and a value with JSON escapes may be copied once into the parser's buffer, neither of which can be wiped from here. A value is returned to the caller in a wiped string and substituted into the request, which the HTTP stack copies as for any backend. Only text values are offered. A secret is limited by what the server limits (512 KiB per value by default). A sealed or standby server is "unavailable": the cache is kept and the next refresh tries again.
+
+## Provenance and licence
+
+The backend is written from the published HTTP API documentation of [HashiCorp Vault](https://developer.hashicorp.com/vault/api-docs) (the AppRole and token auth methods, `sys/capabilities-self`, `sys/health`, `sys/seal-status`, `sys/internal/ui/mounts` and the KV version 2 secrets engine) and of [OpenBao](https://openbao.org/api-docs/), and checked against running servers. It uses **no OpenBao or Vault SDK and no code taken from one**, and no new crate: the HTTP client (`reqwest` with rustls), `serde` and `tokio` were already Ferrowarden's. Ferrowarden is licensed under FSL-1.1-ALv2; nothing of OpenBao (MPL-2.0) or HashiCorp Vault (BUSL-1.1) is linked or copied into it.

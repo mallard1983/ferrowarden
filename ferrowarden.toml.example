@@ -50,6 +50,34 @@ bind_addr = "0.0.0.0:3000"
 #   true makes them usable by agents (a startup warning and the startup event
 #   say so). See docs/native-vault.md.
 #
+# ── The KV backend: OpenBao or HashiCorp Vault (docs/kv-backend.md) ───────────
+#
+# backend = "kv" reads the KV version 2 secrets engine instead of Vaultwarden
+# (read-only in this release; the default stays "native"). There is no master
+# password: unlock_mode is optional (file) and "manual" is an error;
+# allow_cards and allow_hidden_passwords are errors; vault.url and the
+# Vaultwarden API key are ignored. Every secret is read from a file.
+# [vault]
+# backend = "kv"
+#
+# [vault.kv]
+# address   = "https://openbao.internal:8200"   # https:// only; FERROWARDEN_VAULT__KV__ADDRESS
+# ca_file   = "/ca/openbao-ca.crt"              # the only CA trusted for the store
+# mount     = "secret"                          # the KV version 2 mount
+# prefix    = "agents/"                         # only secrets under it are visible
+# namespace = ""                                # optional X-Vault-Namespace
+# auth      = "approle"                         # "approle" (recommended) or "token"
+# role_id_file   = "/run/secrets/kv_role_id"
+# secret_id_file = "/run/secrets/kv_secret_id"
+# token_file     = "/run/secrets/kv_token"      # auth = "token"
+# managed_prefix = "agents/managed/"            # part 3 (create and rotate): checked, no effect yet
+# allow_extra_privilege = false                 # true: start although the token can do more than read and list
+#   A secret is offered only with a `ferrowarden_uris` key in its
+#   custom_metadata (space-separated URIs). Its data keys are the values:
+#   password (or the only key), username, totp, notes, and any other key as a
+#   field. Settings: ferrowarden_approval, ferrowarden_rotate_days,
+#   ferrowarden_rotate_date. See docs/kv-backend.md.
+
 # [vault.managed]
 # collection = "Ferrowarden managed"      # FERROWARDEN_VAULT__MANAGED__COLLECTION
 #   The one organisation collection Ferrowarden may CREATE credentials in, by

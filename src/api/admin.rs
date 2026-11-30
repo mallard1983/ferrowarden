@@ -358,7 +358,7 @@ pub async fn get_status(
             .status(200),
     );
 
-    Ok(Json(serde_json::json!({
+    let mut status = serde_json::json!({
         "locked": locked,
         "vault_backend": state.vault.name(),
         "credential_count": credential_count,
@@ -367,7 +367,13 @@ pub async fn get_status(
         // `vault.allow_cards`, fixed at startup: agents can use payment cards,
         // each use with a human's approval of that exact request.
         "cards_enabled": state.config.vault.allow_cards,
-    })))
+    });
+    // The KV backend adds its mount and how long its token has left. Never
+    // the token or the address.
+    if let Some(kv) = state.vault.backend_status().await {
+        status["kv"] = kv;
+    }
+    Ok(Json(status))
 }
 
 /// The managed collection for the status endpoint and the status page: whether

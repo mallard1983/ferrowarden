@@ -26,7 +26,6 @@ use zeroize::Zeroizing;
 use super::api::{RawCipher, RawField};
 use super::enc::{EncError, EncString, RsaKey, SymKey};
 use super::keys::unwrap_sym_key;
-use super::totp;
 use crate::error::{FerroError, FerroResult};
 use crate::vault::model::{
     approval_field_valid, is_approval_field_name, is_next_field_name, is_rotation_field_name,
@@ -37,6 +36,7 @@ use crate::vault::rotation::{
     is_rotate_days_field_name, is_rotation_reminder_field_name, last_change_date, parse_timestamp,
     resolve, FieldValue,
 };
+use crate::vault::totp;
 
 /// Every key needed to read the vault. Wiped on drop; never printed.
 pub struct KeyRing {

@@ -308,15 +308,25 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | Config key | Environment variable | Default |
 |---|---|---|
 | `bind_addr` | `FERROWARDEN_BIND_ADDR` | `0.0.0.0:3000`: Ferrowarden normally runs in a container, where a loopback address would be unreachable from the published port. The Compose files publish it on the host's loopback only (`127.0.0.1:3000`). Running directly on a host, set `127.0.0.1:3000` unless the network is trusted |
-| `vault.backend` | `FERROWARDEN_VAULT__BACKEND` | `native`, the only value — Ferrowarden reads the vault itself ([native-vault.md](native-vault.md)). `bw-serve` was removed in 0.3.0 and is a startup error |
-| `vault.url` | `FERROWARDEN_VAULT__URL` | `https://vaultwarden` — how Ferrowarden reaches Vaultwarden (the vault connection and the admin UI sign-in) |
+| `vault.backend` | `FERROWARDEN_VAULT__BACKEND` | `native` (the default): Ferrowarden reads Vaultwarden itself ([native-vault.md](native-vault.md)). `kv`: it reads the KV version 2 engine of OpenBao or HashiCorp Vault, read-only in this release ([kv-backend.md](kv-backend.md)). `bw-serve` was removed in 0.3.0 and is a startup error |
+| `vault.url` | `FERROWARDEN_VAULT__URL` | `https://vaultwarden` — how Ferrowarden reaches Vaultwarden (the vault connection and the admin UI sign-in). Ignored with `vault.backend = "kv"` |
 | `vault.ca_file` | `FERROWARDEN_VAULT__CA_FILE` | *(empty; the Compose files set `/ca-public/ca.crt`)* — extra CA for `vault.url`, on top of the public roots |
-| `vault.allow_hidden_passwords` | `FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS` | `false` — items whose collection hides passwords from the account ("Hide passwords") are left out; `true` makes them usable by agents (warning at startup). See [native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them) |
-| `vault.allow_cards` | `FERROWARDEN_VAULT__ALLOW_CARDS` | `false` — payment cards are never offered to agents and no card value is read. `true` (an opt-in for people who let agents make purchases, read at startup only, with a warning) offers bound cards; every single use still needs a human's approval of that exact request. See [approvals.md](approvals.md#cards-every-use) |
+| `vault.allow_hidden_passwords` | `FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS` | `false` (an error with `kv`) — items whose collection hides passwords from the account ("Hide passwords") are left out; `true` makes them usable by agents (warning at startup). See [native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them) |
+| `vault.allow_cards` | `FERROWARDEN_VAULT__ALLOW_CARDS` | `false` (an error with `kv`) — payment cards are never offered to agents and no card value is read. `true` (an opt-in for people who let agents make purchases, read at startup only, with a warning) offers bound cards; every single use still needs a human's approval of that exact request. See [approvals.md](approvals.md#cards-every-use) |
 | `vault.managed.collection` | `FERROWARDEN_VAULT__MANAGED__COLLECTION` | *(unset: agents cannot create credentials)* — the one organisation collection (an id or a name) Ferrowarden may create credentials in; the account needs "Can edit" on it. With file unlock, Ferrowarden does not start if it is set and not usable. See [managed-credentials.md](managed-credentials.md) |
 | *(env or file only)* | `FERROWARDEN_VAULT_CLIENT_ID` / `_FILE`, `FERROWARDEN_VAULT_CLIENT_SECRET` / `_FILE` | Vaultwarden personal API key, **required** by the native backend (`secrets/bw_client_id` and `secrets/bw_client_secret` in the Compose file) |
-| `unlock_mode` | `FERROWARDEN_UNLOCK_MODE` | *(required)* |
-| `unlock_file` | `FERROWARDEN_UNLOCK_FILE` | *(required in file mode)* |
+| `vault.kv.address` | `FERROWARDEN_VAULT__KV__ADDRESS` | *(required with `kv`)* — the OpenBao or HashiCorp Vault server, `https://` only (plain `http://` is refused, loopback included) |
+| `vault.kv.ca_file` | `FERROWARDEN_VAULT__KV__CA_FILE` | *(empty: the public roots)* — the CA of the server's certificate; when set it is the **only** trust anchor for the store |
+| `vault.kv.mount` | `FERROWARDEN_VAULT__KV__MOUNT` | `secret` — the KV version 2 mount (checked at startup) |
+| `vault.kv.prefix` | `FERROWARDEN_VAULT__KV__PREFIX` | *(empty: the whole mount)* — only secrets under this path are visible; a trailing `/` is added |
+| `vault.kv.namespace` | `FERROWARDEN_VAULT__KV__NAMESPACE` | *(empty)* — sent as `X-Vault-Namespace` |
+| `vault.kv.auth` | `FERROWARDEN_VAULT__KV__AUTH` | `approle` (recommended) or `token` |
+| `vault.kv.role_id_file`, `vault.kv.secret_id_file` | `FERROWARDEN_VAULT__KV__ROLE_ID_FILE`, `FERROWARDEN_VAULT__KV__SECRET_ID_FILE` | *(required with `approle`)* — files holding the role ID and the secret ID, read at each login |
+| `vault.kv.token_file` | `FERROWARDEN_VAULT__KV__TOKEN_FILE` | *(required with `token`)* — the file holding the token |
+| `vault.kv.managed_prefix` | `FERROWARDEN_VAULT__KV__MANAGED_PREFIX` | *(unset)* — where creating and rotating will be allowed (part 3 of #75): checked now, no effect yet |
+| `vault.kv.allow_extra_privilege` | `FERROWARDEN_VAULT__KV__ALLOW_EXTRA_PRIVILEGE` | `false` — start although the token can do more than read and list under the prefix; otherwise that refuses the start. See [kv-backend.md](kv-backend.md#a-token-that-can-do-more-is-refused) |
+| `unlock_mode` | `FERROWARDEN_UNLOCK_MODE` | *(required)*. With `vault.backend = "kv"` it is optional (`file`), and `manual` is a startup error: there is no master password |
+| `unlock_file` | `FERROWARDEN_UNLOCK_FILE` | *(required in file mode)*. Ignored with `vault.backend = "kv"` |
 | *(env or file only)* | `FERROWARDEN_ADMIN_KEY` or `FERROWARDEN_ADMIN_KEY_FILE` | *(one required)*: the file variant names a file holding the key (the Compose files use `/run/secrets/ferrowarden_admin_key`). Ferrowarden reads the file itself and never puts the key in its environment; a plain `FERROWARDEN_ADMIN_KEY` wins if both are set |
 | `keys_file` | `FERROWARDEN_KEYS_FILE` | *(optional — enables key persistence)* |
 | `tls_enabled` | `FERROWARDEN_TLS_ENABLED` | `true` |

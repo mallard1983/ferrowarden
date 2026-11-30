@@ -25,6 +25,7 @@ use crate::proxy::{
 use crate::sessions::{self, Capture, CaptureSpec, Origin, Owner};
 use crate::state::{AgentKey, AppState};
 use crate::vault::refresh::reunlock_if_possible;
+use crate::vault::Vault;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,7 +126,13 @@ pub async fn forward(
         // retry once rather than failing until the next refresh. The retry
         // cannot duplicate an outbound call: VaultLocked only ever occurs
         // before anything is sent to the target.
-        state.set_locked("forward_vault_locked").await;
+        // A backend that knows why it locked (a KV token that expired or was
+        // revoked) says so; the generic cause is the request's.
+        let cause = match state.vault.lock_cause() {
+            "vault_locked" => "forward_vault_locked",
+            specific => specific,
+        };
+        state.set_locked(cause).await;
         if reunlock_if_possible(&state).await {
             gate = GateTrace::default();
             // The unlock took time: the key may have been revoked or its

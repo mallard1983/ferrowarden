@@ -1,0 +1,202 @@
+//! The KV backend inside the whole service: the API router over a real
+//! `AppState`, an upstream that echoes what it was sent, and the mock store.
+
+use super::*;
+
+async fn call(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (axum::http::StatusCode, Json) {
+    use tower::ServiceExt;
+    let mut req = axum::http::Request::builder().method(method).uri(path);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let body = match body {
+        Some(b) => {
+            req = req.header("content-type", "application/json");
+            axum::body::Body::from(b.to_string())
+        }
+        None => axum::body::Body::empty(),
+    };
+    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Json::Null))
+}
+
+const ADMIN: [(&str, &str); 1] = [("x-admin-key", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")];
+
+/// An upstream on the loopback that records the `Authorization` header it got
+/// and answers with it, as an API that echoes would.
+async fn echo_upstream() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let log = log.clone();
+        async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            log.lock().unwrap().push(auth.clone());
+            axum::Json(json!({ "you_sent": auth }))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, seen)
+}
+
+#[tokio::test]
+async fn a_forwarded_request_gets_the_secret_and_a_lost_token_locks_with_its_cause() {
+    let (upstream, seen) = echo_upstream().await;
+    let r = rig().await;
+    let pw = random_secret();
+    r.mock.put(
+        "agents/svc/api",
+        json!({"password": pw}),
+        bound(&format!("http://{upstream}")),
+    );
+    let state = state_with(
+        &r,
+        json!({"allow_private_targets": true, "allow_http_credentials": true}),
+    );
+    crate::vault::refresh::unlock_from_file(&state, "file")
+        .await
+        .unwrap();
+    let app = crate::api::router(state.clone());
+    let (status, key) = call(
+        &app,
+        "POST",
+        "/v1/admin/keys",
+        &ADMIN,
+        Some(r#"{"name":"agent","credentials":["*"],"methods":["*"]}"#),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let token = key["token"].as_str().unwrap().to_string();
+    let agent = [("x-agent-key", token.as_str())];
+
+    // The agent lists the credential by its path, with no value.
+    let (status, list) = call(&app, "GET", "/v1/credentials?detail=true", &agent, None).await;
+    assert_eq!(status, 200);
+    let text = list.to_string();
+    assert!(
+        text.contains("svc/api") && !text.contains(&pw),
+        "the listing names it and holds no value"
+    );
+
+    // The proxy puts the secret into the request, and scrubs it from the answer.
+    let body = format!(
+        r#"{{"request":{{"method":"GET","url":"http://{upstream}/x","headers":{{"Authorization":"Bearer {{{{vault:'svc/api'}}}}"}}}}}}"#
+    );
+    let (status, answer) = call(&app, "POST", "/v1/forward", &agent, Some(&body)).await;
+    assert_eq!(status, 200, "the forward went through");
+    assert_eq!(seen.lock().unwrap().as_slice(), [format!("Bearer {pw}")]);
+    assert!(!answer.to_string().contains(&pw), "the answer is scrubbed");
+
+    // The secret changes in the store: the very next request uses it.
+    let new = random_secret();
+    r.mock.bump("agents/svc/api", json!({"password": new}));
+    let (status, _) = call(&app, "POST", "/v1/forward", &agent, Some(&body)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &format!("Bearer {new}")
+    );
+
+    // The token is revoked and cannot be replaced: the request fails, and the
+    // vault locks with the reason.
+    r.mock.revoke_all();
+    r.mock.with(|s| s.secret_id = random_secret());
+    let (status, _) = call(&app, "POST", "/v1/forward", &agent, Some(&body)).await;
+    assert_eq!(status, 503, "the vault is locked");
+    assert!(state.is_locked().await);
+    let locks = actions(&state, "vault_lock");
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0]["ferrowarden"]["details"]["cause"], "token_revoked");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "nothing more reached the upstream"
+    );
+    for t in [&pw, &new] {
+        assert!(!events_text(&state).contains(t.as_str()));
+    }
+
+    // Put right, the next request signs in again and goes through.
+    let secret_id = random_secret();
+    std::fs::write(&r.kv.secret_id_file, &secret_id).unwrap();
+    r.mock.with(|s| s.secret_id = secret_id);
+    let (status, _) = call(&app, "POST", "/v1/forward", &agent, Some(&body)).await;
+    assert_eq!(status, 200);
+    assert!(!state.is_locked().await);
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &format!("Bearer {new}")
+    );
+}
+
+#[tokio::test]
+async fn the_admin_status_shows_the_kv_block_and_no_secret() {
+    let r = rig().await;
+    r.mock
+        .put("agents/a", json!({"password": random_secret()}), bound(API));
+    let state = state_for(&r);
+    let app = crate::api::router(state.clone());
+
+    // Locked: no time left to show.
+    let (status, s) = call(&app, "GET", "/v1/admin/status", &ADMIN, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(s["vault_backend"], "kv");
+    assert_eq!(s["locked"], true);
+    assert_eq!(s["kv"]["mount"], "secret");
+    assert_eq!(s["kv"]["auth"], "approle");
+    assert_eq!(s["kv"]["token_ttl_secs"], Json::Null);
+    assert_eq!(s["cards_enabled"], false);
+    assert_eq!(s["managed_collection"]["configured"], false);
+
+    crate::vault::refresh::unlock_from_file(&state, "file")
+        .await
+        .unwrap();
+    let (_, s) = call(&app, "GET", "/v1/admin/status", &ADMIN, None).await;
+    assert_eq!(s["locked"], false);
+    assert_eq!(s["credential_count"], 1);
+    assert!(s["kv"]["token_ttl_secs"].as_u64().unwrap() > 3500);
+    assert_eq!(s["kv"]["flavour"], "openbao");
+    let text = s.to_string();
+    for t in r.every_token() {
+        assert!(!text.contains(&t));
+    }
+    assert!(!text.contains(&r.mock.address()) && !text.contains("agents"));
+    // Only these members, so nothing else slips in.
+    let mut keys: Vec<&str> = s["kv"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["auth", "flavour", "mount", "token_ttl_secs"]);
+}
+
+#[tokio::test]
+async fn the_unlock_endpoint_is_off_for_a_backend_without_a_password() {
+    let r = rig().await;
+    let state = state_for(&r);
+    let app = crate::api::router(state.clone());
+    let body = format!(r#"{{"password":"{}"}}"#, random_secret());
+    let (status, _) = call(&app, "POST", "/v1/unlock", &ADMIN, Some(&body)).await;
+    // The unlock mode is `file` here, so the endpoint is the one that is off.
+    assert_eq!(status, 404, "the endpoint is off");
+    assert!(state.is_locked().await);
+    assert_eq!(r.mock.log().len(), 0, "nothing was asked of the store");
+}

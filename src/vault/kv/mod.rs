@@ -1,0 +1,1109 @@
+//! The KV backend: secrets of the KV version 2 engine of OpenBao and
+//! HashiCorp Vault, over their HTTP API (docs/kv-backend.md). Read-only in
+//! this release: creating and rotating come with part 3 of #75.
+//!
+//! How it holds the store:
+//!
+//! - **A token, in memory only.** There is no master password. "Unlocked"
+//!   means Ferrowarden holds a token the server accepts ([`auth`]). It is
+//!   renewed by a background timer, replaced by a new AppRole login when it
+//!   cannot be renewed, and dropped by `lock()` (which revokes nothing).
+//! - **Metadata, never values, between requests.** A sync lists the prefix
+//!   recursively and reads each secret's metadata and the names of its data
+//!   keys ([`map`] says why the keys are read and the values are not kept).
+//!   Nothing a request could substitute is held between requests.
+//! - **A secret is read when a request uses it** (`GET :mount/data/:path`),
+//!   one value is returned in a `Zeroizing` string, and the rest is dropped.
+//!   A change in the store applies on the next request, not the next sync.
+//! - **Fail closed, per secret:** see [`map`]. A secret without
+//!   `ferrowarden_uris`, one that is deleted and one that cannot be read as
+//!   the documented shape is left out, and the reason is counted.
+//!
+//! Lifecycle: `self_unlock` signs in, checks the mount and the token's
+//! capabilities (and refuses an over-privileged token), and holds the token.
+//! `sync` (the refresher's tick) rebuilds the credential map. A token the
+//! server stops accepting locks the backend with the cause `token_expired` or
+//! `token_revoked`, after one new login for AppRole.
+
+pub mod api;
+pub mod auth;
+pub mod map;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use tokio::sync::{Mutex, RwLock};
+use zeroize::Zeroizing;
+
+use self::api::{Api, ApiError, SecretMetadata};
+use self::auth::{Clock, Credentials, LoginError, Renewal, Session, SystemClock};
+use self::map::{reason, Mapping, Shape, Value};
+use super::model::{
+    Builtin, CredentialMap, ExclusionReport, Listing, ManagedState, NewLogin, VaultStatus,
+};
+use super::{totp, Vault};
+use crate::config::{Config, KvAuth, KvConfig};
+use crate::error::{FerroError, FerroResult};
+
+/// Folders nested deeper than this under the prefix are not listed.
+pub const MAX_DEPTH: usize = 16;
+/// Secrets beyond this many are not read.
+pub const MAX_SECRETS: usize = 5_000;
+/// Folders beyond this many are not listed.
+pub const MAX_FOLDERS: usize = 5_000;
+/// How much of a prefix one sync reads.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_depth: usize,
+    pub max_secrets: usize,
+    pub max_folders: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_DEPTH,
+            max_secrets: MAX_SECRETS,
+            max_folders: MAX_FOLDERS,
+        }
+    }
+}
+
+/// A token the server confirmed this recently is not asked about again when a
+/// read is refused.
+const VERIFIED_FOR: Duration = Duration::from_secs(30);
+
+/// What a sync remembers about a secret between two syncs, to skip reading
+/// its data again while the version has not changed.
+#[derive(Clone)]
+struct Cached {
+    version: u64,
+    updated: Option<String>,
+    mapping: Mapping,
+}
+
+/// Everything held while unlocked.
+struct Unlocked {
+    /// What the rest of Ferrowarden sees.
+    meta: CredentialMap,
+    /// Secret id to its name (the path under the prefix).
+    paths: HashMap<String, String>,
+    cache: HashMap<String, Cached>,
+    last_sync: Option<DateTime<Utc>>,
+    /// Exclusions of the last sync as they were reported, so that an
+    /// unchanged report is not emitted again at every sync.
+    last_report: Option<ExclusionReport>,
+    /// Exclusions from the last sync, handed out once.
+    pending_report: Option<ExclusionReport>,
+    excluded_count: usize,
+}
+
+enum State {
+    Locked,
+    Unlocked(Box<Unlocked>),
+}
+
+/// Why a request to the store failed, for the callers that map it to their
+/// own errors.
+#[derive(Debug, PartialEq, Eq)]
+enum Fail {
+    /// The token is gone and could not be replaced: the backend is locked.
+    Locked,
+    Api(ApiError),
+}
+
+impl From<Fail> for FerroError {
+    fn from(e: Fail) -> Self {
+        match e {
+            Fail::Locked => FerroError::VaultLocked,
+            Fail::Api(_) => FerroError::VaultUnavailable,
+        }
+    }
+}
+
+enum Verdict {
+    /// The token is good: the policy does not allow this path.
+    Denied,
+    /// The token was replaced: try again with this one.
+    Retry(Zeroizing<String>),
+}
+
+enum TokenState {
+    Locked,
+    Live(Zeroizing<String>),
+    Expired(Zeroizing<String>),
+}
+
+struct Inner {
+    api: Api,
+    clock: Arc<dyn Clock>,
+    creds: Credentials,
+    mount: String,
+    /// `agents/`, or empty.
+    prefix: String,
+    allow_extra_privilege: bool,
+    managed_prefix_set: bool,
+    limits: Limits,
+    /// Serializes unlock, lock and sync, like the native backend.
+    gate: Mutex<()>,
+    /// One login at a time.
+    login_gate: Mutex<()>,
+    session: StdMutex<Option<Session>>,
+    state: RwLock<State>,
+    cause: StdMutex<&'static str>,
+    flavour: StdMutex<&'static str>,
+    spawn_renewer: bool,
+    renewer: AtomicBool,
+    /// Logins since start, for the tests.
+    #[cfg(test)]
+    logins: std::sync::atomic::AtomicUsize,
+}
+
+pub struct KvVault {
+    inner: Arc<Inner>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl KvVault {
+    /// Build the backend from the configuration. Fails when its settings
+    /// cannot be used (an unreadable CA file).
+    pub fn new(config: &Config) -> FerroResult<Self> {
+        Self::from_settings(&config.vault.kv, Arc::new(SystemClock), true)
+    }
+
+    /// [`new`](Self::new) with the clock given and the renewal timer optional
+    /// (the tests drive renewal by hand).
+    pub fn from_settings(
+        kv: &KvConfig,
+        clock: Arc<dyn Clock>,
+        spawn_renewer: bool,
+    ) -> FerroResult<Self> {
+        Self::with_limits(kv, clock, spawn_renewer, Limits::default())
+    }
+
+    /// [`from_settings`](Self::from_settings) with the bounds of a sync given
+    /// (the tests make them small).
+    pub fn with_limits(
+        kv: &KvConfig,
+        clock: Arc<dyn Clock>,
+        spawn_renewer: bool,
+        limits: Limits,
+    ) -> FerroResult<Self> {
+        let api =
+            Api::new(kv.address(), &kv.ca_file, kv.namespace()).map_err(FerroError::Config)?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                api,
+                clock,
+                creds: Credentials::from_config(kv),
+                mount: kv.mount(),
+                prefix: kv.prefix(),
+                allow_extra_privilege: kv.allow_extra_privilege,
+                managed_prefix_set: !kv.managed_prefix.trim().is_empty(),
+                limits,
+                gate: Mutex::new(()),
+                login_gate: Mutex::new(()),
+                session: StdMutex::new(None),
+                state: RwLock::new(State::Locked),
+                cause: StdMutex::new("vault_locked"),
+                flavour: StdMutex::new("unknown"),
+                spawn_renewer,
+                renewer: AtomicBool::new(false),
+                #[cfg(test)]
+                logins: Default::default(),
+            }),
+        })
+    }
+
+    /// Run one pass of the token upkeep: renew when it is due, log in again
+    /// when it cannot be renewed. The timer calls it; the tests call it after
+    /// moving their clock.
+    #[cfg(test)]
+    pub(crate) async fn maintain(&self) {
+        self.inner.maintain().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn login_count(&self) -> usize {
+        self.inner.logins.load(Ordering::SeqCst)
+    }
+
+    /// Start the renewal timer (once). It holds only a weak reference, so it
+    /// ends when the backend is dropped.
+    fn start_renewer(&self) {
+        if !self.inner.spawn_renewer || self.inner.renewer.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                inner.maintain().await;
+                let wait = inner.sleep_for();
+                drop(inner);
+                tokio::time::sleep(wait).await;
+            }
+        });
+    }
+}
+
+impl Inner {
+    fn set_cause(&self, cause: &'static str) {
+        *lock(&self.cause) = cause;
+    }
+
+    fn sleep_for(&self) -> Duration {
+        let now = self.clock.now();
+        lock(&self.session)
+            .as_ref()
+            .map_or(auth::MAX_SLEEP, |s| s.next_wake(now))
+    }
+
+    /// Run `f` on the session when it still holds `token`.
+    fn with_session<R>(
+        &self,
+        token: &str,
+        f: impl FnOnce(&mut Session, std::time::Instant) -> R,
+    ) -> Option<R> {
+        let now = self.clock.now();
+        lock(&self.session)
+            .as_mut()
+            .filter(|s| s.token.as_str() == token)
+            .map(|s| f(s, now))
+    }
+
+    fn token_state(&self) -> TokenState {
+        let now = self.clock.now();
+        match &*lock(&self.session) {
+            None => TokenState::Locked,
+            Some(s) if s.expired(now) => TokenState::Expired(s.token.clone()),
+            Some(s) => TokenState::Live(s.token.clone()),
+        }
+    }
+
+    /// Lock the backend because the token `failed` is no good any more. A
+    /// token that has been replaced since is left alone.
+    async fn invalidate(&self, failed: &str, cause: &'static str) {
+        let cleared = {
+            let mut session = lock(&self.session);
+            match &*session {
+                Some(s) if s.token.as_str() != failed => false,
+                _ => {
+                    *session = None;
+                    true
+                }
+            }
+        };
+        if cleared {
+            self.set_cause(cause);
+            *self.state.write().await = State::Locked;
+        }
+    }
+
+    /// Drop the token and the metadata. The caller holds the gate.
+    async fn lock_inner(&self, cause: &'static str) {
+        self.set_cause(cause);
+        *lock(&self.session) = None;
+        *self.state.write().await = State::Locked;
+    }
+
+    /// Sign in again (AppRole), unless the token `failed` has been replaced
+    /// meanwhile, which is then the answer.
+    async fn relogin(&self, failed: &str) -> Result<Zeroizing<String>, LoginError> {
+        let _login = self.login_gate.lock().await;
+        match &*lock(&self.session) {
+            None => return Err(LoginError::Rejected),
+            Some(s) if s.token.as_str() != failed => return Ok(s.token.clone()),
+            Some(_) => {}
+        }
+        let session = self.creds.login(&self.api, &*self.clock).await?;
+        #[cfg(test)]
+        self.logins.fetch_add(1, Ordering::SeqCst);
+        let token = session.token.clone();
+        *lock(&self.session) = Some(session);
+        tracing::info!("Signed in to the KV store again");
+        Ok(token)
+    }
+
+    /// The token has expired by the clock: a new login for AppRole; locked
+    /// for a static token, which cannot be replaced.
+    async fn recover_expired(&self, expired: Zeroizing<String>) -> Result<Zeroizing<String>, Fail> {
+        if self.creds.method() == KvAuth::AppRole {
+            match self.relogin(&expired).await {
+                Ok(token) => return Ok(token),
+                Err(LoginError::Unavailable) => return Err(Fail::Api(ApiError::Unavailable)),
+                Err(_) => {}
+            }
+        }
+        self.invalidate(&expired, "token_expired").await;
+        Err(Fail::Locked)
+    }
+
+    async fn token(&self) -> Result<Zeroizing<String>, Fail> {
+        match self.token_state() {
+            TokenState::Locked => Err(Fail::Locked),
+            TokenState::Live(token) => Ok(token),
+            TokenState::Expired(token) => self.recover_expired(token).await,
+        }
+    }
+
+    /// A read was refused (`403`). Ask the server whether the token is still
+    /// good: if it is, the policy does not allow the path; if it is not, the
+    /// token expired or was revoked, and AppRole signs in once more.
+    async fn after_forbidden(&self, failed: &str) -> Result<Verdict, Fail> {
+        let now = self.clock.now();
+        let recent = lock(&self.session)
+            .as_ref()
+            .filter(|s| s.token.as_str() == failed)
+            .and_then(|s| s.verified_at)
+            .is_some_and(|at| now.saturating_duration_since(at) < VERIFIED_FOR);
+        if recent {
+            return Ok(Verdict::Denied);
+        }
+        match self.api.lookup_self(failed).await {
+            Ok(_) => {
+                self.with_session(failed, |s, now| s.verified_at = Some(now));
+                Ok(Verdict::Denied)
+            }
+            Err(ApiError::Forbidden | ApiError::Rejected | ApiError::NotFound) => {
+                let expired = self
+                    .with_session(failed, |s, now| s.expired(now))
+                    .unwrap_or(false);
+                let cause = if expired {
+                    "token_expired"
+                } else {
+                    "token_revoked"
+                };
+                if self.creds.method() == KvAuth::AppRole {
+                    match self.relogin(failed).await {
+                        Ok(token) => return Ok(Verdict::Retry(token)),
+                        Err(LoginError::Unavailable) => {
+                            return Err(Fail::Api(ApiError::Unavailable))
+                        }
+                        Err(_) => {}
+                    }
+                }
+                self.invalidate(failed, cause).await;
+                Err(Fail::Locked)
+            }
+            Err(e) => Err(Fail::Api(e)),
+        }
+    }
+
+    /// Call the API with the current token. A refusal with a token the server
+    /// no longer knows is handled as [`after_forbidden`](Self::after_forbidden)
+    /// says, and the call is made once more with the new token; a second
+    /// refusal is the policy's.
+    async fn authed<T, F, Fut>(&self, f: F) -> Result<T, Fail>
+    where
+        F: Fn(Zeroizing<String>) -> Fut,
+        Fut: Future<Output = Result<T, ApiError>>,
+    {
+        let token = self.token().await?;
+        match f(token.clone()).await {
+            Err(ApiError::Forbidden) => match self.after_forbidden(&token).await? {
+                Verdict::Denied => Err(Fail::Api(ApiError::Forbidden)),
+                Verdict::Retry(new) => f(new).await.map_err(Fail::Api),
+            },
+            other => other.map_err(Fail::Api),
+        }
+    }
+
+    /// One pass of the token upkeep.
+    async fn maintain(&self) {
+        let now = self.clock.now();
+        let (token, expired, due) = match &*lock(&self.session) {
+            None => return,
+            Some(s) => (s.token.clone(), s.expired(now), s.renewal_due(now)),
+        };
+        if expired {
+            let _ = self.recover_expired(token).await;
+            return;
+        }
+        if !due {
+            return;
+        }
+        match self.api.renew_self(&token).await {
+            Ok(grant) => {
+                let outcome = self.with_session(&token, |s, now| s.renewed(now, &grant));
+                if outcome == Some(Renewal::MaxTtlNear) && self.creds.method() == KvAuth::AppRole {
+                    // The token cannot live much longer whatever is done:
+                    // sign in again now, not when it has ended.
+                    self.replace_token(&token).await;
+                }
+            }
+            Err(ApiError::Forbidden | ApiError::Rejected | ApiError::NotFound) => {
+                if self.creds.method() == KvAuth::AppRole {
+                    self.replace_token(&token).await;
+                } else {
+                    // A static token cannot be replaced: it is used until it
+                    // ends, and then the backend locks.
+                    self.with_session(&token, |s, _| s.stop_renewing());
+                    tracing::warn!(
+                        "The KV token could not be renewed any more; it will stop working when its lease ends and the vault will lock"
+                    );
+                }
+            }
+            Err(_) => {
+                self.with_session(&token, |s, now| s.retry_renewal(now));
+                tracing::warn!("The KV token could not be renewed; trying again soon");
+            }
+        }
+    }
+
+    /// AppRole: sign in to replace `old`. A login the server rejects locks the
+    /// backend; one that could not be tried again is tried again soon.
+    async fn replace_token(&self, old: &str) {
+        match self.relogin(old).await {
+            Ok(_) => {}
+            Err(LoginError::Unavailable) => {
+                self.with_session(old, |s, now| s.retry_renewal(now));
+            }
+            Err(_) => {
+                self.invalidate(old, "token_expired").await;
+            }
+        }
+    }
+
+    // ── Startup checks ────────────────────────────────────────────────────────
+
+    /// Which server this is, from two unauthenticated answers: HashiCorp
+    /// Vault's health has members OpenBao's does not (`enterprise`,
+    /// `performance_standby`, `echo_duration_ms`); OpenBao's seal status has a
+    /// `commit_date` where Vault's has a `build_date`. The version number
+    /// cannot say: both projects are at 2.x. Anything else is `unknown`.
+    async fn detect_flavour(&self) -> &'static str {
+        let flavour = match self.api.health().await {
+            Ok(h) if h.vault_members => "vault",
+            Ok(_) => match self.api.seal_status().await {
+                Ok(s) if s.commit_date && !s.build_date => "openbao",
+                _ => "unknown",
+            },
+            Err(_) => "unknown",
+        };
+        *lock(&self.flavour) = flavour;
+        flavour
+    }
+
+    /// The checks every sign-in passes before the backend is unlocked: the
+    /// token can read its own lease, the mount is KV version 2, and the token
+    /// can read and list under the prefix and do nothing more.
+    async fn preflight(&self, token: &str) -> FerroResult<()> {
+        let unreadable = |what: &str| {
+            FerroError::Config(format!(
+                "the token cannot {what}. Add it to the token's policy (docs/kv-backend.md has a \
+                 minimal one)"
+            ))
+        };
+        let down = |e: ApiError| match e {
+            ApiError::BadResponse => FerroError::UnlockFailed(
+                "the KV store answered a startup check with something unexpected".to_string(),
+            ),
+            _ => FerroError::VaultUnavailable,
+        };
+
+        match self.api.lookup_self(token).await {
+            Ok(_) => {}
+            Err(ApiError::Forbidden) => return Err(unreadable("read auth/token/lookup-self")),
+            Err(e) => return Err(down(e)),
+        }
+
+        let mount = &self.mount;
+        let info = match self.api.mount_info(token, mount).await {
+            Ok(info) => info,
+            Err(ApiError::Forbidden | ApiError::NotFound) => {
+                return Err(FerroError::Config(format!(
+                    "vault.kv.mount {mount:?}: the token cannot read sys/internal/ui/mounts/{mount}, \
+                     which means the mount does not exist or the token has no access under it. \
+                     Check the mount and the token's policy (docs/kv-backend.md)"
+                )))
+            }
+            Err(e) => return Err(down(e)),
+        };
+        let is_kv = matches!(info.kind.as_str(), "kv" | "generic");
+        if info.path.trim_end_matches('/') != mount
+            || !is_kv
+            || info.version.as_deref() != Some("2")
+        {
+            return Err(FerroError::Config(format!(
+                "vault.kv.mount {mount:?} is not a KV version 2 mount (it is type {:?}, version {:?}). \
+                 Only KV version 2 is supported (docs/kv-backend.md)",
+                info.kind,
+                info.version.as_deref().unwrap_or("1")
+            )));
+        }
+
+        let p = &self.prefix;
+        let probes = [
+            format!("{mount}/metadata/{p}"),
+            format!("{mount}/metadata/{p}*"),
+            format!("{mount}/data/{p}"),
+            format!("{mount}/data/{p}*"),
+        ];
+        let caps = match self.api.capabilities(token, &probes).await {
+            Ok(c) => c,
+            Err(ApiError::Forbidden) => return Err(unreadable("call sys/capabilities-self")),
+            Err(e) => return Err(down(e)),
+        };
+        check_capabilities(&probes, &caps, self.allow_extra_privilege)
+    }
+
+    // ── Sync ──────────────────────────────────────────────────────────────────
+
+    /// List the prefix recursively and read each secret's metadata (and its
+    /// data's key names when its version changed). An `Err` means no usable
+    /// listing: the caller keeps the copy it has.
+    async fn walk(&self, cache: &HashMap<String, Cached>) -> FerroResult<Walked> {
+        let mount = self.mount.as_str();
+        let mut report = ExclusionReport::default();
+
+        // 1. The names, breadth first, bounded in depth and in count.
+        let mut names: Vec<String> = Vec::new();
+        let mut folders: VecDeque<(String, usize)> = VecDeque::from([(String::new(), 0)]);
+        let mut listed = 0usize;
+        while let Some((folder, depth)) = folders.pop_front() {
+            listed += 1;
+            if listed > self.limits.max_folders {
+                report.add(reason::LIMIT_REACHED, &map::secret_id(&folder));
+                continue;
+            }
+            let path = format!("{}{folder}", self.prefix);
+            let path = path.as_str();
+            let keys = self
+                .authed(|t| async move { self.api.list(&t, mount, path).await })
+                .await
+                .map_err(FerroError::from)?;
+            for key in keys {
+                let (entry, is_folder) = match key.strip_suffix('/') {
+                    Some(dir) => (dir, true),
+                    None => (key.as_str(), false),
+                };
+                let name = format!("{folder}{entry}");
+                if !map::valid_segment(entry) {
+                    report.add(reason::INVALID_PATH, &map::secret_id(&name));
+                } else if is_folder {
+                    if depth + 1 > self.limits.max_depth {
+                        report.add(reason::TOO_DEEP, &map::secret_id(&name));
+                    } else {
+                        folders.push_back((format!("{name}/"), depth + 1));
+                    }
+                } else if map::valid_name(&name) {
+                    names.push(name);
+                } else {
+                    report.add(reason::INVALID_PATH, &map::secret_id(&name));
+                }
+            }
+        }
+        names.sort();
+        if names.len() > self.limits.max_secrets {
+            for extra in names.split_off(self.limits.max_secrets) {
+                report.add(reason::LIMIT_REACHED, &map::secret_id(&extra));
+            }
+        }
+        if report.counts.contains_key(reason::LIMIT_REACHED)
+            || report.counts.contains_key(reason::TOO_DEEP)
+        {
+            tracing::warn!(
+                max_depth = self.limits.max_depth,
+                max_secrets = self.limits.max_secrets,
+                "The KV prefix is bigger than Ferrowarden reads: part of it is left out (see the excluded reasons of the vault_sync event)"
+            );
+        }
+
+        // 2. Each secret's metadata, and the key names of its data.
+        let mut out = Walked {
+            meta: CredentialMap::new(),
+            paths: HashMap::new(),
+            cache: HashMap::new(),
+            report: ExclusionReport::default(),
+        };
+        out.report = report;
+        for name in names {
+            let id = map::secret_id(&name);
+            if out.paths.contains_key(&id) {
+                // The same id for two names: not a thing to guess about.
+                out.report.add(reason::INVALID_PATH, &id);
+                continue;
+            }
+            let path = format!("{}{name}", self.prefix);
+            let path = path.as_str();
+            let metadata = match self
+                .authed(|t| async move { self.api.metadata(&t, mount, path).await })
+                .await
+            {
+                Ok(m) => m,
+                // Gone since it was listed.
+                Err(Fail::Api(ApiError::NotFound)) => continue,
+                Err(Fail::Api(ApiError::Forbidden)) => {
+                    out.report.add(reason::UNREADABLE, &id);
+                    continue;
+                }
+                Err(Fail::Api(ApiError::BadResponse)) => {
+                    out.report.add(reason::MALFORMED_METADATA, &id);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let created = match map::version_of(&metadata, Utc::now()) {
+                Err(code) => {
+                    out.report.add(code, &id);
+                    continue;
+                }
+                // No data was ever written: nothing to offer, nothing to say.
+                Ok(map::Version::None) => continue,
+                Ok(map::Version::Gone) => {
+                    out.report.add(reason::DELETED, &id);
+                    continue;
+                }
+                Ok(map::Version::Live { created }) => created,
+            };
+            let reserved = match map::read_custom_metadata(metadata.custom_metadata.as_ref()) {
+                Ok(r) => r,
+                Err(code) => {
+                    out.report.add(code, &id);
+                    continue;
+                }
+            };
+            // Bound to no host: never offered, and its data is not read.
+            if reserved.uris.is_empty() {
+                out.report.add(reason::NO_BINDING, &id);
+                continue;
+            }
+            let mapping = match cache.get(&name).filter(|c| is_current(c, &metadata)) {
+                Some(c) => c.mapping.clone(),
+                None => match self.read_mapping(path).await {
+                    Ok(m) => m,
+                    Err(Skip::Gone) => {
+                        out.report.add(reason::DELETED, &id);
+                        continue;
+                    }
+                    Err(Skip::Unreadable) => {
+                        out.report.add(reason::UNREADABLE, &id);
+                        continue;
+                    }
+                    Err(Skip::Malformed) => {
+                        out.report.add(reason::MALFORMED_DATA, &id);
+                        continue;
+                    }
+                    Err(Skip::Fail(e)) => return Err(e.into()),
+                },
+            };
+            let entry = map::build_entry(&id, &reserved, &mapping, created);
+            out.cache.insert(
+                name.clone(),
+                Cached {
+                    version: metadata.current_version,
+                    updated: metadata.updated_time.clone(),
+                    mapping,
+                },
+            );
+            out.paths.insert(id, name.clone());
+            out.meta.entry(name).or_default().push(entry);
+        }
+        Ok(out)
+    }
+
+    /// Read a secret's data to learn which keys it has, and keep nothing else.
+    async fn read_mapping(&self, path: &str) -> Result<Mapping, Skip> {
+        let mount = self.mount.as_str();
+        let body = match self
+            .authed(|t| async move { self.api.data(&t, mount, path).await })
+            .await
+        {
+            Ok(body) => body,
+            Err(Fail::Api(ApiError::NotFound)) => return Err(Skip::Gone),
+            Err(Fail::Api(ApiError::Forbidden)) => return Err(Skip::Unreadable),
+            Err(Fail::Api(ApiError::BadResponse)) => return Err(Skip::Malformed),
+            Err(e) => return Err(Skip::Fail(e)),
+        };
+        match map::parse_shape(&body) {
+            Ok(shape) => Ok(map::resolve_mapping(&shape)),
+            Err(map::DataError::NoData) => Err(Skip::Gone),
+            Err(map::DataError::Malformed) => Err(Skip::Malformed),
+        }
+    }
+
+    // ── Values ────────────────────────────────────────────────────────────────
+
+    /// One secret's data, read now, for one request.
+    async fn read_values(&self, id: &str, label: &str) -> FerroResult<BTreeMap<String, Value>> {
+        let name = match &*self.state.read().await {
+            State::Locked => return Err(FerroError::VaultLocked),
+            State::Unlocked(u) => u.paths.get(id).cloned(),
+        }
+        .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        let path = format!("{}{name}", self.prefix);
+        let mount = self.mount.as_str();
+        let body = match self
+            .authed(|t| {
+                let path = path.clone();
+                async move { self.api.data(&t, mount, &path).await }
+            })
+            .await
+        {
+            Ok(body) => body,
+            // Deleted or destroyed since the sync.
+            Err(Fail::Api(ApiError::NotFound)) => {
+                return Err(FerroError::CredentialNotFound(label.to_string()))
+            }
+            Err(Fail::Api(ApiError::Forbidden)) => return Err(unreadable("permission_denied")),
+            Err(Fail::Api(ApiError::BadResponse)) => return Err(unreadable("bad_response")),
+            Err(e) => return Err(e.into()),
+        };
+        match map::parse_values(&body) {
+            Ok(values) => Ok(values),
+            Err(map::DataError::NoData) => Err(FerroError::CredentialNotFound(label.to_string())),
+            Err(map::DataError::Malformed) => Err(unreadable("malformed_data")),
+        }
+    }
+}
+
+/// Why one secret could not be turned into a credential.
+enum Skip {
+    Gone,
+    Unreadable,
+    Malformed,
+    /// Not about this secret: the sync as a whole failed.
+    Fail(Fail),
+}
+
+/// A failure while reading a requested value. The cause is not shown to the
+/// agent (one generic error); the log gets the fixed code, never a name or
+/// any data.
+fn unreadable(code: &'static str) -> FerroError {
+    tracing::warn!(reason = code, "A KV secret could not be read");
+    FerroError::Internal("vault returned an error".to_string())
+}
+
+fn is_current(cached: &Cached, meta: &SecretMetadata) -> bool {
+    cached.version == meta.current_version && cached.updated == meta.updated_time
+}
+
+/// The result of one walk of the prefix.
+struct Walked {
+    meta: CredentialMap,
+    paths: HashMap<String, String>,
+    cache: HashMap<String, Cached>,
+    report: ExclusionReport,
+}
+
+/// The capabilities `read` and `list` are what Ferrowarden needs; anything
+/// else is more than it should have. `probes` are the four paths asked about
+/// (metadata and data, the prefix itself and `prefix*`), `caps` what the token
+/// may do on each, in the same order.
+fn check_capabilities(
+    probes: &[String],
+    caps: &[Vec<String>],
+    allow_extra: bool,
+) -> FerroResult<()> {
+    const WANTED: [&str; 2] = ["read", "list"];
+    let has = |i: usize, cap: &str| {
+        caps[i].iter().any(|c| c == cap || c == "root") && !caps[i].iter().any(|c| c == "deny")
+    };
+    // (the probe, the capability): read and list on the metadata of the
+    // prefix, read on its data.
+    for (i, cap) in [(1usize, "read"), (1, "list"), (3, "read")] {
+        if !has(i, cap) {
+            return Err(FerroError::Config(format!(
+                "the token has no `{cap}` capability on `{}`, which Ferrowarden needs to read the \
+                 secrets under vault.kv.prefix. Grant it in the token's policy (docs/kv-backend.md \
+                 has a minimal one)",
+                probes[i]
+            )));
+        }
+    }
+    let mut extra: Vec<String> = Vec::new();
+    for (probe, caps) in probes.iter().zip(caps) {
+        let more: Vec<&str> = caps
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !WANTED.contains(c) && *c != "deny")
+            .collect();
+        if !more.is_empty() {
+            extra.push(format!("`{}` on `{probe}`", more.join("`, `")));
+        }
+    }
+    if extra.is_empty() {
+        return Ok(());
+    }
+    if allow_extra {
+        tracing::warn!(
+            "The KV token can do more than read and list (allowed by vault.kv.allow_extra_privilege)"
+        );
+        return Ok(());
+    }
+    Err(FerroError::Config(format!(
+        "the token can do more than read and list under vault.kv.prefix: {}. Ferrowarden only reads \
+         here, so a token that can write is more than it needs and more than a leak should give. \
+         Use a policy that grants read and list only (docs/kv-backend.md), or set \
+         vault.kv.allow_extra_privilege = true to start anyway",
+        extra.join("; ")
+    )))
+}
+
+impl Vault for KvVault {
+    fn name(&self) -> &'static str {
+        "kv"
+    }
+
+    fn lock_cause(&self) -> &'static str {
+        *lock(&self.inner.cause)
+    }
+
+    async fn status(&self) -> FerroResult<VaultStatus> {
+        Ok(match &*self.inner.state.read().await {
+            State::Unlocked(u) => VaultStatus {
+                status: "unlocked".to_string(),
+                user_email: None,
+                last_sync: u.last_sync.map(|t| t.to_rfc3339()),
+            },
+            State::Locked => VaultStatus {
+                status: "locked".to_string(),
+                user_email: None,
+                last_sync: None,
+            },
+        })
+    }
+
+    async fn unlock(&self, _password: Zeroizing<String>) -> FerroResult<()> {
+        Err(FerroError::UnlockFailed(
+            "the KV backend does not unlock with a password: it signs in with the AppRole or \
+             token files of vault.kv"
+                .to_string(),
+        ))
+    }
+
+    fn self_unlock_mode(&self) -> Option<&'static str> {
+        Some(self.inner.creds.method().as_str())
+    }
+
+    async fn self_unlock(&self) -> FerroResult<()> {
+        let inner = &self.inner;
+        let _gate = inner.gate.lock().await;
+        inner.detect_flavour().await;
+
+        let session = inner
+            .creds
+            .login(&inner.api, &*inner.clock)
+            .await
+            .map_err(|e| match e {
+                LoginError::Rejected => FerroError::UnlockFailed(match inner.creds.method() {
+                    KvAuth::AppRole => {
+                        "the KV store rejected the AppRole login: check the role ID and \
+                    the secret ID (a secret ID may be single-use or expired)"
+                            .to_string()
+                    }
+                    KvAuth::Token => "the KV store does not accept the token".to_string(),
+                }),
+                LoginError::Unavailable => FerroError::VaultUnavailable,
+                LoginError::BadResponse => FerroError::UnlockFailed(
+                    "the KV store answered the login with something unexpected".to_string(),
+                ),
+                LoginError::Files(message) => FerroError::Config(message),
+            })?;
+        #[cfg(test)]
+        inner.logins.fetch_add(1, Ordering::SeqCst);
+        inner.preflight(&session.token).await?;
+
+        *lock(&inner.session) = Some(session);
+        *inner.state.write().await = State::Unlocked(Box::new(Unlocked {
+            meta: CredentialMap::new(),
+            paths: HashMap::new(),
+            cache: HashMap::new(),
+            last_sync: None,
+            last_report: None,
+            pending_report: None,
+            excluded_count: 0,
+        }));
+        inner.set_cause("vault_locked");
+        if inner.managed_prefix_set {
+            tracing::warn!(
+                "vault.kv.managed_prefix is set, but creating and rotating credentials with the KV backend are not available yet (part 3 of #75)"
+            );
+        }
+        self.start_renewer();
+        Ok(())
+    }
+
+    async fn lock(&self) {
+        let _gate = self.inner.gate.lock().await;
+        self.inner.lock_inner("vault_locked").await;
+    }
+
+    async fn sync(&self) -> FerroResult<()> {
+        let inner = &self.inner;
+        let _gate = inner.gate.lock().await;
+        let cache = match &*inner.state.read().await {
+            State::Locked => return Err(FerroError::VaultLocked),
+            State::Unlocked(u) => u.cache.clone(),
+        };
+        let walked = inner.walk(&cache).await?;
+
+        let mut guard = inner.state.write().await;
+        let State::Unlocked(u) = &mut *guard else {
+            return Err(FerroError::VaultLocked);
+        };
+        let report = walked.report;
+        u.meta = walked.meta;
+        u.paths = walked.paths;
+        u.cache = walked.cache;
+        u.last_sync = Some(Utc::now());
+        u.excluded_count = report.total();
+        // Reported when it changes, not at every sync.
+        u.pending_report =
+            (!report.is_empty() && u.last_report.as_ref() != Some(&report)).then(|| report.clone());
+        u.last_report = Some(report);
+        Ok(())
+    }
+
+    async fn list_credentials(&self) -> FerroResult<Listing> {
+        let mut guard = self.inner.state.write().await;
+        let State::Unlocked(u) = &mut *guard else {
+            return Err(FerroError::VaultLocked);
+        };
+        Ok(Listing {
+            map: u.meta.clone(),
+            excluded: u.pending_report.take(),
+            excluded_count: u.excluded_count,
+        })
+    }
+
+    async fn get_value(
+        &self,
+        value: Builtin,
+        id: &str,
+        label: &str,
+    ) -> FerroResult<Zeroizing<String>> {
+        let not_found = || FerroError::CredentialNotFound(label.to_string());
+        let key = match value {
+            Builtin::Password => None,
+            Builtin::Username => Some(map::KEY_USERNAME),
+            Builtin::Totp => Some(map::KEY_TOTP),
+            Builtin::Notes => Some(map::KEY_NOTES),
+            // Cards do not exist in KV, and a rotation's pending value is part 3.
+            Builtin::Card(_) | Builtin::Next => return Err(not_found()),
+        };
+        let mut values = self.inner.read_values(id, label).await?;
+        let shape: BTreeMap<String, Shape> =
+            values.iter().map(|(k, v)| (k.clone(), v.shape())).collect();
+        let mapping = map::resolve_mapping(&shape);
+        let key = match key {
+            None => mapping.password.ok_or_else(not_found)?,
+            Some(k) => {
+                let present = match value {
+                    Builtin::Username => mapping.username,
+                    Builtin::Totp => mapping.totp,
+                    _ => mapping.notes,
+                };
+                if !present {
+                    return Err(not_found());
+                }
+                k.to_string()
+            }
+        };
+        let Some(Value::Text(text)) = values.remove(&key) else {
+            return Err(not_found());
+        };
+        if value == Builtin::Totp {
+            // The code, never the stored secret. A specification that cannot
+            // produce a code is the same as no TOTP.
+            return totp::code(&text, unix_now()).ok_or_else(not_found);
+        }
+        Ok(text)
+    }
+
+    async fn get_field(
+        &self,
+        id: &str,
+        field: &str,
+        label: &str,
+    ) -> FerroResult<Zeroizing<String>> {
+        let not_found = || FerroError::CredentialNotFound(label.to_string());
+        // Ferrowarden's own keys are never a field to read: the same answer as
+        // for a key the secret does not have, before anything is read.
+        if map::is_reserved_key(field) {
+            return Err(not_found());
+        }
+        let mut values = self.inner.read_values(id, label).await?;
+        let shape: BTreeMap<String, Shape> =
+            values.iter().map(|(k, v)| (k.clone(), v.shape())).collect();
+        if !map::resolve_mapping(&shape)
+            .fields
+            .iter()
+            .any(|f| f == field)
+        {
+            return Err(not_found());
+        }
+        match values.remove(field) {
+            Some(Value::Text(text)) => Ok(text),
+            _ => Err(not_found()),
+        }
+    }
+
+    async fn managed_collection(&self) -> FerroResult<ManagedState> {
+        match &*self.inner.state.read().await {
+            State::Locked => Err(FerroError::VaultLocked),
+            State::Unlocked(_) => Ok(ManagedState::Off),
+        }
+    }
+
+    async fn create_login(&self, _new: NewLogin) -> FerroResult<Option<String>> {
+        Err(FerroError::CredentialCreateDisabled)
+    }
+
+    async fn rotate_start(
+        &self,
+        _id: &str,
+        _label: &str,
+        _next: Zeroizing<String>,
+    ) -> FerroResult<String> {
+        Err(FerroError::CredentialCreateDisabled)
+    }
+
+    async fn rotate_commit(&self, _id: &str, _label: &str, _rotation_id: &str) -> FerroResult<()> {
+        Err(FerroError::CredentialCreateDisabled)
+    }
+
+    async fn rotate_abort(&self, _id: &str, _label: &str, _rotation_id: &str) -> FerroResult<()> {
+        Err(FerroError::CredentialCreateDisabled)
+    }
+
+    async fn server_flavour(&self) -> Option<&'static str> {
+        Some(self.inner.detect_flavour().await)
+    }
+
+    async fn backend_status(&self) -> Option<serde_json::Value> {
+        let now = self.inner.clock.now();
+        let ttl = lock(&self.inner.session)
+            .as_ref()
+            .and_then(|s| s.remaining(now))
+            .map(|d| d.as_secs());
+        Some(serde_json::json!({
+            "mount": self.inner.mount,
+            "auth": self.inner.creds.method().as_str(),
+            "flavour": *lock(&self.inner.flavour),
+            // Seconds the token has left; null when it does not expire or the
+            // vault is locked. Never the token.
+            "token_ttl_secs": ttl,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

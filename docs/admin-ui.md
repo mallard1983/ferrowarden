@@ -4,6 +4,8 @@ Ferrowarden has an optional web UI for its operator. It covers sign-in, a status
 
 The UI is **off by default**. When you turn it on, it listens on its own port, separate from the agent and admin API.
 
+> **With the [KV backend](kv-backend.md) the UI cannot sign in yet.** Its sign-in uses the Vaultwarden master password, which a KV store does not have. The sign-in page and the sign-in POST answer `501` and say so, read nothing from the form and start no session. Signing in through the store comes with part 2 of #75. Until then, use the admin API with the admin key (approvals can be decided there).
+
 ---
 
 ## What you get

@@ -27,7 +27,6 @@ pub mod enc;
 pub mod hardening;
 pub mod keys;
 pub mod rotate;
-pub mod totp;
 pub mod write;
 
 use std::collections::HashMap;

@@ -545,6 +545,7 @@ async fn harness_all(
             allow_hidden_passwords,
             allow_cards,
             managed: Default::default(),
+            kv: Default::default(),
             credentials: VaultCredentials {
                 client_id: Some(Zeroizing::new(CLIENT_ID.into())),
                 client_secret: Some(Zeroizing::new(client_secret().into())),
@@ -728,6 +729,7 @@ async fn a_rejected_api_key_is_an_unlock_failure() {
         allow_hidden_passwords: false,
         allow_cards: false,
         managed: Default::default(),
+        kv: Default::default(),
         credentials: VaultCredentials {
             client_id: Some(Zeroizing::new(CLIENT_ID.into())),
             client_secret: Some(Zeroizing::new("wrong".into())),
@@ -1323,6 +1325,7 @@ async fn webvault_vault_with(
             allow_hidden_passwords,
             allow_cards,
             managed: Default::default(),
+            kv: Default::default(),
             credentials: VaultCredentials {
                 client_id: Some(Zeroizing::new(CLIENT_ID.into())),
                 client_secret: Some(Zeroizing::new(client_secret().into())),
