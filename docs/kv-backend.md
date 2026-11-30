@@ -280,7 +280,7 @@ Signing in, at startup and at every login after a lock, runs these in order, and
 
 ## The admin UI
 
-The admin UI signs in with the Vaultwarden master password, which a KV store does not have. With the KV backend its sign-in page and its sign-in POST **refuse clearly** (HTTP 501, "Sign-in is not available ... part 2 of #75") and read nothing from the form; no session can be started. Signing in through the store (userpass with login MFA, and local accounts as a fallback) is part 2. Until then use the admin API with the admin key: approvals can be decided there ([approvals.md](approvals.md)).
+The admin UI signs in with the Vaultwarden master password, which a KV store does not have. Until part 2, a KV deployment enrols its approvers on the host (`docker compose exec ferrowarden-kv /app/ferrowarden approver add NAME`) and approves with their one-time codes, through the admin API or the page behind the notification link ([read-write-credentials.md](read-write-credentials.md)); the link's page needs no sign-in. With the KV backend its sign-in page and its sign-in POST **refuse clearly** (HTTP 501, "Sign-in is not available ... part 2 of #75") and read nothing from the form; no session can be started. Signing in through the store (userpass with login MFA, and local accounts as a fallback) is part 2. Until then use the admin API with the admin key: approvals can be decided there ([approvals.md](approvals.md)).
 
 ## Security properties and limits
 

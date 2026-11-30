@@ -117,14 +117,15 @@ Replace `<ferrowarden-host>` in the examples below with the hostname or IP of th
 
 ### Approving sensitive credentials
 
-A credential that should not be used without a person is marked in the vault (a `ferrowarden_approval` custom field with the value `required`) or per key (the key's `approval` patterns). An agent that uses it is held, you get a notification, and you decide in the admin UI (Approvals) or with the admin API. See [approvals.md](approvals.md). The day-to-day:
+A credential that should not be used without a person is marked in the vault (a `ferrowarden_approval` custom field with the value `required`) or per key (the key's `approval` patterns). An agent that uses it is held, you get a notification, and you decide in the admin UI (Approvals), on the page behind the notification's link, or with the admin API. Approving through the API or the link takes an **approver's one-time code**, not just the admin key: enrol an approver first (`docker compose exec ferrowarden /app/ferrowarden approver add NAME`, or the admin UI's Approvers page). See [approvals.md](approvals.md) and [read-write-credentials.md](read-write-credentials.md). The day-to-day:
 
 ```sh
 # What is waiting, and which grants are live
 curl -s https://<ferrowarden-host>:3000/v1/admin/approvals -H "X-Admin-Key: $ADMIN_KEY"
-# Approve for 15 minutes, or deny
+# Approve for 15 minutes (the approver's name and the code from their authenticator app), or deny (no code)
 curl -s -X POST https://<ferrowarden-host>:3000/v1/admin/approvals/<id>/approve \
-  -H "X-Admin-Key: $ADMIN_KEY" -H "Content-Type: application/json" -d '{"minutes": 15}'
+  -H "X-Admin-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"minutes": 15, "approver": "alice", "code": "123456"}'
 curl -s -X POST https://<ferrowarden-host>:3000/v1/admin/approvals/<id>/deny -H "X-Admin-Key: $ADMIN_KEY"
 # End a grant early
 curl -s -X DELETE https://<ferrowarden-host>:3000/v1/admin/grants/<grant-id> -H "X-Admin-Key: $ADMIN_KEY"
@@ -441,7 +442,7 @@ Agents can ask Ferrowarden to create a credential, or to rotate the password of 
 2. Set `vault.managed.collection` (`FERROWARDEN_VAULT__MANAGED__COLLECTION`) to its name or id, and restart. With file unlock, Ferrowarden refuses to start when the collection is not usable, and says why.
 3. Give a key a `create` list: `curl -s -X PATCH .../v1/admin/keys/<id> -H "X-Admin-Key: $ADMIN_KEY" -H "Content-Type: application/json" -d '{"create": ["agent_*"]}'`. It is the key's own permission; it does not follow from `credentials` or `methods`. To let it also **rotate** passwords of items in the collection, give it a `rotate` list the same way (`-d '{"rotate": ["agent_*"]}'`).
 
-Every create (kind `create`), and the start of every rotation (kind `rotate`), is held for approval: approve with `POST /v1/admin/approvals/<id>/approve` and **no body** (neither has a duration), or in the admin UI. A rotation that an agent started and never finished shows under "Rotations in progress" on the Approvals page, where you can abort it (or with `POST /v1/admin/credentials/<name>/rotate/abort`). The managed collection and whether it is usable are in `GET /v1/admin/status` (`managed_collection`) and on the UI's status page.
+Every create (kind `create`), and the start of every rotation (kind `rotate`), is held for approval: approve with `POST /v1/admin/approvals/<id>/approve` and a body of just `{"approver": "NAME", "code": "123456"}` (neither has a duration), or in the admin UI. A rotation that an agent started and never finished shows under "Rotations in progress" on the Approvals page, where you can abort it (or with `POST /v1/admin/credentials/<name>/rotate/abort`). The managed collection and whether it is usable are in `GET /v1/admin/status` (`managed_collection`) and on the UI's status page.
 
 If it stops working later (someone made the collection "View only", turned on "Hide passwords", renamed it, or deleted it), agents get `503 managed_collection_unavailable` with a `reason`, and the log and a `vault_sync` event say so once. Nothing is written elsewhere in the meantime. Items created by agents have a `ferrowarden_created_by` field naming the key.
 

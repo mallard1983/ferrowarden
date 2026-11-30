@@ -30,7 +30,7 @@ handler -> EventLog::emit -> ring buffer, event writer -> stdout / file / syslog
 | `vault` | The vault locked; an unlock or a sync failed; and a recovery notice when the vault unlocks again after a lock was notified | high, recovery normal |
 | `admin` | A key was created, revoked or had its policy changed; a successful admin UI sign-in; an agent **created a credential**, or a rotation was **committed or aborted** ([managed-credentials.md](managed-credentials.md): the name and the key, never a password) | normal |
 | `system` | Security events were dropped (`events_dropped`); notifications were dropped; notifications paused by the hourly cap | high |
-| `approval` | A request is waiting for a person to approve or deny it: **one** prompt per new approval ([approvals.md](approvals.md)). Decisions and expiry are events, not prompts | high |
+| `approval` | A request is waiting for a person to approve or deny it: **one** prompt per new approval ([approvals.md](approvals.md)); the prompt's link opens a page that needs an approver's one-time code to approve, and says so. Decisions and expiry are events, not prompts | high |
 | `rotation` | The daily rotation check found a credential that is due, overdue or stuck mid-rotation: **one digest** per check, only when there is something to report ([The rotation digest](#the-rotation-digest)) | high when anything is overdue, otherwise normal |
 
 A single failed key or password is not an alert; five from one address in five minutes is. Failures from the agent API, the admin API and the admin UI count together. Events that are not in this table (reads, rate limiting, startup, UI sign-outs, and a forward that failed for another reason such as an unreachable target) are never notified.
@@ -201,24 +201,24 @@ The `approval` category is on by default, because an approval nobody hears about
 | target host **and port** | Shown with `:port` when the port is not the default |
 | **path** | As the agent sent it, **without the query string or fragment**, cut to 200 characters, printable ASCII only. It may contain placeholders such as `{{vault:name:username}}`, which are names, never values |
 | approval id, when it closes | |
-| link | `<ui.public_url>/approvals/<id>` when `ui.public_url` is set; otherwise the text says to open the Approvals page of the admin UI |
+| link | `<ui.public_url>/approvals/<id>` when `ui.public_url` is set (it leads to a page that needs no sign-in: it approves with an approver's one-time code, and the prompt says so); otherwise the text says to open the Approvals page of the admin UI |
 
 Still never in it: credential values (none has been read yet), the query string, headers, the body, tokens or anything Vaultwarden said. The path is chosen by the agent: treat it as text from the agent. If a notifier crossing a network you do not control is a concern, use an `https://` notifier, or leave `approval` out of `events` and watch the Approvals page of the admin UI instead.
 
 > **Ferrowarden: approval needed**
-> Key "homelab-agent" (id 3f2b8c1e) wants to use proxmox_root for GET pve.example.com:8006/api2/json/nodes. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
+> Key "homelab-agent" (id 3f2b8c1e) wants to use proxmox_root for GET pve.example.com:8006/api2/json/nodes. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
 
 In the webhook body the event object has an `approval` member with `id`, `kind`, `method`, `target`, `path`, `expires_at` and `link` (when set).
 
 A request that uses a **payment card** ([approvals.md](approvals.md#cards-every-use)) sends the same prompt, in the same category, with `kind` `card_use`. It says plainly that this is a **PAYMENT CARD**, names the card and which of its values the request uses (`number`, `code`, ...), the method, host and path (no query), and that approving covers **this one request only**: the next use, even of an identical request, asks again. It also names the other credentials the request uses, since the one approval covers them for this request. Never a value or a digit. The webhook's `approval` member has a `card` list (`name`, `values`) and, when the request uses other credentials, `card_also_uses` (their names).
 
 > **Ferrowarden: approval needed**
-> Key "shopper" (id 3f2b8c1e) wants to use the PAYMENT CARD Visa (code, number) for POST shop.example.com/pay. Approving covers this one request only: the next use of the card, even an identical request, asks again. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
+> Key "shopper" (id 3f2b8c1e) wants to use the PAYMENT CARD Visa (code, number) for POST shop.example.com/pay. Approving covers this one request only: the next use of the card, even an identical request, asks again. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
 
 A request to **create a credential** ([managed-credentials.md](managed-credentials.md)) sends the same prompt, in the same category, with what the agent asked for instead of a request: the key, the credential name, the username, the URLs, the length and character set of the password, whether the new item will need approval too, and the collection it goes to. There is no method, target or path (`kind` is `create` and the `approval` member has a `create` object), and no value: none has been generated yet. The names and URLs are chosen by the agent, so they are cleaned like every other field.
 
 > **Ferrowarden: approval needed**
-> Key "homelab-claude" (id 3f2b8c1e) wants to create the credential agent_keycloak_admin with username admin for https://keycloak.example.com in the collection Ferrowarden managed: a 32-character alphanumeric password that Ferrowarden generates and the agent never sees. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC. If an approval is opened and no notifier is configured, Ferrowarden logs a warning once; the admin UI and the admin API still work.
+> Key "homelab-claude" (id 3f2b8c1e) wants to create the credential agent_keycloak_admin with username admin for https://keycloak.example.com in the collection Ferrowarden managed: a 32-character alphanumeric password that Ferrowarden generates and the agent never sees. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC. If an approval is opened and no notifier is configured, Ferrowarden logs a warning once; the admin UI and the admin API still work.
 
 ## The rotation digest
 

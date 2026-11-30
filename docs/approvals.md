@@ -2,7 +2,7 @@
 
 Some credentials should not be used without a person saying yes: the Proxmox root token, the firewall, the NAS admin account. You want the agent to **ask**, rather than have blanket access or none at all.
 
-With approval, a request that uses such a credential is **held**. Ferrowarden does not fetch the value from the vault and does not open a connection to the target. It sends you a prompt through your notifier, you approve or deny in the admin web UI (or with the admin API), and the request goes on or is refused. The agent's own key can never decide.
+With approval, a request that uses such a credential is **held**. Ferrowarden does not fetch the value from the vault and does not open a connection to the target. It sends you a prompt through your notifier, you approve or deny in the admin web UI, with an **approver's one-time code** through the admin API or the link in the prompt, and the request goes on or is refused. The agent's own key can never decide, and neither can the admin key alone: approving without the admin UI takes an [approver's code](read-write-credentials.md#approvers-and-their-codes). A worked example, one token for reading and one for writing, is in [read-write-credentials.md](read-write-credentials.md).
 
 This page describes what it does, how to turn it on and where it stops. For the API see [api-reference.md](api-reference.md#approvals) and [openapi.yaml](openapi.yaml).
 
@@ -106,9 +106,10 @@ Many services issue separate credentials for reading and for writing (Proxmox ha
 **The approver chooses the length, up to the maximum.**
 
 - **Admin web UI:** the form shows the effective maximum and which item set it, offers only the presets (5, 15, 60, 240 minutes) that fit, and refuses a longer number with a message that names the maximum. Nothing is cut to fit.
-- **Admin API:** `POST /v1/admin/approvals/{id}/approve` with `{ "minutes": N }`. Longer than the effective maximum is `400` with `code` `grant_too_long`, naming the maximum; the approval stays open.
+- **Admin API:** `POST /v1/admin/approvals/{id}/approve` with `{ "minutes": N, "approver": "NAME", "code": "123456" }`. Longer than the effective maximum is `400` with `code` `grant_too_long`, naming the maximum; the approval stays open.
+- **The page behind a notification link:** the same duration choice as the admin UI form (the effective maximum, the presets that fit, a number), with the approver's name and code. See [below](#deciding).
 
-**With an effective maximum of `0`** (a covered item needs approval for every use) approving lets exactly the request through that was held, or its identical retry if it was not held (within `approval.pending_ttl_secs`), and makes no grant. It is the mechanism of [cards](#cards-every-use): identified by a fingerprint of the request as the agent sent it (key, method, URL, headers, body, `capture` entries, the items and the sessions it uses). The next use asks again. In the UI there is no duration field: the button approves this one request, and the page says so. In the API the body is **absent, `{}` or `{ "minutes": 0 }`** (any `minutes` above 0 is `400` `grant_too_long`), and the answer has `"one_shot": true` and `"max_minutes": 0`. The approval's `kind` stays `forward`; `one_shot` and `max_minutes` tell them apart. The `forward` event's `approval` detail is `one_shot`.
+**With an effective maximum of `0`** (a covered item needs approval for every use) approving lets exactly the request through that was held, or its identical retry if it was not held (within `approval.pending_ttl_secs`), and makes no grant. It is the mechanism of [cards](#cards-every-use): identified by a fingerprint of the request as the agent sent it (key, method, URL, headers, body, `capture` entries, the items and the sessions it uses). The next use asks again. In the UI there is no duration field: the button approves this one request, and the page says so. In the API the body has no `minutes`, or `{ "minutes": 0 }` (any `minutes` above 0 is `400` `grant_too_long`), and still the approver and code, and the answer has `"one_shot": true` and `"max_minutes": 0`. The approval's `kind` stays `forward`; `one_shot` and `max_minutes` tell them apart. The `forward` event's `approval` detail is `one_shot`.
 
 ## What the agent sees
 
@@ -119,7 +120,7 @@ The gate is the last check of `POST /v1/forward`: after the key's policy, the va
 3. Otherwise the request is **held** for up to `approval.wait_secs` (60 by default). If an approval for the same key, origin and items is already open, the request waits on it and no second prompt is sent. If not, one is opened and a prompt goes out.
    - **Approved** while it waits: the request goes on and the answer is the target's.
    - **Denied**: `403`, `code` `approval_denied`. The agent should stop and tell its human.
-   - **Nobody decided** when the wait ends: `403`, `code` `approval_pending`, with an `approval_id`. The message tells the agent to ask its human to approve in the Ferrowarden admin UI and then **retry the same request**.
+   - **Nobody decided** when the wait ends: `403`, `code` `approval_pending`, with an `approval_id`. The message tells the agent to ask its human to approve and then **retry the same request**.
    - The client **disconnects**: the approval stays open, and the retry will find it.
 
 ```json
@@ -144,18 +145,30 @@ These codes are stable, and are also the event reason codes ([events.md](events.
 
 **Admin web UI.** The **Approvals** page lists the approvals waiting for a decision and the live grants. The navigation shows how many are waiting. The page of one approval shows the agent key, the credentials and why each needs approval, the method, the target's scheme, host and port, the path, the full URL **as the agent sent it** (with placeholders, never values), the request id and when the approval was opened and closes. Approve takes a duration: presets of 5, 15, 60 and 240 minutes (only those up to the approval's maximum), or a number of minutes from 1 to the approval's maximum (`approval.max_grant_minutes`, or less when an item's `ferrowarden_approval_max_minutes` is lower: the page says which). With a maximum of 0 there is no duration: the button approves this one request. Deny needs nothing more.
 
-Approve, Deny and Revoke are **sensitive actions**, like creating a key: they need a sign-in with the vault master password within the last 10 minutes, the session's CSRF token and a same-origin request. A link in a notification opens the approval page; it asks you to sign in first when needed, and brings you back. The id in a link is **not** a capability: it is unguessable (at least 128 bits), but approving always needs a signed-in session. The approver recorded in events is the vault account you signed in as.
+Approve, Deny and Revoke here are **sensitive actions**, like creating a key: they need a sign-in with the vault master password within the last 10 minutes, the session's CSRF token and a same-origin request. The approver recorded in events is the vault account you signed in as, and no code is asked for: the sign-in is the proof. With the KV backend the UI has no sign-in yet ([kv-backend.md](kv-backend.md)), so approving there is done with an approver's code, from the API or the notification page.
+
+**The page behind a notification link.** The link in a prompt (`<ui.public_url>/approvals/<id>`) opens a page on the UI server that needs **no sign-in**. It shows the request as the agent sent it (placeholders, never a value) and a form: the approver's name, the current code from their authenticator app, and the same duration choice as the admin UI. **The link alone approves nothing**: a right code does. The id in a link is not a capability either. The page:
+
+- checks the code with the same function as the admin API: a code works once, wrong codes count towards the lockout (5 per client address, 10 in all, in 15 minutes), and with no approver enrolled nothing is accepted (the page says so);
+- has a form token instead of a session's CSRF token, made for that one approval and good for 15 minutes (an HMAC under a key made at start, so a restart ends every open form), and needs the same-origin proof;
+- is served only while the approval is pending. A decided, expired, cleared or unknown approval is one neutral "no longer pending" page, with nothing about the approval;
+- offers **Deny** without a code, with only the form token;
+- is served on the UI listener like every UI page, so the UI's own rules apply: HTTPS (or a trusted proxy, or `ui.insecure_http`), the strict security headers, no script. It works when the UI binds to localhost only; `ui.public_url` only decides what the link in the prompt says (it can be the address you reach the UI at through a tunnel or proxy).
+
+The approver recorded is the approver's name, and the events say `via` `link`.
+
+**Admin API** (the admin key **and** an approver's code):
 
 **Admin API** (the admin key, for automation):
 
 | Route | |
 |---|---|
 | `GET /v1/admin/approvals` | the pending approvals and the live grants |
-| `POST /v1/admin/approvals/{id}/approve` | a `forward` approval: body `{ "minutes": N }`, required, 1 to the approval's `max_minutes` (at most `approval.max_grant_minutes`), strict JSON, no default; longer is `400` `grant_too_long`. A `forward` approval whose `max_minutes` is `0`, a `create`, a `rotate` and a `card_use` approval: **no body** (or `{}`; a `forward` one also takes `{ "minutes": 0 }`); a `minutes` on a create, rotate or card use is a `400`. The answer says the `kind` |
+| `POST /v1/admin/approvals/{id}/approve` | **every kind** needs `"approver"` and `"code"` in the body. A `forward` approval also needs `"minutes": N`, 1 to the approval's `max_minutes` (at most `approval.max_grant_minutes`), strict JSON, no default; longer is `400` `grant_too_long`. A `forward` approval whose `max_minutes` is `0`, a `create`, a `rotate` and a `card_use` approval take no `minutes` (a `forward` one also takes `{ "minutes": 0 }`); a `minutes` on a create, rotate or card use is a `400`. The answer says the `kind` |
 | `POST /v1/admin/approvals/{id}/deny` | no body |
 | `DELETE /v1/admin/grants/{id}` | end a grant early |
 
-The approver recorded for these is `admin_api`. An approval that is no longer pending (decided, expired or cleared) is a `409` and nothing changes. The agent API has no route that decides, and an agent key is refused on every admin route.
+Without `approver` and `code` the answer is `400` with `code` `approver_code_required`. A code that is wrong, used, for an approver that does not exist, or sent when none is enrolled is `403` `approver_code_invalid`, the same answer for each, and it counts towards the lockout; while the lockout holds even a right code is `429` `approver_locked`. The code is checked after the rest of the body, so a mistyped length uses none up. The approver recorded is the approver's name; for a denial and an ended grant (which need no code) it is `admin_api`. An approval that is no longer pending (decided, expired or cleared) is a `409` and nothing changes. The agent API has no route that decides, and an agent key is refused on every admin route.
 
 ## Grants
 
@@ -212,7 +225,7 @@ When Ferrowarden stops, held requests are answered `approval_pending` at once in
 
 ## Events and metrics
 
-Events (never a value): every approval event carries `kind` (`forward`, `create`, `rotate` or `card_use`; a card use has a `card_use` object with the card names and the names of the values used, and the `forward` event's `approval` detail is `card_use` once the gate let it through, with `card_use: true` on every forward that reached the card gate). `approval_requested` (key, credentials, reasons, method, host, path without query, approval id, expiry, link; for a create, the `create` object instead of the request; for a rotation, the `rotate` object), `approval_granted` (approver, minutes, the maximum it could have been, grant expiry), `approval_denied` (approver), `approval_expired` (with `cause`: `timeout`, `key_revoke`, `key_policy_change` or `vault_lock`), `grant_revoked` (approver, grant id) and `grant_expired`. The `forward` event has an `approval` detail when the gate ran: `granted_by_grant`, `approved_while_waiting`, `one_shot` (an item that needs approval for every use, approved for that one request), `card_use`, `pending`, `denied` or `limit_reached`. See [events.md](events.md).
+Events (never a value): every approval event carries `kind` (`forward`, `create`, `rotate` or `card_use`; a card use has a `card_use` object with the card names and the names of the values used, and the `forward` event's `approval` detail is `card_use` once the gate let it through, with `card_use: true` on every forward that reached the card gate). `approval_requested` (key, credentials, reasons, method, host, path without query, approval id, expiry, link; for a create, the `create` object instead of the request; for a rotation, the `rotate` object), `approval_granted` (approver, `via` `api`, `ui` or `link`, minutes, the maximum it could have been, grant expiry; a refused code is the same event with outcome `failure`, the approval id and the name given, never a code), `approval_denied` (approver), `approval_expired` (with `cause`: `timeout`, `key_revoke`, `key_policy_change` or `vault_lock`), `grant_revoked` (approver, grant id) and `grant_expired`. The `forward` event has an `approval` detail when the gate ran: `granted_by_grant`, `approved_while_waiting`, `one_shot` (an item that needs approval for every use, approved for that one request), `card_use`, `pending`, `denied` or `limit_reached`. See [events.md](events.md).
 
 Metrics: `ferrowarden_card_uses_total{outcome}` (`approved`, `denied`, `pending`, `limit_reached`; `ferrowarden_forward_approval_total{result}` also gains `card_use`), `ferrowarden_approval_requests_total{outcome}` (`granted`, `denied`, `expired`, `limit_reached`), `ferrowarden_approvals_pending`, `ferrowarden_approval_grants_active` and `ferrowarden_forward_approval_total{result}`. See [metrics.md](metrics.md).
 
@@ -228,6 +241,7 @@ Metrics: `ferrowarden_card_uses_total{outcome}` (`approved`, `denied`, `pending`
 ## What this does not protect against
 
 - **A grant is not tied to the shown request.** The approver sees one request, but approves its key, credentials and origin for the minutes chosen. A prompt-injected agent can use that window. Choose short grants for sensitive items, and revoke early.
+- **An approval takes a second factor the admin key does not have.** The admin API and the notification page approve only with an approver's one-time code, so a stolen admin key (or a script that holds it, or an agent that found it) cannot approve its own request. The approvers' secrets are in the data volume (mode 0600, not encrypted: the server must compute with them), so access to the volume is access to the codes; the admin key and the volume are two things to protect, not one. Enrolling an approver takes the admin UI or the container, never the admin API.
 - **The approver is a person.** The page shows the request as the agent sent it. An agent that disguises what it is doing (an innocent path that the target treats as destructive) is not stopped by Ferrowarden. Read the prompt.
 - **Approval does not make the target safe.** After a yes, the usual limits apply (host binding, target policy, scrubbing), and no more.
 - **It is not authentication of the agent.** It decides about requests that agent key makes.
