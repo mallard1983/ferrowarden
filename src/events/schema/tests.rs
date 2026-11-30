@@ -395,6 +395,8 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::RotationMismatch, "rotation_mismatch"),
         (Reason::PolicyChanged, "policy_changed"),
         (Reason::CredentialChanged, "credential_changed"),
+        (Reason::SecondFactorMissing, "second_factor_missing"),
+        (Reason::NotAuthorized, "not_authorized"),
     ];
     assert_eq!(all.len(), Reason::ALL.len());
     for ((reason, code), listed) in all.into_iter().zip(Reason::ALL) {

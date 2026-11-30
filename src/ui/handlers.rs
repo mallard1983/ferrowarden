@@ -24,13 +24,14 @@ use zeroize::Zeroizing;
 use crate::events::{Action, Outcome, Reason, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::ui::crypto::{self, Kdf};
+use crate::ui::kv_login::{self, KvError, Login};
 use crate::ui::lockout::LockedBy;
 use crate::ui::pages::{
     InsecurePage, LoginPage, ManagedView, MessagePage, Nav, NotifySenderRow, NotifyTestView,
     NotifyView, ProviderOption, RotationView, StatusPage, SudoInfo, TwoFactorPage,
 };
 use crate::ui::session::{
-    random_token, secrets_equal, Lookup, PendingCheck, PendingLogin, SessionView,
+    random_token, secrets_equal, Lookup, Method, PendingCheck, PendingLogin, SessionView,
 };
 use crate::ui::vw_login::{LoginOutcome, Provider, TwoFactorRequired, VwError};
 use crate::ui::web::{
@@ -48,7 +49,8 @@ const MSG_LOCKED: &str = "Too many attempts. Try again later.";
 const MSG_BUSY: &str = "Another sign-in is being checked. Wait a moment and try again.";
 const MSG_UPSTREAM: &str =
     "Ferrowarden could not complete the sign-in with Vaultwarden. Try again later.";
-const MSG_KV_NO_SIGN_IN: &str = "Sign-in to the admin UI is not available with the KV backend yet. It signs in with the Vaultwarden master password, and a KV store has none; signing in through the store comes with part 2 of #75. Until then, use the admin API with the admin key (docs/api-reference.md).";
+const MSG_KV_NOT_AUTHORIZED: &str = "This account may not administer Ferrowarden.";
+const MSG_KV_NO_MFA: &str = "This account has no second factor set up, and the admin UI requires one. Add login MFA (an authenticator app) to the account in the store.";
 const MSG_REJECTED: &str = "The request was rejected. Go back, reload the page and try again.";
 const MSG_BAD_REQUEST: &str = "The request could not be understood.";
 const MSG_NO_SUPPORTED_FACTOR: &str = "This account requires a second factor that the admin UI \
@@ -181,29 +183,6 @@ impl UiState {
         )
     }
 
-    /// The KV backend has no master password to sign in with, and the sign-in
-    /// through the store is not built yet: say so, and take nothing from the
-    /// form. A refusal, not a disabled listener, so that an operator who opens
-    /// the UI finds out why, and approvals stay one step from working when
-    /// part 2 lands.
-    fn kv_sign_in_refused(&self, ctx: &RequestContext, post: bool) -> Reply {
-        if post {
-            self.login_event(
-                ctx,
-                Outcome::Failure,
-                None,
-                None,
-                StatusCode::NOT_IMPLEMENTED,
-            );
-        }
-        self.message(
-            StatusCode::NOT_IMPLEMENTED,
-            "Sign-in is not available",
-            MSG_KV_NO_SIGN_IN,
-            None,
-        )
-    }
-
     pub(super) fn internal_error(&self) -> Reply {
         self.message(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -224,6 +203,7 @@ impl UiState {
 
     // ── events ───────────────────────────────────────────────────────────────
 
+    /// A `ui_login` event of the Vaultwarden sign-in.
     fn login_event(
         &self,
         ctx: &RequestContext,
@@ -232,26 +212,67 @@ impl UiState {
         provider: Option<Provider>,
         status: StatusCode,
     ) {
+        self.login_event_as(
+            ctx,
+            Method::Vaultwarden,
+            None,
+            outcome,
+            reason,
+            provider,
+            status,
+        );
+    }
+
+    /// A `ui_login` event of a sign-in by `method`. `account` (the username,
+    /// after validation) goes in only on a success and on a refusal of an
+    /// account whose password was right: never on another failure, because a
+    /// password typed into the username box must not reach the log.
+    #[allow(clippy::too_many_arguments)]
+    fn login_event_as(
+        &self,
+        ctx: &RequestContext,
+        method: Method,
+        account: Option<&str>,
+        outcome: Outcome,
+        reason: Option<Reason>,
+        provider: Option<Provider>,
+        status: StatusCode,
+    ) {
         let mut event = SecurityEvent::new(Action::UiLogin)
             .request(ctx)
             .outcome(outcome)
-            .status(status.as_u16());
+            .status(status.as_u16())
+            .detail("method", method.name());
         if let Some(reason) = reason {
             event = event.reason(reason);
         }
         if let Some(provider) = provider {
             event = event.detail("provider", provider.name());
         }
+        if let Some(account) = account {
+            event = event.detail("account", account);
+        }
         self.app.events.emit(event);
     }
 
     fn locked_event(&self, ctx: &RequestContext, by: LockedBy, provider: Option<Provider>) {
+        self.locked_event_as(ctx, Method::Vaultwarden, by, provider);
+    }
+
+    fn locked_event_as(
+        &self,
+        ctx: &RequestContext,
+        method: Method,
+        by: LockedBy,
+        provider: Option<Provider>,
+    ) {
         let mut event = SecurityEvent::new(Action::UiLogin)
             .request(ctx)
             .outcome(Outcome::Failure)
             .reason(Reason::LoginLockedOut)
             .status(StatusCode::TOO_MANY_REQUESTS.as_u16())
-            .detail("scope", by.as_str());
+            .detail("scope", by.as_str())
+            .detail("method", method.name());
         if let Some(provider) = provider {
             event = event.detail("provider", provider.name());
         }
@@ -302,7 +323,7 @@ impl UiState {
         }
     }
 
-    /// The login form.
+    /// The login form (the master password).
     fn login_page(
         &self,
         headers: &HeaderMap,
@@ -310,6 +331,69 @@ impl UiState {
         error: Option<&str>,
         notice: Option<&str>,
         next: Option<&str>,
+    ) -> Reply {
+        self.login_form(headers, status, error, notice, next, None)
+    }
+
+    /// The login form of the KV store: a username and a password.
+    async fn kv_login_page(
+        &self,
+        headers: &HeaderMap,
+        status: StatusCode,
+        error: Option<&str>,
+        notice: Option<&str>,
+        next: Option<&str>,
+    ) -> Reply {
+        let store = self.kv_store_name().await;
+        self.login_form(headers, status, error, notice, next, Some(store))
+    }
+
+    /// The sign-in form of the backend in use.
+    async fn sign_in_page(
+        &self,
+        headers: &HeaderMap,
+        status: StatusCode,
+        error: Option<&str>,
+        notice: Option<&str>,
+        next: Option<&str>,
+    ) -> Reply {
+        if self.kv.is_some() {
+            self.kv_login_page(headers, status, error, notice, next)
+                .await
+        } else {
+            self.login_page(headers, status, error, notice, next)
+        }
+    }
+
+    /// What the store is called on the page: the server's own name, learned
+    /// from it (unauthenticated) when it was not known yet.
+    async fn kv_store_name(&self) -> &'static str {
+        let known = self
+            .app
+            .vault
+            .backend_status()
+            .await
+            .and_then(|s| s["flavour"].as_str().map(str::to_string));
+        let flavour = match known.as_deref() {
+            Some("openbao") => "openbao",
+            Some("vault") => "vault",
+            _ => self.app.vault.server_flavour().await.unwrap_or("unknown"),
+        };
+        match flavour {
+            "openbao" => "OpenBao",
+            "vault" => "HashiCorp Vault",
+            _ => "KV store",
+        }
+    }
+
+    fn login_form(
+        &self,
+        headers: &HeaderMap,
+        status: StatusCode,
+        error: Option<&str>,
+        notice: Option<&str>,
+        next: Option<&str>,
+        kv_store: Option<&str>,
     ) -> Reply {
         let Some(token) = Self::login_token(headers) else {
             return self.internal_error();
@@ -322,6 +406,7 @@ impl UiState {
                 error,
                 notice,
                 next,
+                kv_store,
             }
             .render(),
         )
@@ -345,7 +430,9 @@ impl UiState {
         let (providers, hint) = {
             let mut slot = lock(&self.pending);
             match slot.peek(pending_id, ctx.client_ip, now) {
-                Ok(p) => (p.providers.clone(), p.email_hint.clone()),
+                // A KV sign-in has one second factor: the authenticator app.
+                Ok(p) if p.is_kv() => (vec![Provider::Authenticator], None),
+                Ok(p) => (p.providers().to_vec(), p.email_hint().map(str::to_string)),
                 Err(check) => return self.pending_gone(&check),
             }
         };
@@ -441,9 +528,10 @@ impl UiState {
         // `next` is built from fixed paths and a validated key id; it goes
         // through the same validator as one read from the query, so the
         // redirect can never carry anything else.
+        let login = view.method.login_path();
         let target = match safe_next(next) {
-            Some(next) => format!("/ui/login?m=sudo&next={next}"),
-            None => "/ui/login?m=sudo".to_string(),
+            Some(next) => format!("{login}?m=sudo&next={next}"),
+            None => format!("{login}?m=sudo"),
         };
         Err(Reply::redirect(&target))
     }
@@ -477,7 +565,7 @@ impl UiState {
         message: &str,
         link: Option<(&str, &str)>,
     ) -> Reply {
-        let email = self.account_email().await.unwrap_or_default();
+        let email = self.session_account(view).await;
         page(
             status,
             MessagePage {
@@ -509,13 +597,37 @@ impl UiState {
         next: Option<&str>,
         clear_pending: bool,
     ) -> Reply {
+        self.start_session_as(
+            ctx,
+            headers,
+            Method::Vaultwarden,
+            None,
+            provider,
+            next,
+            clear_pending,
+        )
+    }
+
+    /// [`start_session`](Self::start_session) for a sign-in by `method` as
+    /// `account` (the username of a KV or local account).
+    #[allow(clippy::too_many_arguments)]
+    fn start_session_as(
+        &self,
+        ctx: &RequestContext,
+        headers: &HeaderMap,
+        method: Method,
+        account: Option<&str>,
+        provider: Option<Provider>,
+        next: Option<&str>,
+        clear_pending: bool,
+    ) -> Reply {
         let now = self.now();
         let created = {
             let mut sessions = lock(&self.sessions);
             if let Some(old) = cookie_value(headers, SESSION_COOKIE) {
                 sessions.destroy(old);
             }
-            sessions.create(now)
+            sessions.create_for(now, method, account.map(str::to_string))
         };
         let Some((id, _csrf)) = created else {
             return self.internal_error();
@@ -527,7 +639,15 @@ impl UiState {
             lock(&self.pending).clear();
         }
         lock(&self.lockouts).record_success(ctx.client_ip);
-        self.login_event(ctx, Outcome::Success, None, provider, StatusCode::SEE_OTHER);
+        self.login_event_as(
+            ctx,
+            method,
+            account,
+            Outcome::Success,
+            None,
+            provider,
+            StatusCode::SEE_OTHER,
+        );
         let target = next
             .and_then(safe_next)
             .unwrap_or_else(|| "/ui/".to_string());
@@ -668,7 +788,7 @@ pub(super) async fn status_page(
     transport: &Transport,
     test: Option<NotifyTestView>,
 ) -> Reply {
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(view).await;
     let nav = Nav {
         current: "status",
         pending_approvals: ui.pending_approvals(),
@@ -807,9 +927,6 @@ pub async fn login_get(
     headers: HeaderMap,
     uri: Uri,
 ) -> Reply {
-    if ui.app.vault.name() == "kv" {
-        return ui.kv_sign_in_refused(&ctx, false);
-    }
     // `?m=` picks a fixed message; `?next=` is where to go after signing in.
     // Anything else, or a bad `next`, is ignored.
     let (code, next) = match uri
@@ -831,19 +948,21 @@ pub async fn login_get(
         }
         Auth::Expired => {
             return ui
-                .login_page(
+                .sign_in_page(
                     &headers,
                     StatusCode::OK,
                     None,
                     login_notice("session"),
                     next.as_deref(),
                 )
+                .await
                 .clear(SESSION_COOKIE)
         }
         Auth::None => {}
     }
     let notice = code.and_then(|m| login_notice(&m));
-    ui.login_page(&headers, StatusCode::OK, None, notice, next.as_deref())
+    ui.sign_in_page(&headers, StatusCode::OK, None, notice, next.as_deref())
+        .await
 }
 
 pub async fn login_post(
@@ -852,9 +971,8 @@ pub async fn login_post(
     Extension(transport): Extension<Transport>,
     request: Request,
 ) -> Reply {
-    // Before the body is read: nothing of the form is looked at.
-    if ui.app.vault.name() == "kv" {
-        return ui.kv_sign_in_refused(&ctx, true);
+    if ui.kv.is_some() {
+        return kv_login_post(&ui, &ctx, &transport, request).await;
     }
     let (parts, body) = request.into_parts();
     let headers = &parts.headers;
@@ -1104,6 +1222,22 @@ pub async fn twofa_post(
     let code = form.take("code");
     drop(form);
 
+    // A KV sign-in has one second factor and no provider to choose.
+    let is_kv = lock(&ui.pending)
+        .peek(pending_id, ctx.client_ip, ui.now())
+        .is_ok_and(|p| p.is_kv());
+    if is_kv {
+        return kv_verify_code(
+            &ui,
+            &ctx,
+            headers,
+            pending_id,
+            action.as_ref().map(|a| a.as_str()),
+            code,
+        )
+        .await;
+    }
+
     let Some(provider) = provider else {
         return ui.back_to_login(StatusCode::BAD_REQUEST, "Bad request", MSG_BAD_REQUEST);
     };
@@ -1316,6 +1450,439 @@ async fn verify_code(
                 VwError::Upstream => (Reason::UpstreamError, StatusCode::BAD_GATEWAY, MSG_UPSTREAM),
             };
             ui.login_event(ctx, Outcome::Failure, Some(reason), Some(provider), status);
+            ui.twofa_page(ctx, headers, Some(provider), status, Some(text), None)
+        }
+    }
+}
+
+// ── Sign-in: the KV store ─────────────────────────────────────────────────────
+//
+// The same order as the Vaultwarden sign-in: origin, form, CSRF, lockout, the
+// fields, the login gate, then the store. The store's words never reach a page
+// or an event (`kv_login.rs`); the user's token never leaves `kv_complete` and
+// the function that holds it for the second step.
+
+const MSG_KV_UPSTREAM: &str =
+    "Ferrowarden could not complete the sign-in with the KV store. Try again later.";
+const MSG_KV_NO_SUPPORTED_FACTOR: &str = "This account requires a second factor that the admin UI \
+cannot complete. The UI supports one authenticator app (TOTP) as login MFA. Change the account's \
+login MFA in the store, or sign in another way.";
+
+async fn kv_login_post(
+    ui: &UiState,
+    ctx: &RequestContext,
+    transport: &Transport,
+    request: Request,
+) -> Reply {
+    let Some(kv) = ui.kv.as_ref() else {
+        return ui.internal_error();
+    };
+    let (parts, body) = request.into_parts();
+    let headers = &parts.headers;
+
+    if !origin_ok(headers, transport) {
+        return ui.forbidden(ctx, "/ui/login", "origin_check_failed");
+    }
+    let mut form = match ui
+        .read_form(headers, body, &["csrf", "username", "password", "next"])
+        .await
+    {
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    let csrf = form.take("csrf");
+    if !login_csrf_ok(headers, csrf.as_ref()) {
+        return ui.forbidden(ctx, "/ui/login", "csrf_check_failed");
+    }
+    let (Some(username), Some(password)) = (form.take("username"), form.take("password")) else {
+        return ui.back_to_login(StatusCode::BAD_REQUEST, "Bad request", MSG_BAD_REQUEST);
+    };
+    // Validated again: the hidden field is as tamperable as a query string.
+    let next = form.take("next").and_then(|n| safe_next(&n));
+    drop(form);
+
+    // Lockouts come first: no upstream call.
+    let ip = ctx.client_ip;
+    let locked = lock(&ui.lockouts).check_password(ip, ui.now());
+    if let Err(by) = locked {
+        ui.locked_event_as(ctx, Method::KvUserpass, by, None);
+        return ui.message(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts",
+            MSG_LOCKED,
+            None,
+        );
+    }
+
+    if username.is_empty() || password.is_empty() {
+        return ui
+            .kv_login_page(
+                headers,
+                StatusCode::BAD_REQUEST,
+                Some("Enter the username and the password."),
+                None,
+                next.as_deref(),
+            )
+            .await;
+    }
+    // Refused here, as a wrong password: nothing is sent to the store, and
+    // the event does not say what was typed (it may be a password).
+    if !kv_login::valid_username(&username) {
+        return kv_invalid_credentials(ui, ctx, headers, next.as_deref()).await;
+    }
+
+    // One verification at a time, as for the master password: a burst of
+    // submissions is refused before any work, and is not counted.
+    let Ok(verifying) = ui.login_gate.clone().try_acquire_owned() else {
+        ui.login_event_as(
+            ctx,
+            Method::KvUserpass,
+            None,
+            Outcome::Failure,
+            Some(Reason::LoginLockedOut),
+            None,
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+        return ui.message(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Sign-in busy",
+            MSG_BUSY,
+            None,
+        );
+    };
+    let result = kv.login(&username, &password).await;
+    drop(password);
+    drop(verifying);
+
+    match result {
+        Ok(Login::Token(token)) => {
+            if kv.require_mfa {
+                // The sign-in completed without a second factor: not
+                // accepted, and the token is not kept.
+                kv.revoke(&token).await;
+                drop(token);
+                ui.login_event_as(
+                    ctx,
+                    Method::KvUserpass,
+                    None,
+                    Outcome::Failure,
+                    Some(Reason::SecondFactorMissing),
+                    None,
+                    StatusCode::FORBIDDEN,
+                );
+                return ui
+                    .back_to_login(
+                        StatusCode::FORBIDDEN,
+                        "Second factor required",
+                        MSG_KV_NO_MFA,
+                    )
+                    .clear(PENDING_COOKIE);
+            }
+            kv_complete(
+                ui,
+                kv,
+                ctx,
+                headers,
+                token,
+                &username,
+                None,
+                next.as_deref(),
+                true,
+            )
+            .await
+        }
+        Ok(Login::Mfa(challenge)) => {
+            let login = PendingLogin::kv(
+                challenge.request_id,
+                challenge.method_id,
+                username.to_string(),
+                ip,
+                ui.now(),
+            )
+            .with_next(next);
+            let Some(id) = lock(&ui.pending).set(login) else {
+                return ui.internal_error();
+            };
+            ui.login_event_as(
+                ctx,
+                Method::KvUserpass,
+                None,
+                Outcome::Unknown,
+                Some(Reason::TwoFactorRequired),
+                None,
+                StatusCode::SEE_OTHER,
+            );
+            Reply::redirect("/ui/login/2fa").cookie(set_cookie(
+                PENDING_COOKIE,
+                &id,
+                Some(PENDING_COOKIE_MAX_AGE),
+            ))
+        }
+        Ok(Login::NoSupportedFactor) => {
+            ui.login_event_as(
+                ctx,
+                Method::KvUserpass,
+                None,
+                Outcome::Failure,
+                Some(Reason::TwoFactorRequired),
+                None,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            );
+            ui.back_to_login(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Second factor not supported",
+                MSG_KV_NO_SUPPORTED_FACTOR,
+            )
+        }
+        Err(KvError::InvalidCredentials) => {
+            kv_invalid_credentials(ui, ctx, headers, next.as_deref()).await
+        }
+        Err(error) => kv_upstream_failure(ui, ctx, error),
+    }
+}
+
+/// A password (or username) that was not accepted: counted, recorded without
+/// the username, and answered with the one message.
+async fn kv_invalid_credentials(
+    ui: &UiState,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    next: Option<&str>,
+) -> Reply {
+    lock(&ui.lockouts).record_failure(ctx.client_ip, ui.now());
+    ui.login_event_as(
+        ctx,
+        Method::KvUserpass,
+        None,
+        Outcome::Failure,
+        Some(Reason::InvalidCredentials),
+        None,
+        StatusCode::UNAUTHORIZED,
+    );
+    ui.kv_login_page(
+        headers,
+        StatusCode::UNAUTHORIZED,
+        Some(MSG_INVALID),
+        None,
+        next,
+    )
+    .await
+}
+
+/// The store did not give a verdict: rate-limited, or not working. Records
+/// the event; the reply is the caller's to shape.
+fn kv_upstream_event(
+    ui: &UiState,
+    ctx: &RequestContext,
+    error: KvError,
+    provider: Option<Provider>,
+) -> (StatusCode, &'static str) {
+    let (reason, status, text) = match error {
+        KvError::RateLimited => (
+            Reason::UpstreamRateLimited,
+            StatusCode::TOO_MANY_REQUESTS,
+            MSG_LOCKED,
+        ),
+        _ => (
+            Reason::UpstreamError,
+            StatusCode::BAD_GATEWAY,
+            MSG_KV_UPSTREAM,
+        ),
+    };
+    ui.login_event_as(
+        ctx,
+        Method::KvUserpass,
+        None,
+        Outcome::Failure,
+        Some(reason),
+        provider,
+        status,
+    );
+    (status, text)
+}
+
+/// [`kv_upstream_event`] answered with a page of its own.
+fn kv_upstream_failure(ui: &UiState, ctx: &RequestContext, error: KvError) -> Reply {
+    let (status, text) = kv_upstream_event(ui, ctx, error, None);
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        ui.message(status, "Too many attempts", text, None)
+    } else {
+        ui.back_to_login(status, "Sign-in unavailable", text)
+    }
+}
+
+/// The store accepted the sign-in and gave a token. Is the account allowed to
+/// administer Ferrowarden? Then, in every case, revoke the token: Ferrowarden
+/// keeps none, the session only proves that the sign-in was accepted. The
+/// token is owned here and dropped (and wiped) before the reply is made.
+#[allow(clippy::too_many_arguments)]
+async fn kv_complete(
+    ui: &UiState,
+    kv: &kv_login::KvLogin,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    token: Zeroizing<String>,
+    username: &str,
+    provider: Option<Provider>,
+    next: Option<&str>,
+    clear_pending: bool,
+) -> Reply {
+    let allowed = kv.authorized(&token).await;
+    let revoked = kv.revoke(&token).await;
+    drop(token);
+    match allowed {
+        Ok(true) => {
+            if !revoked {
+                tracing::warn!(
+                    "the KV store did not revoke the token of an admin UI sign-in; it ends with its own lease"
+                );
+            }
+            ui.start_session_as(
+                ctx,
+                headers,
+                Method::KvUserpass,
+                Some(username),
+                provider,
+                next,
+                clear_pending,
+            )
+        }
+        Ok(false) => {
+            lock(&ui.lockouts).record_failure(ctx.client_ip, ui.now());
+            ui.login_event_as(
+                ctx,
+                Method::KvUserpass,
+                Some(username),
+                Outcome::Failure,
+                Some(Reason::NotAuthorized),
+                None,
+                StatusCode::FORBIDDEN,
+            );
+            ui.back_to_login(
+                StatusCode::FORBIDDEN,
+                "Not authorized",
+                MSG_KV_NOT_AUTHORIZED,
+            )
+            .clear(PENDING_COOKIE)
+        }
+        Err(error) => kv_upstream_failure(ui, ctx, error).clear(PENDING_COOKIE),
+    }
+}
+
+/// The code of a KV sign-in that is waiting for it.
+async fn kv_verify_code(
+    ui: &UiState,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    pending_id: &str,
+    action: Option<&str>,
+    code: Option<Zeroizing<String>>,
+) -> Reply {
+    let Some(kv) = ui.kv.as_ref() else {
+        return ui.internal_error();
+    };
+    if action != Some("verify") {
+        return ui.back_to_login(StatusCode::BAD_REQUEST, "Bad request", MSG_BAD_REQUEST);
+    }
+    let provider = Provider::Authenticator;
+    let ip = ctx.client_ip;
+    let Some(code) = code.as_ref().and_then(|c| provider.normalize_code(c)) else {
+        // Wrong shape: nothing is sent anywhere and nothing is counted.
+        return ui.twofa_page(
+            ctx,
+            headers,
+            Some(provider),
+            StatusCode::BAD_REQUEST,
+            Some("That code does not look right. Check it and try again."),
+            None,
+        );
+    };
+
+    let locked = lock(&ui.lockouts).check_code(ip, ui.now());
+    if let Err(by) = locked {
+        ui.locked_event_as(ctx, Method::KvUserpass, by, Some(provider));
+        return ui.message(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts",
+            MSG_LOCKED,
+            None,
+        );
+    }
+
+    // Reserve one of the three attempts before the call.
+    let begun = lock(&ui.pending).begin_kv_code_attempt(pending_id, ip, ui.now());
+    let (request_id, method_id, username) = match begun {
+        Ok(parts) => parts,
+        Err(check) => return ui.pending_gone(&check),
+    };
+
+    let result = kv.validate(&request_id, &method_id, &code).await;
+    drop(code);
+    drop(request_id);
+
+    let rejected = |status: StatusCode| {
+        ui.login_event_as(
+            ctx,
+            Method::KvUserpass,
+            None,
+            Outcome::Failure,
+            Some(Reason::TwoFactorFailed),
+            Some(provider),
+            status,
+        );
+    };
+    match result {
+        Ok(token) => {
+            // Validate and consume the pending login in one step, as for
+            // Vaultwarden: one that expired meanwhile, or was replaced, gets
+            // no session, and the token that was issued is revoked.
+            let taken = lock(&ui.pending).take(pending_id, ip, ui.now());
+            match taken {
+                Ok(login) => {
+                    kv_complete(
+                        ui,
+                        kv,
+                        ctx,
+                        headers,
+                        token,
+                        &username,
+                        Some(provider),
+                        login.next.as_deref(),
+                        false,
+                    )
+                    .await
+                }
+                Err(_) => {
+                    kv.revoke(&token).await;
+                    drop(token);
+                    lock(&ui.lockouts).record_failure(ip, ui.now());
+                    rejected(StatusCode::UNAUTHORIZED);
+                    Reply::redirect("/ui/login?m=failed").clear(PENDING_COOKIE)
+                }
+            }
+        }
+        Err(KvError::InvalidCredentials) => {
+            lock(&ui.lockouts).record_failure(ip, ui.now());
+            rejected(StatusCode::UNAUTHORIZED);
+            let used_up = lock(&ui.pending).code_rejected(pending_id);
+            if used_up {
+                Reply::redirect("/ui/login?m=failed").clear(PENDING_COOKIE)
+            } else {
+                ui.twofa_page(
+                    ctx,
+                    headers,
+                    Some(provider),
+                    StatusCode::UNAUTHORIZED,
+                    Some(MSG_INVALID),
+                    None,
+                )
+            }
+        }
+        Err(error) => {
+            // No verdict: the attempt is given back, and the second-step page
+            // says so (the login is still pending).
+            lock(&ui.pending).refund_code_attempt(pending_id);
+            let (status, text) = kv_upstream_event(ui, ctx, error, Some(provider));
             ui.twofa_page(ctx, headers, Some(provider), status, Some(text), None)
         }
     }

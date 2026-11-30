@@ -32,6 +32,9 @@ pub struct LoginPage<'a> {
     pub notice: Option<&'a str>,
     /// Validated post-sign-in target (see `web::safe_next`).
     pub next: Option<&'a str>,
+    /// The KV store the form signs in through ("OpenBao", "HashiCorp Vault"):
+    /// a username and a password. `None`: the master password of the vault.
+    pub kv_store: Option<&'a str>,
 }
 
 pub struct ProviderOption {

@@ -23,6 +23,7 @@ mod approver_pages;
 pub mod crypto;
 mod drafts;
 mod handlers;
+pub mod kv_login;
 mod link_pages;
 pub mod lockout;
 mod pages;
@@ -53,6 +54,7 @@ use crate::net::Cidr;
 use crate::state::AppState;
 use crate::vault::Vault;
 use drafts::DraftStore;
+use kv_login::KvLogin;
 use lockout::Lockouts;
 use session::{PendingSlot, SessionStore};
 use vw_login::VwClient;
@@ -86,6 +88,8 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct UiState {
     pub(crate) app: Arc<AppState>,
     pub(crate) vw: VwClient,
+    /// The sign-in through the KV store: `Some` with `vault.backend = "kv"`.
+    pub(crate) kv: Option<KvLogin>,
     pub(crate) sessions: Mutex<SessionStore>,
     pub(crate) pending: Mutex<PendingSlot>,
     pub(crate) lockouts: Mutex<Lockouts>,
@@ -135,6 +139,9 @@ impl UiState {
     pub fn new(app: Arc<AppState>) -> Result<Arc<Self>, String> {
         let ui = &app.config.ui;
         let vw = VwClient::new(ui)?;
+        let kv = (app.config.vault.backend == crate::config::VaultBackend::Kv)
+            .then(|| KvLogin::new(&app.config.vault.kv, ui))
+            .transpose()?;
         let trusted = Arc::new(
             split_list(&app.config.trusted_proxies)
                 .iter()
@@ -171,6 +178,7 @@ impl UiState {
             #[cfg(test)]
             derive_hook: Mutex::new(None),
             vw,
+            kv,
             app,
         }))
     }
@@ -211,6 +219,28 @@ impl UiState {
         let email = status.user_email?;
         *lock(&self.email) = Some(email.clone());
         Some(email)
+    }
+
+    /// Who the session says is signed in: the username of a KV or local
+    /// sign-in, or the vault account's email for a Vaultwarden one. Empty when
+    /// the email is not known.
+    pub(crate) async fn session_account(&self, view: &session::SessionView) -> String {
+        match &view.account {
+            Some(account) => account.clone(),
+            None => self.account_email().await.unwrap_or_default(),
+        }
+    }
+
+    /// [`session_account`](Self::session_account), or `fallback` when there is
+    /// none (the name recorded in events as the one who decided).
+    pub(crate) async fn session_account_or(
+        &self,
+        view: &session::SessionView,
+        fallback: &str,
+    ) -> String {
+        Some(self.session_account(view).await)
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
     }
 
     /// `ui_login` / `insecure_transport`, at most one per interval.

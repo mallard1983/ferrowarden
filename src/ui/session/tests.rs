@@ -373,7 +373,7 @@ fn pending_login_is_zeroized_on_drop() {
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
     assert_zeroize_on_drop::<PendingLogin>();
     fn assert_hash_type(p: &PendingLogin) -> &Zeroizing<String> {
-        &p.auth_hash
+        &p.secret
     }
     let p = pending(Instant::now());
     assert_eq!(assert_hash_type(&p).as_str(), pending_hash());
@@ -402,4 +402,84 @@ fn live_counts_only_sessions_that_have_not_expired() {
     assert_eq!(s.live(t0 + secs(16 * 60)), 1);
     assert_eq!(s.len(), 2);
     assert_eq!(s.live(t0 + secs(40 * 60)), 0);
+}
+
+// ── how the session signed in ──
+
+#[test]
+fn a_session_knows_its_method_and_account() {
+    let mut s = store();
+    let t0 = Instant::now();
+    let (vw, _) = s.create(t0).unwrap();
+    let (kv, _) = s
+        .create_for(t0, Method::KvUserpass, Some("admin".to_string()))
+        .unwrap();
+    let Lookup::Valid(view) = s.lookup(&vw, t0) else {
+        panic!("valid")
+    };
+    assert_eq!((view.method, view.account), (Method::Vaultwarden, None));
+    let Lookup::Valid(view) = s.lookup(&kv, t0) else {
+        panic!("valid")
+    };
+    assert_eq!(view.method, Method::KvUserpass);
+    assert_eq!(view.account.as_deref(), Some("admin"));
+}
+
+fn kv_pending(now: Instant) -> PendingLogin {
+    PendingLogin::kv(
+        Zeroizing::new(pending_hash().to_string()),
+        "method-1".to_string(),
+        "admin".to_string(),
+        ip(1),
+        now,
+    )
+}
+
+#[test]
+fn a_kv_pending_login_gives_its_request_id_and_counts_attempts() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let id = slot
+        .set(kv_pending(t0).with_next(Some("/ui/keys".into())))
+        .unwrap();
+    assert!(slot.peek(&id, ip(1), t0).unwrap().is_kv());
+    assert!(slot.peek(&id, ip(1), t0).unwrap().providers().is_empty());
+    for _ in 0..MAX_CODE_ATTEMPTS {
+        let (request, method, user) = slot.begin_kv_code_attempt(&id, ip(1), t0).unwrap();
+        assert_eq!(
+            (request.as_str(), method.as_str(), user.as_str()),
+            (pending_hash(), "method-1", "admin")
+        );
+    }
+    assert!(slot.begin_kv_code_attempt(&id, ip(1), t0).is_err());
+    assert!(slot.is_empty(), "the fourth attempt ends it");
+}
+
+#[test]
+fn the_two_kinds_of_pending_login_do_not_answer_each_others_steps() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let kv = slot.set(kv_pending(t0)).unwrap();
+    assert!(slot.begin_code_attempt(&kv, ip(1), t0).is_err());
+    assert!(slot.begin_email_send(&kv, ip(1), t0).unwrap().is_none());
+    let vw = slot.set(pending(t0)).unwrap();
+    assert!(slot.begin_kv_code_attempt(&vw, ip(1), t0).is_err());
+    // The mismatch used an attempt, as any attempt does, but gives nothing.
+    assert_eq!(slot.peek(&vw, ip(1), t0).unwrap().attempts(), 1);
+}
+
+#[test]
+fn a_kv_pending_login_is_taken_once_and_only_by_its_own_address() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let id = slot
+        .set(kv_pending(t0).with_next(Some("/ui/keys".into())))
+        .unwrap();
+    assert!(matches!(
+        slot.take(&id, ip(2), t0),
+        Err(PendingCheck::WrongIp)
+    ));
+    let login = slot.take(&id, ip(1), t0).unwrap();
+    assert_eq!(login.next.as_deref(), Some("/ui/keys"));
+    assert!(slot.take(&id, ip(1), t0).is_err());
 }

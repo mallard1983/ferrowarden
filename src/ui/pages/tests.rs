@@ -87,6 +87,7 @@ fn pages_carry_no_script_or_inline_style_or_external_reference() {
         error: Some("e"),
         notice: Some("n"),
         next: None,
+        kv_store: None,
     }
     .render()
     .unwrap();

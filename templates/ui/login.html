@@ -5,16 +5,31 @@
 {% block content %}
 {% include "ui/_lockup.html" %}
 <h1>Sign in</h1>
+{% if let Some(store) = kv_store %}
+<p class="muted">Sign in with your {{ store }} account. The store checks the password; Ferrowarden does not store it, and keeps no token.</p>
+{% else %}
 <p class="muted">Use the master password of the vault account Ferrowarden serves. Vaultwarden checks it; Ferrowarden does not store it.</p>
+{% endif %}
 {% if let Some(message) = error %}<p class="alert error" role="alert">{{ message }}</p>{% endif %}
 {% if let Some(message) = notice %}<p class="alert" role="status">{{ message }}</p>{% endif %}
 <form method="post" action="/ui/login">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 {% if let Some(next) = next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+{% if kv_store.is_some() %}
+<div class="field">
+<label for="username">Username</label>
+<input id="username" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" maxlength="64" required autofocus>
+</div>
+<div class="field">
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+</div>
+{% else %}
 <div class="field">
 <label for="password">Master password</label>
 <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
 </div>
+{% endif %}
 <button type="submit">Sign in</button>
 </form>
 {% endblock %}

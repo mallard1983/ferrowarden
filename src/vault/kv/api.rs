@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Login, renewal, capabilities and health answers are a few KiB.
-const MAX_SMALL_BODY: usize = 256 * 1024;
+pub(crate) const MAX_SMALL_BODY: usize = 256 * 1024;
 /// A listing of one folder.
 const MAX_LIST_BODY: usize = 4 * 1024 * 1024;
 /// One secret's metadata (its versions included).
@@ -324,7 +324,15 @@ impl Api {
         format!("https://{}", self.authority)
     }
 
-    fn request(&self, method: Method, path: &str, token: Option<&str>) -> reqwest::RequestBuilder {
+    /// A request to `/v1/<path>`, with the headers every call carries (and the
+    /// token, when one is given). The admin UI's sign-in builds its own calls
+    /// on it, without Ferrowarden's token (`ui::kv_login`).
+    pub(crate) fn request(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+    ) -> reqwest::RequestBuilder {
         let mut rb = self
             .client
             .request(method, format!("https://{}/v1/{path}", self.authority))
@@ -342,6 +350,22 @@ impl Api {
             }
         }
         rb
+    }
+
+    /// Send a request and hand back its status, for a caller that reads the
+    /// status itself (a sign-in tells a wrong password from a server that is
+    /// down). The body is read, up to `limit` bytes, for a `200` only: every
+    /// other status comes back with an empty body, unread.
+    pub(crate) async fn send_raw(
+        rb: reqwest::RequestBuilder,
+        limit: usize,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>), ApiError> {
+        let resp = rb.send().await.map_err(|_| ApiError::Unavailable)?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Ok((status, Zeroizing::new(Vec::new())));
+        }
+        Ok((status, Self::read_body(resp, limit).await?))
     }
 
     /// Read a response body up to `limit` bytes into a buffer that is wiped

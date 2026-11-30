@@ -152,6 +152,7 @@ fn startup_event_at(
             .detail("kv_mount", config.vault.kv.mount())
             .detail("kv_auth", config.vault.kv.auth.as_str())
             .detail("kv_namespace_set", config.vault.kv.namespace().is_some())
+            .detail("ui_kv_require_mfa", config.ui.kv_require_mfa)
             .detail("kv_flavour", "unknown");
     }
     event

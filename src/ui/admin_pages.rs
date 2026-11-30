@@ -620,7 +620,7 @@ pub async fn keys_list(
             count: k.credentials.len(),
         })
         .collect();
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     page(
         StatusCode::OK,
         KeysPage {
@@ -679,7 +679,7 @@ fn issue_form_id(ui: &UiState, view: &SessionView) -> Option<Zeroizing<String>> 
 /// is created, and the token of a key made by the first submission is not
 /// shown again.
 async fn form_used(ui: &UiState, view: &SessionView) -> Reply {
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(view).await;
     page(
         StatusCode::CONFLICT,
         KeyFormUsedPage {
@@ -738,7 +738,7 @@ pub async fn key_new_get(
     if let Err(redirect) = ui.require_sudo(&view, "/ui/keys/new") {
         return redirect;
     }
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     let Some(form_id) = issue_form_id(&ui, &view) else {
         return failed(&ui, &view, &FerroError::Internal("no random id".into())).await;
     };
@@ -774,7 +774,7 @@ pub async fn key_new_draft(
     } else {
         None
     };
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     let Some(form_id) = issue_form_id(&ui, &view) else {
         return failed(&ui, &view, &FerroError::Internal("no random id".into())).await;
     };
@@ -848,7 +848,7 @@ pub async fn key_new_post(
         draft.rotate.clone(),
     )
     .await;
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     match created {
         Ok(mut created) => {
             // Rendered straight into this response: no redirect, no URL, so
@@ -1046,7 +1046,7 @@ pub async fn key_get(
     let Ok(key) = key_service::get_key(&ui.app, &id).await else {
         return not_found(&ui, &view).await;
     };
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     key_page(
         &ui,
         &view,
@@ -1090,7 +1090,7 @@ pub async fn key_draft(
     } else {
         None
     };
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     let (notice, draft, request) = match &saved {
         Some(s) => (
             NOTICE_DRAFT_RESTORED,
@@ -1190,7 +1190,7 @@ pub async fn key_post(
     let Ok(key) = key_service::get_key(&ui.app, &id).await else {
         return not_found(&ui, &view).await;
     };
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     let render = |status, extras| {
         key_page(
             &ui,
@@ -1376,7 +1376,7 @@ pub async fn revoke_get(
     let Ok(key) = key_service::get_key(&ui.app, &id).await else {
         return not_found(&ui, &view).await;
     };
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     page(
         StatusCode::OK,
         KeyRevokePage {
@@ -1586,7 +1586,7 @@ pub async fn audit_get(
 
     let selected_action = filter.action;
     let selected_outcome = filter.outcome;
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     page(
         StatusCode::OK,
         AuditPage {

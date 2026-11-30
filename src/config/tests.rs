@@ -1920,3 +1920,99 @@ fn the_approver_store_may_not_be_the_key_file() {
     c.approvers_file = Some(dir.path().join("a.json"));
     assert!(c.validate().is_ok());
 }
+
+// ── ui.kv_login_mount and ui.kv_require_mfa ────────────────────────────────
+
+fn kv_ui_config() -> Config {
+    let mut cfg = base_config(UnlockMode::File);
+    cfg.vault.backend = VaultBackend::Kv;
+    cfg.vault.kv = KvConfig {
+        address: "https://kv.example.test:8200".to_string(),
+        role_id_file: "/run/secrets/role_id".to_string(),
+        secret_id_file: "/run/secrets/secret_id".to_string(),
+        ..Default::default()
+    };
+    cfg
+}
+
+#[test]
+fn the_kv_sign_in_defaults_are_the_documented_ones() {
+    let ui = UiConfig::default();
+    assert_eq!(ui.kv_login_mount, "userpass");
+    assert!(ui.kv_require_mfa);
+    assert_eq!(ui.kv_login_mount(), "userpass");
+    assert!(kv_ui_config().validate().is_ok());
+    assert!(base_config(UnlockMode::Manual).validate().is_ok());
+}
+
+#[test]
+fn the_kv_sign_in_settings_come_from_the_file_and_the_environment() {
+    let from_file = from_toml(
+        r#"
+        unlock_mode = "manual"
+        [ui]
+        kv_login_mount = "/people/"
+        kv_require_mfa = false
+        "#,
+    )
+    .unwrap();
+    assert_eq!(from_file.ui.kv_login_mount, "/people/");
+    assert_eq!(from_file.ui.kv_login_mount(), "people");
+    assert!(!from_file.ui.kv_require_mfa);
+    let from_env = from_env(&[
+        ("FERROWARDEN_UNLOCK_MODE", "manual"),
+        ("FERROWARDEN_UI__KV_LOGIN_MOUNT", "corp/ldap"),
+        ("FERROWARDEN_UI__KV_REQUIRE_MFA", "false"),
+    ])
+    .unwrap();
+    assert_eq!(from_env.ui.kv_login_mount(), "corp/ldap");
+    assert!(!from_env.ui.kv_require_mfa);
+}
+
+#[test]
+fn the_login_mount_follows_the_path_rules_of_the_other_kv_settings() {
+    for ok in ["userpass", "corp/people", "a.b_c-d", "/userpass/"] {
+        let mut cfg = kv_ui_config();
+        cfg.ui.kv_login_mount = ok.to_string();
+        assert!(cfg.validate().is_ok(), "{ok}");
+    }
+    for bad in [
+        "", "  ", "..", "a/../b", "a//b", "a b", "a%2fb", "a?b", "a#b", r"a\b",
+    ] {
+        let mut cfg = kv_ui_config();
+        cfg.ui.kv_login_mount = bad.to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ui.kv_login_mount"), "{bad:?}: {err}");
+    }
+}
+
+#[test]
+fn the_kv_sign_in_settings_are_for_the_kv_backend_only() {
+    let mut cfg = base_config(UnlockMode::Manual);
+    cfg.ui.kv_login_mount = "people".to_string();
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("ui.kv_login_mount") && err.contains("kv"),
+        "{err}"
+    );
+    let mut cfg = base_config(UnlockMode::Manual);
+    cfg.ui.kv_require_mfa = false;
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn switching_the_mfa_requirement_off_is_allowed_with_the_kv_backend() {
+    let mut cfg = kv_ui_config();
+    cfg.ui.kv_require_mfa = false;
+    cfg.ui.bind = "127.0.0.1:3001".to_string();
+    assert!(cfg.validate().is_ok());
+    let warnings = cfg.ui.validate_kv_login(VaultBackend::Kv).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("ui.kv_require_mfa"));
+    cfg.ui.kv_require_mfa = true;
+    assert!(cfg
+        .ui
+        .validate_kv_login(VaultBackend::Kv)
+        .unwrap()
+        .is_empty());
+}
