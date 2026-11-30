@@ -504,6 +504,49 @@ pub struct ApprovalPage<'a> {
     pub max_minutes: u32,
 }
 
+/// The page behind a notification link (`/ui/approve/{id}`): no session, so no
+/// navigation, and a form token instead of a CSRF token.
+#[derive(Template)]
+#[template(path = "ui/approve_link.html")]
+pub struct ApproveLinkPage<'a> {
+    pub css_path: &'a str,
+    pub nav: Option<Nav<'a>>,
+    pub error: Option<&'a str>,
+    pub d: ApprovalDetail,
+    pub presets: Vec<Preset>,
+    pub max_minutes: u32,
+    pub token: &'a str,
+    /// No approver is enrolled: the page says so.
+    pub no_approvers: bool,
+}
+
+pub struct ApproverRow {
+    pub name: String,
+    pub created: String,
+}
+
+/// The secret of an approver that was just enrolled, shown once.
+pub struct EnrolledView<'a> {
+    pub name: &'a str,
+    pub uri: &'a str,
+    pub secret: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "ui/approvers.html")]
+pub struct ApproversPage<'a> {
+    pub css_path: &'a str,
+    pub nav: Option<Nav<'a>>,
+    pub sudo: SudoInfo,
+    pub csrf: &'a str,
+    pub error: Option<&'a str>,
+    pub notice: Option<&'a str>,
+    pub rows: Vec<ApproverRow>,
+    pub enrolled: Option<EnrolledView<'a>>,
+    /// The store is a file (it survives a restart).
+    pub persistent: bool,
+}
+
 // -- Audit --------------------------------------------------------------------
 
 pub struct AuditRow {

@@ -48,7 +48,7 @@ const DEFAULT_PRESET: u32 = 15;
 const BACK: Option<(&str, &str)> = Some(("/ui/approvals", "Approvals"));
 
 /// The notice behind `?m=`: a fixed list, never echoed.
-fn notice_text(code: &str) -> Option<&'static str> {
+pub(super) fn notice_text(code: &str) -> Option<&'static str> {
     match code {
         "approved" => Some(
             "Approved. The agent's next request for these credentials passes until the grant ends.",
@@ -354,7 +354,7 @@ async fn pending_rotations(ui: &UiState) -> Vec<RotationRow> {
 
 /// The presets that fit under `max` minutes, the longest of the allowed ones
 /// being selected when the default is too long.
-fn presets(selected: Option<u32>, max: u32) -> Vec<Preset> {
+pub(super) fn presets(selected: Option<u32>, max: u32) -> Vec<Preset> {
     let allowed: Vec<u32> = PRESETS.iter().copied().filter(|m| *m <= max).collect();
     let wanted = selected.or(Some(DEFAULT_PRESET));
     let checked = if allowed.iter().any(|m| Some(*m) == wanted) {
@@ -369,6 +369,43 @@ fn presets(selected: Option<u32>, max: u32) -> Vec<Preset> {
             checked: Some(m) == checked,
         })
         .collect()
+}
+
+/// What the detail pages show of a pending approval: the request as the agent
+/// sent it (placeholders, never a value), and its limits.
+pub(super) fn detail(v: &PendingView) -> ApprovalDetail {
+    ApprovalDetail {
+        id: v.id.clone(),
+        kind: v.kind.as_str(),
+        is_create: v.create.is_some(),
+        is_rotate: v.rotate.is_some(),
+        is_card: v.card.is_some(),
+        card_uses: card_rows(v),
+        card_also: v.card.iter().flat_map(|c| c.others.clone()).collect(),
+        is_once: is_once(v),
+        max_minutes: v.max_minutes,
+        max_item: v.max_item.clone().unwrap_or_default(),
+        sessions: v
+            .via
+            .iter()
+            .map(|s| SessionRow {
+                session: s.session.clone(),
+                item: s.item.clone(),
+            })
+            .collect(),
+        create: create_row(v),
+        rotate: rotate_row(v),
+        key_id: v.key_id.clone(),
+        key_name: v.key_name.clone(),
+        credentials: v.items.iter().map(row).collect(),
+        method: v.method.clone(),
+        target: target(v),
+        path: v.path(),
+        url: v.url.clone(),
+        request_id: v.request_id.clone(),
+        created: fmt_time(v.created),
+        expires: fmt_time(v.expires),
+    }
 }
 
 fn detail_page(
@@ -387,38 +424,7 @@ fn detail_page(
             sudo: ui.sudo_info(view),
             csrf: &view.csrf,
             error,
-            d: ApprovalDetail {
-                id: v.id.clone(),
-                kind: v.kind.as_str(),
-                is_create: v.create.is_some(),
-                is_rotate: v.rotate.is_some(),
-                is_card: v.card.is_some(),
-                card_uses: card_rows(v),
-                card_also: v.card.iter().flat_map(|c| c.others.clone()).collect(),
-                is_once: is_once(v),
-                max_minutes: v.max_minutes,
-                max_item: v.max_item.clone().unwrap_or_default(),
-                sessions: v
-                    .via
-                    .iter()
-                    .map(|s| SessionRow {
-                        session: s.session.clone(),
-                        item: s.item.clone(),
-                    })
-                    .collect(),
-                create: create_row(v),
-                rotate: rotate_row(v),
-                key_id: v.key_id.clone(),
-                key_name: v.key_name.clone(),
-                credentials: v.items.iter().map(row).collect(),
-                method: v.method.clone(),
-                target: target(v),
-                path: v.path(),
-                url: v.url.clone(),
-                request_id: v.request_id.clone(),
-                created: fmt_time(v.created),
-                expires: fmt_time(v.expires),
-            },
+            d: detail(v),
             presets: presets(None, v.max_minutes),
             max_minutes: v.max_minutes,
         }
@@ -468,7 +474,7 @@ async fn no_longer_pending_get(ui: &UiState, view: &SessionView) -> Reply {
 
 /// The minutes of an approve form: the free number field when it has
 /// something in it, else the selected preset. Digits only.
-fn minutes_of(preset: Option<&str>, custom: Option<&str>) -> Result<u64, &'static str> {
+pub(super) fn minutes_of(preset: Option<&str>, custom: Option<&str>) -> Result<u64, &'static str> {
     const BAD: &str = "Enter the grant length as a whole number of minutes.";
     let custom = custom.map(str::trim).filter(|c| !c.is_empty());
     let text = match (custom, preset) {
@@ -483,7 +489,7 @@ fn minutes_of(preset: Option<&str>, custom: Option<&str>) -> Result<u64, &'stati
 }
 
 /// Why a length was not accepted.
-enum Refusal {
+pub(super) enum Refusal {
     /// Not a number, or nothing chosen.
     Text(&'static str),
     /// Longer than the approval may give.
@@ -494,7 +500,7 @@ enum Refusal {
 
 /// The message for a length above the maximum: it says what the maximum is
 /// and which credential sets it (nothing is cut to fit).
-fn too_long_text(max: u32, item: Option<&str>) -> String {
+pub(super) fn too_long_text(max: u32, item: Option<&str>) -> String {
     match item {
         Some(item) => format!(
             "That is too long: this approval may last at most {max} minutes, the cap of the credential {item}. Choose {max} minutes or fewer."
@@ -741,11 +747,13 @@ pub async fn alias_list() -> Reply {
     Reply::redirect("/ui/approvals")
 }
 
-/// `/approvals/{id}` -> `/ui/approvals/{id}` (a valid id only; the sign-in and
-/// the sudo window are the detail page's business).
+/// `/approvals/{id}` -> `/ui/approve/{id}` (a valid id only): the page behind
+/// the link in a notification, which needs no sign-in and approves with an
+/// approver's code (`link_pages`). The signed-in detail page stays at
+/// `/ui/approvals/{id}`.
 pub async fn alias_detail(Path(id): Path<String>) -> Reply {
     if approvals::valid_id(&id) {
-        Reply::redirect(&format!("/ui/approvals/{id}"))
+        Reply::redirect(&format!("/ui/approve/{id}"))
     } else {
         Reply::redirect("/ui/approvals")
     }

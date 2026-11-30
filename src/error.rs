@@ -109,6 +109,15 @@ pub enum FerroError {
     #[error("{}", grant_too_long_text(.max))]
     GrantTooLong { max: u32 },
 
+    #[error("An approval needs an approver's one-time code: send `approver` (the approver's name) and `code` (the six digits from the authenticator app). Nothing was changed.")]
+    ApproverCodeRequired,
+
+    #[error("That approver code was not accepted: it is wrong, it has been used, or the approver is not enrolled. Nothing was changed.")]
+    ApproverCodeInvalid,
+
+    #[error("Too many wrong approver codes. Try again later. Nothing was changed.")]
+    ApproverLocked,
+
     #[error("There is no such live grant: it was revoked, has expired or was cleared. Nothing was changed.")]
     GrantNotFound,
 
@@ -231,6 +240,9 @@ impl FerroError {
             FerroError::ApprovalDenied => Some("approval_denied"),
             FerroError::ApprovalLimitReached => Some("approval_limit_reached"),
             FerroError::GrantTooLong { .. } => Some("grant_too_long"),
+            FerroError::ApproverCodeRequired => Some("approver_code_required"),
+            FerroError::ApproverCodeInvalid => Some("approver_code_invalid"),
+            FerroError::ApproverLocked => Some("approver_locked"),
             _ => None,
         }
     }
@@ -295,6 +307,9 @@ impl FerroError {
             FerroError::ApprovalLimitReached => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
             FerroError::ApprovalNotPending => (StatusCode::CONFLICT, self.to_string()),
             FerroError::GrantTooLong { .. } => (StatusCode::BAD_REQUEST, self.to_string()),
+            FerroError::ApproverCodeRequired => (StatusCode::BAD_REQUEST, self.to_string()),
+            FerroError::ApproverCodeInvalid => (StatusCode::FORBIDDEN, self.to_string()),
+            FerroError::ApproverLocked => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
             FerroError::GrantNotFound => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::AmbiguousField { .. } | FerroError::CredentialChanged(_) => {
                 (StatusCode::CONFLICT, self.to_string())

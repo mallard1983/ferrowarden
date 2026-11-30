@@ -1,0 +1,598 @@
+//! Approvers: the people whose one-time code an approval needs.
+//!
+//! An approval to use a credential, to create one, to rotate one or to use a
+//! card is a human's decision. Holding the admin key is not enough to make it:
+//! the admin API and the page behind a notification link both need the code of
+//! an enrolled **approver**. (The admin UI needs a signed-in vault account in
+//! the sudo window instead, and records that account.)
+//!
+//! An approver is a name and a TOTP secret (RFC 6238: SHA-1, 6 digits, 30
+//! seconds, 160 random bits), enrolled in an authenticator app. The codes are
+//! checked with [`crate::vault::totp`], the code that reads TOTP fields of
+//! vault items; nothing here computes one a second way.
+//!
+//! * **A code is good once.** The step of the last accepted code is kept for
+//!   each approver, in the store, and a code at or before it is refused: no
+//!   replay, also across a restart.
+//! * **The current step and the ones either side are accepted**, for a phone
+//!   clock that is a little off. Every candidate is compared, in constant
+//!   time, without stopping at the first.
+//! * **Enrolling is not an admin API operation.** It takes the signed-in admin
+//!   UI inside the sudo window, or access to the container (`ferrowarden
+//!   approver add NAME`). The secret is shown once, when it is made, and never
+//!   again: lists carry names and dates.
+//!
+//! # The store
+//!
+//! A JSON array in the data volume, next to the agent key store
+//! (`approvers_file`, `FERROWARDEN_APPROVERS_FILE`; by default
+//! `approvers.json` beside `keys_file`), written atomically with mode 0600
+//! ([`crate::keys::write_atomic`]). Unlike agent tokens, which are stored as
+//! hashes, a TOTP secret has to be stored in a form the server can compute
+//! with: it is **not encrypted at rest**. The key store has no encryption
+//! mechanism to reuse (it holds hashes only), so the protection is the file
+//! mode and the volume, like the key file's. An attacker who can read the
+//! volume can read the secrets, and then make codes. The file is read on every
+//! use, under a lock shared with the command line (`flock` on a sidecar
+//! file), so an approver added or removed with the CLI takes effect at once
+//! and two writers cannot lose each other's changes.
+//!
+//! The secrets are held in memory only while a call runs and are wiped when
+//! dropped. They are in no event, log line, response or `Debug` output.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+use crate::vault::totp;
+
+/// The TOTP step, in seconds (RFC 6238's default, what every app assumes).
+pub const STEP_SECS: u64 = 30;
+/// Digits of a code.
+pub const CODE_DIGITS: usize = 6;
+/// Bytes of a secret: 160 bits.
+pub const SECRET_BYTES: usize = 20;
+/// The most approvers one store holds.
+pub const MAX_APPROVERS: usize = 64;
+/// The longest approver name.
+pub const MAX_NAME_LEN: usize = 64;
+/// The issuer shown in an authenticator app.
+pub const ISSUER: &str = "Ferrowarden";
+
+/// Is `name` a name an approver may have? 1 to 64 ASCII letters, digits, `-`,
+/// `_` and `.`: safe in a URI label, an event and a log line as it stands.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// The name for an event: the name as given when it is one an approver can
+/// have, `invalid` otherwise, so that whatever a caller typed never reaches an
+/// event.
+pub fn name_for_event(name: &str) -> &str {
+    if valid_name(name) {
+        name
+    } else {
+        "invalid"
+    }
+}
+
+/// Is `code` shaped like a code: exactly six ASCII digits?
+pub fn valid_code_shape(code: &str) -> bool {
+    code.len() == CODE_DIGITS && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// What a caller may see of an approver: no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApproverInfo {
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One entry of the file.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredApprover {
+    name: String,
+    /// The secret, base32. Written to the file and nowhere else.
+    secret: Zeroizing<String>,
+    created_at: DateTime<Utc>,
+    /// The step (seconds since the epoch / 30) of the last code accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_step: Option<u64>,
+}
+
+impl std::fmt::Debug for StoredApprover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredApprover")
+            .field("name", &self.name)
+            .field("secret", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("last_step", &self.last_step)
+            .finish()
+    }
+}
+
+/// What enrolling returns, once: the `otpauth://` URI (with the secret) for an
+/// authenticator app. No `Debug`, so it cannot reach a log by accident.
+pub struct Enrolment {
+    pub name: String,
+    pub uri: Zeroizing<String>,
+    /// The secret alone, base32, for an app that is typed into.
+    pub secret: Zeroizing<String>,
+}
+
+/// Why a name could not be enrolled.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnrolError {
+    /// Not a name an approver can have (see [`valid_name`]).
+    InvalidName,
+    /// An approver of that name exists (names differing only in case count).
+    Exists,
+    /// The store is full ([`MAX_APPROVERS`]).
+    Full,
+    /// No store is configured, or it could not be read or written.
+    Unavailable,
+}
+
+impl EnrolError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            EnrolError::InvalidName => {
+                "an approver name is 1 to 64 letters, digits, '-', '_' or '.'"
+            }
+            EnrolError::Exists => "an approver with that name exists already",
+            EnrolError::Full => "there are as many approvers as the store holds",
+            EnrolError::Unavailable => {
+                "the approver store is not available (set approvers_file or keys_file, and check the volume)"
+            }
+        }
+    }
+}
+
+/// Why a code was not accepted. The caller says one thing for all of the
+/// first three, so that the answer never tells whether the approver exists.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    /// No such approver, or no approver enrolled at all.
+    Invalid,
+    /// Not a code, or the wrong one, or one at or before the last accepted.
+    Replay,
+    /// The store could not be read or written. Nothing was accepted.
+    Unavailable,
+}
+
+/// The approver store: the file, and a lock for this process.
+pub struct ApproverStore {
+    path: Option<PathBuf>,
+    /// Serialises this process's use of the file (the file lock serialises
+    /// processes, but two threads of one process are not excluded by it).
+    local: Mutex<()>,
+    /// Used when there is no file: tests, and a deployment without a data
+    /// volume (approvers then last until the next start).
+    memory: Mutex<Vec<StoredApprover>>,
+}
+
+impl std::fmt::Debug for ApproverStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApproverStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The store's file: the setting if there is one, else `approvers.json` in the
+/// directory of the agent key store, else none.
+pub fn store_path(approvers_file: Option<&Path>, keys_file: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = approvers_file {
+        return Some(p.to_path_buf());
+    }
+    let keys = keys_file?;
+    Some(
+        keys.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("approvers.json"),
+    )
+}
+
+fn lock_of(c: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    c.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// RFC 4648 base32 without padding.
+fn base32_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let (mut bits, mut have) = (0u32, 0u32);
+    for &b in bytes {
+        bits = (bits << 8) | u32::from(b);
+        have += 8;
+        while have >= 5 {
+            have -= 5;
+            out.push(ALPHABET[((bits >> have) & 0x1f) as usize] as char);
+        }
+        bits &= (1 << have) - 1;
+    }
+    if have > 0 {
+        out.push(ALPHABET[((bits << (5 - have)) & 0x1f) as usize] as char);
+    }
+    out
+}
+
+/// The `otpauth://` URI for `name` and the base32 `secret`.
+fn otpauth_uri(name: &str, secret: &str) -> String {
+    format!(
+        "otpauth://totp/{ISSUER}:{name}?secret={secret}&issuer={ISSUER}&algorithm=SHA1&digits={CODE_DIGITS}&period={STEP_SECS}"
+    )
+}
+
+/// The steps a code is checked at: the one `now` is in, and one either side.
+fn candidate_steps(now: u64) -> [u64; 3] {
+    let step = now / STEP_SECS;
+    [step.saturating_sub(1), step, step + 1]
+}
+
+/// The step `code` is the code of, among the candidates, if any. All three are
+/// computed and compared in constant time, none skipped; when more than one
+/// matches (one chance in a million), the latest wins, which can only make the
+/// code harder to use again.
+fn matching_step(secret: &str, code: &str, now: u64) -> Option<u64> {
+    let mut found: Option<u64> = None;
+    for step in candidate_steps(now) {
+        let expected = totp::code(secret, step * STEP_SECS);
+        let hit = match &expected {
+            Some(e) => e.len() == code.len() && bool::from(e.as_bytes().ct_eq(code.as_bytes())),
+            None => false,
+        };
+        if hit {
+            found = Some(found.map_or(step, |f| f.max(step)));
+        }
+    }
+    found
+}
+
+impl ApproverStore {
+    /// A store in `path`, or in memory alone without one.
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            local: Mutex::new(()),
+            memory: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The file this store uses, if any.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Run `f` on the list with the file locked against other processes and
+    /// threads. The list is saved afterwards when `f` returns `Ok(true)`.
+    fn with_list<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<StoredApprover>) -> Result<(R, bool), R>,
+    ) -> io::Result<R> {
+        let _local = lock_of(&self.local);
+        let Some(path) = &self.path else {
+            let mut mem = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(match f(&mut mem) {
+                Ok((r, _)) | Err(r) => r,
+            });
+        };
+        // The sidecar lock file: the store itself is replaced by a rename, so
+        // it cannot be the thing that is locked.
+        let mut lock_name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?
+            .to_os_string();
+        lock_name.push(".lock");
+        let lock_path = path.with_file_name(lock_name);
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let lock_file = opts.open(&lock_path)?;
+        lock_file.lock()?;
+        // Released when `lock_file` is dropped, on every path out.
+        let mut list = load(path)?;
+        match f(&mut list) {
+            Ok((r, changed)) => {
+                if changed {
+                    save(path, &list)?;
+                }
+                Ok(r)
+            }
+            Err(r) => Ok(r),
+        }
+    }
+
+    /// Is the store readable (or absent)? Startup fails on a file that is
+    /// there and is not a valid store, as it does for the key file.
+    pub fn check(&self) -> io::Result<()> {
+        self.with_list(|_| Err(()))
+    }
+
+    /// The approvers: names and dates.
+    pub fn list(&self) -> io::Result<Vec<ApproverInfo>> {
+        self.with_list(|list| {
+            Err(list
+                .iter()
+                .map(|a| ApproverInfo {
+                    name: a.name.clone(),
+                    created_at: a.created_at,
+                })
+                .collect())
+        })
+    }
+
+    /// How many approvers are enrolled.
+    pub fn count(&self) -> io::Result<usize> {
+        self.with_list(|list| Err(list.len()))
+    }
+
+    /// Enrol `name` with a new secret. The secret and the URI are returned
+    /// once, here.
+    pub fn enrol(&self, name: &str, now: DateTime<Utc>) -> Result<Enrolment, EnrolError> {
+        self.enrol_up_to(name, now, MAX_APPROVERS)
+    }
+
+    /// [`enrol`](Self::enrol) without the limit on how many there are: the
+    /// tests of the decisions make an approver for every call, so that no two
+    /// of them share a step.
+    #[cfg(test)]
+    pub fn enrol_unbounded(&self, name: &str, now: DateTime<Utc>) -> Result<Enrolment, EnrolError> {
+        self.enrol_up_to(name, now, usize::MAX)
+    }
+
+    fn enrol_up_to(
+        &self,
+        name: &str,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Enrolment, EnrolError> {
+        if !valid_name(name) {
+            return Err(EnrolError::InvalidName);
+        }
+        let mut raw = Zeroizing::new([0u8; SECRET_BYTES]);
+        getrandom::fill(&mut *raw).map_err(|_| EnrolError::Unavailable)?;
+        let secret = Zeroizing::new(base32_encode(&*raw));
+        let result = self
+            .with_list(|list| {
+                if list.iter().any(|a| a.name.eq_ignore_ascii_case(name)) {
+                    return Err(Err(EnrolError::Exists));
+                }
+                if list.len() >= limit {
+                    return Err(Err(EnrolError::Full));
+                }
+                list.push(StoredApprover {
+                    name: name.to_string(),
+                    secret: secret.clone(),
+                    created_at: now,
+                    last_step: None,
+                });
+                Ok((Ok(()), true))
+            })
+            .map_err(|_| EnrolError::Unavailable)?;
+        result?;
+        Ok(Enrolment {
+            name: name.to_string(),
+            uri: Zeroizing::new(otpauth_uri(name, &secret)),
+            secret,
+        })
+    }
+
+    /// Remove `name`. `Ok(false)` if there is no such approver.
+    pub fn remove(&self, name: &str) -> io::Result<bool> {
+        self.with_list(|list| {
+            let before = list.len();
+            list.retain(|a| a.name != name);
+            let removed = list.len() != before;
+            Ok((removed, removed))
+        })
+    }
+
+    /// Check `code` for the approver `name` at unix time `now`, and use it up.
+    ///
+    /// Fails closed: with no store, no such approver, a code that is not six
+    /// digits, a code that is wrong, outside the three steps, or at or before
+    /// the step of the last accepted one, nothing is accepted. A code is
+    /// accepted only after the step that used it has been written to the
+    /// store; if that cannot be done, it is not accepted.
+    pub fn verify(&self, name: &str, code: &str, now: u64) -> Result<(), VerifyError> {
+        // The same work whether or not the approver exists, so that the time
+        // taken does not say.
+        const DUMMY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let shaped = valid_code_shape(code);
+        let outcome = self
+            .with_list(|list| {
+                let found = list.iter_mut().find(|a| a.name == name);
+                let secret = found.as_ref().map_or(DUMMY, |a| a.secret.as_str());
+                let step = matching_step(secret, code, now);
+                let (Some(approver), Some(step), true) = (found, step, shaped) else {
+                    return Err(Err(VerifyError::Invalid));
+                };
+                if approver.last_step.is_some_and(|last| step <= last) {
+                    return Err(Err(VerifyError::Replay));
+                }
+                approver.last_step = Some(step);
+                Ok((Ok(()), true))
+            })
+            .map_err(|_| VerifyError::Unavailable)?;
+        outcome
+    }
+}
+
+// ── The file ──────────────────────────────────────────────────────────────────
+
+/// Read the store. A file that is not there is an empty store; any other
+/// failure, or a file that is not valid, is an error (the store is never
+/// treated as empty because it could not be read).
+fn load(path: &Path) -> io::Result<Vec<StoredApprover>> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "approver file {}: cannot read: {}",
+                    path.display(),
+                    e.kind()
+                ),
+            ));
+        }
+    };
+    let raw = Zeroizing::new(raw);
+    let list: Vec<StoredApprover> = crate::api::strict_json::parse_strict(&raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("approver file: {e}")))?;
+    for a in &list {
+        if !valid_name(&a.name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "approver file: an entry has an invalid name",
+            ));
+        }
+        if totp::code(&a.secret, 0).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "approver file: an entry has an invalid secret",
+            ));
+        }
+    }
+    Ok(list)
+}
+
+/// Write the store atomically, mode 0600.
+fn save(path: &Path, list: &[StoredApprover]) -> io::Result<()> {
+    let json = Zeroizing::new(
+        serde_json::to_string_pretty(list)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+    );
+    crate::keys::write_atomic(path, json.as_bytes())
+}
+
+/// Seconds since the epoch.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+// ── The command line ──────────────────────────────────────────────────────────
+
+/// `ferrowarden approver add NAME | list | remove NAME`: manage the store
+/// from inside the container (`docker compose exec`), which takes more than
+/// the admin key. Returns the exit code.
+///
+/// `add` prints the `otpauth://` URI on stdout, once, and nothing else there,
+/// so that it can be read or redirected; messages go to stderr. `list` prints
+/// one name and date per line. No secret is printed except by `add`.
+pub fn run_cli(args: &[String]) -> i32 {
+    let config = match crate::config::Config::load_for_healthcheck() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ferrowarden approver: cannot load the configuration: {e}");
+            return 1;
+        }
+    };
+    let path = store_path(
+        config.approvers_file.as_deref(),
+        config.keys_file.as_deref(),
+    );
+    run_cli_at(args, path, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+/// [`run_cli`] with the store's path and the output streams given.
+pub fn run_cli_at(
+    args: &[String],
+    path: Option<PathBuf>,
+    out: &mut dyn io::Write,
+    err: &mut dyn io::Write,
+) -> i32 {
+    let usage = "usage: ferrowarden approver add NAME | list | remove NAME";
+    let Some(path) = path else {
+        let _ = writeln!(
+            err,
+            "ferrowarden approver: no approver store: set approvers_file (FERROWARDEN_APPROVERS_FILE) or keys_file"
+        );
+        return 1;
+    };
+    let store = ApproverStore::new(Some(path));
+    let rest: Vec<&str> = args.iter().map(String::as_str).collect();
+    match rest.as_slice() {
+        ["add", name] => match store.enrol(name, Utc::now()) {
+            Ok(enrolment) => {
+                let _ = writeln!(out, "{}", *enrolment.uri);
+                let _ = writeln!(
+                    err,
+                    "Enrolled {name}. The line above is shown once: add it to an authenticator app (SHA-1, 6 digits, 30 seconds)."
+                );
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "ferrowarden approver: {}", e.message());
+                1
+            }
+        },
+        ["list"] => match store.list() {
+            Ok(list) => {
+                for a in list {
+                    let _ = writeln!(
+                        out,
+                        "{}\t{}",
+                        a.name,
+                        a.created_at.format("%Y-%m-%d %H:%M UTC")
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "ferrowarden approver: cannot read the store: {}",
+                    e.kind()
+                );
+                1
+            }
+        },
+        ["remove", name] => match store.remove(name) {
+            Ok(true) => {
+                let _ = writeln!(err, "Removed {name}.");
+                0
+            }
+            Ok(false) => {
+                let _ = writeln!(err, "ferrowarden approver: there is no approver {name}");
+                1
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "ferrowarden approver: cannot update the store: {}",
+                    e.kind()
+                );
+                1
+            }
+        },
+        _ => {
+            let _ = writeln!(err, "{usage}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

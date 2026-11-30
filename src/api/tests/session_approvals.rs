@@ -111,13 +111,7 @@ impl S {
     }
 
     async fn approve(&self, id: &str, body: Option<&str>) -> (StatusCode, serde_json::Value) {
-        admin(
-            &self.app,
-            "POST",
-            &format!("/v1/admin/approvals/{id}/approve"),
-            body,
-        )
-        .await
+        decide_as_approver(&self.state, &self.app, id, "approve", body).await
     }
 
     /// Send `payload`, expect it to be held (`approval_pending`), and return

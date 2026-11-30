@@ -41,6 +41,7 @@ fn build_configured(
         unlock_file: None,
         admin_key: "a".repeat(32).into(),
         keys_file,
+        approvers_file: None,
         tls_enabled: false,
         tls_cert_file: None,
         tls_key_file: None,
@@ -78,6 +79,64 @@ fn build_configured(
     tweak(&mut cfg);
     let state = Arc::new(AppState::new(cfg, Arc::new(EventLog::buffer_only(100))));
     (router(state.clone()), state)
+}
+
+/// An approver nobody has used, with its name and the code it shows now: what
+/// a person approving through the admin API sends. Every call makes a new one,
+/// because a code works once per approver and a test approves many times in a
+/// step.
+fn fresh_approver(state: &AppState) -> (String, String) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = format!("tester{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let enrolment = state
+        .approvers
+        .enrol_unbounded(&name, chrono::Utc::now())
+        .unwrap();
+    let code = crate::vault::totp::code(&enrolment.secret, crate::approvers::unix_now()).unwrap();
+    (name, code.to_string())
+}
+
+/// `body`, an approve body as a test writes it (`None` for none), with a fresh
+/// approver's name and code put in front of its fields as text, so that a body
+/// that is meant to be wrong (a duplicate key, an extra field) stays as wrong
+/// as it was. A body that is not an object is left alone.
+fn approver_body(state: &AppState, body: Option<&str>) -> Option<String> {
+    let (name, code) = fresh_approver(state);
+    let fields = format!(r#""approver":"{name}","code":"{code}""#);
+    match body {
+        None => Some(format!("{{{fields}}}")),
+        Some(b) => match b.trim_start().strip_prefix('{') {
+            Some(rest) if rest.trim_start().starts_with('}') => Some(format!("{{{fields}{rest}")),
+            Some(rest) => Some(format!("{{{fields},{rest}")),
+            None => Some(b.to_string()),
+        },
+    }
+}
+
+/// A decision `action` on approval `id` through the admin API: an approve gets
+/// a fresh approver's code, a deny takes none.
+async fn decide_as_approver(
+    state: &AppState,
+    app: &Router,
+    id: &str,
+    action: &str,
+    body: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let body = if action == "approve" {
+        approver_body(state, body)
+    } else {
+        body.map(str::to_string)
+    };
+    let (s, _, j) = call(
+        app,
+        "POST",
+        &format!("/v1/admin/approvals/{id}/{action}"),
+        &[("x-admin-key", ADMIN_KEY)],
+        body.as_deref(),
+    )
+    .await;
+    (s, j)
 }
 
 async fn status(app: Router, path: &str) -> StatusCode {

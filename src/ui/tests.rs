@@ -352,6 +352,7 @@ async fn harness(opts: Opts) -> Harness {
         unlock_file: None,
         admin_key: "a".repeat(32).into(),
         keys_file: keys_path.clone(),
+        approvers_file: None,
         tls_enabled: opts.tls,
         tls_cert_file: None,
         tls_key_file: None,

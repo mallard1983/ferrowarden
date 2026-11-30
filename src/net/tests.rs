@@ -14,6 +14,7 @@ fn cfg(allowed: &str, allow_private: bool) -> Config {
         unlock_file: None,
         admin_key: "a".repeat(32).into(),
         keys_file: None,
+        approvers_file: None,
         tls_enabled: false,
         tls_cert_file: None,
         tls_key_file: None,

@@ -1,0 +1,65 @@
+{% extends "ui/base.html" %}
+{% block title %}Approvers{% endblock %}
+{% block main_class %}wide{% endblock %}
+{% block content %}
+<h1>Approvers</h1>
+{% if let Some(message) = error %}<p class="alert error" role="alert">{{ message }}</p>{% endif %}
+{% if let Some(message) = notice %}<p class="alert ok" role="status">{{ message }}</p>{% endif %}
+{% include "ui/_sudo.html" %}
+<p class="muted">An approval through the admin API or the link in a notification needs the one-time code of an approver, from an authenticator app. Approving in this admin UI needs your sign-in instead. The admin key alone cannot enrol an approver: only this page and <code>ferrowarden approver add</code> (inside the container) can.</p>
+{% if !persistent %}<p class="alert warn" role="note">No <code>approvers_file</code> or <code>keys_file</code> is set, so approvers are kept in memory only and are gone at the next start.</p>{% endif %}
+{% if let Some(e) = enrolled %}
+<section aria-labelledby="enrolled-h">
+<h2 id="enrolled-h">Approver {{ e.name }} enrolled</h2>
+<p class="alert warn" role="note">This is the only time the secret is shown. Add it to an authenticator app now: it cannot be shown again, and losing it means removing the approver and enrolling a new one.</p>
+<dl class="facts">
+<dt>Link for the app</dt>
+<dd><code class="uri">{{ e.uri }}</code></dd>
+<dt>Secret (to type in)</dt>
+<dd><code class="uri">{{ e.secret }}</code></dd>
+<dt>Settings</dt>
+<dd>Time-based (TOTP), SHA-1, 6 digits, 30 seconds</dd>
+</dl>
+</section>
+{% endif %}
+<section aria-labelledby="list-h">
+<h2 id="list-h">Enrolled</h2>
+{% if rows.is_empty() %}
+<p class="muted">No approver is enrolled, so nothing can be approved through the admin API or a notification link. Approving here still works.</p>
+{% else %}
+<div class="scroll">
+<table class="stack">
+<thead>
+<tr><th scope="col">Name</th><th scope="col">Enrolled</th><th scope="col">Actions</th></tr>
+</thead>
+<tbody>
+{% for row in rows %}
+<tr class="card-row">
+<th scope="row"><code>{{ row.name }}</code></th>
+<td data-label="Enrolled">{{ row.created }}</td>
+<td data-label="Actions">
+<form method="post" action="/ui/approvers/{{ row.name }}/remove">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="danger">Remove</button>
+</form>
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+<section aria-labelledby="add-h">
+<h2 id="add-h">Enrol an approver</h2>
+<form method="post" action="/ui/approvers">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field">
+<label for="name">Name</label>
+<input id="name" name="name" type="text" maxlength="64" pattern="[A-Za-z0-9._\-]+" autocomplete="off" required>
+<p class="muted hint">1 to 64 letters, digits, dashes, underscores or dots. It is recorded in the audit log with every approval the approver makes.</p>
+</div>
+<p class="actions"><button type="submit">Enrol</button></p>
+</form>
+</section>
+{% endblock %}

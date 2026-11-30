@@ -59,6 +59,14 @@ pub struct Config {
     /// Omit to use in-memory-only storage (keys lost on restart).
     pub keys_file: Option<PathBuf>,
 
+    /// Path to the approver store (docs/read-write-credentials.md): the
+    /// approvers whose one-time code an approval through the admin API or a
+    /// notification link needs. Default: `approvers.json` in the directory of
+    /// `keys_file`. With neither set the store is in memory only: approvers
+    /// last until the next start. `FERROWARDEN_APPROVERS_FILE`.
+    #[serde(default)]
+    pub approvers_file: Option<PathBuf>,
+
     /// Whether to enable TLS. Defaults to true.
     /// Set to false ONLY when ferrowarden runs on the same host as the agent
     /// (e.g. both in the same Docker network on the same machine). Any other

@@ -1,5 +1,6 @@
 mod api;
 mod approvals;
+mod approvers;
 mod card_use;
 mod config;
 mod create;
@@ -180,6 +181,10 @@ enum Cli {
     /// `internal-certs`: create or renew the internal CA and the Vaultwarden
     /// certificate, then exit. The one-shot service of the default deployment.
     InternalCerts,
+    /// `approver add NAME | list | remove NAME`: manage the approvers from
+    /// inside the container (docs/read-write-credentials.md). The arguments
+    /// after `approver`.
+    Approver(Vec<String>),
     /// An argument that is not recognised.
     Unknown(String),
 }
@@ -200,6 +205,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
             None => Cli::InternalCerts,
             Some(extra) => Cli::Unknown(extra),
         },
+        Some("approver") => Cli::Approver(args.collect()),
         Some(other) => Cli::Unknown(other.to_string()),
     }
 }
@@ -207,7 +213,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
 const USAGE: &str = "\
 Ferrowarden \u{2014} proxy authenticated API calls for agents using named vault credentials.
 
-Usage: ferrowarden [healthcheck | internal-certs | --help | --version]
+Usage: ferrowarden [healthcheck | internal-certs | approver ... | --help | --version]
 
 Ferrowarden takes no other options. Configuration comes from ferrowarden.toml
 and FERROWARDEN_* environment variables; see docs/setup.md for the full list.
@@ -225,6 +231,15 @@ Commands:
                  VW_EXTRA_SANS (comma-separated names and IPs). An existing CA
                  is kept. This is the one-shot service of the default
                  deployment; see docs/tls.md.
+  approver       Manage the approvers, whose one-time code an approval through
+                 the admin API or a notification link needs. Run it inside the
+                 container (docker compose exec), where it reads the same
+                 configuration as the server:
+                   approver add NAME     Enrol NAME and print its otpauth://
+                                         URI, once, on stdout
+                   approver list         Print the names and dates
+                   approver remove NAME  Remove NAME
+                 See docs/read-write-credentials.md.
 
 Options:
   -h, --help     Print this help and exit
@@ -245,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cli::Healthcheck => std::process::exit(healthcheck::run().await),
         Cli::InternalCerts => std::process::exit(pki::run_from_env()),
+        Cli::Approver(args) => std::process::exit(approvers::run_cli(&args)),
         Cli::Unknown(arg) => {
             eprintln!("ferrowarden: unrecognized argument {arg:?}\n\n{USAGE}");
             std::process::exit(2);
@@ -322,6 +338,18 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = Arc::new(AppState::try_new(config.clone(), events.clone())?.with_notify(notify));
+
+    // The approver store must be readable (or not there yet): an approval is
+    // only ever as good as the codes it is checked against.
+    if let Err(e) = state.approvers.check() {
+        events.flush().await;
+        return Err(anyhow::anyhow!("approver store: {e}"));
+    }
+    if state.approvers.count().unwrap_or(0) == 0 {
+        tracing::info!(
+            "No approver is enrolled: approvals through the admin API and notification links need one              (ferrowarden approver add NAME, or the admin UI); the admin UI approves without"
+        );
+    }
 
     // Load persisted agent keys if a key file is configured. Keys written by
     // 0.1.0 carry no policy and load as deny-all; they are counted so the

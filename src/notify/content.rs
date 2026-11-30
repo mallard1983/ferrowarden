@@ -1100,7 +1100,7 @@ fn approval_message(f: &EventFields) -> String {
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
     let decide = match &a.link {
-        Some(link) => format!("Approve or deny: {link}"),
+        Some(link) => format!("Approve or deny: {link} (approving needs an approver code)"),
         None => {
             "Open the Approvals page of the Ferrowarden admin UI to approve or deny.".to_string()
         }
@@ -1142,7 +1142,7 @@ fn card_message(who: &str, a: &ApprovalFields) -> String {
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
     let decide = match &a.link {
-        Some(link) => format!("Approve or deny: {link}"),
+        Some(link) => format!("Approve or deny: {link} (approving needs an approver code)"),
         None => {
             "Open the Approvals page of the Ferrowarden admin UI to approve or deny.".to_string()
         }
@@ -1179,7 +1179,7 @@ fn create_message(who: &str, a: &ApprovalFields, c: &CreateFields) -> String {
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
     let decide = match &a.link {
-        Some(link) => format!("Approve or deny: {link}"),
+        Some(link) => format!("Approve or deny: {link} (approving needs an approver code)"),
         None => {
             "Open the Approvals page of the Ferrowarden admin UI to approve or deny.".to_string()
         }
@@ -1212,7 +1212,7 @@ fn rotate_message(who: &str, a: &ApprovalFields, r: &RotateFields) -> String {
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
     let decide = match &a.link {
-        Some(link) => format!("Approve or deny: {link}"),
+        Some(link) => format!("Approve or deny: {link} (approving needs an approver code)"),
         None => {
             "Open the Approvals page of the Ferrowarden admin UI to approve or deny.".to_string()
         }

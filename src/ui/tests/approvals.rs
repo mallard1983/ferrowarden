@@ -239,10 +239,16 @@ async fn the_short_links_of_a_prompt_lead_to_the_pages_and_the_sign_in() {
     let h = harness(full_opts()).await;
     let id = open_approval(&h, "agent-a", &["pve_root"], URL);
     let mut anon = Browser::new();
-    // `<public_url>/approvals/<id>` -> the UI page -> (no session) the sign-in.
+    // `<public_url>/approvals/<id>` -> the page behind the link, which needs no
+    // session (it approves with an approver's code), while the signed-in detail
+    // page leads to the sign-in.
     let r = anon.get(&h, &format!("/approvals/{id}")).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
-    assert_eq!(r.location(), format!("/ui/approvals/{id}"));
+    assert_eq!(r.location(), format!("/ui/approve/{id}"));
+    assert_eq!(
+        anon.get(&h, &format!("/ui/approve/{id}")).await.status,
+        StatusCode::OK
+    );
     assert_eq!(anon.get(&h, "/approvals").await.location(), "/ui/approvals");
     assert_eq!(
         anon.get(&h, &format!("/ui/approvals/{id}"))
@@ -2101,4 +2107,694 @@ async fn an_every_use_forward_has_no_duration_and_approving_it_makes_no_grant() 
     let e = &h.events_of("approval_granted")[0];
     assert_eq!(e["ferrowarden"]["details"]["one_shot"], true);
     assert_eq!(e["ferrowarden"]["details"]["max_minutes"], 0);
+}
+
+// ── The page behind a notification link, and the Approvers page ───────────────
+
+/// An approver that stays: its secret.
+fn enrol_approver(h: &Harness, name: &str) -> String {
+    h.app
+        .approvers
+        .enrol(name, chrono::Utc::now())
+        .unwrap()
+        .secret
+        .to_string()
+}
+
+fn code_now(secret: &str) -> String {
+    crate::vault::totp::code(secret, crate::approvers::unix_now())
+        .unwrap()
+        .to_string()
+}
+
+/// A code of the right shape that is not the one `right`.
+fn wrong_code(right: &str) -> String {
+    let mut bytes = right.as_bytes().to_vec();
+    bytes[0] = if bytes[0] == b'0' { b'1' } else { b'0' };
+    String::from_utf8(bytes).unwrap()
+}
+
+/// The form token in a link page.
+fn link_token(r: &Resp) -> String {
+    let marker = "name=\"token\" value=\"";
+    let start = r.body.find(marker).expect("the page has a token field") + marker.len();
+    let end = r.body[start..].find('"').unwrap();
+    r.body[start..start + end].to_string()
+}
+
+async fn link_page(h: &Harness, b: &mut Browser, id: &str) -> Resp {
+    let r = b.get(h, &format!("/ui/approve/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r
+}
+
+#[tokio::test]
+async fn the_link_page_shows_the_request_without_a_sign_in_and_never_a_value() {
+    let h = harness(full_opts()).await;
+    let hostile = "https://pve.example.com:8006/<img src=x onerror=alert(1)>?q={{vault:pve_root}}";
+    let id = open_approval(&h, "agent-a", &["pve_root", "nas_admin"], hostile);
+    let mut anon = Browser::new();
+    let r = link_page(&h, &mut anon, &id).await;
+    assert_security_headers(&r);
+    for needle in [
+        "agent-a",
+        "pve_root",
+        "nas_admin",
+        "<code>DELETE</code>",
+        "<code>https://pve.example.com:8006</code>",
+        &id,
+        "Approve this request?",
+        "name=\"approver\"",
+        "name=\"code\"",
+        "name=\"preset\"",
+        "name=\"minutes\"",
+        "max=\"480\"",
+        "action=\"/ui/approve/",
+        "needs an approver's name",
+    ] {
+        assert!(r.body.contains(needle), "{needle}");
+    }
+    assert!(!r.body.contains("<img"), "escaped");
+    assert!(
+        r.body.contains("{{vault:pve_root}}"),
+        "as sent, placeholders"
+    );
+    for m in [5, 15, 60, 240] {
+        assert!(r.body.contains(&format!("name=\"preset\" value=\"{m}\"")));
+    }
+    // No navigation, no script, no inline style; the form has its own token
+    // and no session's CSRF field.
+    let lower = r.body.to_lowercase();
+    assert!(!lower.contains("<script") && !lower.contains("style=") && !lower.contains("onclick"));
+    assert!(!r.body.contains("name=\"csrf\""));
+    assert!(!r.body.contains("Sign out"));
+    // The GET decided nothing.
+    assert_eq!(counts(&h), (1, 0));
+    h.assert_no_leaks(&[]);
+}
+
+#[tokio::test]
+async fn the_link_page_for_anything_that_is_not_pending_is_one_neutral_page() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let mut anon = Browser::new();
+    let missing = anon.get(&h, "/ui/approve/nope").await;
+    let bad_id = anon.get(&h, "/ui/approve/a.b%3Cx").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(bad_id.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.body, bad_id.body);
+    assert!(missing.body.contains("No longer pending"));
+    // A decided approval says the same, and nothing about itself.
+    let r = link_page(&h, &mut anon, &id).await;
+    let token = link_token(&r);
+    let r = anon
+        .post(&h, &format!("/ui/approve/{id}/deny"), &[("token", &token)])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let gone = anon.get(&h, &format!("/ui/approve/{id}")).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(gone.body.replace(&id, ""), missing.body.replace("nope", ""));
+    assert!(!gone.body.contains("agent-a") && !gone.body.contains("pve_root"));
+}
+
+#[tokio::test]
+async fn the_link_alone_approves_nothing() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let secret = enrol_approver(&h, "alice");
+    let mut anon = Browser::new();
+    let page = link_page(&h, &mut anon, &id).await;
+    let token = link_token(&page);
+    let path = format!("/ui/approve/{id}/approve");
+    // No code, no name, an empty code: 400, and not counted as wrong codes.
+    for fields in [
+        vec![("token", token.as_str()), ("preset", "15")],
+        vec![
+            ("token", token.as_str()),
+            ("approver", "alice"),
+            ("preset", "15"),
+        ],
+        vec![
+            ("token", token.as_str()),
+            ("code", "123456"),
+            ("preset", "15"),
+        ],
+        vec![
+            ("token", token.as_str()),
+            ("approver", "alice"),
+            ("code", ""),
+            ("preset", "15"),
+        ],
+    ] {
+        let r = anon.post(&h, &path, &fields).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert!(r.body.contains("Enter the approver name"));
+    }
+    assert_eq!(counts(&h), (1, 0), "nothing was approved");
+    assert!(h.events_of("approval_granted").is_empty());
+    // A wrong code and an unknown name: 403 and the same page text.
+    let wrong = wrong_code(&code_now(&secret));
+    let r1 = anon
+        .post(
+            &h,
+            &path,
+            &[
+                ("token", &token),
+                ("approver", "alice"),
+                ("code", &wrong),
+                ("preset", "15"),
+            ],
+        )
+        .await;
+    let r2 = anon
+        .post(
+            &h,
+            &path,
+            &[
+                ("token", &token),
+                ("approver", "nobody"),
+                ("code", &wrong),
+                ("preset", "15"),
+            ],
+        )
+        .await;
+    assert_eq!(r1.status, StatusCode::FORBIDDEN);
+    assert_eq!(r2.status, StatusCode::FORBIDDEN);
+    assert!(r1.body.contains("were not accepted"));
+    assert!(!r1.body.contains(&wrong), "the code is not echoed");
+    assert_eq!(counts(&h), (1, 0));
+    let failures = h.events_of("approval_granted");
+    assert_eq!(failures.len(), 2);
+    assert!(failures.iter().all(|e| e["event"]["outcome"] == "failure"));
+    assert!(failures
+        .iter()
+        .all(|e| e["ferrowarden"]["details"]["via"] == "link"));
+    h.assert_no_leaks(&[&secret, &wrong]);
+}
+
+#[tokio::test]
+async fn a_good_code_approves_from_the_link_and_is_good_once() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let secret = enrol_approver(&h, "alice");
+    let code = code_now(&secret);
+    let mut anon = Browser::new();
+    let token = link_token(&link_page(&h, &mut anon, &id).await);
+    let r = anon
+        .post(
+            &h,
+            &format!("/ui/approve/{id}/approve"),
+            &[
+                ("token", &token),
+                ("approver", "alice"),
+                ("code", &code),
+                ("preset", "60"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("Approved"));
+    assert_eq!(counts(&h), (0, 1));
+    let grant = &h.app.approvals.list(chrono::Utc::now()).1[0];
+    assert_eq!(grant.approver, "alice");
+    assert!(grant.expires - grant.created == chrono::Duration::minutes(60));
+    let granted = h.events_of("approval_granted");
+    assert_eq!(granted[0]["ferrowarden"]["details"]["approver"], "alice");
+    assert_eq!(granted[0]["ferrowarden"]["details"]["via"], "link");
+    assert_eq!(granted[0]["ferrowarden"]["details"]["minutes"], 60);
+    h.assert_no_leaks(&[&secret, &code]);
+
+    // The same code does not approve another approval.
+    let id2 = open_approval(&h, "agent-b", &["pve_root"], URL);
+    let token2 = link_token(&link_page(&h, &mut anon, &id2).await);
+    let r = anon
+        .post(
+            &h,
+            &format!("/ui/approve/{id2}/approve"),
+            &[
+                ("token", &token2),
+                ("approver", "alice"),
+                ("code", &code),
+                ("preset", "15"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(counts(&h), (1, 1));
+}
+
+#[tokio::test]
+async fn the_link_form_is_refused_without_its_own_token_or_origin() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let id2 = open_approval(&h, "agent-b", &["nas_admin"], URL);
+    let secret = enrol_approver(&h, "alice");
+    let mut anon = Browser::new();
+    let token = link_token(&link_page(&h, &mut anon, &id).await);
+    let other = link_token(&link_page(&h, &mut anon, &id2).await);
+    let path = format!("/ui/approve/{id}/approve");
+    let code = code_now(&secret);
+    let fields = |t: &str| {
+        vec![
+            ("token".to_string(), t.to_string()),
+            ("approver".to_string(), "alice".to_string()),
+            ("code".to_string(), code.clone()),
+            ("preset".to_string(), "15".to_string()),
+        ]
+    };
+    for (what, t) in [
+        ("no token", String::new()),
+        ("a made-up one", "9999999999.00".to_string()),
+        ("another approval's", other.clone()),
+        ("the session's csrf", "x".repeat(43)),
+    ] {
+        let owned = fields(&t);
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let r = anon.post(&h, &path, &borrowed).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{what}");
+    }
+    // The token itself is refused from another origin, and with no proof.
+    let owned = fields(&token);
+    let borrowed: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let r = anon
+        .post_with(&h, &path, &borrowed, &[("origin", "https://evil.example")])
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = anon.post_with(&h, &path, &borrowed, &[]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // An unknown field is a bad request, a repeated one too.
+    let mut extra = borrowed.clone();
+    extra.push(("csrf", "x"));
+    assert_eq!(
+        anon.post(&h, &path, &extra).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    // Nothing was decided, and not one code was used up: the right code
+    // works now.
+    assert_eq!(counts(&h), (2, 0));
+    let r = anon.post(&h, &path, &borrowed).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(counts(&h), (1, 1));
+    // An expired token is refused too.
+    let expired = crate::ui::link_pages::form_token(&h.ui.form_key[..], &id2, 1).unwrap();
+    let r = anon
+        .post(
+            &h,
+            &format!("/ui/approve/{id2}/deny"),
+            &[("token", &expired)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(counts(&h), (1, 1), "the second is still open");
+}
+
+#[tokio::test]
+async fn an_approval_that_is_gone_uses_up_no_code() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let secret = enrol_approver(&h, "alice");
+    let code = code_now(&secret);
+    let mut anon = Browser::new();
+    let token = link_token(&link_page(&h, &mut anon, &id).await);
+    // Decided elsewhere (the admin API's deny, say) before the form is sent.
+    h.app
+        .approvals
+        .deny(&id, Duration::from_secs(60), chrono::Utc::now())
+        .unwrap();
+    let r = anon
+        .post(
+            &h,
+            &format!("/ui/approve/{id}/approve"),
+            &[
+                ("token", &token),
+                ("approver", "alice"),
+                ("code", &code),
+                ("preset", "15"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(r.body.contains("No longer pending"));
+    // The code is still good for something else.
+    assert_eq!(
+        h.app
+            .approvers
+            .verify("alice", &code, crate::approvers::unix_now()),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn too_many_wrong_codes_lock_the_link_and_the_right_code_with_it() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let secret = enrol_approver(&h, "alice");
+    let right = code_now(&secret);
+    let wrong = wrong_code(&right);
+    let mut anon = Browser::new();
+    let token = link_token(&link_page(&h, &mut anon, &id).await);
+    let path = format!("/ui/approve/{id}/approve");
+    for _ in 0..5 {
+        let r = anon
+            .post(
+                &h,
+                &path,
+                &[
+                    ("token", &token),
+                    ("approver", "alice"),
+                    ("code", &wrong),
+                    ("preset", "15"),
+                ],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    let r = anon
+        .post(
+            &h,
+            &path,
+            &[
+                ("token", &token),
+                ("approver", "alice"),
+                ("code", &right),
+                ("preset", "15"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(r.body.contains("Too many wrong codes"));
+    assert_eq!(counts(&h), (1, 0));
+    // The lockout is shared with the admin API's approve: same client, same
+    // counter.
+    assert!(h
+        .app
+        .approver_lockouts
+        .lock()
+        .unwrap()
+        .check_password(
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            std::time::Instant::now()
+        )
+        .is_err());
+}
+
+#[tokio::test]
+async fn deny_from_the_link_needs_no_code_and_a_token() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let mut anon = Browser::new();
+    let token = link_token(&link_page(&h, &mut anon, &id).await);
+    let path = format!("/ui/approve/{id}/deny");
+    assert_eq!(
+        anon.post(&h, &path, &[("token", "nope")]).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(counts(&h), (1, 0));
+    let r = anon.post(&h, &path, &[("token", &token)]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("Denied"));
+    assert_eq!(counts(&h), (0, 0));
+    let denied = h.events_of("approval_denied");
+    assert_eq!(denied[0]["ferrowarden"]["details"]["via"], "link");
+}
+
+#[tokio::test]
+async fn with_no_approver_the_page_says_so_and_approves_nothing() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let mut anon = Browser::new();
+    let page = link_page(&h, &mut anon, &id).await;
+    assert!(page.body.contains("No approver is enrolled"));
+    let r = anon
+        .post(
+            &h,
+            &format!("/ui/approve/{id}/approve"),
+            &[
+                ("token", &link_token(&page)),
+                ("approver", "alice"),
+                ("code", "123456"),
+                ("preset", "15"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(counts(&h), (1, 0));
+    // With one enrolled, the notice is gone.
+    enrol_approver(&h, "alice");
+    let page = link_page(&h, &mut anon, &id).await;
+    assert!(!page.body.contains("No approver is enrolled"));
+}
+
+#[tokio::test]
+async fn the_link_page_checks_the_length_before_it_uses_a_code() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let secret = enrol_approver(&h, "alice");
+    let code = code_now(&secret);
+    let mut anon = Browser::new();
+    let token = link_token(&link_page(&h, &mut anon, &id).await);
+    let path = format!("/ui/approve/{id}/approve");
+    for (fields, text) in [
+        (vec![("minutes", "9999")], "too long"),
+        (vec![("minutes", "0")], "from 1 to"),
+        (vec![("minutes", "abc")], "whole number"),
+        (vec![], "Choose how long"),
+    ] {
+        let mut all = vec![
+            ("token", token.as_str()),
+            ("approver", "alice"),
+            ("code", code.as_str()),
+        ];
+        all.extend(fields);
+        let r = anon.post(&h, &path, &all).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(r.body.contains(text), "{text}");
+    }
+    assert_eq!(counts(&h), (1, 0));
+    // None of those used the code.
+    let r = anon
+        .post(
+            &h,
+            &path,
+            &[
+                ("token", &token),
+                ("approver", "alice"),
+                ("code", &code),
+                ("minutes", "30"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn an_approval_for_one_request_has_no_duration_on_the_link_page_either() {
+    let h = harness(full_opts()).await;
+    let id = open_every_use(&h, &["pve_write"]);
+    let secret = enrol_approver(&h, "alice");
+    let mut anon = Browser::new();
+    let page = link_page(&h, &mut anon, &id).await;
+    assert!(page.body.contains("Approve this one request?"));
+    assert!(!page.body.contains("name=\"preset\""));
+    assert!(!page.body.contains("name=\"minutes\""));
+    let token = link_token(&page);
+    let path = format!("/ui/approve/{id}/approve");
+    let code = code_now(&secret);
+    let r = anon
+        .post(
+            &h,
+            &path,
+            &[
+                ("token", &token),
+                ("approver", "alice"),
+                ("code", &code),
+                ("preset", "15"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = anon
+        .post(
+            &h,
+            &path,
+            &[("token", &token), ("approver", "alice"), ("code", &code)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(counts(&h), (0, 0), "one request, no grant");
+    let granted = h.events_of("approval_granted");
+    assert_eq!(granted[0]["ferrowarden"]["details"]["one_shot"], true);
+    assert_eq!(granted[0]["ferrowarden"]["details"]["approver"], "alice");
+}
+
+#[tokio::test]
+async fn the_signed_in_ui_approves_without_a_code_and_records_the_account() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    // No approver is enrolled at all.
+    assert_eq!(h.app.approvers.count().unwrap(), 0);
+    let mut b = signed_in(&h).await;
+    let csrf = detail_csrf(&mut b, &h, &id).await;
+    let r = b
+        .post(
+            &h,
+            &format!("/ui/approvals/{id}/approve"),
+            &[("csrf", &csrf), ("preset", "15")],
+        )
+        .await;
+    assert_eq!(r.location(), "/ui/approvals?m=approved");
+    assert_eq!(
+        h.app.approvals.list(chrono::Utc::now()).1[0].approver,
+        EMAIL
+    );
+}
+
+#[tokio::test]
+async fn the_approvers_page_needs_a_sign_in_and_the_sudo_window() {
+    let h = harness(full_opts()).await;
+    let mut anon = Browser::new();
+    assert_eq!(anon.get(&h, "/ui/approvers").await.location(), "/ui/login");
+    assert_eq!(
+        anon.post(&h, "/ui/approvers", &[("csrf", "x"), ("name", "alice")])
+            .await
+            .location(),
+        "/ui/login"
+    );
+    assert_eq!(h.app.approvers.count().unwrap(), 0);
+
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, "/ui/approvers").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_security_headers(&r);
+    assert!(r.body.contains("aria-current=\"page\">Approvers</a>"));
+    assert!(r.body.contains("No approver is enrolled"));
+    let csrf = r.csrf();
+    // Past the sudo window, the page and the POST send back to the sign-in.
+    h.ui.advance(Duration::from_secs(10 * 60 + 1));
+    let r = b.get(&h, "/ui/approvers").await;
+    assert_eq!(r.location(), "/ui/login?m=sudo&next=/ui/approvers");
+    let r = b
+        .post(&h, "/ui/approvers", &[("csrf", &csrf), ("name", "alice")])
+        .await;
+    assert_eq!(r.location(), "/ui/login?m=sudo&next=/ui/approvers");
+    assert_eq!(h.app.approvers.count().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn enrolling_shows_the_secret_once_and_a_list_never() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let csrf = b.get(&h, "/ui/approvers").await.csrf();
+    // CSRF and origin are checked.
+    let r = b
+        .post(&h, "/ui/approvers", &[("csrf", "wrong"), ("name", "alice")])
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = b
+        .post_with(
+            &h,
+            "/ui/approvers",
+            &[("csrf", &csrf), ("name", "alice")],
+            &[("origin", "https://evil.example")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(h.app.approvers.count().unwrap(), 0);
+    // A bad name, then a good one.
+    let r = b
+        .post(&h, "/ui/approvers", &[("csrf", &csrf), ("name", "a b")])
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("1 to 64 letters"));
+    let r = b
+        .post(&h, "/ui/approvers", &[("csrf", &csrf), ("name", "alice")])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_security_headers(&r);
+    assert!(r.body.contains("only time the secret is shown"));
+    let marker = "<code class=\"uri\">otpauth://totp/Ferrowarden:alice?secret=";
+    let start = r.body.find(marker).expect("the URI is shown") + marker.len();
+    let secret: String = r.body[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    assert_eq!(secret.len(), 32);
+    // The secret is the one that makes codes.
+    let now = crate::approvers::unix_now();
+    assert_eq!(
+        h.app.approvers.verify("alice", &code_now(&secret), now),
+        Ok(())
+    );
+    // A duplicate is refused.
+    let r2 = b
+        .post(&h, "/ui/approvers", &[("csrf", &csrf), ("name", "alice")])
+        .await;
+    assert_eq!(r2.status, StatusCode::BAD_REQUEST);
+    assert!(!r2.body.contains(&secret));
+    // The list shows the name and no secret, now or ever.
+    let list = b.get(&h, "/ui/approvers").await;
+    assert!(list.body.contains("<code>alice</code>"));
+    assert!(!list.body.contains(&secret));
+    assert!(!list.body.contains("otpauth"));
+    // The event names the approver and the account, never the secret.
+    let enrolled = h.events_of("approver_enrol");
+    assert_eq!(enrolled.len(), 1);
+    assert_eq!(enrolled[0]["ferrowarden"]["details"]["approver"], "alice");
+    assert_eq!(enrolled[0]["ferrowarden"]["details"]["by"], EMAIL);
+    h.assert_not_logged(&[&secret]);
+    // Everything else the page said is in the seen list, and only the one
+    // response carried the secret.
+    let carrying = h
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.contains(&secret))
+        .count();
+    assert_eq!(carrying, 1, "the secret was shown once");
+}
+
+#[tokio::test]
+async fn removing_an_approver_needs_csrf_and_ends_its_codes() {
+    let h = harness(full_opts()).await;
+    let secret = enrol_approver(&h, "alice");
+    let mut b = signed_in(&h).await;
+    let csrf = b.get(&h, "/ui/approvers").await.csrf();
+    let path = "/ui/approvers/alice/remove";
+    assert_eq!(
+        b.post(&h, path, &[("csrf", "wrong")]).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(h.app.approvers.count().unwrap(), 1);
+    let r = b.post(&h, path, &[("csrf", &csrf)]).await;
+    assert_eq!(r.location(), "/ui/approvers?m=removed");
+    assert!(b
+        .get(&h, "/ui/approvers?m=removed")
+        .await
+        .body
+        .contains("Approver removed"));
+    assert_eq!(h.app.approvers.count().unwrap(), 0);
+    assert!(h
+        .app
+        .approvers
+        .verify("alice", &code_now(&secret), crate::approvers::unix_now())
+        .is_err());
+    assert_eq!(h.events_of("approver_remove").len(), 1);
+    // Gone is a 404; a name that cannot be one too.
+    assert_eq!(
+        b.post(&h, path, &[("csrf", &csrf)]).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        b.post(&h, "/ui/approvers/a%20b/remove", &[("csrf", &csrf)])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
 }
