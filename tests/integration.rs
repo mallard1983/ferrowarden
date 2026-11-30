@@ -6346,7 +6346,7 @@ fn seed_not_offered() -> Vec<String> {
 
 // ── The seed data as KV secrets (docs/kv-backend.md) ──────────────────────────
 //
-// `docker/kv-setup.js` writes the native stack's credentials
+// `docker/kv-seed-prep.js` prepares the native stack's credentials
 // (tests/seed/credentials.json) as KV secrets, plus the KV-only cases of
 // tests/seed/kv.json. The expectation below is derived from the same files by
 // the documented mapping, written again here and not shared with the script:
@@ -6366,7 +6366,7 @@ fn seed_not_offered() -> Vec<String> {
 
 type KvMap = serde_json::Map<String, Value>;
 
-/// The data and the `custom_metadata` `docker/kv-setup.js` writes for a seed
+/// The data and the `custom_metadata` `docker/kv-seed-prep.js` prepares for a seed
 /// item, or `None` for an item that is Vaultwarden's alone.
 fn seed_as_kv(item: &Value) -> Option<(KvMap, KvMap)> {
     let kind = item["type"].as_str().unwrap_or("login");

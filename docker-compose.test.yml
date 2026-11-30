@@ -12,9 +12,10 @@
 #   - the KV stack (#75, docs/kv-backend.md), a second, independent way to run
 #     the same suite: kv-server (OpenBao by default, HashiCorp Vault with
 #     KV_SERVER_IMAGE: server mode, raft storage, TLS from the internal CA and
-#     a real init and unseal), kv-setup (one-shot: init, unseal, KV v2 at
-#     secret/, AppRole, userpass, the documented read-only policy, the role and
-#     the seed credentials as KV secrets) and ferrowarden-kv (a Ferrowarden with
+#     a real init and unseal), kv-seed-prep and kv-setup (one-shots, in that
+#     order: the seed as plain files, then init, unseal, KV v2 at secret/,
+#     AppRole, userpass, the documented read-only policy, the role and the seed
+#     credentials as KV secrets, with the server's own CLI) and ferrowarden-kv (a Ferrowarden with
 #     vault.backend = "kv" and AppRole sign-in, ports 3006, 3007 and 9098). It
 #     needs neither Vaultwarden nor its setup. Run it with
 #     FERROWARDEN_TEST_KV=openbao|vault scripts/dev-setup.sh, then the suites
@@ -464,7 +465,7 @@ services:
     ports:
       - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:8200:8200"
 
-  # ── KV Setup (one-shot) ─────────────────────────────────────────────────────
+  # ── KV Setup (two one-shots) ────────────────────────────────────────────────
   # Initialises and unseals the server, enables KV v2 at secret/, AppRole and
   # userpass, writes the documented read-only policy (docs/kv-backend.md, read
   # from the file itself), creates the Ferrowarden role and seeds the test
@@ -474,19 +475,48 @@ services:
   # certificate. Re-runnable: it unseals a sealed server, and changes only
   # what differs. Runs as the invoking user, like vault-setup.
   #
+  # In two steps, so that no program of ours both reads a credential and
+  # speaks to the server: kv-seed-prep (Node, no network) turns the seed
+  # files and the documentation into plain files, and kv-setup (a shell script
+  # in a container of the server's own image) does every server operation
+  # with the server's CLI. `run kv-setup` starts kv-seed-prep first.
+  #
   # Run manually: docker compose -f docker-compose.test.yml run --rm kv-setup
-  kv-setup:
+  kv-seed-prep:
     profiles: ["setup"]
-    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    # Root, because it replaces the contents of a fresh named volume; it has
+    # nothing else to touch: no network, a read-only root, no capabilities.
+    user: "0"
     build:
       context: ./docker
       dockerfile: setup.Dockerfile
-    entrypoint: ["node", "/usr/local/share/ferrowarden/kv-setup.js"]
+    entrypoint: ["node", "/usr/local/share/ferrowarden/kv-seed-prep.js"]
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
     volumes:
-      - ./secrets-test:/secrets
       - ./tests/seed/credentials.json:/seed/credentials.json:ro
       - ./tests/seed/kv.json:/seed/kv.json:ro
       - ./docs/kv-backend.md:/docs/kv-backend.md:ro
+      - kv-seed:/out
+    restart: "no"
+
+  kv-setup:
+    profiles: ["setup"]
+    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.2}
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    entrypoint: ["/bin/sh", "/kv/setup.sh"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    volumes:
+      - ./docker/kv-setup.sh:/kv/setup.sh:ro
+      - ./secrets-test:/secrets
+      - kv-seed:/kvseed:ro
       - internal-pki:/pki:ro
     environment:
       KV_ADDR: "https://kv-server:8200"
@@ -496,9 +526,10 @@ services:
     depends_on:
       kv-server:
         condition: service_healthy
+      kv-seed-prep:
+        condition: service_completed_successfully
     restart: "no"
 
-  # ── Ferrowarden with the KV backend ─────────────────────────────────────────
   # The fourth instance: vault.backend = "kv" against kv-server, signing in with
   # AppRole (the role ID and secret ID kv-setup wrote). It needs no Vaultwarden,
   # so the KV runs of the suite start none. Its own key volume, event file and
@@ -770,6 +801,8 @@ volumes:
   ferrowarden-kv-keys:
   # The KV server's raft storage (initialised and unsealed by kv-setup).
   kv-server-data:
+  # kv-seed-prep's output (the seed as plain files), read by kv-setup.
+  kv-seed:
 
 secrets:
   bw_client_id:

@@ -256,8 +256,10 @@ struct SealBody {
 /// The API client: one per backend, built once.
 pub struct Api {
     client: Client,
-    /// `https://host:port` with no trailing `/`.
-    base: String,
+    /// What follows `https://` in the address (`host:port`, with no trailing
+    /// `/`). The scheme is not stored: `request` writes it as a literal, so
+    /// that no request can be built for anything but https.
+    authority: String,
     namespace: Option<HeaderValue>,
 }
 
@@ -274,10 +276,13 @@ impl Api {
     /// Build the HTTP client. `address` must be `https://`; `ca_file`, when it
     /// is not empty, is the only trust anchor.
     pub fn new(address: &str, ca_file: &str, namespace: Option<&str>) -> Result<Self, String> {
-        let base = address.trim().trim_end_matches('/');
-        if !base.starts_with("https://") {
+        let Some(authority) = address
+            .trim()
+            .trim_end_matches('/')
+            .strip_prefix("https://")
+        else {
             return Err("vault.kv.address must be an https:// URL".to_string());
-        }
+        };
         let mut builder = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -309,20 +314,20 @@ impl Api {
             .transpose()?;
         Ok(Self {
             client,
-            base: base.to_string(),
+            authority: authority.to_string(),
             namespace,
         })
     }
 
     #[cfg(test)]
-    pub(super) fn base(&self) -> &str {
-        &self.base
+    pub(super) fn base(&self) -> String {
+        format!("https://{}", self.authority)
     }
 
     fn request(&self, method: Method, path: &str, token: Option<&str>) -> reqwest::RequestBuilder {
         let mut rb = self
             .client
-            .request(method, format!("{}/v1/{path}", self.base))
+            .request(method, format!("https://{}/v1/{path}", self.authority))
             .header(HeaderName::from_static(REQUEST_HEADER), "true");
         if let Some(ns) = &self.namespace {
             rb = rb.header(HeaderName::from_static(NAMESPACE_HEADER), ns.clone());

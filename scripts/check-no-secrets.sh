@@ -55,7 +55,7 @@
 # (docs/kv-backend.md, docs/cicd.md): the service `ferrowarden-kv` (its log,
 # its event file and its metrics on port 9098), and as secrets
 #   - every seeded KV value: the data of the seed items that the KV stack holds
-#     (tests/seed/credentials.json, mapped as docker/kv-setup.js maps them) and
+#     (tests/seed/credentials.json, mapped as docker/kv-seed-prep.js maps them) and
 #     of the KV-only secrets (tests/seed/kv.json)
 #   - the KV server's root token and unseal key, the AppRole role ID and secret
 #     ID (secrets-test/kv_root_token, kv_unseal_key, kv_role_id, kv_secret_id)

@@ -337,7 +337,7 @@ jobs:
       - name: Clean up any previous run
         run: docker compose -f docker-compose.test.yml down -v 2>/dev/null || true
 
-      # Brings up kv-server, runs kv-setup (init, unseal, policy, role, seed) and
+      # Brings up kv-server, runs kv-seed-prep and kv-setup (init, unseal, policy, role, seed) and
       # starts ferrowarden-kv with its mock API, as the runner user (UID 1001).
       - name: Run dev setup (starts the KV stack)
         run: |

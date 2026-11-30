@@ -39,7 +39,7 @@
 # The KV stack (FERROWARDEN_TEST_KV set) needs no Vaultwarden. It generates the
 # admin key, the notifier token and the metrics token if they are missing,
 # starts kv-server (OpenBao 2.7.2 or HashiCorp Vault 2.2.1: server mode, TLS
-# from the internal CA), runs kv-setup (init and unseal, KV v2, AppRole,
+# from the internal CA), runs kv-seed-prep and kv-setup (init and unseal, KV v2, AppRole,
 # userpass, the documented read-only policy, the role and the seed credentials;
 # it writes kv_root_token and kv_unseal_key, mode 600, kv_role_id and
 # kv_secret_id to secrets-test\), starts mock-api and ferrowarden-kv (AppRole),
@@ -173,7 +173,7 @@ if ($env:FERROWARDEN_TEST_KV) {
     }
 
     Write-Step '[2/5] Building the images...'
-    Invoke-Compose --profile setup build kv-setup ferrowarden-kv mock-api
+    Invoke-Compose --profile setup build kv-seed-prep ferrowarden-kv mock-api
 
     Write-Step "[3/5] Starting the KV server ($kvFlavour) and configuring it..."
     Invoke-Compose up -d kv-server
