@@ -243,7 +243,7 @@ async fn a_login_that_finishes_after_a_newer_unlock_leaves_the_newer_token_alone
 
 #[tokio::test]
 async fn a_replacement_token_that_can_write_is_refused_and_locks() {
-    let r = rig().await.synced_with_secret().await;
+    let r = rig().await.synced_with_one_item().await;
     r.mock
         .with(|s| s.default_caps = vec!["read".into(), "list".into(), "delete".into()]);
     r.mock.revoke_all();
@@ -278,7 +278,7 @@ async fn a_replacement_token_is_let_through_when_extra_privilege_is_allowed() {
 
 #[tokio::test]
 async fn a_replacement_that_could_not_be_checked_is_tried_again_and_the_backend_stays_unlocked() {
-    let r = rig().await.synced_with_secret().await;
+    let r = rig().await.synced_with_one_item().await;
     r.mock.revoke_all();
     r.mock.with(|s| {
         s.overrides.push(Override {
@@ -299,7 +299,7 @@ async fn a_replacement_that_could_not_be_checked_is_tried_again_and_the_backend_
 
 #[tokio::test]
 async fn a_mount_that_stopped_being_kv_2_locks_at_the_next_login() {
-    let r = rig().await.synced_with_secret().await;
+    let r = rig().await.synced_with_one_item().await;
     r.mock.with(|s| s.mount_version = None);
     r.mock.revoke_all();
     assert!(matches!(

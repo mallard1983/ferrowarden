@@ -1431,7 +1431,7 @@ async fn a_refused_renewal_means_an_approle_login_again() {
         s.login_lease = 90;
         s.renew = Renew::Refuse;
     });
-    let r = r.synced_with_secret().await;
+    let r = r.synced_with_one_item().await;
     r.clock.advance(secs(61));
     r.vault.maintain().await;
     assert_eq!(r.mock.count("renew-self"), 1);
@@ -1444,8 +1444,8 @@ async fn a_refused_renewal_means_an_approle_login_again() {
 }
 
 impl Rig {
-    /// Synced, with one secret `a`.
-    async fn synced_with_secret(self) -> Self {
+    /// Synced, with one item `a` (a KV secret holding a random password).
+    async fn synced_with_one_item(self) -> Self {
         self.mock
             .put("agents/a", json!({"password": random_secret()}), bound(API));
         self.synced().await
@@ -1500,7 +1500,7 @@ async fn a_renewal_that_could_not_be_made_is_tried_again_soon() {
 async fn an_expired_approle_token_is_replaced_by_the_next_request() {
     let r = rig().await;
     r.mock.with(|s| s.login_lease = 100);
-    let r = r.synced_with_secret().await;
+    let r = r.synced_with_one_item().await;
     r.clock.advance(secs(101));
     assert!(r.value("a", Builtin::Password).await.is_ok());
     assert_eq!(r.vault.login_count(), 2);
@@ -1515,7 +1515,7 @@ async fn an_expired_approle_token_is_replaced_by_the_next_request() {
 async fn an_approle_login_that_is_refused_locks_with_the_cause() {
     let r = rig().await;
     r.mock.with(|s| s.login_lease = 100);
-    let r = r.synced_with_secret().await;
+    let r = r.synced_with_one_item().await;
     r.mock.with(|s| s.secret_id = random_secret());
     r.clock.advance(secs(101));
     let err = r.value("a", Builtin::Password).await.unwrap_err();
@@ -1602,7 +1602,7 @@ async fn a_token_that_does_not_expire_is_never_renewed() {
 
 #[tokio::test]
 async fn a_revoked_approle_token_is_replaced_by_one_login() {
-    let r = rig().await.synced_with_secret().await;
+    let r = rig().await.synced_with_one_item().await;
     r.mock.revoke_all();
     // The read is refused; the token is confirmed gone; one login; it works.
     assert!(r.value("a", Builtin::Password).await.is_ok());
@@ -1629,14 +1629,14 @@ async fn a_revoked_token_locks_with_the_cause_when_nothing_can_replace_it() {
     assert_eq!(r.status().await, "locked");
 
     // AppRole, with a login that is now refused.
-    let r = rig().await.synced_with_secret().await;
+    let r = rig().await.synced_with_one_item().await;
     r.mock.revoke_all();
     r.mock.with(|s| s.secret_id = random_secret());
     assert!(matches!(r.vault.sync().await, Err(FerroError::VaultLocked)));
     assert_eq!(r.vault.lock_cause(), "token_revoked");
     assert_eq!(r.status().await, "locked");
     // A server that is down is not a revoked token.
-    let r = rig().await.synced_with_secret().await;
+    let r = rig().await.synced_with_one_item().await;
     r.mock.revoke_all();
     r.mock.with(|s| s.down = true);
     assert!(matches!(
@@ -1648,7 +1648,7 @@ async fn a_revoked_token_locks_with_the_cause_when_nothing_can_replace_it() {
 
 #[tokio::test]
 async fn locking_drops_the_token_and_revokes_nothing() {
-    let r = rig().await.synced_with_secret().await;
+    let r = rig().await.synced_with_one_item().await;
     r.mock.clear_log();
     r.vault.lock().await;
     assert!(
@@ -1683,7 +1683,7 @@ async fn a_forbidden_read_during_the_upkeep_is_not_a_lock() {
     let r = rig().await;
     r.vault.maintain().await;
     assert!(r.mock.log().is_empty());
-    let r = r.synced_with_secret().await;
+    let r = r.synced_with_one_item().await;
     r.vault.lock().await;
     r.mock.clear_log();
     r.clock.advance(secs(100_000));
