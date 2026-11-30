@@ -19,9 +19,11 @@
 
 mod admin_pages;
 mod approval_pages;
+mod approver_pages;
 pub mod crypto;
 mod drafts;
 mod handlers;
+mod link_pages;
 pub mod lockout;
 mod pages;
 pub mod session;
@@ -55,6 +57,11 @@ use lockout::Lockouts;
 use session::{PendingSlot, SessionStore};
 use vw_login::VwClient;
 use web::Transport;
+
+/// The page behind a notification link: requests per minute and burst, per
+/// client address.
+pub(crate) const LINK_REQUESTS_PER_MINUTE: u32 = 60;
+pub(crate) const LINK_BURST: u32 = 20;
 
 pub(crate) const CSS: &str = include_str!("app.css");
 /// Inter (variable, latin subset; SIL OFL, see `assets/fonts/OFL-Inter.txt`).
@@ -101,6 +108,13 @@ pub struct UiState {
     pub(crate) listener_tls: bool,
     pub(crate) insecure_http: bool,
     pub(crate) css_path: String,
+    /// The key of the form tokens of the notification-link page
+    /// (`link_pages`): made at start, never stored, so a restart ends every
+    /// open form.
+    pub(crate) form_key: zeroize::Zeroizing<[u8; 32]>,
+    /// Per-client limit on the page behind a notification link, which needs no
+    /// sign-in: every GET and POST of it spends a token.
+    pub(crate) link_limiter: Arc<crate::middleware::rate_limit::IpRateLimiter>,
     insecure_events: Mutex<InsecureThrottle>,
     /// Added to the clock so tests can move through time.
     #[cfg(test)]
@@ -127,6 +141,9 @@ impl UiState {
                 .filter_map(|e| Cidr::parse(e))
                 .collect::<Vec<_>>(),
         );
+        let mut form_key = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *form_key)
+            .map_err(|_| "the operating system gave no random bytes".to_string())?;
         let digest = Sha256::digest(CSS.as_bytes());
         let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         Ok(Arc::new(Self {
@@ -143,6 +160,11 @@ impl UiState {
             listener_tls: app.config.tls_enabled,
             insecure_http: ui.insecure_http,
             css_path: format!("/ui/static/app-{hash}.css"),
+            form_key,
+            link_limiter: crate::middleware::rate_limit::new_limiter(
+                LINK_REQUESTS_PER_MINUTE,
+                LINK_BURST,
+            ),
             insecure_events: Mutex::new(InsecureThrottle::default()),
             #[cfg(test)]
             skew: Mutex::new(Duration::ZERO),
@@ -300,6 +322,21 @@ pub fn router(ui: Arc<UiState>) -> Router {
             "/ui/rotations/abort",
             post(approval_pages::rotation_abort_post),
         )
+        .route(
+            "/ui/approvers",
+            get(approver_pages::approvers_get).post(approver_pages::approvers_post),
+        )
+        .route(
+            "/ui/approvers/{name}/remove",
+            post(approver_pages::approver_remove_post),
+        )
+        // The page behind a notification link: no sign-in, an approver's code.
+        .route("/ui/approve/{id}", get(link_pages::link_get))
+        .route(
+            "/ui/approve/{id}/approve",
+            post(link_pages::link_approve_post),
+        )
+        .route("/ui/approve/{id}/deny", post(link_pages::link_deny_post))
         // The link in an approval prompt is `<ui.public_url>/approvals/<id>`.
         .route("/approvals", get(approval_pages::alias_list))
         .route("/approvals/{id}", get(approval_pages::alias_detail))

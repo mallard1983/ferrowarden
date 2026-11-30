@@ -156,14 +156,15 @@ Deciding, with the admin API:
 # See what is waiting. Each entry has "kind": "forward" or "create".
 curl -s http://localhost:3000/v1/admin/approvals -H "X-Admin-Key: $ADMIN_KEY"
 
-# Approve a create: no body, no duration.
-curl -s -X POST http://localhost:3000/v1/admin/approvals/$ID/approve -H "X-Admin-Key: $ADMIN_KEY"
+# Approve a create: no duration, but an approver's name and current code.
+curl -s -X POST http://localhost:3000/v1/admin/approvals/$ID/approve -H "X-Admin-Key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" -d '{"approver": "alice", "code": "123456"}'
 
 # Deny (either kind).
 curl -s -X POST http://localhost:3000/v1/admin/approvals/$ID/deny -H "X-Admin-Key: $ADMIN_KEY"
 ```
 
-`approve` takes `{"minutes": N}` for a `forward` approval and **no body** (or `{}`) for a `create` approval; a `minutes` on a create is `400`. The answer is `{"status": "approved", "kind": "create"}` (a forward answers with its `grant` as before). In the admin UI, the approval page of a create has Approve and Deny and no duration.
+`approve` always takes `approver` and `code` ([read-write-credentials.md](read-write-credentials.md#approvers-and-their-codes): the admin key alone approves nothing). A `forward` approval whose `max_minutes` is above 0 also needs `"minutes": N`; one whose `max_minutes` is `0` (a zero cap: every use asks) takes no `minutes`, or `"minutes": 0`, and a positive one is `400 grant_too_long`. A `minutes` on a create is `400`. The answer is `{"status": "approved", "kind": "create"}` (a forward answers with its `grant` as before). In the admin UI, the approval page of a create has Approve and Deny and no duration.
 
 ## What the item looks like in Vaultwarden
 

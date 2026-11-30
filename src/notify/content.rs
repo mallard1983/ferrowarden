@@ -227,11 +227,46 @@ pub struct ApprovalFields {
     /// Empty for the other kinds.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub card_also_uses: Vec<String>,
+    /// For a `forward`: the longest approval the approver may give, in
+    /// minutes (0: this one request only), and the credential whose cap set
+    /// it, when one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_minutes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_minutes_credential: Option<String>,
+    /// For a `forward`: the sessions the request uses and the credential each
+    /// came from (names only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionFields>,
     /// RFC 3339, UTC.
     pub expires_at: String,
     /// `<ui.public_url>/approvals/<id>`, when `ui.public_url` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+}
+
+/// A session a forward request uses, and the credential it came from.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SessionFields {
+    pub session: String,
+    pub credential: String,
+}
+
+impl SessionFields {
+    fn from_detail(d: &serde_json::Map<String, Value>) -> Vec<Self> {
+        d.get("sessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(MAX_CREDENTIALS)
+            .filter_map(|s| {
+                Some(Self {
+                    session: clean_name(s.get("session")?.as_str()?, MAX_NAME),
+                    credential: clean_name(s.get("credential")?.as_str()?, MAX_NAME),
+                })
+            })
+            .collect()
+    }
 }
 
 /// One card of a card-use prompt: its name and the names of the values the
@@ -362,6 +397,9 @@ impl ApprovalFields {
                 rotate: None,
                 card: Vec::new(),
                 card_also_uses: Vec::new(),
+                max_minutes: None,
+                max_minutes_credential: None,
+                sessions: Vec::new(),
                 expires_at: clean_time(text("expires_at")?),
                 link: text("link").and_then(clean_link),
             });
@@ -377,6 +415,9 @@ impl ApprovalFields {
                 rotate: Some(RotateFields::from_detail(details.get("rotate")?)?),
                 card: Vec::new(),
                 card_also_uses: Vec::new(),
+                max_minutes: None,
+                max_minutes_credential: None,
+                sessions: Vec::new(),
                 expires_at: clean_time(text("expires_at")?),
                 link: text("link").and_then(clean_link),
             });
@@ -398,6 +439,21 @@ impl ApprovalFields {
             rotate: None,
             card,
             card_also_uses,
+            max_minutes: if card_use {
+                None
+            } else {
+                details.get("max_minutes").and_then(Value::as_u64)
+            },
+            max_minutes_credential: if card_use {
+                None
+            } else {
+                text("max_minutes_credential").map(|c| clean_name(c, MAX_NAME))
+            },
+            sessions: if card_use {
+                Vec::new()
+            } else {
+                SessionFields::from_detail(details)
+            },
             method: clean_id(
                 &event
                     .http
@@ -1044,13 +1100,36 @@ fn approval_message(f: &EventFields) -> String {
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
     let decide = match &a.link {
-        Some(link) => format!("Approve or deny: {link}"),
+        Some(link) => format!("Approve or deny: {link} (approving needs an approver code)"),
         None => {
             "Open the Approvals page of the Ferrowarden admin UI to approve or deny.".to_string()
         }
     };
+    // Which sessions the request comes in through, and how long the approver
+    // may approve for (the smallest cap among the credentials).
+    let sessions = if a.sessions.is_empty() {
+        String::new()
+    } else {
+        let from = a
+            .sessions
+            .iter()
+            .map(|s| format!("session {}, from {}", s.session, s.credential))
+            .collect::<Vec<_>>();
+        format!(" It uses {}.", list(&from))
+    };
+    let limit = match (a.max_minutes, &a.max_minutes_credential) {
+        (Some(0), Some(c)) => format!(
+            " {c} needs approval for every use: approving covers this one request only, and the next use asks again."
+        ),
+        (Some(0), None) => {
+            " Approving covers this one request only: the next use asks again.".to_string()
+        }
+        (Some(n), Some(c)) => format!(" You can approve for at most {n} minutes (the cap of {c})."),
+        (Some(n), None) => format!(" You can approve for at most {n} minutes."),
+        (None, _) => String::new(),
+    };
     format!(
-        "{who} wants to use {what} for {} {}{}. {decide} Approval {}, open until {expires}.",
+        "{who} wants to use {what} for {} {}{}.{sessions}{limit} {decide} Approval {}, open until {expires}.",
         a.method, a.target, a.path, a.id
     )
 }
@@ -1063,7 +1142,7 @@ fn card_message(who: &str, a: &ApprovalFields) -> String {
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
     let decide = match &a.link {
-        Some(link) => format!("Approve or deny: {link}"),
+        Some(link) => format!("Approve or deny: {link} (approving needs an approver code)"),
         None => {
             "Open the Approvals page of the Ferrowarden admin UI to approve or deny.".to_string()
         }
@@ -1100,7 +1179,7 @@ fn create_message(who: &str, a: &ApprovalFields, c: &CreateFields) -> String {
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
     let decide = match &a.link {
-        Some(link) => format!("Approve or deny: {link}"),
+        Some(link) => format!("Approve or deny: {link} (approving needs an approver code)"),
         None => {
             "Open the Approvals page of the Ferrowarden admin UI to approve or deny.".to_string()
         }
@@ -1133,7 +1212,7 @@ fn rotate_message(who: &str, a: &ApprovalFields, r: &RotateFields) -> String {
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
     let decide = match &a.link {
-        Some(link) => format!("Approve or deny: {link}"),
+        Some(link) => format!("Approve or deny: {link} (approving needs an approver code)"),
         None => {
             "Open the Approvals page of the Ferrowarden admin UI to approve or deny.".to_string()
         }

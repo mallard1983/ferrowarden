@@ -5,14 +5,29 @@ fn a_grant_lasts_from_one_minute_to_the_configured_maximum() {
     for ok in [1, 2, 59, 480] {
         assert_eq!(check_minutes(480, ok).unwrap(), ok as u32);
     }
-    for bad in [0u64, 481, 10_080, u64::from(u32::MAX) + 1, u64::MAX] {
+    // Zero is not a length.
+    let e = check_minutes(480, 0).unwrap_err();
+    assert!(matches!(e, FerroError::InvalidRequest(_)));
+    assert!(e.to_string().contains("from 1 to 480"), "{e}");
+    // Above the maximum is too long, and says what the maximum is: nothing
+    // is cut to fit.
+    for bad in [481u64, 10_080, u64::from(u32::MAX) + 1, u64::MAX] {
         let e = check_minutes(480, bad).unwrap_err();
-        assert!(matches!(e, FerroError::InvalidRequest(_)), "{bad}");
-        assert!(e.to_string().contains("from 1 to 480"), "{e}");
+        assert!(matches!(e, FerroError::GrantTooLong { max: 480 }), "{bad}");
+        assert!(e.to_string().contains("480 minutes"), "{e}");
+        assert_eq!(e.approval_code(), Some("grant_too_long"));
+        assert_eq!(e.status_code(), 400);
     }
-    // The maximum is the operator's.
+    // The maximum is the approval's (the smallest cap among its credentials).
     assert!(check_minutes(10_080, 10_080).is_ok());
-    assert!(check_minutes(1, 2).is_err());
+    assert!(matches!(
+        check_minutes(15, 16),
+        Err(FerroError::GrantTooLong { max: 15 })
+    ));
+    assert!(matches!(
+        check_minutes(1, 2),
+        Err(FerroError::GrantTooLong { max: 1 })
+    ));
 }
 
 #[test]

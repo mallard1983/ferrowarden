@@ -21,6 +21,11 @@
 #      vault.allow_hidden_passwords = true on port 3004 (docs/native-vault.md,
 #      "Hidden passwords")
 #   7. Creates a test agent key on each and writes them to secrets-test/
+#   7b. Enrols a pool of test approvers on each, through `ferrowarden approver
+#      add` inside the container, and writes their otpauth:// URIs to
+#      secrets-test/ (an approval needs an approver's one-time code,
+#      docs/read-write-credentials.md; the tests read the files, nothing prints
+#      them)
 #   8. Writes .env.test with ready-to-use environment variable exports
 #
 # Usage:
@@ -47,7 +52,8 @@
 #      credentials as KV secrets under agents/. It writes kv_root_token and
 #      kv_unseal_key (mode 600), kv_role_id and kv_secret_id to secrets-test/
 #   4. starts mock-api and ferrowarden-kv (vault.backend = "kv", AppRole), waits
-#      for it, and creates its agent key (secrets-test/test_kv_agent_key)
+#      for it, creates its agent key (secrets-test/test_kv_agent_key) and enrols
+#      its test approvers (secrets-test/test_kv_approvers)
 #   5. adds the FERROWARDEN_TEST_KV_* lines to .env.test (the native lines, if
 #      the file has them, stay). Run the suites with FERROWARDEN_TEST_BACKEND=kv:
 #        set -a; . ./.env.test; set +a
@@ -61,7 +67,8 @@
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
 #   rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key
-#   rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key
+#   rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers
+#   rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key secrets-test/test_kv_approvers
 #   ./scripts/dev-setup.sh
 # (A server that is reset has new keys, so the KV stack's files go with the
 # same `down -v`. When the UID that runs the script differs from the one that
@@ -123,6 +130,52 @@ print(''.join(secrets.choice(chars) for _ in range($2)), end='')
 " > "$1"
     fi
     echo "  Generated: $(basename "$1")"
+}
+
+# Enrol a pool of test approvers on a running instance, through the CLI inside
+# its container (`ferrowarden approver add NAME` prints the otpauth:// URI once,
+# on stdout), and write the URIs to the file $2, one per line, mode 600. The
+# URIs are secrets: they are held in a variable and in that file, and never
+# printed. The pool is there because a code works once per approver in each
+# 30-second step: a test takes an approver that has not been used in the
+# current step (docs/read-write-credentials.md). A file that already holds the
+# pool, for approvers that the container still has, is kept.
+enrol_approvers() {
+    local service="$1" file="$2" count="${FERROWARDEN_TEST_APPROVERS:-12}" i uri listed
+    local cli="/app/ferrowarden"
+    listed="$(MSYS_NO_PATHCONV=1 $COMPOSE exec -T "$service" $cli approver list 2>/dev/null | grep -c '^test-approver-' || true)"
+    if [ -s "$file" ] && [ "$(grep -c '^otpauth://' "$file")" = "$count" ] && [ "$listed" = "$count" ]; then
+        echo "  Skipping: $(basename "$file") already holds $count approvers"
+        return
+    fi
+    # Invalidate the old file before the first change on the server: an
+    # interrupted run must not leave URIs that the next run takes as current.
+    rm -f "$file"
+    ( umask 077; : > "$file.tmp" )
+    chmod 600 "$file.tmp"
+    i=1
+    while [ "$i" -le "$count" ]; do
+        # An approver of this name from an earlier setup has lost its URI with
+        # the file: replace it.
+        MSYS_NO_PATHCONV=1 $COMPOSE exec -T "$service" $cli approver remove "test-approver-$i" > /dev/null 2>&1 || true
+        if ! uri="$(MSYS_NO_PATHCONV=1 $COMPOSE exec -T "$service" $cli approver add "test-approver-$i" 2> "$file.err")"; then
+            echo "  ERROR: could not enrol test-approver-$i on $service:" >&2
+            cat "$file.err" >&2
+            rm -f "$file.tmp" "$file.err"
+            exit 1
+        fi
+        uri="$(printf '%s' "$uri" | tr -d '\r')"
+        case "$uri" in
+            otpauth://totp/*) ;;
+            *) echo "  ERROR: the approver CLI of $service printed no otpauth:// URI" >&2; rm -f "$file.tmp" "$file.err"; exit 1 ;;
+        esac
+        printf '%s\n' "$uri" >> "$file.tmp"
+        i=$((i + 1))
+    done
+    rm -f "$file.err"
+    mv -f "$file.tmp" "$file"
+    chmod 600 "$file"
+    echo "  Enrolled $count test approvers on $service (URIs in $(basename "$file"), not printed)"
 }
 
 # Wait until an instance answers /v1/admin/status, for at most 90 s of wall
@@ -217,6 +270,10 @@ print(json.load(sys.stdin).get('token', ''), end='')
     chmod 600 "$SECRETS_DIR/test_kv_agent_key"
     echo "  Agent key written to $SECRETS_DIR/test_kv_agent_key"
 
+    # The KV backend has no admin UI sign-in yet (#75 part 2), so the CLI is
+    # how it gets its approvers: the tests approve with their codes.
+    enrol_approvers ferrowarden-kv "$SECRETS_DIR/test_kv_approvers"
+
     # .env.test: the KV lines sit between two markers. A file that is there
     # (the native stack's) keeps its other lines; one that is not gets the
     # lines every suite needs.
@@ -228,6 +285,7 @@ FERROWARDEN_TEST_KV_AGENT_KEY=$token
 FERROWARDEN_TEST_KV_METRICS_URL=$FERROWARDEN_KV_METRICS_URL
 FERROWARDEN_TEST_KV_FLAVOUR=$flavour
 FERROWARDEN_TEST_KV_SERVER_ADDR=$FERROWARDEN_KV_SERVER_ADDR
+FERROWARDEN_TEST_KV_APPROVERS_FILE=secrets-test/test_kv_approvers
 # --- end KV backend"
     if [ -f .env.test ]; then
         # The file's other lines stay (the native stack's), but the lines the
@@ -299,7 +357,7 @@ EOF
     echo ""
     echo "To reset the test stack (down -v deletes the test stack's volumes):"
     echo "  docker compose -f docker-compose.test.yml down -v"
-    echo "  rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key"
+    echo "  rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key secrets-test/test_kv_approvers"
 }
 
 echo "=================================================="
@@ -612,6 +670,17 @@ else
     echo "  Hidden agent key written to $SECRETS_DIR/test_hidden_agent_key"
 fi
 
+# ── Enrol the test approvers ──────────────────────────────────────────────────
+# An approval through the admin API or a notification link needs an approver's
+# one-time code (docs/read-write-credentials.md), so every instance gets a
+# pool of approvers. The tests read their URIs from these files.
+
+echo ""
+echo "[7b/7] Enrolling the test approvers..."
+enrol_approvers ferrowarden "$SECRETS_DIR/test_approvers"
+enrol_approvers ferrowarden-cards "$SECRETS_DIR/test_cards_approvers"
+enrol_approvers ferrowarden-hidden "$SECRETS_DIR/test_hidden_approvers"
+
 # ── Write .env.test ───────────────────────────────────────────────────────────
 
 # The KV stack's lines (scripts/dev-setup.sh with FERROWARDEN_TEST_KV), when
@@ -651,6 +720,11 @@ FERROWARDEN_TEST_HIDDEN_AGENT_KEY=$(cat "$SECRETS_DIR/test_hidden_agent_key" 2>/
 FERROWARDEN_TEST_HIDDEN_METRICS_URL=$FERROWARDEN_HIDDEN_METRICS_URL
 FERROWARDEN_TEST_CARD_NUMBER=$(cat "$SECRETS_DIR/test_card_number")
 FERROWARDEN_TEST_CARD_CODE=$(cat "$SECRETS_DIR/test_card_code")
+# The test approvers of each instance: files of otpauth:// URIs, one per line
+# (secrets: never printed).
+FERROWARDEN_TEST_APPROVERS_FILE=secrets-test/test_approvers
+FERROWARDEN_TEST_CARDS_APPROVERS_FILE=secrets-test/test_cards_approvers
+FERROWARDEN_TEST_HIDDEN_APPROVERS_FILE=secrets-test/test_hidden_approvers
 EOF
 if [ -n "$kv_lines" ]; then
     printf '%s\n' "$kv_lines" >> .env.test
@@ -673,4 +747,5 @@ echo ""
 echo "To reset everything (down -v deletes the test stack's volumes):"
 echo "  docker compose -f docker-compose.test.yml down -v"
 echo "  rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key"
+echo "  rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers"
 echo "  ./scripts/dev-setup.sh"

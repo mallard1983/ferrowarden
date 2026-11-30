@@ -636,7 +636,7 @@ paths:
 
         Checks run before anything is sent, and a failure stops the request with no outbound call. In order: the body is well formed, every `capture` entry is valid and every placeholder parses (`400`, `422`); the key's method policy allows the method (`403`); the key's credential scope covers every `{{vault:...}}` placeholder (`403`, the same answer whether or not the credential exists); every vault placeholder names one usable vault item (`422`, `409`, `403` for a re-prompt item); each credential is bound to the target host (`403`); the target passes the outbound policy (`403`); every `{{session:NAME}}` names a live session of this key that was captured from the target's origin (`422` unknown or expired, `403` another origin).
 
-        **Approval.** The last check, after all of those and before any credential value is fetched, applies to a credential that needs a human's approval (its vault item says so, or the key's policy does). The request is held for up to the operator's `approval.wait_secs` (60 seconds by default) while a person decides in the operator's web UI. If they approve, the request goes on and the answer is the target's, as usual. If they deny, the answer is `403` with `code` `approval_denied`: stop, and do not look for another way to use the credential. If nobody has decided when the wait ends, the answer is `403` with `code` `approval_pending` and an `approval_id`: ask your human to approve it, then **retry the same request**. The approval stays open for a few minutes, and once approved it covers this key's later requests for the same credentials at the same host until it ends, so the retry goes through. A key with too many open or recent approval requests gets `429` with `code` `approval_limit_reached`. Nothing is sent to the target, and no value is read, until the approval is granted. A client of this operation therefore needs a read timeout above the operator's `approval.wait_secs`, up to 300 seconds, plus the target's own time.
+        **Approval.** The last check, after all of those and before any credential value is fetched, applies to a credential that needs a human's approval (its vault item says so, or the key's policy does). The request is held for up to the operator's `approval.wait_secs` (60 seconds by default) while a person decides in the operator's web UI. If they approve, the request goes on and the answer is the target's, as usual. If they deny, the answer is `403` with `code` `approval_denied`: stop, and do not look for another way to use the credential. If nobody has decided when the wait ends, the answer is `403` with `code` `approval_pending` and an `approval_id`: ask your human to approve it, then **retry the same request**. The approval stays open for a few minutes, and once approved it covers this key's later requests for the same credentials at the same host until it ends, so the retry goes through. A key with too many open or recent approval requests gets `429` with `code` `approval_limit_reached`. Nothing is sent to the target, and no value is read, until the approval is granted. A client of this operation therefore needs a read timeout above the operator's `approval.wait_secs`, up to 300 seconds, plus the target's own time. **Sessions inherit approval:** a request that uses `{{session:NAME}}` needs approval for the credentials its session was captured from, as if it used them (a request with only sessions, and no vault placeholder, is gated too); the prompt says which session and credential. `ferrowarden_approval_max_minutes` does not make a credential need approval: approval must first be required, by the item's `ferrowarden_approval` or by the key's `approval` policy. Only then does the cap apply. When it is `0`, the credential needs approval for **every use**: an approval covers exactly one request (the held one, or one identical retry), and the next use asks again. A smaller value caps how long the approver may approve for.
 
         With `capture`, the login token in the response never reaches the agent. See `CaptureSpec` and `ProxyResponse.captures`, and `docs/sessions.md`.
 
@@ -1487,21 +1487,25 @@ paths:
       tags: [admin]
       summary: Approve a pending approval
       description: |
-        What the body is depends on the approval's `kind` (see `listApprovals`).
+        **Every approval needs an approver's one-time code.** The body carries `approver` (the name of an enrolled approver) and `code` (the six digits their authenticator app shows now), next to what the kind takes. The admin key alone approves nothing, and nothing in the admin API enrols an approver: that takes the admin UI (a signed-in admin, inside the sudo window) or `ferrowarden approver add NAME` inside the container (docs/read-write-credentials.md). Without `approver` and `code` the answer is `400` with `code` `approver_code_required`. A code that is wrong, that was used already, that is for an approver who does not exist, or sent when no approver is enrolled is `403` `approver_code_invalid`: the same answer for each, so it does not tell whether the approver exists. Each one counts towards a lockout (5 in 15 minutes for the client address, 10 in all); while it holds, even a right code is `429` `approver_locked`. A code works once, and is checked only after everything else about the body is right, so a mistyped length does not use one up. Denying an approval, and ending a grant, need no code.
 
-        A `forward` approval takes `{ "minutes": N }` (1 to `approval.max_grant_minutes`). The grant covers the approval's agent key, its credentials and its target origin until it ends. Requests held on the approval proceed at once, and a request retried within the grant passes.
+        What else the body holds depends on the approval's `kind` (see `listApprovals`).
 
-        A `card_use` approval (one request that uses a payment card) is the same: **no body**, no duration, no grant. It allows exactly that one request, as the agent sent it. It is used up by the request it was given for, and the next use of the card, even an identical request, needs a new approval.
+        A `forward` approval takes `{ "minutes": N, "approver": "...", "code": "..." }`, from 1 to the approval's `max_minutes` (listed by `listApprovals`): the smallest `ferrowarden_approval_max_minutes` among the credentials it covers (the credentials of the request and the source credentials of the sessions it uses), and never more than `approval.max_grant_minutes`. A longer length is `400` with `code` `grant_too_long`, which names the maximum; nothing is cut to fit, and the approval stays open. The grant covers the approval's agent key, its credentials and its target origin until it ends. Requests held on the approval proceed at once, and a request retried within the grant passes.
 
-        A `create` or `rotate` approval takes **no body** (an empty body, or `{}`): it has no duration. It allows exactly one operation, the one it was opened for. The request held on it proceeds at once, or, if none is held any more, the agent's identical retry within `approval.pending_ttl_secs` uses it up. It never becomes a grant. A body with `minutes` is a `400`.
+        A `forward` approval whose `max_minutes` is `0` (a credential it covers needs approval for **every use**: its `ferrowarden_approval_max_minutes` is `0`, or unreadable, or above the global maximum) takes no `minutes`, or `{ "minutes": 0 }`. It allows exactly the request that is held, or, if none is held any more, the agent's identical retry within `approval.pending_ttl_secs`. No grant is made, and the answer says `one_shot`. Any `minutes` above 0 is `400` `grant_too_long`.
 
-        The approver is recorded as `admin_api`. An agent key cannot call this: it is refused like any request without the admin key. An approval that is no longer pending (decided, expired or cleared) is `409` and nothing changes.
+        A `card_use` approval (one request that uses a payment card) is the same: no `minutes`, no duration, no grant. It allows exactly that one request, as the agent sent it. It is used up by the request it was given for, and the next use of the card, even an identical request, needs a new approval.
+
+        A `create` or `rotate` approval takes no `minutes`: it has no duration. It allows exactly one operation, the one it was opened for. The request held on it proceeds at once, or, if none is held any more, the agent's identical retry within `approval.pending_ttl_secs` uses it up. It never becomes a grant. A body with `minutes` is a `400`.
+
+        The approver recorded is the name of the approver whose code was accepted. (A denial and a revoked grant made with the admin API are recorded as `admin_api`.) An agent key cannot call this: it is refused like any request without the admin key. An approval that is no longer pending (decided, expired or cleared) is `409` and nothing changes.
       security:
         - adminKey: []
         - adminBearer: []
       requestBody:
-        required: false
-        description: "`{ \"minutes\": N }` for a `forward` approval; nothing (or `{}`) for a `create`, `rotate` or `card_use` approval."
+        required: true
+        description: "Always `approver` and `code`. Also `minutes` for a `forward` approval (up to its `max_minutes`); none, or `{ \"minutes\": 0 }`, for a `forward` approval whose `max_minutes` is 0; none for a `create`, `rotate` or `card_use` approval."
         content:
           application/json:
             schema:
@@ -1509,10 +1513,17 @@ paths:
             examples:
               fifteen:
                 value:
+                  approver: alice
+                  code: "123456"
                   minutes: 15
+              oneOperation:
+                summary: A create, a rotation, a card use, or a forward that needs approval for every use
+                value:
+                  approver: alice
+                  code: "123456"
       responses:
         "200":
-          description: Approved. For a `forward` approval the grant is in the body; a `create` approval has none.
+          description: Approved. For a `forward` approval the grant is in the body; a `create` approval, and a `forward` one with `one_shot`, have none.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -1521,13 +1532,53 @@ paths:
               schema:
                 $ref: "#/components/schemas/ApproveResponse"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: |
+            The body is not acceptable: not strict JSON, `approver` or `code` missing (`code` `approver_code_required`), `minutes` missing for a grant, zero or not a whole number, or `minutes` on a `create`, `rotate` or `card_use` approval. A length above the approval's `max_minutes` is `code` `grant_too_long`; the message names the maximum, and the approval stays open.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                tooLong:
+                  summary: Longer than the credentials allow
+                  value:
+                    error: "That grant is too long: the longest this approval may give is 15 minutes (the smallest cap among its credentials, at most approval.max_grant_minutes). Choose 15 minutes or fewer. Nothing was changed."
+                    code: grant_too_long
+                codeRequired:
+                  summary: The admin key alone
+                  value:
+                    error: "An approval needs an approver's one-time code: send `approver` (the approver's name) and `code` (the six digits from the authenticator app). Nothing was changed."
+                    code: approver_code_required
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "The code was not accepted (`code` `approver_code_invalid`): it is wrong, it has been used, the approver is not enrolled, or no approver is. The answer is the same for each. Nothing was changed, and the failure counts towards the lockout."
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                invalid:
+                  value:
+                    error: "That approver code was not accepted: it is wrong, it has been used, or the approver is not enrolled. Nothing was changed."
+                    code: approver_code_invalid
         "409":
           $ref: "#/components/responses/ApprovalNotPending"
         "429":
-          $ref: "#/components/responses/RateLimited"
+          description: "Too many wrong approver codes from this client (`code` `approver_locked`), or the admin rate limit. Nothing was changed."
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /v1/admin/approvals/{id}/deny:
     parameters:
       - $ref: "#/components/parameters/ApprovalId"
@@ -1858,6 +1909,10 @@ components:
             - approval_pending
             - approval_denied
             - approval_limit_reached
+            - grant_too_long
+            - approver_code_required
+            - approver_code_invalid
+            - approver_locked
             - credential_create_disabled
             - credential_create_out_of_scope
             - credential_exists
@@ -2529,7 +2584,7 @@ components:
       type: object
       required: [id, kind, key, credentials, request_id, created_at, expires_at]
       description: |
-        An approval waiting for a decision. A `card_use` approval is for one forward request that uses a payment card: it shows the card, which of its values the request uses (`card_use`), the `method`, the `origin` and the `path` (no query, no full URL), and approving it allows that one request, once; it never gives a grant. A `forward` approval shows the request as the agent sent it (placeholders, never values), has `method`, `origin` and `url`, and approving it gives a grant. A `create` approval shows what the agent asked to have created, in `create`, has no method, origin or URL, and allows exactly one operation. A `rotate` approval shows which credential's password the agent asked to rotate, in `rotate`, and is the same kind of one-operation approval. There is never a value in any of them: a create's or a rotation's password has not been generated yet.
+        An approval waiting for a decision. A `forward` approval also says how long the grant may be (`max_minutes`, the smallest `ferrowarden_approval_max_minutes` among its credentials, at most `approval.max_grant_minutes`) and which credential set it (`max_minutes_credential`); a `max_minutes` of `0` means every use needs its own approval (`one_shot`), as for a card; and `sessions` names the sessions the request uses and the credential each was captured from. A `card_use` approval is for one forward request that uses a payment card: it shows the card, which of its values the request uses (`card_use`), the `method`, the `origin` and the `path` (no query, no full URL), and approving it allows that one request, once; it never gives a grant. A `forward` approval shows the request as the agent sent it (placeholders, never values), has `method`, `origin` and `url`, and approving it gives a grant. A `create` approval shows what the agent asked to have created, in `create`, has no method, origin or URL, and allows exactly one operation. A `rotate` approval shows which credential's password the agent asked to rotate, in `rotate`, and is the same kind of one-operation approval. There is never a value in any of them: a create's or a rotation's password has not been generated yet.
       properties:
         id:
           type: string
@@ -2575,6 +2630,27 @@ components:
         url:
           type: string
           description: The URL as the agent sent it, with placeholders, truncated to 2048 characters.
+        max_minutes:
+          type: integer
+          minimum: 0
+          description: "`forward` only. The longest grant this approval may give, in minutes. `0`: no grant, approving allows this one request."
+        max_minutes_credential:
+          type: [string, "null"]
+          description: "`forward` only. The credential whose cap set `max_minutes`; `null` when only `approval.max_grant_minutes` applies."
+        one_shot:
+          type: boolean
+          description: "`forward` only. Approving allows this one request and makes no grant (`max_minutes` is 0)."
+        sessions:
+          type: array
+          description: "`forward` only, present when the request uses sessions whose source credentials need approval: each session and the credential it was captured from."
+          items:
+            type: object
+            required: [session, credential]
+            properties:
+              session:
+                type: string
+              credential:
+                $ref: "#/components/schemas/CredentialName"
         request_id:
           type: string
           description: The request id of the forward request that opened the approval.
@@ -2678,7 +2754,7 @@ components:
           $ref: "#/components/schemas/ApprovalOrigin"
         approver:
           type: string
-          description: "Who approved: `admin_api` for the admin API, the signed-in vault account for the UI."
+          description: "Who approved: the name of the approver whose one-time code was accepted (the admin API, and the page behind a notification link), or the signed-in vault account (the admin UI)."
         created_at:
           type: string
           format: date-time
@@ -2702,16 +2778,24 @@ components:
     ApproveRequest:
       type: object
       additionalProperties: false
-      description: The body of `approveApproval`. A `forward` approval needs `minutes` (there is no default length; without it the answer is `400`). A `create`, `rotate` or `card_use` approval takes no body, or `{}`; a `minutes` there is a `400`.
+      required: [approver, code]
+      description: The body of `approveApproval`. Every approval needs `approver` and `code`. A `forward` approval also needs `minutes` (there is no default length; without it the answer is `400`) unless its `max_minutes` is 0, which takes no `minutes`, or a `minutes` of 0. A `create`, `rotate` or `card_use` approval takes no `minutes`; one there is a `400`.
       properties:
+        approver:
+          type: string
+          description: The name of an enrolled approver (1 to 64 letters, digits, `-`, `_` or `.`).
+        code:
+          type: string
+          pattern: "^[0-9]{6}$"
+          description: The six digits the approver's authenticator app shows now (RFC 6238, SHA-1, 30 seconds). The current step and the ones either side are accepted. A code works once.
         minutes:
           type: integer
-          minimum: 1
-          description: How long the grant lasts, from 1 to the operator's `approval.max_grant_minutes` (480 by default).
+          minimum: 0
+          description: How long the grant lasts, from 1 to the approval's `max_minutes` (at most the operator's `approval.max_grant_minutes`, 480 by default). Longer is `400` `grant_too_long`. `0` is allowed only on an approval whose `max_minutes` is 0.
     ApproveResponse:
       type: object
       required: [status, kind]
-      description: The answer of `approveApproval`. A `forward` approval answers with its grant; a `create`, `rotate` or `card_use` approval has none.
+      description: The answer of `approveApproval`. A `forward` approval answers with its grant and the length chosen; a `create`, `rotate` or `card_use` approval, and a `forward` one for every use (`one_shot`), have none.
       properties:
         status:
           type: string
@@ -2719,6 +2803,16 @@ components:
         kind:
           type: string
           enum: [forward, create, rotate, card_use]
+        minutes:
+          type: integer
+          description: The length chosen, for a grant.
+        max_minutes:
+          type: integer
+          description: The most the approval allowed, in minutes (0 means one request).
+        one_shot:
+          type: boolean
+          const: true
+          description: Present on a `forward` approval that allowed this one request and made no grant.
         grant:
           $ref: "#/components/schemas/ApprovalGrant"
     DecisionResponse:

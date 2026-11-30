@@ -103,13 +103,7 @@ impl Setup {
         action: &str,
         body: Option<&str>,
     ) -> (StatusCode, serde_json::Value) {
-        admin(
-            &self.app,
-            "POST",
-            &format!("/v1/admin/approvals/{id}/{action}"),
-            body,
-        )
-        .await
+        decide_as_approver(&self.state, &self.app, id, action, body).await
     }
 
     async fn approve(&self, id: &str, minutes: u32) -> (StatusCode, serde_json::Value) {
@@ -200,7 +194,11 @@ async fn a_request_is_held_and_goes_through_when_it_is_approved_while_waiting() 
     let (st, body) = s.approve(&open[0].id, 15).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "approved");
-    assert_eq!(body["grant"]["approver"], "admin_api");
+    // The approver recorded is the one whose code was accepted.
+    assert!(body["grant"]["approver"]
+        .as_str()
+        .unwrap()
+        .starts_with("tester"));
     assert_eq!(body["grant"]["credentials"], json!(["sensitive"]));
 
     let (st, resp) = held.await.unwrap();
@@ -219,7 +217,10 @@ async fn a_request_is_held_and_goes_through_when_it_is_approved_while_waiting() 
     );
     assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
     let granted = &events_of(&s.state, "approval_granted")[0];
-    assert_eq!(granted["ferrowarden"]["details"]["approver"], "admin_api");
+    assert!(granted["ferrowarden"]["details"]["approver"]
+        .as_str()
+        .unwrap()
+        .starts_with("tester"));
     assert_eq!(granted["ferrowarden"]["details"]["minutes"], 15);
     assert_eq!(granted["ferrowarden"]["details"]["via"], "api");
 
@@ -793,12 +794,14 @@ async fn approving_needs_a_valid_length_and_a_strict_body() {
         Some(r#"{"minutes":5,"minutes":6}"#),
         Some("[15]"),
     ] {
-        let (st, resp) = admin(&s.app, "POST", &path, body).await;
+        let body = approver_body(&s.state, body);
+        let (st, resp) = admin(&s.app, "POST", &path, body.as_deref()).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body:?}: {resp}");
     }
     assert_eq!(s.pending().len(), 1, "a bad request decides nothing");
     // The bounds themselves are fine.
-    let (st, _) = admin(&s.app, "POST", &path, Some(r#"{"minutes":60}"#)).await;
+    let (st, _) =
+        decide_as_approver(&s.state, &s.app, &id, "approve", Some(r#"{"minutes":60}"#)).await;
     assert_eq!(st, StatusCode::OK);
     let grant = &s.state.approvals.list(chrono::Utc::now()).1[0];
     assert!(grant.expires - grant.created == chrono::Duration::minutes(60));
@@ -1159,16 +1162,283 @@ async fn a_session_deleted_while_the_request_waited_is_not_sent() {
     )
     .await;
     assert!(st.is_success(), "{st}");
-    let (st, r) = admin(
-        &app,
-        "POST",
-        &format!("/v1/admin/approvals/{id}/approve"),
-        Some(r#"{"minutes":5}"#),
-    )
-    .await;
+    let (st, r) = decide_as_approver(&state, &app, &id, "approve", Some(r#"{"minutes":5}"#)).await;
     assert_eq!(st, StatusCode::OK, "{r}");
 
     let (st, r) = held.await.unwrap();
     assert!(st.is_client_error(), "{st} {r}");
     assert_eq!(up.hits(), before, "nothing was sent");
+}
+
+// ── The approver's code ───────────────────────────────────────────────────────
+
+/// An approver that stays (the tests below use it more than once): its secret.
+fn enrol(state: &AppState, name: &str) -> String {
+    state
+        .approvers
+        .enrol(name, chrono::Utc::now())
+        .unwrap()
+        .secret
+        .to_string()
+}
+
+/// The code `secret` shows now.
+fn code_now(secret: &str) -> String {
+    crate::vault::totp::code(secret, crate::approvers::unix_now())
+        .unwrap()
+        .to_string()
+}
+
+fn with_code(name: &str, code: &str, minutes: u32) -> String {
+    format!(r#"{{"approver":"{name}","code":"{code}","minutes":{minutes}}}"#)
+}
+
+/// A forward held for approval, for a key called `agent`: the approval's id.
+async fn held_forward(s: &Setup, agent: &str) -> String {
+    let (_, token) = s.key(agent, "[]").await;
+    let (_, r) = fwd(&s.app, &token, s.payload("sensitive")).await;
+    r["approval_id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn the_admin_key_alone_approves_nothing() {
+    let s = setup(|_| {}).await;
+    let id = held_forward(&s, "agent-a").await;
+    // Even with an approver enrolled, and whatever else the body has right.
+    let _ = enrol(&s.state, "alice");
+    let path = format!("/v1/admin/approvals/{id}/approve");
+    for body in [
+        None,
+        Some("{}"),
+        Some(r#"{"minutes":5}"#),
+        Some(r#"{"minutes":5,"approver":"alice"}"#),
+        Some(r#"{"minutes":5,"code":"123456"}"#),
+    ] {
+        let (st, resp) = admin(&s.app, "POST", &path, body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body:?}: {resp}");
+        assert_eq!(resp["code"], "approver_code_required", "{body:?}");
+    }
+    // `null` and non-strings are refused as well, and are not a code.
+    for body in [
+        r#"{"minutes":5,"approver":null,"code":null}"#,
+        r#"{"minutes":5,"approver":"alice","code":123456}"#,
+        r#"{"minutes":5,"approver":["alice"],"code":"123456"}"#,
+    ] {
+        let (st, _) = admin(&s.app, "POST", &path, Some(body)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert_eq!(s.pending().len(), 1, "nothing was decided");
+    assert_eq!(
+        s.state.approvals.counts(chrono::Utc::now()).1,
+        0,
+        "no grant"
+    );
+    // Nothing was counted against anyone: a missing code is not a wrong one.
+    assert!(events_of(&s.state, "approval_granted").is_empty());
+}
+
+#[tokio::test]
+async fn with_no_approver_enrolled_nothing_can_be_approved() {
+    let s = setup(|_| {}).await;
+    let id = held_forward(&s, "agent-a").await;
+    let path = format!("/v1/admin/approvals/{id}/approve");
+    let (st, resp) = admin(
+        &s.app,
+        "POST",
+        &path,
+        Some(&with_code("alice", "123456", 5)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approver_code_invalid");
+    assert_eq!(s.pending().len(), 1);
+}
+
+#[tokio::test]
+async fn a_wrong_code_is_refused_the_same_whoever_it_is_for_and_is_counted() {
+    let s = setup(|_| {}).await;
+    let id = held_forward(&s, "agent-a").await;
+    let secret = enrol(&s.state, "alice");
+    let right = code_now(&secret);
+    // Not the code of any step near now: it can never be accepted.
+    let wrong = crate::approvers::wrong_code_for(&secret, crate::approvers::unix_now());
+    let path = format!("/v1/admin/approvals/{id}/approve");
+
+    // A wrong code for a real approver, a right code under another name, and
+    // a name nobody has: one answer, to the byte.
+    let (st1, r1) = admin(&s.app, "POST", &path, Some(&with_code("alice", &wrong, 5))).await;
+    let (st2, r2) = admin(&s.app, "POST", &path, Some(&with_code("bob", &right, 5))).await;
+    let (st3, r3) = admin(&s.app, "POST", &path, Some(&with_code("nobody", &wrong, 5))).await;
+    assert_eq!(st1, StatusCode::FORBIDDEN, "{r1}");
+    assert_eq!((st1, &r1), (st2, &r2));
+    assert_eq!((st1, &r1), (st3, &r3));
+    assert_eq!(r1["code"], "approver_code_invalid");
+    assert_eq!(s.pending().len(), 1, "nothing was decided");
+
+    // Each one is a failed `approval_granted` event, naming the approval and
+    // the name that was given, and never a code.
+    let events = events_of(&s.state, "approval_granted");
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|e| e["event"]["outcome"] == "failure"));
+    assert!(events
+        .iter()
+        .all(|e| e["ferrowarden"]["details"]["approval_id"] == id.as_str()));
+    let text = all_events_text(&s.state);
+    assert!(!text.contains(&wrong) && !text.contains(&right) && !text.contains(&secret));
+
+    // And they count towards the lockout: two more reach five, and then even
+    // the right code is refused, as 429, for this client.
+    for _ in 0..2 {
+        let (st, _) = admin(&s.app, "POST", &path, Some(&with_code("alice", &wrong, 5))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    let (st, resp) = admin(&s.app, "POST", &path, Some(&with_code("alice", &right, 5))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{resp}");
+    assert_eq!(resp["code"], "approver_locked");
+    assert_eq!(s.pending().len(), 1, "still undecided");
+    assert!(!all_events_text(&s.state).contains(&right));
+}
+
+#[tokio::test]
+async fn a_good_code_approves_once_and_the_event_names_the_approver() {
+    let s = setup(|_| {}).await;
+    let id = held_forward(&s, "agent-a").await;
+    let secret = enrol(&s.state, "alice");
+    let code = code_now(&secret);
+    let path = format!("/v1/admin/approvals/{id}/approve");
+    let (st, resp) = admin(&s.app, "POST", &path, Some(&with_code("alice", &code, 5))).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["grant"]["approver"], "alice");
+    let granted = events_of(&s.state, "approval_granted");
+    assert_eq!(granted.len(), 1);
+    assert_eq!(granted[0]["event"]["outcome"], "success");
+    assert_eq!(granted[0]["ferrowarden"]["details"]["approver"], "alice");
+    assert_eq!(granted[0]["ferrowarden"]["details"]["via"], "api");
+    // The code and the secret are in no event.
+    let text = all_events_text(&s.state);
+    assert!(!text.contains(&code) && !text.contains(&secret));
+
+    // The same code does not approve a second approval.
+    let id2 = held_forward(&s, "agent-b").await;
+    let (st, resp) = admin(
+        &s.app,
+        "POST",
+        &format!("/v1/admin/approvals/{id2}/approve"),
+        Some(&with_code("alice", &code, 5)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approver_code_invalid");
+    assert!(s.pending().iter().any(|p| p.id == id2), "still open");
+}
+
+#[tokio::test]
+async fn a_mistyped_length_costs_no_code() {
+    let s = setup(|c| c.approval.max_grant_minutes = 60).await;
+    let id = held_forward(&s, "agent-a").await;
+    let secret = enrol(&s.state, "alice");
+    let code = code_now(&secret);
+    let path = format!("/v1/admin/approvals/{id}/approve");
+    let (st, resp) = admin(&s.app, "POST", &path, Some(&with_code("alice", &code, 61))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["code"], "grant_too_long");
+    // The same code still works for the right length.
+    let (st, resp) = admin(&s.app, "POST", &path, Some(&with_code("alice", &code, 60))).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+}
+
+#[tokio::test]
+async fn deny_and_revoke_need_no_code() {
+    let s = setup(|_| {}).await;
+    let id = held_forward(&s, "agent-a").await;
+    let (st, _) = admin(
+        &s.app,
+        "POST",
+        &format!("/v1/admin/approvals/{id}/deny"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // A grant, made with a code, is revoked without one.
+    let id2 = held_forward(&s, "agent-b").await;
+    let secret = enrol(&s.state, "alice");
+    let (st, _) = admin(
+        &s.app,
+        "POST",
+        &format!("/v1/admin/approvals/{id2}/approve"),
+        Some(&with_code("alice", &code_now(&secret), 5)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let grant = s.state.approvals.list(chrono::Utc::now()).1[0].id.clone();
+    let (st, _) = admin(&s.app, "DELETE", &format!("/v1/admin/grants/{grant}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_approval_that_is_gone_is_a_409_only_after_a_good_code() {
+    let s = setup(|_| {}).await;
+    let secret = enrol(&s.state, "alice");
+    let path = "/v1/admin/approvals/nope/approve";
+    let (st, resp) = admin(
+        &s.app,
+        "POST",
+        path,
+        Some(&with_code(
+            "alice",
+            &crate::approvers::wrong_code_for(&secret, crate::approvers::unix_now()),
+            5,
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    let (st, _) = admin(
+        &s.app,
+        "POST",
+        path,
+        Some(&with_code("alice", &code_now(&secret), 5)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn no_approver_secret_or_code_is_in_an_event_a_response_or_a_debug_line() {
+    let s = setup(|_| {}).await;
+    let id = held_forward(&s, "agent-a").await;
+    let secret = enrol(&s.state, "alice");
+    let code = code_now(&secret);
+    let body = with_code("alice", &code, 5);
+    let (st, resp) = admin(
+        &s.app,
+        "POST",
+        &format!("/v1/admin/approvals/{id}/approve"),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "the approval must succeed first");
+    assert_eq!(resp["grant"]["approver"], "alice");
+    assert!(!resp.to_string().contains(&code) && !resp.to_string().contains(&secret));
+    let (st, listing) = admin(&s.app, "GET", "/v1/admin/approvals", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listing["grants"].as_array().unwrap().len(), 1);
+    assert!(!listing.to_string().contains(&code) && !listing.to_string().contains(&secret));
+    let text = all_events_text(&s.state);
+    assert!(!text.contains(&code) && !text.contains(&secret));
+    // The parsed body shows neither.
+    let parsed: crate::api::approval_service::ApproveBody = serde_json::from_str(&body).unwrap();
+    let shown = format!("{parsed:?}");
+    assert!(!shown.contains(&code) && !shown.contains("alice"));
+    // Nor does the store.
+    assert!(!format!("{:?}", s.state.approvers).contains(&secret));
+    // The admin API has no route that enrols, lists or reveals an approver.
+    for (method, path) in [
+        ("POST", "/v1/admin/approvers"),
+        ("GET", "/v1/admin/approvers"),
+        ("GET", "/v1/admin/approvers/alice"),
+        ("DELETE", "/v1/admin/approvers/alice"),
+    ] {
+        let (st, _) = admin(&s.app, method, path, Some("{}")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{method} {path}");
+    }
 }

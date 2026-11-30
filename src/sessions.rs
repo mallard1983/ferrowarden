@@ -48,6 +48,9 @@ use crate::proxy::substitute::{zeroize_json, SessionValues};
 use crate::proxy::UpstreamResponse;
 use crate::state::AppState;
 
+pub mod sources;
+pub use sources::{revision_of, ApprovalSource, Inherited, SessionSource};
+
 /// Most `capture` entries in one request.
 pub const MAX_CAPTURES: usize = 8;
 /// The longest value that is stored, in bytes.
@@ -503,6 +506,9 @@ pub struct Owner<'a> {
     /// [`SessionStore::generation`] when the request started: a capture is
     /// stored only while the vault has not been locked since.
     pub generation: u64,
+    /// The items of the request that needed approval, which the session
+    /// inherits ([`sources`]). Empty when the request needed none.
+    pub sources: &'a [ApprovalSource],
 }
 
 /// Read one value from the target's raw answer and, when it is usable, store
@@ -640,6 +646,12 @@ struct Entry {
     key_name: String,
     origin: Origin,
     expires: DateTime<Utc>,
+    /// The approval-required items of the request that produced it.
+    sources: Vec<ApprovalSource>,
+    /// Which capture stored it: every insert takes a new one, so a replacement
+    /// is told from the session it replaced even when both have the same
+    /// sources.
+    revision: u64,
 }
 
 /// One live session as `GET /v1/sessions` lists it. Never the value.
@@ -648,6 +660,17 @@ pub struct SessionInfo {
     pub name: String,
     pub host: String,
     pub expires_at: String,
+}
+
+/// A session with sources, as [`SessionStore::snapshot_sources`] reads it.
+#[derive(Debug, Clone)]
+pub struct SourceSnapshot {
+    pub key_id: String,
+    pub name: String,
+    pub origin: Origin,
+    pub sources: Vec<ApprovalSource>,
+    /// The capture it was read from.
+    pub revision: u64,
 }
 
 /// A session removed from the store, for the event that records it.
@@ -667,6 +690,9 @@ pub struct SessionStore {
     /// and compared only while `map` is locked, so a capture from one
     /// unlocked period can never be stored into the next.
     generation: std::sync::atomic::AtomicU64,
+    /// The last capture revision handed out. Changed only while `map` is
+    /// locked.
+    revision: std::sync::atomic::AtomicU64,
 }
 
 /// Never prints a value (or a name): counts only.
@@ -721,6 +747,10 @@ impl SessionStore {
                 return Err(NotStored::LimitReached);
             }
         }
+        let revision = self
+            .revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         map.insert(
             slot,
             Entry {
@@ -728,6 +758,8 @@ impl SessionStore {
                 key_name: owner.key_name.to_string(),
                 origin: owner.origin.clone(),
                 expires,
+                sources: owner.sources.to_vec(),
+                revision,
             },
         );
         Ok(())
@@ -737,6 +769,7 @@ impl SessionStore {
     /// A name that is absent, expired or another key's gives the same
     /// [`FerroError::UnknownSession`]; one captured from another origin gives
     /// [`FerroError::SessionHostNotAllowed`]. Returns the values to substitute.
+    #[cfg(test)]
     pub fn resolve(
         &self,
         key_id: &str,
@@ -744,8 +777,22 @@ impl SessionStore {
         origin: &Origin,
         now: DateTime<Utc>,
     ) -> FerroResult<SessionValues> {
+        self.resolve_with_sources(key_id, names, origin, now)
+            .map(|(values, _)| values)
+    }
+
+    /// [`resolve`](Self::resolve), also giving the source items of every
+    /// session, in the order of the names.
+    pub fn resolve_with_sources(
+        &self,
+        key_id: &str,
+        names: &BTreeSet<String>,
+        origin: &Origin,
+        now: DateTime<Utc>,
+    ) -> FerroResult<(SessionValues, Vec<SessionSource>)> {
         let map = self.lock();
         let mut out = SessionValues::new();
+        let mut sources = Vec::new();
         for name in names {
             let entry = map
                 .get(&(key_id.to_string(), name.clone()))
@@ -758,8 +805,56 @@ impl SessionStore {
                 });
             }
             out.insert(name.clone(), entry.value.clone());
+            sources.extend(entry.sources.iter().map(|source| SessionSource {
+                session: name.clone(),
+                source: source.clone(),
+                revision: entry.revision,
+            }));
         }
-        Ok(out)
+        Ok((out, sources))
+    }
+
+    /// Every session that has source items: key id, name, origin, the
+    /// sources and the capture revision. Never a value.
+    pub fn snapshot_sources(&self) -> Vec<SourceSnapshot> {
+        self.lock()
+            .iter()
+            .filter(|(_, e)| !e.sources.is_empty())
+            .map(|((key, name), e)| SourceSnapshot {
+                key_id: key.clone(),
+                name: name.clone(),
+                origin: e.origin.clone(),
+                sources: e.sources.clone(),
+                revision: e.revision,
+            })
+            .collect()
+    }
+
+    /// Remove the session, but only while it is still the capture of
+    /// `revision` (it was not replaced by a newer capture, with whatever
+    /// sources, since that was read), and only while it is live: one that has
+    /// expired is left for [`sweep`](Self::sweep), as [`remove`](Self::remove)
+    /// does.
+    pub fn remove_if_revision(
+        &self,
+        key_id: &str,
+        name: &str,
+        revision: u64,
+        now: DateTime<Utc>,
+    ) -> Option<Removed> {
+        let mut map = self.lock();
+        let slot = (key_id.to_string(), name.to_string());
+        if map
+            .get(&slot)
+            .is_none_or(|e| e.revision != revision || e.expires <= now)
+        {
+            return None;
+        }
+        map.remove(&slot).map(|e| Removed {
+            key_id: slot.0,
+            key_name: e.key_name.clone(),
+            name: slot.1,
+        })
     }
 
     /// Every session value of the key, with its name: the key's exact-value
@@ -871,6 +966,9 @@ pub enum DeleteCause {
     KeyPolicyChange,
     /// The vault was locked.
     VaultLock,
+    /// The item the session came from changed so that it is gone, replaced,
+    /// no longer bound to the session's host or hidden from the key.
+    SourceChange,
 }
 
 impl DeleteCause {
@@ -880,6 +978,7 @@ impl DeleteCause {
             DeleteCause::KeyRevoke => "key_revoke",
             DeleteCause::KeyPolicyChange => "key_policy_change",
             DeleteCause::VaultLock => "vault_lock",
+            DeleteCause::SourceChange => "source_changed",
         }
     }
 }
@@ -939,10 +1038,14 @@ pub fn spawn_sweeper(state: Arc<AppState>) {
 
 /// The `session_capture` event for one capture entry: key, session name,
 /// target, outcome and, on failure, the status. Never the value.
-pub fn capture_event(result: &CaptureResult) -> SecurityEvent {
-    let event = SecurityEvent::new(Action::SessionCapture)
+pub fn capture_event(result: &CaptureResult, source_items: &[String]) -> SecurityEvent {
+    let mut event = SecurityEvent::new(Action::SessionCapture)
         .detail_str("session", &result.name)
         .detail("status", result.status.as_str());
+    // The items the session inherits approval from (names, never a value).
+    if result.status == CaptureStatus::Captured && !source_items.is_empty() {
+        event = event.detail("source_items", source_items.to_vec());
+    }
     match (&result.status, &result.expires_at) {
         (CaptureStatus::Captured, Some(expires)) => event.detail("expires_at", expires.as_str()),
         (CaptureStatus::Captured, None) => event,

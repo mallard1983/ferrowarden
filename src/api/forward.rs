@@ -3,7 +3,7 @@ use chrono::Utc;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -18,11 +18,12 @@ use crate::policy::KeyPolicy;
 use crate::proxy::forward::{ProxyRequest, ProxyResponse, ZeroizingHeaders};
 use crate::proxy::placeholder::{self, Collected, Placeholder};
 use crate::proxy::scrub::{cards, Secret};
+use crate::proxy::substitute::HostRules as SessionHostRules;
 use crate::proxy::{
     check_credentials, fetch_credentials, render_response, send_request, substitute_json,
     substitute_str, zeroize_json, CredentialPlan, ForwardLimits, HostRules,
 };
-use crate::sessions::{self, Capture, CaptureSpec, Origin, Owner};
+use crate::sessions::{self, Capture, CaptureSpec, Inherited, Origin, Owner, SessionSource};
 use crate::state::{AgentKey, AppState};
 use crate::vault::refresh::reunlock_if_possible;
 use crate::vault::Vault;
@@ -176,7 +177,7 @@ pub async fn forward(
     if let Ok(resp) = &result {
         for r in resp.captures.iter().flatten() {
             state.events.emit(
-                sessions::capture_event(r)
+                sessions::capture_event(r, &gate.capture_items)
                     .request(&ctx)
                     .key(&agent)
                     .url(&req.url),
@@ -189,6 +190,12 @@ pub async fn forward(
             .key(&agent)
             .url(&req.url)
             .sessions(&session_names);
+        // The items the sessions inherit approval from (names, never values).
+        let event = if gate.session_items.is_empty() {
+            event
+        } else {
+            event.detail("source_items", gate.session_items.clone())
+        };
         match &result {
             Ok(_) => state.events.emit(event),
             // The session was refused: say which way. Other failures say
@@ -333,7 +340,77 @@ pub(crate) async fn check_only(
 #[derive(Default)]
 struct Approved {
     card_use: Option<String>,
+    /// The fingerprint of a request approved for this one time because an item
+    /// needs approval for every use.
+    once: Option<String>,
     items: BTreeSet<String>,
+}
+
+/// What the approval of a request is bound to besides the request's text: the
+/// cards it uses (and the other items, sessions' sources included), the vault
+/// item id behind every name, and which session came from which item.
+type Parts = (CardDetail, BTreeMap<String, String>, Vec<(String, String)>);
+
+fn approval_parts(plan: &CredentialPlan, inherited: &Inherited) -> Parts {
+    let mut others = plan.other_items();
+    others.extend(inherited.items.keys().cloned());
+    let detail = CardDetail::new(&plan.card_uses(), &others);
+    let mut ids = plan.item_ids();
+    for (item, inh) in &inherited.items {
+        ids.entry(item.clone()).or_insert_with(|| inh.id.clone());
+    }
+    let pairs = inherited
+        .via
+        .iter()
+        .map(|v| (v.session.clone(), v.item.clone()))
+        .collect();
+    (detail, ids, pairs)
+}
+
+/// The sessions' source items as they stand now (the vault, and the key's
+/// policy). A session whose source can no longer be used is dropped and the
+/// request is refused as for an unknown session.
+pub(super) async fn inherit_sessions(
+    state: &AppState,
+    agent: &AgentKey,
+    target: &Url,
+    sources: &[SessionSource],
+) -> FerroResult<Inherited> {
+    if sources.is_empty() {
+        return Ok(Inherited::default());
+    }
+    let result = {
+        let credentials = state.credentials.read().await;
+        sessions::sources::inherit(
+            &credentials,
+            &agent.policy,
+            SessionHostRules::of(&state.config),
+            state.config.approval.max_grant_minutes,
+            target,
+            sources,
+        )
+    };
+    match result {
+        Ok(inherited) => Ok(inherited),
+        Err(dropped) => {
+            // A session must never outlive its source being allowed.
+            // Only the capture whose sources were judged: one that replaced it
+            // since (a fresh login) is left alone.
+            for name in &dropped {
+                let Some(revision) = sessions::revision_of(sources, name) else {
+                    continue;
+                };
+                if let Some(removed) =
+                    state
+                        .sessions
+                        .remove_if_revision(&agent.id, name, revision, Utc::now())
+                {
+                    sessions::emit_deleted(state, &removed, sessions::DeleteCause::SourceChange);
+                }
+            }
+            Err(FerroError::UnknownSession(dropped[0].clone()))
+        }
+    }
 }
 
 /// [`prepare`] once more after the approval gate let a request through, as
@@ -353,25 +430,29 @@ async fn recheck_after_approval(
     used: &Collected,
     capture_specs: Option<&[CaptureSpec]>,
     approved: &Approved,
-) -> FerroResult<CredentialPlan> {
+    session_sources: &[SessionSource],
+) -> FerroResult<(CredentialPlan, BTreeMap<String, String>)> {
     let live = state
         .live_key(&agent.id)
         .await
         .ok_or(FerroError::Unauthorized)?;
     live.policy
         .check_request(&req.normalized_method(), &used.vault)?;
-    let (_, plan) = prepare(state, req, &used.vault, false).await?;
-    let card_uses = plan.card_uses();
-    let now = if card_uses.is_empty() {
+    let (target, plan) = prepare(state, req, &used.vault, false).await?;
+    // The sessions' sources as they are now, under the policy as it is now:
+    // a source that is gone or not allowed any more drops the session.
+    let inherited = inherit_sessions(state, &live, &target, session_sources).await?;
+    let (detail, ids, pairs) = approval_parts(&plan, &inherited);
+    let now = if plan.card_uses().is_empty() {
         None
     } else {
-        let detail = CardDetail::new(&card_uses, &plan.other_items());
         Some(crate::card_use::fingerprint(
             &agent.id,
             req,
             capture_specs,
             &detail,
-            &plan.item_ids(),
+            &ids,
+            &pairs,
         )?)
     };
     let approved_card_use = approved.card_use.as_deref();
@@ -384,15 +465,38 @@ async fn recheck_after_approval(
     // A card approval decides the whole request; otherwise every item that
     // needs approval now must have been covered.
     if approved_card_use.is_none() {
-        let required = approvals::required_items(&live.policy, &plan.approval_fields());
+        let global = state.config.approval.max_grant_minutes;
+        let (required, approval_limits) =
+            approvals::requirements(&live.policy, &plan, &inherited, global);
         if required.keys().any(|n| !approved.items.contains(n)) {
             return Err(FerroError::InvalidRequest(
                 "a credential came to need approval while the request waited: send it again"
                     .to_string(),
             ));
         }
+        // What was approved (a grant, or this one request) must still be what
+        // the items' caps ask for: a cap that came down to 0 while the request
+        // waited means a grant is not enough.
+        let once_now = if required.is_empty() || !approval_limits.every_use(&required, global) {
+            None
+        } else {
+            Some(crate::card_use::once_fingerprint(
+                &agent.id,
+                req,
+                capture_specs,
+                &detail,
+                &ids,
+                &pairs,
+            )?)
+        };
+        if once_now != approved.once {
+            return Err(FerroError::InvalidRequest(
+                "the approval limits of a credential changed while the request waited: send it again"
+                    .to_string(),
+            ));
+        }
     }
-    Ok(plan)
+    Ok((plan, ids))
 }
 
 async fn run_forward(
@@ -418,9 +522,15 @@ async fn run_forward(
     // before any connection is made.
     let origin = Origin::of(&target)
         .ok_or_else(|| FerroError::InvalidTargetUrl("URL has no host or port".to_string()))?;
-    let session_values = state
-        .sessions
-        .resolve(&agent.id, &used.sessions, &origin, Utc::now())?;
+    let (session_values, session_sources) =
+        state
+            .sessions
+            .resolve_with_sources(&agent.id, &used.sessions, &origin, Utc::now())?;
+    // What the sessions' sources need approval for: the items the sessions
+    // were captured from, as they stand now (docs/sessions.md).
+    let inherited = inherit_sessions(state, agent, &target, &session_sources).await?;
+    let global = state.config.approval.max_grant_minutes;
+    gate.session_items = inherited.items.keys().cloned().collect();
 
     // Approval: the last check, after every other one (so nobody is asked
     // about a request that would be refused anyway) and before any value is
@@ -431,8 +541,10 @@ async fn run_forward(
     // exact request, whatever the key's policy or the item's fields say. That
     // one approval decides the whole request (it makes no grant, for the card
     // or for any other item it uses), and is used up by it.
-    let card_uses = plan.card_uses();
-    let card_forward = !card_uses.is_empty();
+    let card_forward = !plan.card_uses().is_empty();
+    let (parts_detail, parts_ids, parts_pairs) = approval_parts(&plan, &inherited);
+    let (required, approval_limits) =
+        approvals::requirements(&agent.policy, &plan, &inherited, global);
     // A session value is sent later without any approval, so a request that
     // uses a card may not create one.
     if card_forward && !captures.is_empty() {
@@ -442,9 +554,15 @@ async fn run_forward(
     }
     let mut approved = Approved::default();
     if card_forward {
-        let detail = CardDetail::new(&card_uses, &plan.other_items());
-        let fingerprint =
-            crate::card_use::fingerprint(&agent.id, req, capture_specs, &detail, &plan.item_ids())?;
+        let detail = parts_detail.clone();
+        let fingerprint = crate::card_use::fingerprint(
+            &agent.id,
+            req,
+            capture_specs,
+            &detail,
+            &parts_ids,
+            &parts_pairs,
+        )?;
         gate.card = true;
         approvals::gate_card_use(
             state,
@@ -462,9 +580,35 @@ async fn run_forward(
         gate.passed = Some(GateResult::CardUse);
         approved.card_use = Some(fingerprint);
     } else {
-        let required = approvals::required_items(&agent.policy, &plan.approval_fields());
         approved.items = required.keys().cloned().collect();
-        if !required.is_empty() {
+        if !required.is_empty() && approval_limits.every_use(&required, global) {
+            // An item (or a session's source) that needs approval for every
+            // use: a human approves this exact request, once, as for a card.
+            let fingerprint = crate::card_use::once_fingerprint(
+                &agent.id,
+                req,
+                capture_specs,
+                &parts_detail,
+                &parts_ids,
+                &parts_pairs,
+            )?;
+            approvals::gate_forward_once(
+                state,
+                agent,
+                ctx,
+                &approvals::OnceRequest {
+                    fingerprint: &fingerprint,
+                    required: &required,
+                    limits: &approval_limits,
+                    method: &req.normalized_method(),
+                    url: &req.url,
+                    origin: &origin,
+                },
+            )
+            .await?;
+            gate.passed = Some(GateResult::OneShot);
+            approved.once = Some(fingerprint);
+        } else if !required.is_empty() {
             gate.passed = Some(
                 approvals::gate(
                     state,
@@ -473,7 +617,7 @@ async fn run_forward(
                     &req.normalized_method(),
                     &req.url,
                     &origin,
-                    &required,
+                    (&required, &approval_limits),
                 )
                 .await?,
             );
@@ -484,23 +628,36 @@ async fn run_forward(
     // the host bindings may have changed meanwhile: run every check again on
     // them as they are now, and fetch from that plan. A request that the
     // checks now refuse is refused before any value is read.
-    let (plan, session_values) = if gate.passed.is_some() {
-        let plan =
-            recheck_after_approval(state, agent, req, used, capture_specs, &approved).await?;
-        // The sessions too: one that expired, was deleted or was replaced
-        // while the request waited is not what was approved to be sent.
-        let now = state
-            .sessions
-            .resolve(&agent.id, &used.sessions, &origin, Utc::now())?;
-        if now != session_values {
+    let (plan, session_values, parts_ids) = if gate.passed.is_some() {
+        // The sessions first: one that expired, was deleted or was replaced
+        // (a new value, or a new source) while the request waited is not what
+        // was approved to be sent.
+        let (now, sources_now) =
+            state
+                .sessions
+                .resolve_with_sources(&agent.id, &used.sessions, &origin, Utc::now())?;
+        if now != session_values || sources_now != session_sources {
             return Err(FerroError::InvalidRequest(
                 "a session changed while the request waited for approval: send it again"
                     .to_string(),
             ));
         }
-        (plan, now)
+        // The item ids come back with the plan: the sources a new capture
+        // records are those of the plan the request is sent with, not of the
+        // one that was approved.
+        let (plan, ids) = recheck_after_approval(
+            state,
+            agent,
+            req,
+            used,
+            capture_specs,
+            &approved,
+            &sources_now,
+        )
+        .await?;
+        (plan, now, ids)
     } else {
-        (plan, session_values)
+        (plan, session_values, parts_ids)
     };
 
     let values = fetch_credentials(&plan, &*state.vault).await?;
@@ -568,11 +725,20 @@ async fn run_forward(
     // Captures read the raw answer, before anything is scrubbed, whatever the
     // status. A failed capture does not fail the request: the login already
     // happened at the target, so the agent still gets the (scrubbed) answer.
+    // The new sessions inherit the approval of this request: its items that
+    // needed one (a request with none leaves its sessions as they are today).
+    let new_sources = if card_forward || captures.is_empty() {
+        Vec::new()
+    } else {
+        approvals::session_sources(&required, &approval_limits, &parts_ids, &inherited, global)
+    };
+    gate.capture_items = sessions::sources::source_names(&new_sources);
     let owner = Owner {
         key_id: &agent.id,
         key_name: &agent.name,
         origin: &origin,
         generation,
+        sources: &new_sources,
     };
     let now = Utc::now();
     let mut results = Vec::with_capacity(captures.len());

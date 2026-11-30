@@ -59,6 +59,14 @@ pub struct Config {
     /// Omit to use in-memory-only storage (keys lost on restart).
     pub keys_file: Option<PathBuf>,
 
+    /// Path to the approver store (docs/read-write-credentials.md): the
+    /// approvers whose one-time code an approval through the admin API or a
+    /// notification link needs. Default: `approvers.json` in the directory of
+    /// `keys_file`. With neither set the store is in memory only: approvers
+    /// last until the next start. `FERROWARDEN_APPROVERS_FILE`.
+    #[serde(default)]
+    pub approvers_file: Option<PathBuf>,
+
     /// Whether to enable TLS. Defaults to true.
     /// Set to false ONLY when ferrowarden runs on the same host as the agent
     /// (e.g. both in the same Docker network on the same machine). Any other
@@ -1604,6 +1612,20 @@ impl Config {
             return Err(FerroError::Config(
                 "unlock_mode = file requires unlock_file to be set".to_string(),
             ));
+        }
+
+        // The approver store holds TOTP secrets and the key store holds token
+        // hashes: one file must never be both.
+        if let (Some(keys), Some(approvers)) = (
+            self.keys_file.as_deref(),
+            crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref()),
+        ) {
+            if crate::approvers::same_file(keys, &approvers) {
+                return Err(FerroError::Config(
+                    "approvers_file resolves to the same file as keys_file: set approvers_file to a different path"
+                        .to_string(),
+                ));
+            }
         }
 
         if self.admin_key.len() < 32 {

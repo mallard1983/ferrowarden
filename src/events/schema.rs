@@ -89,12 +89,14 @@ pub enum Action {
     RotationOverdue,
     RotationPending,
     RotationCheck,
+    ApproverEnrol,
+    ApproverRemove,
 }
 
 impl Action {
     /// Every action, in the order the audit view lists them. Keep in step
     /// with the enum: the `all_actions_are_listed` test counts the variants.
-    pub const ALL: [Action; 44] = [
+    pub const ALL: [Action; 46] = [
         Action::Forward,
         Action::CredentialsList,
         Action::AgentAuth,
@@ -139,6 +141,8 @@ impl Action {
         Action::RotationOverdue,
         Action::RotationPending,
         Action::RotationCheck,
+        Action::ApproverEnrol,
+        Action::ApproverRemove,
     ];
 
     /// The action whose wire name (`as_str`) is `name`.
@@ -192,6 +196,8 @@ impl Action {
             Action::RotationOverdue => "rotation_overdue",
             Action::RotationPending => "rotation_pending",
             Action::RotationCheck => "rotation_check",
+            Action::ApproverEnrol => "approver_enrol",
+            Action::ApproverRemove => "approver_remove",
         }
     }
 
@@ -235,7 +241,9 @@ impl Action {
             | Action::RotationDue
             | Action::RotationOverdue
             | Action::RotationPending
-            | Action::RotationCheck => "iam",
+            | Action::RotationCheck
+            | Action::ApproverEnrol
+            | Action::ApproverRemove => "iam",
             Action::VaultLock
             | Action::VaultSync
             | Action::Startup
@@ -303,6 +311,8 @@ impl Action {
             Action::RotationOverdue => "overdue rotation reminder",
             Action::RotationPending => "pending rotation reminder",
             Action::RotationCheck => "rotation check",
+            Action::ApproverEnrol => "approver enrolment",
+            Action::ApproverRemove => "approver removal",
         }
     }
 
@@ -353,6 +363,8 @@ impl Action {
             Action::RotationOverdue => "credential rotation overdue",
             Action::RotationPending => "credential rotation left pending",
             Action::RotationCheck => "rotation check completed",
+            Action::ApproverEnrol => "approver enrolled",
+            Action::ApproverRemove => "approver removed",
         }
     }
 }
@@ -691,7 +703,14 @@ impl From<&FerroError> for Reason {
             FerroError::ApprovalPending { .. } => Reason::ApprovalPending,
             FerroError::ApprovalDenied => Reason::ApprovalDenied,
             FerroError::ApprovalLimitReached => Reason::ApprovalLimitReached,
-            FerroError::ApprovalNotPending | FerroError::GrantNotFound => Reason::InvalidRequest,
+            FerroError::ApprovalNotPending
+            | FerroError::GrantNotFound
+            | FerroError::GrantTooLong { .. }
+            | FerroError::ApproverCodeRequired => Reason::InvalidRequest,
+            // A wrong approver code is a wrong second factor, and a lockout
+            // of them is the same lockout the sign-in has.
+            FerroError::ApproverCodeInvalid => Reason::TwoFactorFailed,
+            FerroError::ApproverLocked => Reason::LoginLockedOut,
             FerroError::CredentialCreateDisabled => Reason::CredentialCreateDisabled,
             FerroError::CredentialCreateOutOfScope(_) => Reason::CredentialCreateOutOfScope,
             FerroError::CredentialExists(_) => Reason::CredentialExists,
@@ -900,7 +919,7 @@ impl SecurityEvent {
             Action::ApprovalRequested => vec!["info"],
             Action::ApprovalDenied => vec!["denied"],
             Action::ApprovalExpired | Action::GrantExpired => vec!["end"],
-            Action::GrantRevoked => vec!["deletion"],
+            Action::GrantRevoked | Action::ApproverRemove => vec!["deletion"],
             Action::AgentAuth | Action::AdminAuth | Action::MetricsAuth | Action::VaultUnlock => {
                 vec!["start"]
             }
@@ -914,7 +933,10 @@ impl SecurityEvent {
             Action::UiLogout | Action::UiSessionExpired => vec!["end"],
             Action::UiTwoFactorEmailSent => vec!["info"],
             Action::RateLimited | Action::RequestRejected => vec!["denied"],
-            Action::KeyCreate | Action::SessionCapture | Action::CredentialCreate => {
+            Action::KeyCreate
+            | Action::SessionCapture
+            | Action::CredentialCreate
+            | Action::ApproverEnrol => {
                 vec!["creation"]
             }
             Action::CredentialRotateStart

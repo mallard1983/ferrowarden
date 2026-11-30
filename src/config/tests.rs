@@ -8,6 +8,7 @@ fn base_config(mode: UnlockMode) -> Config {
         unlock_file: None,
         admin_key: "a".repeat(32).into(),
         keys_file: None,
+        approvers_file: None,
         tls_enabled: false,
         tls_cert_file: None,
         tls_key_file: None,
@@ -1902,4 +1903,20 @@ fn a_bad_check_at_stops_the_config_from_loading_even_when_reminders_are_off() {
     cfg.reminders.enabled = false;
     cfg.reminders.check_at = "25:00".to_string();
     assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn the_approver_store_may_not_be_the_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("agent_keys.json");
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(keys.clone());
+    c.approvers_file = Some(keys.clone());
+    assert!(c.validate().is_err());
+    // The default name collides when the key file is itself `approvers.json`.
+    c.keys_file = Some(dir.path().join("approvers.json"));
+    c.approvers_file = None;
+    assert!(c.validate().is_err());
+    c.approvers_file = Some(dir.path().join("a.json"));
+    assert!(c.validate().is_ok());
 }

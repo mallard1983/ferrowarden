@@ -125,13 +125,7 @@ impl Setup {
         action: &str,
         body: Option<&str>,
     ) -> (StatusCode, serde_json::Value) {
-        admin(
-            &self.app,
-            "POST",
-            &format!("/v1/admin/approvals/{id}/{action}"),
-            body,
-        )
-        .await
+        decide_as_approver(&self.state, &self.app, id, action, body).await
     }
 
     /// Nothing was asked of a human, generated or written.
@@ -923,4 +917,32 @@ async fn an_approval_for_one_collection_does_not_cover_a_retry_into_another() {
     assert_eq!(resp["code"], "approval_pending");
     assert_ne!(resp["approval_id"].as_str().unwrap(), id);
     assert_eq!(fake(&s.state).create_calls(), 0);
+}
+
+#[tokio::test]
+async fn approving_a_create_needs_an_approvers_code() {
+    let s = setup(|_| {}).await;
+    let token = s.key("agent-a").await;
+    let (_, resp) = s.create(&token, body_for(NAME)).await;
+    let id = resp["approval_id"].as_str().unwrap().to_string();
+    let path = format!("/v1/admin/approvals/{id}/approve");
+    // The admin key alone: refused.
+    for body in [None, Some("{}")] {
+        let (st, j) = admin(&s.app, "POST", &path, body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{j}");
+        assert_eq!(j["code"], "approver_code_required");
+    }
+    let (st, j) = admin(
+        &s.app,
+        "POST",
+        &path,
+        Some(r#"{"approver":"nobody","code":"000000"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "approver_code_invalid");
+    assert_eq!(s.pending().len(), 1, "still open");
+    // With a code (the helper makes an approver and its code) it goes through.
+    let (st, j) = s.decide(&id, "approve", None).await;
+    assert_eq!(st, StatusCode::OK, "{j}");
 }

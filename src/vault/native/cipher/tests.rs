@@ -984,3 +984,55 @@ fn the_entry_carries_the_items_last_edit() {
         Some("2026-11-20T10:00:00+00:00".to_string())
     );
 }
+
+// ── The reserved grant-cap field ──────────────────────────────────────────
+
+#[test]
+fn the_grant_cap_field_is_read_and_is_not_a_field() {
+    use crate::vault::model::{ApprovalCap, APPROVAL_MAX_MINUTES_FIELD};
+    let v = vault();
+    let (_, plain) = build_metadata(&v.ring.view(), &login(&v.user)).unwrap();
+    assert_eq!(plain.approval_cap, ApprovalCap::Absent);
+    for (name, value, want) in [
+        (
+            APPROVAL_MAX_MINUTES_FIELD,
+            Some("15"),
+            ApprovalCap::Minutes(15),
+        ),
+        (
+            APPROVAL_MAX_MINUTES_FIELD,
+            Some(" 0 "),
+            ApprovalCap::Minutes(0),
+        ),
+        (
+            " Ferrowarden_Approval_Max_Minutes ",
+            Some("30"),
+            ApprovalCap::Minutes(30),
+        ),
+        (
+            APPROVAL_MAX_MINUTES_FIELD,
+            Some("soon"),
+            ApprovalCap::Invalid,
+        ),
+        (APPROVAL_MAX_MINUTES_FIELD, Some("-5"), ApprovalCap::Invalid),
+        (APPROVAL_MAX_MINUTES_FIELD, Some(""), ApprovalCap::Invalid),
+        (APPROVAL_MAX_MINUTES_FIELD, None, ApprovalCap::Invalid),
+    ] {
+        let c = with_named_approval_field(&v, name, value);
+        let (_, entry) = build_metadata(&v.ring.view(), &c).unwrap();
+        assert_eq!(entry.approval_cap, want, "{name:?} {value:?}");
+        // Not a field, and no approval by itself.
+        assert_eq!(entry.fields.len(), plain.fields.len(), "{name:?}");
+        assert!(!entry.approval_required, "{name:?}");
+    }
+    // Given twice, it is unreadable.
+    let mut c = with_named_approval_field(&v, APPROVAL_MAX_MINUTES_FIELD, Some("15"));
+    c.fields.as_mut().unwrap().push(RawField {
+        name: e(&v.user, "FERROWARDEN_APPROVAL_MAX_MINUTES"),
+        value: e(&v.user, "15"),
+        field_type: 0,
+        linked_id: None,
+    });
+    let (_, entry) = build_metadata(&v.ring.view(), &c).unwrap();
+    assert_eq!(entry.approval_cap, ApprovalCap::Invalid);
+}

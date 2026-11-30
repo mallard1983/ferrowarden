@@ -99,7 +99,22 @@ The checks run in this order, and none of them opens a connection:
 3. The vault is unlocked, the target passes the outbound policy, every vault placeholder is valid and bound to the target.
 4. Every `{{session:NAME}}` is a live session of this key, captured from the target's origin.
 
+5. **Approval:** the credentials of the request, and the **source credentials of its sessions**, are checked against the [approval](approvals.md) rules (see [Sessions and approval](#sessions-and-approval)). A request that uses only sessions is gated too.
+
 A session that is absent, expired or belongs to another key gets the same `422` (`unknown_session`: `Session NAME is unknown or expired; log in again`). It cannot be used to find out what other keys hold. A session captured from another origin is a `403` (`session_host_not_allowed`).
+
+## Sessions and approval
+
+A session carries the approval of the request that produced it. A login that used a credential which needs a human's approval (a write token, the Proxmox root login) gives a session that **is** write access, so the session is held to the same rule:
+
+- When a forward captures sessions, each session remembers the items of that request that needed approval, with why (`vault_field`, `key_policy`) and the longest grant each allowed (`ferrowarden_approval_max_minutes`). A request with no such item gives sessions that behave as described above, with no approval.
+- A request that uses `{{session:NAME}}` needs approval for those items, for this key and the session's origin. A live **grant** allows it; otherwise the request is held like any other (`approval_pending`, then retry), and the prompt says "session `NAME`, from `ITEM`". A one-shot approval (a cap of `0`, or a card) covers one request, not the sessions that come later.
+- A request that uses only sessions, with no vault placeholder, is held the same way.
+- Approval can only get stricter: the stored reasons are united with what the item and the key's policy say now, and the stored cap and the item's current one, the smaller wins.
+- A session is dropped when its source item is gone, replaced, unbound from the session's host, hidden from the key or asks for the master password: at the vault sync, or at the use that finds it. The next use is the ordinary `422 unknown_session`.
+- The `session_use` event records the source item names (`source_items`), and so does each `session_capture` that stored a session from an approval-required request. Never a value.
+
+See [approvals.md](approvals.md#write-credentials-sessions-and-the-cap-on-a-grant) for the cap and for how the approver chooses the length.
 
 ## Sources
 
@@ -177,6 +192,7 @@ Scrubbing is exact-value matching, plus a structural pass for JSON bodies that e
 | The key was revoked | `key_revoke` |
 | The key's policy was changed with `PATCH /v1/admin/keys/{id}` (or in the admin UI) | `key_policy_change` |
 | The vault locked, for any reason | `vault_lock` |
+| The item the session came from is gone, replaced, unbound from the session's host or hidden from the key (found at a vault sync, or when the session is used) | `source_changed` |
 | The lifetime ran out | `session_expire` event, from the sweep |
 | Ferrowarden restarted | nothing: sessions are kept in memory only and never written to disk |
 
@@ -301,5 +317,6 @@ Captured sessions narrow what the agent can see. They are not a boundary around 
 - **A target can still hand the token back in a form Ferrowarden does not know.** Exact-value scrubbing covers the raw, JSON-escaped, URL-encoded and base64 forms. A service that echoes a token cut up, hex-encoded, hashed or in an encoding of its own is not covered. Do not capture from, or send tokens to, a service that does that.
 - **Other tokens in the same response stay visible.** Only the values you capture are hidden. A login response that carries a refresh token, a CSRF token or a second cookie shows them unless you capture them too.
 - **`too_short` values and values that were never found** cannot be hidden (see [What is removed from the response](#what-is-removed-from-the-response)).
+- **A grant is for its whole length.** While a grant for a write credential lives, its sessions are used without asking, as the credential itself would be. Use `ferrowarden_approval_max_minutes` to keep grants for write credentials short, or `0` to ask for every use.
 - **Memory only.** Sessions are kept in the memory of the Ferrowarden process. Someone who can read that memory (a debugger, a core dump) can read them. With the native vault backend the process already holds the vault's keys, which is the larger exposure ([native-vault.md](native-vault.md)). Core dumps are disabled where the platform allows.
 - **No signature check.** The JWT's `exp` is read, not verified, and is only used to shorten a lifetime.

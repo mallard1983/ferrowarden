@@ -36,6 +36,9 @@ use crate::state::{AgentKey, AppState};
 pub enum Via {
     Api,
     Ui,
+    /// The page behind a link in a notification: no sign-in, an approver's
+    /// code instead.
+    Link,
 }
 
 impl Via {
@@ -43,6 +46,7 @@ impl Via {
         match self {
             Via::Api => "api",
             Via::Ui => "ui",
+            Via::Link => "link",
         }
     }
 }

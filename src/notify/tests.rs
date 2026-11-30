@@ -1851,6 +1851,9 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
         request_id: "0193abcd-0000-7000-8000-000000000001".into(),
         created: now,
         expires: now + chrono::Duration::minutes(10),
+        max_minutes: 480,
+        max_item: None,
+        via: Vec::new(),
     }
 }
 
@@ -2100,6 +2103,9 @@ fn create_view() -> crate::approvals::PendingView {
         request_id: "0193abcd-0000-7000-8000-000000000002".into(),
         created: now,
         expires: now + chrono::Duration::minutes(10),
+        max_minutes: 480,
+        max_item: None,
+        via: Vec::new(),
     }
 }
 
@@ -2693,4 +2699,60 @@ fn hostile_names_in_a_digest_are_cleaned() {
         1,
         "a newline in a name cannot add a line"
     );
+}
+
+// ── The cap and the sessions in the prompt ────────────────────────────────────
+
+fn prompt_of(view: crate::approvals::PendingView) -> Notification {
+    let ev = crate::approvals::requested_event(&ctx_from("172.20.0.5"), &view, None);
+    let (mut e, _) = engine();
+    let mut out = e.process(Instant::now(), &ev);
+    assert_eq!(out.len(), 1);
+    out.remove(0)
+}
+
+#[test]
+fn the_prompt_says_the_session_its_credential_and_the_longest_approval() {
+    use crate::approvals::SessionVia;
+    let mut view = pending_view("https://pve.example.com:8006/api2/json/nodes");
+    view.max_minutes = 15;
+    view.max_item = Some("proxmox_root".into());
+    view.via = vec![SessionVia {
+        session: "pve_ticket".into(),
+        item: "proxmox_root".into(),
+    }];
+    let n = prompt_of(view);
+    let m = &n.message;
+    assert!(m.contains("session pve_ticket, from proxmox_root"), "{m}");
+    assert!(
+        m.contains("approve for at most 15 minutes (the cap of proxmox_root)"),
+        "{m}"
+    );
+    let a = &n.webhook_body()["event"]["approval"];
+    assert_eq!(a["max_minutes"], 15);
+    assert_eq!(a["max_minutes_credential"], "proxmox_root");
+    assert_eq!(a["sessions"][0]["session"], "pve_ticket");
+    assert_eq!(a["sessions"][0]["credential"], "proxmox_root");
+}
+
+#[test]
+fn an_every_use_prompt_says_it_covers_one_request() {
+    let mut view = pending_view("https://pve.example.com:8006/api2/json/nodes");
+    view.max_minutes = 0;
+    view.max_item = Some("nas_admin".into());
+    let m = prompt_of(view).message;
+    assert!(
+        m.contains(
+            "nas_admin needs approval for every use: approving covers this one request only"
+        ),
+        "{m}"
+    );
+    assert!(!m.contains("at most"), "{m}");
+}
+
+#[test]
+fn without_a_cap_the_prompt_gives_the_global_maximum() {
+    let m = prompt_of(pending_view("https://pve.example.com:8006/x")).message;
+    assert!(m.contains("approve for at most 480 minutes."), "{m}");
+    assert!(!m.contains("session "), "{m}");
 }

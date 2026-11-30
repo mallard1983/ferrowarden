@@ -68,6 +68,7 @@ fn run(source: &str, ttl: Option<u64>, up: &UpstreamResponse) -> (CaptureOutcome
         key_name: "agent",
         origin: &o,
         generation: 0,
+        sources: &[],
     };
     let c = parse_captures(Some(&[spec(source, "tok", ttl)]), &cfg())
         .unwrap()
@@ -615,6 +616,7 @@ fn the_key_limit_counts_live_sessions_and_replacing_is_not_new() {
         key_name: "agent",
         origin: &o,
         generation: 0,
+        sources: &[],
     };
     let put = |name: &str, v: &str, expires: DateTime<Utc>, max: usize| {
         store.insert(
@@ -720,6 +722,7 @@ fn put(store: &SessionStore, key: &str, name: &str, value: &str, url: &str, ttl:
         key_name: &format!("name-of-{key}"),
         origin: &o,
         generation: 0,
+        sources: &[],
     };
     store
         .insert(
@@ -1005,11 +1008,14 @@ fn the_debug_output_never_shows_names_or_values() {
 
 #[test]
 fn capture_events_carry_names_and_outcomes_never_values() {
-    let ok = serde_json::to_value(capture_event(&CaptureResult {
-        name: "portainer".into(),
-        status: CaptureStatus::Captured,
-        expires_at: Some("2026-01-01T12:30:00Z".into()),
-    }))
+    let ok = serde_json::to_value(capture_event(
+        &CaptureResult {
+            name: "portainer".into(),
+            status: CaptureStatus::Captured,
+            expires_at: Some("2026-01-01T12:30:00Z".into()),
+        },
+        &[],
+    ))
     .unwrap();
     assert_eq!(ok["event"]["action"], "session_capture");
     assert_eq!(ok["event"]["outcome"], "success");
@@ -1026,11 +1032,14 @@ fn capture_events_carry_names_and_outcomes_never_values() {
         "2026-01-01T12:30:00Z"
     );
 
-    let failed = serde_json::to_value(capture_event(&CaptureResult {
-        name: "portainer".into(),
-        status: CaptureStatus::TooLong,
-        expires_at: None,
-    }))
+    let failed = serde_json::to_value(capture_event(
+        &CaptureResult {
+            name: "portainer".into(),
+            status: CaptureStatus::TooLong,
+            expires_at: None,
+        },
+        &[],
+    ))
     .unwrap();
     assert_eq!(failed["event"]["outcome"], "failure");
     assert_eq!(failed["event"]["reason"], "capture_failed");
@@ -1162,6 +1171,7 @@ fn a_capture_from_before_a_vault_lock_is_not_stored_into_the_next_unlock() {
         key_name: "agent",
         origin: &o,
         generation: started,
+        sources: &[],
     };
     // The vault is locked while the login request is out.
     store.clear_all();
@@ -1186,8 +1196,282 @@ fn a_capture_from_before_a_vault_lock_is_not_stored_into_the_next_unlock() {
     // A request that starts after the unlock stores as usual.
     let owner = Owner {
         generation: store.generation(),
+        sources: &[],
         ..owner
     };
     let out = capture(&store, &owner, &c, &r, now(), 3);
     assert_eq!(status(&out), CaptureStatus::Captured);
+}
+
+// ── What a session inherits ───────────────────────────────────────────────────
+
+mod inheriting {
+    use super::*;
+    use crate::approvals::Reasons;
+    use crate::policy::KeyPolicy;
+    use crate::proxy::substitute::HostRules;
+    use crate::vault::model::{ApprovalCap, CredentialEntry};
+    use crate::vault::CredentialMap;
+
+    fn entry(id: &str, uri: &str, approval: bool, cap: ApprovalCap) -> CredentialEntry {
+        let mut e = CredentialEntry::login(id, &[uri]);
+        e.approval_required = approval;
+        e.approval_cap = cap;
+        e
+    }
+
+    fn map(items: &[(&str, CredentialEntry)]) -> CredentialMap {
+        items
+            .iter()
+            .map(|(n, e)| ((*n).to_string(), vec![e.clone()]))
+            .collect()
+    }
+
+    fn policy(credentials: &[&str], approval: &[&str]) -> KeyPolicy {
+        let v = |l: &[&str]| l.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        KeyPolicy::from_raw(v(credentials), v(&["*"]), v(approval), vec![], vec![]).unwrap()
+    }
+
+    fn source(session: &str, item: &str, id: &str, cap: u32) -> SessionSource {
+        SessionSource {
+            session: session.to_string(),
+            source: ApprovalSource {
+                item: item.to_string(),
+                item_id: id.to_string(),
+                reasons: Reasons {
+                    vault_field: true,
+                    ..Reasons::default()
+                },
+                cap,
+            },
+            revision: 0,
+        }
+    }
+
+    const RULES: HostRules = HostRules {
+        enforce_hosts: true,
+        allow_http: false,
+    };
+
+    fn target() -> Url {
+        Url::parse("https://pve.example.com:8006/").unwrap()
+    }
+
+    fn inherit(
+        m: &CredentialMap,
+        p: &KeyPolicy,
+        s: &[SessionSource],
+    ) -> Result<Inherited, Vec<String>> {
+        sources::inherit(m, p, RULES, 480, &target(), s)
+    }
+
+    const URI: &str = "https://pve.example.com:8006";
+
+    #[test]
+    fn the_reasons_are_the_union_and_the_cap_the_smaller_of_then_and_now() {
+        let s = [source("t", "pve", "i1", 60)];
+        // As captured: the stored reasons, the stored cap.
+        let m = map(&[("pve", entry("i1", URI, true, ApprovalCap::Absent))]);
+        let got = inherit(&m, &policy(&["*"], &[]), &s).unwrap();
+        assert_eq!(got.items["pve"].cap, 60);
+        assert!(got.items["pve"].reasons.vault_field);
+        assert_eq!(got.via.len(), 1);
+        // The field was taken off: the stored reason stays. The key's policy
+        // adds its own. The item's cap is now lower: the lower one wins.
+        let m = map(&[("pve", entry("i1", URI, false, ApprovalCap::Minutes(10)))]);
+        let got = inherit(&m, &policy(&["*"], &["pve"]), &s).unwrap();
+        let item = &got.items["pve"];
+        assert!(item.reasons.vault_field && item.reasons.key_policy);
+        assert_eq!(item.cap, 10);
+        // A cap that went up never lengthens it; one that is unreadable is 0.
+        let m = map(&[("pve", entry("i1", URI, true, ApprovalCap::Minutes(400)))]);
+        assert_eq!(
+            inherit(&m, &policy(&["*"], &[]), &s).unwrap().items["pve"].cap,
+            60
+        );
+        let m = map(&[("pve", entry("i1", URI, true, ApprovalCap::Invalid))]);
+        assert_eq!(
+            inherit(&m, &policy(&["*"], &[]), &s).unwrap().items["pve"].cap,
+            0
+        );
+    }
+
+    #[test]
+    fn a_session_whose_source_is_gone_replaced_hidden_unbound_or_reprompting_is_dropped() {
+        let s = [source("t", "pve", "i1", 60), source("u", "pve", "i1", 60)];
+        let good = entry("i1", URI, true, ApprovalCap::Absent);
+        let all = policy(&["*"], &[]);
+        assert!(inherit(&map(&[("pve", good.clone())]), &all, &s).is_ok());
+
+        let dropped = |m: &CredentialMap, p: &KeyPolicy| inherit(m, p, &s).unwrap_err();
+        // Gone, replaced by another item of the same name, or ambiguous.
+        assert_eq!(dropped(&map(&[]), &all), ["t", "u"]);
+        let other = entry("i2", URI, true, ApprovalCap::Absent);
+        assert_eq!(dropped(&map(&[("pve", other)]), &all), ["t", "u"]);
+        let mut twice = map(&[("pve", good.clone())]);
+        twice.get_mut("pve").unwrap().push(good.clone());
+        assert_eq!(dropped(&twice, &all), ["t", "u"]);
+        // No longer visible to the key.
+        let m = map(&[("pve", good.clone())]);
+        assert_eq!(dropped(&m, &policy(&["nas"], &[])), ["t", "u"]);
+        // No longer bound to the session's host.
+        let moved = entry("i1", "https://elsewhere.example", true, ApprovalCap::Absent);
+        assert_eq!(dropped(&map(&[("pve", moved)]), &all), ["t", "u"]);
+        // Asks for the master password again: not usable at all.
+        let mut reprompt = good;
+        reprompt.reprompt = true;
+        assert_eq!(dropped(&map(&[("pve", reprompt)]), &all), ["t", "u"]);
+    }
+
+    #[test]
+    fn the_sources_are_kept_with_the_session_and_listed_without_a_value() {
+        let store = SessionStore::default();
+        let o = origin("https://pve.example.com:8006/api2/json/access/ticket");
+        let sources = [ApprovalSource {
+            item: "pve".to_string(),
+            item_id: "i1".to_string(),
+            reasons: Reasons {
+                vault_field: true,
+                ..Reasons::default()
+            },
+            cap: 15,
+        }];
+        let owner = Owner {
+            key_id: "k1",
+            key_name: "agent",
+            origin: &o,
+            generation: 0,
+            sources: &sources,
+        };
+        store
+            .insert(
+                &owner,
+                "pve_ticket",
+                Zeroizing::new("a-session-value-long-enough".to_string()),
+                now() + secs(60),
+                now(),
+                32,
+            )
+            .unwrap();
+        let (values, got) = store
+            .resolve_with_sources("k1", &names(&["pve_ticket"]), &o, now())
+            .unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].source.item, "pve");
+        assert_eq!(got[0].source.cap, 15);
+        // The snapshot the sync works from has no value in it.
+        let snap = store.snapshot_sources();
+        assert_eq!(snap.len(), 1);
+        assert!(!format!("{snap:?}").contains("a-session-value"));
+        // A session replaced by a newer capture is not removed by the old
+        // snapshot, whatever sources the newer one has.
+        let newer = Owner {
+            sources: &[],
+            ..owner
+        };
+        store
+            .insert(
+                &newer,
+                "pve_ticket",
+                Zeroizing::new("another-session-value-long".to_string()),
+                now() + secs(60),
+                now(),
+                32,
+            )
+            .unwrap();
+        assert!(store
+            .remove_if_revision("k1", "pve_ticket", snap[0].revision, now())
+            .is_none());
+        assert_eq!(store.active(now()), 1);
+    }
+
+    fn approved_source() -> [ApprovalSource; 1] {
+        [ApprovalSource {
+            item: "pve".to_string(),
+            item_id: "i1".to_string(),
+            reasons: Reasons {
+                vault_field: true,
+                ..Reasons::default()
+            },
+            cap: 15,
+        }]
+    }
+
+    fn capture_with(store: &SessionStore, o: &Origin, sources: &[ApprovalSource], value: &str) {
+        let owner = Owner {
+            key_id: "k1",
+            key_name: "agent",
+            origin: o,
+            generation: 0,
+            sources,
+        };
+        store
+            .insert(
+                &owner,
+                "pve_ticket",
+                Zeroizing::new(value.to_string()),
+                now() + secs(60),
+                now(),
+                32,
+            )
+            .unwrap();
+    }
+
+    /// The race both `prune` and `inherit_sessions` guard against: the session
+    /// is judged, a fresh login stores a session of the same name with the
+    /// very same sources, and only then is the judged one removed. The fresh
+    /// one must survive; the judged one goes while it is still stored.
+    #[test]
+    fn a_replacement_with_the_same_sources_survives_the_removal_of_the_old_capture() {
+        let store = SessionStore::default();
+        let o = origin("https://pve.example.com:8006/api2/json/access/ticket");
+        let sources = approved_source();
+        capture_with(&store, &o, &sources, "the-first-session-value-long");
+        let snap = store.snapshot_sources();
+        let (_, seen) = store
+            .resolve_with_sources("k1", &names(&["pve_ticket"]), &o, now())
+            .unwrap();
+        assert_eq!(seen[0].revision, snap[0].revision);
+
+        // The replacement lands between the snapshot and the removal.
+        capture_with(&store, &o, &sources, "the-second-session-value-lg");
+        assert!(store
+            .remove_if_revision("k1", "pve_ticket", snap[0].revision, now())
+            .is_none());
+        assert_eq!(store.active(now()), 1);
+        let (values, again) = store
+            .resolve_with_sources("k1", &names(&["pve_ticket"]), &o, now())
+            .unwrap();
+        assert_ne!(again[0].revision, snap[0].revision);
+        assert_eq!(values["pve_ticket"].as_str(), "the-second-session-value-lg");
+
+        // The capture that was judged is removed while it is still stored.
+        let removed = store
+            .remove_if_revision("k1", "pve_ticket", again[0].revision, now())
+            .unwrap();
+        assert_eq!(removed.name, "pve_ticket");
+        assert_eq!(store.active(now()), 0);
+        assert!(store
+            .remove_if_revision("k1", "pve_ticket", again[0].revision, now())
+            .is_none());
+    }
+
+    #[test]
+    fn an_expired_session_is_left_to_the_sweep() {
+        let store = SessionStore::default();
+        let o = origin("https://pve.example.com:8006/");
+        capture_with(
+            &store,
+            &o,
+            &approved_source(),
+            "the-first-session-value-long",
+        );
+        let snap = store.snapshot_sources();
+        let later = now() + secs(120);
+        assert!(store
+            .remove_if_revision("k1", "pve_ticket", snap[0].revision, later)
+            .is_none());
+        assert_eq!(store.sweep(later).len(), 1);
+    }
 }

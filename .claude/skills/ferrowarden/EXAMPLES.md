@@ -154,7 +154,20 @@ If step 2 returns `422` ("Session portainer is unknown or expired; log in again"
 
 ---
 
-## 7. Proxmox ticket and CSRF token
+## 7. Proxmox: read with the token, write through the login under approval
+
+**Reading** uses the read-only API token (`proxmox_ro`, an item the operator made from a token with a read-only role), and needs no approval:
+```json
+{
+  "request": {
+    "method": "GET",
+    "url": "https://pve.lan:8006/api2/json/nodes",
+    "headers": { "Authorization": "PVEAPIToken=root@pam!ro={{vault:proxmox_ro}}" }
+  }
+}
+```
+
+**Writing** logs in with the write item (`proxmox_write`), which the operator marked as needing approval. Expect the login to be **held** while your human is asked: if they approve in time the call simply returns the ticket answer; if not you get `403` with `code` `approval_pending` and an `approval_id`. Then tell your human that approval `approval_id` is waiting (it needs their approver code, in the link of the notification, the admin UI or the admin API) and **retry the same request unchanged** once they have said yes. `approval_denied` means stop. The ticket and token you capture carry that approval: every request that uses `{{session:pve_ticket}}` is covered by it, for the minutes the human chose (at most the item's cap), and asks again after that. Do not try to use the session from another host or another key; it will not work.
 
 Send the login as a JSON object, not a form string. Ferrowarden puts a credential into a string body exactly as stored, with no URL-encoding, so a password such as `a&b` would break an `application/x-www-form-urlencoded` body. Inside a JSON object body the value is substituted into the parsed structure, so `"` and `\` in it are escaped correctly. Capture both values of the login answer:
 ```json
@@ -163,8 +176,8 @@ Send the login as a JSON object, not a form string. Ferrowarden puts a credentia
     "method": "POST",
     "url": "https://pve.lan:8006/api2/json/access/ticket",
     "body": {
-      "username": "{{vault:proxmox:username}}",
-      "password": "{{vault:proxmox}}"
+      "username": "{{vault:proxmox_write:username}}",
+      "password": "{{vault:proxmox_write}}"
     }
   },
   "capture": [
@@ -174,7 +187,7 @@ Send the login as a JSON object, not a form string. Ferrowarden puts a credentia
 }
 ```
 
-Reads need the cookie; writes need the CSRF header too:
+With the ticket captured, reads that need the cookie and writes that need the CSRF header too:
 ```json
 {
   "request": {

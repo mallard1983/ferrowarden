@@ -213,3 +213,58 @@ async fn refresh_synced_says_whether_the_server_was_reached() {
         Err(FerroError::VaultLocked)
     ));
 }
+
+// ── The grant cap ─────────────────────────────────────────────────────────────
+
+fn cap_warnings(state: &AppState) -> Vec<(Option<u64>, Option<u64>)> {
+    let mut found: Vec<_> = syncs(state)
+        .into_iter()
+        .filter_map(|e| {
+            let w = e["ferrowarden"]["details"].get("warnings")?.clone();
+            let (a, b) = (
+                w.get("approval_max_minutes_invalid")
+                    .and_then(|v| v.as_u64()),
+                w.get("approval_max_minutes_without_approval")
+                    .and_then(|v| v.as_u64()),
+            );
+            (a.is_some() || b.is_some()).then_some((a, b))
+        })
+        .collect();
+    found.reverse();
+    found
+}
+
+#[tokio::test]
+async fn an_unusable_grant_cap_and_a_cap_without_approval_are_reported_once_per_change() {
+    use crate::vault::model::ApprovalCap;
+    let state = state();
+    fake(&state).add_item_with("ok_capped", |e| {
+        e.approval_required = true;
+        e.approval_cap = ApprovalCap::Minutes(15);
+    });
+    fake(&state).add_item_with("zero", |e| {
+        e.approval_required = true;
+        e.approval_cap = ApprovalCap::Minutes(0);
+    });
+    refresh_credentials(&state).await.unwrap();
+    // Usable caps, on items that ask for approval: nothing to say.
+    assert!(cap_warnings(&state).is_empty());
+
+    // Not a number, and above the global maximum (480): both unusable.
+    fake(&state).add_item_with("unreadable", |e| {
+        e.approval_required = true;
+        e.approval_cap = ApprovalCap::Invalid;
+    });
+    fake(&state).add_item_with("too_long", |e| {
+        e.approval_required = true;
+        e.approval_cap = ApprovalCap::Minutes(100_000);
+    });
+    // A cap on an item that does not ask for approval has no effect.
+    fake(&state).add_item_with("orphan", |e| e.approval_cap = ApprovalCap::Minutes(15));
+    refresh_credentials(&state).await.unwrap();
+    refresh_credentials(&state).await.unwrap();
+    assert_eq!(cap_warnings(&state), [(Some(2), Some(1))]);
+    // Only counts, never a name.
+    let text = serde_json::to_string(&syncs(&state)).unwrap();
+    assert!(!text.contains("unreadable") && !text.contains("orphan"));
+}

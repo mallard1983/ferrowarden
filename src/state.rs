@@ -98,6 +98,12 @@ pub struct AppState {
     /// locking clears it.
     pub approvals: Arc<ApprovalStore>,
 
+    /// The approvers, whose one-time code an approval through the admin API
+    /// or a notification link needs, and the lockout of wrong codes
+    /// (docs/read-write-credentials.md).
+    pub approvers: Arc<crate::approvers::ApproverStore>,
+    pub approver_lockouts: Arc<std::sync::Mutex<crate::ui::lockout::Lockouts>>,
+
     /// Serializes creating credentials past the approval: the name check, the
     /// write and the cache refresh of one create happen while it is held, so
     /// two approved requests for one name cannot both pass the check.
@@ -160,6 +166,10 @@ impl AppState {
         let target_policy = Arc::new(TargetPolicy::from_config(&config));
         let notify = Arc::new(NotifyHandle::disabled(config.notify.categories()));
         let config_keys_file = config.keys_file.clone();
+        let approvers = crate::approvers::ApproverStore::new(crate::approvers::store_path(
+            config.approvers_file.as_deref(),
+            config.keys_file.as_deref(),
+        ));
         Self {
             config,
             vault,
@@ -175,6 +185,8 @@ impl AppState {
             sync_stats: Arc::new(SyncStats::default()),
             sessions: Arc::new(SessionStore::default()),
             approvals: Arc::new(ApprovalStore::default()),
+            approvers: Arc::new(approvers),
+            approver_lockouts: Arc::new(std::sync::Mutex::new(crate::ui::lockout::Lockouts::new())),
             create_lock: Arc::new(tokio::sync::Mutex::new(())),
             reminders: Arc::new(crate::reminders::Runner::new(config_keys_file.as_deref())),
         }

@@ -594,3 +594,56 @@ fn the_live_custom_metadata_is_read_from_the_answer_when_it_is_there() {
     )
     .is_err());
 }
+
+// ── The grant cap ─────────────────────────────────────────────────────────────
+
+#[test]
+fn the_grant_cap_is_a_whole_number_and_anything_else_is_invalid() {
+    use crate::vault::model::ApprovalCap;
+    assert_eq!(reserved(&[]).approval_cap, ApprovalCap::Absent);
+    for (value, want) in [
+        ("15", ApprovalCap::Minutes(15)),
+        (" 0 ", ApprovalCap::Minutes(0)),
+        ("480", ApprovalCap::Minutes(480)),
+        ("007", ApprovalCap::Minutes(7)),
+        ("100000", ApprovalCap::Minutes(100_000)),
+    ] {
+        let r = reserved(&[("ferrowarden_approval_max_minutes", value)]);
+        assert_eq!(r.approval_cap, want, "{value:?}");
+    }
+    for value in [
+        "",
+        " ",
+        "-1",
+        "1.5",
+        "15m",
+        "+5",
+        "fifteen",
+        "99999999999",
+        "1 5",
+        "0x10",
+        "\u{0661}",
+    ] {
+        let r = reserved(&[("ferrowarden_approval_max_minutes", value)]);
+        assert_eq!(r.approval_cap, ApprovalCap::Invalid, "{value:?}");
+    }
+    // The name in any letter case, with stray spaces; twice is unreadable.
+    let r = reserved(&[(" Ferrowarden_Approval_Max_Minutes ", "15")]);
+    assert_eq!(r.approval_cap, ApprovalCap::Minutes(15));
+    let r = reserved(&[
+        ("ferrowarden_approval_max_minutes", "15"),
+        ("Ferrowarden_Approval_Max_Minutes", "15"),
+    ]);
+    assert_eq!(r.approval_cap, ApprovalCap::Invalid);
+    // A cap does not make a secret need approval.
+    let r = reserved(&[("ferrowarden_approval_max_minutes", "15")]);
+    assert!(!r.approval_required && !r.approval_invalid);
+    // It is Ferrowarden's own key: never a field to offer, and the entry
+    // carries it.
+    assert!(is_reserved_key("ferrowarden_approval_max_minutes"));
+    assert!(is_reserved_key(" Ferrowarden_Approval_Max_Minutes "));
+    let m = mapping_of(json!({"password": "p", "ferrowarden_approval_max_minutes": "5", "a": "1"}));
+    assert_eq!(m.fields, ["a"]);
+    let e = build_entry("kv_1", &r, &m, Utc::now());
+    assert_eq!(e.approval_cap, ApprovalCap::Minutes(15));
+}

@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 use crate::api::admin::authenticate_admin;
 use crate::api::key_service::{Caller, Via};
@@ -37,14 +38,28 @@ fn rfc3339(t: chrono::DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// Check the length of a grant: 1 to `max` (`approval.max_grant_minutes`)
-/// minutes.
+/// Check the length of a grant against the longest this approval may give,
+/// `max` minutes (the smallest `ferrowarden_approval_max_minutes` among its
+/// credentials, at most `approval.max_grant_minutes`: `PendingView::max_minutes`).
+/// Nothing is cut to fit: zero is [`FerroError::InvalidRequest`], and a length
+/// above `max` is [`FerroError::GrantTooLong`], which names `max`.
 pub fn check_minutes(max: u32, minutes: u64) -> FerroResult<u32> {
-    match u32::try_from(minutes) {
-        Ok(m) if (1..=max).contains(&m) => Ok(m),
-        _ => Err(FerroError::InvalidRequest(format!(
+    if minutes == 0 {
+        return Err(FerroError::InvalidRequest(format!(
             "`minutes` must be a whole number from 1 to {max}"
-        ))),
+        )));
+    }
+    match u32::try_from(minutes) {
+        Ok(m) if m <= max => Ok(m),
+        _ => Err(FerroError::GrantTooLong { max }),
+    }
+}
+
+/// The store's refusal to approve, as the error the caller sees.
+fn approve_error(e: approvals::ApproveError) -> FerroError {
+    match e {
+        approvals::ApproveError::NotPending => FerroError::ApprovalNotPending,
+        approvals::ApproveError::TooLong { max } => FerroError::GrantTooLong { max },
     }
 }
 
@@ -75,6 +90,13 @@ pub fn approve(
                 .detail("host", pending.host.as_str())
                 .detail_str("approver", approver)
                 .detail("minutes", minutes)
+                // The most this approval could give: the smallest cap among
+                // its credentials, and the credential that set it.
+                .detail("max_minutes", pending.max_minutes)
+                .detail(
+                    "max_minutes_credential",
+                    pending.max_item.clone().map_or(Value::Null, Value::from),
+                )
                 .detail("grant_expires_at", rfc3339(grant.expires)),
         ),
         Err(e) => state.events.emit(
@@ -102,15 +124,17 @@ fn approve_inner(
     state
         .approvals
         .approve(id, grant_id, minutes, approver, Utc::now())
-        .map_err(|_| FerroError::ApprovalNotPending)
+        .map_err(approve_error)
 }
 
-/// Approve the pending **create**, **rotate** or **card use** approval `id`:
+/// Approve the pending **create**, **rotate**, **card use** or **every-use
+/// forward** approval `id` (a forward with a credential whose cap is `0`):
 /// exactly one operation, the one it was opened for, may proceed. There is no
 /// duration and no grant: the approval is used up by the first request that
 /// matches it (the held one, or a retry within `approval.pending_ttl_secs`).
 /// Wakes the held requests and emits `approval_granted` with `kind` `create`,
-/// `rotate` or `card_use`.
+/// `rotate`, `card_use` or `forward` (with `one_shot` true and `max_minutes`
+/// 0).
 pub fn approve_create(
     state: &AppState,
     caller: Caller<'_>,
@@ -135,6 +159,12 @@ pub fn approve_create(
                 .credentials(pending.item_names())
                 .detail("kind", pending.kind.as_str())
                 .detail("approval_id", pending.id.as_str())
+                .detail("one_shot", true)
+                .detail("max_minutes", 0)
+                .detail(
+                    "max_minutes_credential",
+                    pending.max_item.clone().map_or(Value::Null, Value::from),
+                )
                 .detail_str("approver", approver),
         ),
         Err(e) => state.events.emit(
@@ -230,16 +260,104 @@ pub fn revoke_grant(
 
 // ── The admin API ─────────────────────────────────────────────────────────────
 
-/// The body of `POST /v1/admin/approvals/{id}/approve`: a JSON object, or no
-/// body. `minutes` is required to approve a **forward** (it is the length of
-/// the grant) and refused for a **create**, **rotate** or **card use**, which
-/// allow one operation once and have no duration. `null` is refused, like everywhere in
-/// the API.
-#[derive(Debug, Default, Deserialize)]
+/// The body of `POST /v1/admin/approvals/{id}/approve`: a JSON object with
+/// the approver's name and one-time code (`approver`, `code`), which **every**
+/// approval needs, and, for a forward, `minutes`. `minutes` is required to
+/// approve a **forward** (it is the length of the grant, at most the
+/// approval's `max_minutes`) and refused for a **create**, **rotate** or
+/// **card use**, which allow one operation once and have no duration. A
+/// forward whose `max_minutes` is `0` (a credential it covers needs approval
+/// for every use) takes no `minutes`, or `0`. `null` is refused, like
+/// everywhere in the API. The code is wiped when the body is dropped, and
+/// `Debug` shows neither field.
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApproveBody {
     #[serde(default, deserialize_with = "crate::policy::some_not_null")]
     pub minutes: Option<u64>,
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub approver: Option<String>,
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for ApproveBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApproveBody")
+            .field("minutes", &self.minutes)
+            .finish_non_exhaustive()
+    }
+}
+
+// ── The approver's code ───────────────────────────────────────────────────────
+
+/// Check an approver's one-time code for a decision on approval `id`, and use
+/// it up. The admin API and the page behind a notification link both call
+/// this before they decide anything; the admin UI does not (its approver is
+/// the signed-in account).
+///
+/// The lockout of wrong codes (the same limits as the sign-in: 5 per client
+/// address and 10 in all, in 15 minutes) is checked first and counts every
+/// failure; the lock is held while the code is checked, so a burst of requests
+/// cannot all pass the check before the first failure is counted. Nothing is
+/// said that tells whether the approver exists. A failure is an
+/// `approval_granted` event (outcome failure) naming the approval and the
+/// name that was given, if it can be one; never the code.
+pub async fn verify_approver_code(
+    state: &AppState,
+    caller: Caller<'_>,
+    id: &str,
+    name: &str,
+    code: &str,
+) -> FerroResult<()> {
+    let ip = caller.ctx.client_ip;
+    let now = std::time::Instant::now();
+    let (lockouts, approvers) = (state.approver_lockouts.clone(), state.approvers.clone());
+    let (name_owned, code_owned) = (name.to_string(), Zeroizing::new(code.to_string()));
+    // The file-backed store is read and written under a file lock: off the
+    // async workers. The lockout is held throughout, as before.
+    let checked = tokio::task::spawn_blocking(move || {
+        let mut lockouts = lockouts.lock().unwrap_or_else(|e| e.into_inner());
+        if lockouts.check_password(ip, now).is_err() {
+            Err(FerroError::ApproverLocked)
+        } else {
+            match approvers.verify(&name_owned, &code_owned, crate::approvers::unix_now()) {
+                Ok(()) => {
+                    lockouts.record_success(ip);
+                    Ok(())
+                }
+                Err(crate::approvers::VerifyError::Unavailable) => {
+                    // Not a wrong code: nothing is counted, nothing accepted.
+                    tracing::error!("the approver store could not be read or written");
+                    Err(FerroError::Internal(
+                        "the approver store is not available".to_string(),
+                    ))
+                }
+                Err(_) => {
+                    lockouts.record_failure(ip, now);
+                    Err(FerroError::ApproverCodeInvalid)
+                }
+            }
+        }
+    })
+    .await;
+    let result = checked.unwrap_or_else(|_| {
+        Err(FerroError::Internal(
+            "the approver check did not finish".to_string(),
+        ))
+    });
+    if let Err(e) = &result {
+        let mut event = caller
+            .event(Action::ApprovalGranted)
+            .failed_with(e)
+            .status(e.status_code().as_u16())
+            .detail_str("approver", crate::approvers::name_for_event(name));
+        if approvals::valid_id(id) {
+            event = event.detail("approval_id", id);
+        }
+        state.events.emit(event);
+    }
+    result
 }
 
 /// GET /v1/admin/approvals
@@ -260,17 +378,37 @@ pub async fn list_approvals(
 
 /// POST /v1/admin/approvals/{id}/approve
 ///
-/// Approve a pending approval. The body depends on its `kind`:
+/// Approve a pending approval. **Every kind needs an approver's code**: the
+/// body carries `approver` (the approver's name) and `code` (the six digits
+/// from their authenticator app) next to what the kind takes, and the admin
+/// key alone approves nothing. Without them the answer is `400`
+/// `approver_code_required`; a wrong, used or unknown one is `403`
+/// `approver_code_invalid` (the same answer whichever it is) and counts
+/// towards the lockout, whose limit is `429` `approver_locked`. With no
+/// approver enrolled nothing is accepted. The body depends on the `kind`:
 ///
-/// * `forward`: `{ "minutes": N }`. Creates a grant for `minutes`; held
+/// * `forward`: `{ "minutes": N, ... }`. Creates a grant for `minutes`; held
 ///   requests proceed at once, and a request retried within the grant passes.
-///   The answer is `{ "status": "approved", "kind": "forward", "grant": {...} }`.
-/// * `create`, `rotate` and `card_use`: **no body** (an empty body or `{}`).
-///   Allows exactly one operation, once (for a card: this one request, as the
-///   agent sent it); there is no duration, and a `minutes` is refused
-///   (`400`). The answer is `{ "status": "approved", "kind": "create" }` (or
-///   `"rotate"`, `"card_use"`).
+///   `minutes` may be up to the approval's `max_minutes` (the smallest
+///   `ferrowarden_approval_max_minutes` among its credentials, at most
+///   `approval.max_grant_minutes`); a longer one is `400 grant_too_long`,
+///   which names the maximum, and nothing is cut to fit. The answer is
+///   `{ "status": "approved", "kind": "forward", "minutes": N, "max_minutes":
+///   M, "grant": {...} }`.
+/// * `forward` with `max_minutes` 0 (**every use** needs approval): no
+///   `minutes`, or `{"minutes": 0}`. Allows exactly the held request, plus one
+///   identical retry if it was not held; no grant is made, and the answer is
+///   `{ "status": "approved", "kind": "forward", "one_shot": true,
+///   "max_minutes": 0 }`. Any `minutes` above 0 is `400 grant_too_long`.
+/// * `create`, `rotate` and `card_use`: no `minutes`. Allows exactly one
+///   operation, once (for a card: this one request, as the agent sent it);
+///   there is no duration, and a `minutes` is refused (`400`). The answer is
+///   `{ "status": "approved", "kind": "create" }` (or `"rotate"`,
+///   `"card_use"`).
 ///
+/// The code is checked after the body is, and used up only when everything
+/// else about the request is right, so a mistyped length costs no code. The
+/// approver recorded is the name of the approver whose code was accepted.
 /// Admin auth required.
 pub async fn approve_approval(
     State(state): State<Arc<AppState>>,
@@ -287,17 +425,22 @@ pub async fn approve_approval(
     };
     // The kind decides what the body may be. An approval that is not open
     // takes the ordinary 409 path below, whatever was sent.
-    let kind = if approvals::valid_id(&id) {
-        state.approvals.kind_of(&id, Utc::now())
+    let open = if approvals::valid_id(&id) {
+        state.approvals.get(&id, Utc::now())
     } else {
         None
     };
+    let kind = open.as_ref().map(|v| v.kind);
     let reject = |e: FerroError| {
         emit_rejected(&state.events, &ctx, None, ENDPOINT, &e);
         e
     };
     let OptionalStrictJson(body) = body.map_err(reject)?;
-    match kind {
+    // No approver or no code: nothing else is looked at.
+    let (Some(approver), Some(code)) = (body.approver.as_deref(), body.code.as_deref()) else {
+        return Err(reject(FerroError::ApproverCodeRequired));
+    };
+    let plan = match kind {
         Some(
             one_shot @ (approvals::ApprovalKind::Create
             | approvals::ApprovalKind::Rotate
@@ -306,41 +449,79 @@ pub async fn approve_approval(
             if body.minutes.is_some() {
                 let message = if one_shot == approvals::ApprovalKind::CardUse {
                     "an approval to use a card has no duration: it covers this one request. \
-                     Send no body, or {}"
+                     Send no `minutes`"
                         .to_string()
                 } else {
                     format!(
-                        "an approval to {} a credential has no duration: send no body, or {{}}",
+                        "an approval to {} a credential has no duration: send no `minutes`",
                         one_shot.as_str()
                     )
                 };
                 return Err(reject(FerroError::InvalidRequest(message)));
             }
-            approve_create(&state, caller, &id, API_APPROVER)?;
-            Ok(Json(
-                json!({ "status": "approved", "kind": one_shot.as_str() }),
-            ))
+            Plan::Once(one_shot)
+        }
+        // A forward that needs approval for every use: this one request, no
+        // grant. `minutes` may be left out, or 0; anything longer is too long.
+        Some(approvals::ApprovalKind::Forward)
+            if open.as_ref().is_some_and(|v| v.is_one_shot()) =>
+        {
+            if body.minutes.is_some_and(|m| m > 0) {
+                return Err(reject(FerroError::GrantTooLong { max: 0 }));
+            }
+            Plan::Once(approvals::ApprovalKind::Forward)
         }
         Some(approvals::ApprovalKind::Forward) | None => {
+            let max = open.as_ref().map_or(1, |v| v.max_minutes);
             let minutes = if kind.is_some() {
                 let minutes = body.minutes.ok_or_else(|| {
                     reject(FerroError::InvalidRequest(
                         "`minutes` is required to approve a forward".to_string(),
                     ))
                 })?;
-                check_minutes(state.config.approval.max_grant_minutes, minutes).map_err(reject)?
+                check_minutes(max, minutes).map_err(reject)?
             } else {
                 // Not open: the decision fails as not pending.
                 1
             };
-            let (_, grant) = approve(&state, caller, &id, minutes, API_APPROVER)?;
+            Plan::Grant { minutes, max }
+        }
+    };
+    // The body is right: now the code, which is used up by this.
+    verify_approver_code(&state, caller, &id, approver, code).await?;
+    match plan {
+        Plan::Once(kind) => {
+            approve_create(&state, caller, &id, approver)?;
+            Ok(Json(match kind {
+                approvals::ApprovalKind::Forward => json!({
+                    "status": "approved",
+                    "kind": "forward",
+                    "one_shot": true,
+                    "max_minutes": 0,
+                }),
+                other => json!({ "status": "approved", "kind": other.as_str() }),
+            }))
+        }
+        Plan::Grant { minutes, max } => {
+            let (_, grant) = approve(&state, caller, &id, minutes, approver)?;
             Ok(Json(json!({
                 "status": "approved",
                 "kind": "forward",
+                "minutes": minutes,
+                "max_minutes": max,
                 "grant": grant.to_json(),
             })))
         }
     }
+}
+
+/// What an approve call will do once the code is accepted.
+enum Plan {
+    /// One operation, once: a create, a rotate, a card use, or a forward
+    /// whose credentials need approval for every use.
+    Once(approvals::ApprovalKind),
+    /// A grant of `minutes`, at most `max`.
+    Grant { minutes: u32, max: u32 },
 }
 
 /// POST /v1/admin/approvals/{id}/deny

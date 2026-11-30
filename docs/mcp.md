@@ -87,7 +87,7 @@ A target's own `404` or `500` is a normal result: Ferrowarden forwarded the requ
 | 404 | A credential was not found in the vault; call `list_credentials`, tell the user if it is still missing. |
 | 409 | A name matches more than one item or field; tell the user, do not guess. |
 | 422 | A placeholder is malformed or unknown; call `list_credentials` and copy one. |
-| 403 with `code` `approval_pending` | A human has to approve this credential. The text says to ask the human to approve it in the Ferrowarden admin UI (with the approval id), then **retry the same request unchanged**. `structuredContent` has `code` and `approval_id`. |
+| 403 with `code` `approval_pending` | A human has to approve this credential. The text says to ask the human to approve it (with the approval id), then **retry the same request unchanged**. `structuredContent` has `code` and `approval_id`. |
 | 403 with `code` `approval_denied` | A human denied it. Stop and tell the user; do not retry. |
 | 429 with `code` `approval_limit_reached` | The key has too many open or recent approval requests; do not retry now. |
 | 429 | Wait `Retry-After` seconds. |

@@ -106,6 +106,18 @@ pub enum FerroError {
     #[error("That approval is no longer pending: it was decided, has expired or was cleared. Nothing was changed.")]
     ApprovalNotPending,
 
+    #[error("{}", grant_too_long_text(.max))]
+    GrantTooLong { max: u32 },
+
+    #[error("An approval needs an approver's one-time code: send `approver` (the approver's name) and `code` (the six digits from the authenticator app). Nothing was changed.")]
+    ApproverCodeRequired,
+
+    #[error("That approver code was not accepted: it is wrong, it has been used, or the approver is not enrolled. Nothing was changed.")]
+    ApproverCodeInvalid,
+
+    #[error("Too many wrong approver codes. Try again later. Nothing was changed.")]
+    ApproverLocked,
+
     #[error("There is no such live grant: it was revoked, has expired or was cleared. Nothing was changed.")]
     GrantNotFound,
 
@@ -200,6 +212,20 @@ pub enum FerroError {
     Internal(String),
 }
 
+/// The text of `grant_too_long`: it names the longest grant this approval may
+/// give (the smallest `ferrowarden_approval_max_minutes` among its credentials,
+/// at most `approval.max_grant_minutes`). Nothing is cut to fit.
+fn grant_too_long_text(max: &u32) -> String {
+    let max = *max;
+    if max == 0 {
+        "That grant is too long: this approval covers one request and has no duration (a credential it covers needs approval for every use). Nothing was changed.".to_string()
+    } else {
+        format!(
+            "That grant is too long: the longest this approval may give is {max} minutes (the smallest cap among its credentials, at most approval.max_grant_minutes). Choose {max} minutes or fewer. Nothing was changed."
+        )
+    }
+}
+
 impl FerroError {
     /// The HTTP status code this error is returned with.
     pub fn status_code(&self) -> StatusCode {
@@ -213,6 +239,10 @@ impl FerroError {
             FerroError::ApprovalPending { .. } => Some("approval_pending"),
             FerroError::ApprovalDenied => Some("approval_denied"),
             FerroError::ApprovalLimitReached => Some("approval_limit_reached"),
+            FerroError::GrantTooLong { .. } => Some("grant_too_long"),
+            FerroError::ApproverCodeRequired => Some("approver_code_required"),
+            FerroError::ApproverCodeInvalid => Some("approver_code_invalid"),
+            FerroError::ApproverLocked => Some("approver_locked"),
             _ => None,
         }
     }
@@ -276,6 +306,10 @@ impl FerroError {
             }
             FerroError::ApprovalLimitReached => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
             FerroError::ApprovalNotPending => (StatusCode::CONFLICT, self.to_string()),
+            FerroError::GrantTooLong { .. } => (StatusCode::BAD_REQUEST, self.to_string()),
+            FerroError::ApproverCodeRequired => (StatusCode::BAD_REQUEST, self.to_string()),
+            FerroError::ApproverCodeInvalid => (StatusCode::FORBIDDEN, self.to_string()),
+            FerroError::ApproverLocked => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
             FerroError::GrantNotFound => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::AmbiguousField { .. } | FerroError::CredentialChanged(_) => {
                 (StatusCode::CONFLICT, self.to_string())

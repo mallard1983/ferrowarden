@@ -61,6 +61,13 @@ unlock_file = "/run/secrets/bw_master_password"
 #
 # keys_file = "/data/agent_keys.json"
 
+# The approvers whose one-time code an approval through the admin API or a
+# notification link needs (docs/read-write-credentials.md). Defaults to
+# approvers.json in the directory of keys_file. It holds TOTP secrets (mode
+# 0600, not encrypted): keep it on the same volume, and protect the volume.
+# Manage the approvers inside the container: ferrowarden approver add NAME
+# approvers_file = "/data/approvers.json"
+
 
 # ── Outbound targets and credential binding ─────────────────────────────────
 

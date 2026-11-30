@@ -186,11 +186,13 @@ const ROTATE_OUTCOMES: [&str; 16] = [
 const ROTATION_STATES: [&str; 3] = ["due", "overdue", "pending"];
 /// The values of `ferrowarden_forward_approval_total{result}`: how a request
 /// that needed approval ended at the gate (`card_use`: a request that used a
-/// payment card, approved for that one request).
-const FORWARD_APPROVAL_RESULTS: [&str; 5] = [
+/// payment card, approved for that one request; `one_shot`: a request with a
+/// credential that needs approval for every use, approved for that one request).
+const FORWARD_APPROVAL_RESULTS: [&str; 6] = [
     "granted_by_grant",
     "approved_while_waiting",
     "card_use",
+    "one_shot",
     "pending",
     "denied",
 ];

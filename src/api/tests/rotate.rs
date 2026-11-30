@@ -185,13 +185,7 @@ impl Setup {
         action: &str,
         body: Option<&str>,
     ) -> (StatusCode, serde_json::Value) {
-        admin(
-            &self.app,
-            "POST",
-            &format!("/v1/admin/approvals/{id}/{action}"),
-            body,
-        )
-        .await
+        decide_as_approver(&self.state, &self.app, id, action, body).await
     }
 
     /// A rotation started and approved: the pending value exists. Returns its
@@ -1346,4 +1340,32 @@ async fn a_commit_after_a_persons_password_change_is_a_conflict_and_an_abort_sti
     assert_eq!(st, StatusCode::OK, "{resp}");
     assert_eq!(fake(&s.state).next_of(&s.item), None);
     assert_eq!(fake(&s.state).history_len(&s.item), 1);
+}
+
+#[tokio::test]
+async fn approving_a_rotation_needs_an_approvers_code() {
+    let s = setup(|_| {}).await;
+    let token = s.key("agent-a").await;
+    let (_, resp) = s.start(&token, NAME).await;
+    let id = resp["approval_id"].as_str().unwrap().to_string();
+    let path = format!("/v1/admin/approvals/{id}/approve");
+    // The admin key alone: refused.
+    for body in [None, Some("{}")] {
+        let (st, j) = admin(&s.app, "POST", &path, body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{j}");
+        assert_eq!(j["code"], "approver_code_required");
+    }
+    let (st, j) = admin(
+        &s.app,
+        "POST",
+        &path,
+        Some(r#"{"approver":"nobody","code":"000000"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "approver_code_invalid");
+    assert_eq!(s.pending().len(), 1, "still open");
+    // With a code (the helper makes an approver and its code) it goes through.
+    let (st, j) = s.decide(&id, "approve", None).await;
+    assert_eq!(st, StatusCode::OK, "{j}");
 }

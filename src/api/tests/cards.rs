@@ -102,13 +102,7 @@ impl Setup {
         action: &str,
         body: Option<&str>,
     ) -> (StatusCode, serde_json::Value) {
-        admin(
-            &self.app,
-            "POST",
-            &format!("/v1/admin/approvals/{id}/{action}"),
-            body,
-        )
-        .await
+        decide_as_approver(&self.state, &self.app, id, action, body).await
     }
 
     async fn approve(&self, id: &str) -> (StatusCode, serde_json::Value) {
@@ -537,6 +531,7 @@ async fn no_grant_covers_a_card_even_one_for_the_same_name() {
         method: "GET",
         url: "http://x/",
         request_id: "r",
+        limits: &crate::approvals::Limits::default(),
     };
     let check = s
         .state
@@ -1068,4 +1063,32 @@ fn the_code_token_check_finds_a_code_on_its_own_and_not_inside_other_numbers() {
     {
         assert_eq!(has_code_token(&text, &code), leaked, "case {i}");
     }
+}
+
+#[tokio::test]
+async fn approving_a_card_use_needs_an_approvers_code() {
+    let s = setup(|_| {}).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let (_, resp) = fwd(&s.app, &token, s.pay()).await;
+    let id = resp["approval_id"].as_str().unwrap().to_string();
+    let path = format!("/v1/admin/approvals/{id}/approve");
+    // The admin key alone: refused.
+    for body in [None, Some("{}")] {
+        let (st, j) = admin(&s.app, "POST", &path, body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{j}");
+        assert_eq!(j["code"], "approver_code_required");
+    }
+    let (st, j) = admin(
+        &s.app,
+        "POST",
+        &path,
+        Some(r#"{"approver":"nobody","code":"000000"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "approver_code_invalid");
+    assert_eq!(s.pending().len(), 1, "still open");
+    // With a code (the helper makes an approver and its code) it goes through.
+    let (st, j) = s.decide(&id, "approve", None).await;
+    assert_eq!(st, StatusCode::OK, "{j}");
 }

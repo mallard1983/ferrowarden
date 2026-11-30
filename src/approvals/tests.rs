@@ -62,6 +62,7 @@ impl Ask {
             method: "GET",
             url: "https://pve.example.com:8006/api2/json/nodes?secret=1",
             request_id: "req-1",
+            limits: &Limits::default(),
         };
         store.check(&ask, &req(items), cfg, now).unwrap()
     }
@@ -295,7 +296,7 @@ fn deciding_twice_or_after_expiry_changes_nothing() {
     // Decided: neither another approval nor a denial, and no second grant.
     assert_eq!(
         s.approve(&id, new_id().unwrap(), 5, "x", t0()).unwrap_err(),
-        NotPending
+        ApproveError::NotPending
     );
     assert_eq!(
         s.deny(&id, Duration::from_secs(60), t0()).unwrap_err(),
@@ -309,7 +310,7 @@ fn deciding_twice_or_after_expiry_changes_nothing() {
     assert_eq!(
         s.approve(&id2, new_id().unwrap(), 5, "x", late)
             .unwrap_err(),
-        NotPending
+        ApproveError::NotPending
     );
     assert_eq!(
         s.deny(&id2, Duration::from_secs(60), late).unwrap_err(),
@@ -320,7 +321,7 @@ fn deciding_twice_or_after_expiry_changes_nothing() {
     assert_eq!(
         s.approve("nope", new_id().unwrap(), 5, "x", t0())
             .unwrap_err(),
-        NotPending
+        ApproveError::NotPending
     );
 }
 
@@ -769,7 +770,7 @@ fn the_two_kinds_are_decided_with_their_own_calls_only() {
     assert_eq!(
         s.approve(&create_id, new_id().unwrap(), 5, "x", t0())
             .unwrap_err(),
-        NotPending
+        ApproveError::NotPending
     );
     assert_eq!(
         s.approve_create(&fwd_id, Duration::from_secs(60), t0())
@@ -1216,4 +1217,230 @@ fn needs_with_cards_adds_every_use_to_card_items_and_keeps_the_rest() {
     let only = needs_with_cards(&Required::new(), &card_detail());
     assert_eq!(only.len(), 1);
     assert_eq!(only[0].to_json()["reasons"], json!(["every_use"]));
+}
+
+// ── Caps: the longest a grant may be ──────────────────────────────────────────
+
+fn limits(caps: &[(&str, u32)]) -> Limits {
+    Limits {
+        caps: caps.iter().map(|(i, c)| ((*i).to_string(), *c)).collect(),
+        via: Vec::new(),
+    }
+}
+
+fn check_capped(
+    s: &Arc<ApprovalStore>,
+    items: &[&str],
+    limits: &Limits,
+    cfg: &ApprovalConfig,
+    now: DateTime<Utc>,
+) -> Check {
+    let key = "k1".to_string();
+    let origin = origin("https://pve.example.com:8006/x");
+    let ask = AskFor {
+        key_id: &key,
+        key_name: "agent",
+        origin: &origin,
+        method: "GET",
+        url: "https://pve.example.com:8006/api2/json",
+        request_id: "req-1",
+        limits,
+    };
+    s.check(&ask, &req(items), cfg, now).unwrap()
+}
+
+#[test]
+fn the_smallest_cap_among_the_items_is_the_effective_maximum_and_never_above_the_global_one() {
+    let l = limits(&[("a", 60), ("b", 15), ("c", 100_000)]);
+    // No item has a cap: the global maximum, and no item to blame.
+    assert_eq!(l.effective(["x", "y"], 480), (480, None));
+    // The smallest wins, and says which item set it.
+    assert_eq!(l.effective(["a", "b"], 480), (15, Some("b".to_string())));
+    assert_eq!(l.effective(["a"], 480), (60, Some("a".to_string())));
+    // A cap above the global maximum is the global maximum.
+    assert_eq!(l.effective(["c"], 480), (480, None));
+    assert_eq!(l.cap_of("c", 480), 480);
+    // 0 means every use; it beats every other cap.
+    let l = limits(&[("a", 60), ("z", 0)]);
+    assert_eq!(l.effective(["a", "z"], 480), (0, Some("z".to_string())));
+    let required = req(&["a", "z"]);
+    assert!(l.every_use(&required, 480));
+    assert!(!l.every_use(&req(&["a"]), 480));
+    // An item that is not named has no cap of its own.
+    assert!(!limits(&[]).every_use(&req(&["a"]), 480));
+}
+
+#[test]
+fn an_open_approval_knows_its_maximum_and_refuses_a_longer_grant() {
+    let s = store();
+    let l = limits(&[("pve", 15)]);
+    let (id, _, _g) = pending_id(check_capped(&s, &["pve", "nas"], &l, &cfg(), t0()));
+    let view = s.get(&id, t0()).unwrap();
+    assert_eq!(view.max_minutes, 15);
+    assert_eq!(view.max_item.as_deref(), Some("pve"));
+    assert!(!view.is_one_shot());
+    let json = view.to_json();
+    assert_eq!(json["max_minutes"], 15);
+    assert_eq!(json["max_minutes_credential"], "pve");
+    assert_eq!(json["one_shot"], false);
+
+    // Too long: refused with the maximum, and still open. Not cut to fit.
+    let too_long = s.approve(&id, new_id().unwrap(), 16, "x", t0());
+    assert_eq!(too_long.unwrap_err(), ApproveError::TooLong { max: 15 });
+    assert_eq!(s.counts(t0()), (1, 0));
+    // The cap itself is fine.
+    let grant = s.approve(&id, new_id().unwrap(), 15, "x", t0()).unwrap().1;
+    assert_eq!(grant.expires, t0() + ChronoDuration::minutes(15));
+}
+
+#[test]
+fn without_a_cap_the_global_maximum_applies() {
+    let s = store();
+    let (id, _, _g) = pending_id(check_capped(&s, &["pve"], &limits(&[]), &cfg(), t0()));
+    let view = s.get(&id, t0()).unwrap();
+    assert_eq!(view.max_minutes, cfg().max_grant_minutes);
+    assert_eq!(view.max_item, None);
+    assert_eq!(
+        s.approve(
+            &id,
+            new_id().unwrap(),
+            cfg().max_grant_minutes + 1,
+            "x",
+            t0()
+        )
+        .unwrap_err(),
+        ApproveError::TooLong {
+            max: cfg().max_grant_minutes
+        }
+    );
+}
+
+#[test]
+fn a_cap_that_comes_down_applies_to_the_open_approval_and_one_that_goes_up_does_not() {
+    let s = store();
+    let (id, _, _g) = pending_id(check_capped(
+        &s,
+        &["pve"],
+        &limits(&[("pve", 60)]),
+        &cfg(),
+        t0(),
+    ));
+    // A later request sees a lower cap: the prompt is bounded by it.
+    let (again, created, _g2) = pending_id(check_capped(
+        &s,
+        &["pve"],
+        &limits(&[("pve", 30)]),
+        &cfg(),
+        t0(),
+    ));
+    assert_eq!((again.as_str(), created), (id.as_str(), false));
+    assert_eq!(s.get(&id, t0()).unwrap().max_minutes, 30);
+    // A higher one never lengthens it.
+    let _ = check_capped(&s, &["pve"], &limits(&[("pve", 120)]), &cfg(), t0());
+    assert_eq!(s.get(&id, t0()).unwrap().max_minutes, 30);
+}
+
+fn once_ask<'a>(
+    required: &'a Required,
+    l: &'a Limits,
+    origin: &'a Origin,
+    fingerprint: &'a str,
+) -> OnceAsk<'a> {
+    OnceAsk {
+        key_id: "k1",
+        key_name: "agent",
+        request_id: "req-1",
+        fingerprint,
+        origin,
+        method: "POST",
+        url: "https://pve.example.com:8006/api2/json/access/ticket",
+        required,
+        limits: l,
+        global_max: 480,
+    }
+}
+
+#[test]
+fn an_every_use_forward_is_one_shot_and_makes_no_grant() {
+    let s = store();
+    let o = origin("https://pve.example.com:8006/x");
+    let required = req(&["pve", "nas"]);
+    let l = limits(&[("pve", 0)]);
+    let ask = once_ask(&required, &l, &o, "fp-1");
+    let (id, created, _g) = pending_id(s.check_forward_once(&ask, &cfg(), t0()).unwrap());
+    assert!(created);
+    let view = s.get(&id, t0()).unwrap();
+    assert_eq!(view.kind, ApprovalKind::Forward);
+    assert_eq!(view.max_minutes, 0);
+    assert_eq!(view.max_item.as_deref(), Some("pve"));
+    assert!(view.is_one_shot());
+    assert_eq!(view.to_json()["one_shot"], true);
+
+    // The same request reuses it; it cannot be given a grant, of any length.
+    let (again, created, _g2) = pending_id(s.check_forward_once(&ask, &cfg(), t0()).unwrap());
+    assert_eq!((again.as_str(), created), (id.as_str(), false));
+    assert_eq!(
+        s.approve(&id, new_id().unwrap(), 1, "x", t0()).unwrap_err(),
+        ApproveError::NotPending
+    );
+    assert_eq!(s.counts(t0()), (1, 0));
+
+    // The one-shot call approves it: no grant, one use, then it asks again.
+    approve_create(&s, &id, t0() + secs(1));
+    assert!(s.list(t0() + secs(1)).1.is_empty());
+    assert!(matches!(
+        s.check_forward_once(&ask, &cfg(), t0() + secs(2)).unwrap(),
+        Check::Granted
+    ));
+    let (new_id, created, _g3) =
+        pending_id(s.check_forward_once(&ask, &cfg(), t0() + secs(3)).unwrap());
+    assert!(created && new_id != id);
+
+    // Another request (another fingerprint) is not covered.
+    let other = once_ask(&required, &l, &o, "fp-2");
+    assert!(!matches!(
+        s.check_forward_once(&other, &cfg(), t0() + secs(3))
+            .unwrap(),
+        Check::Granted
+    ));
+}
+
+#[test]
+fn a_grant_for_an_item_is_not_looked_at_when_the_request_needs_approval_for_every_use() {
+    let s = store();
+    let (id, _, _g) = pending_id(check_capped(&s, &["pve"], &limits(&[]), &cfg(), t0()));
+    approve(&s, &id, 60, t0());
+    assert!(matches!(
+        check_capped(&s, &["pve"], &limits(&[]), &cfg(), t0() + secs(1)),
+        Check::Granted
+    ));
+    // The same item with a cap of 0 now: the gate for a one-shot request never
+    // consults the grant.
+    let o = origin("https://pve.example.com:8006/x");
+    let required = req(&["pve"]);
+    let l = limits(&[("pve", 0)]);
+    let ask = once_ask(&required, &l, &o, "fp-1");
+    assert!(!matches!(
+        s.check_forward_once(&ask, &cfg(), t0() + secs(2)).unwrap(),
+        Check::Granted
+    ));
+}
+
+#[test]
+fn a_grant_prompt_shows_the_sessions_its_request_came_in_through() {
+    let s = store();
+    let l = Limits {
+        caps: BTreeMap::new(),
+        via: vec![SessionVia {
+            session: "pve_ticket".into(),
+            item: "pve".into(),
+        }],
+    };
+    let (id, _, _g) = pending_id(check_capped(&s, &["pve"], &l, &cfg(), t0()));
+    let view = s.get(&id, t0()).unwrap();
+    assert_eq!(view.via, l.via);
+    assert_eq!(
+        view.to_json()["sessions"],
+        json!([{"session": "pve_ticket", "credential": "pve"}])
+    );
 }

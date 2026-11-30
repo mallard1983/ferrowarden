@@ -357,3 +357,13 @@ fn the_ca_of_the_startup_event_is_the_one_in_use() {
     let v = serde_json::to_value(startup_event(&config, 0, 0)).unwrap();
     assert_eq!(v["ferrowarden"]["details"]["vault_ca_certs"], 0);
 }
+
+#[test]
+fn approver_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
+    assert_eq!(
+        parse(&["approver", "add", "alice"]),
+        Cli::Approver(vec!["add".into(), "alice".into()])
+    );
+    assert_eq!(parse(&["approver"]), Cli::Approver(vec![]));
+    assert!(USAGE.contains("approver add NAME"));
+}
