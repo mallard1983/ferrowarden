@@ -290,8 +290,8 @@ jobs:
   # The same suites against a real OpenBao and a real HashiCorp Vault (#75,
   # docs/kv-backend.md, docs/cicd.md "The KV stack in CI"): one stack per
   # matrix entry, with no Vaultwarden in it. Both names are required status
-  # checks on main once they have passed here: until each is added to the
-  # ruleset (docs/cicd.md, "Required checks"), do not rename them.
+  # checks on main, matched by name: a rename needs the ruleset changed in
+  # step (docs/cicd.md, "Required checks").
   #
   # FERROWARDEN_TEST_KV (read by scripts/dev-setup.sh) picks the server;
   # FERROWARDEN_TEST_BACKEND=kv points the suites and the secret gate at the

@@ -72,8 +72,8 @@ A pull request into `main` merges only when all of these pass. They are set in t
 | `Workflow lint` | [actionlint and ShellCheck](#workflow-lint-actionlint) on the workflow files |
 | `Integration tests` | the live suite on the current Vaultwarden, PBKDF2 |
 | `Integration tests (Vaultwarden 1.36.0, Argon2id)` | the live suite on the previous minor Vaultwarden, Argon2id |
-| `Integration tests (OpenBao)` | the live suite on the KV backend against OpenBao ([KV stack](#the-kv-stack-in-ci)). **Required**; added to the ruleset once it has first passed on GitHub |
-| `Integration tests (HashiCorp Vault)` | the live suite on the KV backend against HashiCorp Vault. **Required**; added to the ruleset once it has first passed on GitHub |
+| `Integration tests (OpenBao)` | the live suite on the KV backend against OpenBao ([KV stack](#the-kv-stack-in-ci)) |
+| `Integration tests (HashiCorp Vault)` | the live suite on the KV backend against HashiCorp Vault |
 | `Deploy check` | the shipped `docker-compose.yml`, fresh and upgraded in place ([Deploy check](#deploy-check)) |
 | `CodeQL` | code scanning (no new alerts) |
 
