@@ -1,6 +1,17 @@
 use super::*;
 use crate::approvers::{wrong_code_for, STEP_SECS};
 
+/// Write a store file as the store would: mode 0600 on Unix, so that a test
+/// of its content is not refused for its mode first.
+fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) {
+    std::fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 /// A fresh random password: no literal secret in the sources.
 fn random_password() -> String {
     let mut raw = [0u8; 16];
@@ -261,7 +272,7 @@ fn an_unreadable_or_foreign_file_is_an_error_never_an_empty_store() {
         ),
         ("not argon2id", good.replace("$argon2id$", "$argon2i$")),
     ] {
-        std::fs::write(&path, text).unwrap();
+        write_private(&path, text);
         let fresh = LocalAccounts::new(Some(path.clone()));
         assert!(fresh.check().is_err(), "{what}");
         assert!(fresh.list().is_err(), "{what}");
@@ -270,7 +281,7 @@ fn an_unreadable_or_foreign_file_is_an_error_never_an_empty_store() {
     // Two entries of one name.
     let one: Vec<serde_json::Value> = serde_json::from_str(&good).unwrap();
     let two = serde_json::to_string(&[one[0].clone(), one[0].clone()]).unwrap();
-    std::fs::write(&path, two).unwrap();
+    write_private(&path, two);
     assert!(LocalAccounts::new(Some(path)).check().is_err());
 }
 
@@ -494,7 +505,9 @@ fn a_file_that_others_can_read_is_refused_with_the_fix() {
     store.add("alice", &random_password(), Utc::now()).unwrap();
     for mode in [0o644, 0o640, 0o604, 0o660] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        let err = store.list().err().expect("an unsafe mode is refused");
+        let Err(err) = store.list() else {
+            panic!("an unsafe mode is refused");
+        };
         let text = err.to_string();
         assert!(text.contains("chmod 600"), "{text}");
         assert!(text.contains(&path.display().to_string()), "{text}");
