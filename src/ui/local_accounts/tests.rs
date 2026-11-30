@@ -16,7 +16,7 @@ fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) {
 fn random_password() -> String {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).unwrap();
-    format!("pw-{}", base32_encode(&raw))
+    base32_encode(&raw)
 }
 
 /// The base32 secret in an `otpauth://` URI.
@@ -146,9 +146,11 @@ fn names_and_passwords_are_checked_before_anything_is_stored() {
     }
     // Names are the sign-in usernames: '@' is allowed.
     store.add("a.b@c-d_e", &pw, Utc::now()).unwrap();
-    for short in ["", "elevenchars", "short"] {
+    // Empty, 11 and 5 characters: all below the 12-character minimum.
+    let long = crate::test_values::random_secret();
+    for short in [String::new(), long[..11].to_string(), long[..5].to_string()] {
         assert_eq!(
-            store.add("bob", short, Utc::now()).err(),
+            store.add("bob", &short, Utc::now()).err(),
             Some(AddError::BadPassword)
         );
     }
@@ -185,7 +187,8 @@ fn the_password_and_the_code_are_each_checked() {
     assert!(store.check_password("alice", &pw).unwrap());
     assert!(!store.check_password("alice", &random_password()).unwrap());
     assert!(!store.check_password("nobody", &pw).unwrap());
-    assert!(!store.check_password("alice", "").unwrap());
+    let empty = String::new();
+    assert!(!store.check_password("alice", &empty).unwrap());
 
     let now = mid_step();
     assert_eq!(
@@ -276,7 +279,10 @@ fn an_unreadable_or_foreign_file_is_an_error_never_an_empty_store() {
         let fresh = LocalAccounts::new(Some(path.clone()));
         assert!(fresh.check().is_err(), "{what}");
         assert!(fresh.list().is_err(), "{what}");
-        assert!(fresh.check_password("alice", "x").is_err(), "{what}");
+        assert!(
+            fresh.check_password("alice", &random_password()).is_err(),
+            "{what}"
+        );
     }
     // Two entries of one name.
     let one: Vec<serde_json::Value> = serde_json::from_str(&good).unwrap();

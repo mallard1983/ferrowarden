@@ -313,8 +313,9 @@ async fn a_password_typed_into_the_username_box_goes_nowhere() {
     // Every one of these is not a username: refused before any upstream call,
     // as a wrong password, and counted.
     let typed = format!("{}/with slash", crate::test_values::random_secret());
+    let pw = crate::test_values::random_secret();
     for bad in [typed.as_str(), "..", "a b", &"x".repeat(65)] {
-        let resp = r.sign_in(&mut b, bad, "whatever-password").await;
+        let resp = r.sign_in(&mut b, bad, &pw).await;
         assert_eq!(resp.status, StatusCode::UNAUTHORIZED, "{bad:?}");
         assert!(resp.body.contains("Invalid password or code."));
         assert!(!resp.body.contains(bad), "the username is not echoed");
@@ -323,11 +324,11 @@ async fn a_password_typed_into_the_username_box_goes_nowhere() {
         assert!(detail(&e, "account").is_null());
     }
     assert_eq!(r.store.count("auth/userpass"), 0);
-    r.assert_clean(&[&typed, "whatever-password"]);
+    r.assert_clean(&[&typed, &pw]);
     // Five failures lock the address, before anything is asked of the store.
-    let resp = r.sign_in(&mut b, "x y", "p").await;
+    let resp = r.sign_in(&mut b, "x y", &pw).await;
     assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-    let resp = r.sign_in(&mut b, "x y", "p").await;
+    let resp = r.sign_in(&mut b, "x y", &pw).await;
     assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         r.h.last_login_event()["event"]["reason"],
@@ -340,7 +341,13 @@ async fn a_password_typed_into_the_username_box_goes_nowhere() {
 async fn empty_fields_are_a_400_and_not_counted() {
     let r = rig().await;
     let mut b = Browser::new();
-    for (u, p) in [("", "x"), ("admin", ""), ("", "")] {
+    let pw = crate::test_values::random_secret();
+    let empty = String::new();
+    for (u, p) in [
+        ("", pw.as_str()),
+        ("admin", empty.as_str()),
+        ("", empty.as_str()),
+    ] {
         let resp = r.sign_in(&mut b, u, p).await;
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{u:?} {p:?}");
         assert!(resp.body.contains("Enter the username and the password."));

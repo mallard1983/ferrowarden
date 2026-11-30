@@ -192,7 +192,7 @@ enum Cli {
     Approver(Vec<String>),
     /// `ui-account add NAME | list | remove NAME`: manage the local accounts
     /// of the admin UI (docs/admin-ui.md). The arguments after `ui-account`.
-    UiAccount(Vec<String>),
+    UiLocal(Vec<String>),
     /// An argument that is not recognised.
     Unknown(String),
 }
@@ -214,7 +214,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
             Some(extra) => Cli::Unknown(extra),
         },
         Some("approver") => Cli::Approver(args.collect()),
-        Some("ui-account") => Cli::UiAccount(args.collect()),
+        Some("ui-account") => Cli::UiLocal(args.collect()),
         Some(other) => Cli::Unknown(other.to_string()),
     }
 }
@@ -281,7 +281,7 @@ async fn main() -> anyhow::Result<()> {
         Cli::Healthcheck => std::process::exit(healthcheck::run().await),
         Cli::InternalCerts => std::process::exit(pki::run_from_env()),
         Cli::Approver(args) => std::process::exit(approvers::run_cli(&args)),
-        Cli::UiAccount(args) => std::process::exit(ui::local_accounts::run_cli(&args)),
+        Cli::UiLocal(args) => std::process::exit(ui::local_accounts::run_cli(&args)),
         Cli::Unknown(arg) => {
             eprintln!("ferrowarden: unrecognized argument {arg:?}\n\n{USAGE}");
             std::process::exit(2);

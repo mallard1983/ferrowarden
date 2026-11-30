@@ -372,9 +372,9 @@ fn approver_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
 fn ui_account_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
     assert_eq!(
         parse(&["ui-account", "add", "alice"]),
-        Cli::UiAccount(vec!["add".into(), "alice".into()])
+        Cli::UiLocal(vec!["add".into(), "alice".into()])
     );
-    assert_eq!(parse(&["ui-account"]), Cli::UiAccount(vec![]));
+    assert_eq!(parse(&["ui-account"]), Cli::UiLocal(vec![]));
     assert!(USAGE.contains("ui-account add NAME"));
 }
 

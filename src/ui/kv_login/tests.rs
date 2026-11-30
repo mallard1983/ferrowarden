@@ -237,7 +237,9 @@ async fn the_login_mount_is_configurable() {
         ..Default::default()
     };
     let kv = KvLogin::new(&config, &ui).unwrap();
-    let _ = kv.login("admin", "x").await;
+    let _ = kv
+        .login("admin", &crate::test_values::random_secret())
+        .await;
     assert_eq!(mock.log(), ["POST /v1/auth/corp/people/login/admin"]);
 }
 
@@ -375,12 +377,16 @@ async fn rate_limiting_and_failures_are_their_own_classes() {
         });
     });
     assert_eq!(
-        r.kv.login("limited", "x").await.err(),
+        r.kv.login("limited", &crate::test_values::random_secret())
+            .await
+            .err(),
         Some(KvError::RateLimited)
     );
     r.mock.with(|s| s.down = true);
     assert_eq!(
-        r.kv.login("admin", "x").await.err(),
+        r.kv.login("admin", &crate::test_values::random_secret())
+            .await
+            .err(),
         Some(KvError::Upstream)
     );
     assert_eq!(
@@ -404,7 +410,9 @@ async fn a_redirect_is_not_followed() {
         });
     });
     assert_eq!(
-        r.kv.login("admin", "x").await.err(),
+        r.kv.login("admin", &crate::test_values::random_secret())
+            .await
+            .err(),
         Some(KvError::Upstream)
     );
     assert!(
@@ -423,7 +431,12 @@ async fn a_server_with_another_ca_is_refused() {
         ..Default::default()
     };
     let kv = KvLogin::new(&config, &UiConfig::default()).unwrap();
-    assert_eq!(kv.login("admin", "x").await.err(), Some(KvError::Upstream));
+    assert_eq!(
+        kv.login("admin", &crate::test_values::random_secret())
+            .await
+            .err(),
+        Some(KvError::Upstream)
+    );
     assert!(
         mock.log().is_empty(),
         "no request got through the handshake"

@@ -13171,7 +13171,7 @@ impl UiBrowser {
             r.status != 429,
             "locked out: the instance counts five failures per address (and ten in all) in 15 minutes; wait, or `docker compose -f docker-compose.test.yml restart ferrowarden-kv`"
         );
-        assert_eq!(r.status, 303, "the password step: {}", r.body);
+        assert_eq!(r.status, 303, "the password step");
         assert_eq!(r.header("location"), "/ui/login/2fa");
         let done = self.kv_code_step(&account.next_code().await).await;
         assert_eq!(done.status, 303, "the code step: {}", done.body);
@@ -13408,7 +13408,7 @@ async fn test_kv_ui_an_account_without_mfa_is_refused() {
     let nomfa = kv_ui_account("fw-ui-nomfa");
     let mut b = env.ui_browser();
     let r = b.kv_password_step(&nomfa.name, &nomfa.password).await;
-    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.status, 403, "the password step");
     assert!(r.body.contains("second factor"));
     assert!(b.cookie("__Host-fw_session").is_none());
     assert_eq!(b.get("/ui/").await.status, 303);
