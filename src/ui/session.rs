@@ -12,8 +12,8 @@
 //!   cookie. Lookup is by that hash.
 //! * **CSRF token** (32 random bytes): lives in the session, `Zeroizing`.
 //! * **pending login** (a correct password, waiting for the second factor):
-//!   holds the master password hash in a `Zeroizing` string and wipes it when
-//!   removed or dropped.
+//!   holds the master password hash (Vaultwarden) or the MFA request id (KV
+//!   store) in a `Zeroizing` string and wipes it when removed or dropped.
 //!
 //! These types deliberately have no `Debug`, so they cannot end up in a log
 //! line by accident. Time is passed in, so expiry is tested without sleeping.
@@ -69,9 +69,44 @@ pub fn secrets_equal(a: &str, b: &str) -> bool {
 
 // ── Sessions ──────────────────────────────────────────────────────────────────
 
+/// How the operator signed in. Decides where a stale sign-in (the sudo
+/// window) sends the browser, and what the events say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// The vault master password, checked by Vaultwarden.
+    Vaultwarden,
+    /// A userpass account of the KV store (OpenBao, HashiCorp Vault).
+    KvUserpass,
+    /// A local Ferrowarden account (`ui.local_accounts`).
+    Local,
+}
+
+impl Method {
+    /// Name used in events (`details.method`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Vaultwarden => "vaultwarden",
+            Method::KvUserpass => "kv_userpass",
+            Method::Local => "local",
+        }
+    }
+
+    /// The sign-in page of this method.
+    pub fn login_path(self) -> &'static str {
+        match self {
+            Method::Vaultwarden | Method::KvUserpass => "/ui/login",
+            Method::Local => "/ui/login/local",
+        }
+    }
+}
+
 struct Session {
     /// Creation order, so "oldest" is never a tie.
     seq: u64,
+    method: Method,
+    /// The username shown and recorded; `None` for Vaultwarden, whose account
+    /// is the vault's own email.
+    account: Option<String>,
     created: Instant,
     /// When the password (and second factor) were last accepted. Equal to
     /// `created`: a re-sign-in makes a new session. Never moved by activity.
@@ -90,6 +125,10 @@ pub struct SessionView {
     pub expires_at: Instant,
     /// When this session's sign-in happened.
     pub authenticated_at: Instant,
+    /// How this session signed in.
+    pub method: Method,
+    /// The signed-in username (KV and local sign-in); `None` for Vaultwarden.
+    pub account: Option<String>,
     /// Which session this is (the digest of its id), for the store's
     /// per-session state such as form ids. Not a secret on its own.
     handle: [u8; 32],
@@ -139,7 +178,18 @@ impl SessionStore {
 
     /// Start a session. Returns the session id (for the cookie) and its CSRF
     /// token. Expired sessions are dropped first; at the cap the oldest goes.
+    #[cfg(test)]
     pub fn create(&mut self, now: Instant) -> Option<(Zeroizing<String>, Zeroizing<String>)> {
+        self.create_for(now, Method::Vaultwarden, None)
+    }
+
+    /// [`create`](Self::create) for a sign-in by `method` as `account`.
+    pub fn create_for(
+        &mut self,
+        now: Instant,
+        method: Method,
+        account: Option<String>,
+    ) -> Option<(Zeroizing<String>, Zeroizing<String>)> {
         let id = random_token()?;
         let csrf = random_token()?;
 
@@ -167,6 +217,8 @@ impl SessionStore {
             digest(&id),
             Session {
                 seq: self.next_seq,
+                method,
+                account,
                 created: now,
                 authenticated_at: now,
                 last_seen: now,
@@ -195,6 +247,8 @@ impl SessionStore {
             csrf: session.csrf.clone(),
             expires_at,
             authenticated_at: session.authenticated_at,
+            method: session.method,
+            account: session.account.clone(),
             handle: key,
         })
     }
@@ -272,18 +326,29 @@ impl SessionStore {
 
 // ── The pending sign-in ───────────────────────────────────────────────────────
 
-/// A correct master password waiting for its second factor. The hash is what
-/// the second token request needs to re-send; the password itself was wiped
-/// right after the hash was derived.
+/// What a pending login is waiting to finish, and who it is for. The secret
+/// it needs lives beside it, in [`PendingLogin`], wiped on drop.
+pub enum PendingKind {
+    /// Vaultwarden: the secret is the master password hash, which the second
+    /// token request re-sends.
+    Vaultwarden {
+        email: String,
+        providers: Vec<Provider>,
+        email_hint: Option<String>,
+    },
+    /// The KV store: the secret is the MFA request id, which
+    /// `sys/mfa/validate` takes with the code of the one TOTP method.
+    Kv { method_id: String, username: String },
+}
+
+/// A correct password waiting for its second factor. The secret is what the
+/// second request needs to re-send (a Vaultwarden hash, or a KV MFA request
+/// id); the password itself was wiped right after the first step.
 #[derive(ZeroizeOnDrop)]
 pub struct PendingLogin {
-    auth_hash: Zeroizing<String>,
+    secret: Zeroizing<String>,
     #[zeroize(skip)]
-    pub email: String,
-    #[zeroize(skip)]
-    pub providers: Vec<Provider>,
-    #[zeroize(skip)]
-    pub email_hint: Option<String>,
+    kind: PendingKind,
     #[zeroize(skip)]
     client_ip: IpAddr,
     #[zeroize(skip)]
@@ -292,6 +357,11 @@ pub struct PendingLogin {
     attempts: u8,
     #[zeroize(skip)]
     last_email_sent: Option<Instant>,
+    /// A KV code check is in flight. A second one is refused (`Busy`) until the
+    /// first has a verdict: two overlapping checks could otherwise use up the
+    /// attempts, and remove the login before the first answer is known.
+    #[zeroize(skip)]
+    checking: bool,
     /// Where to go after the sign-in: already validated by
     /// `web::safe_next`, kept here (not in a URL) through the second step.
     #[zeroize(skip)]
@@ -307,15 +377,62 @@ impl PendingLogin {
         now: Instant,
     ) -> Self {
         Self {
-            auth_hash,
-            email,
-            providers: two_factor.providers,
-            email_hint: two_factor.email_hint,
+            secret: auth_hash,
+            kind: PendingKind::Vaultwarden {
+                email,
+                providers: two_factor.providers,
+                email_hint: two_factor.email_hint,
+            },
             client_ip,
             created: now,
             attempts: 0,
             last_email_sent: None,
+            checking: false,
             next: None,
+        }
+    }
+
+    /// A KV sign-in that needs its TOTP code.
+    pub fn kv(
+        request_id: Zeroizing<String>,
+        method_id: String,
+        username: String,
+        client_ip: IpAddr,
+        now: Instant,
+    ) -> Self {
+        Self {
+            secret: request_id,
+            kind: PendingKind::Kv {
+                method_id,
+                username,
+            },
+            client_ip,
+            created: now,
+            attempts: 0,
+            last_email_sent: None,
+            checking: false,
+            next: None,
+        }
+    }
+
+    /// Is this a KV sign-in?
+    pub fn is_kv(&self) -> bool {
+        matches!(self.kind, PendingKind::Kv { .. })
+    }
+
+    /// The Vaultwarden providers on offer (none for a KV sign-in).
+    pub fn providers(&self) -> &[Provider] {
+        match &self.kind {
+            PendingKind::Vaultwarden { providers, .. } => providers,
+            PendingKind::Kv { .. } => &[],
+        }
+    }
+
+    /// The obscured address the email code goes to.
+    pub fn email_hint(&self) -> Option<&str> {
+        match &self.kind {
+            PendingKind::Vaultwarden { email_hint, .. } => email_hint.as_deref(),
+            PendingKind::Kv { .. } => None,
         }
     }
 
@@ -326,7 +443,7 @@ impl PendingLogin {
     }
 
     pub fn offers(&self, provider: Provider) -> bool {
-        self.providers.contains(&provider)
+        self.providers().contains(&provider)
     }
 
     #[cfg(test)]
@@ -344,6 +461,8 @@ pub enum PendingCheck {
     WrongIp,
     /// The TTL ran out; it was removed.
     Expired,
+    /// A code check of this login is still running: refused, kept, not counted.
+    Busy,
 }
 
 /// The single, global pending sign-in. A new password step replaces an older
@@ -435,17 +554,83 @@ impl PendingSlot {
         ip: IpAddr,
         now: Instant,
     ) -> Result<(Zeroizing<String>, String), PendingCheck> {
+        let p = self.reserve_attempt(id, ip, now)?;
+        match &p.kind {
+            PendingKind::Vaultwarden { email, .. } => Ok((p.secret.clone(), email.clone())),
+            // Not this kind of login: nothing is sent.
+            PendingKind::Kv { .. } => Err(PendingCheck::Missing),
+        }
+    }
+
+    /// [`begin_code_attempt`](Self::begin_code_attempt) for a KV sign-in: the
+    /// MFA request id, the method id and the username.
+    pub fn begin_kv_code_attempt(
+        &mut self,
+        id: &str,
+        ip: IpAddr,
+        now: Instant,
+    ) -> Result<(Zeroizing<String>, String, String), PendingCheck> {
         match self.check(id, ip, now) {
             PendingCheck::Ok => {}
             other => return Err(other),
         }
-        let p = &mut self.slot.as_mut().expect("checked").1;
-        if p.attempts >= MAX_CODE_ATTEMPTS {
+        // Before the attempts are looked at: a check in flight is the first
+        // answer to wait for, and a refused second one costs nothing.
+        if self
+            .slot
+            .as_ref()
+            .is_some_and(|(_, p)| p.is_kv() && p.checking)
+        {
+            return Err(PendingCheck::Busy);
+        }
+        let p = self.reserve_attempt(id, ip, now)?;
+        match &p.kind {
+            PendingKind::Kv {
+                method_id,
+                username,
+            } => {
+                let parts = (p.secret.clone(), method_id.clone(), username.clone());
+                p.checking = true;
+                Ok(parts)
+            }
+            PendingKind::Vaultwarden { .. } => Err(PendingCheck::Missing),
+        }
+    }
+
+    /// The check of `id` ended (verdict, no verdict, or the request went
+    /// away): the next one may start. Does nothing if `id` is not the pending
+    /// login any more.
+    pub fn finish_check(&mut self, id: &str) {
+        if let Some((key, p)) = self.slot.as_mut() {
+            if bool::from(key.ct_eq(&digest(id))) {
+                p.checking = false;
+            }
+        }
+    }
+
+    /// Count one code attempt against the pending login `id`, or find that
+    /// the attempts are used up (the login is removed).
+    fn reserve_attempt(
+        &mut self,
+        id: &str,
+        ip: IpAddr,
+        now: Instant,
+    ) -> Result<&mut PendingLogin, PendingCheck> {
+        match self.check(id, ip, now) {
+            PendingCheck::Ok => {}
+            other => return Err(other),
+        }
+        let used_up = self
+            .slot
+            .as_ref()
+            .is_some_and(|(_, p)| p.attempts >= MAX_CODE_ATTEMPTS);
+        if used_up {
             self.slot = None;
             return Err(PendingCheck::Missing);
         }
+        let p = &mut self.slot.as_mut().expect("checked").1;
         p.attempts += 1;
-        Ok((p.auth_hash.clone(), p.email.clone()))
+        Ok(p)
     }
 
     /// The reserved attempt did not reach a verdict (Vaultwarden was down or
@@ -455,6 +640,7 @@ impl PendingSlot {
         if let Some((key, p)) = self.slot.as_mut() {
             if bool::from(key.ct_eq(&digest(id))) {
                 p.attempts = p.attempts.saturating_sub(1);
+                p.checking = false;
             }
         }
     }
@@ -462,6 +648,7 @@ impl PendingSlot {
     /// A wrong code was counted. Removes (and zeroizes) the login when the
     /// attempts are used up; returns whether it did.
     pub fn code_rejected(&mut self, id: &str) -> bool {
+        self.finish_check(id);
         let used_up = self.slot.as_ref().is_some_and(|(key, p)| {
             bool::from(key.ct_eq(&digest(id))) && p.attempts >= MAX_CODE_ATTEMPTS
         });
@@ -484,6 +671,10 @@ impl PendingSlot {
             other => return Err(other),
         }
         let p = &mut self.slot.as_mut().expect("checked").1;
+        let PendingKind::Vaultwarden { email, .. } = &p.kind else {
+            return Ok(None);
+        };
+        let email = email.clone();
         if !p.offers(Provider::Email) {
             return Ok(None);
         }
@@ -493,12 +684,25 @@ impl PendingSlot {
             return Ok(None);
         }
         p.last_email_sent = Some(now);
-        Ok(Some((p.auth_hash.clone(), p.email.clone())))
+        Ok(Some((p.secret.clone(), email)))
     }
 
     /// Remove and wipe the pending login (success, logout, abandonment).
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.slot = None;
+    }
+
+    /// Remove and wipe the pending login that the cookie value `id` names, and
+    /// only that one: a pending login of another browser stays.
+    pub fn clear_if(&mut self, id: &str) {
+        let mine = self
+            .slot
+            .as_ref()
+            .is_some_and(|(key, _)| bool::from(key.ct_eq(&digest(id))));
+        if mine {
+            self.slot = None;
+        }
     }
 
     #[cfg(test)]

@@ -109,6 +109,37 @@ pub(crate) struct MockState {
     pub login_hold: Option<Arc<tokio::sync::Notify>>,
     /// A data answer leaves out its `metadata` member.
     pub omit_data_metadata: bool,
+    /// The userpass accounts of the admin UI's sign-in (`ui::kv_login`).
+    pub users: HashMap<String, MockUser>,
+    /// The TOTP code that `sys/mfa/validate` accepts.
+    pub mfa_code: String,
+    /// What the login MFA asks for, as `mfa_constraints` (default: one TOTP
+    /// method, `MFA_METHOD`).
+    pub mfa_constraints: Option<Value>,
+    /// MFA request id to the user it was issued for.
+    pub mfa_requests: HashMap<String, String>,
+    /// Tokens issued to a user, and whether the user may administer
+    /// Ferrowarden (the sentinel path answers `update`).
+    pub user_tokens: HashMap<String, bool>,
+    /// Tokens revoked with `auth/token/revoke-self`, in order.
+    pub revoked: Vec<String>,
+    /// `auth/token/revoke-self` answers `500`.
+    pub revoke_fails: bool,
+    /// Requests (as "METHOD path") that carried an `X-Vault-Token`.
+    pub with_token: Vec<String>,
+    /// The `mfa_payload` of every `sys/mfa/validate` call.
+    pub validations: Vec<Value>,
+}
+
+/// The method id of the mock's TOTP login MFA.
+pub(crate) const MFA_METHOD: &str = "totp-method-id";
+
+pub(crate) struct MockUser {
+    pub password: String,
+    /// Login MFA applies to this user.
+    pub mfa: bool,
+    /// May `update` the sentinel.
+    pub admin: bool,
 }
 
 pub(crate) struct Mock {
@@ -179,7 +210,37 @@ impl MockState {
             issued: Vec::new(),
             login_hold: None,
             omit_data_metadata: false,
+            users: HashMap::new(),
+            mfa_code: crate::test_values::random_digits(6),
+            mfa_constraints: None,
+            mfa_requests: HashMap::new(),
+            user_tokens: HashMap::new(),
+            revoked: Vec::new(),
+            revoke_fails: false,
+            with_token: Vec::new(),
+            validations: Vec::new(),
         }
+    }
+
+    /// A userpass account; returns its password.
+    pub fn add_user(&mut self, name: &str, mfa: bool, admin: bool) -> String {
+        let password = crate::test_values::random_secret();
+        self.users.insert(
+            name.to_string(),
+            MockUser {
+                password: password.clone(),
+                mfa,
+                admin,
+            },
+        );
+        password
+    }
+
+    /// A token for a user who has signed in.
+    fn mint_user(&mut self, admin: bool) -> String {
+        let token = self.mint(3600, false);
+        self.user_tokens.insert(token.clone(), admin);
+        token
     }
 
     /// A new valid token.
@@ -387,6 +448,9 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
         .get("x-vault-token")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    if token.is_some() {
+        s.with_token.push(format!("{method} {path}"));
+    }
     let list = uri.query().is_some_and(|q| q.contains("list=true"));
     let Some(rest) = path.strip_prefix("/v1/") else {
         return errors(StatusCode::NOT_FOUND, "no handler");
@@ -414,6 +478,73 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
             let (lease, renewable) = (s.login_lease, s.login_renewable);
             let token = s.mint(lease, renewable);
             json_response(StatusCode::OK, auth_body(&token, lease, renewable))
+        }
+        (Method::POST, r) if r.starts_with("auth/userpass/login/") => {
+            let name = urlencoding::decode(&r["auth/userpass/login/".len()..])
+                .unwrap()
+                .into_owned();
+            let ok = s
+                .users
+                .get(&name)
+                .is_some_and(|u| json_body["password"] == json!(u.password));
+            if !ok {
+                return errors(StatusCode::BAD_REQUEST, "invalid username or password");
+            }
+            let (mfa, admin) = {
+                let u = &s.users[&name];
+                (u.mfa, u.admin)
+            };
+            if mfa {
+                let id = format!("mfa-{}", crate::test_values::random_secret());
+                s.mfa_requests.insert(id.clone(), name);
+                let constraints = s.mfa_constraints.clone().unwrap_or_else(|| {
+                    json!({"enforcement": {"any": [
+                        {"type": "totp", "id": MFA_METHOD, "uses_passcode": true}]}})
+                });
+                return json_response(
+                    StatusCode::OK,
+                    json!({"auth": {"client_token": "", "policies": null,
+                        "mfa_requirement": {"mfa_request_id": id,
+                            "mfa_constraints": constraints}}}),
+                );
+            }
+            let t = s.mint_user(admin);
+            json_response(StatusCode::OK, auth_body(&t, 3600, false))
+        }
+        (Method::POST, "sys/mfa/validate") => {
+            s.validations.push(json_body["mfa_payload"].clone());
+            let id = json_body["mfa_request_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let Some(user) = s.mfa_requests.get(&id).cloned() else {
+                return errors(StatusCode::BAD_REQUEST, "invalid request");
+            };
+            let code = json_body["mfa_payload"][MFA_METHOD][0]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if code != s.mfa_code {
+                return errors(StatusCode::BAD_REQUEST, "failed to validate");
+            }
+            s.mfa_requests.remove(&id);
+            let admin = s.users[&user].admin;
+            let t = s.mint_user(admin);
+            json_response(StatusCode::OK, auth_body(&t, 3600, false))
+        }
+        (Method::POST, "auth/token/revoke-self") => {
+            if s.revoke_fails {
+                return errors(StatusCode::INTERNAL_SERVER_ERROR, "boom");
+            }
+            if !s.token_ok(token.as_deref()) {
+                return forbidden();
+            }
+            let t = token.unwrap();
+            if let Some(rec) = s.tokens.get_mut(&t) {
+                rec.valid = false;
+            }
+            s.revoked.push(t);
+            StatusCode::NO_CONTENT.into_response()
         }
         (Method::POST, "auth/token/renew-self") => {
             if !s.token_ok(token.as_deref()) {
@@ -468,11 +599,23 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
             let mut data = serde_json::Map::new();
             for p in json_body["paths"].as_array().cloned().unwrap_or_default() {
                 let p = p.as_str().unwrap_or_default().to_string();
-                let caps = s
-                    .caps
-                    .get(&p)
-                    .cloned()
-                    .unwrap_or_else(|| s.default_caps.clone());
+                let user = token.as_deref().and_then(|t| s.user_tokens.get(t));
+                let caps = match user {
+                    // A signed-in user: `update` on the sentinel if an admin,
+                    // nothing otherwise.
+                    Some(admin) => {
+                        if *admin && p.ends_with(".ferrowarden-admin") {
+                            vec!["update".to_string()]
+                        } else {
+                            vec!["deny".to_string()]
+                        }
+                    }
+                    None => s
+                        .caps
+                        .get(&p)
+                        .cloned()
+                        .unwrap_or_else(|| s.default_caps.clone()),
+                };
                 data.insert(p, json!(caps));
             }
             json_response(StatusCode::OK, json!({ "data": data }))

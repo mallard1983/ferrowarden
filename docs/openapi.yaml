@@ -3052,6 +3052,8 @@ components:
         - rotation_mismatch
         - policy_changed
         - credential_changed
+        - second_factor_missing
+        - not_authorized
     SecurityEvent:
       type: object
       description: |

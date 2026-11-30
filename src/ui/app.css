@@ -410,6 +410,7 @@ tr.detail summary { min-height: 36px; font-weight: 500; color: var(--muted); }
   border-left: 4px solid var(--fw-steel);
   border-radius: 8px;
 }
+.local-banner { width: min(100% - 32px, 68.75rem); margin: var(--s4) auto 0; }
 .alert > :last-child { margin-bottom: 0; }
 .alert h2 { margin-top: 0; }
 .alert.ok { background: var(--ok-bg); border-left-color: var(--ok); }

@@ -453,12 +453,14 @@ pub enum Reason {
     RotationMismatch,
     PolicyChanged,
     CredentialChanged,
+    SecondFactorMissing,
+    NotAuthorized,
 }
 
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 54] = [
+    pub const ALL: [Reason; 56] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -513,6 +515,8 @@ impl Reason {
         Reason::RotationMismatch,
         Reason::PolicyChanged,
         Reason::CredentialChanged,
+        Reason::SecondFactorMissing,
+        Reason::NotAuthorized,
     ];
 
     /// The wire code (`event.reason`), the same text serde writes.
@@ -572,6 +576,8 @@ impl Reason {
             Reason::RotationMismatch => "rotation_mismatch",
             Reason::PolicyChanged => "policy_changed",
             Reason::CredentialChanged => "credential_changed",
+            Reason::SecondFactorMissing => "second_factor_missing",
+            Reason::NotAuthorized => "not_authorized",
         }
     }
 
@@ -607,6 +613,8 @@ impl Reason {
                 | Reason::CredentialCreateOutOfScope
                 | Reason::CredentialRotateOutOfScope
                 | Reason::CredentialNotManaged
+                | Reason::SecondFactorMissing
+                | Reason::NotAuthorized
         )
     }
 
@@ -669,6 +677,8 @@ impl Reason {
             Reason::CredentialChanged => {
                 "the credential's host binding or approval setting changed in the vault since it was last read"
             }
+            Reason::SecondFactorMissing => "the sign-in completed without the required second factor",
+            Reason::NotAuthorized => "the account may not administer Ferrowarden",
         }
     }
 }

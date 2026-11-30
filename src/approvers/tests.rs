@@ -1,5 +1,16 @@
 use super::*;
 
+/// Write a store file as the store would: mode 0600 on Unix, so that a test
+/// of its content is not refused for its mode first.
+fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) {
+    std::fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 /// A store in a fresh directory. The directory goes with the value.
 fn file_store() -> (ApproverStore, tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -400,7 +411,7 @@ fn a_store_that_cannot_be_read_accepts_nothing_and_is_never_treated_as_empty() {
         r#"[{"name":"a","name":"b","secret":"MZXW6YTB","created_at":"2026-01-01T00:00:00Z"}]"#
             .to_string(),
     ] {
-        std::fs::write(&path, broken).unwrap();
+        write_private(&path, broken);
         assert_eq!(
             store.verify("alice", &code, now),
             Err(VerifyError::Unavailable)
@@ -544,7 +555,7 @@ fn the_cli_refuses_what_it_cannot_do() {
 fn the_cli_does_not_print_a_secret_from_a_store_it_cannot_read() {
     let (_store, _dir, path) = file_store();
     cli(&["add", "alice"], Some(path.clone()));
-    std::fs::write(&path, "broken").unwrap();
+    write_private(&path, "broken");
     let (code, out, err) = cli(&["list"], Some(path.clone()));
     assert_eq!(code, 1);
     assert!(out.is_empty());
@@ -573,16 +584,16 @@ fn a_store_with_a_duplicate_name_or_too_many_entries_is_refused_on_load() {
         )
     };
     // The same name twice, in two cases.
-    std::fs::write(&path, format!("[{},{}]", entry("alice"), entry("ALICE"))).unwrap();
+    write_private(&path, format!("[{},{}]", entry("alice"), entry("ALICE")));
     assert!(store.check().is_err());
     // Exactly the limit loads; one more does not.
     let many = |n: usize| {
         let list: Vec<String> = (0..n).map(|i| entry(&format!("a{i}"))).collect();
         format!("[{}]", list.join(","))
     };
-    std::fs::write(&path, many(MAX_APPROVERS)).unwrap();
+    write_private(&path, many(MAX_APPROVERS));
     assert!(store.check().is_ok());
-    std::fs::write(&path, many(MAX_APPROVERS + 1)).unwrap();
+    write_private(&path, many(MAX_APPROVERS + 1));
     assert!(store.check().is_err());
 }
 
@@ -598,4 +609,23 @@ fn the_store_is_never_the_key_file() {
     let sneaky = dir.path().join(".").join("approvers.json");
     assert!(same_file(&keys, &sneaky));
     assert!(!same_file(&keys, &dir.path().join("other.json")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_others_can_read_is_refused_with_the_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let (store, _dir, path) = file_store();
+    store.enrol("alice", Utc::now()).unwrap();
+    for mode in [0o644, 0o640, 0o604, 0o660] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let Err(err) = store.list() else {
+            panic!("an unsafe mode is refused");
+        };
+        let text = err.to_string();
+        assert!(text.contains("chmod 600"), "{text}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
 }

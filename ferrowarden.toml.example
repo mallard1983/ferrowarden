@@ -367,6 +367,15 @@ tls_key_file = "/run/certs/server.key"
 # session_idle_minutes = 15
 # session_max_hours = 8
 # public_url = "https://ferrowarden-admin.example.com"   # the address you reach the UI at: approval prompts link to <public_url>/approvals/<id>
+# vault.backend = "kv" only: the UI signs in with a userpass account of the store (docs/admin-ui.md).
+# kv_login_mount = "userpass"                    # the userpass auth mount
+# kv_require_mfa = true                          # refuse a sign-in that has no login MFA (false = warning at start)
+# Local accounts (either backend): a name, a password and an authenticator code, kept in a file
+# of Ferrowarden's own. LESS SECURE than signing in through the vault and not the recommended
+# setup: off by default, and every UI page says so. Accounts are made with
+# `ferrowarden ui-account add NAME` (password on stdin). See docs/admin-ui.md.
+# local_accounts = false
+# local_accounts_file = "/data/ui_accounts.json"  # default: ui_accounts.json next to the approver store
 
 
 # ── Logging ──────────────────────────────────────────────────────────────────

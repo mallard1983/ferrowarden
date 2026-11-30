@@ -1358,4 +1358,4 @@ impl Vault for KvVault {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

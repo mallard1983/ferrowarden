@@ -20,6 +20,11 @@
 #      vault.allow_hidden_passwords = true on port 3004 (docs/native-vault.md,
 #      "Hidden passwords")
 #   7. Creates a test agent key on each, in secrets-test\
+#   7c. Adds one local account of the admin UI (ui.local_accounts, on the
+#      third instance only) through `ferrowarden ui-account add` inside the
+#      container, with a generated password piped on stdin; the name, password
+#      and otpauth:// URI go to secrets-test\test_hidden_ui_accounts, never
+#      printed
 #   8. Writes .env.test with ready-to-use environment variables
 #
 # Usage:
@@ -53,8 +58,8 @@
 #
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
-#   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers -ErrorAction SilentlyContinue
-#   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers, secrets-test\test_hidden_ui_accounts -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers, secrets-test\test_kv_ui_users, secrets-test\kv_ui_mfa_method -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
 # (A server that is reset has new keys, so the KV stack's files go with the
 # same `down -v`.)
@@ -142,6 +147,39 @@ function Add-TestApprovers([string]$service, [string]$file) {
     }
     [System.IO.File]::WriteAllText($fullPath, (($uris -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
     Write-Sub "Enrolled $count test approvers on $service (URIs in $(Split-Path $file -Leaf), not printed)"
+}
+
+# Add one local account of the admin UI to a running instance that has
+# ui.local_accounts on, through the CLI inside its container: the password is
+# generated here and piped on stdin (never an argument), `ui-account add` prints
+# the otpauth:// URI once on stdout. $file gets one line: the name, the password
+# and the URI, space separated. All of it is secret: held in variables and in
+# that file, never printed. A file whose account the container still has is kept.
+function Add-TestUiAccount([string]$service, [string]$file) {
+    $name = 'test-ui-admin'
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($file)
+    $cli = '/app/ferrowarden'
+    $listed = @(docker compose -f docker-compose.test.yml exec -T $service $cli ui-account list 2>$null |
+        ForEach-Object { ($_ -split "`t")[0].Trim() } | Where-Object { $_ -eq $name }).Count
+    $kept = if (Test-Path $fullPath) {
+        @(Get-Content $fullPath | Where-Object { $_ -like "$name * otpauth://*" }).Count
+    } else { 0 }
+    if ($kept -eq 1 -and $listed -eq 1) {
+        Write-Sub "Skipping: $(Split-Path $file -Leaf) already holds the account"
+        return
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue $fullPath
+    $pw = New-RandomToken 32
+    # An account of this name from an earlier setup has lost its password and
+    # URI with the file: replace it.
+    docker compose -f docker-compose.test.yml exec -T $service $cli ui-account remove $name *> $null
+    $out = $pw | docker compose -f docker-compose.test.yml exec -T $service $cli ui-account add $name 2>$null
+    $uri = ($out | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or -not $uri -or -not ($uri.Trim() -like 'otpauth://totp/*')) {
+        throw "could not add the local account on $service (docker compose exec $cli ui-account add failed)"
+    }
+    [System.IO.File]::WriteAllText($fullPath, "$name $pw $($uri.Trim())`n", [System.Text.UTF8Encoding]::new($false))
+    Write-Sub "Added the local account $name on $service (name, password and URI in $(Split-Path $file -Leaf), not printed)"
 }
 
 # Write a file as UTF-8 without BOM and without a trailing newline.
@@ -294,6 +332,7 @@ if ($env:FERROWARDEN_TEST_KV) {
         "FERROWARDEN_TEST_KV_FLAVOUR=$kvFlavour",
         "FERROWARDEN_TEST_KV_SERVER_ADDR=$kvServerAddr",
         'FERROWARDEN_TEST_KV_APPROVERS_FILE=secrets-test/test_kv_approvers',
+        'FERROWARDEN_TEST_KV_UI_USERS_FILE=secrets-test/test_kv_ui_users',
         '# --- end KV backend'
     ) -join "`n"
     $envPath = [System.IO.Path]::GetFullPath('.env.test')
@@ -351,7 +390,7 @@ if ($env:FERROWARDEN_TEST_KV) {
     Write-Host ''
     Write-Host 'To reset the test stack (down -v deletes the test stack volumes):'
     Write-Host '  docker compose -f docker-compose.test.yml down -v'
-    Write-Host '  Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers -ErrorAction SilentlyContinue'
+    Write-Host '  Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers, secrets-test\test_kv_ui_users, secrets-test\kv_ui_mfa_method -ErrorAction SilentlyContinue'
     exit 0
     } finally {
         if ($null -eq $callerKvImage) { Remove-Item Env:KV_SERVER_IMAGE -ErrorAction SilentlyContinue }
@@ -643,6 +682,13 @@ Add-TestApprovers 'ferrowarden' "$secretsDir\test_approvers"
 Add-TestApprovers 'ferrowarden-cards' "$secretsDir\test_cards_approvers"
 Add-TestApprovers 'ferrowarden-hidden' "$secretsDir\test_hidden_approvers"
 
+# ── Add the local account of the admin UI ─────────────────────────────────────
+# ferrowarden-hidden runs with ui.local_accounts on (docs/admin-ui.md); the
+# test_local_ui_* tests sign in with this account.
+
+Write-Step '[7c/7] Adding the local UI account on ferrowarden-hidden...'
+Add-TestUiAccount 'ferrowarden-hidden' "$secretsDir\test_hidden_ui_accounts"
+
 # ── Write .env.test ───────────────────────────────────────────────────────────
 
 $envContent = @"
@@ -683,6 +729,10 @@ FERROWARDEN_TEST_CARD_CODE=$(([System.IO.File]::ReadAllText([System.IO.Path]::Ge
 FERROWARDEN_TEST_APPROVERS_FILE=secrets-test/test_approvers
 FERROWARDEN_TEST_CARDS_APPROVERS_FILE=secrets-test/test_cards_approvers
 FERROWARDEN_TEST_HIDDEN_APPROVERS_FILE=secrets-test/test_hidden_approvers
+# The local account of the admin UI on the third instance: one line of the
+# name, the password and the otpauth:// URI, space separated (secrets: never
+# printed).
+FERROWARDEN_TEST_HIDDEN_UI_ACCOUNTS_FILE=secrets-test/test_hidden_ui_accounts
 "@
 
 # The KV stack's lines (scripts\dev-setup.ps1 with FERROWARDEN_TEST_KV), when
@@ -719,5 +769,5 @@ Write-Host '  docker compose -f docker-compose.test.yml down'
 Write-Host ''
 Write-Host 'To reset everything (down -v deletes the test stack volumes):'
 Write-Host '  docker compose -f docker-compose.test.yml down -v'
-Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers -ErrorAction SilentlyContinue'
+Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers, secrets-test\test_hidden_ui_accounts -ErrorAction SilentlyContinue'
 Write-Host '  .\scripts\dev-setup.ps1'

@@ -62,7 +62,7 @@ async fn render(
     notice: Option<&str>,
     enrolled: Option<&approvers::Enrolment>,
 ) -> Reply {
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(view).await;
     let listed = crate::approvers::blocking(&ui.app.approvers, |s| s.list()).await;
     let rows = match listed {
         Some(Ok(list)) => list
@@ -106,8 +106,8 @@ async fn render(
 }
 
 /// The signed-in account, for the events.
-async fn account(ui: &UiState) -> String {
-    ui.account_email().await.unwrap_or_else(|| "ui".to_string())
+async fn account(ui: &UiState, view: &SessionView) -> String {
+    ui.session_actor_or(view, "ui").await
 }
 
 pub async fn approvers_get(
@@ -174,7 +174,7 @@ pub async fn approvers_post(
                     .request(&ctx)
                     .detail("via", "ui")
                     .detail_str("approver", &enrolled.name)
-                    .detail_str("by", &account(&ui).await),
+                    .detail_str("by", &account(&ui, &view).await),
             );
             render(&ui, &view, StatusCode::OK, None, None, Some(&enrolled)).await
         }
@@ -246,7 +246,7 @@ pub async fn approver_remove_post(
                     .request(&ctx)
                     .detail("via", "ui")
                     .detail_str("approver", &name)
-                    .detail_str("by", &account(&ui).await),
+                    .detail_str("by", &account(&ui, &view).await),
             );
             Reply::redirect("/ui/approvers?m=removed")
         }

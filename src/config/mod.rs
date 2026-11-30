@@ -442,7 +442,27 @@ pub struct UiConfig {
     /// URL, or `http://` with `insecure_http`. Empty (default): the prompt
     /// says to open the Approvals page of the admin UI instead.
     pub public_url: String,
+    /// `vault.backend = "kv"` only: the mount of the userpass auth method the
+    /// admin UI signs in through (`auth/<mount>/login/<username>`). Default
+    /// `userpass`.
+    pub kv_login_mount: String,
+    /// `vault.backend = "kv"` only: a sign-in that completes without a
+    /// login-MFA step is refused (`second_factor_missing`) and its token
+    /// revoked. Default `true`; `false` is logged at startup.
+    pub kv_require_mfa: bool,
+    /// Local accounts: sign in to the admin UI with a name, a password
+    /// (Argon2id) and an authenticator code, kept in a file of Ferrowarden's
+    /// own, with either backend. Off by default; less secure than signing in
+    /// through the vault. `FERROWARDEN_UI__LOCAL_ACCOUNTS`.
+    pub local_accounts: bool,
+    /// The file of the local accounts. Default: `ui_accounts.json` in the
+    /// directory of the approver store. `FERROWARDEN_UI__LOCAL_ACCOUNTS_FILE`.
+    pub local_accounts_file: Option<PathBuf>,
 }
+
+/// The userpass mount the admin UI signs in through unless `ui.kv_login_mount`
+/// says another.
+pub const DEFAULT_KV_LOGIN_MOUNT: &str = "userpass";
 
 impl Default for UiConfig {
     fn default() -> Self {
@@ -454,6 +474,10 @@ impl Default for UiConfig {
             session_idle_minutes: 15,
             session_max_hours: 8,
             public_url: String::new(),
+            kv_login_mount: DEFAULT_KV_LOGIN_MOUNT.to_string(),
+            kv_require_mfa: true,
+            local_accounts: false,
+            local_accounts_file: None,
         }
     }
 }
@@ -461,6 +485,37 @@ impl Default for UiConfig {
 impl UiConfig {
     pub fn enabled(&self) -> bool {
         !self.bind.trim().is_empty()
+    }
+
+    /// The userpass mount, normalised. Only call it on a validated
+    /// configuration.
+    pub fn kv_login_mount(&self) -> String {
+        kv::normalize_login_mount(&self.kv_login_mount)
+            .unwrap_or_else(|_| DEFAULT_KV_LOGIN_MOUNT.to_string())
+    }
+
+    /// The sign-in through the KV store's userpass settings: valid with the KV
+    /// backend, and not set to anything but their defaults without it.
+    fn validate_kv_login(&self, backend: VaultBackend) -> FerroResult<Vec<String>> {
+        let mut warnings = Vec::new();
+        if backend != VaultBackend::Kv {
+            if self.kv_login_mount != DEFAULT_KV_LOGIN_MOUNT || !self.kv_require_mfa {
+                return Err(FerroError::Config(
+                    "ui.kv_login_mount and ui.kv_require_mfa apply only with vault.backend = \"kv\""
+                        .to_string(),
+                ));
+            }
+            return Ok(warnings);
+        }
+        kv::normalize_login_mount(&self.kv_login_mount)?;
+        if self.enabled() && !self.kv_require_mfa {
+            warnings.push(
+                "ui.kv_require_mfa = false: an account of the KV store that has no login MFA \
+                 can sign in to the admin UI with its password alone"
+                    .to_string(),
+            );
+        }
+        Ok(warnings)
     }
 
     /// The link to one approval in the admin UI, `<public_url>/approvals/<id>`,
@@ -1628,6 +1683,38 @@ impl Config {
             }
         }
 
+        // The local accounts hold password hashes and TOTP secrets: never the
+        // file of the agent keys or of the approvers.
+        if let Some(accounts) = crate::ui::local_accounts::store_path(
+            self.ui.local_accounts_file.as_deref(),
+            self.approvers_file.as_deref(),
+            self.keys_file.as_deref(),
+        ) {
+            let approvers = crate::approvers::store_path(
+                self.approvers_file.as_deref(),
+                self.keys_file.as_deref(),
+            );
+            if self
+                .keys_file
+                .as_deref()
+                .is_some_and(|keys| crate::approvers::same_file(keys, &accounts))
+            {
+                return Err(FerroError::Config(
+                    "ui.local_accounts_file resolves to the same file as keys_file: set ui.local_accounts_file to a different path"
+                        .to_string(),
+                ));
+            }
+            if approvers
+                .as_deref()
+                .is_some_and(|a| crate::approvers::same_file(a, &accounts))
+            {
+                return Err(FerroError::Config(
+                    "ui.local_accounts_file resolves to the same file as the approver store: set ui.local_accounts_file to a different path"
+                        .to_string(),
+                ));
+            }
+        }
+
         if self.admin_key.len() < 32 {
             return Err(FerroError::Config(
                 "FERROWARDEN_ADMIN_KEY must be at least 32 characters".to_string(),
@@ -1667,6 +1754,9 @@ impl Config {
 
         self.events.validate()?;
         self.ui.validate()?;
+        for warning in self.ui.validate_kv_login(self.vault.backend)? {
+            tracing::warn!("{warning}");
+        }
         self.notify.validate()?;
         self.metrics.validate(&self.bind_addr, &self.ui.bind)?;
         self.sessions.validate()?;

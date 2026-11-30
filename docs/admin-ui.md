@@ -4,13 +4,13 @@ Ferrowarden has an optional web UI for its operator. It covers sign-in, a status
 
 The UI is **off by default**. When you turn it on, it listens on its own port, separate from the agent and admin API.
 
-> **With the [KV backend](kv-backend.md) the UI cannot sign in yet.** Its sign-in uses the Vaultwarden master password, which a KV store does not have. The sign-in page and the sign-in POST answer `501` and say so, read nothing from the form and start no session. Signing in through the store comes with part 2 of #75. Until then, use the admin API with the admin key (approvals can be decided there).
+> **With the [KV backend](kv-backend.md) the UI signs in through the store**, not with a master password (a KV store has none): a userpass account of OpenBao or HashiCorp Vault, with login MFA, and a policy that says who may administer Ferrowarden. See [Signing in through the KV store](#signing-in-through-the-kv-store).
 
 ---
 
 ## What you get
 
-- **Sign in with your Vaultwarden master password**, including two-step login (authenticator app, email code or YubiKey OTP). Vaultwarden itself checks the password; Ferrowarden has no password of its own to guard.
+- **Sign in with your Vaultwarden master password**, including two-step login (authenticator app, email code or YubiKey OTP). Vaultwarden itself checks the password; Ferrowarden has no password of its own to guard. With the KV backend, **sign in with an account of the store** (userpass, login MFA, a policy): [below](#signing-in-through-the-kv-store).
 - A **status page**: vault locked or unlocked, credential count, last sync, the **managed collection** (its name and id and whether it is usable, or that creating is off: [managed-credentials.md](managed-credentials.md)), Ferrowarden version, TLS/HTTPS state, agent key count and how many keys have **no policy** (those keys are deny-all until a policy is set), events dropped, the **rotation reminders** (how many items are due within 7 days, overdue, or have a rotation pending for over a day, and when the daily check runs: counts only, never names; [managed-credentials.md](managed-credentials.md#rotation-reminders)), the signed-in account and when your session ends. A **Sign out** button.
 - A **Notifications** section on the status page: which [push notifiers](notifications.md) are enabled (type and host only, never the URL or a token), which categories they cover, the counters (sent, failed, suppressed by the rate limits, dropped) and a **Send test notification** button that sends one test message to every sender and shows what each answered. It is a POST with the CSRF token and the same-origin check, needs no recent sign-in (it changes nothing), and accepts one test every 10 seconds.
 - **Keys, policy editor and audit pages**, described under [Managing keys](#managing-keys) and [Audit view](#audit-view).
@@ -60,6 +60,12 @@ The two `ui.vaultwarden_*` names still work as deprecated aliases (a warning is 
 | `ui.insecure_http` | `FERROWARDEN_UI__INSECURE_HTTP` | `false` |
 | `ui.session_idle_minutes` | `FERROWARDEN_UI__SESSION_IDLE_MINUTES` | `15` |
 | `ui.session_max_hours` | `FERROWARDEN_UI__SESSION_MAX_HOURS` | `8` |
+| `ui.kv_login_mount` (KV backend only) | `FERROWARDEN_UI__KV_LOGIN_MOUNT` | `userpass` |
+| `ui.kv_require_mfa` (KV backend only) | `FERROWARDEN_UI__KV_REQUIRE_MFA` | `true` |
+| `ui.local_accounts` | `FERROWARDEN_UI__LOCAL_ACCOUNTS` | `false` (see [Local accounts](#local-accounts)) |
+| `ui.local_accounts_file` | `FERROWARDEN_UI__LOCAL_ACCOUNTS_FILE` | `ui_accounts.json` next to the approver store |
+
+The last two apply only with `vault.backend = "kv"` and are checked at startup: `kv_login_mount` is the path of the userpass auth method (the same path rules as `vault.kv.mount`), and setting either to something other than its default with the native backend is a startup error. See [Signing in through the KV store](#signing-in-through-the-kv-store). `ui.local_accounts` and `ui.local_accounts_file` work with either backend; read [Local accounts](#local-accounts) before switching them on.
 
 Then publish the port. In `docker-compose.yml` the mapping is commented out; for a reverse proxy on the same host, bind it to loopback:
 
@@ -154,6 +160,125 @@ Codes are format-checked locally before anything is sent; a malformed code costs
 ### The new-device email
 
 Vaultwarden can email you when a new device signs in. Ferrowarden registers one device, `ferrowarden-admin-ui` (device type 22), with an identifier derived from the account email, so it stays the same across restarts and you get **at most one** such email, not one per sign-in.
+
+---
+
+## Signing in through the KV store
+
+With `vault.backend = "kv"` there is no master password, so the sign-in page asks for a **username and a password** and checks them with the store itself: a userpass account of OpenBao or HashiCorp Vault (the page says which: "Sign in with your OpenBao account"). Everything else about the sign-in is the same as above: the same routes (`/ui/login`, `/ui/login/2fa`), the same lockouts, one verification at a time, CSRF, same-origin proof and cookies.
+
+What happens when you submit, in this order:
+
+1. The request is checked: same-origin proof, CSRF token, the strict form (`csrf`, `username`, `password`, `next`), then the **lockouts**. An empty field is a `400` and is not counted. A username that is not 1 to 64 characters from `A-Z a-z 0-9 . _ @ -` (and not `.` or `..`) is refused here, with the message and the count of a wrong password, **before anything is asked of the store**: a password typed into the username box is never sent, logged or recorded.
+2. `POST v1/auth/<ui.kv_login_mount>/login/<username>` with the password. The call carries **no token** (never Ferrowarden's own) and goes through the same TLS client as the backend: its CA is the only trust anchor, no proxy, no redirects, and the namespace header when `vault.kv.namespace` is set. A `400` or `403` is a wrong password (`invalid_credentials`, counted towards the lockouts); a `429` or any other failure is the store's, not yours, and is not counted. What the store says is never shown or put in an event.
+3. If the store asks for **login MFA**, the page asks for the code of the authenticator app (below). If it does not, the sign-in is refused unless you set `ui.kv_require_mfa = false`.
+4. The token the store issued is used **once**: `POST v1/sys/capabilities-self` for the sentinel path (below). It must include `update` (or `root`). Otherwise the answer is `403`, the event says `not_authorized` with the account, and the attempt counts towards the lockouts.
+5. **Then, in every case, the token is revoked** (`POST v1/auth/token/revoke-self`) before Ferrowarden replies. Ferrowarden **keeps no token**: the session proves that the store accepted the sign-in, as the native sign-in does. (This is stricter than holding the token until sign-out: nothing a memory dump or a bug could find, and a signed-out or expired session leaves nothing behind in the store.) If the revoke itself fails, a warning is logged: the sign-in goes on if it succeeded and is refused if it did not; the token ends with its own lease.
+
+### Who may sign in: the sentinel policy
+
+Being able to log in to the store is not enough: the account must be allowed to **`update` a sentinel path** under the KV mount and prefix Ferrowarden uses, `<mount>/data/<prefix>.ferrowarden-admin`. The secret does not have to exist: the answer comes from the policy. Nothing is ever read from or written to it. Write a policy that grants only that:
+
+```hcl
+# ferrowarden-ui-admin: may administer Ferrowarden through the admin UI.
+# Replace secret/ and agents/ with vault.kv.mount and vault.kv.prefix.
+path "secret/data/agents/.ferrowarden-admin" {
+  capabilities = ["update"]
+}
+```
+
+```sh
+vault policy write ferrowarden-ui-admin ferrowarden-ui-admin.hcl
+vault write auth/userpass/users/alice password=@alice-password token_policies=ferrowarden-ui-admin
+```
+
+(`bao` instead of `vault` for OpenBao.) The account's token also needs the store's `default` policy (the default for a token): it is what lets the token ask `sys/capabilities-self` and revoke itself. A user whose token has `token_no_default_policy` cannot be authorized. Give the policy only to the people who may administer Ferrowarden; the policy that **Ferrowarden itself** signs in with ([kv-backend.md](kv-backend.md#the-tokens-policy)) is a different one and is never given to a person.
+
+### Login MFA
+
+Ferrowarden requires the account's sign-in to go through the store's **login MFA** with **one TOTP method**: the page then asks for the code of the authenticator app, in one field. `sys/mfa/validate` is called with the request id the login returned, the method's id and the code, and **without a token**: the request id is what ties the call to the login (checked against OpenBao 2.7.2; the call is the same in the HashiCorp Vault API documentation). The pending sign-in is the same as for Vaultwarden: 3 minutes, your client IP, **3 wrong codes**, one at a time, wiped on success and expiry. A code is 6 to 8 digits; a malformed one costs no attempt. A TOTP code can be used once: the store refuses a second sign-in with the same code, so wait for the next one.
+
+What the login MFA of the account may ask for: **exactly one** login enforcement may apply to the account, and it must list **exactly one** TOTP method. With two enforcements the store checks the code once for each, and a TOTP code can be used once, so the second check rejects a correct code as a replay; that holds even when both enforcements name the same method. An account whose login needs anything else (Duo, Okta, PingID, two TOTP methods, two enforcements) is refused with the same message as an account with an unsupported second factor (`two_factor_required`, `422`).
+
+Setting it up, for one user (`vault` or `bao`; the API is the same on both):
+
+```sh
+# 1. A TOTP method (it prints method_id).
+vault write identity/mfa/method/totp issuer=Ferrowarden period=30 key_size=20 algorithm=SHA1 digits=6
+
+# 2. The user's entity, and its alias on the userpass mount.
+vault write -field=id identity/entity name=alice            # prints the entity id
+vault write identity/entity-alias name=alice canonical_id=<entity id> \
+    mount_accessor="$(vault read -field=accessor sys/auth/userpass)"
+
+# 3. The user's TOTP secret: the url is shown once, for an authenticator app.
+vault write -field=url identity/mfa/method/totp/admin-generate method_id=<method id> entity_id=<entity id>
+
+# 4. Require the method at login for these entities (a JSON body: it takes lists).
+echo '{"mfa_method_ids": ["<method id>"], "identity_entity_ids": ["<entity id>"]}' |
+    vault write identity/mfa/login-enforcement/ferrowarden-ui -
+```
+
+### `ui.kv_require_mfa`
+
+`ui.kv_require_mfa` defaults to **`true`**: a sign-in that completes without a login-MFA step is refused (`403`, reason `second_factor_missing`) and its token is revoked. That is how a missing enforcement shows: an account that should have a second factor and has none cannot sign in, instead of signing in with a password alone. Setting it to `false` lets a password alone sign in, logs a **startup warning**, and the `startup` event records `ui_kv_require_mfa: false`. Do that only if the store's own policy (a Sentinel or an enforcement on the whole mount) keeps the second factor for you.
+
+### What is recorded
+
+Every `ui_login` event has `details.method`: `kv_userpass` here (`vaultwarden` for the master password). On a success and on a `not_authorized` refusal (the password was right) it also has `details.account`, the username. **Never on another failure**: the username is not shown in a failure that may have been a password typed into the wrong box. The reasons the KV sign-in adds are `second_factor_missing` and `not_authorized` (see [events.md](events.md)). The session shows the username in the navigation and records it, as `name (kv)`, as the approver of a decision made in the UI (`approval_granted` `details.approver`, `approver_enrol` `details.by`), where the Vaultwarden sign-in records the vault account's email. A local account is recorded as `name (local)`, so the two kinds are told apart.
+
+A stale sign-in (the [ten-minute window](#recent-sign-in-for-sensitive-actions)) sends the browser back to the form of the method that signed it in, and brings it back to the page it wanted.
+
+---
+
+## Local accounts
+
+> **Local accounts are less secure than signing in through the vault, and are not the recommended setup.** They exist for deployments that have no other way to sign in. They are **off by default**, and every page they touch says so.
+
+With `ui.local_accounts = true` (either backend) the UI also accepts a **local account**: a name, a password and the code of an authenticator app, kept in a file of Ferrowarden's own. Why it is weaker than the vault sign-in:
+
+- The vault (Vaultwarden, OpenBao, HashiCorp Vault) has its own lockouts, audit trail and policy for its accounts, and a person's access there ends when the account does. A local account is a second list of people, in a file on the data volume, that you have to keep.
+- The file holds a password hash **and the TOTP secret**, which the server needs in a usable form: it is **not encrypted at rest**. Whoever can read the volume can try passwords offline and, with the secret, make codes. (The approvers' secrets have the same property: [read-write-credentials.md](read-write-credentials.md).)
+
+What it does to keep the risk down:
+
+- The password is stored as an **Argon2id** hash (m = 64 MiB, t = 3, p = 1, a random salt), checked on a blocking thread under the sign-in gate (one verification at a time). A name that does not exist costs the same hash, against a fixed dummy, so the time taken does not say which names exist.
+- The second factor is mandatory: a TOTP code (SHA-1, 6 digits, 30 seconds, the step before and after accepted, compared in constant time), and **a code works once**: the step of the last accepted code is kept in the file, also across a restart.
+- The [lockouts](#lockouts), the sign-in gate, the CSRF token, the same-origin proof and the `__Host-` cookies are the ones of the other sign-ins, shared. Every way of failing (unknown name, wrong password, wrong code, a replayed code, a name or a code of the wrong shape) gives the **same page** (`401`, "Invalid password or code.") and counts as **one** failure. The event says `invalid_credentials` for all of them, and never carries the name.
+- The file is JSON, mode 0600, written atomically under a file lock ([the approver store's code](read-write-credentials.md)). A file that is there and is not valid, or that holds a hash that is not Argon2id with exactly those parameters, stops the start. It may not be the key file or the approver store: that is a startup error.
+
+### Settings
+
+| Config key | Environment variable | Default |
+|---|---|---|
+| `ui.local_accounts` | `FERROWARDEN_UI__LOCAL_ACCOUNTS` | `false` |
+| `ui.local_accounts_file` | `FERROWARDEN_UI__LOCAL_ACCOUNTS_FILE` | `ui_accounts.json` in the directory of the approver store (itself next to `keys_file`) |
+
+With neither `keys_file` nor `local_accounts_file` there is no file: the store is in memory, and the command line below cannot reach it. Keep `keys_file` on a volume, as for the approvers.
+
+### The command line
+
+Accounts are made, listed and removed from inside the container, like [approvers](read-write-credentials.md#approvers-and-their-codes); there is no admin API and no page for it.
+
+```bash
+# The password is read from standard input (one line, at least 12 characters),
+# never from an argument, so it stays out of the process list and the shell history.
+printf '%s\n' "$PASSWORD" | docker compose exec -T ferrowarden /app/ferrowarden ui-account add alice
+docker compose exec ferrowarden /app/ferrowarden ui-account list
+docker compose exec ferrowarden /app/ferrowarden ui-account remove alice
+```
+
+`add` prints the `otpauth://` link on **stdout, once** (add it to an authenticator app: SHA-1, 6 digits, 30 seconds) and its instructions on stderr. The name follows the same rule as a KV username: 1 to 64 characters from `A-Za-z0-9._@-`. The store holds up to 32 accounts. The commands work whether or not `ui.local_accounts` is on; when it is off, they say so on stderr.
+
+### Signing in
+
+The usual sign-in page then shows the warning and a link, **Sign in with a local account**, to `GET /ui/login/local`: one form with the username, the password and the authenticator code. The route exists only when `ui.local_accounts` is on; otherwise it is a `404`. The POST runs in the usual order: same-origin proof, CSRF token, the strict form (`csrf`, `username`, `password`, `code`, `next`), the lockouts, empty or malformed fields (a `400` for an empty one, not counted), the sign-in gate, the Argon2id check, and then the code. A session of this kind shows the username in the navigation, records it as the approver of a decision made in the UI, and sends a stale sign-in (the [ten-minute window](#recent-sign-in-for-sensitive-actions)) back to `/ui/login/local`.
+
+### What it warns about
+
+- A **startup log warning**, and `ui_local_accounts: true` in the `startup` event (`false` when they are off, or the UI is).
+- A **banner** on every signed-in page and on both sign-in pages: "Local accounts are on. They are less secure than signing in through the vault and are not the recommended setup."
+- `ui_login` events with `details.method` `local`, and `details.account` on a success only.
 
 ---
 
@@ -281,14 +406,14 @@ Every UI action is a [security event](events.md) with a request ID and the clien
 
 | Event | Meaning |
 |---|---|
-| `ui_login` | Sign-in attempt. Outcome `success`, `failure`, or `unknown` for step one of two-step. Reasons: `invalid_credentials`, `two_factor_required`, `two_factor_failed`, `login_locked_out`, `upstream_rate_limited`, `upstream_error`, `insecure_transport`. `details.provider` for second-factor steps |
+| `ui_login` | Sign-in attempt. Outcome `success`, `failure`, or `unknown` for step one of two-step. Reasons: `invalid_credentials`, `two_factor_required`, `two_factor_failed`, `login_locked_out`, `upstream_rate_limited`, `upstream_error`, `insecure_transport`, and with the KV backend `second_factor_missing` and `not_authorized`. `details.method` (`vaultwarden` or `kv_userpass`), `details.provider` for second-factor steps, and `details.account` (the KV username) on a success and on `not_authorized` only |
 | `ui_two_factor_email_sent` | A code was requested (or the request failed) |
 | `notify_test` | The Send test notification button was used (`details.via` is `ui`; outcome `failure` if a sender did not accept it) |
 | `ui_logout` | Signed out |
 | `ui_session_expired` | An expired session was detected |
 | `key_create`, `key_revoke`, `key_policy_change`, `policy_preview`, `key_list`, `audit_read` | The same events as the admin API, with `ferrowarden.details.via` set to `"ui"` (the API sets `"api"`), so a SIEM can tell them apart. Never a token |
-| `approval_granted`, `approval_denied`, `grant_revoked` | A decision on the Approvals pages, with `details.approver` (the vault account) and `details.via` `"ui"`. From the notification-link page, `details.via` is `"link"` and `details.approver` the approver's name (a refused code is the same event with outcome `failure`) |
-| `approver_enrol`, `approver_remove` | An approver enrolled or removed on the Approvers page, with `details.approver` (the name), `details.by` (the vault account) and `details.via` `"ui"`. Never a secret |
+| `approval_granted`, `approval_denied`, `grant_revoked` | A decision on the Approvals pages, with `details.approver` (the vault account's email, or `name (kv)` / `name (local)`) and `details.via` `"ui"`. From the notification-link page, `details.via` is `"link"` and `details.approver` the approver's name (a refused code is the same event with outcome `failure`) |
+| `approver_enrol`, `approver_remove` | An approver enrolled or removed on the Approvers page, with `details.approver` (the name), `details.by` (the signed-in account, as above) and `details.via` `"ui"`. Never a secret |
 | `credential_rotate_abort` | An **Abort rotation** on the Approvals page, with `details.by` `"admin"`, `details.approver` and `details.via` `"ui"` |
 | `request_rejected` | A UI POST refused for CSRF or origin (`details.error`: `csrf_check_failed`, `origin_check_failed`) |
 
@@ -303,6 +428,7 @@ Events never contain the password, the hash, a code, a token, a cookie or anythi
 - Sessions do not survive a restart.
 - No second-factor "remember this device" (Ferrowarden never sends `twoFactorRemember`).
 - WebAuthn, Duo and recovery-code sign-in are not supported.
-- The UI needs the vault backend to know the account email (the native backend looks it up from Vaultwarden).
+- The UI needs the vault backend to know the account email (the native backend looks it up from Vaultwarden). With the KV backend the account is the username that signed in.
+- The KV sign-in supports userpass and one TOTP login-MFA method. Other auth methods of the store (LDAP, OIDC), and other MFA types are not supported. Local Ferrowarden accounts are a separate, opt-in sign-in: see [Local accounts](#local-accounts) and its security warning.
 
 See also [Security Model §16](security.md#16-the-admin-web-ui) and [Operations](operations.md).

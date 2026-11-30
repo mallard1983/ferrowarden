@@ -135,6 +135,20 @@ pub fn normalize_mount(raw: &str) -> FerroResult<String> {
     Ok(mount.to_string())
 }
 
+/// The mount of the userpass auth method the admin UI signs in through
+/// (`ui.kv_login_mount`), without surrounding slashes. The same path rules as
+/// `vault.kv.mount`; the error names the setting.
+pub fn normalize_login_mount(raw: &str) -> FerroResult<String> {
+    let mount = raw.trim().trim_matches('/');
+    if mount.is_empty() || !segments_ok(mount) {
+        return Err(FerroError::Config(format!(
+            "ui.kv_login_mount {raw:?} is invalid: use an auth mount path of letters, digits, '_', '.' \
+             and '-', without '..' or empty parts (for example \"userpass\")"
+        )));
+    }
+    Ok(mount.to_string())
+}
+
 /// A prefix as a path with a trailing `/` (`agents/`), or empty for the whole
 /// mount. `name` is the setting's name for the message.
 pub fn normalize_prefix(name: &str, raw: &str) -> FerroResult<String> {

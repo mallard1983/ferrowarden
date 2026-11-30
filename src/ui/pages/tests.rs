@@ -87,9 +87,28 @@ fn pages_carry_no_script_or_inline_style_or_external_reference() {
         error: Some("e"),
         notice: Some("n"),
         next: None,
+        kv_store: None,
+        local_accounts: true,
     }
     .render()
     .unwrap();
+    let local = LocalLoginPage {
+        css_path: "/ui/static/app-x.css",
+        csrf: "tok",
+        error: Some("e"),
+        notice: Some("n"),
+        next: Some("/ui/keys"),
+    }
+    .render()
+    .unwrap();
+    for page in [&login, &local] {
+        let lower = page.to_lowercase();
+        assert!(!lower.contains("<script") && !lower.contains("style="));
+        assert!(!lower.contains("http://") && !lower.contains("https://"));
+        assert!(!lower.contains("onclick") && !lower.contains("onload"));
+        assert!(page.contains("Local accounts are on."));
+    }
+    assert!(local.contains("autocomplete=\"one-time-code\""));
     let lower = login.to_lowercase();
     assert!(!lower.contains("<script"));
     assert!(!lower.contains("style="));

@@ -367,3 +367,39 @@ fn approver_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
     assert_eq!(parse(&["approver"]), Cli::Approver(vec![]));
     assert!(USAGE.contains("approver add NAME"));
 }
+
+#[test]
+fn ui_account_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
+    assert_eq!(
+        parse(&["ui-account", "add", "alice"]),
+        Cli::UiLocal(vec!["add".into(), "alice".into()])
+    );
+    assert_eq!(parse(&["ui-account"]), Cli::UiLocal(vec![]));
+    assert!(USAGE.contains("ui-account add NAME"));
+}
+
+#[test]
+fn the_startup_event_says_whether_local_accounts_are_on() {
+    let build = |ui: serde_json::Value| -> Config {
+        serde_json::from_value(serde_json::json!({
+            "unlock_mode": "manual", "admin_key": "a".repeat(32), "ui": ui
+        }))
+        .unwrap()
+    };
+    let detail = |config: &Config| {
+        let v = serde_json::to_value(startup_event(config, 0, 0)).unwrap();
+        v["ferrowarden"]["details"]["ui_local_accounts"].clone()
+    };
+    assert_eq!(detail(&build(serde_json::json!({}))), false);
+    assert_eq!(
+        detail(&build(serde_json::json!({"local_accounts": true}))),
+        false,
+        "off while the UI itself is off"
+    );
+    assert_eq!(
+        detail(&build(
+            serde_json::json!({"bind": "127.0.0.1:3001", "local_accounts": true})
+        )),
+        true
+    );
+}

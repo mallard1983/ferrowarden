@@ -394,6 +394,9 @@ services:
       FERROWARDEN_UI__BIND: "0.0.0.0:3001"
       FERROWARDEN_UI__INSECURE_HTTP: "true"
       FERROWARDEN_UI__PUBLIC_URL: "http://localhost:3005"
+      # Local accounts of the admin UI (docs/admin-ui.md): on this instance
+      # only. dev-setup creates one account, `ferrowarden ui-account add`.
+      FERROWARDEN_UI__LOCAL_ACCOUNTS: "true"
       FERROWARDEN_APPROVAL__WAIT_SECS: "3"
       FERROWARDEN_APPROVAL__PENDING_TTL_SECS: "15"
       FERROWARDEN_METRICS__BIND: "0.0.0.0:9095"

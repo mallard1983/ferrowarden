@@ -15,6 +15,8 @@ pub struct Nav<'a> {
     pub account_email: &'a str,
     /// The session's CSRF token, for the sign-out button.
     pub csrf: &'a str,
+    /// `ui.local_accounts` is on: the warning banner is shown.
+    pub local_accounts: bool,
 }
 
 /// "Signed in N minutes ago" and whether the sudo window is open.
@@ -26,6 +28,22 @@ pub struct SudoInfo {
 #[derive(Template)]
 #[template(path = "ui/login.html")]
 pub struct LoginPage<'a> {
+    pub css_path: &'a str,
+    pub csrf: &'a str,
+    pub error: Option<&'a str>,
+    pub notice: Option<&'a str>,
+    /// Validated post-sign-in target (see `web::safe_next`).
+    pub next: Option<&'a str>,
+    /// The KV store the form signs in through ("OpenBao", "HashiCorp Vault"):
+    /// a username and a password. `None`: the master password of the vault.
+    pub kv_store: Option<&'a str>,
+    /// `ui.local_accounts` is on: the warning and the link to the local form.
+    pub local_accounts: bool,
+}
+
+#[derive(Template)]
+#[template(path = "ui/login_local.html")]
+pub struct LocalLoginPage<'a> {
     pub css_path: &'a str,
     pub csrf: &'a str,
     pub error: Option<&'a str>,

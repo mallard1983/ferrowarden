@@ -30,6 +30,10 @@
 #     search would fail on chance and a bounded one would still guess; a code is
 #     dead after 90 seconds and works once. The unit and integration tests check
 #     the codes where it is meaningful (as a value of its own, in events)
+#   - the password and the TOTP secret of the local UI account of the third
+#     instance (secrets-test/test_hidden_ui_accounts, named by
+#     FERROWARDEN_TEST_HIDDEN_UI_ACCOUNTS_FILE; native stack only), which
+#     Ferrowarden holds as a hash and a seed
 #   - agent tokens the integration tests created during the run, from
 #     target/integration-secrets.txt (or $FERROWARDEN_GATE_EXTRA_SECRETS_FILE)
 #   - every session token the mock API's login services issued during the run
@@ -274,6 +278,60 @@ for var in $approver_vars; do
 done
 [ "$approver_n" -ge 1 ] || fail "no approver secret was collected"
 echo "Including $approver_n test approver secret(s)."
+
+# The KV stack's admin UI test accounts (docker/kv-setup.sh): a line per
+# account, `name password otpauth-link-or-dash`. The passwords and the TOTP
+# secrets must not appear in any log, event or metric. Required: the gate must
+# not pass because the file is missing.
+if [ "$BACKEND" = "kv" ]; then
+    ui_users_file="$(env_value FERROWARDEN_TEST_KV_UI_USERS_FILE)"
+    [ -n "$ui_users_file" ] || fail "FERROWARDEN_TEST_KV_UI_USERS_FILE is not set in $ENV_FILE (run scripts/dev-setup.sh again)"
+    [ -s "$ui_users_file" ] || fail "the admin UI accounts file named by FERROWARDEN_TEST_KV_UI_USERS_FILE is missing or empty (run scripts/dev-setup.sh again)"
+    ui_user_n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="$(printf '%s' "$line" | tr -d '\r')"
+        [ -n "$line" ] || continue
+        read -r ui_name ui_pw ui_link ui_extra <<< "$line"
+        [ -n "$ui_link" ] && [ -z "$ui_extra" ] || fail "a line of the admin UI accounts file is not 'name password link'"
+        [ "${#ui_pw}" -ge 16 ] || fail "an account of the admin UI accounts file has a short password"
+        ui_user_n=$((ui_user_n + 1))
+        printf 'kv_ui_password_%s\t%s\n' "$ui_user_n" "$ui_pw" >> "$secrets"
+        if [ "$ui_link" != "-" ]; then
+            ui_totp="${ui_link#*secret=}"
+            ui_totp="${ui_totp%%&*}"
+            [ "${#ui_totp}" -ge 16 ] || fail "an account of the admin UI accounts file has no TOTP secret in its link"
+            printf 'kv_ui_totp_%s\t%s\n' "$ui_user_n" "$ui_totp" >> "$secrets"
+        fi
+    done < "$ui_users_file"
+    [ "$ui_user_n" -ge 1 ] || fail "no admin UI account was collected"
+    echo "Including $ui_user_n admin UI test account(s)."
+fi
+
+# The native stack's local UI account (ferrowarden-hidden runs with
+# ui.local_accounts on; scripts/dev-setup.*): one line, `name password link`.
+# The password and the TOTP secret must not appear in any log, event or metric.
+# Required: the gate must not pass because the file is missing.
+if [ "$BACKEND" != "kv" ]; then
+    local_file="$(env_value FERROWARDEN_TEST_HIDDEN_UI_ACCOUNTS_FILE)"
+    [ -n "$local_file" ] || fail "FERROWARDEN_TEST_HIDDEN_UI_ACCOUNTS_FILE is not set in $ENV_FILE (run scripts/dev-setup.sh again)"
+    [ -s "$local_file" ] || fail "the local UI account file named by FERROWARDEN_TEST_HIDDEN_UI_ACCOUNTS_FILE is missing or empty (run scripts/dev-setup.sh again)"
+    local_n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="$(printf '%s' "$line" | tr -d '\r')"
+        [ -n "$line" ] || continue
+        read -r local_name local_pw local_link local_extra <<< "$line"
+        [ -n "$local_link" ] && [ -z "$local_extra" ] || fail "a line of the local UI account file is not 'name password link'"
+        [ "${#local_pw}" -ge 16 ] || fail "an account of the local UI account file has a short password"
+        local_totp="${local_link#*secret=}"
+        local_totp="${local_totp%%&*}"
+        [ "${#local_totp}" -ge 16 ] || fail "an account of the local UI account file has no TOTP secret in its link"
+        local_n=$((local_n + 1))
+        printf 'local_ui_password_%s\t%s\n' "$local_n" "$local_pw" >> "$secrets"
+        printf 'local_ui_totp_%s\t%s\n' "$local_n" "$local_totp" >> "$secrets"
+    done < "$local_file"
+    [ "$local_n" -ge 1 ] || fail "no local UI account was collected"
+    echo "Including $local_n local UI test account(s)."
+fi
 
 # Secrets generated during the run (agent tokens created through the UI by the
 # integration tests): one value per line, in a file the tests write. Set

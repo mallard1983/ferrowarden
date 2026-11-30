@@ -189,8 +189,8 @@ fn grant_row(g: &GrantView) -> GrantRow {
 }
 
 /// The signed-in vault account, as the approver recorded in events.
-async fn approver(ui: &UiState) -> String {
-    ui.account_email().await.unwrap_or_else(|| "ui".to_string())
+async fn approver(ui: &UiState, view: &SessionView) -> String {
+    ui.session_actor_or(view, "ui").await
 }
 
 async fn no_longer_pending(ui: &UiState, view: &SessionView) -> Reply {
@@ -306,7 +306,7 @@ pub async fn approvals_list(
         Err(redirect) => return redirect,
     };
     let (pending, grants) = ui.app.approvals.list(Utc::now());
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     let rotations = pending_rotations(&ui).await;
     page(
         StatusCode::OK,
@@ -454,7 +454,7 @@ pub async fn approval_get(
     let Some(pending) = ui.app.approvals.get(&id, Utc::now()) else {
         return no_longer_pending_get(&ui, &view).await;
     };
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     detail_page(&ui, &view, &email, &pending, StatusCode::OK, None)
 }
 
@@ -544,7 +544,7 @@ pub async fn approve_post(
     let one_shot = open.as_ref().filter(|v| v.is_one_shot()).map(|v| v.kind);
     if let Some(kind) = one_shot {
         if form.take("preset").is_some() || form.take("minutes").is_some() {
-            let email = ui.account_email().await.unwrap_or_default();
+            let email = ui.session_account(&view).await;
             return match &open {
                 Some(v) => detail_page(
                     &ui,
@@ -571,7 +571,7 @@ pub async fn approve_post(
             &ui.app,
             caller(&ctx),
             &id,
-            &approver(&ui).await,
+            &approver(&ui, &view).await,
         ) {
             Ok(_) if kind == approvals::ApprovalKind::Rotate => {
                 Reply::redirect("/ui/approvals?m=approved_rotate")
@@ -604,7 +604,7 @@ pub async fn approve_post(
             _ => Refusal::Range,
         })
     });
-    let email = ui.account_email().await.unwrap_or_default();
+    let email = ui.session_account(&view).await;
     let minutes = match minutes {
         Ok(m) => m,
         Err(text) => {
@@ -621,7 +621,13 @@ pub async fn approve_post(
             };
         }
     };
-    match approval_service::approve(&ui.app, caller(&ctx), &id, minutes, &approver(&ui).await) {
+    match approval_service::approve(
+        &ui.app,
+        caller(&ctx),
+        &id,
+        minutes,
+        &approver(&ui, &view).await,
+    ) {
         Ok(_) => Reply::redirect("/ui/approvals?m=approved"),
         Err(e) => failed(&ui, &view, &e).await,
     }
@@ -653,7 +659,7 @@ pub async fn deny_post(
     if let Err(redirect) = ui.require_sudo(&view, &format!("/ui/approvals/{id}")) {
         return redirect;
     }
-    match approval_service::deny(&ui.app, caller(&ctx), &id, &approver(&ui).await) {
+    match approval_service::deny(&ui.app, caller(&ctx), &id, &approver(&ui, &view).await) {
         Ok(_) => Reply::redirect("/ui/approvals?m=denied"),
         Err(e) => failed(&ui, &view, &e).await,
     }
@@ -685,7 +691,7 @@ pub async fn grant_revoke_post(
     if let Err(redirect) = ui.require_sudo(&view, "/ui/approvals") {
         return redirect;
     }
-    match approval_service::revoke_grant(&ui.app, caller(&ctx), &id, &approver(&ui).await) {
+    match approval_service::revoke_grant(&ui.app, caller(&ctx), &id, &approver(&ui, &view).await) {
         Ok(_) => Reply::redirect("/ui/approvals?m=revoked"),
         Err(e) => failed(&ui, &view, &e).await,
     }
@@ -730,7 +736,7 @@ pub async fn rotation_abort_post(
         caller(&ctx),
         &name,
         &rotation_id,
-        &approver(&ui).await,
+        &approver(&ui, &view).await,
     )
     .await
     {

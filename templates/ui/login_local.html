@@ -1,0 +1,30 @@
+{% extends "ui/base.html" %}
+{% block title %}Sign in with a local account{% endblock %}
+{% block header %}{% endblock %}
+{% block main_class %}auth{% endblock %}
+{% block content %}
+{% include "ui/_lockup.html" %}
+<h1>Sign in</h1>
+<p class="alert warn" role="note">{% include "ui/_local_warning.html" %}</p>
+<p class="muted">Sign in with a local Ferrowarden account: its name, its password and the code of its authenticator app. Ferrowarden checks them itself.</p>
+{% if let Some(message) = error %}<p class="alert error" role="alert">{{ message }}</p>{% endif %}
+{% if let Some(message) = notice %}<p class="alert" role="status">{{ message }}</p>{% endif %}
+<form method="post" action="/ui/login/local">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% if let Some(next) = next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+<div class="field">
+<label for="username">Username</label>
+<input id="username" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" maxlength="64" required autofocus>
+</div>
+<div class="field">
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+</div>
+<div class="field">
+<label for="code">Authenticator code</label>
+<input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" pattern="[0-9 ]*" required>
+</div>
+<button type="submit">Sign in</button>
+</form>
+<p class="muted"><a href="/ui/login">Back to the usual sign-in</a></p>
+{% endblock %}

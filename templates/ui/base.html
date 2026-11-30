@@ -34,7 +34,8 @@
 </div>
 {% endif %}
 </div>
-</header>{% endblock %}
+</header>
+{% if let Some(nav) = nav %}{% if nav.local_accounts %}<p class="alert warn local-banner" role="note">{% include "ui/_local_warning.html" %}</p>{% endif %}{% endif %}{% endblock %}
 <main class="{% block main_class %}{% endblock %}">
 {% block content %}{% endblock %}
 </main>

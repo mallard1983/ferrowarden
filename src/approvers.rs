@@ -245,7 +245,7 @@ fn lock_of(c: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
 }
 
 /// RFC 4648 base32 without padding.
-fn base32_encode(bytes: &[u8]) -> String {
+pub(crate) fn base32_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
     let (mut bits, mut have) = (0u32, 0u32);
@@ -281,7 +281,7 @@ fn candidate_steps(now: u64) -> [u64; 3] {
 /// computed and compared in constant time, none skipped; when more than one
 /// matches (one chance in a million), the latest wins, which can only make the
 /// code harder to use again.
-fn matching_step(secret: &str, code: &str, now: u64) -> Option<u64> {
+pub(crate) fn matching_step(secret: &str, code: &str, now: u64) -> Option<u64> {
     let mut found: Option<u64> = None;
     for step in candidate_steps(now) {
         let expected = totp::code(secret, step * STEP_SECS);
@@ -475,23 +475,55 @@ impl ApproverStore {
 
 // ── The file ──────────────────────────────────────────────────────────────────
 
+/// Read a file that holds secrets. On Unix the opened file must not grant any
+/// access to group or other (`mode & 0o077 == 0`): a restored copy with mode
+/// 0644 would otherwise be read, and keep exposing its secrets until the next
+/// write. A missing file is `NotFound`; every other failure carries a message
+/// naming the file (and, for the mode, the chmod that fixes it), never its
+/// contents.
+pub(crate) fn read_private(path: &Path, what: &str) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let cannot = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("{what} {}: cannot read: {}", path.display(), e.kind()),
+        )
+    };
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            e
+        } else {
+            cannot(e)
+        }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata().map_err(cannot)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{what} {}: mode {mode:03o} lets other users read it, refusing to use it. Run: chmod 600 {}",
+                    path.display(),
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(cannot)?;
+    Ok(raw)
+}
+
 /// Read the store. A file that is not there is an empty store; any other
 /// failure, or a file that is not valid, is an error (the store is never
 /// treated as empty because it could not be read).
 fn load(path: &Path) -> io::Result<Vec<StoredApprover>> {
-    let raw = match std::fs::read(path) {
+    let raw = match read_private(path, "approver file") {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "approver file {}: cannot read: {}",
-                    path.display(),
-                    e.kind()
-                ),
-            ));
-        }
+        Err(e) => return Err(e),
     };
     let raw = Zeroizing::new(raw);
     let list: Vec<StoredApprover> = crate::api::strict_json::parse_strict(&raw)
