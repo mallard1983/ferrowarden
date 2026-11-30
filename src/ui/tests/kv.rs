@@ -155,8 +155,10 @@ impl Rig {
         let mut b = Browser::new();
         let r = self.sign_in(&mut b, &self.admin, &self.admin_pw).await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        assert_eq!(r.location(), "/ui/login/2fa");
         let r = self.code_step(&mut b, &self.code()).await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        assert_eq!(r.location(), "/ui/");
         b
     }
 }
@@ -347,6 +349,7 @@ async fn empty_fields_are_a_400_and_not_counted() {
     // Not failures: the next real attempt is not locked out.
     let resp = r.sign_in(&mut b, &r.admin, &r.admin_pw).await;
     assert_eq!(resp.status, StatusCode::SEE_OTHER);
+    assert_eq!(resp.location(), "/ui/login/2fa");
 }
 
 #[tokio::test]
@@ -449,6 +452,7 @@ async fn a_code_of_the_wrong_shape_is_not_sent() {
     let spaced = format!("{} {}", &code[..3], &code[3..]);
     let resp = r.code_step(&mut b, &spaced).await;
     assert_eq!(resp.status, StatusCode::SEE_OTHER);
+    assert_eq!(resp.location(), "/ui/");
 }
 
 #[tokio::test]
@@ -572,6 +576,7 @@ async fn a_rate_limited_or_failing_store_is_not_a_wrong_password() {
     r.store.with(|s| s.overrides.clear());
     let resp = r.sign_in(&mut b, &r.admin, &r.admin_pw).await;
     assert_eq!(resp.status, StatusCode::SEE_OTHER);
+    assert_eq!(resp.location(), "/ui/login/2fa");
 
     r.store.with(|s| s.down = true);
     let resp = r.sign_in(&mut Browser::new(), &r.admin, &r.admin_pw).await;
@@ -673,10 +678,12 @@ async fn a_code_that_is_being_checked_refuses_a_second_submission_and_keeps_the_
     assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS, "{}", resp.body);
     assert!(resp.body.contains("already being checked"));
     assert!(!crate::ui::lock(&r.h.ui.pending).is_empty());
-    // The first check ends: the login can still be completed.
-    crate::ui::lock(&r.h.ui.pending).finish_check(&id);
+    // The first check ends without a verdict (its attempt is given back):
+    // the login can still be completed, and is.
+    crate::ui::lock(&r.h.ui.pending).refund_code_attempt(&id);
     let resp = r.code_step(&mut b, &r.code()).await;
     assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+    assert_eq!(resp.location(), "/ui/", "{}", resp.body);
 }
 
 // ── Sessions ──────────────────────────────────────────────────────────────────
@@ -775,6 +782,7 @@ async fn the_vaultwarden_sign_in_still_says_who_it_was() {
     let mut b = Browser::new();
     let resp = b.sign_in(&h, password()).await;
     assert_eq!(resp.status, StatusCode::SEE_OTHER);
+    assert_eq!(resp.location(), "/ui/");
     let e = h.last_login_event();
     assert_eq!(detail(&e, "method"), "vaultwarden");
     assert!(detail(&e, "account").is_null());

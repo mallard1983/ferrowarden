@@ -143,6 +143,7 @@ async fn a_code_with_a_space_in_the_middle_is_accepted_as_an_app_shows_it() {
     let mut b = Browser::new();
     let r = b.local_sign_in(&h, &a.name, &a.password, &spaced).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/ui/");
 }
 
 #[tokio::test]
@@ -152,6 +153,7 @@ async fn the_approver_recorded_for_a_decision_is_the_local_account() {
     let mut b = Browser::new();
     let r = b.local_sign_in(&h, &a.name, &a.password, &a.code(0)).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), "/ui/");
     let id = b.cookie("__Host-fw_session").unwrap().to_string();
     let view = match crate::ui::lock(&h.ui.sessions).lookup(&id, h.ui.now()) {
         crate::ui::session::Lookup::Valid(v) => v,
@@ -176,6 +178,7 @@ async fn every_way_of_failing_is_the_same_page_and_one_lockout_failure() {
     let mut ok = Browser::new();
     let r = ok.local_sign_in(&h, &a.name, &a.password, &used).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/ui/");
 
     let wrong_pw = random_password();
     let wrong_code = wrong_code_for(&a.secret, unix_now());
@@ -264,6 +267,7 @@ async fn the_one_code_cannot_sign_in_twice() {
     let mut first = Browser::new();
     let r = first.local_sign_in(&h, &a.name, &a.password, &code).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), "/ui/");
     let mut second = Browser::from("192.0.2.9");
     let r = second.local_sign_in(&h, &a.name, &a.password, &code).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
@@ -272,6 +276,7 @@ async fn the_one_code_cannot_sign_in_twice() {
         .local_sign_in(&h, &a.name, &a.password, &a.code(1))
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/ui/");
 }
 
 #[tokio::test]
@@ -319,6 +324,7 @@ async fn empty_fields_and_unknown_fields_are_a_bad_request_and_not_counted() {
     // good sign-in still works.
     let r = b.local_sign_in(&h, &a.name, &a.password, &a.code(0)).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/ui/");
 }
 
 #[tokio::test]
@@ -363,6 +369,7 @@ async fn the_post_is_refused_without_the_origin_proof_or_the_csrf_token() {
     // The right token still works afterwards: nothing was spent.
     let r = b.post(&h, "/ui/login/local", &fields).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/ui/");
 }
 
 #[tokio::test]
@@ -377,6 +384,7 @@ async fn a_concurrent_sign_in_is_refused_by_the_gate_without_counting() {
     drop(permit);
     let r = b.local_sign_in(&h, &a.name, &a.password, &a.code(0)).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/ui/");
 }
 
 // ── On and off, and the warnings ──────────────────────────────────────────────
@@ -400,6 +408,7 @@ async fn without_local_accounts_the_form_is_a_404_and_nothing_mentions_it() {
     // A signed-in page has no banner, and the path is a 404 for a session too.
     let r = b.sign_in(&h, password()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), "/ui/");
     let status = b.get(&h, "/ui/").await;
     assert!(!status.body.contains("Local accounts are on"));
     let r = b.get(&h, "/ui/login/local").await;
@@ -430,6 +439,7 @@ async fn with_local_accounts_both_login_pages_and_every_signed_in_page_warn() {
 
     let r = b.local_sign_in(&h, &a.name, &a.password, &a.code(0)).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), "/ui/");
     for path in [
         "/ui/",
         "/ui/keys",
@@ -491,6 +501,7 @@ async fn a_session_that_ran_out_gets_the_local_form_back() {
     let mut b = Browser::new();
     let r = b.local_sign_in(&h, &a.name, &a.password, &a.code(0)).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), "/ui/");
     h.ui.advance(Duration::from_secs(16 * 60));
     let r = b.get(&h, "/ui/login/local").await;
     assert_eq!(r.status, StatusCode::OK);
@@ -517,6 +528,7 @@ async fn a_local_sign_in_leaves_the_pending_login_of_another_browser_alone() {
         .local_sign_in(&h, &a.name, &a.password, &a.code(0))
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), "/ui/");
     assert!(!crate::ui::lock(&h.ui.pending).is_empty());
     // Browser one still completes its sign-in.
     let r = waiting.second_factor(&h, "0", "verify", totp()).await;

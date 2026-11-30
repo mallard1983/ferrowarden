@@ -13175,6 +13175,12 @@ impl UiBrowser {
         assert_eq!(r.header("location"), "/ui/login/2fa");
         let done = self.kv_code_step(&account.next_code().await).await;
         assert_eq!(done.status, 303, "the code step: {}", done.body);
+        // A used-up login also answers 303, back to the sign-in page.
+        assert!(
+            !done.header("location").starts_with("/ui/login"),
+            "the code step went back to sign in: {}",
+            done.header("location")
+        );
         done
     }
 }
