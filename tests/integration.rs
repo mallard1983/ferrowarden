@@ -7251,9 +7251,10 @@ fn load_approver_pool(var: &str) -> ApproverPool {
 }
 
 impl TestEnv {
-    /// An approver of this instance that has not been used in the current
-    /// step, and the code it shows now: (name, code). Waits for the next
-    /// step only when every approver has been used in this one.
+    /// An approver of this instance and a code of it the server has not seen:
+    /// (name, code). The current step's code when an approver is left unused
+    /// in it, else the next step's (accepted now); waits for the step to end
+    /// only when every approver has been used in both.
     async fn approver_code(&self) -> (String, String) {
         loop {
             // The step the scan below saw: the wait is for the end of that one.
@@ -7268,14 +7269,26 @@ impl TestEnv {
                 let step = now / TOTP_STEP;
                 observed = step;
                 let len = pool.approvers.len();
-                for k in 0..len {
-                    let i = (pool.next + k) % len;
-                    if pool.used[i] != step {
-                        pool.used[i] = step;
-                        pool.next = i + 1;
-                        let (name, secret) = &pool.approvers[i];
-                        let code = seed_totp_code(secret, now).expect("a code for the approver");
-                        return (name.clone(), code);
+                // This step's code of an approver not used in it; else, at
+                // once, the NEXT step's code of one not used in that one. The
+                // server takes the codes of the previous, current and next
+                // steps, and each approver's step only ever moves forward, so
+                // a code handed out here is never one the server has seen.
+                // Without the second pass, a test that needs more approvals
+                // in one step than there are approvers would wait up to 30 s
+                // for the next step: past the stack's 15 s pending TTL, so
+                // the approval it was waiting to give would have expired.
+                for target in [step, step + 1] {
+                    for k in 0..len {
+                        let i = (pool.next + k) % len;
+                        if pool.used[i] < target {
+                            pool.used[i] = target;
+                            pool.next = i + 1;
+                            let (name, secret) = &pool.approvers[i];
+                            let code = seed_totp_code(secret, target * TOTP_STEP)
+                                .expect("a code for the approver");
+                            return (name.clone(), code);
+                        }
                     }
                 }
             }
