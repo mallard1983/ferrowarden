@@ -1,6 +1,6 @@
 # Verifying a release
 
-Ferrowarden holds your passwords and API keys, so you should not have to take a release on trust. This page shows how to check, with public tools, that a release is what it says it is: the source was tagged by the maintainer, and the binaries were built from that tag by this repository's release workflow, from the dependencies the SBOM lists.
+Ferrowarden sits between your agents and your credentials, so you should not have to take a release on trust. This page is for anyone who installs it. It shows how to check, with public tools, that a release is what it says it is: the source was tagged by the maintainer, and the binaries were built from that tag by this repository's release workflow, from the dependencies the SBOM lists.
 
 Each check is independent. Do the ones that match how you install:
 
