@@ -1,4 +1,6 @@
-# Security Events
+# Security events
+
+This page is the reference for Ferrowarden's security events: the schema, every action and reason code, and the sinks. It is for operators and for anyone writing alerts or a parser for them.
 
 Ferrowarden writes one structured **security event** for every security-relevant thing it does: each forwarded request, each failed authentication, each key change, each vault lock and unlock, and its own startup and shutdown. The events have a fixed, documented schema, so a SIEM (Loki, Wazuh, Elastic, ...) can alert on them without a custom parser.
 
@@ -69,7 +71,7 @@ One JSON object per line. Field names follow the [Elastic Common Schema](https:/
 | `ferrowarden.sessions` | Names of the [captured sessions](sessions.md) the request used (`{{session:NAME}}`), e.g. `["portainer"]`. Names only, never values. Left out when the request used none |
 | `ferrowarden.details` | Small, action-specific object; see below |
 
-Every string that comes from a request (URL, method, key and field names) is truncated (URL 2048 characters, an `error` detail 256, an approval's `path` 200, everything else 128) and only ever written through JSON serialization, so a hostile value cannot add or alter log lines.
+Every string that comes from a request (URL, method, key and field names) is truncated (URL 2048 characters, an `error` detail 256, an approval's `path` 200, everything else 128) and only ever written through JSON serialisation, so a hostile value cannot add or alter log lines.
 
 ### Request IDs
 
@@ -87,7 +89,7 @@ Every response, including `/health`, 404s and 429s, carries an `X-Request-Id` he
 | `admin_auth` | authentication / start | **Failures only**, on any admin route including `/v1/unlock`. Reason `missing_admin_key` or `invalid_admin_key`. Details: `endpoint` |
 | `metrics_auth` | authentication / start | **Failures only**, on the [metrics listener](metrics.md) (`GET /metrics` without the right bearer token). Reason `missing_metrics_token` or `invalid_metrics_token`, status `401`. **Aggregated**: at most one event per source IP per minute, `details.suppressed` counts the failures since the previous one (the exact total is `ferrowarden_auth_failures_total{kind="metrics"}`). Never the token, the right one or the one presented |
 | `rate_limited` | network / denied | A request was answered `429`. **Aggregated**, see below. Details: `limiter` (`agent`, `admin` or `notify_test`), `suppressed` |
-| `request_rejected` | web / denied | An authenticated request had an invalid body or query. Reason `invalid_json` or `invalid_request`. Details: `endpoint`, `error` (the sanitized message the client received). Also: a POST to the [admin UI](admin-ui.md) refused for a missing or wrong CSRF token or a failed same-origin check (`invalid_request`, status `403`, `error` = `csrf_check_failed` or `origin_check_failed`) |
+| `request_rejected` | web / denied | An authenticated request had an invalid body or query. Reason `invalid_json` or `invalid_request`. Details: `endpoint`, `error` (the sanitised message the client received). Also: a POST to the [admin UI](admin-ui.md) refused for a missing or wrong CSRF token or a failed same-origin check (`invalid_request`, status `403`, `error` = `csrf_check_failed` or `origin_check_failed`) |
 | `key_create` | iam / creation | Admin created an agent key. Details: `key_id`, `key_name`, `credentials` and `methods` (the key's policy; `["*"]` = everything) |
 | `key_policy_change` | iam / change | Admin changed a key's policy with `PATCH`. Details: `key_id`, `key_name`, `before` and `after` (each `{ "credentials": [...], "methods": [...] }`). Failures (unknown id `key_not_found`, invalid body) carry the reason and `key_id` |
 | `policy_preview` | iam / access | Admin previewed a draft policy (`POST /v1/admin/keys/{id}/preview`); nothing is changed. Details: `key_id`, `key_name`, `request_checked` (bool) |
@@ -135,7 +137,7 @@ The six `approval_*` and `grant_*` actions record what happens to a [human appro
 
 ### The `via` detail
 
-The key and audit events (`key_create`, `key_list`, `key_revoke`, `key_policy_change`, `policy_preview`, `audit_read`) carry `ferrowarden.details.via`: `"api"` when the request came through the JSON admin API, `"ui"` when the operator used the [admin web UI](admin-ui.md). Both paths run the same code, so the rest of the event is identical. `audit_read` also has `details.filtered: true` when the UI filtered the list. Tokens are never part of any event.
+The key and audit events (`key_create`, `key_list`, `key_revoke`, `key_policy_change`, `policy_preview`, `audit_read`) carry `ferrowarden.details.via`: `"api"` when the request came through the JSON admin API, `"ui"` when the operator used the [admin UI](admin-ui.md). Both paths run the same code, so the rest of the event is identical. `audit_read` also has `details.filtered: true` when the UI filtered the list. Tokens are never part of any event.
 
 Authentication happens **before** the request body is looked at. A caller without a valid key therefore gets `401` and an `agent_auth` / `admin_auth` event, never a parse error or a `request_rejected` event.
 
@@ -333,7 +335,7 @@ The last `buffer_size` events are kept in memory and returned by `GET /v1/admin/
 
 ## What is never logged
 
-Credential values, agent tokens and their hashes, the admin key, the vault master password (and the login hash derived from it), second-factor codes, admin UI session ids and CSRF tokens, anything Vaultwarden said in an error response, and the `api_prefix` value never appear in an event. A failed-authentication event does not contain the presented key, not even a prefix. The `scripts/check-no-secrets.sh` gate, run in CI, greps the container logs and the event file for every seeded secret and fails the build if one shows up.
+Credential values, agent tokens and their hashes, the admin key, the vault master password (and the login hash derived from it), second-factor codes, admin UI session ids and CSRF tokens, anything the vault backend said in an error response, and the `api_prefix` value never appear in an event. A failed-authentication event does not contain the presented key, not even a prefix. The `scripts/check-no-secrets.sh` gate, run in CI, greps the container logs and the event file for every seeded secret and fails the build if one shows up.
 
 Agent-supplied data that **is** logged (URLs before substitution, key names, credential labels) comes from the agent and is treated as data: truncated and JSON-escaped. An agent that puts a real secret literally into a URL has disclosed it itself.
 
