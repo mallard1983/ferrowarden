@@ -191,13 +191,15 @@ services:
       # explicit http:// URI. Credentials over http are off by default.
       FERROWARDEN_ALLOW_HTTP_CREDENTIALS: "true"
       # mock-api lives on a private Docker network; allow it explicitly.
-      # notify-sink is the same container under its notifier alias. It is listed
-      # on purpose: the notifier host is refused to agents by its own deny list,
-      # whatever allowed_targets says, and the integration tests prove it.
+      # notify-sink is the notifier's host, and notify-alt is another name of
+      # the same container. Both are listed on purpose: the notifier is refused
+      # to agents by its own deny list (by name, and by address whatever name
+      # is used), whatever allowed_targets says, and the integration tests
+      # prove it.
       # mock-alt is the same container under a third name: the "other host"
       # of the captured-session tests (a session captured at mock-api must
       # not be sent to it).
-      FERROWARDEN_ALLOWED_TARGETS: "mock-api,notify-sink,mock-alt"
+      FERROWARDEN_ALLOWED_TARGETS: "mock-api,notify-sink,notify-alt,mock-alt"
       # Short refresh so tests see vault changes quickly.
       FERROWARDEN_REFRESH_INTERVAL_SECS: "30"
       # The integration suite fires all its requests from one IP within a
@@ -252,6 +254,8 @@ services:
       internal-certs:
         condition: service_completed_successfully
       vaultwarden:
+        condition: service_started
+      notify-sink:
         condition: service_started
     healthcheck:
       test: ["CMD", "/app/ferrowarden", "healthcheck"]
@@ -575,7 +579,7 @@ services:
       # runs in a row (a local re-run) find it empty.
       FERROWARDEN_ADMIN_RATE_LIMIT_PER_MINUTE: "600"
       FERROWARDEN_UI__PUBLIC_URL: "http://localhost:3007"
-      FERROWARDEN_ALLOWED_TARGETS: "mock-api,notify-sink,mock-alt"
+      FERROWARDEN_ALLOWED_TARGETS: "mock-api,notify-sink,notify-alt,mock-alt"
       FERROWARDEN_NOTIFY__WEBHOOK_URL: "http://notify-sink:7777/notify"
       FERROWARDEN_NOTIFY__ALLOW_HTTP: "true"
       FERROWARDEN_NOTIFY_WEBHOOK_TOKEN_FILE: "/run/secrets/notify_webhook_token"
@@ -594,6 +598,8 @@ services:
         condition: service_completed_successfully
       kv-server:
         condition: service_healthy
+      notify-sink:
+        condition: service_started
     healthcheck:
       test: ["CMD", "/app/ferrowarden", "healthcheck"]
       interval: 5s
@@ -671,9 +677,6 @@ services:
     networks:
       vault-internal:   # Ferrowarden forwards to it on the internal network
         aliases:
-          # The notifier posts here. Same container, second name: the mock
-          # keeps requests made under this name in a separate log.
-          - notify-sink
           # The "other origin" of the captured-session tests: same container,
           # another host name.
           - mock-alt
@@ -683,6 +686,31 @@ services:
       # the dind service, not through its own loopback, so it sets
       # FERROWARDEN_TEST_PUBLISH=0.0.0.0 (the CI container is the only client).
       - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:7777:7777"
+
+  # ── Notification sink ───────────────────────────────────────────────────────
+  # The notifier posts here (FERROWARDEN_NOTIFY__WEBHOOK_URL). A container of
+  # its own, with an address of its own: Ferrowarden keeps agents away from the
+  # notifier's address as well as its name, so a notifier that shared an
+  # address with mock-api would also lock out mock-api. It runs the mock API,
+  # which keeps requests made under the name notify-sink in a log of their own
+  # (`/__notifications__`), so a notification can never be mistaken for a
+  # forwarded request. `notify-alt` is a second name of it that is listed in
+  # allowed_targets: the integration tests prove it is refused all the same.
+  #   port 7778 (loopback), for the tests to read the log
+  notify-sink:
+    build:
+      context: ./tests/mock-api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      MOCK_API_PORT: "7777"
+    networks:
+      vault-internal:
+        aliases:
+          - notify-alt
+      test-net: {}
+    ports:
+      - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:7778:7777"
 
   # ── Vault Setup (one-shot) ───────────────────────────────────────────────────
   # Registers the Vaultwarden account and creates an API key. Only needed on

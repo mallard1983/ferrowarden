@@ -87,6 +87,8 @@ struct TestEnv {
     admin_key: String,
     agent_key: String,
     mock_url: String,
+    /// The notification sink's own container (the notifier's host).
+    sink_url: String,
     client: Client,
     /// The variable (in .env.test) that names the file of this instance's test
     /// approvers: the one-time codes that approve are made from it.
@@ -124,6 +126,8 @@ impl TestEnv {
             .unwrap_or_else(|_| panic!("{key_var} must be set when FERROWARDEN_INTEGRATION=1"));
         let mock_url =
             env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".to_string());
+        let sink_url =
+            env::var("NOTIFY_SINK_URL").unwrap_or_else(|_| "http://localhost:7778".to_string());
 
         Some(Self {
             backend,
@@ -131,6 +135,7 @@ impl TestEnv {
             admin_key,
             agent_key,
             mock_url,
+            sink_url,
             client: Client::new(),
             approvers_var: match backend {
                 Backend::Native => "FERROWARDEN_TEST_APPROVERS_FILE",
@@ -4096,14 +4101,16 @@ async fn test_openapi_endpoint_serves_the_right_view_to_each_key() {
 // ── Push notifications ────────────────────────────────────────────────────────
 //
 // The test stack points Ferrowarden's notifier at `http://notify-sink:7777/notify`:
-// a second network alias of the mock API, which records requests made under that
-// name in a log of their own (`/__notifications__`), so a notification can never be
-// mistaken for a forwarded request in `/__requests__/last`.
+// a container of its own (the mock API again, published on 7778, `NOTIFY_SINK_URL`),
+// which records requests made under that name in a log of their own
+// (`/__notifications__`), so a notification can never be mistaken for a forwarded
+// request in `/__requests__/last`. It has an address of its own because
+// Ferrowarden keeps agents away from the notifier's address, not only its name.
 
 impl TestEnv {
     async fn notifications(&self) -> Vec<Value> {
         self.client
-            .get(format!("{}/__notifications__", self.mock_url))
+            .get(format!("{}/__notifications__", self.sink_url))
             .send()
             .await
             .expect("mock API request failed")
@@ -4114,7 +4121,7 @@ impl TestEnv {
 
     async fn reset_notifications(&self) {
         self.client
-            .post(format!("{}/__notifications__/reset", self.mock_url))
+            .post(format!("{}/__notifications__/reset", self.sink_url))
             .send()
             .await
             .expect("mock API reset failed");
@@ -4430,7 +4437,8 @@ async fn test_notify_test_endpoint_reports_ok_and_sends_a_test_notification() {
 }
 
 /// The notifier's host is off-limits to agents: a forward to it is a 403
-/// `target_blocked` (although `notify-sink` is even listed in `allowed_targets`),
+/// `target_blocked` (although `notify-sink` and `notify-alt`, another name of its
+/// container, are even listed in `allowed_targets`),
 /// nothing reaches the sink, and the mock API itself, under its own name, stays
 /// reachable.
 #[tokio::test]
@@ -4444,6 +4452,10 @@ async fn test_notify_hosts_are_denied_to_agents_while_the_mock_api_stays_reachab
         "http://notify-sink:7777/__requests__",
         "http://notify-sink:9999/anything",
         "http://NOTIFY-SINK/",
+        // Another name of the same container, listed in `allowed_targets`:
+        // refused by the notifier's address, not its name.
+        "http://notify-alt:7777/notify",
+        "http://notify-alt:7777/__requests__",
     ] {
         let resp = env
             .forward_url("POST", url, json!({}), Some(json!({ "x": 1 })))

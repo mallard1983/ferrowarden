@@ -11,13 +11,15 @@
 //!     allowed, whatever else is configured;
 //!   * neither are the notifier endpoints (Gotify, ntfy, webhook URLs): an
 //!     agent must not be able to post fake notifications or flood the
-//!     operator's phone. A notifier host name is refused on every port, an IP
-//!     literal or a resolved address on the notifier's port; an address
-//!     reached through a host name the operator listed in `allowed_targets`
-//!     is left to that explicit entry, since another service may share the
-//!     address;
-//!   * non-public addresses (loopback, RFC 1918, CGNAT, link-local, ULA, …)
-//!     are allowed only when `allow_private_targets = true` or when they match
+//!     operator's phone. A notifier host name is refused on every port, and
+//!     so is any address on the notifier's port that the notifier's host
+//!     resolves to, however it was reached: an IP literal, another host name,
+//!     or one the operator listed in `allowed_targets` (that entry cannot
+//!     open a notifier, so a service that shares the notifier's address and
+//!     port cannot be allowed by name);
+//!   * non-public addresses (loopback, RFC 1918, CGNAT, link-local, ULA, the
+//!     documentation and benchmarking ranges, …; see [`classify_v4`] and
+//!     [`classify_v6`] for the list) are allowed only when `allow_private_targets = true` or when they match
 //!     an `allowed_targets` entry (CIDR, IP, or the request's host name);
 //!   * public addresses are allowed.
 //!
@@ -119,6 +121,10 @@ fn classify_v4(ip: Ipv4Addr) -> AddrClass {
         || (o[0] == 100 && (o[1] & 0xc0) == 64)        // 100.64.0.0/10 CGNAT
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)     // 192.0.0.0/24 IETF
         || (o[0] == 198 && (o[1] & 0xfe) == 18)        // 198.18.0.0/15 benchmarking
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)     // 192.0.2.0/24 TEST-NET-1
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)  // 198.51.100.0/24 TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)   // 203.0.113.0/24 TEST-NET-3
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)   // 192.88.99.0/24 6to4 relay (deprecated)
         || o[0] >= 240; // 240.0.0.0/4 reserved
     if internal {
         AddrClass::Internal
@@ -137,7 +143,12 @@ fn classify_v6(ip: Ipv6Addr) -> AddrClass {
         || (seg0 & 0xffc0) == 0xfe80   // fe80::/10 link-local
         || (seg0 & 0xffc0) == 0xfec0   // fec0::/10 site-local (deprecated)
         || seg0 == 0x0064              // 64:ff9b::/96 NAT64 can reach internal v4
-        || seg0 == 0x2002; // 2002::/16 6to4 embeds arbitrary v4
+        || seg0 == 0x2002              // 2002::/16 6to4 embeds arbitrary v4
+        || (seg0 == 0x2001 && ip.segments()[1] == 0x0db8) // 2001:db8::/32 documentation
+        || (seg0 == 0x2001 && ip.segments()[1] == 0)      // 2001::/32 Teredo embeds arbitrary v4
+        || (seg0 == 0x2001 && ip.segments()[1] == 2 && ip.segments()[2] == 0) // 2001:2::/48 benchmarking
+        || (seg0 == 0x3fff && (ip.segments()[1] & 0xf000) == 0) // 3fff::/20 documentation
+        || (seg0 == 0x0100 && ip.segments()[1..4] == [0, 0, 0]); // 100::/64 discard-only
     if internal {
         AddrClass::Internal
     } else {
@@ -316,11 +327,11 @@ impl TargetPolicy {
         if Some(port) == self.vault_port && denied.vault.contains(&ip) {
             return Err("Target is the vault backend, which agents may not call".to_string());
         }
-        // A notifier's address on its port. A host name the operator has
-        // listed in `allowed_targets` is their explicit decision about that
-        // name (the notifier may share an address with a service they allow);
-        // everything else, IP literals included, is refused.
-        if denied.notifiers.contains(&(ip, port)) && !self.host_allowed_by_name(host) {
+        // A notifier's address on its port, whatever name or literal it was
+        // reached by, a host name listed in `allowed_targets` included: that
+        // entry opens a host name to private addresses, it cannot open a
+        // notification endpoint.
+        if denied.notifiers.contains(&(ip, port)) {
             return Err(NOTIFIER_BLOCKED.to_string());
         }
         if self.is_notifier_name(host) {
