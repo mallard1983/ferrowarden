@@ -88,6 +88,9 @@ struct Scan {
     tags: Vec<(usize, Vec<String>)>,
     /// Problems with the tags themselves (an id that is not an id).
     malformed: Vec<(usize, String)>,
+    /// Bare imports of a writing function: refused whether tagged or not,
+    /// since the calls they allow cannot be seen.
+    imports: Vec<(usize, String)>,
     /// Names of `#[cfg(test)] mod name;` declarations.
     test_mods: Vec<String>,
 }
@@ -374,10 +377,7 @@ fn scan(text: &str) -> Scan {
         for name in names.split(',').map(str::trim) {
             let name = name.split_whitespace().next().unwrap_or("");
             if BARE_WRITE_NAMES.contains(&name) {
-                scan.hits.push((
-                    line,
-                    format!("use ...fs::{name}: import `fs`, call fs::{name}(..)"),
-                ));
+                scan.imports.push((line, name.to_string()));
             }
         }
     }
@@ -391,6 +391,11 @@ fn problems(path: &str, scan: &Scan) -> Vec<String> {
     for (line, id) in &scan.malformed {
         out.push(format!(
             "{path}:{line}: the data-inventory tag has `{id}`, which is not an id (lower case letters, digits and `-`, starting with a letter)"
+        ));
+    }
+    for (line, name) in &scan.imports {
+        out.push(format!(
+            "{path}:{line}: `use ...fs::{name}` imports a writing function by its bare name, so its calls cannot be seen: import `fs` and call `fs::{name}(..)` (a tag does not make this acceptable)"
         ));
     }
     for (line, what) in &scan.hits {
@@ -664,6 +669,11 @@ fn a_bare_import_of_a_writing_function_is_refused() {
     assert_eq!(problems_of("use std::fs::{self, write};\n").len(), 1);
     assert_eq!(problems_of("use std::fs::rename;\n").len(), 1);
     assert!(problems_of("use std::fs::{self, File, OpenOptions, read};\n").is_empty());
+    // A tag above it does not make it acceptable (and the tag is then stale).
+    let tagged =
+        "// data-inventory: agent-keys-file\nuse std::fs::write;\nfn save() { write(p, d); }\n";
+    let found = problems_of(tagged);
+    assert!(found.iter().any(|p| p.contains("bare name")), "{found:?}");
 }
 
 #[test]

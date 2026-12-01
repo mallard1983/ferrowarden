@@ -284,8 +284,9 @@ impl AppState {
 }
 
 /// Constant-time comparison of two secrets: both are hashed with SHA-256 and
-/// the digests compared with `subtle`, so neither where they differ nor how
-/// long either is shows in the time taken.
+/// the fixed-size digests compared with `subtle`, so there is no early exit on
+/// a matching prefix or on a length difference. (Hashing itself takes time in
+/// steps of SHA-256's 64-byte block, so the length shows at that grain.)
 fn constant_time_eq(a: &str, b: &str) -> bool {
     use sha2::{Digest, Sha256};
     use subtle::ConstantTimeEq;

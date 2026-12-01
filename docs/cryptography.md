@@ -61,7 +61,7 @@ With the native backend ([native-vault.md](native-vault.md)) Ferrowarden logs in
 
 **The `EncString` rules** (`src/vault/native/enc.rs`):
 
-- Only type 2 (symmetric), 3 and 4 (RSA) are accepted, by an allow-list, before the payload is read. Type 0 (AES-CBC with no MAC), 1, 5, 6, 7 and every other number are refused. There is no decrypt path without a MAC.
+- Only type 2 (symmetric), 3 and 4 (RSA) are accepted, by an allow-list, before the payload is read. Type 0 (AES-CBC with no MAC), 1, 5, 6, 7 and every other number are refused. There is no symmetric decrypt path without a MAC. (Types 3 and 4 are RSA-OAEP, which has no MAC: OAEP's own padding check is what rejects a tampered ciphertext, and only organisation keys are decrypted that way.)
 - Type 2 is `2.<iv>|<ciphertext>|<mac>` in standard padded base64 (trailing bits must be zero). The IV is 16 bytes, the MAC 32, the ciphertext a non-empty multiple of 16.
 - The MAC is HMAC-SHA-256 (`hmac` 0.13.0) over the IV and the ciphertext, checked with `verify_slice` (constant time) **before** the cipher sees the ciphertext. Then AES-256-CBC (`aes` 0.9.4, `cbc` 0.2.1) with PKCS#7 padding, in a wiped buffer.
 - A symmetric key must be exactly 64 bytes; an RSA key must be 2048 to 4096 bits. An `EncString` is at most 256 KiB.
