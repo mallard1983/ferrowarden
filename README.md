@@ -66,7 +66,7 @@ Ferrowarden narrows how credentials are exposed; it does not remove every risk. 
                                           └─────────────────┘
 ```
 
-The agent connects only to Ferrowarden. You manage credentials in Vaultwarden's web vault (published on `:8443`, or behind your reverse proxy), which works with Bitwarden-compatible clients. Ferrowarden holds the vault as ciphertext and decrypts only the one field a request needs, so no decrypted value ever crosses a network and there is no Bitwarden CLI or Node.js in the deployment.
+The agent connects only to Ferrowarden. You manage credentials in Vaultwarden's web vault (published on `:8443`, or behind your reverse proxy), which works with Bitwarden-compatible clients. Ferrowarden holds the vault as ciphertext and decrypts only the one field a request needs, so no decrypted value crosses the network between Vaultwarden and Ferrowarden (a value leaves Ferrowarden only inside the request to a host it is bound to) and there is no Bitwarden CLI or Node.js in the deployment.
 
 ---
 
@@ -205,20 +205,20 @@ The skill covers endpoint schemas, placeholder syntax, error handling, and worke
 
 What Ferrowarden is designed to do, and where it stops:
 
-- Credential values are stored in Vaultwarden (encrypted at rest). Ferrowarden does not keep its own copy of the vault; it keeps item names, ids and URIs in memory.
+- Credential values are stored in Vaultwarden (encrypted at rest). Ferrowarden holds the vault in memory as ciphertext (the same encrypted items the server holds), together with the decrypted item names, ids, URIs and field names; it decrypts one value only when a request needs it.
 - In Ferrowarden's process, values are held as `Zeroizing<String>`, which overwrites the memory when the value is dropped. Copies in the HTTP stack's own buffers are outside its control.
 - The agent key is accepted only by the proxy endpoints. It does not authenticate to the vault, and each key's policy is default-deny: it lists the credentials and HTTP methods the key may use.
 - Each credential is bound to the hosts in its vault item's URIs; a request that would send it to another host is refused.
 - Outbound targets are checked at DNS-resolution time: the vault endpoint is always refused, and private/internal addresses (including cloud metadata) are refused unless listed in `allowed_targets`.
 - The admin key is enforced environment-only (minimum 32 characters); it cannot be set in a config file.
-- Every security-relevant action is recorded as a structured security event (credential names, not values; failed authentication included) and can be shipped to stdout, a rotating file or syslog ([docs/events.md](docs/events.md)).
-- Every credential value used in a request is scrubbed from the response body, headers and error messages (raw, JSON-escaped, URL-encoded and base64 forms), followed by common credential patterns.
+- Every security-relevant action of the running server is recorded as a structured security event (credential names, not values; failed authentication included; enrolling an approver or a local account with the `ferrowarden` command line is not an event, see [docs/events.md](docs/events.md)) and can be shipped to stdout, a rotating file or syslog ([docs/events.md](docs/events.md)).
+- Every secret value used in a request (passwords, notes, hidden and text fields, card numbers) is scrubbed from the response body and headers (raw, JSON-escaped, URL-encoded and base64 forms), followed by common credential patterns. Error messages are fixed text and carry no value. Usernames, TOTP codes, boolean fields and values shorter than 4 characters are not matched by value ([docs/security.md](docs/security.md)).
 - A payment card is off unless the operator opts in at startup (`vault.allow_cards`), and then a person approves every single use of it, for that exact request, with no approval window ([docs/approvals.md](docs/approvals.md#cards-every-use)).
 - A credential marked as needing approval is not read from the vault or sent anywhere without a person's decision for that key, item and target. A grant covers the key and origin for the minutes chosen, not only the request that was shown ([docs/approvals.md](docs/approvals.md)).
 - A password that Ferrowarden generates for an agent (`POST /v1/credentials`, or a rotation) never reaches the agent: it is encrypted straight into one managed collection, after a person approved that one operation, and only a placeholder is returned. A rotation edits only items in that collection and never overwrites a person's change. The Ferrowarden account needs edit rights on that collection ([docs/managed-credentials.md](docs/managed-credentials.md)).
 - A login token captured with `capture` is kept in memory only, per agent key and per origin, and is scrubbed from every response of that key. The agent can still use it while it lives ([docs/sessions.md](docs/sessions.md)).
 
-Limits: scrubbing catches echoes and common patterns, not every transformation a target could apply. The proxy has to use the decrypted credential to make the call, so a compromised Ferrowarden host exposes credentials. Ferrowarden does not stop prompt injection, and no independent security audit has been published. [Security Model](docs/security.md) lists these and other limits.
+Limits: scrubbing catches echoes and common patterns, not every transformation a target could apply. The proxy has to use the decrypted credential to make the call, so a compromised Ferrowarden host exposes credentials. Ferrowarden does not stop prompt injection, and the maintainer has not commissioned or published an independent security audit. [Security Model](docs/security.md) lists these and other limits.
 
 To report a vulnerability, follow the [Security Policy](SECURITY.md); please don't open a public issue.
 

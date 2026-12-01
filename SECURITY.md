@@ -22,8 +22,9 @@ Only the latest release receives security fixes.
 
 | Version | Supported |
 |---|---|
-| 0.1.x (latest) | Yes |
-| Older / unreleased snapshots | No — upgrade first |
+| 0.3.x (latest) | Yes |
+| 0.2.x and 0.1.x | No — upgrade first |
+| Unreleased snapshots (any other commit of `main`) | No |
 
 ## Scope
 
