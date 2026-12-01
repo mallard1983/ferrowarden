@@ -192,7 +192,7 @@ tls_key_file = "/run/certs/server.key"
 # ── The KV backend: OpenBao or HashiCorp Vault (docs/kv-backend.md) ───────────
 #
 # backend = "kv" reads the KV version 2 secrets engine instead of Vaultwarden
-# (read-only in this release; the default stays "native"). There is no master
+# (read-only unless managed_prefix is set; the default stays "native"). There is no master
 # password: unlock_mode is optional (file) and "manual" is an error;
 # allow_cards and allow_hidden_passwords are errors; vault.url and the
 # Vaultwarden API key are ignored. Every secret is read from a file. Set
