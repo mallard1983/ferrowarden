@@ -546,10 +546,12 @@ async fn run_forward(
     // before any connection is made.
     let origin = Origin::of(&target)
         .ok_or_else(|| FerroError::InvalidTargetUrl("URL has no host or port".to_string()))?;
-    let (session_values, session_sources) =
+    // The sessions' bindings are read with their values: a session made by
+    // this request inherits those of the captures it is sent with.
+    let (session_values, session_sources, session_bound) =
         state
             .sessions
-            .resolve_with_sources(&agent.id, &used.sessions, &origin, Utc::now())?;
+            .resolve_full(&agent.id, &used.sessions, &origin, Utc::now())?;
     // What the sessions' sources need approval for: the items the sessions
     // were captured from, as they stand now (docs/sessions.md).
     let inherited = inherit_sessions(state, agent, &target, &session_sources).await?;
@@ -656,11 +658,11 @@ async fn run_forward(
         // The sessions first: one that expired, was deleted or was replaced
         // (a new value, or a new source) while the request waited is not what
         // was approved to be sent.
-        let (now, sources_now) =
+        let (now, sources_now, bound_now) =
             state
                 .sessions
-                .resolve_with_sources(&agent.id, &used.sessions, &origin, Utc::now())?;
-        if now != session_values || sources_now != session_sources {
+                .resolve_full(&agent.id, &used.sessions, &origin, Utc::now())?;
+        if now != session_values || sources_now != session_sources || bound_now != session_bound {
             return Err(FerroError::InvalidRequest(
                 "a session changed while the request waited for approval: send it again"
                     .to_string(),
@@ -775,11 +777,9 @@ async fn run_forward(
             .map(|(item, item_id)| (item.clone(), item_id.clone()))
             .collect();
         all.extend(
-            state
-                .sessions
-                .bound_of(&agent.id, &used.sessions)
-                .into_iter()
-                .map(|b| (b.item, b.item_id)),
+            session_bound
+                .iter()
+                .map(|b| (b.item.clone(), b.item_id.clone())),
         );
         all.into_iter()
             .map(|(item, item_id)| sessions::BoundItem { item, item_id })

@@ -792,6 +792,7 @@ impl SessionStore {
 
     /// [`resolve`](Self::resolve), also giving the source items of every
     /// session, in the order of the names.
+    #[cfg(test)]
     pub fn resolve_with_sources(
         &self,
         key_id: &str,
@@ -799,9 +800,26 @@ impl SessionStore {
         origin: &Origin,
         now: DateTime<Utc>,
     ) -> FerroResult<(SessionValues, Vec<SessionSource>)> {
+        self.resolve_full(key_id, names, origin, now)
+            .map(|(values, sources, _)| (values, sources))
+    }
+
+    /// [`resolve_with_sources`](Self::resolve_with_sources), also giving the
+    /// credentials every session was captured with ([`BoundItem`]), read
+    /// under the same lock as the values: a session made through these ones
+    /// inherits the bindings of the very captures whose values it was sent
+    /// with, not of a later capture that replaced one meanwhile.
+    pub fn resolve_full(
+        &self,
+        key_id: &str,
+        names: &BTreeSet<String>,
+        origin: &Origin,
+        now: DateTime<Utc>,
+    ) -> FerroResult<(SessionValues, Vec<SessionSource>, Vec<BoundItem>)> {
         let map = self.lock();
         let mut out = SessionValues::new();
         let mut sources = Vec::new();
+        let mut bound = Vec::new();
         for name in names {
             let entry = map
                 .get(&(key_id.to_string(), name.clone()))
@@ -819,21 +837,9 @@ impl SessionStore {
                 source: source.clone(),
                 revision: entry.revision,
             }));
+            bound.extend(entry.bound.iter().cloned());
         }
-        Ok((out, sources))
-    }
-
-    /// The credentials every one of `names` was captured with (approval or
-    /// not), for a new session that a request makes through them: it inherits
-    /// their bindings, so it ends when any of them changes. A name that is
-    /// absent is skipped (the request has been judged already).
-    pub fn bound_of(&self, key_id: &str, names: &BTreeSet<String>) -> Vec<BoundItem> {
-        let map = self.lock();
-        names
-            .iter()
-            .filter_map(|name| map.get(&(key_id.to_string(), name.clone())))
-            .flat_map(|entry| entry.bound.iter().cloned())
-            .collect()
+        Ok((out, sources, bound))
     }
 
     /// Every session that has source items: key id, name, origin, the
