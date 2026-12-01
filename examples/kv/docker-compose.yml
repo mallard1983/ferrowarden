@@ -88,7 +88,9 @@ services:
       # in .env (for example agents/managed/), and then the token needs the
       # write section of policies/ferrowarden-managed.hcl: docs/deploy-kv.md,
       # "Turning on create and rotate". Empty is the safe default: read-only,
-      # and a token that can write refuses the start.
+      # and a token that can write under the prefix refuses the start. (A write
+      # grant on the managed folder alone is not asked about while this is
+      # empty: give the role the read policy, not the managed one.)
       FERROWARDEN_VAULT__KV__MANAGED_PREFIX: "${KV_MANAGED_PREFIX:-}"
       # ── The API ─────────────────────────────────────────────────────────────
       FERROWARDEN_BIND_ADDR: "0.0.0.0:3000"
