@@ -111,7 +111,7 @@ A session carries the approval of the request that produced it. A login that use
 - A request that uses `{{session:NAME}}` needs approval for those items, for this key and the session's origin. A live **grant** allows it; otherwise the request is held like any other (`approval_pending`, then retry), and the prompt says "session `NAME`, from `ITEM`". A one-shot approval (a cap of `0`, or a card) covers one request, not the sessions that come later.
 - A request that uses only sessions, with no vault placeholder, is held the same way.
 - Approval can only get stricter: the stored reasons are united with what the item and the key's policy say now, and the stored cap and the item's current one, the smaller wins.
-- A session is dropped when its source item is gone, replaced, unbound from the session's host, hidden from the key or asks for the master password: at the vault sync, or at the use that finds it. The next use is the ordinary `422 unknown_session`.
+- A session is dropped when any credential it was captured with (not only one that needed approval) is gone, replaced, unbound from the session's host, hidden from the key or asks for the master password: at the vault sync, or, for an item that needed approval, at the use that finds it. The next use is the ordinary `422 unknown_session`.
 - The `session_use` event records the source item names (`source_items`), and so does each `session_capture` that stored a session from an approval-required request. Never a value.
 
 See [approvals.md](approvals.md#write-credentials-sessions-and-the-cap-on-a-grant) for the cap and for how the approver chooses the length.
@@ -193,7 +193,7 @@ Scrubbing is exact-value matching, plus a structural pass for JSON bodies that e
 | The key was revoked | `key_revoke` |
 | The key's policy was changed with `PATCH /v1/admin/keys/{id}` (or in the admin UI) | `key_policy_change` |
 | The vault locked, for any reason | `vault_lock` |
-| The item the session came from is gone, replaced, unbound from the session's host or hidden from the key (found at a vault sync, or when the session is used) | `source_changed` |
+| **Any** credential the session was captured with (the login used it, approval or not) is gone from the vault, replaced by another item of the same name, no longer bound to the session's host (its URIs changed), hidden from the key by its policy, or set to ask for the master password again. Found at the next vault sync, or, for an item that needed approval, when the session is used | `source_changed` |
 | The lifetime ran out | `session_expire` event, from the sweep |
 | Ferrowarden restarted | nothing: sessions are kept in memory only and never written to disk |
 

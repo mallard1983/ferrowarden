@@ -60,6 +60,75 @@ impl ProxyRequest {
     }
 }
 
+/// Header names that carry a Ferrowarden credential. They belong on the outer
+/// request, never on the one forwarded to a target.
+const FERROWARDEN_AUTH_HEADERS: [&str; 2] = ["x-agent-key", "x-admin-key"];
+
+impl ProxyRequest {
+    /// Refuse a request whose headers are, or carry, a Ferrowarden credential
+    /// (docs/security.md, property 9): a header named `X-Agent-Key` or
+    /// `X-Admin-Key` (any case), or a value that contains one of `secrets`
+    /// (the calling key's token, the admin key), as it is or in one of the
+    /// encodings the response scrubber knows, or inside `Authorization: Basic`.
+    ///
+    /// Values are compared in constant time over every window of the value, so
+    /// the time says nothing about how much of a secret a guess matched. Only
+    /// the header's name goes into the error, never a value.
+    pub fn check_no_ferrowarden_credentials(&self, secrets: &[&str]) -> FerroResult<()> {
+        let variants: Vec<Zeroizing<String>> = secrets
+            .iter()
+            .flat_map(|s| crate::proxy::scrub::variants(s))
+            .collect();
+        for (name, value) in &self.headers {
+            let refuse = || {
+                FerroError::ForbiddenHeader(format!(
+                    "header {:?} is, or carries, a Ferrowarden credential; it belongs on the request to Ferrowarden, not on the forwarded one",
+                    name.chars().take(64).collect::<String>()
+                ))
+            };
+            let lower = name.to_ascii_lowercase();
+            let mut hit = FERROWARDEN_AUTH_HEADERS.contains(&lower.as_str());
+            hit |= variants.iter().fold(false, |acc, v| {
+                acc | contains_ct(value.as_bytes(), v.as_bytes())
+            });
+            if let Some(basic) = value
+                .trim_start()
+                .get(..6)
+                .filter(|p| p.eq_ignore_ascii_case("basic "))
+                .map(|_| value.trim_start()[6..].trim())
+            {
+                if let Ok(decoded) = STANDARD.decode(basic) {
+                    let decoded = Zeroizing::new(decoded);
+                    hit |= variants
+                        .iter()
+                        .fold(false, |acc, v| acc | contains_ct(&decoded, v.as_bytes()));
+                }
+            }
+            if hit {
+                return Err(refuse());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `needle` occurs in `haystack`, without stopping at the first match
+/// or at a mismatch inside a window.
+fn contains_ct(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let mut found = 0u8;
+    for window in haystack.windows(needle.len()) {
+        let diff = window
+            .iter()
+            .zip(needle)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        found |= (diff == 0) as u8;
+    }
+    found != 0
+}
+
 /// The response returned to the agent after scrubbing.
 #[derive(Debug, Serialize)]
 pub struct ProxyResponse {
@@ -146,18 +215,27 @@ pub async fn send_request(
             .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
             .map(|(_, v)| v.as_str()),
     );
-    for (key, value) in &substituted_headers {
+    for (key, value) in substituted_headers {
         let lower = key.to_ascii_lowercase();
         // Drop ferrowarden-internal headers (x-fw-*) — forward everything else
         // including Authorization which now contains the real credential value
         if lower.starts_with("x-fw-") || is_hop_by_hop(&lower) || nominated.contains(&lower) {
             continue;
         }
-        req = req.header(key.as_str(), value.as_str());
+        // The value itself goes to the HTTP library, not a copy of it: the
+        // library wipes it when it lets go (the bytes it writes to the socket
+        // are its own, see `crate::secret_buf`).
+        let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+            .map_err(|_| FerroError::ForwardFailed(INVALID_HEADERS.to_string()))?;
+        let value = crate::secret_buf::header_value(value)
+            .map_err(|_| FerroError::ForwardFailed(INVALID_HEADERS.to_string()))?;
+        req = req.header(name, value);
     }
 
-    if let Some(ref body) = substituted_body {
-        req = req.body(body.as_str().to_string());
+    if let Some(body) = substituted_body {
+        let mut body = body;
+        let bytes = Zeroizing::new(std::mem::take(&mut *body).into_bytes());
+        req = req.body(crate::secret_buf::body(bytes));
     }
 
     let mut resp = req.send().await.map_err(|e| map_send_error(&e))?;
@@ -303,6 +381,8 @@ fn connection_nominated<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String
 /// Map a reqwest error to a FerroError without ever including the URL: the
 /// URL has credentials substituted into it, and reqwest's Display output
 /// includes it ("error sending request for url (...)").
+const INVALID_HEADERS: &str = "invalid request (check header names and values)";
+
 fn map_send_error(e: &reqwest::Error) -> FerroError {
     let mut source: Option<&(dyn StdError + 'static)> = e.source();
     while let Some(err) = source {

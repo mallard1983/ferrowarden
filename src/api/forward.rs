@@ -81,10 +81,12 @@ pub async fn forward(
     // Parse every placeholder (URL, header values, body) and every `capture`
     // entry before anything else. A malformed one is rejected here rather than
     // forwarded literally, and nothing has been sent.
-    let (checked, captures, used) = match check_request(&state, &req, payload.capture.as_deref()) {
-        Ok((captures, used)) => (Ok(()), captures, used),
-        Err(e) => (Err(e), Vec::new(), Collected::default()),
-    };
+    let agent_token = headers.get("x-agent-key").and_then(|v| v.to_str().ok());
+    let (checked, captures, used) =
+        match check_request(&state, &req, payload.capture.as_deref(), agent_token) {
+            Ok((captures, used)) => (Ok(()), captures, used),
+            Err(e) => (Err(e), Vec::new(), Collected::default()),
+        };
     // Audit labels: the canonical placeholder text, e.g. `grafana_token` or
     // `'Proxmox (prod)':username` — never values. Sessions are listed apart.
     let placeholder_names: Vec<String> = used.vault.iter().map(Placeholder::label).collect();
@@ -252,12 +254,34 @@ fn check_request(
     state: &AppState,
     req: &ProxyRequest,
     capture: Option<&[CaptureSpec]>,
+    agent_token: Option<&str>,
 ) -> FerroResult<(Vec<Capture>, Collected)> {
     req.validate()?;
+    // No header of the forwarded request may be, or carry, a Ferrowarden
+    // credential: the calling key's token or the admin key.
+    let mut own = vec![state.config.admin_key.as_str()];
+    own.extend(agent_token);
+    req.check_no_ferrowarden_credentials(&own)?;
     let captures = sessions::parse_captures(capture, &state.config.sessions)?;
     let used = collect_placeholders(req)?;
     sessions::check_enabled(&state.config.sessions, &used.sessions)?;
     Ok((captures, used))
+}
+
+/// About how long the JSON text of `value` is: the length of its strings and
+/// object names, plus a little for each. Only a size guess for a buffer.
+fn json_size_hint(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => items.iter().map(|v| json_size_hint(v) + 1).sum::<usize>() + 2,
+        Value::Object(map) => {
+            map.iter()
+                .map(|(k, v)| k.len() + 4 + json_size_hint(v))
+                .sum::<usize>()
+                + 2
+        }
+        _ => 24,
+    }
 }
 
 /// Every distinct placeholder in the request's URL, header values and body.
@@ -322,7 +346,7 @@ pub(crate) async fn check_only(
     policy: &KeyPolicy,
     req: &ProxyRequest,
 ) -> FerroResult<Vec<ApprovalNeed>> {
-    let (_, used) = check_request(state, req, None)?;
+    let (_, used) = check_request(state, req, None, None)?;
     policy.check_request(&req.normalized_method(), &used.vault)?;
     let (_, plan) = prepare(state, req, &used.vault, true).await?;
     let required = approvals::required_items(policy, &plan.approval_fields());
@@ -522,10 +546,12 @@ async fn run_forward(
     // before any connection is made.
     let origin = Origin::of(&target)
         .ok_or_else(|| FerroError::InvalidTargetUrl("URL has no host or port".to_string()))?;
-    let (session_values, session_sources) =
+    // The sessions' bindings are read with their values: a session made by
+    // this request inherits those of the captures it is sent with.
+    let (session_values, session_sources, session_bound) =
         state
             .sessions
-            .resolve_with_sources(&agent.id, &used.sessions, &origin, Utc::now())?;
+            .resolve_full(&agent.id, &used.sessions, &origin, Utc::now())?;
     // What the sessions' sources need approval for: the items the sessions
     // were captured from, as they stand now (docs/sessions.md).
     let inherited = inherit_sessions(state, agent, &target, &session_sources).await?;
@@ -632,11 +658,11 @@ async fn run_forward(
         // The sessions first: one that expired, was deleted or was replaced
         // (a new value, or a new source) while the request waited is not what
         // was approved to be sent.
-        let (now, sources_now) =
+        let (now, sources_now, bound_now) =
             state
                 .sessions
-                .resolve_with_sources(&agent.id, &used.sessions, &origin, Utc::now())?;
-        if now != session_values || sources_now != session_sources {
+                .resolve_full(&agent.id, &used.sessions, &origin, Utc::now())?;
+        if now != session_values || sources_now != session_sources || bound_now != session_bound {
             return Err(FerroError::InvalidRequest(
                 "a session changed while the request waited for approval: send it again"
                     .to_string(),
@@ -689,10 +715,15 @@ async fn run_forward(
         Some(Value::String(s)) => Some(substitute_str(s, &values, &session_values)),
         Some(other) => {
             let mut v = substitute_json(other, &values, &session_values)?;
-            let text = Zeroizing::new(
-                serde_json::to_string(&v).map_err(|e| FerroError::Internal(e.to_string()))?,
-            );
+            // Written into a buffer that is wiped on drop and sized up front
+            // (the serialized text is about as long as the strings in it).
+            let written = crate::secret_buf::json_bytes(&v, 2 * json_size_hint(&v) + 64);
             zeroize_json(&mut v);
+            let mut written = written.map_err(|e| FerroError::Internal(e.to_string()))?;
+            let text = Zeroizing::new(
+                String::from_utf8(std::mem::take(&mut *written))
+                    .map_err(|_| FerroError::Internal("JSON body is not text".to_string()))?,
+            );
             if !subst_headers
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case("content-type"))
@@ -733,12 +764,34 @@ async fn run_forward(
         approvals::session_sources(&required, &approval_limits, &parts_ids, &inherited, global)
     };
     gate.capture_items = sessions::sources::source_names(&new_sources);
+    // Every credential the request used, approval or not, so that the session
+    // ends when any of them changes (sessions.md, "When a session ends").
+    let bound: Vec<sessions::BoundItem> = if card_forward || captures.is_empty() {
+        Vec::new()
+    } else {
+        // This request's own credentials, and those of the sessions it used:
+        // a session made through `{{session:X}}` ends with X's credentials
+        // too. Each once.
+        let mut all: BTreeSet<(String, String)> = parts_ids
+            .iter()
+            .map(|(item, item_id)| (item.clone(), item_id.clone()))
+            .collect();
+        all.extend(
+            session_bound
+                .iter()
+                .map(|b| (b.item.clone(), b.item_id.clone())),
+        );
+        all.into_iter()
+            .map(|(item, item_id)| sessions::BoundItem { item, item_id })
+            .collect()
+    };
     let owner = Owner {
         key_id: &agent.id,
         key_name: &agent.name,
         origin: &origin,
         generation,
         sources: &new_sources,
+        bound: &bound,
     };
     let now = Utc::now();
     let mut results = Vec::with_capacity(captures.len());

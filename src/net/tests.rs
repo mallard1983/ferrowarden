@@ -280,10 +280,10 @@ async fn an_ip_literal_that_a_notifier_name_resolves_to_is_refused() {
 }
 
 #[test]
-fn an_address_shared_with_a_notifier_is_the_operators_call_by_name_only() {
-    // notify-sink and mock-api share 10.0.0.5:7777 (compose aliases). The
-    // operator listed mock-api, so that name still works; any other way
-    // to the same address and port is refused.
+fn an_address_shared_with_a_notifier_is_refused_by_whatever_name() {
+    // notify-sink and mock-api share 10.0.0.5:7777. The operator listed
+    // mock-api, but that entry cannot open a notifier: every way to the
+    // notifier's address and port is refused, on its port only.
     let mut c = notify_cfg("mock-api", true, ["", "", "http://notify-sink:7777/n"]);
     c.allow_private_targets = false;
     let p = TargetPolicy::from_config(&c);
@@ -292,7 +292,8 @@ fn an_address_shared_with_a_notifier_is_the_operators_call_by_name_only() {
         vault: Vec::new(),
         notifiers: vec![(shared, 7777)],
     };
-    assert!(p.check_ip("mock-api", shared, 7777, &denied).is_ok());
+    let m = p.check_ip("mock-api", shared, 7777, &denied).unwrap_err();
+    assert!(m.contains("notification endpoint"), "{m}");
     assert!(p.check_ip("mock-api", shared, 7778, &denied).is_ok());
     let m = p
         .check_ip("notify-sink", shared, 7777, &denied)
@@ -438,4 +439,91 @@ async fn the_kv_store_is_never_a_target_and_vaultwardens_default_name_is_not_in_
     let p = TargetPolicy::from_config(&c);
     assert_eq!(p.vault_host.as_deref(), Some("openbao.internal"));
     assert_eq!(p.vault_port, Some(8200));
+}
+
+#[test]
+fn documentation_and_benchmarking_ranges_are_not_public() {
+    for ip in [
+        // TEST-NET-1, -2 and -3, benchmarking, 6to4 relay anycast.
+        "192.0.2.1",
+        "198.51.100.200",
+        "203.0.113.9",
+        "198.18.0.1",
+        "198.19.255.255",
+        "192.88.99.1",
+        // Documentation, benchmarking, Teredo, discard-only, 6to4, NAT64.
+        "2001:db8::1",
+        "2001:db8:ffff::1",
+        "3fff::1",
+        "3fff:fff::1",
+        "2001:2::1",
+        "2001::1",
+        "100::1",
+        "2002:c000:204::1",
+        "64:ff9b::c000:201",
+        // An IPv4-mapped address is judged as the IPv4 address.
+        "::ffff:192.0.2.1",
+    ] {
+        assert_eq!(
+            classify(ip.parse().unwrap()),
+            AddrClass::Internal,
+            "{ip} must need an allowed_targets entry"
+        );
+    }
+    // The neighbours of those ranges are public.
+    for ip in [
+        "192.0.3.1",
+        "198.51.101.1",
+        "203.0.114.1",
+        "198.20.0.1",
+        "192.88.98.1",
+        "2001:4860:4860::8888",
+        "2001:db9::1",
+        "2001:1::1",
+        "2001:3::1",
+        "3ffe::1",
+        "4000::1",
+    ] {
+        assert_eq!(classify(ip.parse().unwrap()), AddrClass::Public, "{ip}");
+    }
+}
+
+#[tokio::test]
+async fn a_documentation_address_is_refused_unless_it_is_allowed() {
+    let p = TargetPolicy::from_config(&cfg("", false));
+    for url in ["http://192.0.2.7/", "http://[2001:db8::7]/"] {
+        blocked_with(p.check_url(&Url::parse(url).unwrap()).await);
+    }
+    let p = TargetPolicy::from_config(&cfg("192.0.2.0/24", false));
+    assert!(p
+        .check_url(&Url::parse("http://192.0.2.7/").unwrap())
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn a_name_that_is_allowed_cannot_reach_a_notifier_through_its_address() {
+    // `localhost` is allowed by name and resolves to loopback, where the
+    // notifier is (on 9999): the name is refused on that port, and still
+    // fine on another.
+    let p = Arc::new(TargetPolicy::from_config(&notify_cfg(
+        "localhost,notifier.invalid",
+        false,
+        ["", "", "http://127.0.0.1:9999/n"],
+    )));
+    // The name may resolve to other addresses too (::1): those are not the
+    // notifier. What it must never be left with is the notifier's own.
+    let notifier: IpAddr = "127.0.0.1".parse().unwrap();
+    let on_notifier_port = p.resolver(9999);
+    match on_notifier_port.resolve("localhost".parse().unwrap()).await {
+        Ok(addrs) => assert!(addrs.into_iter().all(|a| a.ip() != notifier)),
+        Err(e) => assert!(e.to_string().contains("notification endpoint"), "{e}"),
+    }
+    let elsewhere = p.resolver(9998);
+    let addrs: Vec<_> = elsewhere
+        .resolve("localhost".parse().unwrap())
+        .await
+        .unwrap()
+        .collect();
+    assert!(addrs.iter().any(|a| a.ip() == notifier), "{addrs:?}");
 }

@@ -20,8 +20,11 @@ mod policy;
 mod proxy;
 mod reminders;
 mod rotate;
+mod secret_buf;
 mod sessions;
 mod state;
+#[cfg(test)]
+mod test_tls;
 #[cfg(test)]
 mod test_values;
 mod ui;
@@ -630,6 +633,10 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!("The rotation check did not stop within the shutdown grace period");
         }
     }
+
+    // The backend lets go of what it holds on a server (the KV backend revokes
+    // its token), now that nothing is using it any more.
+    state.vault.shutdown().await;
 
     // Graceful stop: tell the stream, then flush the sinks before exiting.
     events.emit(

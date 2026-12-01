@@ -1359,7 +1359,7 @@ async fn startup_event_reports_the_metrics_settings() {
     let mut config = state.config.clone();
     config.metrics = MetricsConfig {
         bind: "127.0.0.1:9095".into(),
-        token: MetricsToken(Some("0123456789abcdef0123".to_string().into())),
+        token: MetricsToken::from_token("0123456789abcdef0123"),
         ..Default::default()
     };
     let d = details(&config);
@@ -1371,7 +1371,7 @@ async fn startup_event_reports_the_metrics_settings() {
     assert!(!all.contains("0123456789abcdef0123"));
 
     config.tls_enabled = true;
-    config.metrics.token = MetricsToken(None);
+    config.metrics.token = MetricsToken::default();
     config.metrics.allow_unauthenticated = true;
     config.metrics.credential_labels = true;
     let d = details(&config);

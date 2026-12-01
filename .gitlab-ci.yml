@@ -74,6 +74,7 @@ integration-tests:
     FERROWARDEN_HIDDEN_UI_URL: "http://docker:3005"
     FERROWARDEN_HIDDEN_METRICS_URL: "http://docker:9097"
     MOCK_API_URL: "http://docker:7777"
+    NOTIFY_SINK_URL: "http://docker:7778"
     # scripts/check-no-secrets.sh, if you add it to this pipeline
     FERROWARDEN_GATE_METRICS_HOST: "docker"
     FERROWARDEN_GATE_MOCK_URL: "http://docker:7777"

@@ -2066,3 +2066,81 @@ async fn no_token_value_or_credential_is_in_any_error_event_or_log_line() {
     }
     assert!(!log_text.is_empty(), "the capture works");
 }
+
+#[tokio::test]
+async fn shutting_down_revokes_the_approle_token_and_locks() {
+    let r = rig().await.synced_with_one_item().await;
+    let token = r.vault.current_token().expect("signed in");
+    r.vault.shutdown().await;
+    // The server was told to end exactly that token, and it no longer works.
+    assert!(r.mock.with(|s| s.revoked == vec![token.clone()]));
+    assert!(r.mock.with(|s| !s.tokens[&token].valid));
+    assert_eq!(r.status().await, "locked");
+    assert_eq!(r.vault.lock_cause(), "shutdown");
+    assert!(r.vault.current_token().is_none());
+    // A second call has nothing left to revoke.
+    r.vault.shutdown().await;
+    assert_eq!(r.mock.with(|s| s.revoked.len()), 1);
+}
+
+#[tokio::test]
+async fn shutting_down_leaves_an_operators_own_token_alone() {
+    let (r, token) = token_rig(600, true).await;
+    let r = r.synced().await;
+    r.vault.shutdown().await;
+    assert!(r.mock.with(|s| s.revoked.is_empty()));
+    assert!(r.mock.with(|s| s.tokens[&token].valid));
+    assert_eq!(r.status().await, "locked");
+}
+
+#[tokio::test]
+async fn a_revocation_that_fails_or_cannot_reach_the_server_does_not_stop_the_shutdown() {
+    let r = rig().await.synced_with_one_item().await;
+    r.mock.with(|s| s.revoke_fails = true);
+    r.vault.shutdown().await;
+    assert_eq!(r.status().await, "locked");
+
+    let r = rig().await.synced_with_one_item().await;
+    r.mock.with(|s| s.down = true);
+    r.vault.shutdown().await;
+    assert_eq!(r.status().await, "locked");
+    assert!(r.mock.with(|s| s.revoked.is_empty()));
+}
+
+#[tokio::test]
+async fn a_busy_backend_does_not_hold_up_the_stop_beyond_the_deadline() {
+    // A sync or a reminder check holds the gate: the stop waits for it only
+    // within its one budget, and then leaves the token to run out.
+    let r = rig().await.synced_with_one_item().await;
+    let held = r.vault.inner.gate.lock().await;
+    let started = std::time::Instant::now();
+    r.vault
+        .inner
+        .revoke_within(Duration::from_millis(150))
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    drop(held);
+    assert!(r.mock.with(|s| s.revoked.is_empty()));
+    assert_eq!(r.status().await, "unlocked");
+}
+
+#[tokio::test]
+async fn a_sign_in_in_flight_is_waited_for_within_the_same_deadline() {
+    // `relogin` holds the login gate while it signs in. The stop takes the
+    // gates in the order a sync does, so it neither deadlocks with it nor waits
+    // past its budget; once the sign-in is done the stop revokes that token.
+    let r = rig().await.synced_with_one_item().await;
+    let login = r.vault.inner.login_gate.lock().await;
+    let started = std::time::Instant::now();
+    r.vault
+        .inner
+        .revoke_within(Duration::from_millis(150))
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(r.mock.with(|s| s.revoked.is_empty()));
+    drop(login);
+    // With the sign-in finished, the next stop revokes the token in place.
+    let token = r.vault.current_token().expect("signed in");
+    r.vault.shutdown().await;
+    assert!(r.mock.with(|s| s.revoked == vec![token.clone()]));
+}

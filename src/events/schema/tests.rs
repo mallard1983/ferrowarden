@@ -335,6 +335,7 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::InvalidRequest, "invalid_request"),
         (Reason::TargetBlocked, "target_blocked"),
         (Reason::InvalidTargetUrl, "invalid_target_url"),
+        (Reason::ForbiddenHeader, "forbidden_header"),
         (
             Reason::CredentialHostNotAllowed,
             "credential_host_not_allowed",

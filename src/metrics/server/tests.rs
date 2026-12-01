@@ -6,7 +6,6 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use std::time::Duration;
 use tower::ServiceExt;
-use zeroize::Zeroizing;
 
 const TOKEN: &str = "s3cr3t-metrics-token-0123456789abcdef";
 
@@ -42,7 +41,7 @@ fn config(token: Option<&str>) -> Config {
         vault: crate::config::VaultConfig::default(),
         metrics: MetricsConfig {
             bind: "127.0.0.1:9095".into(),
-            token: MetricsToken(token.map(|t| Zeroizing::new(t.to_string()))),
+            token: token.map(MetricsToken::from_token).unwrap_or_default(),
             ..Default::default()
         },
         sessions: Default::default(),

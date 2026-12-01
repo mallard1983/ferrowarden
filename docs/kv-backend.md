@@ -112,6 +112,9 @@ path "auth/token/lookup-self" {
 path "auth/token/renew-self" {
   capabilities = ["update"]
 }
+path "auth/token/revoke-self" {
+  capabilities = ["update"]
+}
 ```
 
 The same policy, with a role that signs in with AppRole (OpenBao's `bao` has the same commands as Vault's `vault`). The policy files are in [`examples/kv/policies/`](../examples/kv/policies/) (a test keeps them identical to the blocks on this page), and [deploy-kv.md](deploy-kv.md) has the whole setup:
@@ -302,6 +305,7 @@ There is no master password. The backend is **unlocked while Ferrowarden holds a
 
 - the credential map, captured sessions and approval grants are cleared, as for any lock;
 - `lock()` revokes nothing at the server and drops the token from memory;
+- a **graceful stop** (`docker stop`, `docker compose up -d` recreating the container, a restart: SIGTERM or Ctrl-C) revokes the token Ferrowarden got by AppRole login (`auth/token/revoke-self`, a few seconds at most), after the listeners have stopped, and logs the outcome (`Stopping: the KV token was revoked`, or why it could not be) without the token. It needs `update` on `auth/token/revoke-self`, which the policies on this page include; a role made with an older copy of the policy still works, and logs `could not be revoked ... Forbidden` at each stop until the path is added. A token that is not revoked (the server was down, or Ferrowarden was killed) simply runs out at the end of its lease. A static `auth = "token"` token is the operator's own: it is never revoked, and is read again at the next start;
 - the existing re-unlock path means **"log in again"**: with AppRole, the next request or the next refresh signs in with the files; with a token, it reads the token file again (so a token replaced on disk recovers it, and the same token that was revoked does not);
 - `POST /v1/unlock` does not exist for this backend (`unlock_mode` is `file`), and a password is refused if one is offered to the backend: KV does not unlock with a password.
 
@@ -345,10 +349,10 @@ The admin UI signs in **through the store**: a userpass account of OpenBao or Ha
 - The token, the role ID and the secret ID stay in memory only, are wiped when dropped and are never logged, evented, put in an error or shown in the UI or the API. The process is hardened as for the native backend (no core dumps on Linux).
 - **TLS is required.** `https://` only, the CA from a file, and when `ca_file` is set it is the **only** trust anchor for the store. No proxy is used for the store, **redirects are not followed** (a standby node's `307` would send the token to a host you did not name; point `address` at the active node or at a load balancer that forwards requests), and every body has a size limit and every request a timeout.
 - **Fail closed:** a secret without `ferrowarden_uris` is never offered; an unexpected response shape is an error, not a guess; a token that can do more than it needs refuses the start.
-- **Writes are confined and checked:** Ferrowarden writes only under `managed_prefix` (a rotation of a secret outside it is refused before anything is read), only with check-and-set, and a create never writes over a path that exists. The new password is generated in Ferrowarden, built into the request body in a wiped buffer, and appears in no log line, event, metric or error; the HTTP stack keeps its own copy of the bytes it sends, as for the AppRole login. The pending value and the old password are in the secret's version history, so a token or a person that can read the secret can read them: the policy of the managed folder is the protection.
+- **Writes are confined and checked:** Ferrowarden writes only under `managed_prefix` (a rotation of a secret outside it is refused before anything is read), only with check-and-set, and a create never writes over a path that exists. The new password is generated in Ferrowarden, built into the request body in a wiped buffer, and appears in no log line, event, metric or error; the HTTP stack is handed that buffer and writes the bytes to its socket from its own copy, as for the AppRole login. The pending value and the old password are in the secret's version history, so a token or a person that can read the secret can read them: the policy of the managed folder is the protection.
 - **Agents never reach the store:** `vault.kv.address` is on the outbound deny list as Vaultwarden's address is, whatever `allow_private_targets` says.
 - Values are read per request and not cached, so revoking a secret takes effect on the next request.
-- **Limits:** the HTTP stack keeps its own copy of the request bytes of a login (the secret ID), and a value with JSON escapes may be copied once into the parser's buffer, neither of which can be wiped from here. A value is returned to the caller in a wiped string and substituted into the request, which the HTTP stack copies as for any backend. Only text values are offered. A secret is limited by what the server limits (512 KiB per value by default). A sealed or standby server is "unavailable": the cache is kept and the next refresh tries again.
+- **Limits:** the body of a login (the secret ID) is written straight into a wiped buffer and the HTTP stack is handed that buffer, but the bytes it writes to its socket are its own copy, and a value with JSON escapes may be copied once into the parser's buffer, neither of which can be wiped from here. A value is returned to the caller in a wiped string and substituted into the request, which the HTTP stack copies as for any backend. Only text values are offered. A secret is limited by what the server limits (512 KiB per value by default). A sealed or standby server is "unavailable": the cache is kept and the next refresh tries again.
 
 ## How it is tested
 

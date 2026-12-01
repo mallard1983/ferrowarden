@@ -88,6 +88,12 @@ pub trait Vault: Send + Sync {
     /// Drop everything the backend holds that could decrypt the vault.
     async fn lock(&self);
 
+    /// The process is stopping (a signal, after the listeners stopped): let go
+    /// of what the backend holds on a server, which it cannot do once the
+    /// process is gone. The KV backend revokes its own token. Never fails and
+    /// never waits long. Nothing by default.
+    async fn shutdown(&self) {}
+
     /// Bring the backend's copy of the vault up to date with the server.
     /// `Err(VaultLocked)` when the vault is (now) locked.
     async fn sync(&self) -> FerroResult<()>;
@@ -247,6 +253,10 @@ impl Vault for ActiveVault {
 
     async fn lock(&self) {
         delegate!(self, v => Vault::lock(v).await)
+    }
+
+    async fn shutdown(&self) {
+        delegate!(self, v => Vault::shutdown(v).await)
     }
 
     async fn sync(&self) -> FerroResult<()> {

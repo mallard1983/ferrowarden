@@ -61,9 +61,11 @@ where
                 "request body could not be read (too large or interrupted)".to_string(),
             )
         })?;
-        parse_request(&bytes)
-            .map(StrictJson)
-            .map_err(FerroError::InvalidJson)
+        let parsed = parse_request(&bytes);
+        // A body may carry a secret (the master password, a login hash):
+        // wipe the buffer once it is parsed, when nothing else holds it.
+        crate::secret_buf::wipe(bytes);
+        parsed.map(StrictJson).map_err(FerroError::InvalidJson)
     }
 }
 
@@ -94,7 +96,9 @@ where
                 "Content-Type must be application/json".to_string(),
             ));
         }
-        parse_request(&bytes)
+        let parsed = parse_request(&bytes);
+        crate::secret_buf::wipe(bytes);
+        parsed
             .map(OptionalStrictJson)
             .map_err(FerroError::InvalidJson)
     }

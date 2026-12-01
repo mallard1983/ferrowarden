@@ -49,7 +49,7 @@ use crate::proxy::UpstreamResponse;
 use crate::state::AppState;
 
 pub mod sources;
-pub use sources::{revision_of, ApprovalSource, Inherited, SessionSource};
+pub use sources::{revision_of, ApprovalSource, BoundItem, Inherited, SessionSource};
 
 /// Most `capture` entries in one request.
 pub const MAX_CAPTURES: usize = 8;
@@ -509,6 +509,10 @@ pub struct Owner<'a> {
     /// The items of the request that needed approval, which the session
     /// inherits ([`sources`]). Empty when the request needed none.
     pub sources: &'a [ApprovalSource],
+    /// Every credential of the request (approval or not): the session lives
+    /// only while each is still there, bound to the origin and visible to the
+    /// key ([`sources::prune`]).
+    pub bound: &'a [BoundItem],
 }
 
 /// Read one value from the target's raw answer and, when it is usable, store
@@ -648,6 +652,8 @@ struct Entry {
     expires: DateTime<Utc>,
     /// The approval-required items of the request that produced it.
     sources: Vec<ApprovalSource>,
+    /// Every credential of the request that produced it.
+    bound: Vec<BoundItem>,
     /// Which capture stored it: every insert takes a new one, so a replacement
     /// is told from the session it replaced even when both have the same
     /// sources.
@@ -669,6 +675,8 @@ pub struct SourceSnapshot {
     pub name: String,
     pub origin: Origin,
     pub sources: Vec<ApprovalSource>,
+    /// Every credential of the request that captured it.
+    pub bound: Vec<BoundItem>,
     /// The capture it was read from.
     pub revision: u64,
 }
@@ -759,6 +767,7 @@ impl SessionStore {
                 origin: owner.origin.clone(),
                 expires,
                 sources: owner.sources.to_vec(),
+                bound: owner.bound.to_vec(),
                 revision,
             },
         );
@@ -783,6 +792,7 @@ impl SessionStore {
 
     /// [`resolve`](Self::resolve), also giving the source items of every
     /// session, in the order of the names.
+    #[cfg(test)]
     pub fn resolve_with_sources(
         &self,
         key_id: &str,
@@ -790,9 +800,26 @@ impl SessionStore {
         origin: &Origin,
         now: DateTime<Utc>,
     ) -> FerroResult<(SessionValues, Vec<SessionSource>)> {
+        self.resolve_full(key_id, names, origin, now)
+            .map(|(values, sources, _)| (values, sources))
+    }
+
+    /// [`resolve_with_sources`](Self::resolve_with_sources), also giving the
+    /// credentials every session was captured with ([`BoundItem`]), read
+    /// under the same lock as the values: a session made through these ones
+    /// inherits the bindings of the very captures whose values it was sent
+    /// with, not of a later capture that replaced one meanwhile.
+    pub fn resolve_full(
+        &self,
+        key_id: &str,
+        names: &BTreeSet<String>,
+        origin: &Origin,
+        now: DateTime<Utc>,
+    ) -> FerroResult<(SessionValues, Vec<SessionSource>, Vec<BoundItem>)> {
         let map = self.lock();
         let mut out = SessionValues::new();
         let mut sources = Vec::new();
+        let mut bound = Vec::new();
         for name in names {
             let entry = map
                 .get(&(key_id.to_string(), name.clone()))
@@ -810,8 +837,9 @@ impl SessionStore {
                 source: source.clone(),
                 revision: entry.revision,
             }));
+            bound.extend(entry.bound.iter().cloned());
         }
-        Ok((out, sources))
+        Ok((out, sources, bound))
     }
 
     /// Every session that has source items: key id, name, origin, the
@@ -819,12 +847,13 @@ impl SessionStore {
     pub fn snapshot_sources(&self) -> Vec<SourceSnapshot> {
         self.lock()
             .iter()
-            .filter(|(_, e)| !e.sources.is_empty())
+            .filter(|(_, e)| !e.sources.is_empty() || !e.bound.is_empty())
             .map(|((key, name), e)| SourceSnapshot {
                 key_id: key.clone(),
                 name: name.clone(),
                 origin: e.origin.clone(),
                 sources: e.sources.clone(),
+                bound: e.bound.clone(),
                 revision: e.revision,
             })
             .collect()

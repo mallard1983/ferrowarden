@@ -87,6 +87,8 @@ struct TestEnv {
     admin_key: String,
     agent_key: String,
     mock_url: String,
+    /// The notification sink's own container (the notifier's host).
+    sink_url: String,
     client: Client,
     /// The variable (in .env.test) that names the file of this instance's test
     /// approvers: the one-time codes that approve are made from it.
@@ -124,6 +126,8 @@ impl TestEnv {
             .unwrap_or_else(|_| panic!("{key_var} must be set when FERROWARDEN_INTEGRATION=1"));
         let mock_url =
             env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".to_string());
+        let sink_url =
+            env::var("NOTIFY_SINK_URL").unwrap_or_else(|_| "http://localhost:7778".to_string());
 
         Some(Self {
             backend,
@@ -131,6 +135,7 @@ impl TestEnv {
             admin_key,
             agent_key,
             mock_url,
+            sink_url,
             client: Client::new(),
             approvers_var: match backend {
                 Backend::Native => "FERROWARDEN_TEST_APPROVERS_FILE",
@@ -363,6 +368,74 @@ async fn test_placeholder_text_never_reaches_target() {
          This means Ferrowarden forwarded a placeholder to the target service.\n\
          Raw captured request: {raw}"
     );
+}
+
+/// Security property: no Ferrowarden credential reaches a target.
+///
+/// A forwarded header that is named `X-Agent-Key` or `X-Admin-Key`, or whose
+/// value carries the calling key or the admin key (as it is, encoded, or in
+/// Basic auth), is refused with a 400 `forbidden_header` and nothing is sent.
+/// The mock API, which plays the target, must have seen no request at all.
+#[tokio::test]
+async fn test_ferrowarden_credentials_never_reach_a_target() {
+    let Some(env) = TestEnv::load() else { return };
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    env.reset_mock().await;
+
+    let cases = [
+        json!({ "X-Agent-Key": "anything" }),
+        json!({ "x-admin-key": "anything" }),
+        json!({ "X-Note": env.agent_key.clone() }),
+        json!({ "Authorization": format!("Bearer {}", env.agent_key) }),
+        json!({ "Authorization": format!("Bearer {}", env.admin_key) }),
+        json!({ "X-Note": format!("pre-{}-post", env.admin_key) }),
+        json!({ "Authorization": format!("Basic {}", b64(&format!("u:{}", env.agent_key))) }),
+        json!({ "X-Note": b64(&env.admin_key) }),
+    ];
+    for headers in cases {
+        let resp = env.forward("GET", "/api/data", headers, None).await;
+        assert_eq!(resp.status(), 400);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "forbidden_header", "{body}");
+        let text = body.to_string();
+        assert!(
+            !text.contains(&env.agent_key) && !text.contains(&env.admin_key),
+            "the refusal repeated a key"
+        );
+    }
+    assert!(
+        env.all_captured_requests().await.is_empty(),
+        "a refused request reached the target"
+    );
+
+    // An ordinary request still goes through.
+    let resp = env
+        .forward("GET", "/api/data", json!({ "X-Note": "fine" }), None)
+        .await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(env.all_captured_requests().await.len(), 1);
+}
+
+/// Security property: headers in the reserved `x-fw-` namespace are dropped
+/// before the request is forwarded.
+#[tokio::test]
+async fn test_x_fw_headers_are_not_forwarded() {
+    let Some(env) = TestEnv::load() else { return };
+    env.reset_mock().await;
+    let resp = env
+        .forward(
+            "GET",
+            "/api/data",
+            json!({ "X-FW-Internal": "one", "x-fw-other": "two", "X-Kept": "three" }),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status(), 200);
+    let captured = env.last_captured_request().await;
+    assert_eq!(captured_header(&captured, "x-kept"), Some("three"));
+    assert!(captured_header(&captured, "x-fw-internal").is_none());
+    assert!(captured_header(&captured, "x-fw-other").is_none());
 }
 
 /// Security property: response body is scrubbed before reaching the agent.
@@ -4028,14 +4101,16 @@ async fn test_openapi_endpoint_serves_the_right_view_to_each_key() {
 // ── Push notifications ────────────────────────────────────────────────────────
 //
 // The test stack points Ferrowarden's notifier at `http://notify-sink:7777/notify`:
-// a second network alias of the mock API, which records requests made under that
-// name in a log of their own (`/__notifications__`), so a notification can never be
-// mistaken for a forwarded request in `/__requests__/last`.
+// a container of its own (the mock API again, published on 7778, `NOTIFY_SINK_URL`),
+// which records requests made under that name in a log of their own
+// (`/__notifications__`), so a notification can never be mistaken for a forwarded
+// request in `/__requests__/last`. It has an address of its own because
+// Ferrowarden keeps agents away from the notifier's address, not only its name.
 
 impl TestEnv {
     async fn notifications(&self) -> Vec<Value> {
         self.client
-            .get(format!("{}/__notifications__", self.mock_url))
+            .get(format!("{}/__notifications__", self.sink_url))
             .send()
             .await
             .expect("mock API request failed")
@@ -4046,7 +4121,7 @@ impl TestEnv {
 
     async fn reset_notifications(&self) {
         self.client
-            .post(format!("{}/__notifications__/reset", self.mock_url))
+            .post(format!("{}/__notifications__/reset", self.sink_url))
             .send()
             .await
             .expect("mock API reset failed");
@@ -4362,7 +4437,8 @@ async fn test_notify_test_endpoint_reports_ok_and_sends_a_test_notification() {
 }
 
 /// The notifier's host is off-limits to agents: a forward to it is a 403
-/// `target_blocked` (although `notify-sink` is even listed in `allowed_targets`),
+/// `target_blocked` (although `notify-sink` and `notify-alt`, another name of its
+/// container, are even listed in `allowed_targets`),
 /// nothing reaches the sink, and the mock API itself, under its own name, stays
 /// reachable.
 #[tokio::test]
@@ -4376,6 +4452,10 @@ async fn test_notify_hosts_are_denied_to_agents_while_the_mock_api_stays_reachab
         "http://notify-sink:7777/__requests__",
         "http://notify-sink:9999/anything",
         "http://NOTIFY-SINK/",
+        // Another name of the same container, listed in `allowed_targets`:
+        // refused by the notifier's address, not its name.
+        "http://notify-alt:7777/notify",
+        "http://notify-alt:7777/__requests__",
     ] {
         let resp = env
             .forward_url("POST", url, json!({}), Some(json!({ "x": 1 })))
@@ -10580,6 +10660,8 @@ impl TestEnv {
             admin_key: need("FERROWARDEN_TEST_ADMIN_KEY"),
             agent_key: need("FERROWARDEN_TEST_CARDS_AGENT_KEY"),
             mock_url: env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".into()),
+            sink_url: env::var("NOTIFY_SINK_URL")
+                .unwrap_or_else(|_| "http://localhost:7778".into()),
             client: Client::new(),
             approvers_var: "FERROWARDEN_TEST_CARDS_APPROVERS_FILE",
         })
@@ -11389,6 +11471,8 @@ impl TestEnv {
             admin_key: need("FERROWARDEN_TEST_ADMIN_KEY"),
             agent_key: need("FERROWARDEN_TEST_HIDDEN_AGENT_KEY"),
             mock_url: env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".into()),
+            sink_url: env::var("NOTIFY_SINK_URL")
+                .unwrap_or_else(|_| "http://localhost:7778".into()),
             client: Client::new(),
             approvers_var: "FERROWARDEN_TEST_HIDDEN_APPROVERS_FILE",
         })

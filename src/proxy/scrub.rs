@@ -73,7 +73,7 @@ fn lower_percent_hex(s: &str) -> String {
 /// common base64 forms.
 /// Longest first so a longer variant is replaced before a shorter one
 /// that it contains.
-fn variants(secret: &str) -> Vec<Zeroizing<String>> {
+pub(crate) fn variants(secret: &str) -> Vec<Zeroizing<String>> {
     if secret.chars().count() < MIN_SCRUB_LEN {
         return Vec::new();
     }

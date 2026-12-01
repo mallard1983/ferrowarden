@@ -91,7 +91,7 @@ docker run --rm -v ferrowarden_internal-ca-public:/ca-public:ro busybox ls -l /c
 # -rw-r--r-- 1 root root 639 ... ca.crt        <- and nothing else
 ```
 
-The copy runs on every `docker compose up` (the one-shot is re-run), so an existing deployment gets the new volume the next time you start the stack, and a regenerated CA is picked up. The file is world-readable (`0644`) because Ferrowarden runs as UID 999; the key stays `0600` in `internal-pki`. `vault.ca_file` adds the CA **on top of** the public roots; certificate verification is never disabled.
+The copy runs on every `docker compose up` (the one-shot is re-run), so an existing deployment gets the new volume the next time you start the stack, and a regenerated CA is picked up. The file is world-readable (`0644`) because Ferrowarden runs as UID 999; the key stays `0600` in `internal-pki`. When `vault.ca_file` is set, that CA is the **only** trust anchor for the Vaultwarden connection (the public roots are not used); certificate verification is never disabled.
 
 If you run Ferrowarden without Docker, point `vault.ca_file` at your CA certificate, or leave it empty when Vaultwarden has a publicly trusted certificate. `vault.url` must be `https://` (plain `http://` is accepted for loopback addresses only, for tests).
 
@@ -311,7 +311,7 @@ The global limit means 10 bad guesses can block your own sign-in for 15 minutes;
 | Secret | Handling |
 |---|---|
 | Master password | Parsed straight into a `Zeroizing<String>`, moved into the key-derivation thread, wiped when that returns. Never logged, never in an event, never in a cookie, form field or URL. |
-| Derived master key, login hash | `Zeroizing` buffers; the master key is wiped as soon as the hash exists. The hash is kept only inside a pending two-step login (wiped on removal) and is sent to Vaultwarden over HTTPS. |
+| Derived master key, login hash | `Zeroizing` buffers; the master key is wiped as soon as the hash exists. The hash is kept only inside a pending two-step login (wiped on removal) and is sent to Vaultwarden over HTTPS. The request body that carries it (and the second-factor code) is built in a wiped buffer, sized so that it is never moved; the HTTP library holds its own copy of the bytes it writes. |
 | Vaultwarden tokens and vault keys | Never read: a successful response is dropped unread. |
 | Vaultwarden error text | Never shown and never put in an event (a failed TOTP message contains the server time and IP). It is written to the server log at **debug** level only. |
 | Session id, CSRF token | Random, OS RNG. Only the SHA-256 of the session id is stored. Never logged. The CSRF token is rendered into its own form, which is how CSRF protection works. |

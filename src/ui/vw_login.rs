@@ -282,7 +282,7 @@ pub struct VwClient {
 
 impl VwClient {
     /// Build the HTTP client once: no proxy, redirects off, 10 s timeout, the
-    /// public roots plus (optionally) the operator's CA. Certificate
+    /// public roots, or only the operator's CA when one is set. Certificate
     /// verification is never switched off.
     pub fn new(cfg: &UiConfig) -> Result<Self, String> {
         let mut builder = Client::builder()
@@ -297,6 +297,9 @@ impl VwClient {
             if certs.is_empty() {
                 return Err("vault.ca_file contains no certificate".to_string());
             }
+            // The operator's CA is the whole trust: a server certificate from
+            // a public CA is not accepted for this connection.
+            builder = builder.tls_built_in_root_certs(false);
             for cert in certs {
                 builder = builder.add_root_certificate(cert);
             }
@@ -355,8 +358,14 @@ impl VwClient {
         let device_id = device_identifier(&email).to_string();
         // Built in its own scope: the serializer is not `Send`, so it must not
         // be alive across the request's await.
+        // The login hash and the code are in it: it is sized for the worst
+        // case up front (every byte percent-encoded) so it is never moved by a
+        // reallocation, and it is wiped when the library drops it.
+        let capacity = 3 * (email.len() + auth_hash.len() + device_id.len())
+            + 3 * second.map_or(0, |(_, code)| code.len())
+            + 256;
         let body = {
-            let mut form = form_urlencoded::Serializer::new(String::new());
+            let mut form = form_urlencoded::Serializer::new(String::with_capacity(capacity));
             form.append_pair("grant_type", "password")
                 .append_pair("username", &email)
                 .append_pair("password", auth_hash)
@@ -369,7 +378,7 @@ impl VwClient {
                 form.append_pair("twoFactorProvider", &provider.id().to_string())
                     .append_pair("twoFactorToken", code);
             }
-            form.finish()
+            Zeroizing::new(form.finish().into_bytes())
         };
 
         let resp = self
@@ -380,7 +389,7 @@ impl VwClient {
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
             )
-            .body(body)
+            .body(crate::secret_buf::body(body))
             .send()
             .await
             .map_err(|_| VwError::Upstream)?;
@@ -405,14 +414,32 @@ impl VwClient {
     /// login code to the address registered for the account.
     pub async fn send_email_login(&self, email: &str, auth_hash: &str) -> Result<(), VwError> {
         let email = normalize_email(email);
+        #[derive(serde::Serialize)]
+        // Fields in the order the JSON has always had (keys sorted).
+        struct Body<'a> {
+            #[serde(rename = "deviceIdentifier")]
+            device_identifier: &'a str,
+            email: &'a str,
+            #[serde(rename = "masterPasswordHash")]
+            master_password_hash: &'a str,
+        }
+        let device_id = device_identifier(&email).to_string();
+        // Sized for the worst case up front, so the buffer is never moved by a
+        // reallocation; wiped when the library drops it.
+        let body = crate::secret_buf::json_bytes(
+            &Body {
+                email: &email,
+                master_password_hash: auth_hash,
+                device_identifier: &device_id,
+            },
+            2 * (email.len() + auth_hash.len() + device_id.len()) + 128,
+        )
+        .map_err(|_| VwError::Upstream)?;
         let resp = self
             .client
             .post(format!("{}/api/two-factor/send-email-login", self.base))
-            .json(&serde_json::json!({
-                "email": email,
-                "masterPasswordHash": auth_hash,
-                "deviceIdentifier": device_identifier(&email).to_string(),
-            }))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(crate::secret_buf::body(body))
             .send()
             .await
             .map_err(|_| VwError::Upstream)?;

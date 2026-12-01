@@ -1057,7 +1057,7 @@ fn metrics_cfg(bind: &str, token: Option<&str>, allow: bool) -> MetricsConfig {
         bind: bind.to_string(),
         allow_unauthenticated: allow,
         credential_labels: false,
-        token: MetricsToken(token.map(|t| Zeroizing::new(t.to_string()))),
+        token: token.map(MetricsToken::from_token).unwrap_or_default(),
     }
 }
 
@@ -1223,7 +1223,8 @@ fn the_full_config_validates_metrics() {
 #[test]
 fn the_metrics_token_comes_from_the_variable_or_the_file() {
     let direct = load_metrics_token(&[("FERROWARDEN_METRICS_TOKEN", METRICS_TOKEN)], &[]).unwrap();
-    assert_eq!(direct.0.as_deref().map(String::as_str), Some(METRICS_TOKEN));
+    assert!(direct.digest() == MetricsToken::from_token(METRICS_TOKEN).digest());
+    assert!(direct.is_set());
 
     // A file: trailing newlines are removed, nothing else.
     let file_bytes = format!("{METRICS_TOKEN}\r\n").into_bytes();
@@ -1232,13 +1233,10 @@ fn the_metrics_token_comes_from_the_variable_or_the_file() {
         &[("/run/secrets/metrics", &file_bytes)],
     )
     .unwrap();
-    assert_eq!(
-        from_file.0.as_deref().map(String::as_str),
-        Some(METRICS_TOKEN)
-    );
+    assert!(from_file.digest() == MetricsToken::from_token(METRICS_TOKEN).digest());
 
     // Neither: no token.
-    assert!(load_metrics_token(&[], &[]).unwrap().0.is_none());
+    assert!(!load_metrics_token(&[], &[]).unwrap().is_set());
 }
 
 #[test]
@@ -2078,4 +2076,84 @@ fn the_local_accounts_store_may_not_be_the_key_file_or_the_approver_store() {
     assert!(err.contains("approver store"), "{err}");
     c.ui.local_accounts_file = Some(dir.path().join("accounts.json"));
     assert!(c.validate().is_ok());
+}
+
+#[test]
+fn debug_of_the_whole_config_shows_no_secret() {
+    let admin = crate::test_values::random_secret();
+    let metrics = crate::test_values::random_secret();
+    let gotify = crate::test_values::random_secret();
+    let ntfy = crate::test_values::random_secret();
+    let webhook = crate::test_values::random_secret();
+    let client_id = crate::test_values::random_secret();
+    let client_secret = crate::test_values::random_secret();
+
+    let mut cfg = base_config(UnlockMode::Manual);
+    cfg.admin_key = admin.clone().into();
+    cfg.metrics.token = MetricsToken::from_token(&metrics);
+    cfg.notify.tokens = NotifyTokens {
+        gotify: Some(Zeroizing::new(gotify.clone())),
+        ntfy: Some(Zeroizing::new(ntfy.clone())),
+        webhook: Some(Zeroizing::new(webhook.clone())),
+    };
+    cfg.vault.credentials = VaultCredentials {
+        client_id: Some(Zeroizing::new(client_id.clone())),
+        client_secret: Some(Zeroizing::new(client_secret.clone())),
+    };
+
+    let shown = format!("{cfg:?}\n{cfg:#?}");
+    for secret in [
+        &admin,
+        &metrics,
+        &gotify,
+        &ntfy,
+        &webhook,
+        &client_id,
+        &client_secret,
+    ] {
+        assert!(!shown.contains(secret.as_str()), "a secret was printed");
+    }
+    // The values are still there for the code that needs them.
+    assert!(cfg.admin_key.as_str() == admin);
+    assert!(shown.contains("[redacted]"));
+}
+
+#[test]
+fn only_a_digest_of_the_metrics_token_is_held() {
+    use sha2::{Digest, Sha256};
+    let token = crate::test_values::random_secret();
+    let held = MetricsToken::from_token(&token);
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    assert!(held.digest() == Some(digest));
+    // A presented token is compared by digest, in constant time.
+    assert!(crate::metrics::server::token_matches(&digest, &token));
+    let other = crate::test_values::random_secret();
+    assert!(!crate::metrics::server::token_matches(&digest, &other));
+    // Nothing of the plaintext is in the struct's memory image or its Debug.
+    assert!(!format!("{held:?}").contains(token.as_str()));
+    assert!(!held
+        .0
+        .as_ref()
+        .unwrap()
+        .windows(token.len())
+        .any(|w| w == token.as_bytes()));
+}
+
+#[test]
+fn the_admin_key_cannot_be_set_in_the_config_file() {
+    let from_file = crate::test_values::random_secret();
+    let cfg: Config = config::Config::builder()
+        .add_source(config::File::from_str(
+            &format!("unlock_mode = \"manual\"\nadmin_key = \"{from_file}\"\n"),
+            config::FileFormat::Toml,
+        ))
+        .build()
+        .unwrap()
+        .try_deserialize()
+        .unwrap();
+    // The field is skipped: what the file says is not read (and so is not
+    // taken for the key either: the key then comes from the environment or
+    // the load fails).
+    assert!(cfg.admin_key.is_empty());
+    assert!(!cfg.admin_key.contains(&from_file));
 }

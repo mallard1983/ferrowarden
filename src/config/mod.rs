@@ -11,6 +11,38 @@ pub mod secrets;
 pub use kv::{KvAuth, KvConfig};
 use secrets::Both;
 
+/// A secret that prints as `[redacted]` under `{:?}`, wiped when dropped. It
+/// dereferences to the text, so reading it is as before; only formatting it
+/// hides it. Every secret held in [`Config`] is of this kind, or of a type that
+/// redacts itself ([`MetricsToken`], [`NotifyTokens`], [`VaultCredentials`]).
+#[derive(Clone, Default)]
+pub struct RedactedSecret(Zeroizing<String>);
+
+impl fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl std::ops::Deref for RedactedSecret {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl From<String> for RedactedSecret {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
+impl From<Zeroizing<String>> for RedactedSecret {
+    fn from(value: Zeroizing<String>) -> Self {
+        Self(value)
+    }
+}
+
 /// How the vault master password is supplied at startup.
 /// The operator chooses one mode; both result in the same unlocked runtime state.
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -52,7 +84,7 @@ pub struct Config {
     /// named by FERROWARDEN_ADMIN_KEY_FILE (read here, never exported into
     /// the process environment). Never a config file.
     #[serde(skip)]
-    pub admin_key: Zeroizing<String>,
+    pub admin_key: RedactedSecret,
 
     /// Path to the agent key store file.
     /// When set, agent keys survive container restarts. The file stores only
@@ -426,8 +458,8 @@ pub struct UiConfig {
     /// Must be `https://` (plain `http://` is accepted for loopback hosts
     /// only, for tests).
     pub vaultwarden_url: String,
-    /// PEM file with an extra CA certificate to trust for `vaultwarden_url`,
-    /// on top of the public roots. Never replaces certificate verification.
+    /// PEM file with the CA certificate to trust for `vaultwarden_url`: the
+    /// only trust anchor when set. Deprecated alias of `vault.ca_file`.
     pub vaultwarden_ca_file: String,
     /// Serve the sign-in form over plain HTTP too. Off by default: without
     /// TLS (here or at a trusted reverse proxy) the master password would
@@ -593,10 +625,12 @@ pub const ENV_METRICS_TOKEN: &str = "FERROWARDEN_METRICS_TOKEN";
 /// The shortest metrics token accepted.
 pub const MIN_METRICS_TOKEN_LEN: usize = 16;
 
-/// The metrics bearer token. Never read from a config file (serde skips the
-/// field), wiped from memory when dropped, `[redacted]` in `Debug` output.
+/// The metrics bearer token, kept only as its SHA-256 digest: the plaintext is
+/// wiped as soon as it has been read, and nothing after start can read it
+/// back. Never read from a config file (serde skips the field), `[redacted]`
+/// in `Debug` output.
 #[derive(Clone, Default)]
-pub struct MetricsToken(pub Option<Zeroizing<String>>);
+pub struct MetricsToken(Option<[u8; 32]>);
 
 impl fmt::Debug for MetricsToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -609,6 +643,22 @@ impl fmt::Debug for MetricsToken {
 }
 
 impl MetricsToken {
+    /// The digest of `token`. The caller's copy is the caller's to wipe.
+    pub fn from_token(token: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        Self(Some(Sha256::digest(token.as_bytes()).into()))
+    }
+
+    /// Whether a token is set (the endpoint then needs it).
+    pub fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The SHA-256 digest of the token, for the comparison of a presented one.
+    pub fn digest(&self) -> Option<[u8; 32]> {
+        self.0
+    }
+
     /// Read the token through [`secrets::load_secret`]: `NAME` or `NAME_FILE`
     /// (both set is an error), lookups injected for tests. Error messages
     /// carry names and error kinds, never the value.
@@ -631,7 +681,7 @@ impl MetricsToken {
                 "the token from {ENV_METRICS_TOKEN} (or {ENV_METRICS_TOKEN}_FILE) must be printable ASCII without spaces"
             )));
         }
-        Ok(Self(Some(token)))
+        Ok(Self::from_token(&token))
     }
 }
 
@@ -676,7 +726,7 @@ impl MetricsConfig {
     }
 
     pub fn auth(&self) -> MetricsAuth {
-        if self.token.0.is_some() {
+        if self.token.is_set() {
             MetricsAuth::Token
         } else {
             MetricsAuth::None
@@ -909,8 +959,9 @@ pub struct VaultConfig {
     /// sign-in. Must be `https://` (plain `http://` only for loopback hosts).
     /// Replaces `ui.vaultwarden_url`, which still works as an alias.
     pub url: String,
-    /// PEM file with an extra CA certificate to trust for `url`, on top of the
-    /// public roots. Never replaces certificate verification. Replaces
+    /// PEM file with the CA certificate to trust for `url`. When it is set it
+    /// is the only trust anchor for that connection (the public roots are not
+    /// used); certificate verification is never switched off. Replaces
     /// `ui.vaultwarden_ca_file`, which still works as an alias.
     pub ca_file: String,
     /// Keep items whose collection hides passwords from this account
@@ -1587,7 +1638,8 @@ impl Config {
                     "FERROWARDEN_ADMIN_KEY must be set (directly or via FERROWARDEN_ADMIN_KEY_FILE)"
                         .to_string(),
                 )
-                })?;
+                })?
+                .into();
 
         cfg.notify.tokens = NotifyTokens::load(get, &read)?;
 

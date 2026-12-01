@@ -14,7 +14,7 @@ The code that reads the vault sits behind an internal `Vault` interface, and eve
 ```toml
 [vault]
 url     = "https://vaultwarden"    # FERROWARDEN_VAULT__URL (this is the default)
-ca_file = "/ca-public/ca.crt"      # FERROWARDEN_VAULT__CA_FILE (extra CA, PEM; optional)
+ca_file = "/ca-public/ca.crt"      # FERROWARDEN_VAULT__CA_FILE (the only trusted CA when set, PEM; optional)
 ```
 
 and the Vaultwarden **personal API key** (web vault: Settings, Security, Keys, View API key), as secrets:

@@ -560,27 +560,33 @@ impl Api {
 
     // ── Token ─────────────────────────────────────────────────────────────────
 
-    /// `POST auth/approle/login`. The body is built in a buffer that is wiped
-    /// on drop; the HTTP stack needs its own copy of the bytes to send, and
-    /// that copy cannot be wiped from here (docs/kv-backend.md lists it among
-    /// the limits).
+    /// `POST auth/approle/login`. The body is written straight from the two
+    /// strings into a buffer that is wiped on drop (no intermediate JSON
+    /// value), and the HTTP stack is handed that very buffer. The bytes it
+    /// writes to the socket are its own copy, which cannot be wiped from here
+    /// (docs/kv-backend.md lists it among the limits).
     pub async fn approle_login(
         &self,
         role_id: &str,
         secret_id: &str,
     ) -> Result<TokenGrant, ApiError> {
-        let payload = Zeroizing::new(
-            serde_json::to_vec(&serde_json::json!({ "role_id": role_id, "secret_id": secret_id }))
-                .map_err(|_| ApiError::BadResponse)?,
-        );
+        #[derive(serde::Serialize)]
+        struct Login<'a> {
+            role_id: &'a str,
+            secret_id: &'a str,
+        }
+        let payload = crate::secret_buf::json_bytes(
+            &Login { role_id, secret_id },
+            2 * (role_id.len() + secret_id.len()) + 64,
+        )
+        .map_err(|_| ApiError::BadResponse)?;
         let body = Self::call(
             self.request(Method::POST, "auth/approle/login", None)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(payload.to_vec()),
+                .body(crate::secret_buf::body(payload)),
             MAX_SMALL_BODY,
         )
         .await?;
-        drop(payload);
         Self::grant(&body)
     }
 
@@ -593,6 +599,17 @@ impl Api {
         )
         .await?;
         Self::grant(&body)
+    }
+
+    /// `POST auth/token/revoke-self`: end the token now, on the server. The
+    /// token stops working at once, and so does everything it created.
+    pub async fn revoke_self(&self, token: &str) -> Result<(), ApiError> {
+        Self::call(
+            self.request(Method::POST, "auth/token/revoke-self", Some(token)),
+            MAX_SMALL_BODY,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// `GET auth/token/lookup-self`: the token's remaining lifetime, and
@@ -749,7 +766,7 @@ impl Api {
                 Some(token),
             )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.to_vec()),
+            .body(crate::secret_buf::body(Zeroizing::new(body.to_vec()))),
             MAX_SMALL_BODY,
         )
         .await?;
@@ -777,7 +794,7 @@ impl Api {
                 reqwest::header::CONTENT_TYPE,
                 "application/merge-patch+json",
             )
-            .body(body.to_vec()),
+            .body(crate::secret_buf::body(Zeroizing::new(body.to_vec()))),
             MAX_SMALL_BODY,
         )
         .await

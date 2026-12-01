@@ -653,3 +653,101 @@ async fn no_value_appears_in_an_event_a_prompt_or_the_listing() {
         "an event holds the ticket"
     );
 }
+
+#[tokio::test]
+async fn a_session_from_a_credential_that_needs_no_approval_ends_with_it_too() {
+    for what in ["gone", "unbound", "replaced", "reprompt", "unrelated"] {
+        let s = setup(|_| {}).await;
+        // `plain` needs no approval: no human is involved, no approval source.
+        let (st, body) = s.send(s.login("plain")).await;
+        assert_eq!(st, StatusCode::OK, "{what}: {body}");
+        assert_eq!(body["captures"][0]["status"], "captured", "{what}: {body}");
+        assert_eq!(s.sessions().await, ["pve_ticket"], "{what}");
+        match what {
+            "gone" => {
+                s.state.credentials.write().await.remove("plain");
+            }
+            "unbound" => {
+                s.edit_item("plain", |e| {
+                    e.uris = vec!["https://elsewhere.example".to_string()]
+                })
+                .await;
+            }
+            "replaced" => {
+                s.edit_item("plain", |e| e.id = "another_item".to_string())
+                    .await;
+            }
+            "reprompt" => {
+                s.edit_item("plain", |e| e.reprompt = true).await;
+            }
+            // Another item changing is not a reason.
+            _ => {
+                s.edit_item("write_login", |e| {
+                    e.uris = vec!["https://x.example".to_string()]
+                })
+                .await;
+            }
+        }
+        crate::sessions::sources::prune(&s.state).await;
+        let deleted = events_of(&s.state, "session_delete");
+        if what == "unrelated" {
+            assert_eq!(s.sessions().await, ["pve_ticket"], "{what}");
+            assert!(deleted.is_empty(), "{what}");
+            continue;
+        }
+        assert!(s.sessions().await.is_empty(), "{what}");
+        assert_eq!(deleted.len(), 1, "{what}");
+        assert_eq!(
+            deleted[0]["ferrowarden"]["details"]["cause"], "source_changed",
+            "{what}"
+        );
+        let (st, body) = s.send(s.use_session()).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_made_through_another_ends_with_the_credential_of_the_first() {
+    for what in ["gone", "unbound"] {
+        let s = setup(|_| {}).await;
+        // A: captured with `plain`, which needs no approval.
+        let (st, body) = s.send(s.login("plain")).await;
+        assert_eq!(st, StatusCode::OK, "{what}: {body}");
+        // B: captured by a request that uses only session A (no vault
+        // placeholder), so its own credentials are none.
+        let (st, body) = s
+            .send(json!({
+                "request": {
+                    "method": "POST",
+                    "url": format!("{}/login", s.up.base()),
+                    "headers": {"Cookie": "PVEAuthCookie={{session:pve_ticket}}"}
+                },
+                "capture": [{"from": "json:/ticket", "as": "second_ticket"}]
+            }))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{what}: {body}");
+        assert_eq!(body["captures"][0]["status"], "captured", "{what}: {body}");
+        let mut names = s.sessions().await;
+        names.sort();
+        assert_eq!(names, ["pve_ticket", "second_ticket"], "{what}");
+
+        if what == "gone" {
+            s.state.credentials.write().await.remove("plain");
+        } else {
+            s.edit_item("plain", |e| {
+                e.uris = vec!["https://elsewhere.example".to_string()]
+            })
+            .await;
+        }
+        crate::sessions::sources::prune(&s.state).await;
+        assert!(s.sessions().await.is_empty(), "{what}");
+        let deleted = events_of(&s.state, "session_delete");
+        assert_eq!(deleted.len(), 2, "{what}");
+        for d in &deleted {
+            assert_eq!(
+                d["ferrowarden"]["details"]["cause"], "source_changed",
+                "{what}"
+            );
+        }
+    }
+}

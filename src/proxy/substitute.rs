@@ -432,13 +432,24 @@ pub fn substitute_str(
     values: &ResolvedValues,
     sessions: &SessionValues,
 ) -> Zeroizing<String> {
-    let mut result = Zeroizing::new(String::with_capacity(input.len()));
+    let occurrences = scan(input).unwrap_or_default();
+    let value_of = |token: &Token| match token {
+        Token::Vault(p) => values.get(p).map(|r| r.value.as_str()),
+        Token::Session(name) => sessions.get(name).map(|v| v.as_str()),
+    };
+    // Room for the whole result up front: a string that grew by reallocation
+    // would leave the old block, holding part of a value, unwiped.
+    let capacity = input.len()
+        + occurrences
+            .iter()
+            .filter_map(|occ| {
+                value_of(&occ.token).map(|v| v.len().saturating_sub(occ.end - occ.start))
+            })
+            .sum::<usize>();
+    let mut result = Zeroizing::new(String::with_capacity(capacity));
     let mut last_end = 0;
-    for occ in scan(input).unwrap_or_default() {
-        let value = match &occ.token {
-            Token::Vault(p) => values.get(p).map(|r| r.value.as_str()),
-            Token::Session(name) => sessions.get(name).map(|v| v.as_str()),
-        };
+    for occ in occurrences {
+        let value = value_of(&occ.token);
         if let Some(value) = value {
             result.push_str(&input[last_end..occ.start]);
             result.push_str(value);

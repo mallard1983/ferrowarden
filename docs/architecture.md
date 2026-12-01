@@ -117,7 +117,7 @@ A request can also carry `{{session:name}}` placeholders. They are resolved in s
 
 A credential that needs a person's approval ([approvals.md](approvals.md)) is held at the end of step 4: after every other check, before step 5 reads anything and before any connection is made. The request waits on an in-memory approval (a `watch` channel, no polling, no lock held) for up to `approval.wait_secs`; the decision comes from the admin UI or the admin API, never from the agent's key. Grants, open approvals and denials are in memory only, like sessions.
 
-Vaultwarden is not in the request path. Ferrowarden contacted it earlier (login and sync, then a cheap revision check on every refresh tick), and the only thing it received was ciphertext. Between steps 5 and 8 the credential value exists in Ferrowarden's memory, as a `Zeroizing<String>` that overwrites the memory location when it is dropped at the end of step 7.
+Vaultwarden is not in the request path. Ferrowarden contacted it earlier (login and sync, then a cheap revision check on every refresh tick), and the only thing it received was ciphertext. Between steps 5 and 8 the credential value exists in Ferrowarden's memory, as a `Zeroizing<String>` that overwrites the memory location when it is dropped (the copies Ferrowarden makes of it, the header values and the body of the request, are wiped when the HTTP library lets go of them; the library's own write buffer and the parsed target `Url` are not, see [security.md](security.md#2-memory-zeroing-on-drop)).
 
 ---
 
