@@ -256,11 +256,19 @@ docker compose up -d
 
 (Or edit the line in `.env` by hand. `sed -i` is not used because macOS's `sed` reads it differently.)
 
+**The revocation at stop needs `update` on `auth/token/revoke-self`**, which the policies in this guide have. With a policy made before that line existed, the revocation is refused: the stop log says `the KV token could not be revoked ... Forbidden`, nothing else goes wrong, and the old token stays valid, with its old policy, until its lease ends (up to `token_max_ttl`). So after a policy change, check the stop log of the old container (`docker compose logs ferrowarden | grep Stopping`). If it says the token could not be revoked, add the path to the policy and revoke the old token yourself, by its accessor, which does not print the token (`vault` instead of `bao` for HashiCorp Vault; it needs an operator token):
+
+```sh
+bao list auth/token/accessors
+bao token lookup -accessor <accessor>   # find the one with display_name "approle" and the old policy
+bao token revoke -accessor <accessor>
+```
+
 The status now has `managed_collection` with `"configured": true` and `"usable": true`, and `"name": "agents/managed/"`.
 
 The start checks that the two agree, in one direction ([kv-backend.md](kv-backend.md#a-token-that-can-do-more-is-refused)): **a managed prefix without the write policy** stops the start with ``the token has no `create` capability on `secret/data/agents/managed/*`, which Ferrowarden needs to create and rotate credentials under vault.kv.managed_prefix``, naming the first capability that is missing. Do the policy first and the setting second, as above.
 
-The other direction is **not** checked: a role with the write policy and no managed prefix starts, and holds write capabilities it never uses. Do not leave it that way. To go back to read-only, empty `KV_MANAGED_PREFIX`, give the role `ferrowarden-read` again (the `bao write auth/approle/role/ferrowarden` command of step 2) and recreate the container: the old container revokes its token as it stops, so the new one signs in at once with the narrower policy. (A token keeps the policies it was issued with; revoking it on the way down is what makes the change take effect now, not when the old token ends. A container that was killed instead of stopped does not revoke, and the old token runs out at the end of its lease.)
+The other direction is **not** checked: a role with the write policy and no managed prefix starts, and holds write capabilities it never uses. Do not leave it that way. To go back to read-only, empty `KV_MANAGED_PREFIX`, give the role `ferrowarden-read` again (the `bao write auth/approle/role/ferrowarden` command of step 2) and recreate the container: the old container revokes its token as it stops, so the new one signs in at once with the narrower policy (if the stop log says the token could not be revoked, revoke it by its accessor as shown above). (A token keeps the policies it was issued with; revoking it on the way down is what makes the change take effect now, not when the old token ends. A container that was killed instead of stopped does not revoke, and the old token runs out at the end of its lease.)
 
 ## HashiCorp Vault
 
