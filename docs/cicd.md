@@ -140,7 +140,7 @@ bash scripts/ci-deploy-check.sh fresh      # only one of them (or: upgrade, kv)
 
 It checks the working tree as it is on disk, committed or not. On failure it prints the containers' logs, unless one holds a generated secret value (then it says the logs are withheld). Running it uses about 3 GB of Docker disk for the images and Vaultwarden. The `kv` stage alone (`... kv`) needs no Node image and no Vaultwarden, only the Ferrowarden image, the mock API and OpenBao.
 
-**Time.** Two image builds dominate (the Rust build, with no layer cache between CI runs, as in the integration jobs): a local run with warm Docker caches takes about 4 minutes for the fresh deploy and 4 for the upgrade. On a CI runner with no cache each image build is a full Rust build, so expect the job to take longer (the first CI run's time is the number to watch; if it passes 20 minutes, add a layer cache).
+**Time.** Two image builds dominate (the Rust build, with no layer cache between CI runs, as in the integration jobs): a local run with warm Docker caches takes about 2.5 minutes for the fresh deploy, 3 for the upgrade and 1 for the KV example (6 minutes for all three). The KV example builds the same Ferrowarden sources as the fresh deploy, so on a runner its image build is a layer-cache hit after the fresh stage's, and it adds about a minute (pulling OpenBao, starting it, the guide's commands) to the job. On a CI runner with no cache each image build is a full Rust build, so expect the job to take longer (the first CI run's time is the number to watch; if it passes 20 minutes, add a layer cache).
 
 ---
 
