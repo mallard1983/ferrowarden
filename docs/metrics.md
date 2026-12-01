@@ -2,6 +2,8 @@
 
 # Prometheus metrics
 
+This page is for operators who want to monitor Ferrowarden with Prometheus and Grafana: how to turn the metrics listener on, what it exposes and what it never does.
+
 Ferrowarden can expose request volume, outcomes, latency, rate limiting, authentication failures and vault state to Prometheus, and ships a Grafana dashboard for them.
 
 Metrics are **optional and off by default**. They run on **their own listener**, protected by a **bearer token** unless you say otherwise. No metric carries a credential value, a URL, a host, an IP address, a header name or a placeholder.
@@ -66,7 +68,7 @@ The metrics listener serves `GET /metrics` and nothing else: every other path is
 
 A bind address that is **not** loopback, with no token and without `allow_unauthenticated`, is **refused at start**. Setting a token and `allow_unauthenticated` together is also refused: pick one. The `startup` event reports `metrics_enabled`, `metrics_auth` (`token` or `none`), `metrics_tls` and `metrics_credential_labels`.
 
-**TLS.** If `tls_enabled = true` the metrics listener serves TLS with the same certificate and key as the API (`tls_cert_file`, `tls_key_file`). Point Prometheus at it with `scheme: https` and `tls_config.ca_file`. If TLS is off, the listener speaks plain HTTP and **the token crosses the network in clear text**: keep that port on an internal-only network (a Docker network that is not published, a management VLAN), and do not publish it to the internet. Ferrowarden logs a warning when a token is used without TLS.
+**TLS.** If `tls_enabled = true` the metrics listener serves TLS with the same certificate and key as the API (`tls_cert_file`, `tls_key_file`). Point Prometheus at it with `scheme: https` and `tls_config.ca_file`. If TLS is off, the listener speaks plain HTTP and **the token crosses the network in clear text**: keep that port on an internal-only network (a Docker network that is not published, a management VLAN) and do not publish it to the internet. Ferrowarden logs a warning when a token is used without TLS.
 
 ## Scrape it with Prometheus
 
@@ -93,7 +95,7 @@ The scrape is OpenMetrics text (`Content-Type: application/openmetrics-text; ver
 
 - **Counters and histograms** are fed by the [security event stream](events.md): the metrics consumer is one more reader of it, like the [push notifier](notifications.md). `EventLog::emit` hands each event to a bounded queue (4096) with `try_send`, and one task turns events into counter and histogram updates. Emitting an event therefore never waits for metrics: a full queue drops the event from the *metrics only* and counts it in `ferrowarden_metrics_events_dropped_total`. Nothing the consumer does can delay a request, a sink or a notification.
 - **Gauges** are read from the live state when you scrape: vault lock state, credential count, last sync, keys, UI sessions, captured sessions, the counters other parts of Ferrowarden keep (dropped events, notifications).
-- Scrapes are served one at a time. A scrape reads in-memory state only; it makes no call to Vaultwarden or any other service.
+- Scrapes are served one at a time. A scrape reads in-memory state only; it makes no call to the vault or any other service.
 - Series are never removed. A revoked agent key **keeps its series** (a counter that vanishes and returns looks like a reset), so the number of `key` values only grows with the number of keys you have ever used. A restart resets all counters, as Prometheus expects.
 
 ## The metrics
@@ -111,7 +113,7 @@ Every name starts with `ferrowarden_`. Types are as exposed (the counter `events
 | `ferrowarden_auth_failures_total` | counter | `kind` | Failed authentications: `agent` (agent key), `admin` (admin key), `ui` (admin UI sign-in, including a lockout; a sign-in refused for not being HTTPS is not counted), `metrics` (this endpoint; every failure is counted) |
 | `ferrowarden_vault_unlocked` | gauge | none | 1 when the vault is unlocked, 0 when locked |
 | `ferrowarden_vault_credentials` | gauge | none | Credentials in the cache (names only, never values) |
-| `ferrowarden_vault_excluded_items` | gauge | none | Items the [vault backend](native-vault.md) left out at its last rebuild, because they could not be read safely or because their collection hides passwords from the account (`vault.allow_hidden_passwords` off) |
+| `ferrowarden_vault_excluded_items` | gauge | none | Items the vault backend ([native](native-vault.md) or [KV](kv-backend.md#secrets-that-are-left-out)) left out at its last rebuild, because they could not be read safely or because their collection hides passwords from the account (`vault.allow_hidden_passwords` off) |
 | `ferrowarden_vault_last_sync_timestamp_seconds` | gauge | none | Unix time of the last successful sync (the sync and the listing both worked); 0 before the first. Seconds since: `time() - ferrowarden_vault_last_sync_timestamp_seconds` |
 | `ferrowarden_agent_keys` | gauge | `policy_set` | Agent keys. `policy_set="false"` are keys from 0.1.0 that run **deny-all** until you set a policy |
 | `ferrowarden_events_dropped_total` | counter | none | Security events dropped because the sink queue was full |
