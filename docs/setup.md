@@ -8,6 +8,8 @@ This guide walks through a complete Ferrowarden deployment using Docker Compose.
 - Ferrowarden signed in to that account and proxying credential requests
 - One agent key ready to use
 
+Using OpenBao or HashiCorp Vault instead of Vaultwarden? This guide is for the Vaultwarden stack; the KV backend has [its own deployment guide](deploy-kv.md) and Compose example.
+
 Upgrading from 0.1.0? The `bw-serve` container is gone from the default stack: read the [upgrade note](release-notes/v0.2.0.md#upgrading) first. Still on `bw-serve` in 0.2.0? Move to native on 0.2.0 first, then upgrade: [Upgrading from bw-serve](native-vault.md#upgrading-from-bw-serve).
 
 ---

@@ -2,7 +2,9 @@
 
 Ferrowarden can read its credentials from the **KV version 2 secrets engine** of [OpenBao](https://openbao.org) or HashiCorp Vault, instead of from Vaultwarden. Agents, keys, policies, host binding, placeholders, approvals, sessions, scrubbing, events, metrics and notifications work as they do with Vaultwarden: only where a credential is stored changes.
 
-> **Status: [#75](https://github.com/mallard1983/ferrowarden/issues/75), parts 1 to 3.** This release reads secrets, binds them to hosts, asks for approval and tracks rotation reminders; the admin UI **signs in through the store** ([admin-ui.md](admin-ui.md#signing-in-through-the-kv-store)); and, **only if you set `vault.kv.managed_prefix`**, agents can **create** credentials and **rotate** them in two phases under that one folder ([below](#creating-and-rotating-credentials)). Without a managed prefix the backend is read-only and the token needs no write capability. **The default stays Vaultwarden:** nothing changes unless you set `vault.backend = "kv"`.
+> **Deploying it:** [deploy-kv.md](deploy-kv.md) is the step-by-step guide (the store's policy and role, the Compose example in [`examples/kv/`](../examples/kv/), the first request, operations and troubleshooting). This page is the reference.
+>
+> **Status: [#75](https://github.com/mallard1983/ferrowarden/issues/75).** This release reads secrets, binds them to hosts, asks for approval and tracks rotation reminders; the admin UI **signs in through the store** ([admin-ui.md](admin-ui.md#signing-in-through-the-kv-store)); and, **only if you set `vault.kv.managed_prefix`**, agents can **create** credentials and **rotate** them in two phases under that one folder ([below](#creating-and-rotating-credentials)). Without a managed prefix the backend is read-only and the token needs no write capability. **The default stays Vaultwarden:** nothing changes unless you set `vault.backend = "kv"`.
 
 - [What it is, and what it is not](#what-it-is-and-what-it-is-not)
 - [Configuration](#configuration)
@@ -112,7 +114,7 @@ path "auth/token/renew-self" {
 }
 ```
 
-The same policy, with a role that signs in with AppRole (OpenBao's `bao` has the same commands as Vault's `vault`):
+The same policy, with a role that signs in with AppRole (OpenBao's `bao` has the same commands as Vault's `vault`). The policy files are in [`examples/kv/policies/`](../examples/kv/policies/) (a test keeps them identical to the blocks on this page), and [deploy-kv.md](deploy-kv.md) has the whole setup:
 
 ```sh
 bao policy write ferrowarden-read ferrowarden-read.hcl
@@ -198,7 +200,7 @@ bao kv metadata patch -mount=secret \
   -custom-metadata=ferrowarden_uris="https://db.example.com https://admin.example.com" \
   -custom-metadata=ferrowarden_approval=required \
   -custom-metadata=ferrowarden_rotate_days=90 \
-  apps/db-admin
+  agents/apps/db-admin
 ```
 
 Then an agent writes `{{vault:'apps/db-admin'}}` for the password, `{{vault:'apps/db-admin':username}}` for the user name and `{{vault:'apps/db-admin':field:api_key}}` for the other key.

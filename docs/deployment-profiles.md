@@ -18,7 +18,7 @@ Neither profile makes a compromised Ferrowarden harmless. Ferrowarden has to dec
 
 ## Standard: the hardened Compose file
 
-`docker-compose.yml` ships hardened. Nothing needs to be switched on.
+`docker-compose.yml` ships hardened. Nothing needs to be switched on. The example for Ferrowarden in front of OpenBao or HashiCorp Vault ([`examples/kv/docker-compose.yml`](../examples/kv/docker-compose.yml), [deploy-kv.md](deploy-kv.md)) has the same hardening on its one container, and the deploy check applies and verifies it the same way.
 
 ### What the `ferrowarden` container has
 
