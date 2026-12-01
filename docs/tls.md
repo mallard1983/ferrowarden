@@ -209,7 +209,7 @@ Check the number of files against the number of certificates (`openssl crl2pkcs7
   ```
 
   To drop the old CA later (after the previous CA has expired): `sudo rm /usr/local/share/ca-certificates/ferrowarden-internal-ca-*.crt`, copy the new split files and run `sudo update-ca-certificates --fresh`.
-- **RHEL / Fedora / CentOS / Rocky and Arch Linux:** `update-ca-trust` and `trust extract-compat` take PEM files with several certificates, but splitting is just as good: copy the split files into the `anchors` directory shown in [Option B, step 4](#step-4-trust-the-ca-on-each-connecting-machine) and run the same command.
+- **RHEL / Fedora / CentOS / Rocky and Arch Linux:** `update-ca-trust` and `trust extract-compat` take PEM files with several certificates, but splitting works as well: copy the split files into the `anchors` directory shown in [Option B, step 4](#step-4-trust-the-ca-on-each-connecting-machine) and run the same command.
 - **macOS:** `security add-trusted-cert` takes one certificate per call:
 
   ```sh

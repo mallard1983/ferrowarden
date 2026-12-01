@@ -193,14 +193,14 @@ docker compose ps
 docker compose logs ferrowarden
 ```
 
-Ferrowarden's log should show:
+Ferrowarden's log should include these messages (each is one JSON line in the format of [logging.md](logging.md), with the text in `fields.message`):
 
 ```text
-{"level":"INFO","message":"Ferrowarden starting"}
-{"level":"INFO","message":"File unlock mode: reading password from ..."}
-{"level":"INFO","message":"Vault unlocked via file mode"}
-{"level":"INFO","message":"Credential host binding enforced: ..."}
-{"level":"INFO","message":"Listening on https://0.0.0.0:3000 (TLS)"}
+Ferrowarden <version> starting — the credential boundary for AI agents
+File unlock mode: reading password from "/run/secrets/bw_master_password"
+Vault unlocked via file mode
+Credential host binding enforced: credentials are only sent to hosts in their vault item URIs
+Listening on https://0.0.0.0:3000 (TLS)
 ```
 
 If you see `VaultLocked` or connection errors, see [Troubleshooting](operations.md#troubleshooting).
