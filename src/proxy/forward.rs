@@ -215,18 +215,27 @@ pub async fn send_request(
             .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
             .map(|(_, v)| v.as_str()),
     );
-    for (key, value) in &substituted_headers {
+    for (key, value) in substituted_headers {
         let lower = key.to_ascii_lowercase();
         // Drop ferrowarden-internal headers (x-fw-*) — forward everything else
         // including Authorization which now contains the real credential value
         if lower.starts_with("x-fw-") || is_hop_by_hop(&lower) || nominated.contains(&lower) {
             continue;
         }
-        req = req.header(key.as_str(), value.as_str());
+        // The value itself goes to the HTTP library, not a copy of it: the
+        // library wipes it when it lets go (the bytes it writes to the socket
+        // are its own, see `crate::secret_buf`).
+        let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+            .map_err(|_| FerroError::ForwardFailed(INVALID_HEADERS.to_string()))?;
+        let value = crate::secret_buf::header_value(value)
+            .map_err(|_| FerroError::ForwardFailed(INVALID_HEADERS.to_string()))?;
+        req = req.header(name, value);
     }
 
-    if let Some(ref body) = substituted_body {
-        req = req.body(body.as_str().to_string());
+    if let Some(body) = substituted_body {
+        let mut body = body;
+        let bytes = Zeroizing::new(std::mem::take(&mut *body).into_bytes());
+        req = req.body(crate::secret_buf::body(bytes));
     }
 
     let mut resp = req.send().await.map_err(|e| map_send_error(&e))?;
@@ -372,6 +381,8 @@ fn connection_nominated<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String
 /// Map a reqwest error to a FerroError without ever including the URL: the
 /// URL has credentials substituted into it, and reqwest's Display output
 /// includes it ("error sending request for url (...)").
+const INVALID_HEADERS: &str = "invalid request (check header names and values)";
+
 fn map_send_error(e: &reqwest::Error) -> FerroError {
     let mut source: Option<&(dyn StdError + 'static)> = e.source();
     while let Some(err) = source {

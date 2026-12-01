@@ -20,6 +20,7 @@ mod policy;
 mod proxy;
 mod reminders;
 mod rotate;
+mod secret_buf;
 mod sessions;
 mod state;
 #[cfg(test)]

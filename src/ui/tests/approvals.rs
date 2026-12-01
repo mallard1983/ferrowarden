@@ -631,7 +631,7 @@ async fn key_with_approval(h: &Harness, name: &str, approval: &[&str]) -> (Strin
     )
     .await
     .unwrap();
-    (c.id, c.token)
+    (c.id, c.token.to_string())
 }
 
 fn approval_of(h: &Harness, token: &str) -> Vec<String> {

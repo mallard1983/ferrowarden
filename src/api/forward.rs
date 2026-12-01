@@ -268,6 +268,22 @@ fn check_request(
     Ok((captures, used))
 }
 
+/// About how long the JSON text of `value` is: the length of its strings and
+/// object names, plus a little for each. Only a size guess for a buffer.
+fn json_size_hint(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => items.iter().map(|v| json_size_hint(v) + 1).sum::<usize>() + 2,
+        Value::Object(map) => {
+            map.iter()
+                .map(|(k, v)| k.len() + 4 + json_size_hint(v))
+                .sum::<usize>()
+                + 2
+        }
+        _ => 24,
+    }
+}
+
 /// Every distinct placeholder in the request's URL, header values and body.
 pub(crate) fn collect_placeholders(req: &ProxyRequest) -> FerroResult<Collected> {
     let mut out = Collected::default();
@@ -697,10 +713,15 @@ async fn run_forward(
         Some(Value::String(s)) => Some(substitute_str(s, &values, &session_values)),
         Some(other) => {
             let mut v = substitute_json(other, &values, &session_values)?;
-            let text = Zeroizing::new(
-                serde_json::to_string(&v).map_err(|e| FerroError::Internal(e.to_string()))?,
-            );
+            // Written into a buffer that is wiped on drop and sized up front
+            // (the serialized text is about as long as the strings in it).
+            let written = crate::secret_buf::json_bytes(&v, 2 * json_size_hint(&v) + 64);
             zeroize_json(&mut v);
+            let mut written = written.map_err(|e| FerroError::Internal(e.to_string()))?;
+            let text = Zeroizing::new(
+                String::from_utf8(std::mem::take(&mut *written))
+                    .map_err(|_| FerroError::Internal("JSON body is not text".to_string()))?,
+            );
             if !subst_headers
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case("content-type"))

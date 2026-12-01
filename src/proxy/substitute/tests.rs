@@ -747,3 +747,15 @@ fn a_card_is_only_sent_over_https_whatever_its_binding_says() {
     assert!(check("login", Selector::Notes, "https://shop.example/", true).is_ok());
     assert!(check("login", Selector::Notes, "http://shop.example/", true).is_err());
 }
+
+#[test]
+fn a_substituted_string_is_built_without_growing() {
+    // A value longer than its placeholder: the result must be allocated once,
+    // at its final size, so that no earlier block holding part of a value is
+    // left behind unwiped.
+    let long = crate::test_values::random_secret().repeat(20);
+    let v = values(&[(ph("t", Selector::Password), long.as_str())]);
+    let out = substitute_str("Bearer {{vault:t}}!", &v, &SessionValues::new());
+    assert_eq!(out.as_str(), format!("Bearer {long}!"));
+    assert_eq!(out.capacity(), out.len());
+}

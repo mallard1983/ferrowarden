@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use std::net::IpAddr;
 use std::sync::Arc;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::api::credentials::{visible_details, CredentialDetail};
 use crate::api::forward::check_only;
@@ -74,8 +75,9 @@ impl Caller<'_> {
 pub struct CreateKeyResponse {
     pub id: String,
     pub name: String,
-    /// The token value — shown only once at creation, never stored in plaintext.
-    pub token: String,
+    /// The token value — shown only once at creation, never stored in plaintext,
+    /// and wiped from our memory when this response has been written.
+    pub token: Zeroizing<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub credentials: Vec<String>,
     pub methods: Vec<String>,
@@ -807,14 +809,15 @@ pub fn read_audit(
     events
 }
 
-/// Generate a cryptographically random 48-character alphanumeric token.
-fn generate_token() -> String {
+/// Generate a cryptographically random 48-character alphanumeric token, in a
+/// string that is wiped on drop (and never grows, so is never moved).
+fn generate_token() -> Zeroizing<String> {
     const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::rng();
-    (0..48)
-        .map(|_| {
-            let idx = rng.random_range(0..CHARSET.len());
-            CHARSET[idx] as char
-        })
-        .collect()
+    let mut token = Zeroizing::new(String::with_capacity(48));
+    for _ in 0..48 {
+        let idx = rng.random_range(0..CHARSET.len());
+        token.push(CHARSET[idx] as char);
+    }
+    token
 }

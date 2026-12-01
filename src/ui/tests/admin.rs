@@ -59,7 +59,7 @@ async fn api_key(h: &Harness, name: &str, creds: &[&str], methods: &[&str]) -> (
     )
     .await
     .unwrap();
-    (c.id, c.token)
+    (c.id, c.token.to_string())
 }
 
 fn token_in(body: &str) -> String {

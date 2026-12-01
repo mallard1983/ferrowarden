@@ -17,7 +17,7 @@ use crate::vault::Vault;
 #[serde(deny_unknown_fields)]
 pub struct UnlockPayload {
     /// The vault master password. Consumed and zeroed immediately after use.
-    pub password: String,
+    pub password: Zeroizing<String>,
 }
 
 /// POST /v1/unlock
@@ -35,7 +35,7 @@ pub async fn unlock(
 
     // Wrap the password in Zeroizing immediately so it's wiped even if we
     // return early (including when authentication fails below).
-    let body = body.map(|StrictJson(payload)| Zeroizing::new(payload.password));
+    let body = body.map(|StrictJson(payload)| payload.password);
 
     // Only the admin can call this endpoint — and only after that is the body
     // looked at, so an unauthenticated caller learns nothing from parse errors.
