@@ -207,9 +207,11 @@ impl FileSink {
     fn open(&mut self) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
+                // data-inventory: events-file
                 fs::create_dir_all(parent)?;
             }
         }
+        // data-inventory: events-file
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -286,14 +288,17 @@ impl FileSink {
         self.file = None;
         let oldest = self.numbered(self.keep);
         if oldest.exists() {
+            // data-inventory: events-file-rotation
             fs::remove_file(&oldest)?;
         }
         for n in (1..self.keep).rev() {
             let from = self.numbered(n);
             if from.exists() {
+                // data-inventory: events-file-rotation
                 fs::rename(&from, self.numbered(n + 1))?;
             }
         }
+        // data-inventory: events-file-rotation
         fs::rename(&self.path, self.numbered(1))?;
         self.open()
     }

@@ -310,6 +310,7 @@ fn checkpoint() -> Result<()> {
 pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<()> {
     let sans = config.san_string();
     let pki = &config.pki_dir;
+    // data-inventory: pki-dir
     fs::create_dir_all(pki).with_context(|| format!("creating {}", pki.display()))?;
     let paths = Paths::new(pki);
     let now_s = unix_secs(now)?;
@@ -334,6 +335,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
         (false, false) => {
             say(log, "[certs] Creating internal CA")?;
             let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
+            // data-inventory: pki-ca
             write_ca_pair(&paths.ca_key, &paths.ca_crt, &cert_pem, &key_pem)?;
             new_ca = true;
         }
@@ -364,6 +366,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     let mut next_created_now = false;
     if next.is_none() && remaining <= secs_i64(CA_RENEW_WITHIN) {
         let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
+        // data-inventory: pki-ca-next
         write_ca_pair(&paths.next_key, &paths.next_crt, &cert_pem, &key_pem)?;
         let created = load_ca_with(&paths.next_crt, &paths.next_key, NEXT_CA_RESTART)?;
         if expired {
@@ -462,12 +465,15 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
             // `vaultwarden.sans` is the commit marker: remove it first and write
             // it last, so a run that dies half-way is redone by the next one
             // instead of leaving a certificate and key that do not match.
+            // data-inventory: pki-server-cert
             remove_if_exists(&paths.sans)?;
             checkpoint()?;
             write_atomic(&paths.server_key, key_pem.as_bytes(), true)?;
             checkpoint()?;
+            // data-inventory: pki-server-cert
             write_atomic(&paths.server_crt, cert_pem.as_bytes(), false)?;
             checkpoint()?;
+            // data-inventory: pki-server-cert
             write_atomic(&paths.sans, sans.as_bytes(), false)?;
             checkpoint()?;
         }
@@ -476,6 +482,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
 
     // The CA certificates are public; other containers run as non-root users.
     // Private keys stay owner-only. Re-applied on every run, as the script did.
+    // data-inventory: pki-modes
     set_modes(
         &[
             &paths.ca_crt,
@@ -486,6 +493,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
         ],
         false,
     )?;
+    // data-inventory: pki-modes
     set_modes(&[&paths.ca_key, &paths.next_key, &paths.server_key], true)?;
 
     // The bundle: the current CA, then the next, then the previous one.
@@ -496,6 +504,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
             bundle.push(previous);
         }
     }
+    // data-inventory: pki-ca-public
     publish_ca(&config.ca_public_dir, &bundle)?;
     say(
         log,
@@ -514,6 +523,7 @@ fn say(log: &mut dyn Write, line: &str) -> Result<()> {
 }
 
 fn remove_if_exists(path: &Path) -> Result<()> {
+    // data-inventory: helper-pki-remove
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -527,9 +537,11 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 /// pair. The caller has checked that neither existed, so nothing a person may
 /// need is removed.
 fn write_ca_pair(key_path: &Path, crt_path: &Path, cert_pem: &str, key_pem: &str) -> Result<()> {
+    // data-inventory: helper-pki-ca-pair
     let written = write_atomic(key_path, key_pem.as_bytes(), true)
         .and_then(|()| write_atomic(crt_path, cert_pem.as_bytes(), false));
     if let Err(e) = written {
+        // data-inventory: helper-pki-ca-pair
         let _ = fs::remove_file(crt_path);
         let _ = fs::remove_file(key_path);
         return Err(e);
@@ -556,6 +568,7 @@ fn discard_interrupted_prepare(paths: &Paths, log: &mut dyn Write) -> Result<()>
         .try_exists()
         .with_context(|| format!("checking {}", paths.next_crt.display()))?;
     if key_present && !crt_present {
+        // data-inventory: pki-ca-next
         remove_if_exists(&paths.next_key)?;
         say(
             log,
@@ -651,6 +664,7 @@ fn load_previous_ca(
     })?;
     let parts = der::parse_cert(&der).map_err(|e| anyhow!("{name}: {e}"))?;
     if parts.not_after <= now_s {
+        // data-inventory: pki-ca-previous
         remove_if_exists(&paths.previous_crt)?;
         say(
             log,
@@ -703,8 +717,10 @@ fn switch_ca(paths: &Paths, ca: &Ca, next: &Ca, now_s: i64, log: &mut dyn Write)
         fs::read(&paths.next_key)
             .with_context(|| format!("reading {}", paths.next_key.display()))?,
     );
+    // data-inventory: pki-ca-previous
     write_atomic(&paths.previous_crt, der_to_pem(&ca.der).as_bytes(), false)?;
     checkpoint()?;
+    // data-inventory: pki-ca
     write_atomic(&paths.ca_key, &next_key, true)?;
     checkpoint()?;
     finish_switch(paths, &next.der)
@@ -712,10 +728,13 @@ fn switch_ca(paths: &Paths, ca: &Ca, next: &Ca, now_s: i64, log: &mut dyn Write)
 
 /// Steps 3 and 4 of [`switch_ca`].
 fn finish_switch(paths: &Paths, next_der: &CertificateDer<'_>) -> Result<()> {
+    // data-inventory: pki-ca
     write_atomic(&paths.ca_crt, der_to_pem(next_der).as_bytes(), false)?;
     checkpoint()?;
+    // data-inventory: pki-ca-next
     remove_if_exists(&paths.next_key)?;
     checkpoint()?;
+    // data-inventory: pki-ca-next
     remove_if_exists(&paths.next_crt)?;
     checkpoint()
 }
@@ -1159,9 +1178,11 @@ fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
         .to_string_lossy();
     let tmp = dir.join(format!(".{name}.tmp"));
     // A leftover from a run that was killed.
+    // data-inventory: helper-pki-write-atomic
     let _ = fs::remove_file(&tmp);
 
     let result = (|| -> std::io::Result<()> {
+        // data-inventory: helper-pki-write-atomic
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1174,6 +1195,7 @@ fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
         {
             // The process umask can only have removed bits; make the mode exact.
             use std::os::unix::fs::PermissionsExt;
+            // data-inventory: helper-pki-write-atomic
             file.set_permissions(fs::Permissions::from_mode(if private {
                 0o600
             } else {
@@ -1184,12 +1206,14 @@ fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
+        // data-inventory: helper-pki-write-atomic
         fs::rename(&tmp, path)?;
         #[cfg(unix)]
         fs::File::open(dir)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
+        // data-inventory: helper-pki-write-atomic
         let _ = fs::remove_file(&tmp);
     }
     result.with_context(|| format!("writing {}", path.display()))
@@ -1201,6 +1225,7 @@ fn set_modes(paths: &[&Path], private: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = if private { 0o600 } else { 0o644 };
     for path in paths.iter().filter(|p| p.is_file()) {
+        // data-inventory: helper-pki-set-modes
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
             .with_context(|| format!("setting the mode of {}", path.display()))?;
     }
@@ -1215,12 +1240,14 @@ fn set_modes(_paths: &[&Path], _private: bool) -> Result<()> {
 /// Write the CA bundle (certificates only, never a key) to the public
 /// directory: each certificate as PEM, in the order given.
 fn publish_ca(public_dir: &Path, certs: &[CertificateDer<'_>]) -> Result<()> {
+    // data-inventory: pki-ca-public
     fs::create_dir_all(public_dir).with_context(|| format!("creating {}", public_dir.display()))?;
     let bundle: String = certs.iter().map(|c| der_to_pem(c)).collect();
     write_atomic(&public_dir.join(CA_CRT), bundle.as_bytes(), false)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // data-inventory: pki-ca-public
         fs::set_permissions(public_dir, fs::Permissions::from_mode(0o755))
             .with_context(|| format!("setting the mode of {}", public_dir.display()))?;
     }
