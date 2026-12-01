@@ -35,7 +35,7 @@ Using an existing, widely deployed password manager means we do not have to impl
 
 ### Vault backend
 
-There are two backends: the native one (`vault.backend = "native"`, the default) and, read-only in this release, the [KV backend](kv-backend.md) for OpenBao and HashiCorp Vault (`vault.backend = "kv"`). Both implement one internal `Vault` interface (unlock and lock, sync into the credential map, status, and one secret value at a time). The proxy, the refresher, the unlock endpoint, the admin UI and the events use only that interface, which stays so that another backend can be added later ([native-vault.md](native-vault.md)). The `bw serve` backend of 0.1.0, deprecated in 0.2.0, was removed in 0.3.0 ([upgrade note](native-vault.md#upgrading-from-bw-serve)).
+There are two backends: the native one (`vault.backend = "native"`, the default) and the [KV backend](kv-backend.md) for OpenBao and HashiCorp Vault (`vault.backend = "kv"`). Both implement one internal `Vault` interface (unlock and lock, sync into the credential map, status, and one secret value at a time). The proxy, the refresher, the unlock endpoint, the admin UI and the events use only that interface, which stays so that another backend can be added later ([native-vault.md](native-vault.md)). The `bw serve` backend of 0.1.0, deprecated in 0.2.0, was removed in 0.3.0 ([upgrade note](native-vault.md#upgrading-from-bw-serve)).
 
 ### The native backend
 
