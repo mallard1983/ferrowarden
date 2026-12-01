@@ -10,40 +10,45 @@
 
 **The credential boundary for AI agents.** Ferrowarden is a source-available credential proxy that sits alongside Vaultwarden. AI agents send requests using `{{vault:name}}` placeholders; Ferrowarden resolves credentials and forwards requests, without returning the secret values to the agent by design.
 
-Ferrowarden resolves the credential by reading the vault itself (the [native backend](docs/native-vault.md): it keeps the vault encrypted and decrypts only the field a request needs, with no Bitwarden CLI or Node.js; even the one-shot that makes Vaultwarden's internal certificate is the same Rust binary), makes the outbound call, and scrubs known credential values from the response. The agent uses a scoped proxy key instead of direct vault access.
+Ferrowarden resolves the credential by reading the vault itself, makes the outbound call, and scrubs known credential values from the response. The agent uses a scoped agent key instead of direct vault access.
 
-Ferrowarden is a **sidecar to [Vaultwarden](https://github.com/dani-garcia/vaultwarden)**, not a fork or replacement vault: Vaultwarden keeps storing your credentials. Ferrowarden is an independent project and is not affiliated with or endorsed by the Vaultwarden or Bitwarden projects.
+Ferrowarden has two vault backends:
+
+- The **native backend** reads [Vaultwarden](https://github.com/dani-garcia/vaultwarden). It keeps the vault encrypted and decrypts only the field a request needs, with no Bitwarden CLI or Node.js ([native-vault.md](docs/native-vault.md)). This is the default.
+- The **KV backend** reads the KV version 2 engine of [OpenBao](https://openbao.org) or HashiCorp Vault, and holds no value between requests ([kv-backend.md](docs/kv-backend.md)).
+
+Either way Ferrowarden is a **sidecar**, not a fork or a replacement: Vaultwarden, OpenBao or HashiCorp Vault keeps storing your credentials. Ferrowarden is an independent project and is not affiliated with or endorsed by the Vaultwarden, Bitwarden, OpenBao or HashiCorp projects.
 
 ---
 
-## The Problem
+## The problem
 
-An AI agent that manages infrastructure needs credentials — API tokens, passwords, service keys. Handing the agent a value puts it in the conversation context, where it can appear in prompts, model outputs, conversation history, logs or error messages.
+An AI agent that manages infrastructure needs credentials: API tokens, passwords, service keys. Handing the agent a value puts it in the conversation context, where it can appear in prompts, model outputs, conversation history, logs or error messages.
 
-## How Ferrowarden Approaches It
+## How Ferrowarden approaches it
 
 Ferrowarden gives the agent two things:
 
 1. **A list of credential names** (`GET /v1/credentials`) — the agent learns which credentials it may use, not their values.
 2. **A proxy endpoint** (`POST /v1/forward`) — the agent sends the API call it wants to make, using `{{vault:name}}` as a placeholder wherever a credential belongs. Ferrowarden substitutes the real value, makes the call, and returns the response with known credential values and common credential patterns scrubbed out.
 
-The agent key is scoped to Ferrowarden's proxy endpoints. It does not give access to Vaultwarden, the vault CLI or any other service, and each key carries a default-deny policy limiting which credentials and HTTP methods it may use.
+The agent key is scoped to Ferrowarden's proxy endpoints. It does not give access to the vault or any other service, and each key carries a default-deny policy limiting which credentials and HTTP methods it may use.
 
 **What is in 0.2.0:** field placeholders (`{{vault:name:username}}`, custom fields, notes, TOTP), strict JSON input, default-deny scoped agent keys with a policy preview, a structured security event stream for SIEMs, and an optional admin web UI. See the [Changelog](CHANGELOG.md) for upgrade notes.
 
 **Next (unreleased): human approval.** A credential can be marked as needing a person's yes (a `ferrowarden_approval` field on the vault item, or the agent key's `approval` patterns). The request is held, you get a prompt through Gotify, ntfy or a webhook, and you approve (for 5 minutes, an hour, as you choose) or deny in the admin UI, or with an approver's one-time code from the notification or the admin API. The value is not read and nothing is sent until you do, and neither the agent's key nor the admin key alone can decide. See [Human approval](docs/approvals.md) and [Read-only and write credentials](docs/read-write-credentials.md).
 
-**Next (unreleased): a second backend.** Ferrowarden can read its credentials from the KV version 2 engine of **OpenBao or HashiCorp Vault** (`vault.backend = "kv"`) instead of from Vaultwarden, with the same keys, policies, host binding, approvals and scrubbing. A secret is bound to hosts by a `ferrowarden_uris` key in its `custom_metadata`; Ferrowarden signs in with AppRole or a token, refuses a token that can do more than it needs, and reads a value only when a request uses it. With `vault.kv.managed_prefix` set, agents can also create credentials and rotate them in two phases under that one folder, with check-and-set so nothing is overwritten. **The default stays Vaultwarden**. See [The KV backend](docs/kv-backend.md).
+**Next (unreleased): a second backend.** Ferrowarden can read its credentials from the KV version 2 engine of **OpenBao or HashiCorp Vault** (`vault.backend = "kv"`) instead of from Vaultwarden, with the same keys, policies, host binding, approvals and scrubbing. A secret is bound to hosts by a `ferrowarden_uris` key in its `custom_metadata`. Ferrowarden signs in with AppRole or a token, refuses a token that can do more than it needs, and reads a value only when a request uses it. With `vault.kv.managed_prefix` set, agents can also create credentials and rotate them in two phases under that one folder, with check-and-set so nothing is overwritten. The default stays Vaultwarden. See [The KV backend](docs/kv-backend.md).
 
-**Next (unreleased): agents that create credentials.** An agent key with a `create` pattern can ask Ferrowarden for a **new credential**: `POST /v1/credentials` with a name, a username, the URLs it is for and how to generate the password. A person approves that one operation; Ferrowarden generates the password, stores it in one Vaultwarden collection you chose (`vault.managed.collection`) and answers with a placeholder. The agent can set up a new service with `{{vault:name}}` without ever holding its password, and Ferrowarden writes nowhere else. The account needs edit rights on that one collection. See [Managed credentials](docs/managed-credentials.md).
+**Next (unreleased): agents that create credentials.** An agent key with a `create` pattern can ask Ferrowarden for a **new credential**: `POST /v1/credentials` with a name, a username, the URLs it is for and how to generate the password. A person approves that one operation; Ferrowarden generates the password, stores it in one Vaultwarden collection you chose (`vault.managed.collection`; with the KV backend, one folder, `vault.kv.managed_prefix`) and answers with a placeholder. The agent can set up a new service with `{{vault:name}}` without ever holding its password, and Ferrowarden writes nowhere else. With Vaultwarden the account needs edit rights on that one collection. See [Managed credentials](docs/managed-credentials.md).
 
-**Next (unreleased): agents that rotate credentials.** A key with a `rotate` pattern can also ask Ferrowarden to **rotate the password** of a credential in that collection, in two phases so the service is never locked out: after a person approves the start, Ferrowarden generates a new password and stores it beside the current one; the agent changes it at the service with `{{vault:name}}` and `{{vault:name:next}}` and then commits (the old password is kept in the item's history) or aborts. Only items in the managed collection can be touched, a person's edit made in the meantime is never overwritten, and an operator can clear a stuck rotation from the admin UI. See [Rotating a credential](docs/managed-credentials.md#rotating-a-credential).
+**Next (unreleased): agents that rotate credentials.** A key with a `rotate` pattern can also ask Ferrowarden to **rotate the password** of a credential in that collection, in two phases so the service is never locked out: after a person approves the start, Ferrowarden generates a new password and stores it beside the current one; the agent changes it at the service with `{{vault:name}}` and `{{vault:name:next}}` and then commits (the old password is kept in the item's history) or aborts. Only items in the managed collection (or under the managed prefix) can be touched, a person's edit made in the meantime is never overwritten, and an operator can clear a stuck rotation from the admin UI. See [Rotating a credential](docs/managed-credentials.md#rotating-a-credential).
 
 **Next (unreleased): rotation reminders.** Give any vault item a `ferrowarden_rotate_days` (due that many days after its last password change) or `ferrowarden_rotate_date` (a fixed date, for a CA certificate or a licence) field. Once a day, at a time you choose (UTC), Ferrowarden syncs and sends **one digest** to your notifiers: what is due (7, 3, 1 and 0 days before), what is overdue, and any rotation that an agent started and never finished. Agents see `due_date` and `rotation_due` in their credential listing, so one that maintains a credential can offer to rotate it. Events (`rotation_due`, `rotation_overdue`, `rotation_pending`), a gauge (`ferrowarden_rotation_items`) and an admin endpoint to run the check now come with it. See [Rotation reminders](docs/managed-credentials.md#rotation-reminders).
 
 **Next (unreleased): captured sessions.** For APIs that log in and return a token (Portainer, Proxmox), the login request can ask Ferrowarden to capture the token. It stays in Ferrowarden's memory, bound to the agent key and the host it came from, and the agent sees `[CAPTURED:name]`; later requests use `{{session:name}}`. See [Captured sessions](docs/sessions.md).
 
-Ferrowarden narrows how credentials are exposed; it does not remove every risk. Scrubbing has limits, and a credential sent to a service that is allowed to receive it is in that service's hands. [Security Model](docs/security.md) covers the threat model and the limits.
+Ferrowarden narrows how credentials are exposed; it does not remove every risk. Scrubbing has limits, and a credential sent to a service that is allowed to receive it is in that service's hands. The [Security model](docs/security.md) covers the threat model and the limits.
 
 ---
 
@@ -66,11 +71,15 @@ Ferrowarden narrows how credentials are exposed; it does not remove every risk. 
                                           └─────────────────┘
 ```
 
-The agent connects only to Ferrowarden. You manage credentials in Vaultwarden's web vault (published on `:8443`, or behind your reverse proxy), which works with Bitwarden-compatible clients. Ferrowarden holds the vault as ciphertext and decrypts only the one field a request needs, so no decrypted value crosses the network between Vaultwarden and Ferrowarden (a value leaves Ferrowarden only inside the request to a host it is bound to; that host's response is scrubbed of it before the agent sees it, except usernames, TOTP codes, boolean fields and values shorter than 4 characters, which a host that echoes them can show to the agent: [Security Model](docs/security.md)) and there is no Bitwarden CLI or Node.js in the deployment.
+The diagram shows the default stack, with Vaultwarden. The agent connects only to Ferrowarden. You manage credentials in Vaultwarden's web vault (published on `:8443`, or behind your reverse proxy), which works with Bitwarden-compatible clients. With the native backend, Ferrowarden holds the vault as ciphertext and decrypts only the one field a request needs, so no decrypted value crosses the network between Vaultwarden and Ferrowarden, and there is no Bitwarden CLI or Node.js in the deployment.
+
+A value leaves Ferrowarden only inside the request to a host it is bound to. That host's response is scrubbed of it before the agent sees it, except usernames, TOTP codes, boolean fields and values shorter than 4 characters, which a host that echoes them can show to the agent ([Security Model](docs/security.md)).
+
+With the KV backend the left-hand box is your OpenBao or HashiCorp Vault server, reached over HTTPS. Ferrowarden keeps no value between requests: it reads a secret from the store when a request uses it ([kv-backend.md](docs/kv-backend.md)).
 
 ---
 
-## Quick Start
+## Quick start
 
 ```sh
 git clone https://github.com/mallard1983/ferrowarden.git
@@ -79,7 +88,7 @@ cd ferrowarden
 
 ### Try it in five minutes (test stack)
 
-The setup scripts build a complete throwaway stack — Vaultwarden, Ferrowarden (with both vault backends) and a mock API — with a test account and fake credentials, then write the keys you need to `.env.test`:
+The setup scripts build a complete throwaway stack (Vaultwarden, Ferrowarden and a mock API) with a test account and fake credentials, then write the keys you need to `.env.test`. To build a stack with the KV backend instead, see [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
 
 ```sh
 ./scripts/dev-setup.sh            # Linux/Mac
@@ -96,7 +105,7 @@ The test stack is a separate Compose project (`ferrowarden-test`) with its own s
 
 Upgrading from 0.1.0? The default stack no longer has a `bw-serve` container: see the [upgrade note](docs/release-notes/v0.2.0.md#upgrading). Still on `bw-serve` in 0.2.0? The backend is removed in 0.3.0: see [Upgrading from bw-serve](docs/native-vault.md#upgrading-from-bw-serve).
 
-The full walkthrough, with Linux and Windows commands for every step, is in **[docs/setup.md](docs/setup.md)**. In outline:
+This is the Vaultwarden stack (the native backend); for OpenBao or HashiCorp Vault see [the next section](#with-openbao-or-hashicorp-vault). The full walkthrough, with Linux and Windows commands for every step, is in **[docs/setup.md](docs/setup.md)**. In outline:
 
 ```sh
 # 0. A TLS certificate for Ferrowarden (EC P-256 with a SAN for the host agents use)
@@ -129,7 +138,7 @@ VAULTWARDEN_SIGNUPS_ALLOWED=true docker compose up -d vaultwarden
 #    available for managing credentials — enable two-step login on your account)
 docker compose up -d
 
-# 4. Create an agent key — the token is shown ONCE
+# 4. Create an agent key: the token is shown ONCE
 #    (Linux: the key file is owned by UID 999 with mode 600, so read it with sudo;
 #    on macOS/Windows Docker Desktop step 1 did not chown it, so plain cat works.
 #    Reading it into a variable keeps it out of shell history; curl's -H argument
@@ -156,18 +165,18 @@ Already running [OpenBao](https://openbao.org) or HashiCorp Vault? Ferrowarden c
 
 ## Documentation
 
-The [documentation index](docs/README.md) lists every page by what you want to know, and a test keeps it complete.
+The [documentation index](docs/README.md) lists every page by what you want to know, and a test keeps it complete. The pages below are the main ones.
 
 | Document | Contents |
 |---|---|
 | [Architecture](docs/architecture.md) | System design, data flow, component decisions |
-| [Security Model](docs/security.md) | Threat model, security properties, limits, design rationale |
+| [Security model](docs/security.md) | Threat model, security properties, limits, design rationale |
 | [Cryptography](docs/cryptography.md) | Every algorithm, parameter, library and key source in one place, and what is not encrypted |
 | [Data inventory](docs/data-inventory.md) | Every file Ferrowarden writes and reads, what is secret and unencrypted, what is only in memory, and what leaves the process; a test keeps it in step with the code |
 | [Verifying a release](docs/verifying-releases.md) | Check that a release is what it says: the signed tag, the checksums, the build provenance and the SBOM, and what those prove and do not |
-| [Setup Guide](docs/setup.md) | Installation, Vaultwarden setup, first run |
-| [Deployment Profiles](docs/deployment-profiles.md) | The hardened container (scratch image, read-only, no capabilities) and the dedicated-VM profile with gVisor and outbound firewall rules, with what each does and does not protect against |
-| [API Reference](docs/api-reference.md) | All endpoints, request/response shapes, error codes |
+| [Setup guide](docs/setup.md) | Installation with Vaultwarden, first run |
+| [Deployment profiles](docs/deployment-profiles.md) | The hardened container (scratch image, read-only, no capabilities) and the dedicated-VM profile with gVisor and outbound firewall rules, with what each does and does not protect against |
+| [API reference](docs/api-reference.md) | All endpoints, request and response shapes, error codes |
 | [Human approval](docs/approvals.md) | Hold requests that use sensitive credentials until a person approves: vault field and key policy, grants, limits, prompts, the Approvals page, and [payment cards](docs/approvals.md#cards-every-use) (off by default; a person approves every single use) |
 | [Read-only and write credentials](docs/read-write-credentials.md) | Give an agent a read-only token it can use freely and a write login it can use only with a person's yes (Proxmox as the example): how sessions inherit the approval, approvers and their one-time codes, approving from a notification, the admin UI or the API, and what an agent sees while it waits |
 | [Deploying with OpenBao or HashiCorp Vault](docs/deploy-kv.md) | Step by step: the store's policy, AppRole role and admin UI accounts, the Compose example in `examples/kv/`, the first request, turning on create and rotate, operations and troubleshooting |
@@ -175,18 +184,19 @@ The [documentation index](docs/README.md) lists every page by what you want to k
 | [Managed credentials](docs/managed-credentials.md) | Let agents create credentials and rotate their passwords with generated values they never see: the managed collection, the `create` and `rotate` policies, approval, charsets, the two-phase rotation, stuck rotations and conflicts, a walkthrough; and [rotation reminders](docs/managed-credentials.md#rotation-reminders): due dates on any item, the daily check and its digest |
 | [Captured sessions](docs/sessions.md) | Keep a login token (JWT, cookie, ticket) inside Ferrowarden: `capture`, `{{session:name}}`, expiry, scoping, limits, Portainer and Proxmox examples |
 | [OpenAPI spec](docs/openapi.yaml) | OpenAPI 3.1 description of the agent and admin API; served at `GET /v1/openapi.json` to holders of a key |
-| [Operations](docs/operations.md) | Unlock modes, key rotation, monitoring, troubleshooting |
-| [Admin Web UI](docs/admin-ui.md) | Optional operator UI: Vaultwarden sign-in with two-step login, sessions, HTTPS and reverse proxy, lockouts |
-| [Security Events](docs/events.md) | Structured event schema for SIEMs; Loki and Wazuh examples in [examples/siem](examples/siem/README.md) |
+| [The native vault backend](docs/native-vault.md) | Vaultwarden as the credential store (the default): how the vault is read, the item formats it accepts, how they are verified |
+| [Operations](docs/operations.md) | Unlock modes, key rotation, monitoring, backup, troubleshooting |
+| [Admin web UI](docs/admin-ui.md) | Optional operator UI: sign-in through Vaultwarden (with two-step login) or through the KV store, sessions, HTTPS and reverse proxy, lockouts |
+| [Security events](docs/events.md) | Structured event schema for SIEMs; Loki and Wazuh examples in [examples/siem](examples/siem/README.md) |
 | [Logging](docs/logging.md) | Log levels, Loki, Wazuh, retention |
 | [Notifications](docs/notifications.md) | Push notifications for blocked requests and security events (Gotify, ntfy, generic webhook): what is sent, rate limits, setup |
 | [Metrics](docs/metrics.md) | Optional Prometheus endpoint on its own token-protected port: every metric, authentication and TLS, what is never a label, and a Grafana dashboard ([examples/grafana](examples/grafana/README.md)) |
 | [TLS](docs/tls.md) | Pangolin reverse proxy and self-signed CA setup |
-| [Agent Skill](docs/agent-skill.md) | Reference doc for agents using the proxy (non-skill format) |
+| [Agent skill](docs/agent-skill.md) | Reference doc for agents using the proxy (non-skill format) |
 | [MCP server](docs/mcp.md) | `ferrowarden-mcp`: MCP tools for agent harnesses, with install and configuration for Claude Code and Claude Desktop |
-| [Roadmap](ROADMAP.md) | Planned work: MCP, OpenAPI, session tokens, agent SSH client |
+| [Roadmap](ROADMAP.md) | Milestones and planned work, including the agent SSH client |
 | [Changelog](CHANGELOG.md) | Release notes and upgrade steps |
-| [Security Policy](SECURITY.md) | How to report a vulnerability privately |
+| [Security policy](SECURITY.md) | How to report a vulnerability privately |
 | [Contributing](CONTRIBUTING.md) | Development setup, checks, and pull request guidelines |
 
 ### Claude Code skill
@@ -201,28 +211,28 @@ cp -r .claude/skills/ferrowarden ~/.claude/skills/ferrowarden
 Copy-Item -Recurse .claude\skills\ferrowarden $env:USERPROFILE\.claude\skills\ferrowarden
 ```
 
-The skill covers endpoint schemas, placeholder syntax, error handling, and worked examples. It has `user-invocable: false` so Claude loads it automatically when the task involves credentialed API calls — no slash command needed.
+The skill covers endpoint schemas, placeholder syntax, error handling, and worked examples. It has `user-invocable: false`, so Claude loads it automatically when the task involves credentialed API calls and no slash command is needed.
 
 ---
 
-## Security Summary
+## Security summary
 
 What Ferrowarden is designed to do, and where it stops:
 
-- Credential values are stored in Vaultwarden (encrypted at rest). Ferrowarden holds the vault in memory as ciphertext (the same encrypted items the server holds), together with the decrypted item names, ids, URIs and field names; it decrypts one value only when a request needs it.
+- Credential values are stored in your vault (Vaultwarden, OpenBao or HashiCorp Vault), not in Ferrowarden. With the native backend, Ferrowarden holds the Vaultwarden vault in memory as ciphertext (the same encrypted items the server holds), together with the decrypted item names, ids, URIs and field names, and decrypts one value only when a request needs it. With the KV backend it holds names, bindings and key names, and reads a value from the store only when a request uses it.
 - In Ferrowarden's process, values are held as `Zeroizing<String>`, which overwrites the memory when the value is dropped. Copies in the HTTP stack's own buffers are outside its control.
 - The agent key is accepted only by the proxy endpoints. It does not authenticate to the vault, and each key's policy is default-deny: it lists the credentials and HTTP methods the key may use.
-- Each credential is bound to the hosts in its vault item's URIs; a request that would send it to another host is refused.
+- Each credential is bound to the hosts in its vault item's URIs (with the KV backend, the `ferrowarden_uris` of the secret); a request that would send it to another host is refused.
 - Outbound targets are checked at DNS-resolution time: the vault endpoint is always refused, and private/internal addresses (including cloud metadata) are refused unless listed in `allowed_targets`.
 - The admin key is enforced environment-only (minimum 32 characters); it cannot be set in a config file.
-- Every security-relevant action of the running server is recorded as a structured security event (credential names, not values; failed authentication included; enrolling an approver or a local account with the `ferrowarden` command line is not an event, see [docs/events.md](docs/events.md)) and can be shipped to stdout, a rotating file or syslog ([docs/events.md](docs/events.md)).
+- Every security-relevant action of the running server is recorded as a structured security event (credential names, not values; failed authentication included; enrolling an approver or a local account with the `ferrowarden` command line is not an event) and can be shipped to stdout, a rotating file or syslog ([docs/events.md](docs/events.md)).
 - Every secret value used in a request (passwords, notes, hidden and text fields, card numbers) is scrubbed from the response body and headers (raw, JSON-escaped, URL-encoded and base64 forms), followed by common credential patterns. Error messages are fixed text and carry no value. Usernames, TOTP codes, boolean fields and values shorter than 4 characters are not matched by value ([docs/security.md](docs/security.md)).
 - A payment card is off unless the operator opts in at startup (`vault.allow_cards`), and then a person approves every single use of it, for that exact request, with no approval window ([docs/approvals.md](docs/approvals.md#cards-every-use)).
 - A credential marked as needing approval is not read from the vault or sent anywhere without a person's decision for that key, item and target. A grant covers the key and origin for the minutes chosen, not only the request that was shown ([docs/approvals.md](docs/approvals.md)).
-- A password that Ferrowarden generates for an agent (`POST /v1/credentials`, or a rotation) never reaches the agent: it is encrypted straight into one managed collection, after a person approved that one operation, and only a placeholder is returned. A rotation edits only items in that collection and never overwrites a person's change. The Ferrowarden account needs edit rights on that collection ([docs/managed-credentials.md](docs/managed-credentials.md)).
+- A password that Ferrowarden generates for an agent (`POST /v1/credentials`, or a rotation) is not returned to the agent: it is written straight into one managed collection (or, with the KV backend, one folder), after a person approved that one operation, and only a placeholder is returned. A rotation edits only items there and does not overwrite a person's change. The Ferrowarden account (or token) needs write rights there and nowhere else ([docs/managed-credentials.md](docs/managed-credentials.md)).
 - A login token captured with `capture` is kept in memory only, per agent key and per origin, and is scrubbed from every response of that key. The agent can still use it while it lives ([docs/sessions.md](docs/sessions.md)).
 
-Limits: scrubbing catches echoes and common patterns, not every transformation a target could apply. The proxy has to use the decrypted credential to make the call, so a compromised Ferrowarden host exposes credentials. Ferrowarden does not stop prompt injection, and the maintainer has not commissioned or published an independent security audit. [Security Model](docs/security.md) lists these and other limits.
+Limits: scrubbing catches echoes and common patterns, not every transformation a target could apply. The proxy has to use the decrypted credential to make the call, so a compromised Ferrowarden host exposes credentials. Ferrowarden does not stop prompt injection, and the maintainer has not commissioned or published an independent security audit. The [Security model](docs/security.md) lists these and other limits.
 
 To report a vulnerability, follow the [Security Policy](SECURITY.md); please don't open a public issue.
 
@@ -230,11 +240,11 @@ To report a vulnerability, follow the [Security Policy](SECURITY.md); please don
 
 ## Contributing
 
-Contributions are welcome — bug reports, docs, tests and code. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, the checks to run before a pull request, and the extra bar for security-sensitive changes. Please report vulnerabilities privately as described in the [Security Policy](SECURITY.md), not in public issues.
+Contributions are welcome: bug reports, docs, tests and code. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, the checks to run before a pull request, and the extra bar for security-sensitive changes. Please report vulnerabilities privately as described in the [Security Policy](SECURITY.md), not in public issues.
 
 ---
 
-## License
+## Licence
 
 Ferrowarden is **source-available** under the [Functional Source License, Version 1.1, ALv2 Future License](LICENSE) (FSL-1.1-ALv2):
 
