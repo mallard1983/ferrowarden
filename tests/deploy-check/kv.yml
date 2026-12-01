@@ -1,0 +1,20 @@
+# tests/deploy-check/kv.yml
+#
+# Compose override for the kv stage of scripts/ci-deploy-check.sh, applied to
+# examples/kv/docker-compose.yml (which the stage starts unmodified).
+#
+# - The image tag is the check's own (DEPLOY_CHECK_IMAGE, set by the script):
+#   the example names ferrowarden:kv, and a check run on a machine that also
+#   runs a deployment from a checkout must not re-tag its image. `build:` stays
+#   as the example has it.
+# - The check sends a request through Ferrowarden to a mock API that serves
+#   HTTPS with a certificate from the same throwaway CA as the store's (the
+#   mock's name, mock-api, is on it). Ferrowarden trusts only public roots for
+#   the targets it forwards to, so it is told to trust that CA, which the
+#   example already mounts for the store.
+# Everything else the stage changes is a documented setting in .env.
+services:
+  ferrowarden:
+    image: ${DEPLOY_CHECK_IMAGE:?set by scripts/ci-deploy-check.sh}
+    environment:
+      FERROWARDEN_FORWARD_CA_FILE: "/run/ca/kv-ca.crt"

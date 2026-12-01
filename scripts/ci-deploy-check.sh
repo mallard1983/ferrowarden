@@ -2,10 +2,11 @@
 # scripts/ci-deploy-check.sh
 #
 # The deploy check (docs/cicd.md): brings up the USER-FACING docker-compose.yml
-# the way a person does, checks it, and checks an in-place upgrade from the
-# previous release.
+# the way a person does, checks it, checks an in-place upgrade from the
+# previous release, and brings up examples/kv/docker-compose.yml (Ferrowarden
+# in front of an external OpenBao) the way docs/deploy-kv.md says.
 #
-#   scripts/ci-deploy-check.sh [all|fresh|upgrade]      (default: all)
+#   scripts/ci-deploy-check.sh [all|fresh|upgrade|kv]      (default: all)
 #
 # fresh    A copy of this checkout, prepared as README.md and docs/setup.md say:
 #          TLS certificate, secret files, a Vaultwarden account with signups on,
@@ -25,12 +26,35 @@
 #          --build`), and it checks: healthy, unlocked, the same agent key
 #          works, the credential still substitutes, the internal CA was kept
 #          and the vault certificate verifies against it.
+# kv       examples/kv/docker-compose.yml, unmodified, in front of a throwaway
+#          OpenBao (the image the test stack uses) that is NOT in dev mode: raft
+#          storage, TLS from a CA generated here, initialised and unsealed here.
+#          The store is configured by the commands of docs/deploy-kv.md
+#          themselves: the script extracts the shell blocks the guide marks
+#          (`<!-- deploy-check: NAME -->`) and runs them in the OpenBao
+#          container, with the policy files of examples/kv/policies/ as they
+#          are. The only change to the text is the API's address (the guide's
+#          example API becomes the check's mock). Checks:
+#            1. ferrowarden and the store are healthy
+#            2. GET /v1/admin/status: vault_backend "kv", locked false
+#            3. the admin UI answers its sign-in page, for the store
+#            4. a secret seeded by the guide is substituted by /v1/forward (the
+#               mock API received the value; only ok or FAIL is printed)
+#            5. the container's environment holds *_FILE paths, never a secret
+#               (the role ID, the secret ID, the admin key)
+#            6. read_only, cap_drop, no-new-privileges, user and the limits are
+#               applied as `docker compose config` says the file declares
+#            7. "Turning on create and rotate": the guide's steps, .env set to a
+#               managed prefix, `docker compose up -d`: the startup check
+#               passes and the status says the managed prefix is usable
+#          There is no upgrade stage for the KV backend: it is new in 0.3.0 and
+#          has no previous release to upgrade from.
 #
 # Everything runs in copies in a temporary directory, under Compose projects of
-# their own (ferrowarden-deploy-check and ferrowarden-deploy-check-upgrade), so
-# it cannot touch the test stack (ferrowarden-test) or a real deployment. Both
-# projects are removed with `down -v` on success and on failure; no other
-# project is ever named. Secrets are generated here, kept in shell variables and
+# their own (ferrowarden-deploy-check, ferrowarden-deploy-check-upgrade and
+# ferrowarden-deploy-check-kv), so it cannot touch the test stack
+# (ferrowarden-test) or a real deployment. The projects are removed with
+# `down -v` on success and on failure; no other project is ever named. Secrets are generated here, kept in shell variables and
 # files in the temporary directory, and never printed. On failure the logs of
 # the containers are printed, unless one holds a generated secret value.
 #
@@ -42,6 +66,8 @@
 #   DEPLOY_CHECK_UPGRADE_FROM   the tag the upgrade starts from (default below)
 #   DEPLOY_CHECK_FRESH_PORTS    "<ferrowarden>:<web vault>" host ports (default 3110:8453)
 #   DEPLOY_CHECK_UPGRADE_PORTS  the same for the upgrade project (default 3111:8454)
+#   DEPLOY_CHECK_KV_PORTS       "<ferrowarden>:<admin UI>" host ports of the kv project (default 3112:3113)
+#   DEPLOY_CHECK_OPENBAO_IMAGE  the store's image (default: the test stack's KV_SERVER_IMAGE default)
 
 set -Eeuo pipefail
 # Names the command that failed (as written, never with its expanded values).
@@ -57,8 +83,10 @@ UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.2.0}"
 
 FRESH_PROJECT="ferrowarden-deploy-check"
 UPGRADE_PROJECT="ferrowarden-deploy-check-upgrade"
+KV_PROJECT="ferrowarden-deploy-check-kv"
 FRESH_PORTS="${DEPLOY_CHECK_FRESH_PORTS:-3110:8453}"
 UPGRADE_PORTS="${DEPLOY_CHECK_UPGRADE_PORTS:-3111:8454}"
+KV_PORTS="${DEPLOY_CHECK_KV_PORTS:-3112:3113}"
 
 SETUP_IMAGE="ferrowarden-deploy-check-setup:local"
 MOCK_IMAGE="ferrowarden-deploy-check-mock-api:local"
@@ -68,6 +96,11 @@ export SETUP_EMAIL="deploy-check@ferrowarden.test"
 # The seeded credential: the item's name, and the URL it may be sent to.
 CRED_NAME="deploy_check_token"
 CRED_URI="https://mock-api:7443"
+# What the agent writes in a placeholder, and the name the listing has. The
+# same for the native stack; the kv stage's secret is in a folder, and a name
+# with a slash is quoted (docs/kv-backend.md).
+CRED_REF="$CRED_NAME"
+CRED_LISTED="$CRED_NAME"
 
 # Git Bash would rewrite /paths in the arguments of the docker command.
 export MSYS_NO_PATHCONV=1
@@ -132,12 +165,12 @@ register_secret() {
     printf '%s\n' "$1" >> "$SECRET_VALUES"
 }
 
-# Removes one of the two deploy-check projects with its volumes. The only
+# Removes one of the three deploy-check projects with its volumes. The only
 # place `down -v` is run, and it refuses every other project name.
 down_project() {
     local project="$1"
     case "$project" in
-        "$FRESH_PROJECT" | "$UPGRADE_PROJECT") ;;
+        "$FRESH_PROJECT" | "$UPGRADE_PROJECT" | "$KV_PROJECT") ;;
         *) echo "refusing to remove project '$project'" >&2; return 1 ;;
     esac
     docker rm -f "${project}-mock-api" > /dev/null 2>&1 || true
@@ -195,13 +228,21 @@ STACK_DIR=""
 IMAGE=""
 FW_PORT=""
 VW_PORT=""
+UI_PORT=""
 TAG=""
+# The directory of the compose file (the project directory): the copy's root
+# for the native stages, examples/kv in it for the kv stage.
+COMPOSE_DIR=""
 COMPOSE_FILES=()
 LONG_RUNNING=()
+# The environment variables the checks look for in ferrowarden's container.
+WANT_ENV=()
 ADMIN_KEY="" MASTER_PW="" CLIENT_ID="" CLIENT_SECRET="" SEED_VALUE="" AGENT_TOKEN=""
+# The kv stage's store: the directory its container mounts, and its image.
+STORE_DIR="" OPENBAO_IMAGE=""
 
 dc() {
-    ( cd "$STACK_DIR" && DEPLOY_CHECK_IMAGE="$IMAGE" docker compose -p "$PROJECT" "${COMPOSE_FILES[@]}" "$@" )
+    ( cd "$COMPOSE_DIR" && DEPLOY_CHECK_IMAGE="$IMAGE" DEPLOY_CHECK_STORE_DIR="$STORE_DIR"         DEPLOY_CHECK_OPENBAO_IMAGE="$OPENBAO_IMAGE" docker compose -p "$PROJECT" "${COMPOSE_FILES[@]}" "$@" )
 }
 
 # ── Copies of the checkout ────────────────────────────────────────────────────
@@ -238,8 +279,12 @@ switch_tree() {
 # ── Preparing a deployment as the README and docs/setup.md say ───────────────
 
 build_helper_images() {
-    say "building the setup/seed image and the mock API image"
-    docker build -q -t "$SETUP_IMAGE" -f "$(hostpath "$ROOT/docker/setup.Dockerfile")" "$(hostpath "$ROOT/docker")" > /dev/null
+    # The setup/seed image (Node) is Vaultwarden's; the kv stage does not use it.
+    if [ "$mode" != "kv" ]; then
+        say "building the setup/seed image"
+        docker build -q -t "$SETUP_IMAGE" -f "$(hostpath "$ROOT/docker/setup.Dockerfile")" "$(hostpath "$ROOT/docker")" > /dev/null
+    fi
+    say "building the mock API image"
     docker build -q -t "$MOCK_IMAGE" "$(hostpath "$ROOT/tests/mock-api")" > /dev/null
 }
 
@@ -353,7 +398,7 @@ EOF
 
 fw_curl() {
     curl -sS --connect-timeout 5 --max-time 60 \
-        --cacert "$(hostpath "$STACK_DIR/certs/server.crt")" "$@"
+        --cacert "$(hostpath "$COMPOSE_DIR/certs/server.crt")" "$@"
 }
 
 # Header files keep the keys out of curl's argument list.
@@ -384,13 +429,14 @@ create_agent_key() {
 # tests/mock-api/server.py on the stack's agent-facing network, as "mock-api",
 # serving HTTPS on 7443 with the internal CA's certificate (whose names include
 # mock-api, see .env above).
-start_mock() {
-    local name="${PROJECT}-mock-api"
+start_mock() { # [pki-dir cert-name key-name]: where the certificate is, default the stack's volume
+    local name="${PROJECT}-mock-api" pki="${PROJECT}_internal-pki" cert="vaultwarden.crt" key="vaultwarden.key"
+    if [ "$#" -gt 0 ]; then pki="$(hostpath "$1")" cert="$2" key="$3"; fi
     docker rm -f "$name" > /dev/null 2>&1 || true
     docker run -d --name "$name" --network "${PROJECT}_agent-facing" --network-alias mock-api \
-        -v "${PROJECT}_internal-pki:/pki:ro" \
+        -v "$pki:/pki:ro" \
         -e MOCK_API_PORT=7777 -e MOCK_API_TLS_PORT=7443 \
-        -e MOCK_API_TLS_CERT=/pki/vaultwarden.crt -e MOCK_API_TLS_KEY=/pki/vaultwarden.key \
+        -e MOCK_API_TLS_CERT="/pki/$cert" -e MOCK_API_TLS_KEY="/pki/$key" \
         "$MOCK_IMAGE" > /dev/null
     local end=$((SECONDS + 60))
     until docker exec "$name" python3 -c "import urllib.request as u; u.urlopen('http://127.0.0.1:7777/__health__')" > /dev/null 2>&1; do
@@ -418,13 +464,18 @@ print("\n".join(n for n, s in c["services"].items() if s.get("restart", "no") !=
     [ "${#LONG_RUNNING[@]}" -gt 0 ] || fail "no long-running service found in the compose file"
 }
 
-# 1. every long-running service healthy; the one-shot finished with 0.
+# 1. every long-running service healthy.
 check_services() {
-    local svc cid state code
+    local svc
     for svc in "${LONG_RUNNING[@]}"; do
         wait_service_healthy "$svc" 240
     done
     ok "healthy: ${LONG_RUNNING[*]}"
+}
+
+# ... and the one-shot of the native stack finished with 0.
+check_internal_certs() {
+    local cid state code
     cid="$(dc ps -aq internal-certs | head -n 1)"
     [ -n "$cid" ] || fail "internal-certs has no container"
     state="$(docker inspect -f '{{.State.Status}}' "$cid")"
@@ -433,15 +484,15 @@ check_services() {
     ok "internal-certs exited 0"
 }
 
-# 2. the vault is the native backend and unlocked.
-check_status() {
-    local resp="$WORK/status-$TAG.json" end=$((SECONDS + 90)) result=""
+# 2. the vault is the expected backend (native or kv) and unlocked.
+check_status() { # backend
+    local want="$1" resp="$WORK/status-$TAG.json" end=$((SECONDS + 90)) result=""
     until result="$(admin_curl -f -o "$(hostpath "$resp")" "https://localhost:$FW_PORT/v1/admin/status" 2> /dev/null \
         && py -c 'import json,sys
 s = json.load(open(sys.argv[1]))
 sys.stdout.write("vault_backend=%s locked=%s" % (s.get("vault_backend"), str(s.get("locked")).lower()))' "$(hostpath "$resp")")" \
-        && [ "$result" = "vault_backend=native locked=false" ]; do
-        [ "$SECONDS" -lt "$end" ] || fail "GET /v1/admin/status: expected vault_backend=native locked=false, got '${result:-no answer}'"
+        && [ "$result" = "vault_backend=$want locked=false" ]; do
+        [ "$SECONDS" -lt "$end" ] || fail "GET /v1/admin/status: expected vault_backend=$want locked=false, got '${result:-no answer}'"
         sleep 3
     done
     ok "GET /v1/admin/status: $result"
@@ -453,7 +504,7 @@ check_forward() {
     path="/api/deploy-check-$(openssl rand -hex 6)"
     cat > "$body" <<EOF
 {"request": {"method": "GET", "url": "$CRED_URI$path",
- "headers": {"Authorization": "Bearer {{vault:$CRED_NAME}}"}}}
+ "headers": {"Authorization": "Bearer {{vault:$CRED_REF}}"}}}
 EOF
     code="$(agent_curl -o "$(hostpath "$resp")" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
         --data-binary "@$(hostpath "$body")" "https://localhost:$FW_PORT/v1/forward")" \
@@ -470,7 +521,7 @@ good = e.get("path", "").startswith(sys.argv[2]) and h.get("authorization") == "
 sys.stdout.write("ok" if good else "fail")' "$(hostpath "$WORK/seed-value-$TAG")" "$path")" || verdict="fail"
     [ "$verdict" = "ok" ] || fail "the mock API did not receive the credential value in the Authorization header"
     rm -f "$body" "$resp"
-    ok "/v1/forward substituted {{vault:$CRED_NAME}}: the mock API received the value"
+    ok "/v1/forward substituted {{vault:$CRED_REF}}: the mock API received the value"
 }
 
 # The agent key works: the credential is in its listing.
@@ -479,9 +530,9 @@ check_agent_key() {
     code="$(agent_curl -o "$(hostpath "$resp")" -w '%{http_code}' "https://localhost:$FW_PORT/v1/credentials")" \
         || fail "GET /v1/credentials failed"
     [ "$code" = "200" ] || fail "GET /v1/credentials with the agent key answered HTTP $code"
-    grep -q "\"$CRED_NAME\"" "$resp" || fail "the agent key's listing does not hold $CRED_NAME"
+    grep -q "\"$CRED_LISTED\"" "$resp" || fail "the agent key's listing does not hold $CRED_LISTED"
     rm -f "$resp"
-    ok "the agent key works and lists $CRED_NAME"
+    ok "the agent key works and lists $CRED_LISTED"
 }
 
 # 4. the environments name secret files, they hold no secret.
@@ -501,10 +552,7 @@ check_environments() {
         [ -z "$names" ] || fail "$svc has secret-looking variables that are not *_FILE paths: $(echo "$names" | tr '\n' ' ')"
         if [ "$svc" = "ferrowarden" ]; then
             # Control: this is the right container, and it names the files.
-            for want in FERROWARDEN_ADMIN_KEY_FILE=/run/secrets/ferrowarden_admin_key \
-                FERROWARDEN_UNLOCK_FILE=/run/secrets/bw_master_password \
-                FERROWARDEN_VAULT_CLIENT_ID_FILE=/run/secrets/bw_client_id \
-                FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret; do
+            for want in "${WANT_ENV[@]}"; do
                 grep -qx "$want" "$envfile" || fail "ferrowarden's environment lacks $want"
             done
         fi
@@ -514,7 +562,7 @@ check_environments() {
 }
 
 # 5. the hardening docker-compose.yml declares is what docker applies.
-check_hardening() {
+check_hardening() { # the services that must have a container, comma-separated
     local json="$WORK/config-$TAG.json" pairs=() id svc
     dc config --format json > "$json" || fail "docker compose config failed"
     for id in $(dc ps -aq); do
@@ -523,6 +571,7 @@ check_hardening() {
     done
     py -c 'import json, subprocess, sys
 cfg = json.load(open(sys.argv[1]))["services"]
+required = set(sys.argv[2].split(","))
 # What the file must keep declaring (the check follows the file, but a file
 # that dropped its hardening must not pass): service -> (read_only, cap_drop).
 floor = {"ferrowarden": (True, ["ALL"]), "internal-certs": (True, ["ALL"])}
@@ -530,7 +579,7 @@ floor = {"ferrowarden": (True, ["ALL"]), "internal-certs": (True, ["ALL"])}
 image_user = {"ferrowarden": "999:999"}
 bad = []
 seen = set()
-for pair in sys.argv[2:]:
+for pair in sys.argv[3:]:
     name, cid = pair.split("=", 1)
     seen.add(name)
     s = cfg[name]
@@ -541,7 +590,7 @@ for pair in sys.argv[2:]:
     want_opt = sorted(s.get("security_opt", []))
     if name in floor and (want_ro, want_caps) != (floor[name][0], floor[name][1]):
         bad.append("%s: the compose file no longer declares read_only/cap_drop ALL" % name)
-    if name in ("ferrowarden", "internal-certs", "vaultwarden") and "no-new-privileges:true" not in want_opt:
+    if name in ("ferrowarden", "internal-certs", "vaultwarden", "openbao") and "no-new-privileges:true" not in want_opt:
         bad.append("%s: the compose file no longer declares no-new-privileges" % name)
     checks = [
         ("read_only", want_ro, bool(hc.get("ReadonlyRootfs"))),
@@ -562,12 +611,12 @@ for pair in sys.argv[2:]:
             bad.append("%s: %s is %r, the compose file declares %r" % (name, key, got, want))
     print("  %s: read_only=%s cap_drop=%s security_opt=%s user=%s" % (
         name, want_ro, want_caps, want_opt, want_user if want_user is not None else "(image default)"))
-if not {"ferrowarden", "internal-certs", "vaultwarden"} <= seen:
+if not required <= seen:
     bad.append("a service of the stack has no container")
 if bad:
     sys.stderr.write("\n".join(bad) + "\n")
-    sys.exit(1)' "$(hostpath "$json")" "${pairs[@]}" || fail "the hardening applied differs from docker-compose.yml"
-    ok "read_only, cap_drop, security_opt, user and limits are applied as docker-compose.yml declares"
+    sys.exit(1)' "$(hostpath "$json")" "$1" "${pairs[@]}" || fail "the hardening applied differs from what the compose files declare"
+    ok "read_only, cap_drop, security_opt, user and limits are applied as the compose files declare"
 }
 
 # The published CA bundle and the web vault's certificate (docs/tls.md).
@@ -606,6 +655,7 @@ start_stage() { # project tag image ports
     FW_PORT="${4%%:*}" VW_PORT="${4##*:}"
     AGENT_TOKEN=""
     STACK_DIR="$WORK/$TAG"
+    COMPOSE_DIR="$STACK_DIR"
     ACTIVE_PROJECTS+=("$PROJECT")
     # A leftover of an interrupted earlier run (these two names only).
     down_project "$PROJECT"
@@ -621,6 +671,10 @@ stage_fresh() {
     local began=$SECONDS
     say "== fresh deploy of this checkout's docker-compose.yml =="
     start_stage "$FRESH_PROJECT" fresh "ferrowarden-deploy-check:fresh" "$FRESH_PORTS"
+    WANT_ENV=(FERROWARDEN_ADMIN_KEY_FILE=/run/secrets/ferrowarden_admin_key
+        FERROWARDEN_UNLOCK_FILE=/run/secrets/bw_master_password
+        FERROWARDEN_VAULT_CLIENT_ID_FILE=/run/secrets/bw_client_id
+        FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret)
     copy_working_tree "$STACK_DIR"
     COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
     prepare_files
@@ -633,12 +687,13 @@ stage_fresh() {
     load_long_running
     start_mock
     check_services
-    check_status
+    check_internal_certs
+    check_status native
     create_agent_key
     check_agent_key
     check_forward
     check_environments
-    check_hardening
+    check_hardening ferrowarden,internal-certs,vaultwarden
     check_vault_certificate
     finish_stage
     say "fresh deploy: passed in $((SECONDS - began)) s"
@@ -648,6 +703,10 @@ stage_upgrade() {
     local began=$SECONDS
     say "== upgrade in place from $UPGRADE_FROM_TAG =="
     start_stage "$UPGRADE_PROJECT" upgrade "ferrowarden-deploy-check:upgrade" "$UPGRADE_PORTS"
+    WANT_ENV=(FERROWARDEN_ADMIN_KEY_FILE=/run/secrets/ferrowarden_admin_key
+        FERROWARDEN_UNLOCK_FILE=/run/secrets/bw_master_password
+        FERROWARDEN_VAULT_CLIENT_ID_FILE=/run/secrets/bw_client_id
+        FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret)
     copy_release_tree "$STACK_DIR"
     # The previous release as a person runs it: its own compose file. Only the
     # image tag differs (images.yml).
@@ -662,7 +721,8 @@ stage_upgrade() {
     dc up -d --build
     load_long_running
     check_services
-    check_status
+    check_internal_certs
+    check_status native
     create_agent_key
     check_agent_key
     local old_ca="$WORK/ca-before-$TAG.crt" old_crt="$WORK/vaultwarden-before-$TAG.crt"
@@ -679,26 +739,282 @@ stage_upgrade() {
     load_long_running
     start_mock
     check_services
-    check_status
+    check_internal_certs
+    check_status native
     check_agent_key
     check_forward
     check_ca_kept "$old_ca"
     check_vault_certificate
     check_environments
-    check_hardening
+    check_hardening ferrowarden,internal-certs,vaultwarden
     finish_stage
     say "upgrade: passed in $((SECONDS - began)) s"
+}
+
+# ── The kv stage: examples/kv in front of a throwaway OpenBao ────────────────
+
+# The operator token of the throwaway store (the guide has a person export
+# their own). The check made the store, so the init and the unseal are its
+# own: the guide starts with a store that is already running.
+KV_ROOT_TOKEN=""
+
+# One command in the store's container, as the invoking user (the files the
+# guide's commands write are then ours, as on a person's workstation), in the
+# example's directory, with the settings the guide has a person export. The
+# operator token goes in through the environment of the process, never an
+# argument.
+store_exec() {
+    (
+        export BAO_TOKEN="$KV_ROOT_TOKEN"
+        dc exec -T --user "$(id -u):$(id -g)" -w /work \
+            -e HOME=/tmp -e BAO_TOKEN -e BAO_ADDR=https://127.0.0.1:8200 -e BAO_CACERT=/work/ca/kv-ca.crt \
+            openbao "$@"
+    )
+}
+
+# The shell blocks of the guide marked `<!-- deploy-check: NAME -->`, in order,
+# as one script on standard output. A marker not followed by a fence is an error.
+guide_blocks() { # name
+    "$PYTHON" -I -c '
+import re, sys
+name, path = sys.argv[1], sys.argv[2]
+lines = open(path, encoding="utf8").read().replace("\r\n", "\n").split("\n")
+out, found, i = [], 0, 0
+while i < len(lines):
+    m = re.fullmatch(r"<!-- deploy-check: (\S+) -->", lines[i].strip())
+    i += 1
+    if not m or m.group(1) != name:
+        continue
+    if i >= len(lines) or lines[i].strip() != "```sh":
+        sys.exit("a deploy-check marker is not followed by a sh block")
+    i += 1
+    while i < len(lines) and lines[i].strip() != "```":
+        out.append(lines[i])
+        i += 1
+    i += 1
+    found += 1
+if not found:
+    sys.exit("no block is marked deploy-check: " + name)
+sys.stdout.write("\n".join(out) + "\n")' "$1" "$(hostpath "$STACK_DIR/docs/deploy-kv.md")" | tr -d '\r'
+}
+
+# Runs the guide's blocks of that name in the store's container. The text is the
+# guide's, except that its example API, https://api.example.com, is the check's
+# mock. Standard output (which can hold an authenticator link) is dropped;
+# errors are shown.
+run_guide() { # name
+    local name="$1" file="$COMPOSE_DIR/.deploy-check-$1.sh"
+    guide_blocks "$name" | sed "s|https://api.example.com|$CRED_URI|g" > "$file" \
+        || fail "could not read the guide's $name blocks"
+    store_exec sh -eu "/work/.deploy-check-$name.sh" > /dev/null || fail "the guide's $name commands failed"
+    rm -f "$file"
+}
+
+# The throwaway CA, and the certificate the store and the mock API serve (both
+# names are on it, and localhost for the commands run inside the container).
+make_store_pki() {
+    local pki="$WORK/kv-pki"
+    mkdir -p "$pki" "$WORK/kv-store"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+        -keyout "$(hostpath "$pki/ca.key")" -out "$(hostpath "$pki/ca.crt")" -subj "/CN=deploy-check-ca" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        > /dev/null 2>&1 || fail "generating the CA failed"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -keyout "$(hostpath "$WORK/kv-store/server.key")" -out "$(hostpath "$pki/server.csr")" -subj "/CN=openbao" \
+        > /dev/null 2>&1 || fail "generating the store's key failed"
+    printf 'subjectAltName=DNS:openbao,DNS:mock-api,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' \
+        > "$pki/server.ext"
+    openssl x509 -req -in "$(hostpath "$pki/server.csr")" -CA "$(hostpath "$pki/ca.crt")" -CAkey "$(hostpath "$pki/ca.key")" \
+        -CAcreateserial -days 2 -extfile "$(hostpath "$pki/server.ext")" -out "$(hostpath "$WORK/kv-store/server.crt")" \
+        > /dev/null 2>&1 || fail "signing the store's certificate failed"
+    cp "$pki/ca.crt" "$WORK/kv-store/ca.crt"
+    cp "$OVERRIDES/openbao.hcl" "$WORK/kv-store/openbao.hcl"
+    # The container is root without capabilities: it reads a key that others
+    # can read. A throwaway key, in a directory only this script can enter.
+    chmod 644 "$WORK/kv-store/server.key"
+}
+
+# The guide's step 3, on the host: Ferrowarden's own certificate, the admin
+# key, the CA file and the .env. The store's role ID and secret ID are made by
+# the guide's commands (run_guide store).
+prepare_kv_files() {
+    local d="$COMPOSE_DIR"
+    say "preparing the files of the example ($PROJECT)"
+    mkdir -p "$d/ca" "$d/secrets" "$d/certs"
+    cp "$WORK/kv-pki/ca.crt" "$d/ca/kv-ca.crt"
+    chmod 644 "$d/ca/kv-ca.crt"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+        -keyout "$(hostpath "$d/certs/server.key")" -out "$(hostpath "$d/certs/server.crt")" \
+        -subj "/CN=ferrowarden" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+        > /dev/null 2>&1 || fail "generating the TLS certificate failed"
+    openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 48 > "$d/secrets/ferrowarden_admin_key"
+    ADMIN_KEY="$(cat "$d/secrets/ferrowarden_admin_key")"
+    register_secret "$ADMIN_KEY"
+    # .env: the example's own, with the store's address, the ports (clear of
+    # the test stack) and the one private target the check's agent may reach.
+    sed -e 's|^KV_ADDRESS=.*|KV_ADDRESS=https://openbao:8200|' \
+        -e 's|^FERROWARDEN_PUBLISH=.*|FERROWARDEN_PUBLISH=127.0.0.1|' \
+        -e "s|^FERROWARDEN_PORT=.*|FERROWARDEN_PORT=$FW_PORT|" \
+        -e "s|^FERROWARDEN_UI_PORT=.*|FERROWARDEN_UI_PORT=$UI_PORT|" \
+        -e 's|^FERROWARDEN_ALLOWED_TARGETS=.*|FERROWARDEN_ALLOWED_TARGETS=mock-api|' \
+        "$d/.env.example" > "$d/.env"
+    grep -q '^KV_ADDRESS=https://openbao:8200$' "$d/.env" || fail ".env.example no longer has a KV_ADDRESS line"
+}
+
+# The guide's ownership step (Linux only), after its commands made the files.
+own_kv_files() {
+    local d="$COMPOSE_DIR"
+    local f
+    if is_linux; then
+        as_root chown 999:999 "$d/certs/server.key" "$d/secrets/kv_role_id" "$d/secrets/kv_secret_id" "$d/secrets/ferrowarden_admin_key"
+        as_root chmod 600 "$d"/secrets/*
+        as_root chmod 400 "$d/certs/server.key"
+    else
+        # Docker Desktop, where the guide needs no chown: its commands run on
+        # the person's own machine. Here they ran in a container, as another
+        # user, and the files they made are mode 600 and owned by that user:
+        # ferrowarden (999) could not read them. Written again from this side,
+        # as the CLI on the person's machine would have written them.
+        for f in kv_role_id kv_secret_id; do
+            printf '%s' "$(cat "$d/secrets/$f")" > "$d/secrets/$f.host"
+            mv -f "$d/secrets/$f.host" "$d/secrets/$f"
+        done
+    fi
+}
+
+# The throwaway store, up, initialised (one key share) and unsealed. The root
+# token and the unseal key go to files of the check and to the secrets
+# registry; the unseal key reaches the server on standard input.
+start_store() {
+    local end=$((SECONDS + 90))
+    say "starting the store (OpenBao, server mode, TLS)"
+    dc up -d openbao
+    until store_exec bao status > /dev/null 2>&1 || [ "$?" -eq 2 ]; do
+        [ "$SECONDS" -lt "$end" ] || fail "the store did not answer within 90 s"
+        sleep 2
+    done
+    store_exec bao operator init -key-shares=1 -key-threshold=1 -format=json > "$WORK/store-init.json" \
+        || fail "the store's init failed"
+    py -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+open(sys.argv[2], "w").write(d["root_token"])
+open(sys.argv[3], "w").write(d["unseal_keys_b64"][0])' \
+        "$(hostpath "$WORK/store-init.json")" "$(hostpath "$WORK/store-root-token")" "$(hostpath "$WORK/store-unseal-key")" \
+        || fail "the store's init answer was not what was expected"
+    rm -f "$WORK/store-init.json"
+    chmod 600 "$WORK/store-root-token" "$WORK/store-unseal-key"
+    KV_ROOT_TOKEN="$(cat "$WORK/store-root-token")"
+    register_secret "$KV_ROOT_TOKEN"
+    register_secret "$(cat "$WORK/store-unseal-key")"
+    store_exec bao write sys/unseal key=- < "$WORK/store-unseal-key" > /dev/null || fail "unsealing the store failed"
+    end=$((SECONDS + 60))
+    until store_exec bao secrets list > /dev/null 2>&1; do
+        [ "$SECONDS" -lt "$end" ] || fail "the store did not become active within 60 s"
+        sleep 2
+    done
+    ok "the store is initialised, unsealed and active"
+}
+
+# The seeded secret's value is in a file before the guide's seed block reads
+# it (the guide has a person type it), and is kept for the comparison at the mock.
+make_seed_file() {
+    SEED_VALUE="deploy-check-$(openssl rand -hex 16)"
+    register_secret "$SEED_VALUE"
+    printf '%s' "$SEED_VALUE" > "$WORK/seed-value-$TAG"
+    printf '%s' "$SEED_VALUE" > "$COMPOSE_DIR/example-token"
+}
+
+# 3. the admin UI answers its sign-in page, for the store.
+check_ui_login() {
+    local page="$WORK/ui-login-$TAG.html" code
+    code="$(fw_curl -o "$(hostpath "$page")" -w '%{http_code}' "https://localhost:$UI_PORT/ui/login")" \
+        || fail "GET /ui/login failed"
+    [ "$code" = "200" ] || fail "GET /ui/login answered HTTP $code"
+    grep -q 'Sign in with your' "$page" || fail "the sign-in page is not the KV store's"
+    rm -f "$page"
+    ok "the admin UI serves the store's sign-in page"
+}
+
+# 7. the managed prefix: the guide's steps, then the start check passes.
+check_managed() {
+    local resp="$WORK/status-managed-$TAG.json" end=$((SECONDS + 90)) result=""
+    say "turning on create and rotate, as the guide says"
+    run_guide managed
+    sed -i 's|^KV_MANAGED_PREFIX=.*|KV_MANAGED_PREFIX=agents/managed/|' "$COMPOSE_DIR/.env"
+    grep -q '^KV_MANAGED_PREFIX=agents/managed/$' "$COMPOSE_DIR/.env" || fail ".env.example has no KV_MANAGED_PREFIX line"
+    dc up -d
+    check_services
+    until result="$(admin_curl -f -o "$(hostpath "$resp")" "https://localhost:$FW_PORT/v1/admin/status" 2> /dev/null \
+        && py -c 'import json,sys
+s = json.load(open(sys.argv[1]))
+m = s.get("managed_collection") or {}
+sys.stdout.write("backend=%s locked=%s configured=%s usable=%s" % (s.get("vault_backend"), str(s.get("locked")).lower(), str(m.get("configured")).lower(), str(m.get("usable")).lower()))' "$(hostpath "$resp")")" \
+        && [ "$result" = "backend=kv locked=false configured=true usable=true" ]; do
+        [ "$SECONDS" -lt "$end" ] || fail "with a managed prefix: expected backend=kv locked=false configured=true usable=true, got '${result:-no answer}'"
+        sleep 3
+    done
+    ok "with KV_MANAGED_PREFIX and the managed policy the start check passes: $result"
+}
+
+stage_kv() {
+    local began=$SECONDS
+    say "== examples/kv in front of a throwaway OpenBao =="
+    start_stage "$KV_PROJECT" kv "ferrowarden-deploy-check:kv" "$KV_PORTS"
+    UI_PORT="$VW_PORT"
+    COMPOSE_DIR="$STACK_DIR/examples/kv"
+    STORE_DIR="$(hostpath "$WORK/kv-store")"
+    OPENBAO_IMAGE="${DEPLOY_CHECK_OPENBAO_IMAGE:-$(sed -n 's/.*KV_SERVER_IMAGE:-\([^}]*\)}.*/\1/p' "$ROOT/docker-compose.test.yml" | head -n 1)}"
+    [ -n "$OPENBAO_IMAGE" ] || fail "could not read the store's image from docker-compose.test.yml"
+    CRED_REF="'apps/example-api'"
+    CRED_LISTED="apps/example-api"
+    WANT_ENV=(FERROWARDEN_ADMIN_KEY_FILE=/run/secrets/ferrowarden_admin_key
+        FERROWARDEN_VAULT__KV__ROLE_ID_FILE=/run/secrets/kv_role_id
+        FERROWARDEN_VAULT__KV__SECRET_ID_FILE=/run/secrets/kv_secret_id)
+    copy_working_tree "$STACK_DIR"
+    COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/kv.yml")" -f "$(hostpath "$OVERRIDES/openbao.yml")")
+    make_store_pki
+    prepare_kv_files
+    write_headers
+    start_store
+    say "the guide's store steps (docs/deploy-kv.md, step 2)"
+    make_seed_file
+    run_guide store
+    run_guide seed
+    run_guide ui
+    { [ -s "$COMPOSE_DIR/secrets/kv_role_id" ] && [ -s "$COMPOSE_DIR/secrets/kv_secret_id" ]; } \
+        || fail "the guide's commands did not make the role ID and the secret ID files"
+    register_secret "$(cat "$COMPOSE_DIR/secrets/kv_role_id")"
+    register_secret "$(cat "$COMPOSE_DIR/secrets/kv_secret_id")"
+    [ ! -e "$COMPOSE_DIR/example-token" ] || fail "the guide's seed block left the value file"
+    ok "the store is configured: policy, role, a seeded secret, an admin UI account"
+    own_kv_files
+    say "docker compose up -d --build (builds the image)"
+    dc up -d --build
+    load_long_running
+    start_mock "$WORK/kv-store" server.crt server.key
+    check_services
+    check_status kv
+    check_ui_login
+    create_agent_key
+    check_agent_key
+    check_forward
+    check_environments
+    check_hardening ferrowarden,openbao
+    check_managed
+    finish_stage
+    say "kv: passed in $((SECONDS - began)) s"
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 mode="${1:-all}"
 case "$mode" in
-    all | fresh | upgrade) ;;
-    *) echo "usage: $0 [all|fresh|upgrade]" >&2; exit 2 ;;
+    all | fresh | upgrade | kv) ;;
+    *) echo "usage: $0 [all|fresh|upgrade|kv]" >&2; exit 2 ;;
 esac
 
 build_helper_images
 if [ "$mode" = "all" ] || [ "$mode" = "fresh" ]; then stage_fresh; fi
 if [ "$mode" = "all" ] || [ "$mode" = "upgrade" ]; then stage_upgrade; fi
+if [ "$mode" = "all" ] || [ "$mode" = "kv" ]; then stage_kv; fi
 say "all checks passed"
