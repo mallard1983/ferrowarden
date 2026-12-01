@@ -149,7 +149,7 @@ $env:VAULTWARDEN_SIGNUPS_ALLOWED = 'true'; docker compose up -d vaultwarden; Rem
 
 This first runs the one-shot `internal-certs` service (`ferrowarden internal-certs`, from the Ferrowarden image: no Node.js, shell or openssl), which creates a private CA and Vaultwarden's certificate in the `internal-pki` volume, or keeps the ones already there. Vaultwarden serves **HTTPS** on the internal network, and Ferrowarden, which requires an `https://` vault URL (plain `http://` is accepted only for loopback hosts, for tests), trusts that CA (`vault.ca_file`).
 
-Browse to **https://127.0.0.1:8443** (or your `VAULTWARDEN_DOMAIN`). Browsing directly, the browser warns about the certificate because the internal CA issued it. Accept the warning, or install `ca.crt` from the `internal-pki` volume as a trusted CA (`docker compose cp internal-certs:/pki/ca.crt .` after a run). Behind a reverse proxy with its own certificate there is no warning.
+Browse to **https://127.0.0.1:8443** (or your `VAULTWARDEN_DOMAIN`). Browsing directly, the browser warns about the certificate because the internal CA issued it. Accept the warning, or install the published CA bundle as a trusted CA (`docker compose cp ferrowarden:/ca-public/ca.crt .`). Install the published bundle rather than `/pki/ca.crt`: while the CA renews, the bundle also holds the next CA, so the browser keeps trusting Vaultwarden after the switch ([tls.md](tls.md#importing-a-bundle-of-two-cas)). Behind a reverse proxy with its own certificate there is no warning.
 
 In the web vault:
 1. **Create account** with your email and the master password you wrote to `secrets/bw_master_password`.

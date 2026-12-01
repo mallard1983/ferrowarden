@@ -445,7 +445,7 @@ Ferrowarden reads the certificate files at startup and does not reload them live
 1. Replace `certs/server.crt` and `certs/server.key` with the new files. On a Linux host, give the new key the same ownership as before: `sudo chown 999:999 certs/server.key && sudo chmod 400 certs/server.key` (the old key is owned by UID 999, so replacing it needs `sudo` too).
 2. Restart the ferrowarden container: `docker compose restart ferrowarden`
 
-If you are rotating because the CA is compromised, you must also issue the server certificate again from a new CA and install the new CA on all machines.
+If you are rotating because the CA key is compromised, a new server certificate is not enough: whoever holds the old CA key can issue certificates that every machine trusting the old CA accepts. Make a new CA ([Step 1](#step-1-generate-the-root-ca)), issue the server certificate from it, install the new CA on every connecting machine, and **remove the old CA from each of their trust stores** ([Step 4](#step-4-trust-the-ca-on-each-connecting-machine) shows where they are). Then check on each machine that the old CA is no longer in its trust store, and that `curl https://<host>:3000/health` (no `--cacert`, no `-k`) still succeeds with the new certificate.
 
 ---
 

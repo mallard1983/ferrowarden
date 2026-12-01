@@ -84,7 +84,7 @@ FERROWARDEN_LOG_LEVEL: "ferrowarden=debug,tower_http=warn"
 
 Log level is read once at startup and cannot be changed at runtime. This is intentional. The level applies to application logs only: **security events are written whatever `FERROWARDEN_LOG_LEVEL` says**, so lowering it cannot suppress the audit trail. They are written to the sinks that are enabled, though: with `events.stdout = false` and no file or syslog sink, only the in-memory ring buffer behind `GET /v1/admin/audit` keeps them.
 
-Changing the log level requires a `docker compose restart ferrowarden`, which shows up as a container restart in Docker logs and your monitoring system, so a drop in verbosity leaves a visible restart behind. If you see an unexpected log level drop followed by suspicious activity, the restart timestamp bounds the window of reduced visibility.
+Changing the log level means editing `FERROWARDEN_LOG_LEVEL` and recreating the container with `docker compose up -d ferrowarden` (`docker compose restart` keeps the old environment, so the new level would not apply). That shows up as a container restart in Docker logs and your monitoring system, so a drop in verbosity leaves a visible restart behind. If you see an unexpected log level drop followed by suspicious activity, the restart timestamp bounds the window of reduced visibility.
 
 ---
 
