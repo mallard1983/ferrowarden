@@ -8,6 +8,7 @@ This page describes what it does, how to turn it on and where it stops. For the 
 
 ## Contents
 
+- [The approval flow](#the-approval-flow)
 - [Two kinds of approval](#two-kinds-of-approval)
 - [Cards: every use](#cards-every-use)
 - [Which credentials need approval](#which-credentials-need-approval)
@@ -22,6 +23,54 @@ This page describes what it does, how to turn it on and where it stops. For the 
 - [Events and metrics](#events-and-metrics)
 - [What ends a grant or an approval](#what-ends-a-grant-or-an-approval)
 - [What this does not protect against](#what-this-does-not-protect-against)
+
+## The approval flow
+
+One forward request that needs a person's yes, from the agent's request to the target's answer. The gate is the last check of `POST /v1/forward` ([What the agent sees](#what-the-agent-sees) lists the answers, [Deciding](#deciding) the three ways to decide).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Agent
+    participant F as Ferrowarden
+    participant N as Notifier
+    participant H as Approver
+    participant T as Target service
+
+    A->>F: POST /v1/forward with a credential that needs approval
+    Note over F: every other check has passed.<br/>Nothing is read from the vault, nothing is sent.
+    alt a live grant covers this key, these items and this origin
+        F->>T: the request goes on: value read, request sent
+    else a person denied it within approval.pending_ttl_secs
+        F-->>A: 403 approval_denied, at once, with no new prompt
+    else this key has too many open or recent approvals
+        F-->>A: 429 approval_limit_reached
+    else a decision is needed
+        opt no approval is open yet for this key, origin and items
+            F->>N: prompt: key, credential names, method, host, port, path, link
+            N-->>H: push message
+        end
+        Note over F: the request is held for up to approval.wait_secs
+        alt approved while the request waits
+            H->>F: approve: in the admin UI (signed in), through the admin API<br/>(admin key, approver name and code) or on the link page (name and code)
+            F->>F: a grant for the minutes chosen, then every check runs again
+            F->>T: value read now, request sent
+            T-->>F: response
+            F-->>A: scrubbed response
+        else denied while the request waits
+            H->>F: deny
+            F-->>A: 403 approval_denied
+        else nobody decides in time
+            F-->>A: 403 approval_pending with the approval id
+            Note over F: the approval stays open for approval.pending_ttl_secs
+            H->>F: approve, later
+            A->>F: the same request again
+            F->>T: a live grant covers it now, so it goes on
+        end
+    end
+```
+
+A card use, an item whose cap is 0, a create and a rotate are approved for **one request** or operation: the approval is used up by it and no grant is made ([Two kinds of approval](#two-kinds-of-approval), [Cards](#cards-every-use)). The agent's own key can never decide, and the admin key alone cannot either: approving without the admin UI takes an approver's one-time code.
 
 ## Two kinds of approval
 

@@ -10,6 +10,7 @@ This page describes what it does and where it stops. For the API itself see [api
 
 ## Contents
 
+- [The life of a session](#the-life-of-a-session)
 - [Log in and capture](#log-in-and-capture)
 - [Use a session](#use-a-session)
 - [Sources](#sources)
@@ -25,6 +26,41 @@ This page describes what it does and where it stops. For the API itself see [api
 - [Example: Portainer](#example-portainer)
 - [Example: Proxmox](#example-proxmox)
 - [What this does not protect against](#what-this-does-not-protect-against)
+
+## The life of a session
+
+A session is captured by one request, used by later ones, and ends for one of the reasons in the last block. The token is on the Ferrowarden side of the line the whole time: the agent sees `[CAPTURED:name]` and nothing else.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Agent
+    participant F as Ferrowarden
+    participant S as Session store (memory only)
+    participant T as Target service
+
+    Note over A,T: Capture
+    A->>F: forward: a login request with a capture entry
+    F->>F: the usual checks, and the approval gate if a credential needs it
+    F->>T: the login, with the credential substituted
+    T-->>F: response that holds a token
+    F->>S: keep the value under (agent key, name),<br/>bound to the login's origin, with its lifetime
+    F->>F: scrub the response: the token becomes CAPTURED:name,<br/>and so does every other session value of this key
+    F-->>A: the scrubbed response and the capture status
+
+    Note over A,T: Use
+    A->>F: forward: a session placeholder in a header or the body
+    F->>S: is it this key's, live, and from the target's origin?
+    S-->>F: the value, or the same 422 for absent, expired or another key's
+    F->>F: the approval gate again, for the credentials the session came from
+    F->>T: the request with the token substituted
+    T-->>F: response
+    F-->>A: the scrubbed response
+
+    Note over S: A session ends when<br/>the agent deletes it, its key is revoked or its policy changes,<br/>the vault locks, a credential it was captured with changes,<br/>its lifetime runs out, or Ferrowarden restarts
+```
+
+The order of the checks on a request that uses a session is in [Use a session](#use-a-session); every cause that ends a session, with its `session_delete` cause, is in [What ends a session](#what-ends-a-session).
 
 ## Log in and capture
 
