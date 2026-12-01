@@ -160,6 +160,7 @@ Already running [OpenBao](https://openbao.org) or HashiCorp Vault? Ferrowarden c
 |---|---|
 | [Architecture](docs/architecture.md) | System design, data flow, component decisions |
 | [Security Model](docs/security.md) | Threat model, security properties, limits, design rationale |
+| [Verifying a release](docs/verifying-releases.md) | Check that a release is what it says: the signed tag, the checksums, the build provenance and the SBOM, and what those prove and do not |
 | [Setup Guide](docs/setup.md) | Installation, Vaultwarden setup, first run |
 | [Deployment Profiles](docs/deployment-profiles.md) | The hardened container (scratch image, read-only, no capabilities) and the dedicated-VM profile with gVisor and outbound firewall rules, with what each does and does not protect against |
 | [API Reference](docs/api-reference.md) | All endpoints, request/response shapes, error codes |

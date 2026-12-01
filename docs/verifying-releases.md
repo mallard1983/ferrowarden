@@ -1,0 +1,137 @@
+# Verifying a release
+
+Ferrowarden holds your passwords and API keys, so you should not have to take a release on trust. This page shows how to check, with public tools, that a release is what it says it is: the source was tagged by the maintainer, and the binaries were built from that tag by this repository's release workflow, from the dependencies the SBOM lists.
+
+Each check is independent. Do the ones that match how you install:
+
+| You install by | Check |
+|---|---|
+| Docker Compose from the repository (the usual way) | [1. The tag](#1-the-tag-is-signed-by-the-maintainer), then build from it |
+| A release archive (`ferrowarden`, `ferrowarden-mcp`) | [2. The archive](#2-the-archive-matches-the-release-and-was-built-by-the-workflow), and [1](#1-the-tag-is-signed-by-the-maintainer) for the source it came from |
+| Reviewing the dependencies | [3. The SBOM](#3-the-sbom-lists-what-the-release-is-built-from) |
+
+What these checks prove, and what they do not, is at the [end of the page](#what-this-proves-and-what-it-does-not).
+
+## What a release is
+
+A release `vX.Y.Z` is:
+
+- **A signed, annotated git tag** `vX.Y.Z` on the commit it was built from. The release workflow refuses to build from a tag that is not signed by one of the maintainer's signing keys on GitHub (`verify-tag` in `.github/workflows/release.yml`).
+- **Archives** `ferrowarden-X.Y.Z-<target>.tar.gz` (`.zip` on Windows) for Linux x86_64 and aarch64, macOS on Apple silicon and Windows x86_64. Each holds `ferrowarden`, `ferrowarden-mcp`, `LICENSE` and `README.md`.
+- **`SHA256SUMS`**: the SHA-256 of each archive.
+- **`ferrowarden-X.Y.Z.cdx.json`**: the SBOM, a [CycloneDX](https://cyclonedx.org/) list of every crate the release is built from, with its version, licence and checksum.
+- **Attestations** on each archive, signed by GitHub Actions through [Sigstore](https://www.sigstore.dev/): a [SLSA](https://slsa.dev/) build provenance (which workflow, from which commit and tag, built it) and the SBOM.
+
+There is no published Docker image: the Compose deployment builds the image on your machine from the source you checked out ([setup.md](setup.md)).
+
+## 1. The tag is signed by the maintainer
+
+The maintainer signs every release tag with an SSH key that is registered on their GitHub profile as a **signing key**. You can see the key in three places, which should agree:
+
+- GitHub's API: `https://api.github.com/users/mallard1983/ssh_signing_keys`;
+- the tag on GitHub shows **Verified** next to it;
+- its fingerprint, as of v0.3.0:
+
+  ```text
+  SHA256:Nagtn8rLSDY+5JDWdE6rP3U4yqfoRE5qePo/aV0LtZM (ED25519)
+  ```
+
+  If the maintainer changes the key, the release notes of the first release signed with the new one say so.
+
+To check a tag yourself, make an allowed-signers file from the keys on GitHub and ask git:
+
+```sh
+git clone https://github.com/mallard1983/ferrowarden.git
+cd ferrowarden
+curl -s https://api.github.com/users/mallard1983/ssh_signing_keys \
+  | jq -r '.[].key | "* " + .' > /tmp/ferrowarden_signers
+git -c gpg.ssh.allowedSignersFile=/tmp/ferrowarden_signers verify-tag vX.Y.Z
+```
+
+A good tag prints `Good "git" signature for ... with ED25519 key SHA256:...`, with the fingerprint above; an unsigned tag, or one signed by any other key, fails. To compare the fingerprint of the key on GitHub with the one printed here:
+
+```sh
+curl -s https://api.github.com/users/mallard1983/ssh_signing_keys \
+  | jq -r '.[].key' | ssh-keygen -lf -
+```
+
+Then build from exactly that tag:
+
+```sh
+git checkout vX.Y.Z
+docker compose build
+```
+
+`git checkout` of a tag puts you on the tagged commit, and the commit's hash pins every file in it: if the tag verifies, so does every file you build from.
+
+## 2. The archive matches the release and was built by the workflow
+
+Download the archive for your platform and `SHA256SUMS` from the release page, then:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+(macOS: `shasum -a 256 --check --ignore-missing SHA256SUMS`.)
+
+That shows the file arrived as published. To check **who built it, and from what**, verify its provenance with the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify ferrowarden-X.Y.Z-<target>.tar.gz \
+  --repo mallard1983/ferrowarden \
+  --signer-workflow mallard1983/ferrowarden/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+```
+
+This checks a Sigstore signature that GitHub Actions made when the release workflow ran: the archive was built by `release.yml` in this repository, from the tag `vX.Y.Z`. An archive built anywhere else, or by another workflow, or from another ref, fails. The output names the commit; it should be the one the tag points at (`git rev-parse vX.Y.Z^{commit}`).
+
+## 3. The SBOM lists what the release is built from
+
+The SBOM (`ferrowarden-X.Y.Z.cdx.json`) is generated from `Cargo.lock` by the release workflow, for every target, and attested on each archive, so it is bound to the binaries you have. Take the SBOM **from the verified attestation**, so that what you scan is the one bound to your archive (not a file that could belong to another release):
+
+```sh
+gh attestation verify ferrowarden-X.Y.Z-<target>.tar.gz \
+  --repo mallard1983/ferrowarden \
+  --signer-workflow mallard1983/ferrowarden/.github/workflows/release.yml \
+  --predicate-type https://cyclonedx.org/bom \
+  --format json --jq '.[0].verificationResult.statement.predicate' > verified-sbom.cdx.json
+```
+
+The command fails, and writes nothing useful, unless the attestation verifies. The SBOM attached to the release page should be the same document (`jq -S . verified-sbom.cdx.json` and `jq -S . ferrowarden-X.Y.Z.cdx.json` compare equal).
+
+Feed it to the scanner you use (for example `grype sbom:verified-sbom.cdx.json`, or OSV-Scanner) to check the dependencies for known vulnerabilities, or read the licences: Ferrowarden depends on **no copyleft** crates, and every licence in the SBOM is a permissive one (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0 or similar).
+
+## What this proves, and what it does not
+
+**It proves:**
+
+- The source you build from is the source the maintainer tagged (the tag signature), down to every file (the commit hash).
+- A release archive was built by this repository's release workflow, from that tag, on GitHub's runners, and was not changed afterwards (provenance and checksum).
+- The SBOM is the one the workflow made for that build.
+
+**It does not prove:**
+
+- **That the code is free of bugs or safe.** The checks show where the code came from, not what it does. That is what the source, the tests, the reviews and the [security documentation](security.md) are for.
+- **That GitHub is honest.** The provenance is signed by GitHub Actions' identity; you trust GitHub's runners and its Sigstore signing as you trust any CI. The tag signature does not depend on GitHub: it is checked against the maintainer's key, and GitHub only publishes that key.
+- **That the build is reproducible.** Rebuilding the same tag yourself gives working binaries, but not yet byte-for-byte the same ones (timestamps and paths differ). A reproducible build is a goal, not a feature.
+- **Anything about a Docker image you did not build from a verified tag.** The project does not publish images.
+
+## For maintainers: cutting a release
+
+Signing setup, once per machine: an SSH key added to GitHub as a **Signing Key** (Settings → SSH and GPG keys → New SSH key → Key type: Signing Key), and in git:
+
+```sh
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/<key>.pub
+git config tag.gpgSign true
+```
+
+To cut `vX.Y.Z`:
+
+1. Update the version in `Cargo.toml` (and `Cargo.lock`), turn the changelog's `Unreleased` section into `X.Y.Z`, write `docs/release-notes/vX.Y.Z.md`, and merge.
+2. On the merge commit: `git tag -s vX.Y.Z -m "Ferrowarden X.Y.Z"`, check it against the keys on GitHub exactly as a user would ([step 1](#1-the-tag-is-signed-by-the-maintainer): the allowed-signers file from the API, then `git -c gpg.ssh.allowedSignersFile=... verify-tag vX.Y.Z`), and `git push origin vX.Y.Z`. (A plain `git verify-tag` needs `gpg.ssh.allowedSignersFile` set in your git config.)
+3. The release workflow verifies the tag's signature, builds, writes `SHA256SUMS` and the SBOM, attests the archives and uploads everything to a **draft** release.
+4. Check the draft (the files, and one archive with the commands above), paste the release notes, and publish it.
+5. In the next change, set `UPGRADE_FROM_TAG` in `scripts/ci-deploy-check.sh` to `vX.Y.Z`, so the deploy check upgrades from the release just made.
+
+If the signing key changes, say so in the release notes, with the new fingerprint, and update the fingerprint on this page.

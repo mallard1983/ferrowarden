@@ -21,6 +21,8 @@ sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify ferrowarden-<version>-<target>.tar.gz --repo mallard1983/ferrowarden
 ```
 
+[verifying-releases.md](verifying-releases.md) has the full checks: the tag's signature, the provenance pinned to the release workflow and the tag, and the SBOM.
+
 The Linux binaries are built on the current Ubuntu runner image and need a glibc at least as new as that image's.
 
 **From source.** With a Rust toolchain:
