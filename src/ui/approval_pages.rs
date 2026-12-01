@@ -255,7 +255,7 @@ async fn failed(ui: &UiState, view: &SessionView, e: &FerroError) -> Reply {
                 view,
                 StatusCode::BAD_GATEWAY,
                 "The credential may be half made",
-                "The secret may exist in the KV store without a binding. It is not offered to any agent. A person must bind it or delete it before the name can be created again.",
+                "The secret may exist in the KV store, possibly without its binding. A person must look at it, then finish it (the approval setting first, if the create asked for approval, then the binding) or delete its metadata, before the name can be created again (docs/kv-backend.md).",
                 BACK,
             )
             .await

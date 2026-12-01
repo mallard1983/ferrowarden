@@ -24,9 +24,7 @@ fn grant_managed(s: &mut mock::MockState) {
     );
     s.caps.insert(
         "secret/metadata/agents/managed/*".to_string(),
-        ["create", "update", "read", "list", "patch"]
-            .map(String::from)
-            .to_vec(),
+        ["read", "list", "patch"].map(String::from).to_vec(),
     );
 }
 
@@ -469,31 +467,9 @@ async fn every_managed_capability_is_needed_and_named() {
         (DATA_PROBE, vec!["create", "update", "read"], "create"),
         (DATA_PROBE, vec!["create", "update", "read"], "update"),
         (DATA_PROBE, vec!["create", "update", "read"], "read"),
-        (
-            META_PROBE,
-            vec!["create", "update", "read", "list", "patch"],
-            "create",
-        ),
-        (
-            META_PROBE,
-            vec!["create", "update", "read", "list", "patch"],
-            "update",
-        ),
-        (
-            META_PROBE,
-            vec!["create", "update", "read", "list", "patch"],
-            "read",
-        ),
-        (
-            META_PROBE,
-            vec!["create", "update", "read", "list", "patch"],
-            "list",
-        ),
-        (
-            META_PROBE,
-            vec!["create", "update", "read", "list", "patch"],
-            "patch",
-        ),
+        (META_PROBE, vec!["read", "list", "patch"], "read"),
+        (META_PROBE, vec!["read", "list", "patch"], "list"),
+        (META_PROBE, vec!["read", "list", "patch"], "patch"),
     ] {
         let r = managed_rig().await;
         r.mock.with(|s| {
@@ -525,6 +501,28 @@ async fn the_managed_capabilities_are_not_extra_where_they_are_asked_for() {
     let r = rig().await;
     r.mock.with(grant_managed);
     r.vault.self_unlock().await.unwrap();
+}
+
+/// The only metadata write is the `patch`: `create` and `update` on the
+/// managed metadata are more than Ferrowarden uses, and stop the start.
+#[tokio::test]
+async fn create_or_update_on_the_managed_metadata_is_extra() {
+    for cap in ["create", "update"] {
+        let r = managed_rig().await;
+        r.mock.with(|s| {
+            s.caps.insert(
+                META_PROBE.to_string(),
+                ["read", "list", "patch", cap].map(String::from).to_vec(),
+            );
+        });
+        let err = r.vault.self_unlock().await.unwrap_err();
+        let m = config_error(&err);
+        assert!(
+            m.contains(&format!("`{cap}`")) && m.contains(META_PROBE),
+            "{cap}: {m}"
+        );
+        assert_eq!(r.status().await, "locked");
+    }
 }
 
 #[tokio::test]

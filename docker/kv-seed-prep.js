@@ -141,10 +141,10 @@ function documentedPolicies() {
     stanzas.length !== 2 ||
     !stanzas.some(([n]) => n === managed) ||
     !stanzas.some(([n]) => n === managedMeta) ||
-    // The data: create, update, read. The metadata: those, list and patch.
+    // The data: create, update, read. The metadata: read, list and patch.
     /"(patch|delete|sudo)"/.test(caps(managed)) ||
     !caps(managedMeta).includes('"patch"') ||
-    /"(delete|sudo)"/.test(caps(managedMeta))
+    /"(create|update|delete|sudo)"/.test(caps(managedMeta))
   ) {
     return fail('the second hcl block of the documentation is not the managed write policy');
   }

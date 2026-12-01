@@ -141,15 +141,15 @@ path "secret/data/agents/managed/*" {
   capabilities = ["create", "update", "read"]
 }
 path "secret/metadata/agents/managed/*" {
-  capabilities = ["create", "update", "read", "list", "patch"]
+  capabilities = ["read", "list", "patch"]
 }
 ```
 
-What each is for: `create` on the data is a new secret and `update` a new version of one (a rotation); `read` is the rotation's read before it writes and what a sync does anyway. On the metadata, `create` and `update` are what a new secret's metadata entry needs, `read` and `list` are what a sync does, and `patch` is how the host binding of a new secret is written: a merge patch (`PATCH <mount>/metadata/<path>`, `application/merge-patch+json`, which both OpenBao and HashiCorp Vault document for KV version 2 metadata) that sets Ferrowarden's keys and keeps any other custom metadata. **`delete` is not needed and is not allowed**, and neither is `patch` on the data: Ferrowarden writes whole versions of the data with check-and-set, never a partial update, and never deletes or destroys anything. Nothing here is on the paths outside `managed_prefix`, and Ferrowarden refuses to write outside it whatever an agent key's policy says.
+What each is for: `create` on the data is a new secret and `update` a new version of one (a rotation); `read` is the rotation's read before it writes and what a sync does anyway. On the metadata, `read` and `list` are what a sync does, and `patch` is how the host binding of a new secret is written: a merge patch (`PATCH <mount>/metadata/<path>`, `application/merge-patch+json`, which both OpenBao and HashiCorp Vault document for KV version 2 metadata) that sets Ferrowarden's keys and keeps any other custom metadata. **`delete` is not needed and is not allowed**, and neither is `patch` on the data: Ferrowarden writes whole versions of the data with check-and-set, never a partial update, and never deletes or destroys anything. Nothing here is on the paths outside `managed_prefix`, and Ferrowarden refuses to write outside it whatever an agent key's policy says.
 
 ### A token that can do more is refused
 
-At startup Ferrowarden asks the server what the token may do (`sys/capabilities-self`). Anything beyond `read` and `list` on the prefix (`create`, `update`, `patch`, `delete`, `sudo`, `root`) **stops the start**, naming the capability and the path. With a `managed_prefix` the two write paths under it may have exactly the capabilities of the policy above, and no more (`delete` and `sudo` on the metadata, `patch` and `delete` on the data, and `root` are refused there too); a **missing** write capability also stops the start, naming it:
+At startup Ferrowarden asks the server what the token may do (`sys/capabilities-self`). Anything beyond `read` and `list` on the prefix (`create`, `update`, `patch`, `delete`, `sudo`, `root`) **stops the start**, naming the capability and the path. With a `managed_prefix` the two write paths under it may have exactly the capabilities of the policy above, and no more (`create`, `update`, `delete` and `sudo` on the metadata, `patch` and `delete` on the data, and `root` are refused there too: the data write of a create makes the metadata entry, and the only metadata write is the `patch`); a **missing** write capability also stops the start, naming it:
 
 ```text
 the token can do more than read and list under vault.kv.prefix: `delete` on `secret/data/agents/*`.
@@ -241,13 +241,20 @@ A name may have `/` in it (`team/db`, which makes a folder). It must be usable a
 
 ### A create
 
-1. The agent's request is checked, and a human approves it, exactly as for Vaultwarden. The name must be free: a path that exists in the store is refused with `409 credential_exists`, including one that is **not offered** (a secret with no binding) and a **deleted** one (its metadata is still there).
+1. The agent's request is checked, and a human approves it, exactly as for Vaultwarden. The name must be free: a path that exists in the store is refused with `409 credential_exists`, including one that is **not offered** (a secret with no binding) and a **deleted** one: deleting the data (or a version) keeps the metadata, and the name stays taken until the metadata is deleted permanently (`DELETE <mount>/metadata/<path>`, `bao kv metadata delete`), which also destroys every version.
 2. **The data is written first**, with `options.cas = 0` (the server writes only if the secret does not exist): `password`, and `username` if one was given. Nothing else is data. If the path exists, the server refuses, nothing was written and nothing of the existing secret is touched.
 3. **Then the metadata**, as a merge patch so that any other custom-metadata key stays: `ferrowarden_uris` (the URIs, separated by a space), `ferrowarden_approval = required` if the request asked for it, and `ferrowarden_created_by`. The metadata goes second on purpose: until it lands the secret has no binding, and a sync leaves it out (`no_binding`), so **a half-made secret is never offered**. (The other order would write custom metadata onto a secret that already exists before its existence has been checked.)
 
 #### A create that fails half-way
 
-If the second write fails, Ferrowarden **leaves the data where it is** (a delete could take versions that someone else wrote since) and answers `502 credential_create_unfinished`, naming the credential: the secret exists **without a binding**, is not offered to any agent and does not show in the listing, and **a person has to bind it** (set `ferrowarden_uris` in its custom metadata) **or delete it** before the name can be created again (until then a create of the name is `409 credential_exists`). The same answer is given when the outcome of the first write is not known (a timeout, a server error): the secret may exist unbound, and the listing cannot show it. A first write the server refused (a policy, a bad request) is `vault_write_failed`: nothing was written.
+If the second write fails, or its answer is lost, Ferrowarden **leaves the data where it is** (a delete could take versions that someone else wrote since) and answers `502 credential_create_unfinished`, naming the credential. The same answer is given when the outcome of the first write is not known (a timeout, a server error). The secret may then exist **without a binding** (not offered, not in the listing), or, if the lost answer was in fact a success, **with** its binding. A first write the server refused (a policy, a bad request) is `vault_write_failed`: nothing was written.
+
+A person finishes it by hand, after **looking at what is there** (`bao kv metadata get` and `bao kv get` on the path):
+
+- **To keep it:** set every key the create would have set, **`ferrowarden_approval = required` first if the request asked for approval** (the approval event and the request say so), then `ferrowarden_uris` and `ferrowarden_created_by`. Setting only the binding would offer a secret that was meant to need approval on every use.
+- **To drop it:** delete its metadata permanently (`DELETE <mount>/metadata/<path>`, `bao kv metadata delete`), which also destroys every version. Deleting only the data keeps the name taken.
+
+Until one or the other is done, a create of the name is `409 credential_exists`.
 
 ### A rotation
 
@@ -304,7 +311,7 @@ Signing in, at startup and at every login after a lock, runs these in order, and
 
 1. **The token can read its own lease:** `GET auth/token/lookup-self`.
 2. **The mount is KV version 2:** `GET sys/internal/ui/mounts/<mount>` must say type `kv` (or the older name `generic`) with `options.version = "2"`, and the mount's own path. A version 1 mount, another engine, or a mount the token cannot see is a startup error.
-3. **The capabilities:** `POST sys/capabilities-self` for `<mount>/metadata/<prefix>`, `<mount>/metadata/<prefix>*`, `<mount>/data/<prefix>` and `<mount>/data/<prefix>*`. `list` on `metadata/<prefix>`, `read` and `list` on `metadata/<prefix>*` and `read` on `data/<prefix>*` are required; anything beyond `read` and `list` on the four paths [refuses the start](#a-token-that-can-do-more-is-refused). With a `managed_prefix`, also `<mount>/data/<managed_prefix>*` (`create`, `update` and `read` required) and `<mount>/metadata/<managed_prefix>*` (`create`, `update`, `read`, `list` and `patch` required), and nothing beyond those.
+3. **The capabilities:** `POST sys/capabilities-self` for `<mount>/metadata/<prefix>`, `<mount>/metadata/<prefix>*`, `<mount>/data/<prefix>` and `<mount>/data/<prefix>*`. `list` on `metadata/<prefix>`, `read` and `list` on `metadata/<prefix>*` and `read` on `data/<prefix>*` are required; anything beyond `read` and `list` on the four paths [refuses the start](#a-token-that-can-do-more-is-refused). With a `managed_prefix`, also `<mount>/data/<managed_prefix>*` (`create`, `update` and `read` required) and `<mount>/metadata/<managed_prefix>*` (`read`, `list` and `patch` required), and nothing beyond those.
 
 **Why `sys/internal/ui/mounts/<mount>` and not `sys/mounts`.** Reading `sys/mounts` or `sys/mounts/<mount>/tune` needs a capability that the default policy does not grant and that a read-only token should not have. `sys/internal/ui/mounts/<mount>` is what the web UI uses: it answers any token that has access to something under the mount, and says the mount's `type`, `options` and `path`. It was checked against OpenBao 2.7.2 and HashiCorp Vault 2.2.1 with a token that has only the policy above (and no default policy). The flavour is detected before the token is used ([above](#openbao-and-hashicorp-vault)).
 

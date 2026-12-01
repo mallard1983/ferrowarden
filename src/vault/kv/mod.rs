@@ -1091,8 +1091,7 @@ struct Walked {
 /// token may do on each, in the same order.
 ///
 /// Under the managed prefix the token also needs to write: `create`, `update`
-/// and `read` on the data, and `create`, `update`, `read`, `list` and `patch`
-/// on the metadata (`patch` merges a new secret's binding into its custom
+/// and `read` on the data, and `read`, `list` and `patch` on the metadata (`patch` merges a new secret's binding into its custom
 /// metadata). Those are not extra there. Anything else still is: the
 /// four paths of the prefix may not write at all, the managed data may not have
 /// `patch` or `delete`, and neither managed path may have `sudo` or `root`.
@@ -1104,7 +1103,7 @@ fn check_capabilities(
 ) -> FerroResult<()> {
     const READ: [&str; 2] = ["read", "list"];
     const MANAGED_DATA: [&str; 3] = ["create", "update", "read"];
-    const MANAGED_METADATA: [&str; 5] = ["create", "update", "read", "list", "patch"];
+    const MANAGED_METADATA: [&str; 3] = ["read", "list", "patch"];
     let has = |i: usize, cap: &str| {
         caps[i].iter().any(|c| c == cap || c == "root") && !caps[i].iter().any(|c| c == "deny")
     };

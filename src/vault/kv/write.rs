@@ -332,7 +332,7 @@ impl Inner {
             // so it is never offered, and a person has to finish or remove it.
             tracing::warn!(
                 reason = "binding_not_written",
-                "A new KV secret could not be bound to its hosts: it exists without a binding (not offered to any agent) and needs a person"
+                "A new KV secret may not have been bound to its hosts: it may exist without its binding (not offered to any agent until bound) and needs a person"
             );
             return Err(FerroError::CredentialCreateUnfinished(rel));
         }

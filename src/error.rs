@@ -152,7 +152,7 @@ pub enum FerroError {
 
     // A create on the KV backend wrote the data and could not (or may not
     // have been able to) write the binding: the secret may exist, unbound.
-    #[error("The credential {0} may exist in the KV store without a binding: it is not offered to any agent. A person must bind it (custom_metadata `ferrowarden_uris`) or delete it before this name can be created again.")]
+    #[error("The credential {0} may exist in the KV store, possibly without its binding. A person must look at it and finish it (`ferrowarden_approval` first if approval was asked for, then `ferrowarden_uris`) or delete its metadata before this name can be created again (docs/kv-backend.md).")]
     CredentialCreateUnfinished(String),
 
     // Rotating credentials (docs/managed-credentials.md). Each has a stable
