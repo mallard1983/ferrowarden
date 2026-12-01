@@ -1,6 +1,6 @@
 # Security Policy
 
-Ferrowarden is built to keep credential values out of AI agents' context, so security reports are very welcome. Ferrowarden is an independent project, not affiliated with Vaultwarden or Bitwarden; report vulnerabilities in those projects upstream.
+Ferrowarden is built to keep credential values out of AI agents' context, so security reports are welcome. Ferrowarden is an independent project, not affiliated with Vaultwarden, Bitwarden, OpenBao or HashiCorp; report vulnerabilities in those projects to them.
 
 ## Supported versions
 
@@ -9,7 +9,7 @@ Only the latest release receives security fixes.
 | Version | Supported |
 |---|---|
 | The latest release (the newest one on the [Releases page](https://github.com/mallard1983/ferrowarden/releases)) | Yes |
-| Every earlier release | No — upgrade first |
+| Every earlier release | No: upgrade first |
 | Unreleased snapshots (any other commit of `main`) | No |
 
 A fix is released as a new version of the latest release line. It is not backported.
@@ -22,9 +22,9 @@ Report privately through GitHub: open the repository's **Security** tab and choo
 
 ## What to include
 
-- What an attacker can achieve, and from which position (agent key holder, network observer, target service, someone who can reach the web vault, someone who can read the data volume, …)
-- Which documented property it breaks, if you can say ([Security Model](docs/security.md) lists them), or the documentation statement the code does not live up to
-- Steps to reproduce — a `POST /v1/forward` payload, configuration, or a failing test is ideal
+- What an attacker can achieve, and from which position (agent key holder, network observer, target service, someone who can reach the vault or its web vault, someone who can read the data volume)
+- Which documented property it breaks, if you can say ([Security model](docs/security.md) lists them), or the documentation statement the code does not live up to
+- Steps to reproduce: a `POST /v1/forward` payload, configuration, or a failing test is ideal
 - The version or commit you tested, and how you ran it (the shipped Compose files, or something else)
 - Whether you want to be named when the advisory is published
 
@@ -40,7 +40,7 @@ Disclosure is coordinated through the private advisory. Please keep the details 
 
 ## Scope
 
-**In scope** — anything that breaks a guarantee in the [Security Model](docs/security.md), for example:
+**In scope:** anything that breaks a guarantee in the [Security model](docs/security.md), for example:
 
 - An agent obtaining a credential **value** (in a response, header, error message, log line, event or notification), or sending a credential to a host not listed in its vault item's URIs
 - Reaching the vault endpoint, a notifier, cloud metadata or other blocked internal targets through `/v1/forward`
@@ -53,14 +53,14 @@ Disclosure is coordinated through the private advisory. Please keep the details 
 
 **Out of scope:**
 
-- The vault server itself (Vaultwarden, OpenBao, HashiCorp Vault): report vulnerabilities there to their projects. A way that Ferrowarden misuses their API is in scope
+- The vault server itself (Vaultwarden, OpenBao, HashiCorp Vault): report vulnerabilities to their projects. A way that Ferrowarden misuses their API is in scope
 - A compromised host, container runtime or operating system, or anyone who has code execution in the Ferrowarden process: they can read its memory and its secret files, as the [threat model](docs/security.md#out-of-scope) says
 - An agent doing what its own key, policy and approvals allow, including when it has been steered by prompt injection. Ferrowarden narrows what a key can do and what the agent can see; it does not stop an agent from misusing access it was given
 - Theft of an agent key or the admin key from wherever the operator keeps it
 - The contents of the data volume being readable by someone who can read the volume: the files that hold secrets are not encrypted by design, and the [data inventory](docs/data-inventory.md) says which and why. A way to read them without that access is in scope
-- A target service that is *bound* to a credential transforming and returning it in a form the scrubber cannot recognise — binding a credential to a host means trusting that host with it
+- A target service that is *bound* to a credential transforming and returning it in a form the scrubber cannot recognise: binding a credential to a host means trusting that host with it
 - A person approving a request they should not have, or approving without reading it
-- Deployments that disable protections (`enforce_credential_hosts = false`, `allow_private_targets = true`, `allow_http_credentials = true`, TLS disabled on a network hop, `ui.insecure_http`)
+- Deployments that turn protections off (`enforce_credential_hosts = false`, `allow_private_targets = true`, `allow_http_credentials = true`, TLS disabled on a network hop, `ui.insecure_http`)
 - Denial of service through request volume beyond the documented rate limits
 - Reports from an automated scanner with no demonstrated impact on one of the properties above
 
@@ -70,7 +70,7 @@ Disclosure is coordinated through the private advisory. Please keep the details 
 
 ## Read more
 
-- [Security Model](docs/security.md): the threat model, every property and its limits
+- [Security model](docs/security.md): the threat model, every property and its limits
 - [Cryptography](docs/cryptography.md): every algorithm, parameter and library, and what is not encrypted
 - [Data inventory](docs/data-inventory.md): every file written and read, what is in memory, what leaves the process
 - [Verifying a release](docs/verifying-releases.md): check that a release is what it says it is
