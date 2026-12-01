@@ -1,0 +1,180 @@
+# examples/kv/docker-compose.yml
+#
+# Ferrowarden in front of an OpenBao or HashiCorp Vault that you already run
+# (the KV backend, docs/kv-backend.md). Ferrowarden only: no Vaultwarden, no
+# internal CA. The guide, step by step: docs/deploy-kv.md.
+#
+# Everything is configured here by environment variables and secret FILES. No
+# secret, address or token is written in this file: the address and the names
+# come from .env (copy .env.example), the secrets are files under secrets/.
+#
+# BEFORE FIRST RUN (docs/deploy-kv.md, from this directory):
+#   1. On the store: KV version 2, a policy (policies/), an AppRole role, and
+#      for the admin UI a userpass account with login MFA.
+#   2. ca/kv-ca.crt     the CA certificate of the store (public part only).
+#   3. secrets/kv_role_id, secrets/kv_secret_id, secrets/ferrowarden_admin_key
+#   4. certs/server.crt and certs/server.key, Ferrowarden's own TLS certificate
+#      (docs/setup.md, Step 0).
+#   5. cp .env.example .env, and set KV_ADDRESS.
+#   6. docker compose up -d
+
+name: ferrowarden-kv
+
+services:
+
+  # ── Ferrowarden ─────────────────────────────────────────────────────────────
+  # The credential proxy. Agents send API calls here with {{vault:name}}
+  # placeholders; Ferrowarden reads the value from the store when a request
+  # uses it, substitutes it, forwards the call and returns the scrubbed
+  # response. Credential values never reach the agent.
+  ferrowarden:
+    image: ferrowarden:kv
+    # The build context is the root of the repository this directory is in.
+    build: ../..
+    restart: unless-stopped
+    # Hardening, as in the main docker-compose.yml (docs/deployment-profiles.md,
+    # "Standard"). The image is a static binary on `scratch`: no shell, no curl.
+    # Read-only root filesystem, no capabilities (port 3000 is unprivileged),
+    # no privilege escalation, bounded processes and memory. Every path
+    # Ferrowarden writes is on the volume below, so no tmpfs is needed:
+    #   /data/agent_keys.json (+ .tmp, same directory, for the atomic rename)
+    #   /data/approvers.json  (the approvers' TOTP secrets, mode 0600; and its .lock file)
+    #   /data/kv_id_key       (the key of the ids of left-out secrets, docs/kv-backend.md)
+    #   /data/events/*        (only if the event file sink is enabled)
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    # The async runtime starts about one thread per CPU core plus a few more:
+    # 256 leaves room on large hosts and still stops a fork bomb.
+    pids_limit: 256
+    # A few tens of MiB in normal use. 1 GiB leaves room for the admin UI's
+    # sign-in and for large stores.
+    mem_limit: 1g
+    secrets:
+      - ferrowarden_admin_key
+      - kv_role_id
+      - kv_secret_id
+    volumes:
+      # Ferrowarden's own TLS certificate and key, for the agent listener and
+      # the admin UI. Generate before first start (docs/setup.md, Step 0).
+      - ./certs/server.crt:/run/certs/server.crt:ro
+      - ./certs/server.key:/run/certs/server.key:ro
+      # The CA of the store: the ONLY trust anchor for the connection to it.
+      # The certificate only, never a key.
+      - ./ca/kv-ca.crt:/run/ca/kv-ca.crt:ro
+      # Ferrowarden's state: agent key hashes, the approvers, the key of the ids
+      # of left-out secrets. Keep it across restarts.
+      - ferrowarden-data:/data
+    environment:
+      # ── The store (docs/kv-backend.md, Configuration) ───────────────────────
+      FERROWARDEN_VAULT__BACKEND: "kv"
+      # https:// only; plain http:// is refused, loopback included. The active
+      # node, or a load balancer that forwards to it (redirects are not followed).
+      FERROWARDEN_VAULT__KV__ADDRESS: "${KV_ADDRESS:?set KV_ADDRESS in .env (see .env.example)}"
+      FERROWARDEN_VAULT__KV__CA_FILE: "/run/ca/kv-ca.crt"
+      FERROWARDEN_VAULT__KV__MOUNT: "${KV_MOUNT:-secret}"
+      # Only secrets under this path are visible. The policies in policies/ are
+      # written for mount "secret" and prefix "agents/": change both together.
+      FERROWARDEN_VAULT__KV__PREFIX: "${KV_PREFIX:-agents/}"
+      FERROWARDEN_VAULT__KV__NAMESPACE: "${KV_NAMESPACE:-}"
+      # AppRole: the role ID and the secret ID are read from these files, by
+      # Ferrowarden itself, at every login. They are never in the environment.
+      FERROWARDEN_VAULT__KV__AUTH: "approle"
+      FERROWARDEN_VAULT__KV__ROLE_ID_FILE: "/run/secrets/kv_role_id"
+      FERROWARDEN_VAULT__KV__SECRET_ID_FILE: "/run/secrets/kv_secret_id"
+      # Creating and rotating credentials: OFF unless KV_MANAGED_PREFIX is set
+      # in .env (for example agents/managed/), and then the token needs the
+      # write section of policies/ferrowarden-managed.hcl: docs/deploy-kv.md,
+      # "Turning on create and rotate". Empty is the safe default: read-only,
+      # and a token that can write under the prefix refuses the start. (A write
+      # grant on the managed folder alone is not asked about while this is
+      # empty: give the role the read policy, not the managed one.)
+      FERROWARDEN_VAULT__KV__MANAGED_PREFIX: "${KV_MANAGED_PREFIX:-}"
+      # ── The API ─────────────────────────────────────────────────────────────
+      FERROWARDEN_BIND_ADDR: "0.0.0.0:3000"
+      # The admin key is read from this Docker secret file by Ferrowarden
+      # itself; it is never placed in the process environment.
+      FERROWARDEN_ADMIN_KEY_FILE: "/run/secrets/ferrowarden_admin_key"
+      FERROWARDEN_TLS_ENABLED: "true"
+      FERROWARDEN_TLS_CERT_FILE: "/run/certs/server.crt"
+      FERROWARDEN_TLS_KEY_FILE: "/run/certs/server.key"
+      # Persist agent keys across restarts (SHA-256 hashes only, never plaintext).
+      FERROWARDEN_KEYS_FILE: "/data/agent_keys.json"
+      FERROWARDEN_LOG_LEVEL: "info"
+      # Credentials are only sent to hosts listed in their secret's
+      # ferrowarden_uris. Leave this on; see docs/security.md.
+      FERROWARDEN_ENFORCE_CREDENTIAL_HOSTS: "true"
+      # The settings below are read from .env (see .env.example); empty means
+      # Ferrowarden's default.
+      # Private/internal targets agents may reach (CIDRs, IPs, host names).
+      FERROWARDEN_ALLOWED_TARGETS: "${FERROWARDEN_ALLOWED_TARGETS:-}"
+      # Reverse proxies whose X-Forwarded-For is trusted for rate limiting.
+      FERROWARDEN_TRUSTED_PROXIES: "${FERROWARDEN_TRUSTED_PROXIES:-}"
+      # How often new/changed secrets are picked up (seconds).
+      FERROWARDEN_REFRESH_INTERVAL_SECS: "${FERROWARDEN_REFRESH_INTERVAL_SECS:-}"
+      # ── The admin UI, signing in through the store (docs/admin-ui.md) ───────
+      # A userpass account of the store, with login MFA and the
+      # ferrowarden-ui-admin policy. It is served over the TLS certificate above.
+      FERROWARDEN_UI__BIND: "0.0.0.0:3001"
+      FERROWARDEN_UI__KV_LOGIN_MOUNT: "${KV_LOGIN_MOUNT:-userpass}"
+      # A sign-in that finishes without a second factor is refused.
+      FERROWARDEN_UI__KV_REQUIRE_MFA: "true"
+      # Accounts of Ferrowarden's own (a fallback, less secure): off.
+      FERROWARDEN_UI__LOCAL_ACCOUNTS: "false"
+      # The address you open the UI at; approval prompts link to <it>/approvals/<id>.
+      # FERROWARDEN_UI__PUBLIC_URL: "https://ferrowarden-admin.example.com:3001"
+      # More settings (events, notifications, metrics, rate limits) are the same
+      # as in the main docker-compose.yml: copy the lines you need from there.
+    networks:
+      - agent-facing
+    ports:
+      # Bound to all interfaces so agents on other hosts can connect over TLS.
+      # Change FERROWARDEN_PUBLISH to 127.0.0.1 if the agent runs on this host only.
+      - "${FERROWARDEN_PUBLISH:-0.0.0.0}:${FERROWARDEN_PORT:-3000}:3000"
+      # The admin UI, on loopback: reach it through your TLS reverse proxy, or
+      # from this host. Set FERROWARDEN_UI_PUBLISH to publish it elsewhere.
+      - "${FERROWARDEN_UI_PUBLISH:-127.0.0.1}:${FERROWARDEN_UI_PORT:-3001}:3001"
+    healthcheck:
+      # The image has no curl: the binary checks itself. It requests the public
+      # /health endpoint (no auth) on the port it listens on, over TLS, and
+      # verifies the server's certificate against the configured
+      # tls_cert_file, so nothing is skipped for a self-signed certificate.
+      test: ["CMD", "/app/ferrowarden", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    # Log rotation: keeps logs on disk bounded. Each log file caps at 50 MB;
+    # up to 10 files are kept (500 MB max).
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "10"
+
+# ── Networks ──────────────────────────────────────────────────────────────────
+networks:
+  # The network Ferrowarden uses to accept agent connections and to reach the
+  # store and the target services. Not internal: the store is outside this file.
+  agent-facing:
+    driver: bridge
+
+# ── Volumes ──────────────────────────────────────────────────────────────────
+volumes:
+  # Agent key hashes, approvers and the id key. Allows them to survive restarts.
+  ferrowarden-data:
+
+# ── Secrets ──────────────────────────────────────────────────────────────────
+# Create these files before running docker compose up (docs/deploy-kv.md):
+# the role ID and secret ID come from the store, the admin key is yours.
+# Ferrowarden runs as UID 999 and Compose keeps a file secret's host owner and
+# mode, so on Linux hosts give the files to that UID (chown 999:999, chmod 600).
+secrets:
+  ferrowarden_admin_key:
+    file: ./secrets/ferrowarden_admin_key
+  kv_role_id:
+    file: ./secrets/kv_role_id
+  kv_secret_id:
+    file: ./secrets/kv_secret_id

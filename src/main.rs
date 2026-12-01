@@ -4,6 +4,8 @@ mod approvers;
 mod card_use;
 mod config;
 mod create;
+#[cfg(test)]
+mod docs_tests;
 mod error;
 mod events;
 mod generate;

@@ -1,0 +1,57 @@
+# tests/deploy-check/openbao.yml
+#
+# Compose override for the kv stage of scripts/ci-deploy-check.sh: the store the
+# example is deployed in front of, in the same Compose project, so that one
+# `down -v` removes everything the stage made. In a deployment the store is
+# yours and outside the Compose file; here it is a throwaway OpenBao.
+#
+# Not dev mode: server mode with raft storage on a volume (OpenBao 2.7 no
+# longer has the `file` backend, and raft keeps its data in files just the
+# same), TLS with a certificate from a CA the script generates, and a real init
+# and unseal, done by the script. The image is the one the test stack runs
+# (docker-compose.test.yml, KV_SERVER_IMAGE). Hardened like the test stack's
+# kv-server: root, because the volume is root's, and no capabilities.
+#
+# DEPLOY_CHECK_STORE_DIR is a directory of the script's with the server's
+# certificate and key (never the CA key) and openbao.hcl.
+services:
+  openbao:
+    image: ${DEPLOY_CHECK_OPENBAO_IMAGE:?set by scripts/ci-deploy-check.sh}
+    restart: unless-stopped
+    entrypoint: ["bao"]
+    command: ["server", "-config=/kv/etc/openbao.hcl"]
+    user: "0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - /tmp
+    volumes:
+      - type: bind
+        source: ${DEPLOY_CHECK_STORE_DIR:?set by scripts/ci-deploy-check.sh}
+        target: /kv/etc
+        read_only: true
+      - openbao-data:/kv/data
+      # The example's directory: the commands of docs/deploy-kv.md run in the
+      # container, in this directory, with the files they name (policies/,
+      # ca/, secrets/).
+      - type: bind
+        source: .
+        target: /work
+    # Up when the API answers, sealed or not (a sealed or uninitialised server
+    # answers `status` with exit code 2): the script does the init and unseal.
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "bao status -address=https://127.0.0.1:8200 -ca-cert=/kv/etc/ca.crt >/dev/null 2>&1; [ $$? -ne 1 ]"
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    networks:
+      - agent-facing
+
+volumes:
+  openbao-data:

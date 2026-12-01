@@ -148,6 +148,10 @@ curl -s -X POST https://localhost:3000/v1/forward --cacert certs/server.crt \
 
 Behind a TLS reverse proxy such as Pangolin, see [docs/tls.md](docs/tls.md#pangolin).
 
+### With OpenBao or HashiCorp Vault
+
+Already running [OpenBao](https://openbao.org) or HashiCorp Vault? Ferrowarden can sit in front of it instead of Vaultwarden, with the same keys, policies and approvals. A hardened Compose file for Ferrowarden alone, the store's policies and a step-by-step guide are in **[docs/deploy-kv.md](docs/deploy-kv.md)** and [`examples/kv/`](examples/kv/); CI deploys that file against a real OpenBao on every pull request. What the backend does is in [docs/kv-backend.md](docs/kv-backend.md).
+
 ---
 
 ## Documentation
@@ -161,6 +165,7 @@ Behind a TLS reverse proxy such as Pangolin, see [docs/tls.md](docs/tls.md#pango
 | [API Reference](docs/api-reference.md) | All endpoints, request/response shapes, error codes |
 | [Human approval](docs/approvals.md) | Hold requests that use sensitive credentials until a person approves: vault field and key policy, grants, limits, prompts, the Approvals page, and [payment cards](docs/approvals.md#cards-every-use) (off by default; a person approves every single use) |
 | [Read-only and write credentials](docs/read-write-credentials.md) | Give an agent a read-only token it can use freely and a write login it can use only with a person's yes (Proxmox as the example): how sessions inherit the approval, approvers and their one-time codes, approving from a notification, the admin UI or the API, and what an agent sees while it waits |
+| [Deploying with OpenBao or HashiCorp Vault](docs/deploy-kv.md) | Step by step: the store's policy, AppRole role and admin UI accounts, the Compose example in `examples/kv/`, the first request, turning on create and rotate, operations and troubleshooting |
 | [The KV backend](docs/kv-backend.md) | OpenBao and HashiCorp Vault as the credential store (the default stays Vaultwarden): configuration, the token's policy, how a secret becomes a credential, authentication and renewal, startup checks, events, limits |
 | [Managed credentials](docs/managed-credentials.md) | Let agents create credentials and rotate their passwords with generated values they never see: the managed collection, the `create` and `rotate` policies, approval, charsets, the two-phase rotation, stuck rotations and conflicts, a walkthrough; and [rotation reminders](docs/managed-credentials.md#rotation-reminders): due dates on any item, the daily check and its digest |
 | [Captured sessions](docs/sessions.md) | Keep a login token (JWT, cookie, ticket) inside Ferrowarden: `capture`, `{{session:name}}`, expiry, scoping, limits, Portainer and Proxmox examples |

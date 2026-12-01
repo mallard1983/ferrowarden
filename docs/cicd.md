@@ -74,7 +74,7 @@ A pull request into `main` merges only when all of these pass. They are set in t
 | `Integration tests (Vaultwarden 1.36.0, Argon2id)` | the live suite on the previous minor Vaultwarden, Argon2id |
 | `Integration tests (OpenBao)` | the live suite on the KV backend against OpenBao ([KV stack](#the-kv-stack-in-ci)) |
 | `Integration tests (HashiCorp Vault)` | the live suite on the KV backend against HashiCorp Vault |
-| `Deploy check` | the shipped `docker-compose.yml`, fresh and upgraded in place ([Deploy check](#deploy-check)) |
+| `Deploy check` | the shipped `docker-compose.yml`, fresh and upgraded in place, and `examples/kv/` in front of a real OpenBao ([Deploy check](#deploy-check)) |
 | `CodeQL` | code scanning (no new alerts) |
 
 The ruleset matches checks **by name**. Renaming a job, or changing the Vaultwarden version in the second integration job's name, without changing the ruleset in the same step leaves every pull request waiting for a check that never runs. A pull request that renames a job never reports the old name, so to rename one: take the old name out of the ruleset, merge the pull request with the new name (its checks must pass), then add the new name to the ruleset. The repository admin role can also bypass the ruleset for a pull request; use that only to land such a rename, and update the ruleset straight after.
@@ -97,9 +97,9 @@ In Git Bash on Windows, prefix it with `MSYS_NO_PATHCONV=1` and use `$(pwd -W)` 
 
 ## Deploy check
 
-The integration jobs test the **test** stack (`docker-compose.test.yml`). The **Deploy check** job tests what users run: the shipped `docker-compose.yml`, unmodified, and an in-place upgrade to it. The logic is `scripts/ci-deploy-check.sh`; the job (`deploy-check`, on pull requests and the default branch, with `fetch-depth: 0` so the previous release's tag exists) only runs it. Releases publish binaries, not a container image, so "the previous release" means that tag's tree with its image built from it, as a user builds it.
+The integration jobs test the **test** stack (`docker-compose.test.yml`). The **Deploy check** job tests what users run: the shipped `docker-compose.yml`, unmodified, an in-place upgrade to it, and the KV example, `examples/kv/docker-compose.yml`, unmodified, in front of a throwaway OpenBao. The logic is `scripts/ci-deploy-check.sh`; the job (`deploy-check`, on pull requests and the default branch, with `fetch-depth: 0` so the previous release's tag exists) only runs it. Releases publish binaries, not a container image, so "the previous release" means that tag's tree with its image built from it, as a user builds it.
 
-It runs in copies of the checkout in a temporary directory, under Compose projects of their own (`ferrowarden-deploy-check` and `ferrowarden-deploy-check-upgrade`), on host ports 3110/8453 and 3111/8454, with the images tagged `ferrowarden-deploy-check:fresh` and `:upgrade` (not `ferrowarden:local`). It cannot touch the test stack or a real deployment. Both projects are removed with `down -v` on success and on failure (a trap), and no other project name is ever passed to `down`.
+It runs in copies of the checkout in a temporary directory, under Compose projects of their own (`ferrowarden-deploy-check`, `ferrowarden-deploy-check-upgrade` and `ferrowarden-deploy-check-kv`), on host ports 3110/8453, 3111/8454 and 3112/3113, with the images tagged `ferrowarden-deploy-check:fresh`, `:upgrade` and `:kv` (not `ferrowarden:local`). It cannot touch the test stack or a real deployment. The projects are removed with `down -v` on success and on failure (a trap), and no other project name is ever passed to `down`.
 
 **Preparing**, as README.md and [setup.md](setup.md) say: the TLS certificate (step 0), the four secret files with the `chown 999:999` step on Linux (step 1), Vaultwarden started with signups on, an account and its API key (step 2), then `docker compose up -d` (step 3). The account, the API key and the seeded Login item use the test stack's Node scripts (`docker/bw-register.js`, `bw-apikey.js`, `bw-seed.js`, in the setup image) against that project's Vaultwarden. All secrets are generated per run and never printed.
 
@@ -113,6 +113,20 @@ It runs in copies of the checkout in a temporary directory, under Compose projec
 
 **Upgrade.** A second copy at the tag in `UPGRADE_FROM_TAG` (default `v0.2.0`): prepared with its own compose file and the same documented steps, built, started, healthy and unlocked, with the credential seeded and an agent key created. Then the tree is replaced with this checkout's files (`secrets/`, `certs/`, `.env` and the volumes stay, as with `git pull`), and the documented upgrade is applied (the [changelog](../CHANGELOG.md)'s **Upgrading** notes: `docker compose up -d --build`). It checks: services healthy, `internal-certs` 0, unlocked and native, the **same agent key** lists the credential and the credential substitutes at the mock, the **internal CA was kept** (the published `ca.crt` still holds the old CA certificate) and the vault certificate verifies against it, and checks 4 and 5 above. A break of a volume or a file's permissions (the API key files' owner, the key store) shows up here as an unhealthy or locked Ferrowarden.
 
+**The KV example (`kv`).** [`examples/kv/docker-compose.yml`](../examples/kv/docker-compose.yml), the file [deploy-kv.md](deploy-kv.md) tells a person to use, in front of a throwaway **OpenBao** that is not in dev mode: raft storage on a volume, TLS from a CA the script makes with openssl (the same CA signs the mock API's certificate), initialised with one key share and unsealed by the script (the root token and the unseal key go to private files of the check and to the secrets registry; the root token reaches the CLI through its environment, the unseal key on standard input, never an argument). The store is a second service of the **same** Compose project (`tests/deploy-check/openbao.yml`, with its `openbao.hcl`), so one `down -v` removes everything; it is the image the test stack uses (`KV_SERVER_IMAGE` in `docker-compose.test.yml`, read from there), hardened like the test stack's `kv-server`.
+
+The store is configured by **the guide's own commands**: the script extracts the shell blocks that `docs/deploy-kv.md` marks (`<!-- deploy-check: NAME -->`: `store`, `seed`, `ui`, `managed`) and runs them in the OpenBao container with `docker compose exec`, in the example's directory, as the invoking user, with `policies/` as it is in the repository. The only change to their text is the example API's address (`https://api.example.com` becomes the mock's). A guide command that stops working, or a policy file that does not do what the guide says, fails the check. The host steps (Ferrowarden's certificate, the admin key, the `.env`, the ownership step on Linux) are written in the script the way the guide has them. Then `docker compose up -d --build` with `examples/kv/docker-compose.yml` and two overrides (`tests/deploy-check/kv.yml`: the check's image tag, and `FERROWARDEN_FORWARD_CA_FILE` so the mock's certificate is trusted; `openbao.yml`: the store). It checks:
+
+1. `ferrowarden` and the store are `healthy`;
+2. `GET /v1/admin/status` says `vault_backend: "kv"` and `locked: false`;
+3. the admin UI answers its sign-in page for the store (`/ui/login`);
+4. the secret the guide seeds (`agents/apps/example-api`, bound to the mock) is substituted by `POST /v1/forward`: the mock API received the value (only ok or FAIL is printed), and the response does not hold it;
+5. `ferrowarden`'s environment names its secret files (`*_FILE`: the admin key, the role ID, the secret ID) and no container's environment holds a generated secret value, the role ID and the secret ID included;
+6. `read_only`, `cap_drop`, `security_opt`, `user`, `pids_limit` and `mem_limit` equal what `docker compose config` declares for `ferrowarden` and the store, and the file must still declare `read_only`, `cap_drop: [ALL]` and `no-new-privileges` for `ferrowarden`;
+7. **create and rotate**: the guide's section 5 (the managed policy, the role's new policy), `KV_MANAGED_PREFIX=agents/managed/` in `.env`, `docker compose up -d`: Ferrowarden restarts, signs in again, the startup check passes (it needs the write capabilities and nothing more), and the status says the managed prefix is configured and usable.
+
+There is **no upgrade stage for the KV backend**: it is new in 0.3.0, so there is no previous release to upgrade from. When there is one, the stage gets the same shape as `upgrade`.
+
 **Bump the upgrade base at each release.** `UPGRADE_FROM_TAG` is at the top of `scripts/ci-deploy-check.sh` (or set `DEPLOY_CHECK_UPGRADE_FROM`): after releasing `vX.Y.Z`, change it to `vX.Y.Z`. If the previous release's own steps change, change the preparation in the script too.
 
 **The two overrides** (`tests/deploy-check/`; everything else is `.env` settings the docs describe: ports, `VAULTWARDEN_CERT_SANS` with `mock-api` added, `FERROWARDEN_ALLOWED_TARGETS=mock-api`): `images.yml` gives `internal-certs` and `ferrowarden` an image tag of the check's own, and `forward-ca.yml` (current release only) sets `FERROWARDEN_FORWARD_CA_FILE` so Ferrowarden trusts the internal CA when it forwards to the mock. The comments in both files say why.
@@ -120,13 +134,13 @@ It runs in copies of the checkout in a temporary directory, under Compose projec
 **Running it locally** needs Docker with Compose v2, git, openssl, curl, tar and python3, and the `UPGRADE_FROM_TAG` tag in the repository (`git fetch --tags`). In Git Bash on Windows with Docker Desktop (no `chown` is needed there, as the setup guide says) or on Linux (which uses `sudo` for the `chown 999:999` step):
 
 ```sh
-bash scripts/ci-deploy-check.sh            # fresh deploy, then upgrade
-bash scripts/ci-deploy-check.sh fresh      # only one of them (or: upgrade)
+bash scripts/ci-deploy-check.sh            # fresh deploy, upgrade, then the KV example
+bash scripts/ci-deploy-check.sh fresh      # only one of them (or: upgrade, kv)
 ```
 
-It checks the working tree as it is on disk, committed or not. On failure it prints the containers' logs, unless one holds a generated secret value (then it says the logs are withheld). Running it uses about 3 GB of Docker disk for the two images and Vaultwarden.
+It checks the working tree as it is on disk, committed or not. On failure it prints the containers' logs, unless one holds a generated secret value (then it says the logs are withheld). Running it uses about 3 GB of Docker disk for the images and Vaultwarden. The `kv` stage alone (`... kv`) needs no Node image and no Vaultwarden, only the Ferrowarden image, the mock API and OpenBao.
 
-**Time.** Two image builds dominate (the Rust build, with no layer cache between CI runs, as in the integration jobs): a local run with warm Docker caches takes about 4 minutes for the fresh deploy and 4 for the upgrade. On a CI runner with no cache each image build is a full Rust build, so expect the job to take longer (the first CI run's time is the number to watch; if it passes 20 minutes, add a layer cache).
+**Time.** Two image builds dominate (the Rust build, with no layer cache between CI runs, as in the integration jobs): a local run with warm Docker caches takes about 2.5 minutes for the fresh deploy, 3 for the upgrade and 1 for the KV example (6 minutes for all three). The KV example builds the same Ferrowarden sources as the fresh deploy, so on a runner its image build is a layer-cache hit after the fresh stage's, and it adds about a minute (pulling OpenBao, starting it, the guide's commands) to the job. On a CI runner with no cache each image build is a full Rust build, so expect the job to take longer (the first CI run's time is the number to watch; if it passes 20 minutes, add a layer cache).
 
 ---
 
