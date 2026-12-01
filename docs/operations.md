@@ -1,10 +1,12 @@
 # Operations
 
-## Unlock Modes
+This page is for the operator who runs Ferrowarden day to day: unlocking the vault, managing agent keys, rotating the admin key, monitoring, troubleshooting, and backup and recovery. The examples assume the Vaultwarden stack of [setup.md](setup.md). For the KV backend (OpenBao or HashiCorp Vault), [deploy-kv.md](deploy-kv.md#operations) has its operations (renewal, rotating the secret ID, upgrading) and [its troubleshooting table](deploy-kv.md#troubleshooting).
 
-Ferrowarden starts locked regardless of mode. The vault must be unlocked before the proxy will serve any requests.
+## Unlock modes
 
-### File Mode (`unlock_mode = "file"`)
+Ferrowarden starts locked regardless of mode. The vault must be unlocked before the proxy will serve any requests. The modes below are for the native (Vaultwarden) backend. The KV backend has no master password: it is unlocked while Ferrowarden holds a token the store accepts, `unlock_mode` is `file` unless you say otherwise, and `manual` is a startup error ([kv-backend.md](kv-backend.md#authentication-and-renewal)).
+
+### File mode (`unlock_mode = "file"`)
 
 Ferrowarden reads the master password from the path specified in `unlock_file`, uses it to unlock the vault (Ferrowarden logs in with the API key, syncs, and derives the vault keys from it), zeroes the value from memory, and then begins serving.
 
@@ -12,12 +14,12 @@ This all happens before the HTTP server starts accepting connections. If the unl
 
 **Use this mode when:**
 - Running in Docker with a Docker secret or a bind-mounted password file
-- You want zero-touch restarts (the container restarts and unlocks automatically)
+- You want restarts without anyone present (the container restarts and unlocks automatically)
 - You accept that the master password exists on disk (protected by file permissions and Docker secret management)
 
-**The file is read at startup and again whenever the vault has to be unlocked again, and each time the value is zeroed once the vault is unlocked.** Ferrowarden keeps the path, not the password: if the vault locks (the account's password or keys changed, or a sync found them different), the refresher or the next request reads the file again and unlocks without you. So the file has to stay readable by the Ferrowarden user (UID 999) for as long as the process runs, and the plaintext master password stays on disk with it: anyone who can read the file or a backup of `secrets/` has the master password. That is the trade-off of this mode (see the first list above); [manual mode](#manual-mode-unlock_mode--manual) is the alternative.
+**The file is read at startup and again whenever the vault has to be unlocked again, and each time the value is zeroed once the vault is unlocked.** Ferrowarden keeps the path, not the password: if the vault locks (the account's password or keys changed, or a sync found them different), the refresher or the next request reads the file again and unlocks without you. So the file has to stay readable by the Ferrowarden user (UID 999) for as long as the process runs, and the plaintext master password stays on disk with it: anyone who can read the file or a backup of `secrets/` has the master password. That is the trade-off of this mode; [manual mode](#manual-mode-unlock_mode--manual) is the alternative.
 
-### Manual Mode (`unlock_mode = "manual"`)
+### Manual mode (`unlock_mode = "manual"`)
 
 Ferrowarden starts and immediately begins listening. All credential proxy requests return `503 Service Unavailable` until an operator posts the master password to `POST /v1/unlock`.
 
@@ -30,34 +32,34 @@ curl -X POST https://<ferrowarden-host>:3000/v1/unlock \
 ```
 
 **Use this mode when:**
-- You want explicit human confirmation per boot (audit/compliance requirement)
-- You prefer the master password to never exist on disk at the deployment host
+- You want explicit human confirmation at every boot (an audit or compliance requirement)
+- You want the master password never to exist on disk at the deployment host
 - You can tolerate a brief period after restart where the proxy is unavailable
 
 ---
 
 ## Checking the vault backend
 
-`vault.backend` is `native` (the default, [native-vault.md](native-vault.md)) or `kv` ([kv-backend.md](kv-backend.md)); the `bw-serve` backend was removed in 0.3.0, and a configuration that still names it fails at startup with a pointer to the [upgrade note](native-vault.md#upgrading-from-bw-serve). Ferrowarden stores nothing between runs.
+`vault.backend` is `native` (the default, [native-vault.md](native-vault.md)) or `kv` ([kv-backend.md](kv-backend.md)). The `bw-serve` backend was removed in 0.3.0, and a configuration that still names it fails at startup with a pointer to the [upgrade note](native-vault.md#upgrading-from-bw-serve). Ferrowarden keeps no copy of the vault between runs.
 
-1. **After an upgrade or a change.** `GET /v1/admin/status` reports `"vault_backend": "native"`, and so do the startup event, the `ferrowarden_build_info` metric and the admin UI's status page. The value is `native` (Vaultwarden) or `kv` ([kv-backend.md](kv-backend.md)). With `kv`, `GET /v1/admin/status` also shows the mount and how long the token has left. A `vault_sync` event with an `excluded` count means some items were left out: see its `excluded_reasons`. Most reasons mean an item could not be read safely; `hidden_password` means its collection hides passwords from this account (`vault.allow_hidden_passwords` is off, [native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them)).
+1. **After an upgrade or a change.** `GET /v1/admin/status` reports the backend as `vault_backend`: `native` (Vaultwarden) or `kv`. So do the startup event, the `ferrowarden_build_info` metric and the admin UI's status page. With `kv`, the status also shows the mount and how long the token has left. A `vault_sync` event with an `excluded` count means some items were left out: see its `excluded_reasons`. Most reasons mean an item could not be read safely; `hidden_password` means its collection hides passwords from this account (`vault.allow_hidden_passwords` is off, [native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them)).
 2. **From a 0.1.0 deployment.** Follow the [0.2.0 release notes](release-notes/v0.2.0.md#upgrading) first: it gives the ferrowarden service the `bw_client_id` / `bw_client_secret` secrets and sets `FERROWARDEN_VAULT_CLIENT_ID_FILE`, `FERROWARDEN_VAULT_CLIENT_SECRET_FILE`, `FERROWARDEN_VAULT__URL` and `FERROWARDEN_VAULT__CA_FILE` (`ui.vaultwarden_*` still work as deprecated aliases). Outside Compose, set those yourself. Then upgrade.
 
-A leftover `bw_serve_url` is ignored, with a warning at startup. The account's password or key changing locks the vault (`vault_lock`, cause `vault_key_changed` or `security_stamp_changed`): in file mode update the password file, then restart.
+A leftover `bw_serve_url` is ignored, with a warning at startup. With the native backend, a change of the account's password or keys locks the vault (`vault_lock`, cause `vault_key_changed` or `security_stamp_changed`): in file mode, update the password file, then restart.
 
 ---
 
-## Seeding Test Credentials
+## Seeding test credentials
 
-For development and testing, a standard set of credentials can be seeded into Vaultwarden automatically. The seeder is idempotent — it checks for existing credentials by name before creating them, so it is safe to run on every spin-up without creating duplicates.
+For development and testing, a standard set of credentials can be seeded into Vaultwarden automatically. The seeder is idempotent: it checks for existing credentials by name before creating them, so it is safe to run on every spin-up without creating duplicates.
 
-### Credential Definitions
+### Credential definitions
 
 Test credentials are defined in [`tests/seed/credentials.json`](../tests/seed/credentials.json). Each entry has a `name` (the placeholder name used in `{{vault:name}}`), a `value` (an obviously fake test value), and an optional `note`.
 
-Edit this file to add, rename, or remove credentials for your test environment.
+Edit this file to add, rename or remove credentials for your test environment.
 
-### Running the Seeder
+### Running the seeder
 
 The seeder is a Docker Compose service under the `seed` profile. It runs once and exits.
 
@@ -69,14 +71,14 @@ docker compose --profile seed up vault-seeder
 docker compose --profile seed up --wait vault-seeder && docker compose up -d
 ```
 
-The seeder will:
+The seeder does this:
 1. Wait for Vaultwarden to become ready (up to 60 seconds)
 2. Log in using the same API key as Ferrowarden
 3. Unlock the vault with the master password
 4. For each credential in `credentials.json`: skip if name already exists, create if not
 5. Lock the vault and exit
 
-### Adding New Test Credentials
+### Adding test credentials
 
 Add entries to `tests/seed/credentials.json`:
 
@@ -90,7 +92,7 @@ Add entries to `tests/seed/credentials.json`:
 
 Re-run the seeder. Existing credentials are unchanged; only the new entry is created.
 
-### Resetting to a Clean State
+### Resetting to a clean state
 
 To wipe all credentials and re-seed from scratch:
 
@@ -99,7 +101,7 @@ To wipe all credentials and re-seed from scratch:
 docker compose down
 docker volume rm ferrowarden_vaultwarden-data
 
-# Bring up Vaultwarden, re-register your account (see docs/setup.md Step 2)
+# Bring up Vaultwarden, re-register your account (see setup.md, Step 2)
 docker compose up -d vaultwarden
 
 # Re-seed
@@ -111,7 +113,7 @@ docker compose up -d
 
 ---
 
-## Managing Agent Keys
+## Managing agent keys
 
 Replace `<ferrowarden-host>` in the examples below with the hostname or IP of the machine running Ferrowarden. If the agent is on the same host, use `localhost`. TLS is on by default; use `--cacert certs/server.crt` with a self-signed cert, or `-k` to skip verification (dev only).
 
@@ -133,7 +135,7 @@ curl -s -X DELETE https://<ferrowarden-host>:3000/v1/admin/grants/<grant-id> -H 
 
 Check that a notifier delivers the prompt (`POST /v1/admin/notify/test`) and that `ui.public_url` is set, or the prompt has no link. A reverse proxy in front of the API needs a read timeout above `approval.wait_secs`. Grants and open approvals are in memory: a restart or a vault lock clears them.
 
-### Creating Keys
+### Creating keys
 
 ```sh
 curl -X POST https://<ferrowarden-host>:3000/v1/admin/keys \
@@ -145,11 +147,11 @@ curl -X POST https://<ferrowarden-host>:3000/v1/admin/keys \
 
 `credentials` and `methods` are **required**: a key has no access until you say what it may use. `["*"]` allows everything, `[]` nothing; `null` is rejected. See [Key policy](api-reference.md#key-policy) for the pattern rules. Prefer the narrowest policy the agent needs (see [Staged rollout with scoped keys](#staged-rollout-with-scoped-keys)).
 
-Name keys descriptively. The name appears in audit log entries — if something unexpected happens, the name is how you identify which agent was responsible.
+Name keys descriptively. The name appears in the security events: if something unexpected happens, the name is how you identify which agent was responsible.
 
-The token is shown once. Store it immediately in the agent's secret management (environment variable, another vault, etc.).
+The token is shown once. Store it immediately in the agent's secret management (an environment variable, another vault, and so on).
 
-### Listing Keys
+### Listing keys
 
 ```sh
 curl https://<ferrowarden-host>:3000/v1/admin/keys \
@@ -163,7 +165,7 @@ Token values are never returned: only the ID, name, creation time and policy (`c
 
 The same operations are available in the [admin web UI](admin-ui.md#managing-keys) (when `ui.bind` is set): create a key and copy its token from the page that is shown once, edit a policy with **Check policy** (what it gains and loses, which placeholders it reaches) before saving, check a sample request, and revoke. Creating, revoking and saving need a sign-in within the last 10 minutes. Events carry `via: "ui"`.
 
-### Changing a Key's Policy
+### Changing a key's policy
 
 ```sh
 curl -X PATCH "https://<ferrowarden-host>:3000/v1/admin/keys/$KEY_ID" \
@@ -187,7 +189,7 @@ curl -X PATCH "https://<ferrowarden-host>:3000/v1/admin/keys/$KEY_ID" \
 
 Better: narrow it. Set **both** fields: on a key without a policy, a field you do not send stays deny-all. Once patched the key is saved with an explicit policy and `policy_set` becomes `true`.
 
-### Staged Rollout with Scoped Keys
+### Staged rollout with scoped keys
 
 Give every agent its own key and only the access it needs, then widen on demand. The preview endpoint shows the effect of a policy before you save it, without touching the vault values or the network.
 
@@ -227,7 +229,7 @@ The response lists what the key would reach (`credentials`), what the draft adds
 
 **Watch for probing.** A scoped key that keeps asking for credentials outside its scope, or for methods it may not use, produces `forward` failures with reason `credential_out_of_scope` or `method_not_allowed` (the SIEM examples alert on both). That is either a misconfigured agent or an agent being steered; the response is the same whether or not the credential exists, so nothing is revealed to it.
 
-### Revoking Keys
+### Revoking keys
 
 ```sh
 KEY_ID="550e8400-e29b-41d4-a716-446655440000"
@@ -237,7 +239,7 @@ curl -X DELETE "https://<ferrowarden-host>:3000/v1/admin/keys/$KEY_ID" \
   --cacert certs/server.crt
 ```
 
-Revocation is immediate. The token is removed from in-memory state and, if `FERROWARDEN_KEYS_FILE` is configured, removed from the key store file. Any subsequent request using the revoked token will receive `401 Unauthorized`. Revoking an id that does not exist returns `404 Not Found`. The key will not be re-loaded on the next container restart.
+Revocation is immediate. The token is removed from in-memory state and, if `FERROWARDEN_KEYS_FILE` is configured, from the key store file. A later request that uses the revoked token receives `401 Unauthorized`. Revoking an id that does not exist returns `404 Not Found`. The key is not loaded again at the next container restart.
 
 **Rotate keys when:**
 - You suspect the token was exposed (logs, error messages, screen sharing)
@@ -249,18 +251,18 @@ After revoking, create a new key and update the agent's configuration.
 
 ---
 
-## ⚠ Rotating the Admin Key
+## Rotating the admin key
 
-> **This requires a container restart.** The admin key is read once at startup from the Docker secret file. There is no hot-reload. Plan accordingly — there will be a brief (~30 second) outage during the restart.
+> **This requires a container restart.** The admin key is read once at startup from the Docker secret file, and there is no hot reload. Plan for a brief outage (about 30 seconds) during the restart.
 
-The admin key controls all key management and audit operations. Rotate it:
+The admin key controls all key management and the admin API. Rotate it:
 
 - If you suspect it was exposed (logs, screen sharing, error messages)
 - After any team member with access departs
 - On a routine schedule (recommended: every 90 days)
 - Immediately after any security incident
 
-### Rotation Procedure
+### Rotation procedure
 
 **1. Generate a new key:**
 
@@ -298,9 +300,9 @@ Windows (PowerShell):
 docker compose restart ferrowarden
 ```
 
-The container reads the secret file at startup. The new key takes effect immediately when the process starts. The old key stops working.
+The container reads the secret file at startup, so the new key takes effect as soon as the process starts. The old key stops working.
 
-**4. Verify the new key works** before closing your terminal:
+**4. Check that the new key works** before closing your terminal:
 
 ```sh
 NEW_KEY="NewKeyHere"
@@ -312,27 +314,27 @@ curl -s https://<ferrowarden-host>:3000/v1/admin/status \
 
 **5. Update any scripts or automation** that use the old admin key.
 
-### If the Key Is Compromised
+### If the key is compromised
 
 Treat a compromised admin key as a full-access breach of key management:
 
 1. Rotate the key immediately (procedure above).
-2. List all agent keys — an attacker may have created new ones:
+2. List all agent keys, because an attacker may have created new ones:
    ```sh
    curl https://<host>:3000/v1/admin/keys -H "X-Admin-Key: $NEW_KEY" --cacert certs/server.crt
    ```
-3. Revoke any keys you do not recognize.
-4. Review the audit log for the period the key was exposed:
+3. Revoke any keys you do not recognise.
+4. Review the in-memory audit log for the period the key was exposed (the shipped [events](events.md) are the durable record):
    ```sh
    curl https://<host>:3000/v1/admin/audit -H "X-Admin-Key: $NEW_KEY" --cacert certs/server.crt
    ```
-5. Rotate all agent keys as a precaution — an attacker may have read the key list.
+5. Rotate all agent keys as a precaution: an attacker may have read the key list.
 
 ---
 
 ## Debugging a container with no shell
 
-The `ferrowarden` image is a static binary on `scratch`: there is no `sh`, `ls`, `cat` or `curl` in it, so `docker exec -it ferrowarden sh` fails with "executable file not found". That is deliberate (see [Deployment Profiles](deployment-profiles.md)). The same goes for a custom `entrypoint:` wrapper script around the binary. The `vaultwarden` container is unchanged: it still has a shell.
+The `ferrowarden` image is a static binary on `scratch`: there is no `sh`, `ls`, `cat` or `curl` in it, so `docker exec -it ferrowarden sh` fails with "executable file not found". That is deliberate (see [Deployment profiles](deployment-profiles.md)). The same goes for a custom `entrypoint:` wrapper script around the binary. The `vaultwarden` container still has a shell.
 
 What to use instead:
 
@@ -377,7 +379,7 @@ Volume names are prefixed with the Compose project name (`docker volume ls`). Th
 
 ## Monitoring
 
-### Structured Log Output
+### Structured log output
 
 Ferrowarden writes one JSON security event per security-relevant action to stdout (and optionally to a rotating file and syslog; see [events.md](events.md)). A forward:
 
@@ -408,7 +410,7 @@ Ferrowarden writes one JSON security event per security-relevant action to stdou
 
 Ship these logs to Loki, Elasticsearch, Wazuh or any JSON log aggregator for persistent storage. The in-memory buffer behind `GET /v1/admin/audit` is lost on restart. Every response carries an `X-Request-Id` header; the same ID is in the events for that request.
 
-### Grafana / Loki
+### Grafana and Loki
 
 If you are running Loki and Grafana in your homelab:
 
@@ -439,7 +441,7 @@ Useful LogQL queries:
 
 ### Creating and rotating credentials for agents
 
-Agents can ask Ferrowarden to create a credential, or to rotate the password of one in the managed collection, with a password they never see ([managed-credentials.md](managed-credentials.md)). To switch it on:
+Agents can ask Ferrowarden to create a credential, or to rotate the password of one in the managed collection, with a password they never see ([managed-credentials.md](managed-credentials.md)). To switch it on with Vaultwarden (with the KV backend, set `vault.kv.managed_prefix` instead: [kv-backend.md](kv-backend.md#creating-and-rotating-credentials)):
 
 1. In Vaultwarden, make a dedicated **organisation collection** (for example `Ferrowarden managed`) and give Ferrowarden's account **Can edit** on it, with "Hide passwords" off. An owner or admin of the organisation works.
 2. Set `vault.managed.collection` (`FERROWARDEN_VAULT__MANAGED__COLLECTION`) to its name or id, and restart. With file unlock, Ferrowarden refuses to start when the collection is not usable, and says why.
@@ -449,7 +451,7 @@ Every create (kind `create`), and the start of every rotation (kind `rotate`), i
 
 If it stops working later (someone made the collection "View only", turned on "Hide passwords", renamed it, or deleted it), agents get `503 managed_collection_unavailable` with a `reason`, and the log and a `vault_sync` event say so once. Nothing is written elsewhere in the meantime. Items created by agents have a `ferrowarden_created_by` field naming the key.
 
-### Admin Status
+### Admin status
 
 ```sh
 curl https://<ferrowarden-host>:3000/v1/admin/status \
@@ -469,7 +471,7 @@ curl https://<ferrowarden-host>:3000/v1/admin/status \
 
 `managed_collection` says whether agents can create credentials ([managed-credentials.md](managed-credentials.md)): with a collection set it has its `name`, `id` and `usable`, or the `reason` it cannot be written to.
 
-A `locked: true` response means all proxy requests are failing. Unlock the vault (manual mode) or check startup logs for why file-mode unlock failed.
+A `locked: true` response means all proxy requests are failing. Unlock the vault (manual mode) or check the startup logs for why the file-mode unlock failed.
 
 ### Prometheus metrics
 
@@ -496,9 +498,11 @@ The admin UI status page shows the same test as a button, with the enabled sende
 
 ## Troubleshooting
 
+The entries below are for the Vaultwarden stack unless they say otherwise. For the KV backend, see [the troubleshooting table in deploy-kv.md](deploy-kv.md#troubleshooting).
+
 ### Ferrowarden exits at startup with "the native vault backend ... requires the Vaultwarden API key"
 
-The native vault backend (the only one) does not have what it needs: `FERROWARDEN_VAULT_CLIENT_ID[_FILE]` and `FERROWARDEN_VAULT_CLIENT_SECRET[_FILE]` (your Vaultwarden personal API key), and `vault.url` (`FERROWARDEN_VAULT__URL`) if Vaultwarden is not at `https://vaultwarden`. This is what a 0.1.0 configuration meets first. The bundled `docker-compose.yml` sets all of them; if you maintain your own Compose file, copy the `FERROWARDEN_VAULT_*` lines and the `bw_client_id` / `bw_client_secret` secrets from it.
+The native vault backend (`vault.backend = "native"`, the default) does not have what it needs: `FERROWARDEN_VAULT_CLIENT_ID[_FILE]` and `FERROWARDEN_VAULT_CLIENT_SECRET[_FILE]` (your Vaultwarden personal API key), and `vault.url` (`FERROWARDEN_VAULT__URL`) if Vaultwarden is not at `https://vaultwarden`. This is what a 0.1.0 configuration meets first. The bundled `docker-compose.yml` sets all of them; if you maintain your own Compose file, copy the `FERROWARDEN_VAULT_*` lines and the `bw_client_id` / `bw_client_secret` secrets from it.
 
 ### Ferrowarden exits at startup because Vaultwarden is unreachable
 
@@ -554,11 +558,11 @@ A credential needs a person's approval ([approvals.md](approvals.md)). `approval
 
 ### `403 Forbidden` — credential not allowed for this host
 
-The error names the credential and host. The target does not match any URI on the vault item. Add the service's URL (e.g. `https://api.example.com` or `nas.lan`) to the item's URIs in Vaultwarden; the change applies after the next refresh.
+The error names the credential and host. The target does not match any URI on the vault item. Add the service's URL (for example `https://api.example.com` or `nas.lan`) to the item's URIs in Vaultwarden (with the KV backend, to the secret's `ferrowarden_uris`); the change applies after the next refresh.
 
 ### `403 Forbidden` — target not allowed
 
-The target resolved to a private or internal address that is not in `allowed_targets`, or it is the vault endpoint (Vaultwarden; always refused). Add the host name, IP or CIDR to `FERROWARDEN_ALLOWED_TARGETS` and restart Ferrowarden.
+The target resolved to a private or internal address that is not in `allowed_targets`, or it is the vault endpoint (Vaultwarden's address, or the KV store's; always refused). Add the host name, IP or CIDR to `FERROWARDEN_ALLOWED_TARGETS` and restart Ferrowarden.
 
 ### `409 Conflict` — ambiguous credential
 
@@ -579,8 +583,11 @@ docker compose logs ferrowarden
 ```
 
 - A rejected API key (`401`/`invalid_client`): `secrets/bw_client_id` and `secrets/bw_client_secret` must be the **personal** API key of the account (web vault, Settings, Security, Keys, View API key), with no trailing newline.
-- TLS errors: Vaultwarden's certificate was not issued by the CA in `internal-pki`; run `docker compose run --rm internal-certs`, restart `vaultwarden`, then restart `ferrowarden`.
+- TLS errors: Vaultwarden's certificate was not issued by the CA in `internal-pki`. Run `docker compose run --rm internal-certs`, restart `vaultwarden`, then restart `ferrowarden`.
 - A wrong master password in `secrets/bw_master_password` is an unlock failure (`vault_unlock`, reason `unlock_failed`), not a login failure.
+- Vaultwarden is not fully started when the login is attempted: check that it is healthy.
+- `bw_client_id` or `bw_client_secret` is wrong: check them against the API key in Vaultwarden's settings.
+- The server URL is wrong: check that `vault.url` matches your Vaultwarden instance.
 
 ### Admin web UI
 
@@ -661,16 +668,13 @@ openssl s_client -connect 127.0.0.1:8443 -servername localhost -verify_hostname 
 
 A certificate signed with the old key still verifies on any machine where the old CA remains trusted, so that removal is not optional.
 
-Common causes:
-- Vaultwarden is not fully started when the login is attempted — check Vaultwarden is healthy
-- `bw_client_id` or `bw_client_secret` are wrong — verify them against Vaultwarden's API Key settings
-- Server URL is incorrect — verify `vault.url` matches your Vaultwarden instance
-
 ---
 
-## Backup and Recovery
+## Backup and recovery
 
-### What to Back Up
+This section is for the Vaultwarden stack. With the KV backend the credentials are in the store, so back them up there ([deploy-kv.md](deploy-kv.md#backups-and-the-store)); Ferrowarden keeps only the agent-key and approver files (the volume that holds `/data`) and your secret files.
+
+### What to back up
 
 1. **Vaultwarden data volume** (`vaultwarden-data`): Contains the encrypted vault. This is the critical data — lose this, lose your credentials.
 2. **Agent-key store** (`ferrowarden-keys` volume, `/data/agent_keys.json` in the container): The hashes and policies of every issued agent key. If it is lost, every agent key stops working (agents get 401), the tokens cannot be recovered, and you must issue new keys and re-create their policies.
@@ -679,7 +683,7 @@ Common causes:
 
 Compose prefixes volume names with the project name, which defaults to the directory name (`ferrowarden`, so `ferrowarden_vaultwarden-data`). Check yours with `docker volume ls`. The commands below use `ferrowarden_`; substitute your project name if it differs. The archives keep numeric owners and modes (`tar` with `--numeric-owner -p`), which matters because the agent-key store is owned by UID 999 with mode 600.
 
-### Backing Up
+### Backing up
 
 Stop the stack first so the files are not written mid-copy. The secret files go to a **separate** destination from the volume archives (`/backup-secrets` below stands for other media or an encrypted store), so that one stolen backup never holds both the encrypted vault and the master password:
 
@@ -721,4 +725,4 @@ docker compose up -d
 
 Start the stack under the same Compose project name as the backup. A different name creates new, empty `<project>_…` volumes and ignores the ones you just restored. After the restore, check that `agent_keys.json` is owned by 999 (the Ferrowarden image has no shell, so look with a throwaway container): `docker run --rm -v ferrowarden_ferrowarden-keys:/data:ro alpine ls -ln /data`.
 
-Ferrowarden stores nothing about the vault between runs: it signs in with the API key from the secret files and syncs on every start. Apart from the agent-key store above, there is nothing else to restore.
+Ferrowarden keeps no copy of the vault between runs: it signs in with the API key from the secret files and syncs on every start. Apart from the files listed above, there is nothing else to restore.
