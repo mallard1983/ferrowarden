@@ -58,7 +58,7 @@ The build does not require network access once its dependencies are installed. S
 
 ## License and naming
 
-Ferrowarden's repository identifies its code as MIT licensed. This kit contains newly prepared project branding materials. The maintainer should confirm and publish the intended **artwork license and trademark usage policy** before distributing the assets independently; code licensing alone does not automatically resolve rights in the project name and mark. Never imply endorsement by the independent Vaultwarden or Bitwarden projects.
+Ferrowarden's code is source-available under the Functional Source License (FSL-1.1-ALv2); see the repository's `LICENSE`. This kit contains newly prepared project branding materials. The maintainer should confirm and publish the intended **artwork license and trademark usage policy** before distributing the assets independently; code licensing alone does not automatically resolve rights in the project name and mark. Never imply endorsement by the independent Vaultwarden or Bitwarden projects.
 
 ## Validation
 

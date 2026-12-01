@@ -55,7 +55,7 @@ Prefer short declarative sentences, examples with real syntax, and concise reaso
 
 ## Claims discipline
 
-The repository README describes credential storage in Vaultwarden, the native vault backend (decrypt-on-demand, no decrypted values on the network), proxy-scoped agent keys, outbound target checks, and response scrubbing. Marketing copy may explain those design choices, but it must not turn design intent into universal guarantees or invent independently verified security certifications.
+The repository README describes credential storage in Vaultwarden, the native vault backend (decrypt-on-demand, no decrypted values on the network), the KV backend for OpenBao or HashiCorp Vault, proxy-scoped agent keys, outbound target checks, and response scrubbing. Marketing copy may explain those design choices, but it must not turn design intent into universal guarantees or invent independently verified security certifications.
 
 Do **not** claim:
 
@@ -69,4 +69,4 @@ When writing operational documentation, point readers to the current repository 
 
 ## Naming
 
-Always style the name **Ferrowarden**, one word, capital F. The system, binaries and package identifiers may use lowercase `ferrowarden` where standard. Preserve `{{vault:name}}` syntax exactly in code examples. Use `Vaultwarden` for the upstream project and `Bitwarden CLI` or `bw serve` for that API layer. For first use in a general audience document, explain that Ferrowarden is a sidecar to Vaultwarden, not a fork or replacement vault.
+Always style the name **Ferrowarden**, one word, capital F. The system, binaries and package identifiers may use lowercase `ferrowarden` where standard. Preserve `{{vault:name}}` syntax exactly in code examples. Use `Vaultwarden` for the upstream project. Ferrowarden does not use the Bitwarden CLI or `bw serve` (removed in 0.3.0): the native backend speaks the Bitwarden protocol itself, and the KV backend reads OpenBao or HashiCorp Vault. For first use in a general audience document, explain that Ferrowarden is a sidecar to Vaultwarden, not a fork or replacement vault.

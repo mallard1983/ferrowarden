@@ -9,7 +9,7 @@
 
 ## 1. What Ferrowarden is
 
-Ferrowarden is a **source-available credential proxy for AI agents**, deployed alongside Vaultwarden. An agent sends an outbound API request containing a named placeholder such as `{{vault:name}}`. Ferrowarden resolves the credential through the vault API layer, makes the outbound request, and scrubs credential values from the response before returning it. The agent receives a proxy-scoped credential rather than direct vault access.
+Ferrowarden is a **source-available credential proxy for AI agents**, deployed alongside Vaultwarden. An agent sends an outbound API request containing a named placeholder such as `{{vault:name}}`. Ferrowarden reads the credential from the vault (Vaultwarden directly with the native backend, or an OpenBao or HashiCorp Vault KV store with the KV backend), makes the outbound request, and scrubs credential values from the response before returning it. The agent receives a proxy-scoped credential rather than direct vault access.
 
 **One-sentence description:** Ferrowarden lets AI agents use named credentials to make API calls without exposing credential values to the agent.
 
@@ -119,7 +119,7 @@ For all files and dimensions, see [ASSET_CATALOG.md](ASSET_CATALOG.md). For mark
 
 ## 9. Upstream relationship
 
-Ferrowarden is a sidecar that works with Vaultwarden through the Bitwarden client protocol, which it speaks itself. It is its **own** project. The Ferrowarden identity must not imply that Vaultwarden, Bitwarden, or their maintainers designed, sponsor or officially endorse it unless they have explicitly confirmed that relationship.
+Ferrowarden is a sidecar that works with Vaultwarden through the Bitwarden client protocol, which it speaks itself (the native backend), or with an OpenBao or HashiCorp Vault KV store (the KV backend). It is its **own** project. The Ferrowarden identity must not imply that Vaultwarden, Bitwarden, or their maintainers designed, sponsor or officially endorse it unless they have explicitly confirmed that relationship.
 
 ## 10. Governance
 
