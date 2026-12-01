@@ -526,6 +526,38 @@ fn the_cli_adds_lists_and_removes() {
 }
 
 #[test]
+fn the_cli_lists_a_lock_and_unlocks_it() {
+    let (store, _dir, path) = file_store();
+    let (_, out, _) = cli(&["add", "alice"], Some(path.clone()));
+    let secret = out
+        .split("secret=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    let now = 1_700_000_000u64 / STEP_SECS * STEP_SECS + 15;
+    for _ in 0..MAX_FAILED_CODES {
+        let _ = store.verify("alice", &wrong_code_for(&secret, now), now);
+    }
+    let (code, out, _) = cli(&["list"], Some(path.clone()));
+    assert_eq!(code, 0);
+    assert!(out.trim_end().ends_with("locked"), "{out}");
+    let (code, out, err) = cli(&["unlock", "alice"], Some(path.clone()));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.is_empty());
+    assert!(err.contains("Unlocked alice"), "{err}");
+    let (_, out, _) = cli(&["list"], Some(path.clone()));
+    assert!(!out.contains("locked"), "{out}");
+    assert_eq!(store.verify("alice", &code_at(&secret, now), now), Ok(()));
+    // Not locked: still cleared, and said so.
+    let (code, _, err) = cli(&["unlock", "alice"], Some(path.clone()));
+    assert_eq!(code, 0);
+    assert!(err.contains("was not locked"), "{err}");
+}
+
+#[test]
 fn the_cli_refuses_what_it_cannot_do() {
     let (_store, _dir, path) = file_store();
     cli(&["add", "alice"], Some(path.clone()));
@@ -533,6 +565,9 @@ fn the_cli_refuses_what_it_cannot_do() {
         (vec!["add", "alice"], 1),
         (vec!["add", "a b"], 1),
         (vec!["remove", "nobody"], 1),
+        (vec!["unlock", "nobody"], 1),
+        (vec!["unlock"], 2),
+        (vec!["unlock", "a", "b"], 2),
         (vec!["add"], 2),
         (vec!["add", "a", "b"], 2),
         (vec!["list", "x"], 2),
@@ -630,52 +665,45 @@ fn a_file_that_others_can_read_is_refused_with_the_fix() {
     assert_eq!(store.list().unwrap().len(), 1);
 }
 
-// ── Ten wrong codes lock an approver ─────────────────────────────────────────
+// ── Ten wrong codes in 30 days lock an approver ─────────────────────────────
+
+/// `n` wrong codes for `name` at time `at`; each is refused as wrong.
+fn refuse(store: &ApproverStore, name: &str, secret: &str, at: u64, n: u32) {
+    for _ in 0..n {
+        assert_eq!(
+            store.verify(name, &wrong_code_for(secret, at), at),
+            Err(VerifyError::Invalid)
+        );
+    }
+}
 
 #[test]
-fn nine_wrong_codes_then_a_right_one_resets_the_count() {
+fn a_right_code_does_not_reset_the_count() {
     let (store, _dir, _path) = file_store();
     let (secret, now) = enrolled(&store, "alice");
-    let wrong = wrong_code_for(&secret, now);
-    for _ in 0..MAX_FAILED_CODES - 1 {
-        assert_eq!(
-            store.verify("alice", &wrong, now),
-            Err(VerifyError::Invalid)
-        );
-    }
+    refuse(&store, "alice", &secret, now, MAX_FAILED_CODES - 1);
     assert_eq!(store.verify("alice", &code_at(&secret, now), now), Ok(()));
-    // The count is back to 0: nine more are refused as wrong, none locks.
+    // Nine were counted before the right code: the next wrong one is the
+    // tenth, whatever came between.
     let later = now + STEP_SECS;
-    for _ in 0..MAX_FAILED_CODES - 1 {
-        assert_eq!(
-            store.verify("alice", &wrong_code_for(&secret, later), later),
-            Err(VerifyError::Invalid)
-        );
-    }
     assert_eq!(
-        store.verify("alice", &code_at(&secret, later), later),
-        Ok(())
+        store.verify("alice", &wrong_code_for(&secret, later), later),
+        Err(VerifyError::JustLocked)
     );
-    assert!(!store.list().unwrap()[0].locked);
+    assert!(store.list_at(later).unwrap()[0].locked);
 }
 
 #[test]
 fn ten_wrong_codes_lock_and_a_right_one_is_then_refused() {
     let (store, _dir, _path) = file_store();
     let (secret, now) = enrolled(&store, "alice");
-    let wrong = wrong_code_for(&secret, now);
-    for _ in 0..MAX_FAILED_CODES - 1 {
-        assert_eq!(
-            store.verify("alice", &wrong, now),
-            Err(VerifyError::Invalid)
-        );
-    }
+    refuse(&store, "alice", &secret, now, MAX_FAILED_CODES - 1);
     // The tenth is the one that locks, and is told once.
     assert_eq!(
-        store.verify("alice", &wrong, now),
+        store.verify("alice", &wrong_code_for(&secret, now), now),
         Err(VerifyError::JustLocked)
     );
-    assert!(store.list().unwrap()[0].locked);
+    assert!(store.list_at(now).unwrap()[0].locked);
     // From now on nothing is accepted, the right code of any step included.
     for t in [now, now + STEP_SECS, now + 5 * STEP_SECS] {
         assert_eq!(
@@ -686,6 +714,71 @@ fn ten_wrong_codes_lock_and_a_right_one_is_then_refused() {
     // Others are not affected.
     let (other, _) = enrolled(&store, "bob");
     assert_eq!(store.verify("bob", &code_at(&other, now), now), Ok(()));
+}
+
+#[test]
+fn a_wrong_code_counts_for_thirty_days_and_no_longer() {
+    let (store, _dir, _path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    refuse(&store, "alice", &secret, now, MAX_FAILED_CODES - 1);
+    // Exactly one window later the nine are out: this one is the first.
+    let aged = now + FAILURE_WINDOW_SECS;
+    refuse(&store, "alice", &secret, aged, 1);
+    assert!(!store.list_at(aged).unwrap()[0].locked);
+    // Eight more in the new window make nine, and one more locks.
+    refuse(&store, "alice", &secret, aged, MAX_FAILED_CODES - 2);
+    assert_eq!(
+        store.verify("alice", &wrong_code_for(&secret, aged), aged),
+        Err(VerifyError::JustLocked)
+    );
+}
+
+#[test]
+fn a_wrong_code_one_second_inside_the_window_still_counts() {
+    let (store, _dir, _path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    refuse(&store, "alice", &secret, now, MAX_FAILED_CODES - 1);
+    let edge = now + FAILURE_WINDOW_SECS - 1;
+    assert_eq!(
+        store.verify("alice", &wrong_code_for(&secret, edge), edge),
+        Err(VerifyError::JustLocked)
+    );
+}
+
+#[test]
+fn a_lock_does_not_expire() {
+    let (store, _dir, _path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    refuse(&store, "alice", &secret, now, MAX_FAILED_CODES - 1);
+    assert_eq!(
+        store.verify("alice", &wrong_code_for(&secret, now), now),
+        Err(VerifyError::JustLocked)
+    );
+    for days in [31u64, 365, 3650] {
+        let t = now + days * 24 * 60 * 60;
+        assert_eq!(
+            store.verify("alice", &code_at(&secret, t), t),
+            Err(VerifyError::Locked)
+        );
+        assert!(store.list_at(t).unwrap()[0].locked);
+    }
+}
+
+#[test]
+fn at_most_ten_times_are_kept() {
+    let (store, _dir, path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    refuse(&store, "alice", &secret, now, MAX_FAILED_CODES - 1);
+    for _ in 0..6 {
+        let _ = store.verify("alice", &wrong_code_for(&secret, now), now);
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        file[0]["failed_at"].as_array().unwrap().len(),
+        MAX_FAILED_CODES as usize
+    );
+    assert_eq!(file[0]["locked"], true);
 }
 
 #[test]
@@ -704,16 +797,16 @@ fn a_used_code_counts_as_a_wrong_one() {
 }
 
 #[test]
-fn the_lock_survives_a_reload_of_the_store() {
+fn the_count_and_the_lock_survive_a_reload_of_the_store() {
     let (store, _dir, path) = file_store();
     let (secret, now) = enrolled(&store, "alice");
-    let wrong = wrong_code_for(&secret, now);
     for _ in 0..MAX_FAILED_CODES {
-        let _ = store.verify("alice", &wrong, now);
+        let _ = store.verify("alice", &wrong_code_for(&secret, now), now);
     }
     drop(store);
     let again = ApproverStore::new(Some(path.clone()));
-    assert!(again.list().unwrap()[0].locked);
+    assert!(again.list_at(now).unwrap()[0].locked);
+    assert_eq!(again.locked_names().unwrap(), vec!["alice".to_string()]);
     assert_eq!(
         again.verify("alice", &code_at(&secret, now), now),
         Err(VerifyError::Locked)
@@ -721,9 +814,7 @@ fn the_lock_survives_a_reload_of_the_store() {
     // A count short of the limit survives too.
     let (store, _dir2, path2) = file_store();
     let (secret, now) = enrolled(&store, "bob");
-    for _ in 0..MAX_FAILED_CODES - 1 {
-        let _ = store.verify("bob", &wrong_code_for(&secret, now), now);
-    }
+    refuse(&store, "bob", &secret, now, MAX_FAILED_CODES - 1);
     drop(store);
     let again = ApproverStore::new(Some(path2));
     assert_eq!(
@@ -733,17 +824,52 @@ fn the_lock_survives_a_reload_of_the_store() {
 }
 
 #[test]
-fn enrolling_again_clears_the_lock_and_nothing_else_does() {
+fn unlock_clears_the_lock_and_the_history() {
+    let (store, _dir, path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    for _ in 0..MAX_FAILED_CODES {
+        let _ = store.verify("alice", &wrong_code_for(&secret, now), now);
+    }
+    assert!(store.list_at(now).unwrap()[0].locked);
+    assert_eq!(store.unlock("alice").unwrap(), Some(true));
+    assert!(!store.list_at(now).unwrap()[0].locked);
+    assert!(store.locked_names().unwrap().is_empty());
+    // The file holds no history: the full budget is back.
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("failed_at") && !text.contains("locked"),
+        "{text}"
+    );
+    assert_eq!(store.verify("alice", &code_at(&secret, now), now), Ok(()));
+    let later = now + STEP_SECS;
+    refuse(&store, "alice", &secret, later, MAX_FAILED_CODES - 1);
+    // Unlocking one that is not locked clears its count; an unknown name is
+    // reported.
+    assert_eq!(store.unlock("alice").unwrap(), Some(false));
+    refuse(&store, "alice", &secret, later, MAX_FAILED_CODES - 1);
+    assert_eq!(store.unlock("nobody").unwrap(), None);
+    // Another approver is not touched.
+    let (other, _) = enrolled(&store, "bob");
+    refuse(&store, "bob", &other, now, 3);
+    assert_eq!(store.unlock("alice").unwrap(), Some(false));
+    refuse(&store, "bob", &other, now, MAX_FAILED_CODES - 4);
+    assert_eq!(
+        store.verify("bob", &wrong_code_for(&other, now), now),
+        Err(VerifyError::JustLocked)
+    );
+}
+
+#[test]
+fn enrolling_again_also_clears_the_lock() {
     let (store, _dir, _path) = file_store();
     let (secret, now) = enrolled(&store, "alice");
     for _ in 0..MAX_FAILED_CODES {
         let _ = store.verify("alice", &wrong_code_for(&secret, now), now);
     }
-    assert!(store.list().unwrap()[0].locked);
-    // The store has no call that clears it: only remove and enrol.
+    assert!(store.list_at(now).unwrap()[0].locked);
     assert!(store.remove("alice").unwrap());
     let fresh = store.enrol("alice", Utc::now()).unwrap();
-    assert!(!store.list().unwrap()[0].locked);
+    assert!(!store.list_at(now).unwrap()[0].locked);
     assert_eq!(
         store.verify("alice", &code_at(&fresh.secret, now), now),
         Ok(())
@@ -755,32 +881,79 @@ fn enrolling_again_clears_the_lock_and_nothing_else_does() {
 }
 
 #[test]
-fn a_file_without_the_counter_loads_as_zero_and_a_zero_is_not_written() {
+fn a_file_without_failure_times_loads_and_nothing_is_written_for_none() {
     let (store, _dir, path) = file_store();
     write_private(
         &path,
         r#"[{"name":"alice","secret":"MZXW6YTBMZXW6YTB","created_at":"2026-01-01T00:00:00Z","last_step":5}]"#,
     );
-    let list = store.list().unwrap();
+    let list = store.list_at(1_700_000_000).unwrap();
     assert_eq!(list.len(), 1);
     assert!(!list[0].locked);
-    // One wrong code is written down...
+    // One wrong code is written down as a time.
     assert_eq!(
         store.verify("alice", "000000", 1_700_000_000),
         Err(VerifyError::Invalid)
     );
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("\"failed_codes\": 1"), "{text}");
-    // ...and the file with the counter loads too. A correct code takes it
-    // back out of the file.
-    let again = ApproverStore::new(Some(path.clone()));
+    assert!(text.contains("1700000000"), "{text}");
+    assert!(!text.contains("failed_codes"), "{text}");
+}
+
+#[test]
+fn a_legacy_failure_count_is_migrated_to_times_and_not_written_again() {
+    const SECRET: &str = "MZXW6YTBMZXW6YTB";
     let now = 1_700_000_000 / STEP_SECS * STEP_SECS + 15;
+    let legacy = |name: &str, n: u32| {
+        format!(
+            r#"[{{"name":"{name}","secret":"{SECRET}","created_at":"2026-01-01T00:00:00Z","failed_codes":{n}}}]"#
+        )
+    };
+    // Nine counted, from the first check: the next wrong one locks.
+    let (store, _dir, path) = file_store();
+    write_private(&path, legacy("alice", 9));
     assert_eq!(
-        again.verify("alice", &code_at("MZXW6YTBMZXW6YTB", now), now),
-        Ok(())
+        store.verify("alice", &wrong_code_for(SECRET, now), now),
+        Err(VerifyError::JustLocked)
     );
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("failed_codes"), "{text}");
+    assert!(text.contains("\"locked\": true"), "{text}");
+
+    // A legacy count at the limit is a lock, not a clean slate.
+    let (store, _dir, path) = file_store();
+    write_private(&path, legacy("bob", 10));
+    assert!(store.list_at(now).unwrap()[0].locked);
+    assert_eq!(
+        store.verify("bob", &code_at(SECRET, now), now),
+        Err(VerifyError::Locked)
+    );
+
+    // A small legacy count ages out like any failure.
+    let (store, _dir, path) = file_store();
+    write_private(&path, legacy("carol", 4));
+    assert!(!store.list_at(now).unwrap()[0].locked);
+    refuse(
+        &store,
+        "carol",
+        SECRET,
+        now + FAILURE_WINDOW_SECS,
+        MAX_FAILED_CODES - 1,
+    );
+}
+
+#[test]
+fn more_times_than_the_limit_in_a_file_load_as_a_lock() {
+    let (store, _dir, path) = file_store();
+    let times: Vec<u64> = (0..12).map(|i| 1_700_000_000 + i).collect();
+    let json = serde_json::json!([{
+        "name": "alice",
+        "secret": "MZXW6YTBMZXW6YTB",
+        "created_at": "2026-01-01T00:00:00Z",
+        "failed_at": times,
+    }]);
+    write_private(&path, json.to_string());
+    assert!(store.list_at(1_700_000_100).unwrap()[0].locked);
 }
 
 #[test]

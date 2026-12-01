@@ -390,7 +390,9 @@ Approve, Deny and Revoke are POSTs with the session's CSRF token and the same-or
 
 The **Approvers** page (`/ui/approvers`) is where the people whose one-time code an approval through the admin API or a notification link needs are enrolled ([read-write-credentials.md](read-write-credentials.md#approvers-and-their-codes)). It lists their names and the dates they were enrolled, never a secret. **Enrol** takes a name (1 to 64 letters, digits, `-`, `_` or `.`) and answers with the `otpauth://` link and the secret **once**: add it to an authenticator app (time-based, SHA-1, 6 digits, 30 seconds) before leaving the page, because it cannot be shown again. This build draws no QR code (it has no QR library): the link and the secret are shown as text, which every authenticator app can take. **Remove** ends an approver's codes at once.
 
-Enrolling and removing need a sign-in within the last 10 minutes (on the page and on every POST), the session's CSRF token and the same-origin proof. **There is no admin API for any of it**: with the admin key alone nobody can make an approver. The other way is `ferrowarden approver add NAME` inside the container.
+Enrolling, removing and resetting a lock need a sign-in within the last 10 minutes (on the page and on every POST), the session's CSRF token and the same-origin proof. **There is no admin API for any of it**: with the admin key alone nobody can make an approver, and nobody can clear an approver's lock. The other way is `ferrowarden approver add NAME` (or `unlock NAME`) inside the container.
+
+An approver that ten wrong codes within 30 days have locked is marked on the list, with a **Reset lock** button (`POST /ui/approvers/{name}/unlock`). It clears the lock and the record of wrong codes, so the approver accepts codes again and has its ten again; only press it once you know the wrong codes were not a guesser's, or have dealt with the guesser. The reset is an `approver_unlocked` event with your account.
 
 ## Audit view
 
@@ -413,7 +415,7 @@ Every UI action is a [security event](events.md) with a request ID and the clien
 | `ui_session_expired` | An expired session was detected |
 | `key_create`, `key_revoke`, `key_policy_change`, `policy_preview`, `key_list`, `audit_read` | The same events as the admin API, with `ferrowarden.details.via` set to `"ui"` (the API sets `"api"`), so a SIEM can tell them apart. Never a token |
 | `approval_granted`, `approval_denied`, `grant_revoked` | A decision on the Approvals pages, with `details.approver` (the vault account's email, or `name (kv)` / `name (local)`) and `details.via` `"ui"`. From the notification-link page, `details.via` is `"link"` and `details.approver` the approver's name (a refused code is the same event with outcome `failure`) |
-| `approver_enrol`, `approver_remove` | An approver enrolled or removed on the Approvers page, with `details.approver` (the name), `details.by` (the signed-in account, as above) and `details.via` `"ui"`. Never a secret |
+| `approver_enrol`, `approver_remove`, `approver_unlocked` | An approver enrolled or removed, or a lock reset, on the Approvers page, with `details.approver` (the name), `details.by` (the signed-in account, as above) and `details.via` `"ui"`. Never a secret |
 | `credential_rotate_abort` | An **Abort rotation** on the Approvals page, with `details.by` `"admin"`, `details.approver` and `details.via` `"ui"` |
 | `request_rejected` | A UI POST refused for CSRF or origin (`details.error`: `csrf_check_failed`, `origin_check_failed`) |
 

@@ -1478,6 +1478,24 @@ async fn ten_wrong_codes_lock_the_approver_with_one_event_and_the_same_answer() 
     let (st, resp) = admin(&s.app, "POST", &path, Some(&with_code("alice", &right, 5))).await;
     assert_eq!((st, &resp), (answers[0].0, &answers[0].1));
     assert_eq!(events_of(&s.state, "approver_locked").len(), 1);
+    // The refusal is an event of its own that says why: the code was not
+    // checked, the approver was locked already. Only the ones after the lock
+    // say so; the ten before it do not.
+    let refused = events_of(&s.state, "approval_granted");
+    let locked_refusals: Vec<_> = refused
+        .iter()
+        .filter(|e| e["ferrowarden"]["details"]["approver_state"] == "locked")
+        .collect();
+    assert_eq!(locked_refusals.len(), 1, "{refused:?}");
+    assert_eq!(locked_refusals[0]["event"]["outcome"], "failure");
+    assert_eq!(
+        locked_refusals[0]["ferrowarden"]["details"]["approver"],
+        "alice"
+    );
+    assert_eq!(
+        refused.len(),
+        crate::approvers::MAX_FAILED_CODES as usize + 1
+    );
     assert_eq!(s.pending().len(), 1, "nothing was approved");
     let text = all_events_text(&s.state);
     assert!(!text.contains(&wrong) && !text.contains(&right) && !text.contains(&secret));
@@ -1493,4 +1511,140 @@ async fn ten_wrong_codes_lock_the_approver_with_one_event_and_the_same_answer() 
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{resp}");
+}
+
+#[tokio::test]
+async fn a_right_code_in_between_does_not_give_the_guesser_a_fresh_count() {
+    let s = setup(|_| {}).await;
+    let first = held_forward(&s, "agent-a").await;
+    let second = held_forward(&s, "agent-b").await;
+    let secret = enrol(&s.state, "alice");
+    let now = crate::approvers::unix_now();
+    let wrong = crate::approvers::wrong_code_for(&secret, now);
+    let wrong_path = format!("/v1/admin/approvals/{first}/approve");
+    // Nine wrong codes, spread so that the sign-in's own limits never bind.
+    for i in 0..crate::approvers::MAX_FAILED_CODES - 1 {
+        if i % 4 == 0 {
+            *s.state.approver_lockouts.lock().unwrap() = crate::ui::lockout::Lockouts::new();
+        }
+        let (st, _) = admin(
+            &s.app,
+            "POST",
+            &wrong_path,
+            Some(&with_code("alice", &wrong, 5)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    // The real approver approves the other one with a right code.
+    *s.state.approver_lockouts.lock().unwrap() = crate::ui::lockout::Lockouts::new();
+    let right_path = format!("/v1/admin/approvals/{second}/approve");
+    let (st, resp) = admin(
+        &s.app,
+        "POST",
+        &right_path,
+        Some(&with_code("alice", &code_now(&secret), 5)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    // That did not clear the nine: one more wrong code locks the approver.
+    assert!(events_of(&s.state, "approver_locked").is_empty());
+    let (st, _) = admin(
+        &s.app,
+        "POST",
+        &wrong_path,
+        Some(&with_code("alice", &wrong, 5)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(events_of(&s.state, "approver_locked").len(), 1);
+    assert!(s.state.approvers.list().unwrap()[0].locked);
+}
+
+#[test]
+fn the_route_table_has_nothing_that_clears_an_approvers_lock() {
+    // The admin key must not be able to clear the count and keep guessing: the
+    // reset exists in the admin UI (signed in, in the sudo window) and in the
+    // container's command line only. Every route of the API is in this
+    // table, so none of them may touch approvers; the one `unlock` is the
+    // vault's.
+    for r in crate::api::ROUTES.iter() {
+        let path = r.path.to_ascii_lowercase();
+        assert!(!path.contains("approver"), "{} {}", r.method, r.path);
+        assert!(
+            !path.contains("unlock") || r.path == "/v1/unlock",
+            "{} {}",
+            r.method,
+            r.path
+        );
+        assert!(!path.contains("reset"), "{} {}", r.method, r.path);
+    }
+}
+
+#[tokio::test]
+async fn no_admin_or_agent_request_clears_an_approvers_lock() {
+    let s = setup(|_| {}).await;
+    let secret = enrol(&s.state, "alice");
+    let now = crate::approvers::unix_now();
+    for _ in 0..crate::approvers::MAX_FAILED_CODES {
+        let wrong = crate::approvers::wrong_code_for(&secret, now);
+        let _ = s.state.approvers.verify("alice", &wrong, now);
+    }
+    assert!(s.state.approvers.list().unwrap()[0].locked);
+    let id = held_forward(&s, "agent-a").await;
+    for (method, path) in [
+        ("POST", "/v1/admin/approvers/alice/unlock"),
+        ("POST", "/v1/admin/approvers/alice/reset"),
+        ("PATCH", "/v1/admin/approvers/alice"),
+        ("DELETE", "/v1/admin/approvers/alice"),
+        ("POST", "/v1/admin/approvers/unlock"),
+        ("POST", "/ui/approvers/alice/unlock"),
+        ("POST", "/v1/approvers/alice/unlock"),
+    ] {
+        let (st, _) = admin(&s.app, method, path, Some("{}")).await;
+        assert!(
+            st == StatusCode::NOT_FOUND || st == StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {path}: {st}"
+        );
+    }
+    // The approval with the right code is still refused, and so the lock
+    // stands.
+    let path = format!("/v1/admin/approvals/{id}/approve");
+    let (st, _) = admin(
+        &s.app,
+        "POST",
+        &path,
+        Some(&with_code("alice", &code_now(&secret), 5)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(s.state.approvers.list().unwrap()[0].locked);
+}
+
+#[tokio::test]
+async fn a_lock_found_at_startup_is_reported_once_for_each_locked_approver() {
+    let s = setup(|_| {}).await;
+    let locked = enrol(&s.state, "alice");
+    let _fine = enrol(&s.state, "bob");
+    let now = crate::approvers::unix_now();
+    // Nothing is locked: nothing is said.
+    assert_eq!(
+        crate::api::approval_service::report_locked_at_startup(&s.state),
+        0
+    );
+    assert!(events_of(&s.state, "approver_locked").is_empty());
+    for _ in 0..crate::approvers::MAX_FAILED_CODES {
+        let wrong = crate::approvers::wrong_code_for(&locked, now);
+        let _ = s.state.approvers.verify("alice", &wrong, now);
+    }
+    assert_eq!(
+        crate::api::approval_service::report_locked_at_startup(&s.state),
+        1
+    );
+    let events = events_of(&s.state, "approver_locked");
+    assert_eq!(events.len(), 1, "{events:?}");
+    let details = &events[0]["ferrowarden"]["details"];
+    assert_eq!(details["approver"], "alice");
+    assert_eq!(details["found_at_startup"], true);
+    assert!(!all_events_text(&s.state).contains(&locked));
 }

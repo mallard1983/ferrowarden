@@ -17,14 +17,18 @@
 //! * **The current step and the ones either side are accepted**, for a phone
 //!   clock that is a little off. Every candidate is compared, in constant
 //!   time, without stopping at the first.
-//! * **Ten wrong codes in a row lock an approver.** The count of consecutive
-//!   failures is kept for each approver, in the store; a correct code resets
-//!   it. At [`MAX_FAILED_CODES`] the approver refuses every code, a correct
-//!   one included, and the caller is told what it is told for a wrong code.
-//!   Only removing the approver and enrolling it again clears the lock, which
-//!   takes the signed-in admin UI or the container: no admin API call can. The
-//!   global lockout of the sign-in's limits stays in force beside it; this is
-//!   what bounds an admin-key holder who guesses slowly, over weeks.
+//! * **Ten wrong codes in 30 days lock an approver.** The times of the
+//!   approver's recent wrong codes are kept with it, in the store (at most
+//!   [`MAX_FAILED_CODES`] of them; one older than [`FAILURE_WINDOW_SECS`] is
+//!   dropped on the next check). A correct code does **not** clear them. At
+//!   [`MAX_FAILED_CODES`] inside the window the approver is locked: it refuses
+//!   every code, a correct one included, and the caller is told what it is
+//!   told for a wrong code. The lock does not expire. Only the signed-in admin
+//!   UI's reset ([`ApproverStore::unlock`]), the container (`ferrowarden
+//!   approver unlock NAME`), or removing the approver and enrolling it again
+//!   clears it: no admin API call can. The global lockout of the sign-in's
+//!   limits stays in force beside it; this is what bounds an admin-key holder
+//!   who guesses slowly, over weeks: at most 10 wrong codes in any 30 days.
 //! * **Enrolling is not an admin API operation.** It takes the signed-in admin
 //!   UI inside the sudo window, or access to the container (`ferrowarden
 //!   approver add NAME`). The secret is shown once, when it is made, and never
@@ -68,9 +72,12 @@ pub const SECRET_BYTES: usize = 20;
 pub const MAX_APPROVERS: usize = 64;
 /// The longest approver name.
 pub const MAX_NAME_LEN: usize = 64;
-/// Wrong codes in a row after which an approver is locked until it is
-/// enrolled again.
+/// Wrong codes within [`FAILURE_WINDOW_SECS`] after which an approver is
+/// locked, until it is reset or enrolled again. Also the most failure times
+/// the store keeps for one approver.
 pub const MAX_FAILED_CODES: u32 = 10;
+/// How long a wrong code counts towards the lock: 30 days, in seconds.
+pub const FAILURE_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
 /// The issuer shown in an authenticator app.
 pub const ISSUER: &str = "Ferrowarden";
 
@@ -108,8 +115,8 @@ pub fn valid_code_shape(code: &str) -> bool {
 pub struct ApproverInfo {
     pub name: String,
     pub created_at: DateTime<Utc>,
-    /// Locked by wrong codes: it refuses every code until it is enrolled
-    /// again.
+    /// Locked by wrong codes: it refuses every code until it is reset or
+    /// enrolled again.
     pub locked: bool,
 }
 
@@ -124,14 +131,58 @@ struct StoredApprover {
     /// The step (seconds since the epoch / 30) of the last code accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_step: Option<u64>,
-    /// Wrong codes since the last correct one. At [`MAX_FAILED_CODES`] the
-    /// approver is locked. A file without it (written before this) reads as 0.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// When the approver's recent wrong codes were sent (unix seconds), oldest
+    /// first, at most [`MAX_FAILED_CODES`]. Entries older than
+    /// [`FAILURE_WINDOW_SECS`] are dropped on the next check. A correct code
+    /// does not clear them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failed_at: Vec<u64>,
+    /// Locked: [`MAX_FAILED_CODES`] wrong codes inside the window were sent.
+    /// Stays until the approver is reset or enrolled again, whatever the
+    /// times in `failed_at` say.
+    #[serde(default, skip_serializing_if = "is_false")]
+    locked: bool,
+    /// **Legacy, read only.** The count of wrong codes in a row that an older
+    /// version kept. It carries no time, so on the first check it is turned
+    /// into that many failures at that moment (and a count of
+    /// [`MAX_FAILED_CODES`] or more into a lock), and the member is no longer
+    /// written.
+    #[serde(default, skip_serializing)]
     failed_codes: u32,
 }
 
-fn is_zero(n: &u32) -> bool {
-    *n == 0
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl StoredApprover {
+    /// Bring the failure record up to `now`: migrate a legacy count, drop
+    /// failures older than the window (unless locked: a lock does not
+    /// expire), keep the newest [`MAX_FAILED_CODES`]. Returns whether
+    /// anything changed, so the file is saved.
+    fn refresh(&mut self, now: u64) -> bool {
+        let before = (self.failed_at.clone(), self.locked, self.failed_codes);
+        if self.failed_codes > 0 {
+            // No time was kept: the failures count from now, so they age out
+            // like any other (a locked one stays locked).
+            let n = (self.failed_codes as usize).min(MAX_FAILED_CODES as usize);
+            self.failed_at.extend(std::iter::repeat_n(now, n));
+            self.failed_codes = 0;
+        }
+        if !self.locked {
+            self.failed_at
+                .retain(|&t| now.saturating_sub(t) < FAILURE_WINDOW_SECS);
+        }
+        let max = MAX_FAILED_CODES as usize;
+        if self.failed_at.len() > max {
+            let extra = self.failed_at.len() - max;
+            self.failed_at.drain(..extra);
+        }
+        if self.failed_at.len() >= max {
+            self.locked = true;
+        }
+        before != (self.failed_at.clone(), self.locked, self.failed_codes)
+    }
 }
 
 impl std::fmt::Debug for StoredApprover {
@@ -141,7 +192,8 @@ impl std::fmt::Debug for StoredApprover {
             .field("secret", &"<redacted>")
             .field("created_at", &self.created_at)
             .field("last_step", &self.last_step)
-            .field("failed_codes", &self.failed_codes)
+            .field("failed_recent", &self.failed_at.len())
+            .field("locked", &self.locked)
             .finish()
     }
 }
@@ -192,7 +244,7 @@ pub enum VerifyError {
     /// Not a code, or the wrong one, or one at or before the last accepted.
     Replay,
     /// The approver is locked (see [`MAX_FAILED_CODES`]): nothing was
-    /// checked.
+    /// checked. The caller records that the code was refused for this.
     Locked,
     /// This wrong code was the one that locked the approver. Refused like
     /// any wrong code; the caller records the lock.
@@ -394,17 +446,54 @@ impl ApproverStore {
         self.with_list(|_| Err(()))
     }
 
-    /// The approvers: names and dates.
+    /// The approvers: names, dates and whether each is locked. A legacy
+    /// failure count is migrated here too (and saved).
     pub fn list(&self) -> io::Result<Vec<ApproverInfo>> {
+        self.list_at(unix_now())
+    }
+
+    /// [`list`](Self::list) at unix time `now`.
+    pub fn list_at(&self, now: u64) -> io::Result<Vec<ApproverInfo>> {
         self.with_list(|list| {
-            Err(list
+            let changed = list.iter_mut().fold(false, |c, a| a.refresh(now) | c);
+            let infos = list
                 .iter()
                 .map(|a| ApproverInfo {
                     name: a.name.clone(),
                     created_at: a.created_at,
-                    locked: a.failed_codes >= MAX_FAILED_CODES,
+                    locked: a.locked,
                 })
-                .collect())
+                .collect();
+            Ok((infos, changed))
+        })
+    }
+
+    /// The names of the approvers that are locked now.
+    pub fn locked_names(&self) -> io::Result<Vec<String>> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|a| a.locked)
+            .map(|a| a.name)
+            .collect())
+    }
+
+    /// Clear the lock and the failure history of `name`: it accepts codes
+    /// again and has its full budget of [`MAX_FAILED_CODES`] wrong codes.
+    /// `Ok(None)` if there is no such approver; `Ok(Some(was_locked))`
+    /// otherwise. Only the admin UI (signed in, in the sudo window) and the
+    /// command line call this: no admin API route does, which is the point.
+    pub fn unlock(&self, name: &str) -> io::Result<Option<bool>> {
+        self.with_list(|list| {
+            let Some(a) = list.iter_mut().find(|a| a.name == name) else {
+                return Err(None);
+            };
+            let was_locked = a.locked;
+            let dirty = was_locked || !a.failed_at.is_empty() || a.failed_codes > 0;
+            a.locked = false;
+            a.failed_at.clear();
+            a.failed_codes = 0;
+            Ok((Some(was_locked), dirty))
         })
     }
 
@@ -452,6 +541,8 @@ impl ApproverStore {
                     secret: secret.clone(),
                     created_at: now,
                     last_step: None,
+                    failed_at: Vec::new(),
+                    locked: false,
                     failed_codes: 0,
                 });
                 Ok((Ok(()), true))
@@ -483,10 +574,11 @@ impl ApproverStore {
     /// accepted only after the step that used it has been written to the
     /// store; if that cannot be done, it is not accepted.
     ///
-    /// Every code that is not accepted counts against the approver, and is
-    /// written down before the answer is given; at [`MAX_FAILED_CODES`] in a
-    /// row the approver is locked ([`VerifyError::JustLocked`] once, then
-    /// [`VerifyError::Locked`]). A correct code resets the count.
+    /// Every code that is not accepted counts against the approver: its time
+    /// is written down before the answer is given. At [`MAX_FAILED_CODES`]
+    /// within [`FAILURE_WINDOW_SECS`] the approver is locked
+    /// ([`VerifyError::JustLocked`] once, then [`VerifyError::Locked`]), and
+    /// stays locked. A correct code does not clear the count.
     pub fn verify(&self, name: &str, code: &str, now: u64) -> Result<(), VerifyError> {
         // The same work whether or not the approver exists, so that the time
         // taken does not say.
@@ -500,8 +592,9 @@ impl ApproverStore {
                 let Some(approver) = found else {
                     return Err(Err(VerifyError::Invalid));
                 };
-                if approver.failed_codes >= MAX_FAILED_CODES {
-                    return Err(Err(VerifyError::Locked));
+                let mut changed = approver.refresh(now);
+                if approver.locked {
+                    return Ok((Err(VerifyError::Locked), changed));
                 }
                 let refused = match step.filter(|_| shaped) {
                     None => VerifyError::Invalid,
@@ -510,17 +603,18 @@ impl ApproverStore {
                     }
                     Some(step) => {
                         approver.last_step = Some(step);
-                        approver.failed_codes = 0;
-                        return Ok((Ok(()), true));
+                        changed = true;
+                        return Ok((Ok(()), changed));
                     }
                 };
-                approver.failed_codes += 1;
-                let refused = if approver.failed_codes >= MAX_FAILED_CODES {
+                approver.failed_at.push(now);
+                approver.refresh(now);
+                let refused = if approver.locked {
                     VerifyError::JustLocked
                 } else {
                     refused
                 };
-                // The count is saved with the refusal.
+                // The time is saved with the refusal.
                 Ok((Err(refused), true))
             })
             .map_err(|_| VerifyError::Unavailable)?;
@@ -650,7 +744,7 @@ pub fn unix_now() -> u64 {
 
 // ── The command line ──────────────────────────────────────────────────────────
 
-/// `ferrowarden approver add NAME | list | remove NAME`: manage the store
+/// `ferrowarden approver add NAME | list | remove NAME | unlock NAME`: manage the store
 /// from inside the container (`docker compose exec`), which takes more than
 /// the admin key. Returns the exit code.
 ///
@@ -685,7 +779,7 @@ pub fn run_cli_at(
     out: &mut dyn io::Write,
     err: &mut dyn io::Write,
 ) -> i32 {
-    let usage = "usage: ferrowarden approver add NAME | list | remove NAME";
+    let usage = "usage: ferrowarden approver add NAME | list | remove NAME | unlock NAME";
     let Some(path) = path else {
         let _ = writeln!(
             err,
@@ -745,6 +839,34 @@ pub fn run_cli_at(
                 0
             }
             Ok(false) => {
+                let _ = writeln!(err, "ferrowarden approver: there is no approver {name}");
+                1
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "ferrowarden approver: cannot update the store: {}",
+                    e.kind()
+                );
+                1
+            }
+        },
+        ["unlock", name] => match store.unlock(name) {
+            Ok(Some(true)) => {
+                let _ = writeln!(
+                    err,
+                    "Unlocked {name}: its wrong-code count is cleared. The server picks this up at once."
+                );
+                0
+            }
+            Ok(Some(false)) => {
+                let _ = writeln!(
+                    err,
+                    "{name} was not locked: its wrong-code count is cleared anyway."
+                );
+                0
+            }
+            Ok(None) => {
                 let _ = writeln!(err, "ferrowarden approver: there is no approver {name}");
                 1
             }

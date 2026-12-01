@@ -541,6 +541,8 @@ pub struct ApproveLinkPage<'a> {
 pub struct ApproverRow {
     pub name: String,
     pub created: String,
+    /// Locked by wrong codes: the row offers a reset.
+    pub locked: bool,
 }
 
 /// The secret of an approver that was just enrolled, shown once.

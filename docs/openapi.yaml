@@ -1487,7 +1487,7 @@ paths:
       tags: [admin]
       summary: Approve a pending approval
       description: |
-        **Every approval needs an approver's one-time code.** The body carries `approver` (the name of an enrolled approver) and `code` (the six digits their authenticator app shows now), next to what the kind takes. The admin key alone approves nothing, and nothing in the admin API enrols an approver: that takes the admin UI (a signed-in admin, inside the sudo window) or `ferrowarden approver add NAME` inside the container (docs/read-write-credentials.md). Without `approver` and `code` the answer is `400` with `code` `approver_code_required`. A code that is wrong, that was used already, that is for an approver who does not exist, or sent when no approver is enrolled is `403` `approver_code_invalid`: the same answer for each, so it does not tell whether the approver exists. Each one counts towards a lockout (5 in 15 minutes for the client address, 10 in all); while it holds, even a right code is `429` `approver_locked`. A code works once, and is checked only after everything else about the body is right, so a mistyped length does not use one up. Denying an approval, and ending a grant, need no code.
+        **Every approval needs an approver's one-time code.** The body carries `approver` (the name of an enrolled approver) and `code` (the six digits their authenticator app shows now), next to what the kind takes. The admin key alone approves nothing, and nothing in the admin API enrols an approver: that takes the admin UI (a signed-in admin, inside the sudo window) or `ferrowarden approver add NAME` inside the container (docs/read-write-credentials.md). Without `approver` and `code` the answer is `400` with `code` `approver_code_required`. A code that is wrong, that was used already, that is for an approver who does not exist, or sent when no approver is enrolled is `403` `approver_code_invalid`: the same answer for each, so it does not tell whether the approver exists. Each one counts towards a lockout (5 in 15 minutes for the client address, 10 in all); while it holds, even a right code is `429` `approver_locked`. Each also counts towards the approver's own lock: ten wrong codes within 30 days lock that approver, a right code between them does not clear the count, and from then on every code sent for it, a right one too, is `403` `approver_code_invalid` until a person resets it in the admin UI or the container (no API route does). A code works once, and is checked only after everything else about the body is right, so a mistyped length does not use one up. Denying an approval, and ending a grant, need no code.
 
         What else the body holds depends on the approval's `kind` (see `listApprovals`).
 
@@ -3131,6 +3131,7 @@ components:
                 - approver_enrol
                 - approver_remove
                 - approver_locked
+                - approver_unlocked
             category:
               type: array
               items:

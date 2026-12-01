@@ -92,12 +92,13 @@ pub enum Action {
     ApproverEnrol,
     ApproverRemove,
     ApproverLocked,
+    ApproverUnlocked,
 }
 
 impl Action {
     /// Every action, in the order the audit view lists them. Keep in step
     /// with the enum: the `all_actions_are_listed` test counts the variants.
-    pub const ALL: [Action; 47] = [
+    pub const ALL: [Action; 48] = [
         Action::Forward,
         Action::CredentialsList,
         Action::AgentAuth,
@@ -145,6 +146,7 @@ impl Action {
         Action::ApproverEnrol,
         Action::ApproverRemove,
         Action::ApproverLocked,
+        Action::ApproverUnlocked,
     ];
 
     /// The action whose wire name (`as_str`) is `name`.
@@ -201,6 +203,7 @@ impl Action {
             Action::ApproverEnrol => "approver_enrol",
             Action::ApproverRemove => "approver_remove",
             Action::ApproverLocked => "approver_locked",
+            Action::ApproverUnlocked => "approver_unlocked",
         }
     }
 
@@ -247,7 +250,8 @@ impl Action {
             | Action::RotationCheck
             | Action::ApproverEnrol
             | Action::ApproverRemove
-            | Action::ApproverLocked => "iam",
+            | Action::ApproverLocked
+            | Action::ApproverUnlocked => "iam",
             Action::VaultLock
             | Action::VaultSync
             | Action::Startup
@@ -318,6 +322,7 @@ impl Action {
             Action::ApproverEnrol => "approver enrolment",
             Action::ApproverRemove => "approver removal",
             Action::ApproverLocked => "approver lock",
+            Action::ApproverUnlocked => "approver unlock",
         }
     }
 
@@ -371,6 +376,7 @@ impl Action {
             Action::ApproverEnrol => "approver enrolled",
             Action::ApproverRemove => "approver removed",
             Action::ApproverLocked => "approver locked after repeated wrong codes",
+            Action::ApproverUnlocked => "approver unlocked",
         }
     }
 }
@@ -944,7 +950,10 @@ impl SecurityEvent {
             | Action::AuditRead
             | Action::StatusRead
             | Action::OpenapiRead => vec!["access"],
-            Action::KeyPolicyChange | Action::ApprovalGranted | Action::ApproverLocked => {
+            Action::KeyPolicyChange
+            | Action::ApprovalGranted
+            | Action::ApproverLocked
+            | Action::ApproverUnlocked => {
                 vec!["change"]
             }
             Action::ApprovalRequested => vec!["info"],

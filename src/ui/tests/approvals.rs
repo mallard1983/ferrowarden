@@ -2804,6 +2804,114 @@ async fn removing_an_approver_needs_csrf_and_ends_its_codes() {
     );
 }
 
+/// Lock `name` with ten wrong codes, as a guesser would.
+fn lock_approver(h: &Harness, name: &str, secret: &str) {
+    let now = crate::approvers::unix_now();
+    for _ in 0..crate::approvers::MAX_FAILED_CODES {
+        let wrong = crate::approvers::wrong_code_for(secret, now);
+        let _ = h.app.approvers.verify(name, &wrong, now);
+    }
+}
+
+#[tokio::test]
+async fn a_locked_approver_is_reset_in_the_ui_with_sign_in_sudo_csrf_and_origin() {
+    let h = harness(full_opts()).await;
+    let secret = enrol_approver(&h, "alice");
+    let _other = enrol_approver(&h, "bob");
+    let mut anon = Browser::new();
+    // Not signed in: nothing happens.
+    let r = anon
+        .post(&h, "/ui/approvers/alice/unlock", &[("csrf", "x")])
+        .await;
+    assert_eq!(r.location(), "/ui/login");
+
+    let mut b = signed_in(&h).await;
+    // Not locked yet: the page offers no reset.
+    let page = b.get(&h, "/ui/approvers").await;
+    assert!(!page.body.contains("/unlock"), "no button without a lock");
+    lock_approver(&h, "alice", &secret);
+    let page = b.get(&h, "/ui/approvers").await;
+    let csrf = page.csrf();
+    assert!(page.body.contains("action=\"/ui/approvers/alice/unlock\""));
+    assert!(!page.body.contains("action=\"/ui/approvers/bob/unlock\""));
+    assert!(page.body.contains("reset the lock"));
+
+    let path = "/ui/approvers/alice/unlock";
+    // The CSRF token and the same-origin proof are checked.
+    assert_eq!(
+        b.post(&h, path, &[("csrf", "wrong")]).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let r = b
+        .post_with(
+            &h,
+            path,
+            &[("csrf", &csrf)],
+            &[("origin", "https://evil.example")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(h.app.approvers.list().unwrap()[0].locked);
+    assert!(h.events_of("approver_unlocked").is_empty());
+    // Past the sudo window it sends back to the sign-in and does nothing.
+    h.ui.advance(Duration::from_secs(10 * 60 + 1));
+    let r = b.post(&h, path, &[("csrf", &csrf)]).await;
+    assert_eq!(r.location(), "/ui/login?m=sudo&next=/ui/approvers");
+    assert!(h.app.approvers.list().unwrap()[0].locked);
+}
+
+#[tokio::test]
+async fn resetting_a_lock_clears_it_and_the_history_and_is_an_event() {
+    let h = harness(full_opts()).await;
+    let secret = enrol_approver(&h, "alice");
+    let mut b = signed_in(&h).await;
+    lock_approver(&h, "alice", &secret);
+    let csrf = b.get(&h, "/ui/approvers").await.csrf();
+    let r = b
+        .post(&h, "/ui/approvers/alice/unlock", &[("csrf", &csrf)])
+        .await;
+    assert_eq!(r.location(), "/ui/approvers?m=unlocked");
+    let page = b.get(&h, "/ui/approvers?m=unlocked").await;
+    assert!(page.body.contains("Approver unlocked"));
+    assert!(!page.body.contains("/unlock"), "the button is gone");
+    assert!(!h.app.approvers.list().unwrap()[0].locked);
+    // The code of the approver works again, and the full budget is back:
+    // nine wrong codes after the reset do not lock it.
+    let now = crate::approvers::unix_now();
+    for _ in 0..crate::approvers::MAX_FAILED_CODES - 1 {
+        let wrong = crate::approvers::wrong_code_for(&secret, now);
+        assert!(h.app.approvers.verify("alice", &wrong, now).is_err());
+    }
+    assert!(!h.app.approvers.list().unwrap()[0].locked);
+    assert_eq!(
+        h.app.approvers.verify("alice", &code_now(&secret), now),
+        Ok(())
+    );
+    // One event: the approver and the signed-in account, no code or secret.
+    let events = h.events_of("approver_unlocked");
+    assert_eq!(events.len(), 1);
+    let details = &events[0]["ferrowarden"]["details"];
+    assert_eq!(details["approver"], "alice");
+    assert_eq!(details["by"], EMAIL);
+    assert_eq!(details["via"], "ui");
+    assert_eq!(details["was_locked"], true);
+    assert_eq!(events[0]["event"]["category"][0], "iam");
+    h.assert_not_logged(&[&secret]);
+    // An approver that does not exist, or a name that cannot be one: 404.
+    assert_eq!(
+        b.post(&h, "/ui/approvers/nobody/unlock", &[("csrf", &csrf)])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        b.post(&h, "/ui/approvers/a%20b/unlock", &[("csrf", &csrf)])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
 #[tokio::test]
 async fn the_link_page_is_rate_limited_per_client_for_get_and_post() {
     let h = harness(full_opts()).await;
