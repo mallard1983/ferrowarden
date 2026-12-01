@@ -36,7 +36,7 @@ Ferrowarden uses primitives from established crates (the RustCrypto family, `rin
 | Generated passwords | A password an agent asked for | Uniform choice from the character set, rejecting bytes that would bias it | The OS random generator | `src/generate.rs` |
 | KV backend | The connection to OpenBao or HashiCorp Vault | TLS 1.2 or 1.3 and the store's own tokens. No cryptography of Ferrowarden's on values | AppRole or token files | `src/vault/kv/` |
 | Agent key token | Authenticating an agent | 48 characters from 62 (about 285.8 bits), stored as a SHA-256 hash | `rand::rng()` | `src/api/key_service.rs`, `src/keys.rs` |
-| Admin key | Authenticating the operator's API calls | At least 32 characters, compared byte by byte in constant time for equal lengths | Environment or secret file, in memory | `src/state.rs`, `src/config/mod.rs` |
+| Admin key | Authenticating the operator's API calls | At least 32 characters, compared as SHA-256 digests in constant time | Environment or secret file, in memory | `src/state.rs`, `src/config/mod.rs` |
 | Admin UI sessions and CSRF tokens | The operator's browser session | 32 random bytes each, base64url; only the SHA-256 digest of a session id is kept | The OS random generator | `src/ui/session.rs` |
 | Local UI accounts | An account of the admin UI that is not a vault account | Argon2id v1.3, m = 64 MiB, t = 3, p = 1, 16-byte random salt, 32-byte output; plus a TOTP second factor | The account's password; the TOTP secret in `ui_accounts.json` | `src/ui/local_accounts.rs` |
 | Approvers' codes | A person's approval by code | TOTP (RFC 6238): HMAC-SHA-1, 6 digits, 30-second step, the step before, the current one and the one after accepted, each code once; 160-bit secret | The OS random generator; the secret in `approvers.json` | `src/approvers.rs`, `src/vault/totp.rs` |
@@ -94,7 +94,7 @@ The store's own encryption at rest is the store's.
 
 **Agent key tokens.** A token is 48 characters, each picked uniformly from the 62 letters and digits with the `rand` crate's thread-local generator (`rand::rng()`, `rand` 0.10.4: ChaCha12 from `chacha20` 0.10.2, seeded from the operating system and reseeded from it periodically), which is a cryptographic generator: about 285.8 bits (`src/api/key_service.rs`). The token is shown once in the create response, in a wiped buffer, and not stored. What is stored is its SHA-256 hash in lower-case hex (`sha2` 0.11.1, `src/keys.rs`) in `agent_keys.json` and in memory. A presented token is hashed and the hash is looked up in a map: nothing compares the token byte by byte, so there is no comparison to time, and the attacker cannot choose which hash prefix is compared. SHA-256 is used rather than a password hash because the token is not a password: guessing one takes about 2^285 tries whatever the hash costs. See [security.md](security.md#11-agent-key-persistence-sha-256-hashing-no-plaintext-on-disk).
 
-**The admin key** is set by the operator, at least 32 characters (checked at start, `src/config/mod.rs`), and is held in memory. It is compared with the presented value by a hand-written function that ORs the XOR of every byte pair, so the time does not depend on where the two differ (`src/state.rs`). It returns at once when the lengths differ, so the key's length is not hidden. The key is never written by Ferrowarden.
+**The admin key** is set by the operator, at least 32 characters (checked at start, `src/config/mod.rs`), and is held in memory. It is compared with the presented value by hashing both with SHA-256 and comparing the digests with `subtle`'s `ct_eq` (`src/state.rs`), so the time does not depend on where the two differ, and a length difference does not end the comparison early. Hashing takes time in steps of SHA-256's 64-byte block, so the time can say at most which 64-byte band the key's length falls in. The key is never written by Ferrowarden.
 
 ## The admin UI: sessions, sign-in and local accounts
 
@@ -168,7 +168,7 @@ Everything secret comes from the **operating system's** generator through the `g
 
 | Comparison | How | File |
 |---|---|---|
-| Admin key | Hand-written XOR-fold over every byte; returns at once if the lengths differ | `src/state.rs` |
+| Admin key | `ct_eq` on SHA-256 digests of both values | `src/state.rs` |
 | Agent token | Not compared: hashed with SHA-256 and looked up by hash | `src/state.rs`, `src/keys.rs` |
 | `EncString` MAC | `hmac`'s `verify_slice` | `src/vault/native/enc.rs` |
 | Approver and local-account codes | `subtle`'s `ct_eq` on every candidate step | `src/approvers.rs` |

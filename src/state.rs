@@ -283,23 +283,15 @@ impl AppState {
     }
 }
 
-/// Constant-time string comparison to prevent timing-based token enumeration.
-/// Compares all bytes regardless of where a mismatch occurs.
+/// Constant-time comparison of two secrets: both are hashed with SHA-256 and
+/// the digests compared with `subtle`, so neither where they differ nor how
+/// long either is shows in the time taken.
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-
-    if a.len() != b.len() {
-        return false;
-    }
-
-    // XOR each byte pair and OR the results — any mismatch sets a bit.
-    // This runs in constant time for equal-length inputs.
-    let result = a
-        .iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y));
-    result == 0
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    let a = Sha256::digest(a.as_bytes());
+    let b = Sha256::digest(b.as_bytes());
+    bool::from(a.as_slice().ct_eq(b.as_slice()))
 }
 
 #[cfg(test)]

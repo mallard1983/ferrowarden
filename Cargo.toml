@@ -76,7 +76,7 @@ urlencoding = "2"
 base64 = "0.23"
 
 # Per-IP token bucket rate limiting. Keyed limiter maps source IP → token bucket.
-# Using 0.6 — verify compatibility before upgrading to 0.7+ (breaking API changes possible).
+# Check the API when moving to a new minor version: they have had breaking changes.
 governor = "0.10"
 
 # Syslog-over-TLS event sink: the same rustls (ring) stack that axum-server and

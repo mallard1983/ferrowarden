@@ -81,7 +81,7 @@ The `admin_key` field in the `Config` struct is marked `#[serde(skip)]`. It cann
 
 ### 4. Constant-Time Token Comparison
 
-**Admin key:** the presented key is compared with a constant-time comparison function (XOR-fold over all bytes, running in O(length) regardless of where a mismatch occurs).
+**Admin key:** the presented key and the configured one are hashed with SHA-256 and the digests compared in constant time (`subtle`), so the time does not depend on where they differ, and a different length does not end the comparison early.
 
 **Agent token:** there is no byte-by-byte comparison to time. Ferrowarden hashes the presented token with SHA-256 and looks the hash up in a map of the stored hashes, so an attacker cannot steer the hash prefix that is compared and learns nothing from timing about how close a guess was.
 
