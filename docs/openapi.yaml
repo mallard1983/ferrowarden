@@ -3127,6 +3127,8 @@ components:
                 - rotation_overdue
                 - rotation_pending
                 - rotation_check
+                - approver_enrol
+                - approver_remove
             category:
               type: array
               items:

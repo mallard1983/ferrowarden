@@ -32,6 +32,7 @@ Keep humans in control of sensitive actions, and keep derived and newly created 
 | [#15](https://github.com/mallard1983/ferrowarden/issues/15) | **Server-side session tokens** — capture login JWTs/tickets so the agent is not handed them |
 | [#14](https://github.com/mallard1983/ferrowarden/issues/14) | **Human approval** for sensitive credentials, with time-boxed grants |
 | [#16](https://github.com/mallard1983/ferrowarden/issues/16) | **Generate and store** new credentials without the agent seeing the value (native vault writes) |
+| [#76](https://github.com/mallard1983/ferrowarden/issues/76) | **Write credentials: approval that nothing can bypass** — sessions inherit approval, a cap on a grant, approver one-time codes |
 | [#75](https://github.com/mallard1983/ferrowarden/issues/75) | **OpenBao and HashiCorp Vault** (KV version 2) as a second backend: reading, admin UI sign-in through the store, create and rotate with check-and-set, and a deployment guide with its deploy check |
 
 Hardening and quality work in the same release:

@@ -79,7 +79,7 @@ pub enum FerroError {
     #[error("Credential {0} was changed in the vault after Ferrowarden last read it (its host binding or its approval setting). Nothing was sent. Ferrowarden is refreshing: send the request again")]
     CredentialChanged(String),
 
-    #[error("Credential {0} has master password re-prompt enabled; it cannot be used by agents until approvals are supported")]
+    #[error("Credential {0} has master password re-prompt enabled; it is not available to agents, with or without approval")]
     RepromptRequired(String),
 
     // Captured-session errors (docs/sessions.md). `UnknownSession` is the one
