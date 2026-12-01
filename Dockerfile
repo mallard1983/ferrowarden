@@ -12,8 +12,9 @@
 
 # ── Build stage ──────────────────────────────────────────────────────────────
 # rust:alpine's host target is x86_64/aarch64-unknown-linux-musl, which links
-# statically by default. Everything in the crypto stack is ring-based, so the
-# only native code is C compiled with the Alpine toolchain below.
+# statically by default. TLS is rustls on ring and the rest of the cryptography is
+# pure-Rust RustCrypto, so the only native code is C and assembly (ring),
+# compiled with the Alpine toolchain below.
 FROM rust:1.100-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS builder
 
 # A C compiler and the musl headers: ring compiles C and assembly.

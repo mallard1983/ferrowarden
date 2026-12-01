@@ -25,7 +25,8 @@ services:
 
   # ── Internal PKI (one-shot) ──────────────────────────────────────────────────
   # Creates a private CA and a certificate for "vaultwarden" in the
-  # internal-pki volume. Ferrowarden refuses plain-HTTP vault URLs, so
+  # internal-pki volume. Ferrowarden refuses plain-HTTP vault URLs (a
+  # loopback address, for tests, is the one exception), so
   # Vaultwarden serves HTTPS on the internal network and ferrowarden trusts this
   # CA. Idempotent: re-issues the server cert only when missing or expiring,
   # and keeps an existing CA (including one an older release made with openssl).
@@ -93,7 +94,7 @@ services:
       # Anyone who can reach the web vault could otherwise register.
       SIGNUPS_ALLOWED: "${VAULTWARDEN_SIGNUPS_ALLOWED:-false}"
       # HTTPS with the internal CA's certificate: Ferrowarden refuses plain
-      # HTTP vault URLs, and the web vault needs a secure context.
+      # HTTP vault URLs (loopback excepted), and the web vault needs a secure context.
       ROCKET_TLS: '{certs="/pki/vaultwarden.crt",key="/pki/vaultwarden.key"}'
       ROCKET_PORT: "443"
     networks:
@@ -125,7 +126,9 @@ services:
     # bounded processes and memory. Every path ferrowarden writes is on a
     # volume below, so no tmpfs is needed:
     #   /data/agent_keys.json (+ .tmp, same directory, for the atomic rename)
-    #   /data/approvers.json  (the approvers' TOTP secrets, mode 0600; and its .lock file)
+    #   /data/approvers.json  (the approvers' TOTP secrets, mode 0600; + .tmp and .lock files)
+    #   /data/reminders_state.json (+ .tmp: the date of the last rotation check)
+    #   /data/ui_accounts.json (+ .tmp and .lock: only with ui.local_accounts)
     #   /data/events/*        (only if the event file sink is enabled)
     read_only: true
     cap_drop:
