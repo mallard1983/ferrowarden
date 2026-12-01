@@ -112,7 +112,7 @@ fn startup_event_at(
         )
         .detail(
             "managed_collection_set",
-            config.vault.managed.setting().is_some(),
+            config.vault.managed_setting().is_some(),
         )
         .detail("sessions_enabled", config.sessions.enabled)
         .detail("reminders_enabled", config.reminders.enabled)

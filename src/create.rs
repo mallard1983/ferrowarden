@@ -289,6 +289,10 @@ impl CreateRequest {
 pub struct Progress {
     /// The managed collection, once it is known to be usable.
     pub collection_id: Option<String>,
+    /// The name the credential has in the vault, when it is not the name
+    /// that was asked for (the KV backend keeps it below its managed
+    /// prefix): the one an agent uses, and the one the event names.
+    pub name: Option<String>,
 }
 
 /// The answer to a create request: names only.
@@ -370,10 +374,14 @@ async fn run_inner(
         ManagedState::Usable(c) => c,
     };
     progress.collection_id = Some(collection.id.clone());
+    // What the credential will be called in the vault, and whether the vault
+    // can store it at all, before anything is asked of a human.
+    let name = state.vault.prepare_create(&req.name, &req.uris)?;
+    progress.name = Some(name.clone());
 
     // 4. The name must be free, checked against a fresh copy.
     fresh(state).await?;
-    ensure_absent(state, &req.name).await?;
+    ensure_absent(state, &name).await?;
 
     // 5. A human approves this one operation. Nothing has been generated.
     approvals::gate_create(
@@ -399,7 +407,7 @@ async fn run_inner(
         return Err(FerroError::CredentialCreateOutOfScope(req.name.clone()));
     }
     fresh(state).await?;
-    ensure_absent(state, &req.name).await?;
+    ensure_absent(state, &name).await?;
     // The collection the configured name resolves to now must be the one the
     // human approved: the write is bound to its id as well, so no window
     // remains between this check and the write.
@@ -428,7 +436,10 @@ async fn run_inner(
     };
     // The value moves into the vault call and is wiped when it is dropped.
     if let Err(e) = state.vault.create_login(new).await {
-        if matches!(e, FerroError::VaultWriteUnknown) {
+        if matches!(
+            e,
+            FerroError::VaultWriteUnknown | FerroError::CredentialCreateUnfinished(_)
+        ) {
             // It may have been applied: bring the cache up to date, so that the
             // agent's listing (and a retry's 409) show what is really there.
             if let Err(e) = refresh_credentials(state).await {
@@ -447,12 +458,12 @@ async fn run_inner(
         }
     };
     Ok(Created {
-        name: req.name.clone(),
         placeholder: Placeholder {
-            item: req.name.clone(),
+            item: name.clone(),
             selector: Selector::Password,
         }
         .render(),
+        name,
         cache_refreshed,
     })
 }

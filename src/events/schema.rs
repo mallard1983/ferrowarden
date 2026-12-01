@@ -444,6 +444,7 @@ pub enum Reason {
     CredentialCreateOutOfScope,
     VaultWriteFailed,
     VaultWriteUnknown,
+    CredentialCreateUnfinished,
     CredentialRotateOutOfScope,
     CredentialNotManaged,
     CredentialNotRotatable,
@@ -460,7 +461,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 56] = [
+    pub const ALL: [Reason; 57] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -506,6 +507,7 @@ impl Reason {
         Reason::CredentialCreateOutOfScope,
         Reason::VaultWriteFailed,
         Reason::VaultWriteUnknown,
+        Reason::CredentialCreateUnfinished,
         Reason::CredentialRotateOutOfScope,
         Reason::CredentialNotManaged,
         Reason::CredentialNotRotatable,
@@ -567,6 +569,7 @@ impl Reason {
             Reason::CredentialCreateOutOfScope => "credential_create_out_of_scope",
             Reason::VaultWriteFailed => "vault_write_failed",
             Reason::VaultWriteUnknown => "vault_write_unknown",
+            Reason::CredentialCreateUnfinished => "credential_create_unfinished",
             Reason::CredentialRotateOutOfScope => "credential_rotate_out_of_scope",
             Reason::CredentialNotManaged => "credential_not_managed",
             Reason::CredentialNotRotatable => "credential_not_rotatable",
@@ -666,6 +669,9 @@ impl Reason {
             Reason::CredentialCreateOutOfScope => "this agent key may not create that credential",
             Reason::VaultWriteFailed => "the vault refused the write",
             Reason::VaultWriteUnknown => "the write may have been applied",
+            Reason::CredentialCreateUnfinished => {
+                "the secret may exist without a binding and needs a person"
+            }
             Reason::CredentialRotateOutOfScope => "this agent key may not rotate that credential",
             Reason::CredentialNotManaged => "the credential is not in the managed collection",
             Reason::CredentialNotRotatable => "the credential cannot be rotated",
@@ -727,6 +733,7 @@ impl From<&FerroError> for Reason {
             FerroError::ManagedCollectionUnavailable(_) => Reason::ManagedCollectionUnavailable,
             FerroError::VaultWriteFailed => Reason::VaultWriteFailed,
             FerroError::VaultWriteUnknown => Reason::VaultWriteUnknown,
+            FerroError::CredentialCreateUnfinished(_) => Reason::CredentialCreateUnfinished,
             FerroError::CredentialRotateOutOfScope(_) => Reason::CredentialRotateOutOfScope,
             FerroError::CredentialNotManaged(_) => Reason::CredentialNotManaged,
             FerroError::CredentialNotRotatable(_) => Reason::CredentialNotRotatable,

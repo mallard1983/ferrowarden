@@ -138,6 +138,7 @@ Never the value. `cache_refreshed` is `false` when the item was written but the 
 | `409` | `credential_exists` | A vault item with that name exists (checked against a fresh sync, before any prompt) |
 | `429` | `approval_limit_reached` | The key has too many open or recent approval requests |
 | `502` | `vault_write_failed` | Vaultwarden refused the credentials **before anything was written** (or the write was never sent); nothing was created |
+| `502` | `credential_create_unfinished` | KV backend only: the data was written (or may have been) and the binding was not, or its outcome is not known. The secret may exist, **possibly without its binding** (then not offered, and the listing cannot show it): a person must look at it, then finish it (`ferrowarden_approval = required` first if the create asked for approval, then `ferrowarden_uris`) or delete its metadata, before the name can be created again ([kv-backend.md](kv-backend.md#a-create-that-fails-half-way)) |
 | `502` | `vault_write_unknown` | Any other failure of the write (a timeout, a lost connection, a server error, an unrecognised `4xx`): the item **may have been created**. Read the credentials again (`GET /v1/credentials?detail=true`) before retrying |
 | `503` | `managed_collection_unavailable` | The collection cannot be written to; `reason` is `not_found`, `read_only`, `hides_passwords`, `ambiguous_name` or `no_organization_key` |
 | `503` | | The vault is locked or unreachable |

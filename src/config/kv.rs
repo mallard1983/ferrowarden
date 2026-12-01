@@ -79,13 +79,16 @@ pub struct KvConfig {
     pub secret_id_file: String,
     /// `auth = "token"`: the file holding the token.
     pub token_file: String,
-    /// Where creating and rotating credentials will be allowed (it must be
-    /// under `prefix`). **Parsed and checked, and not used yet**: creating
-    /// and rotating through the KV backend come in part 3 of #75, and
-    /// until then they answer as when no managed collection is set.
+    /// Where creating and rotating credentials is allowed (it must be under
+    /// `prefix`, and not the prefix itself). Unset: creating and rotating are
+    /// off and the token needs no write capability. Set: Ferrowarden writes
+    /// only under it, with check-and-set, and the token needs `create`,
+    /// `update` and `read` on its data and `create`, `update`, `read`,
+    /// `list` and `delete` on its metadata (docs/kv-backend.md).
     pub managed_prefix: String,
-    /// Start although the token can do more than read and list under the
-    /// prefix (`create`, `update`, `patch`, `delete`, `sudo`, `root`).
+    /// Start although the token can do more than it needs: more than `read`
+    /// and `list` under the prefix, and, under `managed_prefix`, more than the
+    /// write capabilities above (`patch`, `sudo`, `root`, and so on).
     /// Default `false`: such a token is refused at startup.
     pub allow_extra_privilege: bool,
 }
@@ -175,6 +178,13 @@ impl KvConfig {
     /// validated configuration.
     pub fn prefix(&self) -> String {
         normalize_prefix("vault.kv.prefix", &self.prefix).unwrap_or_default()
+    }
+
+    /// The managed prefix, normalised (`agents/managed/`), or empty when
+    /// creating and rotating are off. Only call it on a validated
+    /// configuration.
+    pub fn managed_prefix(&self) -> String {
+        normalize_prefix("vault.kv.managed_prefix", &self.managed_prefix).unwrap_or_default()
     }
 
     /// The namespace as sent, or `None`.
@@ -281,12 +291,14 @@ impl KvConfig {
                     }
                 ));
             }
-            warnings.push(
-                "vault.kv.managed_prefix is set, but creating and rotating credentials through the \
-                 KV backend are not available yet (part 3 of #75): it has no effect, and requests \
-                 to create or rotate are refused"
-                    .to_string(),
-            );
+            if managed == prefix {
+                return err(
+                    "vault.kv.managed_prefix must be a folder below vault.kv.prefix, not \
+                     the prefix itself: what Ferrowarden may write is kept apart from what it \
+                     only reads"
+                        .to_string(),
+                );
+            }
         }
         if self.allow_extra_privilege {
             warnings.push(

@@ -384,6 +384,10 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::VaultWriteFailed, "vault_write_failed"),
         (Reason::VaultWriteUnknown, "vault_write_unknown"),
         (
+            Reason::CredentialCreateUnfinished,
+            "credential_create_unfinished",
+        ),
+        (
             Reason::CredentialRotateOutOfScope,
             "credential_rotate_out_of_scope",
         ),

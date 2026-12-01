@@ -2,12 +2,13 @@
 
 Ferrowarden can read its credentials from the **KV version 2 secrets engine** of [OpenBao](https://openbao.org) or HashiCorp Vault, instead of from Vaultwarden. Agents, keys, policies, host binding, placeholders, approvals, sessions, scrubbing, events, metrics and notifications work as they do with Vaultwarden: only where a credential is stored changes.
 
-> **Status: read-only, part 1 of [#75](https://github.com/mallard1983/ferrowarden/issues/75).** This release reads secrets, binds them to hosts, asks for approval and tracks rotation reminders. It does **not** create or rotate credentials (part 3), and the admin UI **signs in through the store** (part 2: [admin-ui.md](admin-ui.md#signing-in-through-the-kv-store)). **The default stays Vaultwarden:** nothing changes unless you set `vault.backend = "kv"`.
+> **Status: [#75](https://github.com/mallard1983/ferrowarden/issues/75), parts 1 to 3.** This release reads secrets, binds them to hosts, asks for approval and tracks rotation reminders; the admin UI **signs in through the store** ([admin-ui.md](admin-ui.md#signing-in-through-the-kv-store)); and, **only if you set `vault.kv.managed_prefix`**, agents can **create** credentials and **rotate** them in two phases under that one folder ([below](#creating-and-rotating-credentials)). Without a managed prefix the backend is read-only and the token needs no write capability. **The default stays Vaultwarden:** nothing changes unless you set `vault.backend = "kv"`.
 
 - [What it is, and what it is not](#what-it-is-and-what-it-is-not)
 - [Configuration](#configuration)
 - [The token's policy](#the-tokens-policy)
 - [How a secret becomes a credential](#how-a-secret-becomes-a-credential)
+- [Creating and rotating credentials](#creating-and-rotating-credentials)
 - [Authentication and renewal](#authentication-and-renewal)
 - [Startup checks](#startup-checks)
 - [Sync and reading values](#sync-and-reading-values)
@@ -19,8 +20,8 @@ Ferrowarden can read its credentials from the **KV version 2 secrets engine** of
 
 ## What it is, and what it is not
 
-- **In:** KV version 2 on OpenBao and on HashiCorp Vault, over the HTTP API. Reading, host binding, approvals and rotation reminders.
-- **Out for now:** other secrets engines (dynamic database credentials, PKI, Transit), KV version 1, and **card items** (KV has no card type, and card handling is tied to Vaultwarden). Creating and rotating through KV (`vault.kv.managed_prefix`) is part 3.
+- **In:** KV version 2 on OpenBao and on HashiCorp Vault, over the HTTP API. Reading, host binding, approvals, rotation reminders, and, under `vault.kv.managed_prefix`, creating credentials and rotating them in two phases.
+- **Out for now:** other secrets engines (dynamic database credentials, PKI, Transit), KV version 1, and **card items** (KV has no card type, and card handling is tied to Vaultwarden).
 - **No new dependency.** Ferrowarden uses its existing HTTP client. No OpenBao or Vault client library is used, and no code is copied from one.
 
 A KV secret is **bound to hosts by a setting in its `custom_metadata`** (`ferrowarden_uris`). A secret without it is never offered to an agent.
@@ -53,7 +54,7 @@ auth      = "approle"               # "approle" (recommended) or "token"
 role_id_file   = "/run/secrets/kv_role_id"
 secret_id_file = "/run/secrets/kv_secret_id"
 # token_file   = "/run/secrets/kv_token"     # auth = "token"
-# managed_prefix = "agents/managed/"         # parsed and checked; no effect before part 3
+# managed_prefix = "agents/managed/"         # create and rotate credentials here (and only here)
 # allow_extra_privilege = false
 ```
 
@@ -68,8 +69,8 @@ secret_id_file = "/run/secrets/kv_secret_id"
 | `vault.kv.auth` | `FERROWARDEN_VAULT__KV__AUTH` | `approle` or `token` |
 | `vault.kv.role_id_file`, `vault.kv.secret_id_file` | `FERROWARDEN_VAULT__KV__ROLE_ID_FILE`, `FERROWARDEN_VAULT__KV__SECRET_ID_FILE` | *(required with `approle`)* files holding the role ID and the secret ID |
 | `vault.kv.token_file` | `FERROWARDEN_VAULT__KV__TOKEN_FILE` | *(required with `token`)* |
-| `vault.kv.managed_prefix` | `FERROWARDEN_VAULT__KV__MANAGED_PREFIX` | *(unset)*. Part 3: where creating and rotating will be allowed. It must be under `prefix`. Set now, it is checked and ignored (a warning at startup), and create and rotate requests are refused as when no managed collection is set |
-| `vault.kv.allow_extra_privilege` | `FERROWARDEN_VAULT__KV__ALLOW_EXTRA_PRIVILEGE` | `false`. `true` starts even when the token can do more than read and list under the prefix (a warning) |
+| `vault.kv.managed_prefix` | `FERROWARDEN_VAULT__KV__MANAGED_PREFIX` | *(unset: creating and rotating are off)*. The folder, below `prefix`, where agents may create credentials and rotate them (`agents/managed/`). It must be under `prefix` and not the prefix itself; a trailing `/` is added. Set, the token needs the write capabilities of [the policy](#the-tokens-policy) there and **nowhere else** |
+| `vault.kv.allow_extra_privilege` | `FERROWARDEN_VAULT__KV__ALLOW_EXTRA_PRIVILEGE` | `false`. `true` starts even when the token can do more than it needs: more than read and list under the prefix, and, under `managed_prefix`, more than the write capabilities of the policy (a warning) |
 
 **Secrets are files.** The role ID, the secret ID and the token are read from the files named here, as with every other Ferrowarden secret (a Docker secret, a `chmod 400` bind mount): never from the configuration or the environment. Ferrowarden reads them itself, holds them in memory that is wiped when dropped, and never logs them. The role ID and secret ID files are read **again at each login**, so a secret ID replaced on disk is used the next time Ferrowarden signs in.
 
@@ -84,10 +85,10 @@ secret_id_file = "/run/secrets/kv_secret_id"
 
 ## The token's policy
 
-The token Ferrowarden holds should be able to **read and list under the prefix, and nothing more**. A minimal policy for `mount = "secret"` and `prefix = "agents/"` (change the paths to yours):
+The token Ferrowarden holds should be able to **read and list under the prefix, and nothing more** (and, if you set `managed_prefix`, to create and rotate there: [below](#creating-and-rotating-credentials)). A minimal policy for `mount = "secret"` and `prefix = "agents/"` (change the paths to yours):
 
 ```hcl
-# Ferrowarden, read-only (this release).
+# Ferrowarden, read-only.
 path "secret/metadata/agents/*" {
   capabilities = ["read", "list"]
 }
@@ -132,28 +133,30 @@ Files that already exist (from an earlier run, or made with the default umask) m
 
 Keep the secret ID reusable (no `secret_id_num_uses`): Ferrowarden signs in again when the token reaches its maximum lifetime. The token must be a **service** token (a batch token cannot be renewed).
 
-**Part 3 (not available yet; do not use it today).** Creating and rotating will need `create` and `update` on `data/<managed_prefix>*` only, and Ferrowarden will refuse to write outside `managed_prefix`, whatever an agent key's policy says:
+**Creating and rotating** (`vault.kv.managed_prefix`, [below](#creating-and-rotating-credentials)) needs more, and only under the managed prefix. **Add** this to the policy above (it is the same policy with a write section; the paths are for `managed_prefix = "agents/managed/"`):
 
 ```hcl
-# Part 3 of #75: read plus create and rotate.
+# Ferrowarden, read plus create and rotate under the managed prefix.
 path "secret/data/agents/managed/*" {
-  capabilities = ["create", "read", "update"]
+  capabilities = ["create", "update", "read"]
 }
 path "secret/metadata/agents/managed/*" {
-  capabilities = ["create", "read", "update", "list"]
+  capabilities = ["read", "list", "patch"]
 }
 ```
 
+What each is for: `create` on the data is a new secret and `update` a new version of one (a rotation); `read` is the rotation's read before it writes and what a sync does anyway. On the metadata, `read` and `list` are what a sync does, and `patch` is how the host binding of a new secret is written: a merge patch (`PATCH <mount>/metadata/<path>`, `application/merge-patch+json`, which both OpenBao and HashiCorp Vault document for KV version 2 metadata) that sets Ferrowarden's keys and keeps any other custom metadata. **`delete` is not needed and is not allowed**, and neither is `patch` on the data: Ferrowarden writes whole versions of the data with check-and-set, never a partial update, and never deletes or destroys anything. Nothing here is on the paths outside `managed_prefix`, and Ferrowarden refuses to write outside it whatever an agent key's policy says.
+
 ### A token that can do more is refused
 
-At startup Ferrowarden asks the server what the token may do (`sys/capabilities-self`). Anything beyond `read` and `list` on the prefix (`create`, `update`, `patch`, `delete`, `sudo`, `root`) **stops the start**, naming the capability and the path:
+At startup Ferrowarden asks the server what the token may do (`sys/capabilities-self`). Anything beyond `read` and `list` on the prefix (`create`, `update`, `patch`, `delete`, `sudo`, `root`) **stops the start**, naming the capability and the path. With a `managed_prefix` the two write paths under it may have exactly the capabilities of the policy above, and no more (`create`, `update`, `delete` and `sudo` on the metadata, `patch` and `delete` on the data, and `root` are refused there too: the data write of a create makes the metadata entry, and the only metadata write is the `patch`); a **missing** write capability also stops the start, naming it:
 
 ```text
 the token can do more than read and list under vault.kv.prefix: `delete` on `secret/data/agents/*`.
 Ferrowarden only reads here, so a token that can write is more than it needs ...
 ```
 
-Narrow the policy, or set `vault.kv.allow_extra_privilege = true` to start anyway. A root token is over-privileged by this rule. Capabilities that are missing stop the start too (`no read capability on ...`). **This is a tripwire for a mistake, not least-privilege enforcement and not an audit of the policy.** It asks the server about four paths only (the prefix itself and `prefix*`, under `metadata` and under `data`), so a capability granted on another path (another prefix, `sys/...`, one exact secret) is not seen. Keep the policy narrow yourself.
+Narrow the policy, or set `vault.kv.allow_extra_privilege = true` to start anyway. A root token is over-privileged by this rule. Capabilities that are missing stop the start too (`no read capability on ...`). **This is a tripwire for a mistake, not least-privilege enforcement and not an audit of the policy.** It asks the server about four paths only without a managed prefix (the prefix itself and `prefix*`, under `metadata` and under `data`) and six with one (`data/<managed_prefix>*` and `metadata/<managed_prefix>*` too), so a capability granted on another path (another prefix, `sys/...`, one exact secret) is not seen. Keep the policy narrow yourself.
 
 ## How a secret becomes a credential
 
@@ -173,7 +176,7 @@ Details of the table:
 
 - "The only key" counts the keys that are not Ferrowarden's own, and does not apply when that one key is `username`, `totp` or `notes` (a secret with only a user name has no password). With a `password` key that holds nothing, the other keys are not used instead.
 - A value counts only when it is **text with something in it**: a number, a boolean, a list, an object, `null`, an empty string and a string of white space are not offered, as a built-in value or as a field. Store values as strings.
-- `ferrowarden_next` and `ferrowarden_rotation` (part 3's pending password and record) and the other `ferrowarden_*` names are **never offered as fields**, in any letter case.
+- `ferrowarden_next` and `ferrowarden_rotation` (a rotation's pending password and its record) and the other `ferrowarden_*` names are **never offered as fields**, in any letter case, and they do not count when "the only key" is looked for: a secret with the one key `token` still resolves `{{vault:NAME}}` to it while a rotation is pending.
 
 **Ferrowarden's settings for a secret live in its `custom_metadata`.** That is plain, non-secret text, readable with access to the metadata alone:
 
@@ -182,6 +185,7 @@ Details of the table:
 | `ferrowarden_uris` | **Host binding**, as a space-separated list of URIs. **Required:** a secret without it (or with an empty one) is not offered and is counted as `no_binding`. The name is matched exactly |
 | `ferrowarden_approval_max_minutes` | The longest **grant** for the credential, in minutes: a whole number from `0` to `approval.max_grant_minutes` ([approvals.md](approvals.md#write-credentials-sessions-and-the-cap-on-a-grant)). `0` means every use needs its own approval (no grant). An unreadable or out-of-range value, or the key given twice, counts as `0` and is reported as `approval_max_minutes_invalid`. It does not make a secret need approval on its own: it limits a grant only when something else requires approval, either `ferrowarden_approval` or a key's `approval` pattern that matches the secret (a key's policy is checked at the request, so the cap applies then). A secret that sets the cap but has no `ferrowarden_approval` is reported at sync as `approval_max_minutes_without_approval`: that is a warning that the item itself asks for no approval, not a statement that the cap is ignored, and a key's `approval` pattern still makes the cap bind. The name matches in any letter case |
 | `ferrowarden_approval` | `required`: a human has to approve a request that uses the credential. What an approval allows is the same as for a Vaultwarden item: a **grant** to the agent key for that origin, for the minutes the approver chose ([grants](approvals.md#grants)). Any other value, an empty one included, also means required (so a typo can only make a credential stricter) and is reported as `approval_field_invalid`. The name matches in any letter case |
+| `ferrowarden_created_by` | The name of the agent key that created the secret (only written by a create, [below](#creating-and-rotating-credentials)). Informational |
 | `ferrowarden_rotate_days`, `ferrowarden_rotate_date` | [Rotation reminders](managed-credentials.md#rotation-reminders). "Last change" is the `created_time` of the **current version**. An invalid value is reported (`rotation_field_invalid`) and the secret is not tracked by that key |
 
 Example, with OpenBao's `bao` (Vault's `vault` is the same). Put the value in from standard input, not the command line:
@@ -223,6 +227,57 @@ A secret with a metadata entry and no version yet is not counted: nothing was ev
 - **The instance key** is 32 random bytes from the operating system, wiped when dropped. With `keys_file` set, it is kept in a file `kv_id_key` **beside the agent key file**, created once (owner-only, written atomically) and read again at every start, so ids stay the same across restarts. A `kv_id_key` that cannot be read, or is not 32 bytes, **stops the start** and names the file; Ferrowarden never replaces it, because every id would change. Delete it yourself to start new ids. Without `keys_file` the key lives for the process only: the ids change at each restart (one `info` line says so). Keep the file out of backups that leave your hands: with it, someone can confirm guessed names.
 - **To find the secret behind an id**, ask Ferrowarden: `GET /v1/admin/vault/excluded` (admin key) answers with what the last sync left out as `[{ "id", "reason", "name" }]`, at most 20 (as many as `excluded_ids` has). With the KV backend `name` is always there. The read leaves a `status_read` event with the count, never a name. See [api-reference.md](api-reference.md#get-v1adminvaultexcluded).
 
+## Creating and rotating credentials
+
+Set `vault.kv.managed_prefix` (for example `agents/managed/`, below `prefix`) and an agent key with a `create` or `rotate` policy can do what it can with the Vaultwarden backend: `POST /v1/credentials`, and the rotate start, commit and abort routes. **The routes, the key's policy checks, the human's approval, the errors and the events are the same** ([managed-credentials.md](managed-credentials.md)); this section is what differs. Ferrowarden writes **only under `managed_prefix`**, whatever a key's policy says; everything else under `prefix` stays read-only. Without the setting, creating and rotating answer as if no managed collection were set.
+
+**The managed prefix is the backend's one "managed collection".** The status (`GET /v1/admin/status`, `managed_collection`) and the approvals name it by the prefix (`agents/managed/`), with how many credentials are under it; a credential is *managed* when its path is under it.
+
+### The name of a created credential
+
+A credential created as `github-bot` is the secret `<mount>/<prefix><managed folder>/github-bot`, and **its credential name is its path below `prefix`**, like any other secret's: `managed/github-bot` for `prefix = "agents/"` and `managed_prefix = "agents/managed/"`. That is the name in the answer of the create (`name` and `placeholder`), in its event and in the listing, and it is what a placeholder takes, quoted because of the `/`: `{{vault:'managed/github-bot'}}`. A key's `create` patterns are matched against the name that was **asked for** (`github-bot`), and its `credentials` and `rotate` patterns against the credential name (`managed/github-bot`): a key that creates `agent_*` and rotates what it created needs `rotate = ["managed/agent_*"]`.
+
+A name may have `/` in it (`team/db`, which makes a folder). It must be usable as a path: no empty part, no `.` or `..`, no control character, at most 255 bytes a part and 1,024 in all (counting the managed folder). One that is not is a `400` before any approval. So is a URI with white space, and URIs that together are longer than 512 bytes: KV stores the binding in one custom-metadata value, which the server limits to 512 bytes.
+
+### A create
+
+1. The agent's request is checked, and a human approves it, exactly as for Vaultwarden. The name must be free: a path that exists in the store is refused with `409 credential_exists`, including one that is **not offered** (a secret with no binding) and a **deleted** one: deleting the data (or a version) keeps the metadata, and the name stays taken until the metadata is deleted permanently (`DELETE <mount>/metadata/<path>`, `bao kv metadata delete`), which also destroys every version.
+2. **The data is written first**, with `options.cas = 0` (the server writes only if the secret does not exist): `password`, and `username` if one was given. Nothing else is data. If the path exists, the server refuses, nothing was written and nothing of the existing secret is touched.
+3. **Then the metadata**, as a merge patch so that any other custom-metadata key stays: `ferrowarden_uris` (the URIs, separated by a space), `ferrowarden_approval = required` if the request asked for it, and `ferrowarden_created_by`. The metadata goes second on purpose: until it lands the secret has no binding, and a sync leaves it out (`no_binding`), so **a half-made secret is never offered**. (The other order would write custom metadata onto a secret that already exists before its existence has been checked.)
+
+#### A create that fails half-way
+
+If the second write fails, or its answer is lost, Ferrowarden **leaves the data where it is** (a delete could take versions that someone else wrote since) and answers `502 credential_create_unfinished`, naming the credential. The same answer is given when the outcome of the first write is not known (a timeout, a server error). The secret may then exist **without a binding** (not offered, not in the listing), or, if the lost answer was in fact a success, **with** its binding. A first write the server refused (a policy, a bad request) is `vault_write_failed`: nothing was written.
+
+A person finishes it by hand, after **looking at what is there** (`bao kv metadata get` and `bao kv get` on the path):
+
+- **To keep it:** set every key the create would have set, **`ferrowarden_approval = required` first if the request asked for approval** (the approval event and the request say so), then `ferrowarden_uris` and `ferrowarden_created_by`. Setting only the binding would offer a secret that was meant to need approval on every use.
+- **To drop it:** delete its metadata permanently (`DELETE <mount>/metadata/<path>`, `bao kv metadata delete`), which also destroys every version. Deleting only the data keeps the name taken.
+
+Until one or the other is done, a create of the name is `409 credential_exists`.
+
+### A rotation
+
+Rotation has the two phases of [managed-credentials.md](managed-credentials.md#rotating-a-credential), with the pending value kept in the **data** of the secret:
+
+| Phase | What is written (always a whole new version, based on the current one) |
+|---|---|
+| **Start** (approved) | the current data plus `ferrowarden_next` (the new password) and `ferrowarden_rotation`, a record of a random **rotation id** and the **version number the start wrote**. Refused (`rotation_in_progress`) when either key is there already |
+| **Commit** | the pending value becomes the password; both reserved keys are removed; every other key, including one a person edited meanwhile, is kept |
+| **Abort** | both reserved keys are removed and nothing else changes. Only the rotation id is checked, as with Vaultwarden: a person can always abort |
+
+`{{vault:NAME}}` stays the current password during the rotation and `{{vault:NAME:next}}` is the pending value. The pending value and the record are never offered as fields, and the listing (`rotation_pending`, `rotation_id`) is read from the data's key names and the record, which hold an id and a number and no secret.
+
+**A commit looks at what happened since the start.** The record names the version the start wrote, and the commit reads that version again: if its password is not the current one, **a person changed the password** (`409 vault_conflict`, the password was changed after the rotation started); if its pending value is not the current one, **a person replaced the pending value** (`409 rotation_mismatch`). Nothing is written in either case. A record that is missing, does not read, has an id that is not the one named, or names a version that was deleted or destroyed is a state a person has to look at (`vault_conflict`); an abort with the right id still works.
+
+**Check-and-set on every write.** Each write names the version it is based on (`options.cas`), so a change made by someone else between the read and the write is refused by the server, and is `409 vault_conflict`: never retried, never overwritten. It is stronger than Vaultwarden's: that server compares revision dates to the second.
+
+**The history is KV's version history, not a password history.** The old password stays in the version before the commit, and a pending value that was aborted (or replaced by a person) stays in the version the start wrote (or the person wrote). KV keeps **the last 10 versions** of a secret by default (`max_versions`: on the mount, `0` means that default of 10; on a secret, `0` means the mount's setting), so an old password is readable for as long as it is among them. For a longer history set a larger `max_versions` explicitly, on the mount or on the secrets. Ferrowarden never deletes or destroys a version, and its token cannot.
+
+**Two limits of check-and-set, which compares version numbers only.** (a) If a managed secret is permanently deleted (its metadata deleted) and created again while a rotation step is in flight, the new secret starts again at version 1, and a write based on the old secret's version 1 can land on it. (b) A soft delete of the current version while a rotation write is in flight is not seen by check-and-set: the write makes a new live version. **Do not delete or recreate a managed secret while a rotation is pending; abort the rotation first.**
+
+**Only a login under the managed prefix is rotated:** the secret must be under it (`credential_not_managed` otherwise, the same answer as for a name that does not exist) and have a password (`password`, or the only key that is not Ferrowarden's own; `credential_not_rotatable` otherwise). Data values that are not text (numbers, lists, objects) are written back as they were read.
+
 ## Authentication and renewal
 
 There is no master password. The backend is **unlocked while Ferrowarden holds a token the server accepts.**
@@ -256,7 +311,7 @@ Signing in, at startup and at every login after a lock, runs these in order, and
 
 1. **The token can read its own lease:** `GET auth/token/lookup-self`.
 2. **The mount is KV version 2:** `GET sys/internal/ui/mounts/<mount>` must say type `kv` (or the older name `generic`) with `options.version = "2"`, and the mount's own path. A version 1 mount, another engine, or a mount the token cannot see is a startup error.
-3. **The capabilities:** `POST sys/capabilities-self` for `<mount>/metadata/<prefix>`, `<mount>/metadata/<prefix>*`, `<mount>/data/<prefix>` and `<mount>/data/<prefix>*`. `list` on `metadata/<prefix>`, `read` and `list` on `metadata/<prefix>*` and `read` on `data/<prefix>*` are required; anything beyond `read` and `list` on the four paths [refuses the start](#a-token-that-can-do-more-is-refused).
+3. **The capabilities:** `POST sys/capabilities-self` for `<mount>/metadata/<prefix>`, `<mount>/metadata/<prefix>*`, `<mount>/data/<prefix>` and `<mount>/data/<prefix>*`. `list` on `metadata/<prefix>`, `read` and `list` on `metadata/<prefix>*` and `read` on `data/<prefix>*` are required; anything beyond `read` and `list` on the four paths [refuses the start](#a-token-that-can-do-more-is-refused). With a `managed_prefix`, also `<mount>/data/<managed_prefix>*` (`create`, `update` and `read` required) and `<mount>/metadata/<managed_prefix>*` (`read`, `list` and `patch` required), and nothing beyond those.
 
 **Why `sys/internal/ui/mounts/<mount>` and not `sys/mounts`.** Reading `sys/mounts` or `sys/mounts/<mount>/tune` needs a capability that the default policy does not grant and that a read-only token should not have. `sys/internal/ui/mounts/<mount>` is what the web UI uses: it answers any token that has access to something under the mount, and says the mount's `type`, `options` and `path`. It was checked against OpenBao 2.7.2 and HashiCorp Vault 2.2.1 with a token that has only the policy above (and no default policy). The flavour is detected before the token is used ([above](#openbao-and-hashicorp-vault)).
 
@@ -271,7 +326,8 @@ Signing in, at startup and at every login after a lock, runs these in order, and
 
 | Where | What |
 |---|---|
-| `startup` | `vault_backend` = `kv`, `kv_mount`, `kv_auth` (`approle` or `token`), `kv_namespace_set` (bool) and `kv_flavour` (`openbao`, `vault` or `unknown`). `unlock_mode` is the sign-in method (`approle` or `token`). **Never** the address, a token, a path, the prefix or a file name |
+| `startup` | `vault_backend` = `kv`, `kv_mount`, `kv_auth` (`approle` or `token`), `kv_namespace_set` (bool) and `kv_flavour` (`openbao`, `vault` or `unknown`). `unlock_mode` is the sign-in method (`approle` or `token`). `managed_collection_set` is whether `vault.kv.managed_prefix` is set. **Never** the address, a token, a path, the prefix or a file name |
+| `credential_create`, `credential_rotate_*` | as for Vaultwarden: the credential name (for a create, the one it was given: its path below the prefix) and `collection_id` (the managed prefix). Never a value |
 | `vault_unlock` | `mode` = `approle` or `token` |
 | `vault_lock` | `cause` = `token_expired` or `token_revoked` (also `vault_locked` and `forward_vault_locked` as for any backend) |
 | `vault_sync` | as for Vaultwarden, with the reasons above and ids that are keyed hashes (no path, and none a dictionary could confirm) |
@@ -286,7 +342,8 @@ The admin UI signs in **through the store**: a userpass account of OpenBao or Ha
 
 - The token, the role ID and the secret ID stay in memory only, are wiped when dropped and are never logged, evented, put in an error or shown in the UI or the API. The process is hardened as for the native backend (no core dumps on Linux).
 - **TLS is required.** `https://` only, the CA from a file, and when `ca_file` is set it is the **only** trust anchor for the store. No proxy is used for the store, **redirects are not followed** (a standby node's `307` would send the token to a host you did not name; point `address` at the active node or at a load balancer that forwards requests), and every body has a size limit and every request a timeout.
-- **Fail closed:** a secret without `ferrowarden_uris` is never offered; an unexpected response shape is an error, not a guess; a token that can do more than read refuses the start.
+- **Fail closed:** a secret without `ferrowarden_uris` is never offered; an unexpected response shape is an error, not a guess; a token that can do more than it needs refuses the start.
+- **Writes are confined and checked:** Ferrowarden writes only under `managed_prefix` (a rotation of a secret outside it is refused before anything is read), only with check-and-set, and a create never writes over a path that exists. The new password is generated in Ferrowarden, built into the request body in a wiped buffer, and appears in no log line, event, metric or error; the HTTP stack keeps its own copy of the bytes it sends, as for the AppRole login. The pending value and the old password are in the secret's version history, so a token or a person that can read the secret can read them: the policy of the managed folder is the protection.
 - **Agents never reach the store:** `vault.kv.address` is on the outbound deny list as Vaultwarden's address is, whatever `allow_private_targets` says.
 - Values are read per request and not cached, so revoking a secret takes effect on the next request.
 - **Limits:** the HTTP stack keeps its own copy of the request bytes of a login (the secret ID), and a value with JSON escapes may be copied once into the parser's buffer, neither of which can be wiped from here. A value is returned to the caller in a wiped string and substituted into the request, which the HTTP stack copies as for any backend. Only text values are offered. A secret is limited by what the server limits (512 KiB per value by default). A sealed or standby server is "unavailable": the cache is kept and the next refresh tries again.
@@ -300,10 +357,10 @@ Two layers, like the native backend.
 **The live suite** runs the **integration suite against real servers**, to the same standard as Vaultwarden: the two required CI jobs **`Integration tests (OpenBao)`** and **`Integration tests (HashiCorp Vault)`** ([cicd.md](cicd.md#the-kv-stack-in-ci)). Each brings up a stack of its own with no Vaultwarden in it:
 
 - **`kv-server`**: OpenBao `2.7.2` or HashiCorp Vault `2.2.1` (one compose service, the image comes from `KV_SERVER_IMAGE`; the two binaries, `bao` and `vault`, are told apart by one entrypoint script). **Server mode, not dev mode**: storage on a volume (the integrated `raft` storage on one node, because OpenBao 2.7 no longer has the `file` backend and raft keeps its data in files just the same), **TLS with a certificate from the internal CA** (the same one Vaultwarden serves in the native stack), and a **real init and unseal** (one key share).
-- **`kv-seed-prep` and `kv-setup`**, two one-shots. `kv-seed-prep` (Node, no network) turns the seed files and the first `hcl` block of this file into plain files. `kv-setup` is a shell script (`docker/kv-setup.sh`) in a container of the server's own image: it does everything below with the server's own CLI (`bao` or `vault`), reads the root token into its environment from the file it wrote (never an argument), passes the unseal key, the role ID and the secret ID to the CLI as files, and prints only fixed text and counts. Together they enable KV version 2 at `secret/`, AppRole and `userpass` (the admin UI signs in with it), write **the policy of this page, as written here** (the first `hcl` block of this file is read by the setup, so a policy in the documentation that does not work fails the suite), create the `ferrowarden` role as documented (`token_ttl=1h`, `token_max_ttl=24h`, a service token), and seed the **same credentials as the native stack** (`tests/seed/credentials.json`) as secrets under `agents/`: values as data keys, `ferrowarden_uris`, `ferrowarden_approval`, `ferrowarden_approval_max_minutes` and the reminder fields as `custom_metadata`. Cards, identities, SSH keys, re-prompt items and archived items are Vaultwarden's and are left out. They also seed the KV-only cases of `tests/seed/kv.json`: a secret without a binding, a soft-deleted one, one with a reminder value that cannot be read, and one with a folder in its name. They also set up the admin UI's sign-in: the policy `ferrowarden-ui-admin` (`update` on the sentinel path and nothing else), a TOTP login-MFA method with its enforcement, and three userpass accounts with random passwords (`fw-ui-admin` with the policy and MFA, `fw-ui-nomfa` with the policy and no MFA, `fw-ui-reader` with MFA and no policy), whose passwords and TOTP links go to `secrets-test/test_kv_ui_users` (mode 600, never printed). They can be run again on a configured server and change only what differs. The root token, the unseal key, the role ID and the secret ID go to `secrets-test/` (mode 600, never printed); they are test values.
+- **`kv-seed-prep` and `kv-setup`**, two one-shots. `kv-seed-prep` (Node, no network) turns the seed files and the first `hcl` block of this file into plain files. `kv-setup` is a shell script (`docker/kv-setup.sh`) in a container of the server's own image: it does everything below with the server's own CLI (`bao` or `vault`), reads the root token into its environment from the file it wrote (never an argument), passes the unseal key, the role ID and the secret ID to the CLI as files, and prints only fixed text and counts. Together they enable KV version 2 at `secret/`, AppRole and `userpass` (the admin UI signs in with it), write **the policies of this page, as written here** (the first `hcl` block of this file is read by the setup as `ferrowarden-read`, and with the second one added as `ferrowarden-managed`, the role's policy, so a policy in the documentation that does not work fails the suite), create the `ferrowarden` role as documented (`token_ttl=1h`, `token_max_ttl=24h`, a service token), and seed the **same credentials as the native stack** (`tests/seed/credentials.json`) as secrets under `agents/`: values as data keys, `ferrowarden_uris`, `ferrowarden_approval`, `ferrowarden_approval_max_minutes` and the reminder fields as `custom_metadata`. Cards, identities, SSH keys, re-prompt items and archived items are Vaultwarden's and are left out. They also seed the KV-only cases of `tests/seed/kv.json`: a secret without a binding, a soft-deleted one, one with a reminder value that cannot be read, and one with a folder in its name. They also set up the admin UI's sign-in: the policy `ferrowarden-ui-admin` (`update` on the sentinel path and nothing else), a TOTP login-MFA method with its enforcement, and three userpass accounts with random passwords (`fw-ui-admin` with the policy and MFA, `fw-ui-nomfa` with the policy and no MFA, `fw-ui-reader` with MFA and no policy), whose passwords and TOTP links go to `secrets-test/test_kv_ui_users` (mode 600, never printed). They can be run again on a configured server and change only what differs. The root token, the unseal key, the role ID and the secret ID go to `secrets-test/` (mode 600, never printed); they are test values.
 - **`ferrowarden-kv`**, a Ferrowarden with `vault.backend = "kv"`, AppRole sign-in and the internal CA, on ports 3006 (API), 3007 (admin UI) and 9098 (metrics), with the same admin key, rate limits, approval timing and notifier as the instance the native stack tests.
 
-**What runs against it.** `FERROWARDEN_TEST_BACKEND=kv` points the suite at that instance. Most of the suite is about Ferrowarden, not about where a credential is stored, and runs unchanged: policies, host binding, placeholders, approvals and grants, sessions, scrubbing, rate limits, events, metrics, reminders and the admin API. The two seed-derived checks (the listing and every offered placeholder) derive what they expect from the same seed files with the KV mapping of [this page](#how-a-secret-becomes-a-credential), written again in the test and not shared with the setup script. The tests that are about Vaultwarden skip under `kv`, each with a one-line reason: its encryption formats and the independent reader, cards, hidden passwords, the managed collection (create and rotate), and the admin UI's master-password sign-in. The admin UI's sign-in through the store is tested here (`test_kv_ui_*`): a sign-in with a password and a TOTP code, a wrong password, a wrong code (and the pending sign-in ending after three), an account without the policy (`not_authorized`), an account without MFA (`second_factor_missing`), the CSRF and origin checks, the sudo flow and an approval decided by the signed-in account. A TOTP code is used once, so the suite waits for the next 30-second step when it has none left, and the lockouts count five failures per address and ten in all: a second run within 15 minutes needs `docker compose -f docker-compose.test.yml restart ferrowarden-kv`. The MCP suite runs against the KV instance too.
+**What runs against it.** `FERROWARDEN_TEST_BACKEND=kv` points the suite at that instance. Most of the suite is about Ferrowarden, not about where a credential is stored, and runs unchanged: policies, host binding, placeholders, approvals and grants, sessions, scrubbing, rate limits, events, metrics, reminders and the admin API. The two seed-derived checks (the listing and every offered placeholder) derive what they expect from the same seed files with the KV mapping of [this page](#how-a-secret-becomes-a-credential), written again in the test and not shared with the setup script. The tests that are about Vaultwarden skip under `kv`, each with a one-line reason: its encryption formats and the independent reader, cards, hidden passwords, and the admin UI's master-password sign-in. The create and rotate tests run on both backends, with what is stored read as the root through the store's API instead of by the independent reader (the version history instead of the password history), and `test_kv_*` has the cases with no Vaultwarden counterpart: a create of a path that is taken (offered or not, deleted or not) leaves it untouched, a half-made create is never offered, the store refuses a write that is not based on the current version, and a rotation leaves a person's other keys and metadata alone. The stack's `ferrowarden-kv` has `vault.kv.managed_prefix = "agents/managed/"` and signs in with the policy of this page **with the write section added** (the second `hcl` block of this file is read by the setup too). The admin UI's sign-in through the store is tested here (`test_kv_ui_*`): a sign-in with a password and a TOTP code, a wrong password, a wrong code (and the pending sign-in ending after three), an account without the policy (`not_authorized`), an account without MFA (`second_factor_missing`), the CSRF and origin checks, the sudo flow and an approval decided by the signed-in account. A TOTP code is used once, so the suite waits for the next 30-second step when it has none left, and the lockouts count five failures per address and ten in all: a second run within 15 minutes needs `docker compose -f docker-compose.test.yml restart ferrowarden-kv`. The MCP suite runs against the KV instance too.
 
 **What only a real server can show** (`test_kv_*`): the token is renewed at two thirds of its lease and replaced at its maximum lifetime (a role with a 15 second lease, and requests served all along); a binding narrowed in the store is refused at once with `409 credential_changed`; a deleted secret is not offered after the next sync; a secret without a binding never is; a reminder value that cannot be read reaches the sync warning; a token that can do more than read (the root token) stops the start, with the message, and is not in it; `GET /v1/admin/vault/excluded` names what was left out with keyed ids while the `vault_sync` event has the ids and no name; and the `startup` event's `kv_flavour` is the server that is running. The tests change the server with its API and the root token, as an operator would, and put back what they changed.
 

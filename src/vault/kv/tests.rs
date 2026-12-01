@@ -5,6 +5,7 @@
 pub(crate) mod mock;
 mod review;
 mod service;
+mod write;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1089,7 +1090,8 @@ async fn a_failed_sync_keeps_the_copy_it_had() {
 
 #[tokio::test]
 async fn values_follow_the_mapping_table() {
-    let (pw, user, notes, field, other) = (
+    let (pw, user, notes, field, other, pending) = (
+        random_secret(),
         random_secret(),
         random_secret(),
         random_secret(),
@@ -1105,7 +1107,7 @@ async fn values_follow_the_mapping_table() {
         "agents/full",
         json!({"password": pw, "username": user, "notes": notes, "totp": seed,
                "api_key": field, "other key": other,
-               "ferrowarden_next": random_secret(), "ferrowarden_rotation": "{}",
+               "ferrowarden_next": pending, "ferrowarden_rotation": "{}",
                "port": 5432, "flag": true, "nothing": null, "blank": "  ", "empty": ""}),
         bound(API),
     );
@@ -1168,16 +1170,20 @@ async fn values_follow_the_mapping_table() {
             "case {case}"
         );
     }
-    // Cards and a rotation's pending value are not a thing here.
-    for b in [
-        Builtin::Next,
-        Builtin::Card(crate::vault::model::CardValue::Number),
-    ] {
-        assert!(matches!(
-            r.value("full", b).await,
-            Err(FerroError::CredentialNotFound(_))
-        ));
-    }
+    // A rotation's pending value is a built-in value (`:next`) ...
+    assert_eq!(
+        r.value("full", Builtin::Next).await.unwrap().as_str(),
+        pending
+    );
+    // ... and cards are not a thing here.
+    assert!(matches!(
+        r.value(
+            "full",
+            Builtin::Card(crate::vault::model::CardValue::Number)
+        )
+        .await,
+        Err(FerroError::CredentialNotFound(_))
+    ));
 }
 
 #[tokio::test]

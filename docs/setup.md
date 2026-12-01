@@ -308,7 +308,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | Config key | Environment variable | Default |
 |---|---|---|
 | `bind_addr` | `FERROWARDEN_BIND_ADDR` | `0.0.0.0:3000`: Ferrowarden normally runs in a container, where a loopback address would be unreachable from the published port. The Compose files publish it on the host's loopback only (`127.0.0.1:3000`). Running directly on a host, set `127.0.0.1:3000` unless the network is trusted |
-| `vault.backend` | `FERROWARDEN_VAULT__BACKEND` | `native` (the default): Ferrowarden reads Vaultwarden itself ([native-vault.md](native-vault.md)). `kv`: it reads the KV version 2 engine of OpenBao or HashiCorp Vault, read-only in this release ([kv-backend.md](kv-backend.md)). `bw-serve` was removed in 0.3.0 and is a startup error |
+| `vault.backend` | `FERROWARDEN_VAULT__BACKEND` | `native` (the default): Ferrowarden reads Vaultwarden itself ([native-vault.md](native-vault.md)). `kv`: it reads the KV version 2 engine of OpenBao or HashiCorp Vault, and creates and rotates credentials under `vault.kv.managed_prefix` when that is set ([kv-backend.md](kv-backend.md)). `bw-serve` was removed in 0.3.0 and is a startup error |
 | `vault.url` | `FERROWARDEN_VAULT__URL` | `https://vaultwarden` — how Ferrowarden reaches Vaultwarden (the vault connection and the admin UI sign-in). Ignored with `vault.backend = "kv"` |
 | `vault.ca_file` | `FERROWARDEN_VAULT__CA_FILE` | *(empty; the Compose files set `/ca-public/ca.crt`)* — extra CA for `vault.url`, on top of the public roots |
 | `vault.allow_hidden_passwords` | `FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS` | `false` (an error with `kv`) — items whose collection hides passwords from the account ("Hide passwords") are left out; `true` makes them usable by agents (warning at startup). See [native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them) |
@@ -323,7 +323,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `vault.kv.auth` | `FERROWARDEN_VAULT__KV__AUTH` | `approle` (recommended) or `token` |
 | `vault.kv.role_id_file`, `vault.kv.secret_id_file` | `FERROWARDEN_VAULT__KV__ROLE_ID_FILE`, `FERROWARDEN_VAULT__KV__SECRET_ID_FILE` | *(required with `approle`)* — files holding the role ID and the secret ID, read at each login |
 | `vault.kv.token_file` | `FERROWARDEN_VAULT__KV__TOKEN_FILE` | *(required with `token`)* — the file holding the token |
-| `vault.kv.managed_prefix` | `FERROWARDEN_VAULT__KV__MANAGED_PREFIX` | *(unset)* — where creating and rotating will be allowed (part 3 of #75): checked now, no effect yet |
+| `vault.kv.managed_prefix` | `FERROWARDEN_VAULT__KV__MANAGED_PREFIX` | *(unset: creating and rotating are off)* — the folder, below `prefix`, where agents may create credentials and rotate them ([kv-backend.md](kv-backend.md#creating-and-rotating-credentials)). The token needs the write capabilities of its policy there and nowhere else |
 | `vault.kv.allow_extra_privilege` | `FERROWARDEN_VAULT__KV__ALLOW_EXTRA_PRIVILEGE` | `false` — start although the token can do more than read and list under the prefix; otherwise that refuses the start. See [kv-backend.md](kv-backend.md#a-token-that-can-do-more-is-refused) |
 | `unlock_mode` | `FERROWARDEN_UNLOCK_MODE` | *(required)*. With `vault.backend = "kv"` it is optional (`file`), and `manual` is a startup error: there is no master password |
 | `unlock_file` | `FERROWARDEN_UNLOCK_FILE` | *(required in file mode)*. Ignored with `vault.backend = "kv"` |

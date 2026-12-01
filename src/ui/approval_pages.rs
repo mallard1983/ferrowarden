@@ -250,6 +250,16 @@ async fn failed(ui: &UiState, view: &SessionView, e: &FerroError) -> Reply {
             )
             .await
         }
+        FerroError::CredentialCreateUnfinished(_) => {
+            ui.message_in(
+                view,
+                StatusCode::BAD_GATEWAY,
+                "The credential may be half made",
+                "The secret may exist in the KV store, possibly without its binding. A person must look at it, then finish it (the approval setting first, if the create asked for approval, then the binding) or delete its metadata, before the name can be created again (docs/kv-backend.md).",
+                BACK,
+            )
+            .await
+        }
         FerroError::VaultWriteUnknown => {
             ui.message_in(
                 view,

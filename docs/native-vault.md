@@ -32,7 +32,7 @@ FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret
 - `vault.allow_hidden_passwords` (`FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS`, default `false`): see [Hidden passwords](#hidden-passwords-collections-that-hide-them).
 - `vault.allow_cards` (`FERROWARDEN_VAULT__ALLOW_CARDS`, default `false`, read at startup only): see [Card items](#card-items).
 - `vault.managed.collection` (`FERROWARDEN_VAULT__MANAGED__COLLECTION`, default unset): the one collection Ferrowarden may create items in, by id or by name. Unset, Ferrowarden never writes. See [The write path](#the-write-path-and-the-managed-collection).
-- The startup event, `GET /v1/admin/status`, the `ferrowarden_build_info` metric and the admin UI's status page report the backend as `vault_backend`. The value is `native` for this backend, and `kv` for the [KV backend](kv-backend.md) (OpenBao and HashiCorp Vault), which is chosen with `vault.backend = "kv"` and is read-only in this release.
+- The startup event, `GET /v1/admin/status`, the `ferrowarden_build_info` metric and the admin UI's status page report the backend as `vault_backend`. The value is `native` for this backend, and `kv` for the [KV backend](kv-backend.md) (OpenBao and HashiCorp Vault), which is chosen with `vault.backend = "kv"`.
 - In file unlock mode one process holds both the API key and the master password. Manual unlock is the hardened option: see [security.md](security.md#native-backend-one-process-holds-both-secrets).
 
 ## Upgrading from bw-serve

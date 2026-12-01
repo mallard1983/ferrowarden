@@ -21,9 +21,12 @@
 #   3. Enables KV version 2 at `secret/`, the AppRole auth method and
 #      `userpass` (the admin UI signs in through it), when they are not.
 #   4. Writes the policy `ferrowarden-read`, taken from the first ```hcl block
-#      of docs/kv-backend.md: the documented minimal read-only policy, so that
-#      the documentation is what is tested.
-#   5. Writes the AppRole role `ferrowarden` (the documented settings), and the
+#      of docs/kv-backend.md: the documented minimal read-only policy, and
+#      `ferrowarden-managed`, that block with the second one added (the write
+#      section for creating and rotating under agents/managed/), so that the
+#      documentation is what is tested.
+#   5. Writes the AppRole role `ferrowarden` (the documented settings, with
+#      `ferrowarden-managed`: the test instance creates and rotates), and the
 #      role ID and a secret ID to $SECRETS_DIR (kv_role_id, kv_secret_id, mode
 #      600). An existing secret ID that still signs in is kept.
 #   6. Seeds the credentials of tests/seed/credentials.json and the KV-only
@@ -67,6 +70,7 @@ max_wait=${KV_MAX_WAIT:-90}
 mount=secret
 prefix=agents
 policy=ferrowarden-read
+managed_policy=ferrowarden-managed
 role=ferrowarden
 
 log() {
@@ -230,10 +234,13 @@ ensure_mounts() {
 
 ensure_policy_and_role() {
     "$bin" policy write "$policy" "$seed/policy.hcl" > /dev/null
+    "$bin" policy write "$managed_policy" "$seed/policy-managed.hcl" > /dev/null
     # The documented role: the policy only (no default policy), a service
-    # token that lives an hour and can be renewed for a day.
+    # token that lives an hour and can be renewed for a day. The test
+    # instance has a managed prefix, so its policy is the one with the write
+    # section.
     "$bin" write "auth/approle/role/$role" \
-        token_policies="$policy" token_no_default_policy=true \
+        token_policies="$managed_policy" token_no_default_policy=true \
         token_ttl=1h token_max_ttl=24h token_type=service > /dev/null
     role_id=$("$bin" read -field=role_id "auth/approle/role/$role/role-id")
     keep=0

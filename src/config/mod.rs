@@ -1020,6 +1020,16 @@ fn validate_vaultwarden_url(name: &str, value: &str) -> FerroResult<()> {
 }
 
 impl VaultConfig {
+    /// What the operator set as the place credentials are created in and
+    /// rotated: `vault.managed.collection` (native) or
+    /// `vault.kv.managed_prefix` (KV), trimmed; `None` when unset or empty.
+    pub fn managed_setting(&self) -> Option<String> {
+        match self.backend {
+            VaultBackend::Native => self.managed.setting().map(str::to_string),
+            VaultBackend::Kv => Some(self.kv.managed_prefix()).filter(|p| !p.is_empty()),
+        }
+    }
+
     /// Settle `vault.url` / `vault.ca_file` against their deprecated aliases
     /// `ui.vaultwarden_url` / `ui.vaultwarden_ca_file`, and write the result
     /// back to both places so every user of Vaultwarden sees one value.

@@ -683,3 +683,117 @@ async fn performance_standby_does_not_make_a_server_vault() {
     mock.with(|s| s.health = json!({"sealed": false, "echo_duration_ms": 1}));
     assert!(a.health().await.unwrap().vault_members);
 }
+
+// ── Writes ────────────────────────────────────────────────────────────────────
+
+fn write_body(cas: u64) -> Vec<u8> {
+    serde_json::to_vec(&json!({"options": {"cas": cas}, "data": {"k": "v"}})).unwrap()
+}
+
+#[tokio::test]
+async fn a_data_write_returns_the_version_and_a_cas_mismatch_is_a_conflict() {
+    let mock = Mock::start().await;
+    let a = api(&mock).await;
+    let t = token(&mock);
+    // A new secret: version 1. Then version 2 on top of version 1.
+    assert_eq!(
+        a.write_data(&t, "secret", "x/y", &write_body(0)).await,
+        Ok(1)
+    );
+    assert_eq!(
+        a.write_data(&t, "secret", "x/y", &write_body(1)).await,
+        Ok(2)
+    );
+    // Not the current version: refused (400, "check-and-set"), and only then
+    // is it a conflict; the secret is as it was.
+    for stale in [0, 1, 7] {
+        assert_eq!(
+            a.write_data(&t, "secret", "x/y", &write_body(stale)).await,
+            Err(ApiError::Conflict),
+            "cas {stale}"
+        );
+    }
+    assert_eq!(mock.with(|s| s.secrets["x/y"].version), 2);
+    // Another 400 is a plain refusal, whatever it says.
+    assert_eq!(
+        a.write_data(&t, "secret", "x/y", b"{\"options\":{\"cas\":2}}")
+            .await,
+        Err(ApiError::Rejected)
+    );
+    canned(
+        &mock,
+        "secret/data/",
+        400,
+        r#"{"errors":["something else is wrong"]}"#,
+    );
+    assert_eq!(
+        a.write_data(&t, "secret", "x/y", &write_body(2)).await,
+        Err(ApiError::Rejected)
+    );
+    mock.with(|s| s.overrides.clear());
+    // The other statuses.
+    for (status, expected) in [
+        (403, ApiError::Forbidden),
+        (404, ApiError::NotFound),
+        (429, ApiError::RateLimited),
+        (500, ApiError::Unavailable),
+        (503, ApiError::Unavailable),
+    ] {
+        canned(&mock, "secret/data/", status, "{}");
+        assert_eq!(
+            a.write_data(&t, "secret", "x/y", &write_body(2)).await,
+            Err(expected),
+            "status {status}"
+        );
+        mock.with(|s| s.overrides.clear());
+    }
+    // A success whose body is not the documented shape: the write may have
+    // been applied, and the answer cannot say so.
+    canned(&mock, "secret/data/", 200, r#"{"data":{"nope":1}}"#);
+    assert_eq!(
+        a.write_data(&t, "secret", "x/y", &write_body(2)).await,
+        Err(ApiError::BadResponse)
+    );
+}
+
+#[tokio::test]
+async fn metadata_is_merge_patched_and_old_versions_are_read() {
+    let mock = Mock::start().await;
+    let a = api(&mock).await;
+    let t = token(&mock);
+    a.write_data(&t, "secret", "m/n", &write_body(0))
+        .await
+        .unwrap();
+    a.write_data(&t, "secret", "m/n", &write_body(1))
+        .await
+        .unwrap();
+    mock.with(|s| {
+        s.secrets.get_mut("m/n").unwrap().custom = Some(json!({"keep": "me", "x": "old"}));
+    });
+    let body = serde_json::to_vec(&json!({"custom_metadata": {"a": "b", "x": "new"}})).unwrap();
+    a.patch_metadata(&t, "secret", "m/n", &body).await.unwrap();
+    let custom = a
+        .metadata(&t, "secret", "m/n")
+        .await
+        .unwrap()
+        .custom_metadata
+        .unwrap();
+    assert_eq!(custom["a"], "b");
+    assert_eq!(custom["x"], "new");
+    assert_eq!(custom["keep"], "me", "a key that was not patched stays");
+    for v in [1, 2] {
+        let raw = a.data_version(&t, "secret", "m/n", v).await.unwrap();
+        assert!(String::from_utf8_lossy(&raw).contains("\"version\""));
+    }
+    assert_eq!(
+        a.data_version(&t, "secret", "m/n", 9).await.unwrap_err(),
+        ApiError::NotFound
+    );
+    // Without a token the server refuses.
+    assert_eq!(
+        a.patch_metadata("not-a-token", "secret", "m/n", &body)
+            .await
+            .unwrap_err(),
+        ApiError::Forbidden
+    );
+}

@@ -45,7 +45,8 @@
 # admin key, the notifier token and the metrics token if they are missing,
 # starts kv-server (OpenBao 2.7.2 or HashiCorp Vault 2.2.1: server mode, TLS
 # from the internal CA), runs kv-seed-prep and kv-setup (init and unseal, KV v2, AppRole,
-# userpass, the documented read-only policy, the role and the seed credentials;
+# userpass, the documented policies (read-only, and with the write section for
+# agents/managed/), the role and the seed credentials;
 # it writes kv_root_token and kv_unseal_key, mode 600, kv_role_id and
 # kv_secret_id to secrets-test\), starts mock-api and ferrowarden-kv (AppRole),
 # creates its agent key (secrets-test	est_kv_agent_key) and adds the

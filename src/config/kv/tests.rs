@@ -348,26 +348,33 @@ fn the_auth_methods_files_have_to_be_present() {
 }
 
 #[test]
-fn the_managed_prefix_is_parsed_checked_and_has_no_effect_yet() {
+fn the_managed_prefix_is_checked_and_makes_no_warning() {
     let mut kv = valid();
     kv.prefix = "agents/".to_string();
     kv.managed_prefix = "agents/managed".to_string();
     let warnings = kv.validate().unwrap();
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("managed_prefix") && w.contains("part 3")),
+        warnings.iter().all(|w| !w.contains("managed_prefix")),
         "{warnings:?}"
     );
+    assert_eq!(kv.managed_prefix(), "agents/managed/");
     // It must be under the prefix.
     kv.managed_prefix = "other/managed/".to_string();
     assert!(fails(&kv).contains("vault.kv.managed_prefix"));
     kv.managed_prefix = "agents/../x".to_string();
     assert!(fails(&kv).contains("vault.kv.managed_prefix"));
+    // ... and below it, not the prefix itself.
+    for same in ["agents", "agents/", " /agents/ "] {
+        kv.managed_prefix = same.to_string();
+        assert!(fails(&kv).contains("not the prefix itself"), "{same:?}");
+    }
     // With no prefix, any path of the mount is under it.
     kv.prefix.clear();
     kv.managed_prefix = "managed".to_string();
     assert!(kv.validate().is_ok());
+    // Unset: off.
+    kv.managed_prefix.clear();
+    assert_eq!(kv.managed_prefix(), "");
 }
 
 #[test]

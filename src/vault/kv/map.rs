@@ -38,7 +38,7 @@ use crate::error::{FerroError, FerroResult};
 use crate::vault::model::{
     approval_field_valid, is_approval_field_name, is_approval_max_field_name, is_next_field_name,
     is_rotation_field_name, ApprovalCap, CredentialEntry, FieldInfo, FieldKind, ItemKind,
-    BINDINGS_FIELD, CREATED_BY_FIELD,
+    BINDINGS_FIELD, CREATED_BY_FIELD, NEXT_FIELD, ROTATION_FIELD,
 };
 use crate::vault::rotation::{
     is_rotate_date_field_name, is_rotate_days_field_name, is_rotation_reminder_field_name, resolve,
@@ -487,17 +487,21 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for Keyed<V> {
 
 /// `GET :mount/data/:path`: `{"data": {"data": {...}, "metadata": {...}}}`.
 #[derive(Deserialize)]
-#[serde(bound(deserialize = "V: Deserialize<'de>"))]
-struct DataEnvelope<V> {
+#[serde(bound(deserialize = "M: Deserialize<'de>"))]
+struct DataEnvelope<M> {
     #[serde(deserialize_with = "obj")]
-    data: DataInner<V>,
+    data: DataInner<M>,
 }
 
-/// The `metadata` of a data answer, as far as the live check needs it.
+/// The `metadata` of a data answer, as far as the live check and a write's
+/// check-and-set need it.
 #[derive(Deserialize)]
 struct LiveMeta {
     #[serde(default)]
     custom_metadata: Option<BTreeMap<String, String>>,
+    /// The version the answer is about.
+    #[serde(default)]
+    version: Option<u64>,
 }
 
 fn live_meta<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LiveMeta>, D::Error> {
@@ -505,22 +509,22 @@ fn live_meta<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LiveMeta>, D::Err
 }
 
 #[derive(Deserialize)]
-#[serde(bound(deserialize = "V: Deserialize<'de>"))]
-struct DataInner<V> {
+#[serde(bound(deserialize = "M: Deserialize<'de>"))]
+struct DataInner<M> {
     /// `null` for a version that was deleted; the member itself is required.
     #[serde(deserialize_with = "nullable")]
-    data: Option<Keyed<V>>,
+    data: Option<M>,
     /// Absent from an answer that does not carry it.
     #[serde(default, deserialize_with = "live_meta")]
     metadata: Option<LiveMeta>,
 }
 
-fn nullable<'de, D, V>(d: D) -> Result<Option<Keyed<V>>, D::Error>
+fn nullable<'de, D, M>(d: D) -> Result<Option<M>, D::Error>
 where
     D: Deserializer<'de>,
-    V: Deserialize<'de>,
+    M: Deserialize<'de>,
 {
-    Option::<Keyed<V>>::deserialize(d)
+    Option::<M>::deserialize(d)
 }
 
 /// Why a secret's data could not be read as a map of keys.
@@ -536,25 +540,90 @@ pub enum DataError {
 /// had no `metadata` at all, an empty map when its `custom_metadata` was null.
 type Parsed<V> = (BTreeMap<String, V>, Option<BTreeMap<String, String>>);
 
+/// The data (as the map type `M`) and the `metadata` member of an answer.
+fn parse_envelope<M>(body: &[u8]) -> Result<(M, Option<LiveMeta>), DataError>
+where
+    M: for<'de> Deserialize<'de>,
+{
+    let envelope: DataEnvelope<M> = serde_json::from_slice::<Obj<DataEnvelope<M>>>(body)
+        .map(|o| o.0)
+        .map_err(|_| DataError::Malformed)?;
+    let data = envelope.data.data.ok_or(DataError::NoData)?;
+    Ok((data, envelope.data.metadata))
+}
+
 fn parse_data<V>(body: &[u8]) -> Result<Parsed<V>, DataError>
 where
     V: for<'de> Deserialize<'de>,
 {
-    let envelope: DataEnvelope<V> = serde_json::from_slice::<Obj<DataEnvelope<V>>>(body)
-        .map(|o| o.0)
-        .map_err(|_| DataError::Malformed)?;
-    let live = envelope
-        .data
-        .metadata
-        .map(|m| m.custom_metadata.unwrap_or_default());
-    let data = envelope.data.data.map(|k| k.0).ok_or(DataError::NoData)?;
-    Ok((data, live))
+    let (data, meta) = parse_envelope::<Keyed<V>>(body)?;
+    let live = meta.map(|m| m.custom_metadata.unwrap_or_default());
+    Ok((data.0, live))
 }
 
 /// The keys of a secret's data and what each holds, **without keeping any
 /// value** (see the module documentation).
+#[cfg(test)]
 pub fn parse_shape(body: &[u8]) -> Result<BTreeMap<String, Shape>, DataError> {
     parse_data::<Shape>(body).map(|(data, _)| data)
+}
+
+/// What [`parse_probe`] found.
+pub struct Probed {
+    pub shape: BTreeMap<String, Shape>,
+    /// The rotation record's text, when its key is there and holds text.
+    pub record: Option<String>,
+}
+
+/// The keys of a secret's data and what each holds, like [`parse_shape`], and
+/// the text of the rotation record (`ferrowarden_rotation`) when there is
+/// one: it holds an id and a version number and no secret, and it is what
+/// lets a sync say which rotation is pending. No other value is kept.
+pub fn parse_probe(body: &[u8]) -> Result<Probed, DataError> {
+    parse_envelope::<Probed>(body).map(|(probed, _)| probed)
+}
+
+impl<'de> Deserialize<'de> for Probed {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ProbeVisitor;
+
+        impl<'de> Visitor<'de> for ProbeVisitor {
+            type Value = Probed;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Probed, A::Error> {
+                let mut shape = BTreeMap::new();
+                let mut record = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if shape.len() >= MAX_DATA_KEYS {
+                        return Err(de::Error::custom("too many keys"));
+                    }
+                    let value = if key == ROTATION_FIELD {
+                        match map.next_value::<Value>()? {
+                            Value::Text(text) => {
+                                let shape = Shape::Text {
+                                    empty: text.is_empty(),
+                                    blank: text.trim().is_empty(),
+                                };
+                                record = Some(text.as_str().to_string());
+                                shape
+                            }
+                            Value::Other => Shape::Other,
+                        }
+                    } else {
+                        map.next_value::<Shape>()?
+                    };
+                    if shape.insert(key, value).is_some() {
+                        return Err(de::Error::custom("a repeated key"));
+                    }
+                }
+                Ok(Probed { shape, record })
+            }
+        }
+        d.deserialize_map(ProbeVisitor)
+    }
 }
 
 /// The keys and the values of a secret's data, the text in `Zeroizing`
@@ -570,6 +639,152 @@ pub fn parse_values_live(body: &[u8]) -> Result<Parsed<Value>, DataError> {
     parse_data::<Value>(body)
 }
 
+/// One value of a secret's data, kept as it came so that it can be written
+/// back unchanged: text in a wiped string, anything else (a number, a list,
+/// an object, `null`) as JSON.
+pub enum Held {
+    Text(Zeroizing<String>),
+    Json(serde_json::Value),
+}
+
+impl Held {
+    pub fn shape(&self) -> Shape {
+        match self {
+            Held::Text(t) => Shape::Text {
+                empty: t.is_empty(),
+                blank: t.trim().is_empty(),
+            },
+            Held::Json(_) => Shape::Other,
+        }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Held::Text(t) => Some(t.as_str()),
+            Held::Json(_) => None,
+        }
+    }
+
+    /// The same value? Text against text, JSON against JSON.
+    pub fn same_as(&self, other: &Held) -> bool {
+        match (self, other) {
+            (Held::Text(a), Held::Text(b)) => a.as_str() == b.as_str(),
+            (Held::Json(a), Held::Json(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl serde::Serialize for Held {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Held::Text(t) => s.serialize_str(t),
+            Held::Json(v) => v.serialize(s),
+        }
+    }
+}
+
+struct HeldVisitor;
+
+impl<'de> Visitor<'de> for HeldVisitor {
+    type Value = Held;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Held, E> {
+        Ok(Held::Text(Zeroizing::new(v.to_string())))
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Held, E> {
+        Ok(Held::Text(Zeroizing::new(v)))
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Held, E> {
+        Ok(Held::Json(serde_json::Value::Bool(v)))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Held, E> {
+        Ok(Held::Json(v.into()))
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Held, E> {
+        Ok(Held::Json(v.into()))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Held, E> {
+        Ok(Held::Json(serde_json::Number::from_f64(v).map_or(
+            serde_json::Value::Null,
+            serde_json::Value::Number,
+        )))
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Held, E> {
+        Ok(Held::Json(serde_json::Value::Null))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Held, A::Error> {
+        serde_json::Value::deserialize(de::value::SeqAccessDeserializer::new(seq)).map(Held::Json)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Held, A::Error> {
+        serde_json::Value::deserialize(de::value::MapAccessDeserializer::new(map)).map(Held::Json)
+    }
+}
+
+impl<'de> Deserialize<'de> for Held {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(HeldVisitor)
+    }
+}
+
+/// A secret's data as one version holds it, for a write that goes back on it.
+pub struct Snapshot {
+    pub data: BTreeMap<String, Held>,
+    /// The version these values are: the `options.cas` of the write that
+    /// goes back on them. `None`: the answer did not say.
+    pub version: Option<u64>,
+}
+
+/// The data of one version, with the version number the answer gives it.
+pub fn parse_snapshot(body: &[u8]) -> Result<Snapshot, DataError> {
+    let (data, meta) = parse_envelope::<Keyed<Held>>(body)?;
+    Ok(Snapshot {
+        data: data.0,
+        version: meta.and_then(|m| m.version),
+    })
+}
+
+/// The content of the `ferrowarden_rotation` key (JSON text): which rotation
+/// this is, and the version of the secret the start wrote. Nothing in it is a
+/// secret. A commit reads that version to see whether a person changed the
+/// password or replaced the pending value since.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotationRecord {
+    /// Random, 16 bytes in base64url without padding.
+    pub id: String,
+    /// The version the start wrote (the one that has `ferrowarden_next`).
+    pub version: u64,
+}
+
+impl RotationRecord {
+    /// A record with a fresh random id. `None` when the system has no
+    /// randomness.
+    pub fn new(version: u64) -> Option<Self> {
+        use base64::Engine;
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).ok()?;
+        Some(Self {
+            id: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
+            version,
+        })
+    }
+
+    pub fn to_text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Read a record strictly: a JSON object with exactly these two members,
+    /// no repeated or unknown member, a non-empty id, a version of 1 or more.
+    pub fn parse(text: &str) -> Option<Self> {
+        let r: Self = crate::api::strict_json::parse_request(text.as_bytes()).ok()?;
+        (!r.id.is_empty() && r.id.len() <= 64 && r.version >= 1).then_some(r)
+    }
+}
+
 // ── The mapping table ─────────────────────────────────────────────────────────
 
 /// Which keys of a secret's data are its built-in values and its fields.
@@ -582,6 +797,13 @@ pub struct Mapping {
     pub notes: bool,
     /// The other keys that hold text, by name.
     pub fields: Vec<String>,
+    /// A rotation is pending: the data has a `ferrowarden_next` key (in any
+    /// letter case).
+    pub has_next: bool,
+    /// The id of the pending rotation, when the data has one pending value
+    /// and one readable record ([`RotationRecord`]). Filled in by the caller
+    /// that read the record ([`parse_probe`]), not by [`resolve_mapping`].
+    pub rotation_id: Option<String>,
 }
 
 /// A key that holds text with something in it.
@@ -626,7 +848,33 @@ pub fn resolve_mapping(shape: &BTreeMap<String, Shape>) -> Mapping {
             })
             .map(|(k, _)| k.clone())
             .collect(),
+        has_next: shape.keys().any(|k| is_next_field_name(k)),
+        rotation_id: None,
     }
+}
+
+/// The mapping of a [`Probed`] answer: the table of [`resolve_mapping`], and
+/// the rotation's id when there is exactly one pending value and a record that
+/// reads (`ferrowarden_next` and `ferrowarden_rotation`, in these spellings
+/// only: anything else is a state a person has to fix, and has no id).
+pub fn mapping_of_probe(probed: &Probed) -> Mapping {
+    let mut mapping = resolve_mapping(&probed.shape);
+    let one = |is: fn(&str) -> bool| probed.shape.keys().filter(|k| is(k)).count() == 1;
+    let clean = one(is_next_field_name)
+        && one(is_rotation_field_name)
+        && probed.shape.contains_key(NEXT_FIELD)
+        && matches!(
+            probed.shape.get(NEXT_FIELD),
+            Some(Shape::Text { blank: false, .. })
+        );
+    if clean {
+        mapping.rotation_id = probed
+            .record
+            .as_deref()
+            .and_then(RotationRecord::parse)
+            .map(|r| r.id);
+    }
+    mapping
 }
 
 /// The credential of a secret that is readable, bound to hosts and mapped.
@@ -665,9 +913,10 @@ pub fn build_entry(
         approval_required: reserved.approval_required,
         approval_field_invalid: reserved.approval_invalid,
         approval_cap: reserved.approval_cap,
-        // Rotation is part 3: the pending value is not offered yet.
-        has_next: false,
-        rotation_id: None,
+        has_next: mapping.has_next,
+        rotation_id: mapping.rotation_id.clone(),
+        // A person replacing the pending value is found by a commit (it
+        // reads the version the start wrote), not by a sync.
         next_replaced: false,
         collection_ids: Vec::new(),
         due,

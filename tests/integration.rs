@@ -6692,7 +6692,9 @@ async fn test_listing_matches_the_seed_data() {
         // Credentials the create tests made (docs/managed-credentials.md) stay
         // in the vault: they are not seed data, and the tests may run before
         // this one.
-        if name.starts_with(CREATED_PREFIX) {
+        if name.starts_with(CREATED_PREFIX)
+            || name.starts_with(&format!("{KV_MANAGED_FOLDER}{CREATED_PREFIX}"))
+        {
             continue;
         }
         if !wanted.contains(name.as_str()) {
@@ -8300,6 +8302,22 @@ const SETUP_API_PATH: &str = "/api/created/setup";
 /// The symbols of `generate.charset = ascii` besides letters and digits.
 const ASCII_SYMBOLS: &str = "-_.~!@#%^*+=:,";
 
+/// A placeholder for the credential `name` with `selector` (`""`, `":next"`,
+/// `":username"`): a plain name as it is, any other (a KV name has a `/`) in
+/// single quotes.
+fn ph(name: &str, selector: &str) -> String {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let item = if plain {
+        name.to_string()
+    } else {
+        format!("'{}'", name.replace('\\', "\\\\").replace('\'', "\\'"))
+    };
+    format!("{{{{vault:{item}{selector}}}}}")
+}
+
 fn created_name(label: &str) -> String {
     format!("{CREATED_PREFIX}{label}_{}", unique_suffix())
 }
@@ -8311,6 +8329,188 @@ fn create_body(name: &str) -> Value {
         "uris": ["http://mock-api:7777"],
         "generate": { "length": 40, "charset": "ascii" },
     })
+}
+
+/// Under `kv`, the folder of `vault.kv.prefix` that is the managed collection
+/// (`vault.kv.managed_prefix = "agents/managed/"`): a credential created as
+/// `x` is called `managed/x` (its path below the prefix), which is what an
+/// agent uses in a placeholder and in a rotate route.
+const KV_MANAGED_FOLDER: &str = "managed/";
+/// What the approvals and the status call the managed collection under `kv`.
+const KV_MANAGED_PREFIX: &str = "agents/managed/";
+
+impl TestEnv {
+    /// The name the credential asked for as `asked` has: the same on the
+    /// native stack, `managed/asked` on the KV one.
+    fn cred(&self, asked: &str) -> String {
+        match self.backend {
+            Backend::Native => asked.to_string(),
+            Backend::Kv => format!("{KV_MANAGED_FOLDER}{asked}"),
+        }
+    }
+
+    /// The name to ask a create for, to get the credential called `cred`.
+    fn asked<'a>(&self, cred: &'a str) -> &'a str {
+        match self.backend {
+            Backend::Native => cred,
+            Backend::Kv => cred.strip_prefix(KV_MANAGED_FOLDER).unwrap_or(cred),
+        }
+    }
+
+    /// What the approval and the status name as the managed collection.
+    fn managed_name(&self) -> &'static str {
+        match self.backend {
+            Backend::Native => MANAGED_COLLECTION_NAME,
+            Backend::Kv => KV_MANAGED_PREFIX,
+        }
+    }
+
+    /// The patterns of a key's `rotate` list as the backend names the
+    /// credentials: a pattern for a created name (`agent_*`) gets the
+    /// managed folder in front under `kv`.
+    fn rotate_patterns(&self, patterns: Value) -> Value {
+        match self.backend {
+            Backend::Native => patterns,
+            Backend::Kv => Value::Array(
+                patterns
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        let p = p.as_str().unwrap();
+                        if p.starts_with("agent_") {
+                            json!(format!("{KV_MANAGED_FOLDER}{p}"))
+                        } else {
+                            json!(p)
+                        }
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// What is stored for the credential `name`, as the independent reader
+    /// says it on the native stack (`read_item_with`, Node's crypto) and, under
+    /// `kv`, as the server holds it (read as the root, in the form of that
+    /// answer): `found`, `count`, `passwordMatches` (the first line of
+    /// `stdin_text`), `nextMatches` (the third), `hasNextField`,
+    /// `hasRotationField`, `passwordLength`, `username`, `uris`,
+    /// `createdBy`, `approvalField` and `notes`. What differs between the two
+    /// (the password history, checksums, ciphers) is asserted by the test in
+    /// its own branch.
+    async fn stored(&self, name: &str, stdin_text: &str) -> Value {
+        if !self.is_kv() {
+            return self.read_item_with(name, stdin_text, None);
+        }
+        let server = KvServer::load();
+        let Some(secret) = server.read_secret(name).await else {
+            return json!({"found": false, "count": 0});
+        };
+        let mut lines = stdin_text.split('\n');
+        let (password, _previous, pending) = (
+            lines.next().unwrap_or_default(),
+            lines.next().unwrap_or_default(),
+            lines.next().unwrap_or_default(),
+        );
+        let data = &secret.data;
+        let uris: Vec<&str> = secret.custom["ferrowarden_uris"]
+            .as_str()
+            .unwrap_or_default()
+            .split(' ')
+            .filter(|u| !u.is_empty())
+            .collect();
+        json!({
+            "found": true,
+            "count": 1,
+            "passwordMatches": !password.is_empty() && data["password"] == password,
+            "nextMatches": !pending.is_empty() && data["ferrowarden_next"] == pending,
+            "hasNextField": data.get("ferrowarden_next").is_some(),
+            "hasRotationField": data.get("ferrowarden_rotation").is_some(),
+            "passwordLength": data["password"].as_str().map_or(0, |p| p.chars().count()),
+            "username": data["username"],
+            "uris": uris,
+            "createdBy": secret.custom["ferrowarden_created_by"],
+            "approvalField": secret.custom["ferrowarden_approval"],
+            "notes": data["notes"],
+            "version": secret.version,
+        })
+    }
+
+    /// A person changes the password of the credential `name` in the store,
+    /// as someone editing the item would (the Vaultwarden reader's editor
+    /// mode on the native stack; a plain write of a new version, with no
+    /// check-and-set, under `kv`).
+    async fn person_sets_password(&self, name: &str, stdin_text: &str, value: &str) {
+        if !self.is_kv() {
+            let edited = self.read_item_editing(name, stdin_text, None, Some(value));
+            assert_eq!(edited["edited"], true, "the edit was saved");
+            return;
+        }
+        KvServer::load()
+            .edit_secret(name, |data| data["password"] = json!(value))
+            .await;
+    }
+
+    /// A person replaces the pending value of the credential `name`.
+    async fn person_replaces_pending(&self, name: &str, stdin_text: &str, value: &str) {
+        if !self.is_kv() {
+            let edited = self.read_item_replacing_pending(name, stdin_text, value);
+            assert_eq!(edited["edited"], true, "the edit was saved");
+            return;
+        }
+        KvServer::load()
+            .edit_secret(name, |data| data["ferrowarden_next"] = json!(value))
+            .await;
+    }
+
+    /// Sign in to the admin UI as the administrator: with the Vaultwarden
+    /// master password on the native stack, through the store (password and
+    /// code) under `kv`.
+    async fn ui_sign_in_admin(&self, b: &mut UiBrowser) {
+        if self.is_kv() {
+            let r = b.kv_sign_in(&kv_ui_account("fw-ui-admin")).await;
+            assert_eq!(r.status, 303);
+        } else {
+            assert_eq!(b.sign_in(&master_password()).await.status, 303);
+        }
+    }
+
+    /// Who the events name as the approver of a decision made in the UI.
+    fn ui_approver(&self) -> String {
+        if self.is_kv() {
+            "fw-ui-admin (kv)".to_string()
+        } else {
+            ui_email()
+        }
+    }
+
+    /// Create the credential asked for as `asked`, approved at the admin API,
+    /// as the key `key_name` (its token `token`).
+    async fn create_approved(&self, key_name: &str, token: &str, asked: &str) {
+        let held = spawn_create(token, create_body(asked));
+        let open = self.wait_for_pending(key_name, 1).await.remove(0);
+        self.approve_create_api(open["id"].as_str().unwrap()).await;
+        let (mut status, body) = held.await.unwrap();
+        if body["code"] == "approval_pending" {
+            // Approved after the request stopped waiting (a one-time code can
+            // make the approver wait for the next step): the identical retry
+            // is what the approval is for.
+            status = spawn_create(token, create_body(asked)).await.unwrap().0;
+        }
+        assert_eq!(status, 201);
+    }
+
+    /// A person changes the notes of the credential `name`.
+    async fn person_sets_notes(&self, name: &str, stdin_text: &str, notes: &str) {
+        if !self.is_kv() {
+            let edited = self.read_item_with(name, stdin_text, Some(notes));
+            assert_eq!(edited["edited"], true, "the edit was saved");
+            return;
+        }
+        KvServer::load()
+            .edit_secret(name, |data| data["notes"] = json!(notes))
+            .await;
+    }
 }
 
 impl TestEnv {
@@ -8380,18 +8580,13 @@ impl TestEnv {
                 .output()
                 .expect("could not run docker compose")
         };
-        let out = run(&["restart", "ferrowarden"]);
+        let service = self.service();
+        let out = run(&["restart", service]);
         assert!(out.status.success(), "could not restart Ferrowarden");
         for _ in 0..120 {
             let out = std::process::Command::new("docker")
                 .current_dir(root)
-                .args([
-                    "compose",
-                    "-f",
-                    "docker-compose.test.yml",
-                    "ps",
-                    "ferrowarden",
-                ])
+                .args(["compose", "-f", "docker-compose.test.yml", "ps", service])
                 .output()
                 .expect("could not run docker compose");
             if String::from_utf8_lossy(&out.stdout).contains("(healthy)") {
@@ -8555,7 +8750,7 @@ async fn use_created_password(env: &TestEnv, token: &str, name: &str) -> (u16, V
             json!({ "request": {
                 "method": "POST",
                 "url": format!("{}{SETUP_API_PATH}", env.mock_url_via_ferrowarden()),
-                "body": { "password": format!("{{{{vault:{name}}}}}") },
+                "body": { "password": ph(name, "") },
             }}),
         )
         .await;
@@ -8574,31 +8769,26 @@ async fn use_created_password(env: &TestEnv, token: &str, name: &str) -> (u16, V
 #[tokio::test]
 async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
-    ) {
-        return;
-    }
     let spec = Spec::load();
     let m = metrics_env();
     env.reset_mock().await;
     let (key_name, key_id, token) = env.creator_key("create-main", json!(["agent_*"])).await;
-    let name = created_name("main");
+    let name = env.cred(&created_name("main"));
     let before = m.scrape(&env).await;
 
     // Held: an approval of the create kind is open, and nothing exists yet.
-    let held = spawn_create(&token, create_body(&name));
+    let held = spawn_create(&token, create_body(env.asked(&name)));
     let pending = env.wait_for_pending(&key_name, 1).await.remove(0);
     let approval_id = pending["id"].as_str().unwrap().to_string();
     assert_eq!(pending["kind"], "create");
-    assert_eq!(pending["create"]["name"], name.as_str());
+    assert_eq!(pending["create"]["name"], env.asked(&name));
     assert_eq!(pending["create"]["username"], "svc-admin");
     assert_eq!(
         pending["create"]["generate"],
         json!({"charset": "ascii", "length": 40})
     );
     assert_eq!(pending["create"]["approval_required"], false);
-    assert_eq!(pending["create"]["collection"], MANAGED_COLLECTION_NAME);
+    assert_eq!(pending["create"]["collection"], env.managed_name());
     assert!(pending.get("origin").is_none() && pending.get("method").is_none());
     assert!(
         !env.lists(&token, &name).await,
@@ -8617,7 +8807,7 @@ async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
     let (status, created) = held.await.unwrap();
     assert_eq!(status, 201, "the item was created");
     assert_eq!(created["name"], name.as_str());
-    assert_eq!(created["placeholder"], format!("{{{{vault:{name}}}}}"));
+    assert_eq!(created["placeholder"], ph(&name, ""));
     assert_eq!(created["cache_refreshed"], true);
 
     // It works at once: the agent sees it, bound to the URI it asked for,
@@ -8630,7 +8820,7 @@ async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
         .find(|d| d["name"] == name.as_str())
         .expect("the new credential is listed");
     assert_eq!(entry["bound_to"], json!(["http://mock-api:7777"]));
-    assert_eq!(entry["username"], format!("{{{{vault:{name}:username}}}}"));
+    assert_eq!(entry["username"], ph(&name, ":username"));
     assert!(entry["fields"].as_object().is_none_or(|f| f.is_empty()));
 
     // The target (the new service's setup API) receives the password.
@@ -8669,7 +8859,7 @@ async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
     assert_eq!(requested[0]["ferrowarden"]["details"]["kind"], "create");
     assert_eq!(
         requested[0]["ferrowarden"]["details"]["create"]["name"],
-        name.as_str()
+        env.asked(&name)
     );
     let granted = env.approval_events("approval_granted", &approval_id).await;
     assert_eq!(granted[0]["ferrowarden"]["details"]["kind"], "create");
@@ -8706,30 +8896,52 @@ async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
         1.0
     );
 
-    // The independent reader: Node's crypto decrypts what Rust wrote.
-    let item = env.read_item(&name, &value);
-    assert_eq!(item["found"], true, "the item was found");
-    assert_eq!(item["count"], 1);
-    assert_eq!(
-        item["passwordMatches"], true,
-        "the stored password is the one the target received"
-    );
-    assert_eq!(item["passwordLength"], 40);
-    assert_eq!(item["username"], "svc-admin");
-    assert_eq!(item["uris"], json!(["http://mock-api:7777"]));
-    assert_eq!(
-        item["checksumsValid"], true,
-        "uriChecksum is base64(SHA-256(uri))"
-    );
-    assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
-    assert_eq!(item["createdBy"], key_name.as_str());
-    assert_eq!(item["approvalField"], Value::Null);
-    assert_eq!(item["type"], 1);
-    assert_eq!(item["hasItemKey"], true);
-    assert_eq!(item["totp"], Value::Null);
-    assert_eq!(item["notes"], Value::Null);
-    assert_eq!(item["collections"], json!([MANAGED_COLLECTION_NAME]));
-    assert!(item["organizationId"].is_string(), "an organisation item");
+    // What is stored. On Vaultwarden an independent reader (Node's crypto)
+    // decrypts what Rust wrote; on KV the server's own answer is read.
+    if env.is_kv() {
+        let server = KvServer::load();
+        let secret = server.read_secret(&name).await.expect("the secret exists");
+        assert_eq!(secret.version, 1, "one version: the data was written once");
+        assert_eq!(
+            secret.data.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["password", "username"],
+            "the password and the user name, nothing else"
+        );
+        assert_eq!(secret.data["password"], value.as_str());
+        assert_eq!(secret.data["username"], "svc-admin");
+        assert_eq!(
+            secret.custom,
+            json!({
+                "ferrowarden_uris": "http://mock-api:7777",
+                "ferrowarden_created_by": key_name,
+            }),
+            "the binding and who made it"
+        );
+    } else {
+        let item = env.read_item(&name, &value);
+        assert_eq!(item["found"], true, "the item was found");
+        assert_eq!(item["count"], 1);
+        assert_eq!(
+            item["passwordMatches"], true,
+            "the stored password is the one the target received"
+        );
+        assert_eq!(item["passwordLength"], 40);
+        assert_eq!(item["username"], "svc-admin");
+        assert_eq!(item["uris"], json!(["http://mock-api:7777"]));
+        assert_eq!(
+            item["checksumsValid"], true,
+            "uriChecksum is base64(SHA-256(uri))"
+        );
+        assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
+        assert_eq!(item["createdBy"], key_name.as_str());
+        assert_eq!(item["approvalField"], Value::Null);
+        assert_eq!(item["type"], 1);
+        assert_eq!(item["hasItemKey"], true);
+        assert_eq!(item["totp"], Value::Null);
+        assert_eq!(item["notes"], Value::Null);
+        assert_eq!(item["collections"], json!([MANAGED_COLLECTION_NAME]));
+        assert!(item["organizationId"].is_string(), "an organisation item");
+    }
 
     env.revoke_key(&key_id).await;
 }
@@ -8739,15 +8951,10 @@ async fn test_create_approved_value_reaches_only_the_target_and_vaultwarden() {
 #[tokio::test]
 async fn test_create_denied_writes_nothing() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.creator_key("create-deny", json!(["agent_*"])).await;
-    let name = created_name("denied");
+    let name = env.cred(&created_name("denied"));
 
-    let held = spawn_create(&token, create_body(&name));
+    let held = spawn_create(&token, create_body(env.asked(&name)));
     let open = env.wait_for_pending(&key_name, 1).await.remove(0);
     let id = open["id"].as_str().unwrap().to_string();
     let r = env
@@ -8761,11 +8968,13 @@ async fn test_create_denied_writes_nothing() {
     );
 
     assert!(!env.lists(&token, &name).await);
-    let item = env.read_item(&name, "");
+    let item = env.stored(&name, "").await;
     assert_eq!(item["found"], false, "nothing was written: {item}");
 
     // The identical retry: refused at once, with no new prompt.
-    let (status, body) = spawn_create(&token, create_body(&name)).await.unwrap();
+    let (status, body) = spawn_create(&token, create_body(env.asked(&name)))
+        .await
+        .unwrap();
     assert_eq!(
         (status, body["code"].as_str()),
         (403, Some("approval_denied"))
@@ -8790,16 +8999,13 @@ async fn test_create_denied_writes_nothing() {
 #[tokio::test]
 async fn test_create_undecided_is_pending_then_the_retry_creates_it_once() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
-    ) {
-        return;
-    }
     let spec = Spec::load();
     let (key_name, key_id, token) = env.creator_key("create-pend", json!(["agent_*"])).await;
-    let name = created_name("pending");
+    let name = env.cred(&created_name("pending"));
 
-    let (status, body) = spawn_create(&token, create_body(&name)).await.unwrap();
+    let (status, body) = spawn_create(&token, create_body(env.asked(&name)))
+        .await
+        .unwrap();
     assert_eq!(
         (status, body["code"].as_str()),
         (403, Some("approval_pending"))
@@ -8813,12 +9019,16 @@ async fn test_create_undecided_is_pending_then_the_retry_creates_it_once() {
     assert!(!env.lists(&token, &name).await);
 
     // The identical retry goes through, and the approval is used up.
-    let resp = env.post_create(&token, &create_body(&name)).await;
+    let resp = env
+        .post_create(&token, &create_body(env.asked(&name)))
+        .await;
     let (status, _) = spec.check("/v1/credentials", "POST", resp).await;
     assert_eq!(status, 201, "the item was created");
     assert!(env.lists(&token, &name).await);
 
-    let resp = env.post_create(&token, &create_body(&name)).await;
+    let resp = env
+        .post_create(&token, &create_body(env.asked(&name)))
+        .await;
     let (status, again) = spec.check("/v1/credentials", "POST", resp).await;
     assert_eq!(
         (status, again["code"].as_str()),
@@ -8844,26 +9054,28 @@ async fn test_create_undecided_is_pending_then_the_retry_creates_it_once() {
 #[tokio::test]
 async fn test_create_refusals_come_before_any_prompt() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
-    ) {
-        return;
-    }
     let spec = Spec::load();
     let (key_name, key_id, token) = env.creator_key("create-refuse", json!(["agent_*"])).await;
     let m = metrics_env();
     let before = m.scrape(&env).await;
     let open_before = env.approvals().await["pending"].as_array().unwrap().len();
 
-    // A name that already exists (a seeded credential), even for a key that
-    // may create anything.
-    let (_, any_id, any_token) = env.creator_key("create-any", json!(["*"])).await;
+    // A name that already exists (a seeded credential; under `kv` one made by
+    // an earlier create, for a seeded one is not in the managed folder), even
+    // for a key that may create anything.
+    let (any_name, any_id, any_token) = env.creator_key("create-any", json!(["*"])).await;
+    let existing = if env.is_kv() {
+        let made = created_name("exists");
+        env.create_approved(&any_name, &any_token, &made).await;
+        made
+    } else {
+        "test_api_token".to_string()
+    };
     expect_create(
         &spec,
         "an existing name",
         (409, Some("credential_exists")),
-        env.post_create(&any_token, &create_body("test_api_token"))
-            .await,
+        env.post_create(&any_token, &create_body(&existing)).await,
     )
     .await;
     // A name outside the key's list.
@@ -8892,7 +9104,7 @@ async fn test_create_refusals_come_before_any_prompt() {
     for uri in [
         "http://169.254.169.254/latest/meta-data",
         "http://10.1.2.3:8080",
-        "https://vaultwarden",
+        &format!("https://{}", env.store_host()),
     ] {
         let mut body = create_body(&created_name("blocked"));
         body["uris"] = json!([uri]);
@@ -8933,6 +9145,38 @@ async fn test_create_refusals_come_before_any_prompt() {
         let (status, b) = spec.check("/v1/credentials", "POST", resp).await;
         assert_eq!(status, 400, "{what}: {b}");
     }
+    // What the KV backend cannot store as a path or a binding is refused
+    // before any prompt too (400).
+    if env.is_kv() {
+        for (what, edit) in [
+            (
+                "a name with an empty part",
+                json!({"name": "agent_bad//name"}),
+            ),
+            (
+                "a name with a dot part",
+                json!({"name": "agent_bad/../name"}),
+            ),
+            (
+                "a URI with white space",
+                json!({"uris": ["http://mock-api:7777/a b"]}),
+            ),
+            (
+                "URIs too long for one custom metadata value",
+                json!({"uris": (0..12)
+                    .map(|i| format!("http://mock-api:7777/{}{i}", "p".repeat(60)))
+                    .collect::<Vec<_>>()}),
+            ),
+        ] {
+            let mut b = ok.clone();
+            for (k, v) in edit.as_object().unwrap() {
+                b[k] = v.clone();
+            }
+            let resp = env.post_create(&token, &b).await;
+            let (status, answer) = spec.check("/v1/credentials", "POST", resp).await;
+            assert_eq!(status, 400, "{what}: {answer}");
+        }
+    }
     // No key, a bad key.
     let bogus_key = random_secret("not-a-key-");
     for key in [None, Some(bogus_key.as_str())] {
@@ -8962,7 +9206,9 @@ async fn test_create_refusals_come_before_any_prompt() {
             "ferrowarden_credential_creates_total",
             &[("outcome", "created")]
         ),
-        0.0
+        // Under `kv` the credential that already exists was made by this
+        // test (a seeded one is not in the managed folder).
+        if env.is_kv() { 1.0 } else { 0.0 }
     );
     assert!(
         after.sum(
@@ -8984,14 +9230,9 @@ async fn test_create_refusals_come_before_any_prompt() {
 #[tokio::test]
 async fn test_create_approval_required_makes_every_use_need_approval() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.creator_key("create-flag", json!(["agent_*"])).await;
-    let name = created_name("flag");
-    let mut body = create_body(&name);
+    let name = env.cred(&created_name("flag"));
+    let mut body = create_body(env.asked(&name));
     body["approval_required"] = json!(true);
 
     let held = spawn_create(&token, body);
@@ -9027,12 +9268,14 @@ async fn test_create_approval_required_makes_every_use_need_approval() {
     record_secret_for_gate(&value);
     assert_eq!(value.chars().count(), 40);
 
-    let item = env.read_item(&name, &value);
+    let item = env.stored(&name, &value).await;
     assert_eq!(item["approvalField"], "required");
-    assert_eq!(
-        item["fieldNames"],
-        json!(["ferrowarden_created_by", "ferrowarden_approval"])
-    );
+    if !env.is_kv() {
+        assert_eq!(
+            item["fieldNames"],
+            json!(["ferrowarden_created_by", "ferrowarden_approval"])
+        );
+    }
     assert_eq!(item["passwordMatches"], true);
     env.revoke_key(&key_id).await;
 }
@@ -9042,14 +9285,9 @@ async fn test_create_approval_required_makes_every_use_need_approval() {
 #[tokio::test]
 async fn test_create_the_agent_cannot_decide_and_a_duration_is_refused() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.creator_key("create-decide", json!(["agent_*"])).await;
-    let name = created_name("decide");
-    let held = spawn_create(&token, create_body(&name));
+    let name = env.cred(&created_name("decide"));
+    let held = spawn_create(&token, create_body(env.asked(&name)));
     let open = env.wait_for_pending(&key_name, 1).await.remove(0);
     let id = open["id"].as_str().unwrap().to_string();
 
@@ -9086,11 +9324,6 @@ async fn test_create_the_agent_cannot_decide_and_a_duration_is_refused() {
 #[tokio::test]
 async fn test_create_status_and_ui_approval() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "creating credentials is Vaultwarden's managed collection (KV create is part 3 of #75)",
-    ) {
-        return;
-    }
     let spec = Spec::load();
     let r = env.admin_call("GET", "/v1/admin/status", None).await;
     let (s, status) = spec.check("/v1/admin/status", "GET", r).await;
@@ -9098,30 +9331,37 @@ async fn test_create_status_and_ui_approval() {
     let managed = &status["managed_collection"];
     assert_eq!(managed["configured"], true, "{status}");
     assert_eq!(managed["usable"], true, "{status}");
-    assert_eq!(managed["name"], MANAGED_COLLECTION_NAME);
-    assert!(managed["id"].as_str().is_some_and(|id| id.len() == 36));
+    assert_eq!(managed["name"], env.managed_name());
+    if env.is_kv() {
+        // The managed prefix is this backend's one collection, and it says
+        // how many credentials are under it.
+        assert_eq!(managed["id"], KV_MANAGED_PREFIX);
+        assert!(managed["items"].is_u64(), "{status}");
+    } else {
+        assert!(managed["id"].as_str().is_some_and(|id| id.len() == 36));
+    }
 
     let mut b = env.ui_browser();
-    assert_eq!(b.sign_in(&master_password()).await.status, 303);
+    env.ui_sign_in_admin(&mut b).await;
     let page = b.get("/ui/").await;
     assert_eq!(page.status, 200);
     assert!(page.body.contains("Managed collection"));
-    assert!(page.body.contains(MANAGED_COLLECTION_NAME));
+    assert!(page.body.contains(env.managed_name()));
     assert!(page.body.contains("Usable"));
 
     let (key_name, key_id, token) = env.creator_key("create-ui", json!(["agent_*"])).await;
-    let name = created_name("ui");
-    let held = spawn_create(&token, create_body(&name));
+    let name = env.cred(&created_name("ui"));
+    let held = spawn_create(&token, create_body(env.asked(&name)));
     let open = env.wait_for_pending(&key_name, 1).await.remove(0);
     let id = open["id"].as_str().unwrap().to_string();
     let page = b.get(&format!("/ui/approvals/{id}")).await;
     assert_eq!(page.status, 200);
     for needle in [
         "Create this credential?",
-        name.as_str(),
+        env.asked(&name),
         "svc-admin",
         "40 characters",
-        MANAGED_COLLECTION_NAME,
+        env.managed_name(),
         "never sees the password",
     ] {
         assert!(page.body.contains(needle), "{needle}");
@@ -9147,7 +9387,7 @@ async fn test_create_status_and_ui_approval() {
     assert_eq!(granted[0]["ferrowarden"]["details"]["kind"], "create");
     assert_eq!(
         granted[0]["ferrowarden"]["details"]["approver"],
-        ui_email().as_str()
+        env.ui_approver().as_str()
     );
     env.revoke_key(&key_id).await;
 }
@@ -9203,7 +9443,7 @@ impl TestEnv {
                 "/v1/admin/keys",
                 Some(json!({
                     "name": name, "credentials": ["*"], "methods": ["*"],
-                    "create": ["agent_*"], "rotate": rotate
+                    "create": ["agent_*"], "rotate": self.rotate_patterns(rotate)
                 })),
             )
             .await;
@@ -9273,7 +9513,7 @@ impl TestEnv {
                 json!({ "request": {
                     "method": "POST",
                     "url": format!("{}{ROTATING_LOGIN}", self.mock_url_via_ferrowarden()),
-                    "body": { "password": format!("{{{{vault:{name}:next}}}}") },
+                    "body": { "password": ph(name, ":next") },
                 }}),
             )
             .await;
@@ -9301,7 +9541,7 @@ impl TestEnv {
             .rotating(
                 token,
                 ROTATING_LOGIN,
-                json!({ "password": format!("{{{{vault:{name}:next}}}}") }),
+                json!({ "password": ph(name, ":next") }),
             )
             .await;
         assert_eq!(status, 401, "the service does not have it");
@@ -9376,16 +9616,10 @@ impl TestEnv {
     /// the mock's rotating service with `{{vault:name}}`. Returns the password
     /// the service now has (and that the item holds).
     async fn rotatable(&self, key_name: &str, token: &str, name: &str) -> String {
-        let held = spawn_create(token, create_body(name));
-        let open = self.wait_for_pending(key_name, 1).await.remove(0);
-        self.approve_create_api(open["id"].as_str().unwrap()).await;
-        assert_eq!(held.await.unwrap().0, 201);
+        self.create_approved(key_name, token, self.asked(name))
+            .await;
         let (status, _) = self
-            .rotating(
-                token,
-                ROTATING_SETUP,
-                json!({ "password": format!("{{{{vault:{name}}}}}") }),
-            )
+            .rotating(token, ROTATING_SETUP, json!({ "password": ph(name, "") }))
             .await;
         assert_eq!(status, 200, "the service accepted the first password");
         self.latest_rotating_password().await
@@ -9414,8 +9648,27 @@ async fn rotation_started(env: &TestEnv, key_name: &str, token: &str, name: &str
     assert_eq!(open["kind"], "rotate");
     env.approve_rotation(open["id"].as_str().unwrap(), "rotate")
         .await;
-    let (status, started) = held.await.unwrap();
-    assert_eq!(status, 202, "the start was accepted");
+    let (mut status, mut started) = held.await.unwrap();
+    // The instance holds a request for 3 seconds. An approval that lands just
+    // after the hold ended (the admin limiter can slow the polling down) is
+    // answered `approval_pending`, and the agent's next step is the one the
+    // API documents: the identical request again, which uses the approval.
+    if status == 403 && started["code"] == "approval_pending" {
+        let resp = env.post_rotation(token, name, "", None).await;
+        (status, started) = Spec::load().check(&rotate_template(""), "POST", resp).await;
+    }
+    if status != 202 {
+        // The reason, from the events (the admin API), not from the answer.
+        let reasons: Vec<String> = env
+            .events(200)
+            .await
+            .into_iter()
+            .filter(|e| e["event"]["action"] == "credential_rotate_start")
+            .map(|e| format!("{}", e["event"]["reason"]))
+            .take(3)
+            .collect();
+        panic!("the start was not accepted: HTTP {status}, latest start reasons {reasons:?}");
+    }
     started
 }
 
@@ -9434,15 +9687,10 @@ fn rotation_id_of(started: &Value) -> String {
 #[tokio::test]
 async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
-    ) {
-        return;
-    }
     let m = metrics_env();
     env.reset_mock().await;
     let (key_name, key_id, token) = env.rotator_key("rotate-main", json!(["agent_*"])).await;
-    let name = created_name("rot");
+    let name = env.cred(&created_name("rot"));
     let before = m.scrape(&env).await;
     let old = env.rotatable(&key_name, &token, &name).await;
     assert_eq!(old.len(), 40);
@@ -9457,13 +9705,13 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
     let approval_id = pending["id"].as_str().unwrap().to_string();
     assert_eq!(pending["kind"], "rotate");
     assert_eq!(pending["rotate"]["name"], name.as_str());
-    assert_eq!(pending["rotate"]["collection"], MANAGED_COLLECTION_NAME);
+    assert_eq!(pending["rotate"]["collection"], env.managed_name());
     assert_eq!(
         pending["rotate"]["generate"],
         json!({"charset": "hex", "length": 48})
     );
     assert!(pending.get("origin").is_none() && pending.get("create").is_none());
-    let item = env.read_item_with(&name, &format!("{old}\n\n"), None);
+    let item = env.stored(&name, &format!("{old}\n\n")).await;
     assert_eq!(
         item["hasNextField"], false,
         "nothing is written before approval"
@@ -9479,8 +9727,8 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
         started,
         json!({
             "name": name,
-            "current": format!("{{{{vault:{name}}}}}"),
-            "next": format!("{{{{vault:{name}:next}}}}"),
+            "current": ph(&name, ""),
+            "next": ph(&name, ":next"),
             "rotation_id": rotation_id,
         })
     );
@@ -9497,7 +9745,7 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
         .expect("the credential is listed");
     assert_eq!(entry["rotation_pending"], true);
     assert_eq!(entry["rotation_id"], rotation_id.as_str());
-    assert_eq!(entry["next"], format!("{{{{vault:{name}:next}}}}"));
+    assert_eq!(entry["next"], ph(&name, ":next"));
     assert!(entry["fields"].as_object().is_none_or(|f| f.is_empty()));
 
     // A second start is refused before anyone is asked.
@@ -9510,11 +9758,7 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
 
     // Until it is committed the current password is still the password: the
     // service accepts it, and the vault still holds it.
-    assert_eq!(
-        env.rotating_login(&token, &format!("{{{{vault:{name}}}}}"))
-            .await,
-        200
-    );
+    assert_eq!(env.rotating_login(&token, &ph(&name, "")).await, 200);
 
     // Change the password at the service: sign in with the current one and
     // send the new one.
@@ -9523,8 +9767,8 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
             &token,
             ROTATING_CHANGE_PATH,
             json!({
-                "old": format!("{{{{vault:{name}}}}}"),
-                "new": format!("{{{{vault:{name}:next}}}}"),
+                "old": ph(&name, ""),
+                "new": ph(&name, ":next"),
             }),
         )
         .await;
@@ -9536,23 +9780,23 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
 
     // The vault has not committed yet: it holds the old password, the pending
     // one is on the item, and the service already wants the new one.
-    let item = env.read_item_with(&name, &format!("{old}\n\n{new}"), None);
+    let item = env.stored(&name, &format!("{old}\n\n{new}")).await;
     assert_eq!(item["passwordMatches"], true, "still the old password");
     assert_eq!(item["hasNextField"], true);
     assert_eq!(
         item["nextMatches"], true,
         "the pending value is the new password"
     );
-    assert_eq!(item["passwordHistoryCount"], 0);
+    if !env.is_kv() {
+        assert_eq!(item["passwordHistoryCount"], 0);
+    }
     assert_eq!(
-        env.rotating_login(&token, &format!("{{{{vault:{name}}}}}"))
-            .await,
+        env.rotating_login(&token, &ph(&name, "")).await,
         401,
         "the service no longer takes the old password"
     );
     assert_eq!(
-        env.rotating_login(&token, &format!("{{{{vault:{name}:next}}}}"))
-            .await,
+        env.rotating_login(&token, &ph(&name, ":next")).await,
         200,
         "...and takes the pending one"
     );
@@ -9560,11 +9804,7 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
     // The pending value is scrubbed from a careless target's answer, like the
     // password.
     let (status, echoed) = env
-        .rotating(
-            &token,
-            "/echo/rotation",
-            json!({ "x": format!("{{{{vault:{name}:next}}}}") }),
-        )
+        .rotating(&token, "/echo/rotation", json!({ "x": ph(&name, ":next") }))
         .await;
     assert_eq!(status, 200);
     assert!(
@@ -9581,23 +9821,19 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
         (status, body["code"].as_str()),
         (409, Some("rotation_mismatch"))
     );
-    let item = env.read_item_with(&name, &format!("{old}\n\n{new}"), None);
+    let item = env.stored(&name, &format!("{old}\n\n{new}")).await;
     assert_eq!(item["passwordMatches"], true, "nothing was written");
     let (status, done) = env
         .rotation_finish(&token, &name, "/commit", &rotation_id)
         .await;
     assert_eq!(status, 200, "the finish worked");
-    assert_eq!(
-        done,
-        json!({"name": name, "placeholder": format!("{{{{vault:{name}}}}}")})
-    );
+    assert_eq!(done, json!({"name": name, "placeholder": ph(&name, "")}));
     assert!(
         env.pending_of(&key_name).await.is_empty(),
         "no second approval"
     );
     assert_eq!(
-        env.rotating_login(&token, &format!("{{{{vault:{name}}}}}"))
-            .await,
+        env.rotating_login(&token, &ph(&name, "")).await,
         200,
         "the placeholder is now the new password"
     );
@@ -9612,34 +9848,57 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
     // anything is sent to the target.
     env.assert_next_placeholder_refused(&token, &name).await;
 
-    // The independent reader: the new password is stored, the old one is the
-    // newest entry of the history, the pending field is gone, the password
-    // date is set, and nothing else about the item changed.
-    let item = env.read_item_with(&name, &format!("{new}\n{old}\n"), None);
+    // What is stored. On Vaultwarden the independent reader: the new password
+    // is stored, the old one is the newest entry of the history, the pending
+    // field is gone, the password date is set, and nothing else about the item
+    // changed. On KV the server's own answer: the new password is the current
+    // version, the old one is in the version the create wrote (KV's
+    // history), both reserved keys are gone, and nothing else changed.
+    let item = env.stored(&name, &format!("{new}\n{old}\n")).await;
     assert_eq!(item["found"], true, "the item was found");
     assert_eq!(
         item["passwordMatches"], true,
         "the stored password is the new one"
     );
     assert_eq!(item["passwordLength"], 48);
-    assert_eq!(item["passwordHistoryCount"], 1);
-    assert_eq!(
-        item["historyFirstMatches"], true,
-        "the old password is in the history"
-    );
     assert_eq!(item["hasNextField"], false);
-    assert!(
-        item["passwordRevisionDate"].is_string(),
-        "the password date is set"
-    );
     assert_eq!(item["username"], "svc-admin");
     assert_eq!(item["uris"], json!(["http://mock-api:7777"]));
-    assert_eq!(item["checksumsValid"], true);
-    assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
     assert_eq!(item["createdBy"], key_name.as_str());
     assert_eq!(item["notes"], Value::Null);
-    assert_eq!(item["hasItemKey"], true);
-    assert_eq!(item["collections"], json!([MANAGED_COLLECTION_NAME]));
+    if env.is_kv() {
+        let server = KvServer::load();
+        let secret = server.read_secret(&name).await.unwrap();
+        assert_eq!(item["hasRotationField"], false);
+        assert_eq!(
+            secret.data.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["password", "username"],
+            "nothing of the rotation is left"
+        );
+        assert_eq!(secret.version, 3, "created, started, committed");
+        assert_eq!(
+            server.read_version(&name, 1).await.unwrap()["password"],
+            old.as_str(),
+            "the old password is in the history"
+        );
+        let started_at = server.read_version(&name, 2).await.unwrap();
+        assert_eq!(started_at["password"], old.as_str(), "the start kept it");
+        assert_eq!(started_at["ferrowarden_next"], new.as_str());
+    } else {
+        assert_eq!(item["passwordHistoryCount"], 1);
+        assert_eq!(
+            item["historyFirstMatches"], true,
+            "the old password is in the history"
+        );
+        assert!(
+            item["passwordRevisionDate"].is_string(),
+            "the password date is set"
+        );
+        assert_eq!(item["checksumsValid"], true);
+        assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
+        assert_eq!(item["hasItemKey"], true);
+        assert_eq!(item["collections"], json!([MANAGED_COLLECTION_NAME]));
+    }
 
     // The value is in nothing the agent, the operator or a scraper can read.
     for secret in [&old, &new] {
@@ -9727,13 +9986,8 @@ async fn test_rotate_the_whole_loop_and_the_value_is_nowhere() {
 #[tokio::test]
 async fn test_rotate_abort_leaves_the_password_and_removes_the_field() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.rotator_key("rotate-abort", json!(["agent_*"])).await;
-    let name = created_name("abort");
+    let name = env.cred(&created_name("abort"));
     let old = env.rotatable(&key_name, &token, &name).await;
 
     // Nothing to abort yet.
@@ -9745,7 +9999,7 @@ async fn test_rotate_abort_leaves_the_password_and_removes_the_field() {
 
     let started = rotation_started(&env, &key_name, &token, &name).await;
     let rotation_id = rotation_id_of(&started);
-    let item = env.read_item_with(&name, &format!("{old}\n\n"), None);
+    let item = env.stored(&name, &format!("{old}\n\n")).await;
     assert_eq!(item["hasNextField"], true);
     // What the discarded value was, to compare with what the vault keeps.
     let discarded = env.pending_value_via_the_mock(&token, &name).await;
@@ -9755,25 +10009,36 @@ async fn test_rotate_abort_leaves_the_password_and_removes_the_field() {
     assert_eq!(status, 200, "the finish worked");
     assert_eq!(done["name"], name.as_str());
 
-    let item = env.read_item_with(&name, &format!("{old}\n\n"), None);
+    let item = env.stored(&name, &format!("{old}\n\n")).await;
     assert_eq!(
         item["passwordMatches"], true,
         "the password is the one it was"
     );
     assert_eq!(item["hasNextField"], false);
-    // The discarded value is not lost: it is the newest entry of the item's
-    // password history, so a person can recover it if the service had
-    // switched to it.
-    assert_eq!(item["passwordHistoryCount"], 1);
-    let item = env.read_item_with(&name, &format!("{old}\n{discarded}\n"), None);
+    // The discarded value is not lost, so that a person can recover it if the
+    // service had switched to it: on Vaultwarden it is the newest entry of
+    // the item's password history, on KV it is in the version the start
+    // wrote.
+    if env.is_kv() {
+        let server = KvServer::load();
+        assert_eq!(item["hasRotationField"], false);
+        assert_eq!(server.read_secret(&name).await.unwrap().version, 3);
+        assert_eq!(
+            server.read_version(&name, 2).await.unwrap()["ferrowarden_next"],
+            discarded.as_str(),
+            "the pending value is kept in the version history"
+        );
+    } else {
+        assert_eq!(item["passwordHistoryCount"], 1);
+        let item = env.read_item_with(&name, &format!("{old}\n{discarded}\n"), None);
+        assert_eq!(
+            item["historyFirstMatches"], true,
+            "the pending value is kept"
+        );
+        assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
+    }
     assert_eq!(
-        item["historyFirstMatches"], true,
-        "the pending value is kept"
-    );
-    assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
-    assert_eq!(
-        env.rotating_login(&token, &format!("{{{{vault:{name}}}}}"))
-            .await,
+        env.rotating_login(&token, &ph(&name, "")).await,
         200,
         "the old password still works"
     );
@@ -9802,13 +10067,8 @@ async fn test_rotate_abort_leaves_the_password_and_removes_the_field() {
 #[tokio::test]
 async fn test_rotate_denied_writes_nothing() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.rotator_key("rotate-deny", json!(["agent_*"])).await;
-    let name = created_name("deny");
+    let name = env.cred(&created_name("deny"));
     let old = env.rotatable(&key_name, &token, &name).await;
 
     let held = spawn_rotate(&token, &name, None);
@@ -9824,7 +10084,7 @@ async fn test_rotate_denied_writes_nothing() {
         (403, Some("approval_denied"))
     );
 
-    let item = env.read_item_with(&name, &format!("{old}\n\n"), None);
+    let item = env.stored(&name, &format!("{old}\n\n")).await;
     assert_eq!(item["hasNextField"], false, "nothing was written");
     assert_eq!(item["passwordMatches"], true);
     let (status, body) = env.rotation_call(&token, &name, "").await;
@@ -9842,11 +10102,6 @@ async fn test_rotate_denied_writes_nothing() {
 #[tokio::test]
 async fn test_rotate_refusals_come_before_any_prompt() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env
         .rotator_key(
             "rotate-refuse",
@@ -9868,7 +10123,7 @@ async fn test_rotate_refusals_come_before_any_prompt() {
     // rotate, and a name that does not exist: the same answer.
     let (s1, seeded) = env.rotation_call(&token, "test_login_full", "").await;
     let (s2, nothing) = env
-        .rotation_call(&token, &created_name("does_not_exist"), "")
+        .rotation_call(&token, &env.cred(&created_name("does_not_exist")), "")
         .await;
     assert_eq!(
         (s1, seeded["code"].as_str()),
@@ -9890,7 +10145,7 @@ async fn test_rotate_refusals_come_before_any_prompt() {
     let resp = env
         .post_rotation(
             &token,
-            &created_name("x"),
+            &env.cred(&created_name("x")),
             "",
             Some(&json!({"generate": {"length": 3}})),
         )
@@ -9920,13 +10175,8 @@ async fn test_rotate_refusals_come_before_any_prompt() {
 #[tokio::test]
 async fn test_rotate_a_persons_notes_edit_is_kept_and_the_commit_goes_through() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.rotator_key("rotate-notes", json!(["agent_*"])).await;
-    let name = created_name("notes");
+    let name = env.cred(&created_name("notes"));
     let old = env.rotatable(&key_name, &token, &name).await;
     let started = rotation_started(&env, &key_name, &token, &name).await;
     let rotation_id = rotation_id_of(&started);
@@ -9935,8 +10185,8 @@ async fn test_rotate_a_persons_notes_edit_is_kept_and_the_commit_goes_through() 
             &token,
             ROTATING_CHANGE_PATH,
             json!({
-                "old": format!("{{{{vault:{name}}}}}"),
-                "new": format!("{{{{vault:{name}:next}}}}"),
+                "old": ph(&name, ""),
+                "new": ph(&name, ":next"),
             }),
         )
         .await;
@@ -9945,25 +10195,9 @@ async fn test_rotate_a_persons_notes_edit_is_kept_and_the_commit_goes_through() 
 
     // A person changes the item's notes in the vault.
     let human = "a person was here, not Ferrowarden";
-    let edited = env.read_item_with(
-        &name,
-        &format!(
-            "{old}
-
-{new}"
-        ),
-        Some(human),
-    );
-    assert_eq!(edited["edited"], true, "the edit was saved");
-    let item = env.read_item_with(
-        &name,
-        &format!(
-            "{old}
-
-{new}"
-        ),
-        None,
-    );
+    env.person_sets_notes(&name, &format!("{old}\n\n{new}"), human)
+        .await;
+    let item = env.stored(&name, &format!("{old}\n\n{new}")).await;
     assert_eq!(item["hasNextField"], true);
     assert_eq!(item["hasRotationField"], true);
 
@@ -9971,26 +10205,19 @@ async fn test_rotate_a_persons_notes_edit_is_kept_and_the_commit_goes_through() 
         .rotation_finish(&token, &name, "/commit", &rotation_id)
         .await;
     assert_eq!(status, 200, "the finish worked");
-    let item = env.read_item_with(
-        &name,
-        &format!(
-            "{new}
-{old}
-"
-        ),
-        None,
-    );
+    let item = env.stored(&name, &format!("{new}\n{old}\n")).await;
     assert_eq!(item["notes"], human, "the edit survives the commit");
     assert_eq!(item["passwordMatches"], true);
-    assert_eq!(item["historyFirstMatches"], true);
     assert_eq!(item["hasNextField"], false);
     assert_eq!(item["hasRotationField"], false);
-    assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
-    assert_eq!(
-        env.rotating_login(&token, &format!("{{{{vault:{name}}}}}"))
-            .await,
-        200
-    );
+    if env.is_kv() {
+        // Created, started, the person's edit, committed.
+        assert_eq!(item["version"], 4);
+    } else {
+        assert_eq!(item["historyFirstMatches"], true);
+        assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
+    }
+    assert_eq!(env.rotating_login(&token, &ph(&name, "")).await, 200);
     env.revoke_key(&key_id).await;
 }
 
@@ -10003,13 +10230,8 @@ async fn test_rotate_a_persons_password_change_is_never_replaced_by_a_commit() {
     let Some(mut env) = TestEnv::load() else {
         return;
     };
-    if !env.require_native(
-        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.rotator_key("rotate-pw", json!(["agent_*"])).await;
-    let name = created_name("pwedit");
+    let name = env.cred(&created_name("pwedit"));
     let old = env.rotatable(&key_name, &token, &name).await;
     let started = rotation_started(&env, &key_name, &token, &name).await;
     let rotation_id = rotation_id_of(&started);
@@ -10018,17 +10240,8 @@ async fn test_rotate_a_persons_password_change_is_never_replaced_by_a_commit() {
     // A person changes the password in the vault (a value made now).
     let person = format!("person-{}-{}", unique_suffix(), unique_suffix());
     record_secret_for_gate(&person);
-    let edited = env.read_item_editing(
-        &name,
-        &format!(
-            "{old}
-
-{discarded}"
-        ),
-        None,
-        Some(&person),
-    );
-    assert_eq!(edited["edited"], true, "the edit was saved");
+    env.person_sets_password(&name, &format!("{old}\n\n{discarded}"), &person)
+        .await;
 
     let refused = |status: u16, body: &Value| {
         assert_eq!(
@@ -10045,17 +10258,11 @@ async fn test_rotate_a_persons_password_change_is_never_replaced_by_a_commit() {
         .rotation_finish(&token, &name, "/commit", &rotation_id)
         .await;
     refused(status, &body);
-    let item = env.read_item_with(
-        &name,
-        &format!(
-            "{person}
-
-{discarded}"
-        ),
-        None,
-    );
+    let item = env.stored(&name, &format!("{person}\n\n{discarded}")).await;
     assert_eq!(item["passwordMatches"], true, "the person's password stays");
-    assert_eq!(item["passwordHistoryCount"], 0, "history untouched");
+    if !env.is_kv() {
+        assert_eq!(item["passwordHistoryCount"], 0, "history untouched");
+    }
     assert_eq!(item["hasNextField"], true);
     assert_eq!(item["hasRotationField"], true);
 
@@ -10065,17 +10272,11 @@ async fn test_rotate_a_persons_password_change_is_never_replaced_by_a_commit() {
         .rotation_finish(&token, &name, "/commit", &rotation_id)
         .await;
     refused(status, &body);
-    let item = env.read_item_with(
-        &name,
-        &format!(
-            "{person}
-
-{discarded}"
-        ),
-        None,
-    );
+    let item = env.stored(&name, &format!("{person}\n\n{discarded}")).await;
     assert_eq!(item["passwordMatches"], true);
-    assert_eq!(item["passwordHistoryCount"], 0);
+    if !env.is_kv() {
+        assert_eq!(item["passwordHistoryCount"], 0);
+    }
 
     // An abort works: both fields go, and the pending value is the newest
     // history entry.
@@ -10083,24 +10284,25 @@ async fn test_rotate_a_persons_password_change_is_never_replaced_by_a_commit() {
         .rotation_finish(&token, &name, "/abort", &rotation_id)
         .await;
     assert_eq!(status, 200, "the finish worked");
-    let item = env.read_item_with(
-        &name,
-        &format!(
-            "{person}
-{discarded}
-"
-        ),
-        None,
-    );
+    let item = env.stored(&name, &format!("{person}\n{discarded}\n")).await;
     assert_eq!(item["passwordMatches"], true);
     assert_eq!(item["hasNextField"], false);
     assert_eq!(item["hasRotationField"], false);
-    assert_eq!(item["passwordHistoryCount"], 1);
-    assert_eq!(
-        item["historyFirstMatches"], true,
-        "the pending value is kept"
-    );
-    assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
+    if env.is_kv() {
+        // The pending value stays readable in the version the start wrote.
+        assert_eq!(
+            KvServer::load().read_version(&name, 2).await.unwrap()["ferrowarden_next"],
+            discarded.as_str(),
+            "the pending value is kept in the version history"
+        );
+    } else {
+        assert_eq!(item["passwordHistoryCount"], 1);
+        assert_eq!(
+            item["historyFirstMatches"], true,
+            "the pending value is kept"
+        );
+        assert_eq!(item["fieldNames"], json!(["ferrowarden_created_by"]));
+    }
     env.revoke_key(&key_id).await;
 }
 
@@ -10113,13 +10315,8 @@ async fn test_rotate_a_persons_replacement_of_the_pending_value_is_never_committ
     let Some(env) = TestEnv::load() else {
         return;
     };
-    if !env.require_native(
-        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.rotator_key("rotate-pend", json!(["agent_*"])).await;
-    let name = created_name("pendedit");
+    let name = env.cred(&created_name("pendedit"));
     let old = env.rotatable(&key_name, &token, &name).await;
     let started = rotation_started(&env, &key_name, &token, &name).await;
     let rotation_id = rotation_id_of(&started);
@@ -10128,16 +10325,8 @@ async fn test_rotate_a_persons_replacement_of_the_pending_value_is_never_committ
     // A person replaces the pending value in the vault (a value made now).
     let person = format!("person-{}-{}", unique_suffix(), unique_suffix());
     record_secret_for_gate(&person);
-    let edited = env.read_item_replacing_pending(
-        &name,
-        &format!(
-            "{old}
-
-{discarded}"
-        ),
-        &person,
-    );
-    assert_eq!(edited["edited"], true, "the edit was saved");
+    env.person_replaces_pending(&name, &format!("{old}\n\n{discarded}"), &person)
+        .await;
 
     let (status, body) = env
         .rotation_finish(&token, &name, "/commit", &rotation_id)
@@ -10147,18 +10336,12 @@ async fn test_rotate_a_persons_replacement_of_the_pending_value_is_never_committ
         (409, Some("rotation_mismatch")),
         "the commit is refused"
     );
-    let item = env.read_item_with(
-        &name,
-        &format!(
-            "{old}
-
-{person}"
-        ),
-        None,
-    );
+    let item = env.stored(&name, &format!("{old}\n\n{person}")).await;
     assert_eq!(item["passwordMatches"], true, "the password stays");
     assert_eq!(item["nextMatches"], true, "the person's value stays");
-    assert_eq!(item["passwordHistoryCount"], 0, "history untouched");
+    if !env.is_kv() {
+        assert_eq!(item["passwordHistoryCount"], 0, "history untouched");
+    }
     assert_eq!(item["hasRotationField"], true);
 
     // The abort the id names works: both fields go, the person's value is
@@ -10168,28 +10351,39 @@ async fn test_rotate_a_persons_replacement_of_the_pending_value_is_never_committ
         .rotation_finish(&token, &name, "/abort", &rotation_id)
         .await;
     assert_eq!(status, 200, "the abort works");
-    let item = env.read_item_with(
-        &name,
-        &format!(
-            "{old}
-{person}
-
-{discarded}"
-        ),
-        None,
-    );
-    assert_eq!(item["passwordMatches"], true);
-    assert_eq!(item["hasNextField"], false);
-    assert_eq!(item["hasRotationField"], false);
-    assert_eq!(item["passwordHistoryCount"], 2);
-    assert_eq!(
-        item["historyFirstMatches"], true,
-        "the replaced value is kept"
-    );
-    assert_eq!(
-        item["historySecondMatches"], true,
-        "the recorded pending value is kept"
-    );
+    if env.is_kv() {
+        let item = env.stored(&name, &format!("{old}\n\n")).await;
+        assert_eq!(item["passwordMatches"], true);
+        assert_eq!(item["hasNextField"], false);
+        assert_eq!(item["hasRotationField"], false);
+        // Both pending values stay readable: the one the person put there
+        // (the version they wrote) and the one the start recorded.
+        let server = KvServer::load();
+        assert_eq!(
+            server.read_version(&name, 3).await.unwrap()["ferrowarden_next"],
+            person.as_str(),
+            "the replaced value is kept"
+        );
+        assert_eq!(
+            server.read_version(&name, 2).await.unwrap()["ferrowarden_next"],
+            discarded.as_str(),
+            "the recorded pending value is kept"
+        );
+    } else {
+        let item = env.read_item_with(&name, &format!("{old}\n{person}\n\n{discarded}"), None);
+        assert_eq!(item["passwordMatches"], true);
+        assert_eq!(item["hasNextField"], false);
+        assert_eq!(item["hasRotationField"], false);
+        assert_eq!(item["passwordHistoryCount"], 2);
+        assert_eq!(
+            item["historyFirstMatches"], true,
+            "the replaced value is kept"
+        );
+        assert_eq!(
+            item["historySecondMatches"], true,
+            "the recorded pending value is kept"
+        );
+    }
     env.revoke_key(&key_id).await;
 }
 
@@ -10199,13 +10393,8 @@ async fn test_rotate_a_persons_replacement_of_the_pending_value_is_never_committ
 #[tokio::test]
 async fn test_rotate_a_finish_names_the_rotation_it_means() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.rotator_key("rotate-names", json!(["agent_*"])).await;
-    let name = created_name("names");
+    let name = env.cred(&created_name("names"));
     let old = env.rotatable(&key_name, &token, &name).await;
 
     // Rotation A: started and committed.
@@ -10234,7 +10423,7 @@ async fn test_rotate_a_finish_names_the_rotation_it_means() {
         .unwrap();
     assert_eq!(entry["rotation_pending"], true, "B is still pending");
     assert_eq!(entry["rotation_id"], second.as_str());
-    let item = env.read_item_with(&name, "x\n\n", None);
+    let item = env.stored(&name, "x\n\n").await;
     assert_eq!(item["hasNextField"], true);
     let _ = old;
 
@@ -10251,13 +10440,8 @@ async fn test_rotate_a_finish_names_the_rotation_it_means() {
 #[tokio::test]
 async fn test_rotate_an_operator_can_abort_and_an_agent_key_cannot_use_the_admin_route() {
     let Some(env) = TestEnv::load() else { return };
-    if !env.require_native(
-        "rotating credentials is Vaultwarden's managed collection (KV rotate is part 3 of #75)",
-    ) {
-        return;
-    }
     let (key_name, key_id, token) = env.rotator_key("rotate-admin", json!(["agent_*"])).await;
-    let name = created_name("admin");
+    let name = env.cred(&created_name("admin"));
     let old = env.rotatable(&key_name, &token, &name).await;
     let started = rotation_started(&env, &key_name, &token, &name).await;
     let rotation_id = rotation_id_of(&started);
@@ -10273,7 +10457,7 @@ async fn test_rotate_an_operator_can_abort_and_an_agent_key_cannot_use_the_admin
         .await
         .unwrap();
     assert_eq!(resp.status(), 401, "an agent key is not an admin key");
-    let item = env.read_item_with(&name, &format!("{old}\n\n"), None);
+    let item = env.stored(&name, &format!("{old}\n\n")).await;
     assert_eq!(item["hasNextField"], true, "untouched");
 
     // A stale form (another rotation's id) is refused and writes nothing.
@@ -10287,7 +10471,7 @@ async fn test_rotate_an_operator_can_abort_and_an_agent_key_cannot_use_the_admin
         (status, body["code"].as_str()),
         (409, Some("rotation_mismatch"))
     );
-    let item = env.read_item_with(&name, &format!("{old}\n\n"), None);
+    let item = env.stored(&name, &format!("{old}\n\n")).await;
     assert_eq!(item["hasNextField"], true, "untouched");
 
     let resp = env
@@ -10299,13 +10483,21 @@ async fn test_rotate_an_operator_can_abort_and_an_agent_key_cannot_use_the_admin
         .await;
     assert_eq!(status, 200, "admin abort");
     assert_eq!(body, json!({"status": "aborted", "name": name}));
-    let item = env.read_item_with(&name, &format!("{old}\n\n"), None);
+    let item = env.stored(&name, &format!("{old}\n\n")).await;
     assert_eq!(item["hasNextField"], false);
     assert_eq!(item["passwordMatches"], true);
-    assert_eq!(
-        item["passwordHistoryCount"], 1,
-        "the discarded value is kept"
-    );
+    if env.is_kv() {
+        let kept = KvServer::load().read_version(&name, 2).await.unwrap();
+        assert!(
+            kept["ferrowarden_next"].is_string(),
+            "the discarded value is kept in the version history"
+        );
+    } else {
+        assert_eq!(
+            item["passwordHistoryCount"], 1,
+            "the discarded value is kept"
+        );
+    }
     // The audit event of this very request.
     let ev = env
         .event_for(&abort_request, "credential_rotate_abort")
@@ -11472,6 +11664,13 @@ async fn test_hidden_password_item_is_not_counted_as_excluded_with_the_opt_in() 
 // back what they changed. Secret values they write are random and go to the
 // secret gate. They skip on the native stack.
 
+/// A secret as the root reads it (`KvServer::read_secret`).
+struct KvSecret {
+    data: Value,
+    custom: Value,
+    version: u64,
+}
+
 /// The KV server, as the root: for what an operator does in the store.
 #[derive(Clone)]
 struct KvServer {
@@ -11603,6 +11802,77 @@ impl KvServer {
         );
     }
 
+    /// A secret as it is now, as the root reads it: its data, its
+    /// `custom_metadata` (an object, empty when it has none) and its current
+    /// version. `None` when it does not exist or its current version is
+    /// deleted.
+    async fn read_secret(&self, name: &str) -> Option<KvSecret> {
+        let (status, data) = self
+            .call("GET", &format!("secret/data/agents/{name}"), None)
+            .await;
+        // Only the documented "not there" (a missing secret, or a deleted
+        // current version: both 404) is `None`; anything else is a failure of
+        // the test (the body is not printed).
+        match status {
+            200 => {}
+            404 => return None,
+            other => panic!("reading {name} from the KV server: HTTP {other}"),
+        }
+        let inner = &data["data"];
+        Some(KvSecret {
+            data: inner["data"].clone(),
+            custom: if inner["metadata"]["custom_metadata"].is_object() {
+                inner["metadata"]["custom_metadata"].clone()
+            } else {
+                json!({})
+            },
+            version: inner["metadata"]["version"].as_u64().unwrap_or(0),
+        })
+    }
+
+    /// The data of one version of a secret; `None` when that version is
+    /// deleted, destroyed or was never written.
+    async fn read_version(&self, name: &str, version: u64) -> Option<Value> {
+        let (status, data) = self
+            .call(
+                "GET",
+                &format!("secret/data/agents/{name}?version={version}"),
+                None,
+            )
+            .await;
+        (status == 200).then(|| data["data"]["data"].clone())
+    }
+
+    /// Everything a secret's metadata says: its versions and its custom
+    /// metadata.
+    async fn metadata(&self, name: &str) -> Value {
+        let (status, meta) = self
+            .call("GET", &format!("secret/metadata/agents/{name}"), None)
+            .await;
+        assert_eq!(status, 200, "metadata of {name}");
+        meta["data"].clone()
+    }
+
+    /// Someone else writes a new version of the secret: the current data,
+    /// changed by `edit`, written with no check-and-set (as a person with the
+    /// UI or the CLI would). Returns the version written.
+    async fn edit_secret(&self, name: &str, edit: impl FnOnce(&mut Value)) -> u64 {
+        let mut secret = self
+            .read_secret(name)
+            .await
+            .unwrap_or_else(|| panic!("{name} is not readable"));
+        edit(&mut secret.data);
+        let (status, answer) = self
+            .call(
+                "POST",
+                &format!("secret/data/agents/{name}"),
+                Some(json!({ "data": secret.data })),
+            )
+            .await;
+        assert_eq!(status, 200, "editing {name}");
+        answer["data"]["version"].as_u64().unwrap_or(0)
+    }
+
     /// The day the current version of a secret was written (what a
     /// `ferrowarden_rotate_days` counts from).
     async fn created_day(&self, name: &str) -> chrono::NaiveDate {
@@ -11674,7 +11944,7 @@ impl KvServer {
                 "POST",
                 "auth/approle/role/ferrowarden",
                 Some(json!({
-                    "token_policies": ["ferrowarden-read"],
+                    "token_policies": ["ferrowarden-managed"],
                     "token_no_default_policy": true,
                     "token_ttl": ttl,
                     "token_max_ttl": max_ttl,
@@ -12369,7 +12639,7 @@ async fn test_kv_an_over_privileged_token_refuses_startup() {
     }
     assert_ne!(code, 0, "the start with the root token must fail");
     assert!(
-        output.contains("can do more than read and list"),
+        output.contains("can do more than"),
         "the refusal says why (exit {code})"
     );
     let root_token = KvServer::load().token;
@@ -12380,6 +12650,242 @@ async fn test_kv_an_over_privileged_token_refuses_startup() {
     // The instance that is running did not notice.
     let env = TestEnv::load().unwrap();
     assert_eq!(env.kv_status().await["vault_backend"], "kv");
+}
+
+// ── Creating and rotating on the KV backend (docs/kv-backend.md) ──────────────
+//
+// What has no counterpart on the native stack: how a secret is written (the
+// data first, with check-and-set, then the binding), what a create does to a
+// path that is taken, and that a rotation leaves a person's other keys and
+// metadata alone. The create and rotate tests above run on both backends.
+
+/// A create of a path that is taken, whether or not the path is offered, is
+/// refused by the store's check-and-set: nothing is written over it, neither
+/// its data nor its custom metadata, and the answer is the `409` a name that
+/// is offered gets. Covered: a secret that has no binding (so it is not
+/// offered, and the name looks free until the write), and a secret that was
+/// deleted (its metadata is still there).
+#[tokio::test]
+async fn test_kv_a_create_of_a_taken_path_is_refused_and_leaves_it_as_it_was() {
+    let Some(env) = load_kv("create on the KV backend writes with check-and-set") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let (key_name, key_id, token) = env.creator_key("create-taken", json!(["agent_*"])).await;
+
+    for (case, delete) in [
+        ("a secret with no binding", false),
+        ("a deleted secret", true),
+    ] {
+        let asked = created_name("taken");
+        let name = env.cred(&asked);
+        let password = random_secret("kept-");
+        record_secret_for_gate(&password);
+        let data = json!({"password": password, "note": "mine"});
+        let custom = json!({"owner": "a person"});
+        kv.write_secret(&name, data.clone(), custom.clone()).await;
+        if delete {
+            kv.soft_delete(&name).await;
+        }
+        let version = kv.metadata(&name).await["current_version"].clone();
+
+        with_cleanup(
+            async {
+                let held = spawn_create(&token, create_body(&asked));
+                let open = env.wait_for_pending(&key_name, 1).await.remove(0);
+                env.approve_create_api(open["id"].as_str().unwrap()).await;
+                let (mut status, mut body) = held.await.unwrap();
+                if body["code"] == "approval_pending" {
+                    // The approval came after the request stopped waiting for
+                    // it: the identical retry is what it is for.
+                    (status, body) = spawn_create(&token, create_body(&asked)).await.unwrap();
+                }
+                assert_eq!(
+                    (status, body["code"].as_str()),
+                    (409, Some("credential_exists")),
+                    "{case}: {body}"
+                );
+                // What the refused create left: nothing changed.
+                let meta = kv.metadata(&name).await;
+                assert_eq!(meta["current_version"], version, "{case}: no new version");
+                assert_eq!(meta["custom_metadata"], custom, "{case}: the metadata");
+                if !delete {
+                    let secret = kv.read_secret(&name).await.expect("still there");
+                    assert_eq!(secret.data, data, "{case}: the data");
+                }
+            },
+            kv.destroy(&name),
+        )
+        .await;
+    }
+    env.revoke_key(&key_id).await;
+}
+
+/// A secret whose data was written and whose binding was not (what a create
+/// leaves between its two writes, or when the second one fails and the clean
+/// up too) is never offered: a sync leaves it out and counts it as
+/// `no_binding`, naming it for the operator. Once the binding lands it is.
+#[tokio::test]
+async fn test_kv_a_half_made_create_is_never_offered() {
+    let Some(env) = load_kv("create on the KV backend writes the binding second") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let name = env.cred(&created_name("half"));
+    let password = random_secret("half-");
+    record_secret_for_gate(&password);
+    // The data, as a create writes it first; no `ferrowarden_uris` yet.
+    let (status, _) = kv
+        .call(
+            "POST",
+            &format!("secret/data/agents/{name}"),
+            Some(json!({"options": {"cas": 0}, "data": {"password": password}})),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    with_cleanup(
+        async {
+            let excluded = eventually("a sync to leave the half-made secret out", 90, || async {
+                env.excluded()
+                    .await
+                    .into_iter()
+                    .find(|e| e["name"] == name.as_str())
+            })
+            .await;
+            assert_eq!(excluded["reason"], "no_binding");
+            assert!(!env.listed_names().await.contains(&name));
+
+            // The binding lands (the second write of a create): now it is.
+            let (status, _) = kv
+                .call(
+                    "POST",
+                    &format!("secret/metadata/agents/{name}"),
+                    Some(json!({"custom_metadata": {
+                        "ferrowarden_uris": "http://mock-api:7777"}})),
+                )
+                .await;
+            assert_eq!(status, 204);
+            env.wait_listed(&name, true).await;
+        },
+        kv.destroy(&name),
+    )
+    .await;
+}
+
+/// The store itself refuses a write that is not based on the current version,
+/// which is what every write of Ferrowarden's relies on: after a create the
+/// version is 1, and another create of the path (`cas = 0`) and a write
+/// based on a version that is no longer current are both refused with `400`
+/// and change nothing.
+#[tokio::test]
+async fn test_kv_the_store_refuses_a_write_that_is_not_based_on_the_current_version() {
+    let Some(env) = load_kv("check-and-set is the KV store's") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let (key_name, key_id, token) = env.creator_key("create-cas", json!(["agent_*"])).await;
+    let name = env.cred(&created_name("cas"));
+    env.create_approved(&key_name, &token, env.asked(&name))
+        .await;
+    let path = format!("secret/data/agents/{name}");
+    let payload = |cas: u64| json!({"options": {"cas": cas}, "data": {"x": "y"}});
+    for cas in [0, 7] {
+        let (status, body) = kv.call("POST", &path, Some(payload(cas))).await;
+        assert_eq!(status, 400, "cas {cas}");
+        assert!(
+            body.to_string().contains("check-and-set"),
+            "cas {cas}: the server says why"
+        );
+    }
+    assert_eq!(kv.read_secret(&name).await.unwrap().version, 1);
+    // Based on the current version, it is accepted.
+    let (status, _) = kv.call("POST", &path, Some(payload(1))).await;
+    assert_eq!(status, 200);
+    kv.destroy(&name).await;
+    env.revoke_key(&key_id).await;
+}
+
+/// A rotation changes the password and the two reserved keys and nothing
+/// else: another key of the data, a person's custom metadata and the binding
+/// are as they were, and the history has every version.
+#[tokio::test]
+async fn test_kv_a_rotation_leaves_a_persons_keys_and_metadata_alone() {
+    let Some(env) = load_kv("rotation on the KV backend keeps what a person put there") else {
+        return;
+    };
+    let kv = KvServer::load();
+    let (key_name, key_id, token) = env.rotator_key("rotate-keep", json!(["agent_*"])).await;
+    let name = env.cred(&created_name("keep"));
+    let old = env.rotatable(&key_name, &token, &name).await;
+
+    // A person adds a key to the data and a key to the metadata.
+    let extra = random_secret("extra-");
+    record_secret_for_gate(&extra);
+    kv.edit_secret(&name, |d| d["api_key"] = json!(extra)).await;
+    kv.patch_custom_metadata(&name, json!({"owner": "a person"}))
+        .await;
+    let before = kv.metadata(&name).await["custom_metadata"].clone();
+    assert_eq!(before["owner"], "a person");
+
+    let started = rotation_started(&env, &key_name, &token, &name).await;
+    let rotation_id = rotation_id_of(&started);
+    let (status, _) = env
+        .rotating(
+            &token,
+            ROTATING_CHANGE_PATH,
+            json!({
+                "old": ph(&name, ""),
+                "new": ph(&name, ":next"),
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let new = env.latest_rotated_password().await;
+    // The pending value is not a field, and the other key still is.
+    let detail = env.agent_get_json("/v1/credentials?detail=true").await;
+    let entry = detail
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == name.as_str())
+        .unwrap();
+    assert_eq!(
+        entry["fields"]
+            .as_object()
+            .map(|f| f.keys().cloned().collect::<Vec<_>>()),
+        Some(vec!["api_key".to_string()])
+    );
+    let (status, _) = env
+        .rotation_finish(&token, &name, "/commit", &rotation_id)
+        .await;
+    assert_eq!(status, 200);
+
+    let secret = kv.read_secret(&name).await.unwrap();
+    assert_eq!(secret.data["password"], new.as_str());
+    assert_eq!(
+        secret.data["api_key"],
+        extra.as_str(),
+        "the other key stays"
+    );
+    assert_eq!(secret.data["username"], "svc-admin");
+    assert!(secret.data.get("ferrowarden_next").is_none());
+    assert!(secret.data.get("ferrowarden_rotation").is_none());
+    assert_eq!(secret.custom, before, "the metadata is untouched");
+    // created, the person's edit, started, committed
+    assert_eq!(secret.version, 4);
+    assert_eq!(
+        kv.read_version(&name, 1).await.unwrap()["password"],
+        old.as_str()
+    );
+    assert_eq!(
+        kv.read_version(&name, 3).await.unwrap()["ferrowarden_next"],
+        new.as_str()
+    );
+    let versions = kv.metadata(&name).await["versions"].clone();
+    assert_eq!(versions.as_object().unwrap().len(), 4);
+    kv.destroy(&name).await;
+    env.revoke_key(&key_id).await;
 }
 
 // ── Write credentials: sessions inherit approval, and a cap bounds the grant (#76) ──

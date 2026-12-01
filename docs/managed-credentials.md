@@ -6,7 +6,7 @@ It can also **rotate** the password of a credential in that collection, in two p
 
 It also **reminds you to rotate**: an item that says when it is due is checked once a day, and you get one message listing what is due, overdue or stuck. That works for **any item Ferrowarden can read**, not only the managed collection ([Rotation reminders](#rotation-reminders)).
 
-This page describes creating, rotating and reminding.
+This page describes creating, rotating and reminding. It is written for the Vaultwarden backend; **the [KV backend](kv-backend.md#creating-and-rotating-credentials) (OpenBao and HashiCorp Vault) does the same, under `vault.kv.managed_prefix`**, and [On the KV backend](#on-the-kv-backend) below lists what differs.
 
 What the feature guarantees, and what it asks you to trust:
 
@@ -15,6 +15,17 @@ What the feature guarantees, and what it asks you to trust:
 - **A human approves every create and every rotation.** Nothing is generated or written before a person has approved that one operation.
 - **Rotation changes only the managed collection, and never overwrites a person.** Only an item in the managed collection can be rotated, only the members Ferrowarden owns are changed, and a write that finds the item edited by someone else fails with `409 vault_conflict` (the one case the server cannot detect is an edit landing between Ferrowarden's read and its write within the same second: see [native vault](native-vault.md#the-window-that-remains)).
 - **The cost:** Ferrowarden's Vaultwarden account now needs *edit* rights on one collection. Everything else about its access is unchanged (see "What you are trusting").
+
+## On the KV backend
+
+With `vault.backend = "kv"` the managed collection is a **folder of the KV mount**, `vault.kv.managed_prefix` (for example `agents/managed/`), and the rest of this page applies as it is written: the same routes, the same checks and refusals before any prompt, the same approvals, errors, events and metrics. What differs ([kv-backend.md](kv-backend.md#creating-and-rotating-credentials) has the detail):
+
+- **Setting it up** is a policy and one setting, not a collection: the token gets `create`, `update` and `read` on the data and `create`, `update`, `read`, `list` and `patch` on the metadata under `managed_prefix` (the policy is in [kv-backend.md](kv-backend.md#the-tokens-policy)), and nothing more. The startup check says which capability is missing. Without `managed_prefix`, creating is off, as without `vault.managed.collection`.
+- **The credential's name is its path below `vault.kv.prefix`.** A credential created as `github-bot` is called `managed/github-bot`: that is the `name` and the `placeholder` of the answer (`{{vault:'managed/github-bot'}}`, quoted because of the `/`), and the name in the listing, the events and the rotate routes. A key's `create` patterns are matched against the name asked for, its `credentials` and `rotate` patterns against the credential's name (`managed/agent_*`).
+- **What is stored:** the data holds `password` and, if given, `username`; the custom metadata holds `ferrowarden_uris`, `ferrowarden_approval` (if asked) and `ferrowarden_created_by`. The data is written first with check-and-set (a path that exists is never written over), then the binding (a merge patch of the custom metadata); a create that fails half-way leaves the data unbound and answers `502 credential_create_unfinished`: a person must bind or delete it before the name can be created again.
+- **A rotation keeps its pending value in the secret's data** (`ferrowarden_next`, and `ferrowarden_rotation`, a record of the rotation id and the version the start wrote). Commit and abort are new versions; a person's edit of any other key is kept. **There is no password history**: the old password is in the version before the commit, the aborted pending value in the version the start wrote (KV keeps the last 10 versions by default).
+- **A conflict is the store's check-and-set** (`options.cas`): a write based on a version that is no longer the current one is refused, and is `409 vault_conflict`. It is never retried and never overwrites.
+- A name that cannot be a path, or URIs that cannot be stored (white space, more than 512 bytes together), are a `400` before any approval.
 
 ## Set it up
 

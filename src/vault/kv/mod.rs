@@ -1,6 +1,7 @@
 //! The KV backend: secrets of the KV version 2 engine of OpenBao and
-//! HashiCorp Vault, over their HTTP API (docs/kv-backend.md). Read-only in
-//! this release: creating and rotating come with part 3 of #75.
+//! HashiCorp Vault, over their HTTP API (docs/kv-backend.md). It reads
+//! everything under `vault.kv.prefix`, and writes only under
+//! `vault.kv.managed_prefix` (creating and rotating credentials: [`write`]).
 //!
 //! How it holds the store:
 //!
@@ -18,6 +19,9 @@
 //! - **Fail closed, per secret:** see [`map`]. A secret without
 //!   `ferrowarden_uris`, one that is deleted and one that cannot be read as
 //!   the documented shape is left out, and the reason is counted.
+//! - **Writes only under `managed_prefix`, and never over someone else's
+//!   change:** every write names the version it is based on (`options.cas`),
+//!   so a secret that changed in between is a conflict, not overwritten.
 //!
 //! Lifecycle: `self_unlock` signs in, checks the mount and the token's
 //! capabilities (and refuses an over-privileged token), and holds the token.
@@ -28,6 +32,7 @@
 pub mod api;
 pub mod auth;
 pub mod map;
+mod write;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -42,9 +47,10 @@ use zeroize::Zeroizing;
 use self::api::{Api, ApiError, SecretMetadata};
 use self::auth::{Clock, Credentials, LoginError, Renewal, Session, SystemClock};
 use self::map::{reason, Mapping, Shape, Value};
+use super::model::{is_next_field_name, NEXT_FIELD};
 use super::model::{
-    Builtin, CredentialMap, ExcludedItem, ExclusionReport, Listing, ManagedState, NewLogin,
-    VaultStatus,
+    Builtin, CredentialMap, ExcludedItem, ExclusionReport, Listing, ManagedCollection,
+    ManagedState, NewLogin, VaultStatus,
 };
 use super::{totp, Vault};
 use crate::config::{Config, KvAuth, KvConfig};
@@ -101,6 +107,8 @@ struct Unlocked {
     /// Exclusions from the last sync, handed out once.
     pending_report: Option<ExclusionReport>,
     excluded_count: usize,
+    /// How many of the synced credentials are under the managed prefix.
+    managed_items: usize,
     /// The bindings and approval of each secret as the listing last handed
     /// them out, which is what the requests in flight were checked against:
     /// a value is released only while the store still says the same.
@@ -161,7 +169,9 @@ struct Inner {
     /// `agents/`, or empty.
     prefix: String,
     allow_extra_privilege: bool,
-    managed_prefix_set: bool,
+    /// `vault.kv.managed_prefix` (`agents/managed/`), or empty: where
+    /// creating and rotating are allowed.
+    managed_prefix: String,
     limits: Limits,
     /// Makes the ids of secrets unguessable (see [`map::IdKey`]).
     id_key: map::IdKey,
@@ -272,7 +282,7 @@ impl KvVault {
                 mount: kv.mount(),
                 prefix: kv.prefix(),
                 allow_extra_privilege: kv.allow_extra_privilege,
-                managed_prefix_set: !kv.managed_prefix.trim().is_empty(),
+                managed_prefix: kv.managed_prefix(),
                 limits,
                 id_key,
                 gate: Mutex::new(()),
@@ -685,18 +695,39 @@ impl Inner {
         }
 
         let p = &self.prefix;
-        let probes = [
+        let mut probes = vec![
             format!("{mount}/metadata/{p}"),
             format!("{mount}/metadata/{p}*"),
             format!("{mount}/data/{p}"),
             format!("{mount}/data/{p}*"),
         ];
+        // With a managed prefix, two more: what Ferrowarden writes under it.
+        let managed = !self.managed_prefix.is_empty();
+        if managed {
+            let m = &self.managed_prefix;
+            probes.push(format!("{mount}/data/{m}*"));
+            probes.push(format!("{mount}/metadata/{m}*"));
+        }
         let caps = match self.api.capabilities(token, &probes).await {
             Ok(c) => c,
             Err(ApiError::Forbidden) => return Err(unreadable("call sys/capabilities-self")),
             Err(e) => return Err(down(e)),
         };
-        check_capabilities(&probes, &caps, self.allow_extra_privilege)
+        check_capabilities(&probes, &caps, self.allow_extra_privilege, managed)
+    }
+
+    /// Is the secret `name` (its path below the prefix) under the managed
+    /// prefix? Always false when there is none.
+    fn is_managed(&self, name: &str) -> bool {
+        self.managed_rel().is_some_and(|rel| name.starts_with(rel))
+    }
+
+    /// The managed prefix below `prefix` (`managed/`), or `None` when
+    /// creating and rotating are off.
+    fn managed_rel(&self) -> Option<&str> {
+        self.managed_prefix
+            .strip_prefix(self.prefix.as_str())
+            .filter(|rel| !rel.is_empty())
     }
 
     // ── Sync ──────────────────────────────────────────────────────────────────
@@ -787,6 +818,7 @@ impl Inner {
             paths: HashMap::new(),
             cache: HashMap::new(),
             report: ExclusionReport::default(),
+            managed_items: 0,
         };
         out.report = report;
         for name in names {
@@ -859,7 +891,13 @@ impl Inner {
                     Err(Skip::Fail(e)) => return Err(e.into()),
                 },
             };
-            let entry = map::build_entry(&id, &reserved, &mapping, created);
+            let mut entry = map::build_entry(&id, &reserved, &mapping, created);
+            if self.is_managed(&name) {
+                // The one "collection" of this backend: what a rotation is
+                // allowed to touch (`rotate::check_item`).
+                entry.collection_ids = vec![self.managed_prefix.clone()];
+                out.managed_items += 1;
+            }
             out.cache.insert(
                 name.clone(),
                 Cached {
@@ -887,8 +925,8 @@ impl Inner {
             Err(Fail::Api(ApiError::BadResponse)) => return Err(Skip::Malformed),
             Err(e) => return Err(Skip::Fail(e)),
         };
-        match map::parse_shape(&body) {
-            Ok(shape) => Ok(map::resolve_mapping(&shape)),
+        match map::parse_probe(&body) {
+            Ok(probed) => Ok(map::mapping_of_probe(&probed)),
             Err(map::DataError::NoData) => Err(Skip::Gone),
             Err(map::DataError::Malformed) => Err(Skip::Malformed),
         }
@@ -930,6 +968,30 @@ impl Inner {
         };
         self.check_unchanged(id, label, &path, live).await?;
         Ok(values)
+    }
+
+    /// The pending value of a rotation (`{{vault:NAME:next}}`): the
+    /// `ferrowarden_next` key of the secret, read now. More than one spelling
+    /// of the key is ambiguous (a person has to fix the secret), and a value
+    /// with nothing in it is none, like the password.
+    async fn pending_value(&self, id: &str, label: &str) -> FerroResult<Zeroizing<String>> {
+        let not_found = || FerroError::CredentialNotFound(label.to_string());
+        let mut values = self.read_values(id, label).await?;
+        let mut keys = values.keys().filter(|k| is_next_field_name(k));
+        let (Some(key), None) = (keys.next().cloned(), keys.next()) else {
+            return Err(if values.keys().any(|k| is_next_field_name(k)) {
+                FerroError::AmbiguousField {
+                    item: label.to_string(),
+                    field: NEXT_FIELD.to_string(),
+                }
+            } else {
+                not_found()
+            });
+        };
+        match values.remove(&key) {
+            Some(Value::Text(text)) if !text.trim().is_empty() => Ok(text),
+            _ => Err(not_found()),
+        }
     }
 
     /// The binding and the approval setting that were checked for this
@@ -1019,39 +1081,69 @@ struct Walked {
     paths: HashMap<String, String>,
     cache: HashMap<String, Cached>,
     report: ExclusionReport,
+    managed_items: usize,
 }
 
-/// The capabilities `read` and `list` are what Ferrowarden needs; anything
-/// else is more than it should have. `probes` are the four paths asked about
-/// (metadata and data, the prefix itself and `prefix*`), `caps` what the token
-/// may do on each, in the same order.
+/// What Ferrowarden needs on the paths it reads: `read` and `list`, and
+/// nothing more. `probes` are the paths asked about (the four of the prefix:
+/// metadata and data, the prefix itself and `prefix*`; then, when
+/// `managed`, the data and the metadata of `managed_prefix*`), `caps` what the
+/// token may do on each, in the same order.
+///
+/// Under the managed prefix the token also needs to write: `create`, `update`
+/// and `read` on the data, and `read`, `list` and `patch` on the metadata (`patch` merges a new secret's binding into its custom
+/// metadata). Those are not extra there. Anything else still is: the
+/// four paths of the prefix may not write at all, the managed data may not have
+/// `patch` or `delete`, and neither managed path may have `sudo` or `root`.
 fn check_capabilities(
     probes: &[String],
     caps: &[Vec<String>],
     allow_extra: bool,
+    managed: bool,
 ) -> FerroResult<()> {
-    const WANTED: [&str; 2] = ["read", "list"];
+    const READ: [&str; 2] = ["read", "list"];
+    const MANAGED_DATA: [&str; 3] = ["create", "update", "read"];
+    const MANAGED_METADATA: [&str; 3] = ["read", "list", "patch"];
     let has = |i: usize, cap: &str| {
         caps[i].iter().any(|c| c == cap || c == "root") && !caps[i].iter().any(|c| c == "deny")
     };
     // (the probe, the capability): list on the prefix itself, read and list
     // under it on the metadata, read on the data under it.
-    for (i, cap) in [(0usize, "list"), (1, "read"), (1, "list"), (3, "read")] {
+    let mut needed: Vec<(usize, &str, bool)> = vec![
+        (0, "list", false),
+        (1, "read", false),
+        (1, "list", false),
+        (3, "read", false),
+    ];
+    if managed {
+        needed.extend(MANAGED_DATA.iter().map(|c| (4usize, *c, true)));
+        needed.extend(MANAGED_METADATA.iter().map(|c| (5usize, *c, true)));
+    }
+    for (i, cap, writes) in needed {
         if !has(i, cap) {
             return Err(FerroError::Config(format!(
-                "the token has no `{cap}` capability on `{}`, which Ferrowarden needs to read the \
-                 secrets under vault.kv.prefix. Grant it in the token's policy (docs/kv-backend.md \
-                 has a minimal one)",
-                probes[i]
+                "the token has no `{cap}` capability on `{}`, which Ferrowarden needs {}. Grant it \
+                 in the token's policy (docs/kv-backend.md has a minimal one)",
+                probes[i],
+                if writes {
+                    "to create and rotate credentials under vault.kv.managed_prefix"
+                } else {
+                    "to read the secrets under vault.kv.prefix"
+                }
             )));
         }
     }
     let mut extra: Vec<String> = Vec::new();
-    for (probe, caps) in probes.iter().zip(caps) {
+    for (i, (probe, caps)) in probes.iter().zip(caps).enumerate() {
+        let allowed: &[&str] = match i {
+            4 => &MANAGED_DATA,
+            5 => &MANAGED_METADATA,
+            _ => &READ,
+        };
         let more: Vec<&str> = caps
             .iter()
             .map(String::as_str)
-            .filter(|c| !WANTED.contains(c) && *c != "deny")
+            .filter(|c| !allowed.contains(c) && !(i >= 4 && READ.contains(c)) && *c != "deny")
             .collect();
         if !more.is_empty() {
             extra.push(format!("`{}` on `{probe}`", more.join("`, `")));
@@ -1062,18 +1154,29 @@ fn check_capabilities(
     }
     if allow_extra {
         tracing::warn!(
-            "The KV token can do more than read and list (allowed by vault.kv.allow_extra_privilege)"
+            "The KV token can do more than Ferrowarden needs (allowed by vault.kv.allow_extra_privilege)"
         );
         return Ok(());
     }
-    Err(FerroError::Config(format!(
-        "the token can do more than read and list under vault.kv.prefix: {}. Ferrowarden only reads \
-         here, so a token that can write is more than it needs and more than a leak should give. \
-         Use a policy that grants read and list only (docs/kv-backend.md), or set \
-         vault.kv.allow_extra_privilege = true to start anyway. This check asks the server about \
-         four paths only: it catches a mistake, it does not audit the policy",
-        extra.join("; ")
-    )))
+    let extra = extra.join("; ");
+    Err(FerroError::Config(if managed {
+        format!(
+            "the token can do more than Ferrowarden needs: {extra}. Ferrowarden reads and lists \
+             under vault.kv.prefix and writes only under vault.kv.managed_prefix, with the \
+             capabilities docs/kv-backend.md lists there: a token that can do more is more than \
+             it needs and more than a leak should give. Use that policy, or set \
+             vault.kv.allow_extra_privilege = true to start anyway. This check asks the server \
+             about six paths only: it catches a mistake, it does not audit the policy"
+        )
+    } else {
+        format!(
+            "the token can do more than read and list under vault.kv.prefix: {extra}. Ferrowarden \
+             only reads here, so a token that can write is more than it needs and more than a \
+             leak should give. Use a policy that grants read and list only (docs/kv-backend.md), \
+             or set vault.kv.allow_extra_privilege = true to start anyway. This check asks the \
+             server about four paths only: it catches a mistake, it does not audit the policy"
+        )
+    }))
 }
 
 impl Vault for KvVault {
@@ -1150,15 +1253,11 @@ impl Vault for KvVault {
             last_report: None,
             pending_report: None,
             excluded_count: 0,
+            managed_items: 0,
             served: HashMap::new(),
         }));
         inner.set_cause("vault_locked");
         inner.wake.notify_one();
-        if inner.managed_prefix_set {
-            tracing::warn!(
-                "vault.kv.managed_prefix is set, but creating and rotating credentials with the KV backend are not available yet (part 3 of #75)"
-            );
-        }
         self.start_renewer();
         Ok(())
     }
@@ -1187,6 +1286,7 @@ impl Vault for KvVault {
         u.cache = walked.cache;
         u.last_sync = Some(Utc::now());
         u.excluded_count = report.total();
+        u.managed_items = walked.managed_items;
         // Reported when it changes, not at every sync.
         u.pending_report =
             (!report.is_empty() && u.last_report.as_ref() != Some(&report)).then(|| report.clone());
@@ -1230,12 +1330,16 @@ impl Vault for KvVault {
         label: &str,
     ) -> FerroResult<Zeroizing<String>> {
         let not_found = || FerroError::CredentialNotFound(label.to_string());
+        if value == Builtin::Next {
+            return self.inner.pending_value(id, label).await;
+        }
         let key = match value {
             Builtin::Password => None,
             Builtin::Username => Some(map::KEY_USERNAME),
             Builtin::Totp => Some(map::KEY_TOTP),
             Builtin::Notes => Some(map::KEY_NOTES),
-            // Cards do not exist in KV, and a rotation's pending value is part 3.
+            // Cards do not exist in KV, and the pending value was answered
+            // above.
             Builtin::Card(_) | Builtin::Next => return Err(not_found()),
         };
         let mut values = self.inner.read_values(id, label).await?;
@@ -1298,29 +1402,42 @@ impl Vault for KvVault {
     async fn managed_collection(&self) -> FerroResult<ManagedState> {
         match &*self.inner.state.read().await {
             State::Locked => Err(FerroError::VaultLocked),
-            State::Unlocked(_) => Ok(ManagedState::Off),
+            State::Unlocked(_) if self.inner.managed_prefix.is_empty() => Ok(ManagedState::Off),
+            // The managed prefix is this backend's one "collection": its id
+            // and its name are the prefix, and the mount stands where the
+            // organisation does (nothing here uses it).
+            State::Unlocked(u) => Ok(ManagedState::Usable(ManagedCollection {
+                id: self.inner.managed_prefix.clone(),
+                organization_id: self.inner.mount.clone(),
+                name: self.inner.managed_prefix.clone(),
+                items: u.managed_items,
+            })),
         }
     }
 
-    async fn create_login(&self, _new: NewLogin) -> FerroResult<Option<String>> {
-        Err(FerroError::CredentialCreateDisabled)
+    fn prepare_create(&self, name: &str, uris: &[String]) -> FerroResult<String> {
+        self.inner.credential_name(name, uris)
+    }
+
+    async fn create_login(&self, new: NewLogin) -> FerroResult<Option<String>> {
+        self.inner.create(new).await
     }
 
     async fn rotate_start(
         &self,
-        _id: &str,
-        _label: &str,
-        _next: Zeroizing<String>,
+        id: &str,
+        label: &str,
+        next: Zeroizing<String>,
     ) -> FerroResult<String> {
-        Err(FerroError::CredentialCreateDisabled)
+        self.inner.rotate_start(id, label, next).await
     }
 
-    async fn rotate_commit(&self, _id: &str, _label: &str, _rotation_id: &str) -> FerroResult<()> {
-        Err(FerroError::CredentialCreateDisabled)
+    async fn rotate_commit(&self, id: &str, label: &str, rotation_id: &str) -> FerroResult<()> {
+        self.inner.rotate_commit(id, label, rotation_id).await
     }
 
-    async fn rotate_abort(&self, _id: &str, _label: &str, _rotation_id: &str) -> FerroResult<()> {
-        Err(FerroError::CredentialCreateDisabled)
+    async fn rotate_abort(&self, id: &str, label: &str, rotation_id: &str) -> FerroResult<()> {
+        self.inner.rotate_abort(id, label, rotation_id).await
     }
 
     async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>> {

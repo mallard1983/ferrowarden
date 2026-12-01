@@ -208,7 +208,7 @@ tls_key_file = "/run/certs/server.key"
 # role_id_file   = "/run/secrets/kv_role_id"
 # secret_id_file = "/run/secrets/kv_secret_id"
 # token_file     = "/run/secrets/kv_token"      # auth = "token"
-# managed_prefix = "agents/managed/"            # part 3 (create and rotate): checked, no effect yet
+# managed_prefix = "agents/managed/"            # where agents may create and rotate credentials (below prefix; the token needs write capabilities there only)
 # allow_extra_privilege = false                 # true: start although the token can do more than read and list
 #   A secret is offered only with a `ferrowarden_uris` key in its
 #   custom_metadata (space-separated URIs). Its data keys are the values:
