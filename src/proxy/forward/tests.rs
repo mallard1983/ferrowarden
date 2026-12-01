@@ -278,6 +278,49 @@ fn with_headers(headers: &[(&str, &str)]) -> ProxyRequest {
 }
 
 #[test]
+fn the_headers_of_a_forwarded_request_are_capped_at_64_kib_in_total() {
+    let limit = super::MAX_HEADER_BYTES;
+    assert_eq!(limit, 64 * 1024);
+    // Names and values are both counted: exactly the limit passes.
+    let name = "X-Big";
+    let at_limit = with_headers(&[(name, &"a".repeat(limit - name.len()))]);
+    assert!(at_limit.validate().is_ok());
+    assert!(at_limit.check_no_ferrowarden_credentials(&["k"]).is_ok());
+    // One byte more is refused with the ordinary 400, before any scan.
+    let over = with_headers(&[(name, &"a".repeat(limit - name.len() + 1))]);
+    for result in [
+        over.validate(),
+        over.check_header_size(),
+        over.check_no_ferrowarden_credentials(&["k"]),
+    ] {
+        let err = result.unwrap_err();
+        assert!(matches!(err, FerroError::InvalidRequest(_)));
+        assert_eq!(err.status_code(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(err.approval_code(), None);
+        let text = err.to_string();
+        assert!(text.contains(&(limit + 1).to_string()) && text.contains(&limit.to_string()));
+        assert!(
+            !text.contains("X-Big") && !text.contains("aaaa"),
+            "no header in it"
+        );
+    }
+    // The sum is over all headers, not each one.
+    let half = "b".repeat(limit / 2);
+    assert!(with_headers(&[("A", &half), ("B", &half)])
+        .validate()
+        .is_err());
+    assert!(
+        with_headers(&[("A", &half[..half.len() - 2]), ("B", &half)])
+            .validate()
+            .is_ok()
+    );
+    // A 2 MiB value is refused at once, not scanned.
+    let huge = with_headers(&[("X-Huge", &"c".repeat(2 * 1024 * 1024))]);
+    assert!(huge.validate().is_err());
+    assert!(huge.check_no_ferrowarden_credentials(&["k"]).is_err());
+}
+
+#[test]
 fn headers_named_for_a_ferrowarden_key_are_refused_in_any_case() {
     for name in ["x-agent-key", "X-Agent-Key", "X-ADMIN-KEY", "x-admin-key"] {
         let err = with_headers(&[(name, "anything")])

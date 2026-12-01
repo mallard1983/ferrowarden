@@ -48,6 +48,7 @@ impl ProxyRequest {
     pub fn validate(&self) -> FerroResult<()> {
         // Only the standard methods are forwarded, whatever the key's policy.
         crate::policy::normalize_method(&self.method)?;
+        self.check_header_size()?;
         let mut seen = std::collections::HashSet::new();
         for name in self.headers.keys() {
             if !seen.insert(name.to_ascii_lowercase()) {
@@ -56,6 +57,30 @@ impl ProxyRequest {
                     name.chars().take(64).collect::<String>()
                 )));
             }
+        }
+        Ok(())
+    }
+}
+
+/// The most the names and values of a forwarded request's headers may add up
+/// to, in bytes: 64 KiB. A request body may be 2 MiB, and a header value of
+/// that size would make the scan for Ferrowarden credentials (every encoding
+/// of two keys, slid over every byte of every value) very slow on an async
+/// worker. Real headers are a few hundred bytes.
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+impl ProxyRequest {
+    /// Refuse a request whose header names and values together are longer than
+    /// [`MAX_HEADER_BYTES`] (`400`, `invalid_request`). Run before anything
+    /// reads the values. The answer says the size and the limit, never a header.
+    pub fn check_header_size(&self) -> FerroResult<()> {
+        let total = self.headers.iter().fold(0usize, |sum, (k, v)| {
+            sum.saturating_add(k.len()).saturating_add(v.len())
+        });
+        if total > MAX_HEADER_BYTES {
+            return Err(FerroError::InvalidRequest(format!(
+                "the headers of the forwarded request add up to {total} bytes (names and values); the most is {MAX_HEADER_BYTES}"
+            )));
         }
         Ok(())
     }
@@ -104,6 +129,9 @@ impl ProxyRequest {
     /// the time says nothing about how much of a secret a guess matched. Only
     /// the header's name goes into the error, never a value.
     pub fn check_no_ferrowarden_credentials(&self, secrets: &[&str]) -> FerroResult<()> {
+        // The scan is slow in the size of the headers: never over more than
+        // the limit, whatever called it.
+        self.check_header_size()?;
         let variants: Vec<Zeroizing<String>> = secrets
             .iter()
             .flat_map(|s| crate::proxy::scrub::variants(s))
