@@ -216,6 +216,7 @@ The startup event (shown formatted):
 | `credential_create_out_of_scope` | 403 | The agent key has no `create` pattern for that name |
 | `vault_write_failed` | 502 | Vaultwarden refused the credentials before anything was written, or the write was never sent: nothing was created or changed |
 | `vault_write_unknown` | 502 | The write timed out, the connection was lost, the server failed or answered with an unrecognised error: it may have been applied |
+| `credential_create_unfinished` | 502 | KV backend only: a create wrote the data and could not write the binding (or the data write's outcome is not known). The secret may exist **without a binding**, not offered to any agent; a person must bind it (`ferrowarden_uris`) or delete it before the name can be created again |
 | `rotation_mismatch` | 409 | A commit or an abort named a rotation that is not the pending one; nothing was written |
 | `credential_rotate_out_of_scope` | 403 | The agent key has no `rotate` pattern for that name |
 | `credential_not_managed` | 403 | A rotation named an item that is not in the managed collection (or does not exist, or is outside the key's `credentials` scope: one answer for all three) |

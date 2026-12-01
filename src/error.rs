@@ -150,6 +150,11 @@ pub enum FerroError {
     )]
     VaultWriteUnknown,
 
+    // A create on the KV backend wrote the data and could not (or may not
+    // have been able to) write the binding: the secret may exist, unbound.
+    #[error("The credential {0} may exist in the KV store without a binding: it is not offered to any agent. A person must bind it (custom_metadata `ferrowarden_uris`) or delete it before this name can be created again.")]
+    CredentialCreateUnfinished(String),
+
     // Rotating credentials (docs/managed-credentials.md). Each has a stable
     // `code` in the response body.
     #[error("This agent key may not rotate a credential called {0}")]
@@ -257,6 +262,7 @@ impl FerroError {
             FerroError::ManagedCollectionUnavailable(_) => Some("managed_collection_unavailable"),
             FerroError::VaultWriteFailed => Some("vault_write_failed"),
             FerroError::VaultWriteUnknown => Some("vault_write_unknown"),
+            FerroError::CredentialCreateUnfinished(_) => Some("credential_create_unfinished"),
             FerroError::CredentialRotateOutOfScope(_) => Some("credential_rotate_out_of_scope"),
             FerroError::CredentialNotManaged(_) => Some("credential_not_managed"),
             FerroError::CredentialNotRotatable(_) => Some("credential_not_rotatable"),
@@ -322,7 +328,9 @@ impl FerroError {
             FerroError::ManagedCollectionUnavailable(_) => {
                 (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
             }
-            FerroError::VaultWriteFailed | FerroError::VaultWriteUnknown => {
+            FerroError::VaultWriteFailed
+            | FerroError::VaultWriteUnknown
+            | FerroError::CredentialCreateUnfinished(_) => {
                 (StatusCode::BAD_GATEWAY, self.to_string())
             }
             FerroError::CredentialRotateOutOfScope(_) | FerroError::CredentialNotManaged(_) => {

@@ -11,9 +11,8 @@
 //! - KV version 2: `GET /v1/:mount/metadata/:path?list=true`,
 //!   `GET /v1/:mount/metadata/:path` and `GET /v1/:mount/data/:path`
 //!   ("KV secrets engine, version 2 (API)"), and for the managed prefix the
-//!   writes: `POST :mount/data/:path` with `options.cas`, `POST
-//!   :mount/metadata/:path` (custom metadata), `DELETE :mount/metadata/:path`
-//!   and `GET :mount/data/:path?version=N`.
+//!   writes: `POST :mount/data/:path` with `options.cas`, `PATCH :mount/metadata/:path`
+//!   (merge patch of the custom metadata) and `GET :mount/data/:path?version=N`.
 //!
 //! The HTTP client is locked down like the native backend's: no proxy (vault
 //! traffic never goes through `HTTP(S)_PROXY`), **no redirects** (a standby
@@ -758,9 +757,10 @@ impl Api {
         Ok(data.version)
     }
 
-    /// `POST :mount/metadata/:path`: set the secret's `custom_metadata`
-    /// (replacing what it had). `body` is `{"custom_metadata": {...}}`.
-    pub async fn write_metadata(
+    /// `PATCH :mount/metadata/:path` with `application/merge-patch+json`:
+    /// set the given `custom_metadata` keys and keep the others. `body` is
+    /// `{"custom_metadata": {...}}`.
+    pub async fn patch_metadata(
         &self,
         token: &str,
         mount: &str,
@@ -769,32 +769,15 @@ impl Api {
     ) -> Result<(), ApiError> {
         Self::call_write(
             self.request(
-                Method::POST,
+                Method::PATCH,
                 &format!("{}/metadata/{}", encode_path(mount), encode_path(path)),
                 Some(token),
             )
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/merge-patch+json",
+            )
             .body(body.to_vec()),
-            MAX_SMALL_BODY,
-        )
-        .await
-        .map(|_| ())
-    }
-
-    /// `DELETE :mount/metadata/:path`: remove the secret and every version of
-    /// it. Used to take back a create whose second step failed.
-    pub async fn delete_metadata(
-        &self,
-        token: &str,
-        mount: &str,
-        path: &str,
-    ) -> Result<(), ApiError> {
-        Self::call_write(
-            self.request(
-                Method::DELETE,
-                &format!("{}/metadata/{}", encode_path(mount), encode_path(path)),
-                Some(token),
-            ),
             MAX_SMALL_BODY,
         )
         .await

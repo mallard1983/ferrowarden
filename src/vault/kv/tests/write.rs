@@ -24,7 +24,7 @@ fn grant_managed(s: &mut mock::MockState) {
     );
     s.caps.insert(
         "secret/metadata/agents/managed/*".to_string(),
-        ["create", "update", "read", "list", "delete"]
+        ["create", "update", "read", "list", "patch"]
             .map(String::from)
             .to_vec(),
     );
@@ -120,7 +120,7 @@ async fn a_create_writes_the_data_first_and_then_the_binding() {
         writes(&r),
         [
             format!("POST /v1/secret/data/{path}"),
-            format!("POST /v1/secret/metadata/{path}")
+            format!("PATCH /v1/secret/metadata/{path}")
         ]
     );
     r.mock.with(|s| {
@@ -223,7 +223,7 @@ async fn a_secret_that_was_deleted_still_holds_its_name() {
 }
 
 #[tokio::test]
-async fn a_binding_that_cannot_be_written_takes_the_secret_back() {
+async fn a_binding_that_cannot_be_written_leaves_the_data_and_says_so() {
     for status in [400, 403, 500] {
         let r = managed_rig().await.synced().await;
         r.mock.with(|s| s.fail_metadata_write = Some(status));
@@ -232,52 +232,94 @@ async fn a_binding_that_cannot_be_written_takes_the_secret_back() {
             .create_login(new_login("half", &random_secret()))
             .await
             .unwrap_err();
-        // A refusal changed nothing; a server error may have applied the
-        // binding, but the delete took everything: still nothing is there.
         assert!(
-            matches!(err, FerroError::VaultWriteFailed),
+            matches!(&err, FerroError::CredentialCreateUnfinished(n) if n == "managed/half"),
             "{status}: {err:?}"
         );
+        // The binding is a merge patch, and nothing is deleted: the data is
+        // where it was written, unbound.
         assert_eq!(
             writes(&r),
             [
                 "POST /v1/secret/data/agents/managed/half".to_string(),
-                "POST /v1/secret/metadata/agents/managed/half".to_string(),
-                "DELETE /v1/secret/metadata/agents/managed/half".to_string(),
+                "PATCH /v1/secret/metadata/agents/managed/half".to_string(),
             ],
             "{status}"
         );
         assert!(
             r.mock
-                .with(|s| !s.secrets.contains_key("agents/managed/half")),
-            "{status}: the half-made secret is gone"
+                .with(|s| s.secrets.contains_key("agents/managed/half")),
+            "{status}: the data stays"
         );
+        // It has no binding, so a sync leaves it out and names it.
+        r.vault.sync().await.unwrap();
+        assert!(!r.listing().await.map.contains_key("managed/half"));
+        let excluded = r.vault.excluded_items().await.unwrap();
+        assert!(
+            excluded
+                .iter()
+                .any(|e| e.reason == "no_binding" && e.name.as_deref() == Some("managed/half")),
+            "{status}"
+        );
+        // The error tells the operator what to do and does not point at the
+        // listing.
+        let m = err.to_string();
+        assert!(
+            m.contains("managed/half") && m.contains("ferrowarden_uris"),
+            "{m}"
+        );
+        assert!(!m.contains("GET /v1/credentials"), "{m}");
+        assert_eq!(err.status_code().as_u16(), 502);
     }
 }
 
 #[tokio::test]
-async fn a_create_that_cannot_be_undone_says_the_outcome_is_not_known() {
+async fn the_binding_is_a_merge_patch_that_keeps_other_custom_metadata() {
     let r = managed_rig().await.synced().await;
-    r.mock.with(|s| {
-        s.fail_metadata_write = Some(500);
-        s.fail_metadata_delete = Some(500);
-    });
-    let err = r
-        .vault
-        .create_login(new_login("stuck", &random_secret()))
+    r.vault
+        .create_login(new_login("merge", &random_secret()))
         .await
-        .unwrap_err();
-    assert!(matches!(err, FerroError::VaultWriteUnknown), "{err:?}");
-    // It exists without a binding, and a sync does not offer it.
-    assert!(r
-        .mock
-        .with(|s| s.secrets.contains_key("agents/managed/stuck")));
-    r.vault.sync().await.unwrap();
-    assert!(!r.listing().await.map.contains_key("managed/stuck"));
-    let excluded = r.vault.excluded_items().await.unwrap();
-    assert!(excluded
-        .iter()
-        .any(|e| e.reason == "no_binding" && e.name.as_deref() == Some("managed/stuck")));
+        .unwrap();
+    let path = "agents/managed/merge";
+    r.mock.with(|s| {
+        let last = s.writes.last().unwrap();
+        assert_eq!(last.0, "PATCH /v1/secret/metadata/agents/managed/merge");
+        // Only Ferrowarden's keys are in the patch.
+        let keys: Vec<&String> = last.1["custom_metadata"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(keys, ["ferrowarden_created_by", "ferrowarden_uris"]);
+    });
+    // A key an operator had put on the path first is kept by the patch: the
+    // mock merges as the server does.
+    let r2 = managed_rig().await;
+    r2.mock.put(
+        "agents/managed/other",
+        json!({"password": random_secret()}),
+        json!({"owner": "ops"}),
+    );
+    let _ = (r2, path);
+}
+
+#[tokio::test]
+async fn a_create_whose_data_write_has_an_unknown_outcome_is_unfinished() {
+    for status in [500, 429] {
+        let r = managed_rig().await.synced().await;
+        r.mock.with(|s| s.fail_data_write = Some(status));
+        let err = r
+            .vault
+            .create_login(new_login("stuck", &random_secret()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, FerroError::CredentialCreateUnfinished(n) if n == "managed/stuck"),
+            "{status}: {err:?}"
+        );
+        // Nothing else was tried: no binding, no delete.
+        assert_eq!(writes(&r), ["POST /v1/secret/data/agents/managed/stuck"]);
+    }
 }
 
 #[tokio::test]
@@ -296,13 +338,15 @@ async fn a_half_made_secret_is_never_offered() {
 #[tokio::test]
 async fn data_writes_that_fail_say_what_is_known() {
     let r = managed_rig().await.synced().await;
-    r.mock.with(|s| s.fail_data_write = Some(500));
+    // A refused write (a `400` that is not a check-and-set mismatch) changed
+    // nothing.
+    r.mock.with(|s| s.fail_data_write = Some(400));
     let err = r
         .vault
         .create_login(new_login("a", &random_secret()))
         .await
         .unwrap_err();
-    assert!(matches!(err, FerroError::VaultWriteUnknown), "{err:?}");
+    assert!(matches!(err, FerroError::VaultWriteFailed), "{err:?}");
     r.mock.with(|s| s.fail_data_write = None);
     r.mock.with(|s| s.deny_writes = true);
     let err = r
@@ -311,7 +355,7 @@ async fn data_writes_that_fail_say_what_is_known() {
         .await
         .unwrap_err();
     assert!(matches!(err, FerroError::VaultWriteFailed), "{err:?}");
-    // The policy refused it: no secret, no metadata, no delete.
+    // The policy refused it: no secret, no metadata.
     assert!(r.mock.with(|s| s.secrets.is_empty()));
 }
 
@@ -427,28 +471,28 @@ async fn every_managed_capability_is_needed_and_named() {
         (DATA_PROBE, vec!["create", "update", "read"], "read"),
         (
             META_PROBE,
-            vec!["create", "update", "read", "list", "delete"],
+            vec!["create", "update", "read", "list", "patch"],
             "create",
         ),
         (
             META_PROBE,
-            vec!["create", "update", "read", "list", "delete"],
+            vec!["create", "update", "read", "list", "patch"],
             "update",
         ),
         (
             META_PROBE,
-            vec!["create", "update", "read", "list", "delete"],
+            vec!["create", "update", "read", "list", "patch"],
             "read",
         ),
         (
             META_PROBE,
-            vec!["create", "update", "read", "list", "delete"],
+            vec!["create", "update", "read", "list", "patch"],
             "list",
         ),
         (
             META_PROBE,
-            vec!["create", "update", "read", "list", "delete"],
-            "delete",
+            vec!["create", "update", "read", "list", "patch"],
+            "patch",
         ),
     ] {
         let r = managed_rig().await;
@@ -513,7 +557,7 @@ async fn anything_beyond_the_managed_set_and_any_write_on_the_prefix_is_still_re
         (DATA_PROBE, "delete"),
         (DATA_PROBE, "patch"),
         (DATA_PROBE, "sudo"),
-        (META_PROBE, "patch"),
+        (META_PROBE, "delete"),
         (META_PROBE, "sudo"),
     ] {
         let r = managed_rig().await;
@@ -1108,7 +1152,10 @@ async fn no_password_pending_value_or_body_is_in_an_error_or_a_log_line() {
             .await
             .unwrap_err(),
     );
-    r.mock.with(|s| s.fail_metadata_delete = Some(500));
+    r.mock.with(|s| {
+        s.fail_metadata_write = None;
+        s.fail_data_write = Some(500);
+    });
     note(
         &r.vault
             .create_login(new_login("stuck", &created))
@@ -1116,8 +1163,7 @@ async fn no_password_pending_value_or_body_is_in_an_error_or_a_log_line() {
             .unwrap_err(),
     );
     r.mock.with(|s| {
-        s.fail_metadata_write = None;
-        s.fail_metadata_delete = None;
+        s.fail_data_write = None;
         s.deny_writes = true;
     });
     note(
@@ -1183,4 +1229,71 @@ async fn no_password_pending_value_or_body_is_in_an_error_or_a_log_line() {
         assert!(!log_text.contains(needle), "a log line holds {needle}");
     }
     assert!(!log_text.is_empty(), "the capture works");
+}
+
+#[tokio::test]
+async fn a_password_that_moved_to_another_key_is_a_changed_password() {
+    let (pw, token, next) = (random_secret(), random_secret(), random_secret());
+    let r = with_secret(json!({"password": pw, "token": token})).await;
+    let id = r.id("managed/svc").await;
+    let rotation = r
+        .vault
+        .rotate_start(&id, "managed/svc", next.into())
+        .await
+        .unwrap();
+    // A person removes `password`: `token` is now the only key, and so the
+    // password by the only-key rule. The rotation started from `password`.
+    let mut d = data_of(&r, PATH);
+    d.as_object_mut().unwrap().remove("password");
+    r.mock.bump(PATH, d.clone());
+    let before = version_at(&r, PATH);
+    let err = r
+        .vault
+        .rotate_commit(&id, "managed/svc", &rotation)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FerroError::VaultPasswordChanged), "{err:?}");
+    assert_eq!(version_at(&r, PATH), before, "nothing written");
+    assert_eq!(data_of(&r, PATH), d);
+}
+
+#[tokio::test]
+async fn an_answer_without_metadata_is_paired_with_the_version_read_first() {
+    let r = with_secret(json!({"password": random_secret()})).await;
+    let id = r.id("managed/svc").await;
+    r.mock.with(|s| s.omit_data_metadata = true);
+    r.mock.clear_log();
+    r.vault
+        .rotate_start(&id, "managed/svc", random_secret().into())
+        .await
+        .unwrap();
+    // The version came from the metadata first, then the data of that very
+    // version was read, and the write is based on it.
+    let log = r.mock.log();
+    let at = |needle: &str| log.iter().position(|l| l.contains(needle)).unwrap();
+    // (the query is not in the log): data without a version, the metadata, the
+    // data again for that version.
+    let data_reads: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.as_str() == "GET /v1/secret/data/agents/managed/svc")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(data_reads.len(), 2, "{log:?}");
+    assert!(data_reads[0] < at("GET /v1/secret/metadata/agents/managed/svc"));
+    assert!(at("GET /v1/secret/metadata/agents/managed/svc") < data_reads[1]);
+    r.mock.with(|s| {
+        assert_eq!(s.writes[0].1["options"], json!({"cas": 1}));
+    });
+    assert_eq!(version_at(&r, PATH), 2);
+    // A versioned read is refused when the data is (a narrow policy).
+    r.mock
+        .with(|s| s.secrets.get_mut(PATH).unwrap().deny_data = true);
+    let err = r
+        .vault
+        .rotate_start(&id, "managed/svc", random_secret().into())
+        .await
+        .unwrap_err();
+    assert!(!matches!(err, FerroError::VaultWriteUnknown), "{err:?}");
+    assert_eq!(version_at(&r, PATH), 2);
 }

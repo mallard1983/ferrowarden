@@ -11791,8 +11791,13 @@ impl KvServer {
         let (status, data) = self
             .call("GET", &format!("secret/data/agents/{name}"), None)
             .await;
-        if status != 200 {
-            return None;
+        // Only the documented "not there" (a missing secret, or a deleted
+        // current version: both 404) is `None`; anything else is a failure of
+        // the test (the body is not printed).
+        match status {
+            200 => {}
+            404 => return None,
+            other => panic!("reading {name} from the KV server: HTTP {other}"),
         }
         let inner = &data["data"];
         Some(KvSecret {

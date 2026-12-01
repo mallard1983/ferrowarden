@@ -757,7 +757,7 @@ async fn a_data_write_returns_the_version_and_a_cas_mismatch_is_a_conflict() {
 }
 
 #[tokio::test]
-async fn metadata_is_written_and_deleted_and_old_versions_are_read() {
+async fn metadata_is_merge_patched_and_old_versions_are_read() {
     let mock = Mock::start().await;
     let a = api(&mock).await;
     let t = token(&mock);
@@ -767,17 +767,20 @@ async fn metadata_is_written_and_deleted_and_old_versions_are_read() {
     a.write_data(&t, "secret", "m/n", &write_body(1))
         .await
         .unwrap();
-    let body = serde_json::to_vec(&json!({"custom_metadata": {"a": "b"}})).unwrap();
-    a.write_metadata(&t, "secret", "m/n", &body).await.unwrap();
-    assert_eq!(
-        a.metadata(&t, "secret", "m/n")
-            .await
-            .unwrap()
-            .custom_metadata
-            .unwrap()["a"],
-        "b"
-    );
-    // Version 1 and the current one.
+    mock.with(|s| {
+        s.secrets.get_mut("m/n").unwrap().custom = Some(json!({"keep": "me", "x": "old"}));
+    });
+    let body = serde_json::to_vec(&json!({"custom_metadata": {"a": "b", "x": "new"}})).unwrap();
+    a.patch_metadata(&t, "secret", "m/n", &body).await.unwrap();
+    let custom = a
+        .metadata(&t, "secret", "m/n")
+        .await
+        .unwrap()
+        .custom_metadata
+        .unwrap();
+    assert_eq!(custom["a"], "b");
+    assert_eq!(custom["x"], "new");
+    assert_eq!(custom["keep"], "me", "a key that was not patched stays");
     for v in [1, 2] {
         let raw = a.data_version(&t, "secret", "m/n", v).await.unwrap();
         assert!(String::from_utf8_lossy(&raw).contains("\"version\""));
@@ -786,15 +789,9 @@ async fn metadata_is_written_and_deleted_and_old_versions_are_read() {
         a.data_version(&t, "secret", "m/n", 9).await.unwrap_err(),
         ApiError::NotFound
     );
-    // Delete takes the secret and its history.
-    a.delete_metadata(&t, "secret", "m/n").await.unwrap();
-    assert_eq!(
-        a.metadata(&t, "secret", "m/n").await.unwrap_err(),
-        ApiError::NotFound
-    );
     // Without a token the server refuses.
     assert_eq!(
-        a.delete_metadata("not-a-token", "secret", "m/n")
+        a.patch_metadata("not-a-token", "secret", "m/n", &body)
             .await
             .unwrap_err(),
         ApiError::Forbidden

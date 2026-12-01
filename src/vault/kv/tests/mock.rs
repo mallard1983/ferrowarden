@@ -144,10 +144,8 @@ pub(crate) struct MockState {
     pub writes: Vec<(String, Value)>,
     /// Writes are refused with `403` (a policy without the capability).
     pub deny_writes: bool,
-    /// A write of metadata answers this status instead of being applied.
+    /// A write (a patch) of metadata answers this status instead of being applied.
     pub fail_metadata_write: Option<u16>,
-    /// A delete of metadata answers this status instead of being applied.
-    pub fail_metadata_delete: Option<u16>,
     /// A write of data answers this status instead of being applied.
     pub fail_data_write: Option<u16>,
     /// After the next read of this secret's current data (a path under the
@@ -247,7 +245,6 @@ impl MockState {
             writes: Vec::new(),
             deny_writes: false,
             fail_metadata_write: None,
-            fail_metadata_delete: None,
             fail_data_write: None,
             after_read: Vec::new(),
         }
@@ -667,7 +664,9 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
             }
             json_response(StatusCode::OK, json!({ "data": data }))
         }
-        (Method::POST | Method::DELETE, r) if r.starts_with(&format!("{}/", s.mount)) => {
+        (Method::POST | Method::DELETE | Method::PATCH, r)
+            if r.starts_with(&format!("{}/", s.mount)) =>
+        {
             if !s.token_ok(token.as_deref()) {
                 return forbidden();
             }
@@ -687,9 +686,6 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
             if let Some(name) = under.strip_prefix("metadata/") {
                 let name = urlencoding::decode(name).unwrap().into_owned();
                 if method == Method::DELETE {
-                    if let Some(status) = s.fail_metadata_delete {
-                        return errors(StatusCode::from_u16(status).unwrap(), "boom");
-                    }
                     s.secrets.remove(&name);
                     return StatusCode::NO_CONTENT.into_response();
                 }
@@ -699,6 +695,33 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
                 let Some(secret) = s.secrets.get_mut(&name) else {
                     return errors(StatusCode::NOT_FOUND, "");
                 };
+                if method == Method::PATCH {
+                    // A merge patch: the keys given are set (null removes
+                    // one), the others are kept.
+                    if headers.get("content-type").and_then(|v| v.to_str().ok())
+                        != Some("application/merge-patch+json")
+                    {
+                        return errors(StatusCode::UNSUPPORTED_MEDIA_TYPE, "wrong content type");
+                    }
+                    let mut custom = secret
+                        .custom
+                        .clone()
+                        .and_then(|c| c.as_object().cloned())
+                        .unwrap_or_default();
+                    for (k, v) in json_body["custom_metadata"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if v.is_null() {
+                            custom.remove(k);
+                        } else {
+                            custom.insert(k.clone(), v.clone());
+                        }
+                    }
+                    secret.custom = Some(Value::Object(custom));
+                    return StatusCode::NO_CONTENT.into_response();
+                }
                 secret.custom = json_body.get("custom_metadata").cloned();
                 return StatusCode::NO_CONTENT.into_response();
             }
@@ -906,6 +929,9 @@ fn old_data_response(s: &MockState, name: &str, version: u64) -> Response {
     let Some(secret) = s.secrets.get(name) else {
         return errors(StatusCode::NOT_FOUND, "");
     };
+    if secret.deny_data {
+        return forbidden();
+    }
     if version == secret.version {
         return data_response(s, name);
     }

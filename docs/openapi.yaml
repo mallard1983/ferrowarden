@@ -1926,6 +1926,7 @@ components:
             - rotation_mismatch
             - vault_conflict
             - vault_write_unknown
+            - credential_create_unfinished
             - policy_changed
             - credential_changed
         approval_id:
@@ -3043,6 +3044,7 @@ components:
         - credential_create_out_of_scope
         - vault_write_failed
         - vault_write_unknown
+        - credential_create_unfinished
         - credential_rotate_out_of_scope
         - credential_not_managed
         - credential_not_rotatable

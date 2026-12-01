@@ -436,7 +436,10 @@ async fn run_inner(
     };
     // The value moves into the vault call and is wiped when it is dropped.
     if let Err(e) = state.vault.create_login(new).await {
-        if matches!(e, FerroError::VaultWriteUnknown) {
+        if matches!(
+            e,
+            FerroError::VaultWriteUnknown | FerroError::CredentialCreateUnfinished(_)
+        ) {
             // It may have been applied: bring the cache up to date, so that the
             // agent's listing (and a retry's 409) show what is really there.
             if let Err(e) = refresh_credentials(state).await {

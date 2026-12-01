@@ -134,12 +134,17 @@ function documentedPolicies() {
   // folder and nothing else.
   const managed = `${MOUNT}/data/${PREFIX}/managed/*`;
   const managedMeta = `${MOUNT}/metadata/${PREFIX}/managed/*`;
+  // Each stanza: its path and its capabilities.
+  const stanzas = [...writes.matchAll(/path "([^"]+)"\s*\{\s*capabilities = \[([^\]]*)\]/g)].map((m) => [m[1], m[2]]);
+  const caps = (name) => (stanzas.find(([n]) => n === name) || [name, ''])[1];
   if (
-    !writes.includes(`path "${managed}"`) ||
-    !writes.includes(`path "${managedMeta}"`) ||
-    writes.includes('"patch"') ||
-    writes.includes('"sudo"') ||
-    (writes.match(/^path "/gm) || []).length !== 2
+    stanzas.length !== 2 ||
+    !stanzas.some(([n]) => n === managed) ||
+    !stanzas.some(([n]) => n === managedMeta) ||
+    // The data: create, update, read. The metadata: those, list and patch.
+    /"(patch|delete|sudo)"/.test(caps(managed)) ||
+    !caps(managedMeta).includes('"patch"') ||
+    /"(delete|sudo)"/.test(caps(managedMeta))
   ) {
     return fail('the second hcl block of the documentation is not the managed write policy');
   }

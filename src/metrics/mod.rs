@@ -146,7 +146,7 @@ const APPROVAL_OUTCOMES: [&str; 4] = ["granted", "denied", "expired", "limit_rea
 /// The values of `ferrowarden_credential_creates_total{outcome}`: `created`,
 /// or the reason a create request was refused or failed (`other`: any other
 /// reason).
-const CREATE_OUTCOMES: [&str; 11] = [
+const CREATE_OUTCOMES: [&str; 12] = [
     "created",
     "approval_denied",
     "approval_pending",
@@ -157,6 +157,7 @@ const CREATE_OUTCOMES: [&str; 11] = [
     "credential_create_out_of_scope",
     "vault_write_failed",
     "vault_write_unknown",
+    "credential_create_unfinished",
     "other",
 ];
 /// The `stage` values of `ferrowarden_credential_rotations_total`.

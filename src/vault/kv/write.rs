@@ -7,16 +7,19 @@
 //! (`0` for a secret that must not exist yet). The server refuses it when the
 //! secret's current version is another, and that is [`FerroError::VaultConflict`]
 //! (never retried, never overwritten). Metadata cannot be written with
-//! check-and-set, so the only metadata write is the second step of a create
-//! of a secret that this very create made.
+//! check-and-set, so the only metadata write is the second step of a create,
+//! a merge patch that sets Ferrowarden's keys and keeps any other. Nothing
+//! here deletes anything: a delete could take versions another writer added.
 //!
 //! **A create** writes the data first (`cas = 0`, so a path that exists is
 //! never touched), then the metadata that binds the secret to its hosts
 //! (`ferrowarden_uris`, the approval flag, who created it). Until the second
 //! step has landed the secret has no binding, and a sync leaves it out
 //! (`no_binding`): it is never offered half made. If the second step fails
-//! the secret is removed again (`DELETE metadata`, which takes every version).
-//! The other order would write custom metadata onto a secret that already
+//! the data stays where it is, unbound, and the answer is
+//! [`FerroError::CredentialCreateUnfinished`]: a person binds or removes it
+//! (the same answer when the outcome of the data write is not known, since
+//! the listing cannot show an unbound secret). The other order would write custom metadata onto a secret that already
 //! exists before its existence had been checked.
 //!
 //! **A rotation** is two phases like on Vaultwarden (rotate.rs). The pending
@@ -206,16 +209,28 @@ impl Inner {
             .map_err(read_fail)?;
         let snap = parse_snapshot(&body)?;
         drop(body);
-        let version = match snap.version {
-            Some(v) => v,
-            // An answer without its metadata: the version is asked for, and
-            // must be the one the data is (the check-and-set refuses the write
-            // when it is not).
+        let (snap, version) = match snap.version {
+            Some(v) => (snap, v),
+            // An answer without its metadata: the version is read first, and
+            // then the data **of that version**, so that the data and the
+            // check-and-set are of the same version whatever is written
+            // meanwhile (a newer write makes the check-and-set refuse).
             None => {
-                self.authed(|t| async move { self.api.metadata(&t, mount, path).await })
+                let version = self
+                    .authed(|t| async move { self.api.metadata(&t, mount, path).await })
                     .await
                     .map_err(read_fail)?
-                    .current_version
+                    .current_version;
+                if version == 0 {
+                    return Err(FerroError::VaultItemGone);
+                }
+                let at = self
+                    .authed(
+                        |t| async move { self.api.data_version(&t, mount, path, version).await },
+                    )
+                    .await
+                    .map_err(read_fail)?;
+                (parse_snapshot(&at)?, version)
             }
         };
         if version == 0 {
@@ -270,11 +285,22 @@ impl Inner {
             // The path was taken (or was, once: a deleted secret keeps its
             // metadata): nothing was written, and the name is not free.
             FerroError::VaultConflict => FerroError::CredentialExists(rel.clone()),
+            // The outcome is not known: the secret may exist, unbound, and
+            // the listing cannot show an unbound secret. Only a person can
+            // tell.
+            FerroError::VaultWriteUnknown => {
+                tracing::warn!(
+                    reason = "data_write_unknown",
+                    "A new KV secret may exist without a binding (not offered to any agent)"
+                );
+                FerroError::CredentialCreateUnfinished(rel.clone())
+            }
             other => other,
         })?;
 
         // 2. The binding and the settings. Until this lands the secret is not
-        // offered.
+        // offered. It is merged into the custom metadata (`PATCH`): whatever
+        // else an operator put there meanwhile is kept.
         let mut custom = BTreeMap::new();
         custom.insert(BINDINGS_FIELD, new.uris.join(" "));
         if new.approval_required {
@@ -297,43 +323,17 @@ impl Inner {
         )?;
         let meta = meta.as_slice();
         let written = self
-            .authed(|t| async move { self.api.write_metadata(&t, mount, path, meta).await })
+            .authed(|t| async move { self.api.patch_metadata(&t, mount, path, meta).await })
             .await;
-        if let Err(first) = written {
-            // 3. Take the half-made secret back: the data was written by this
-            // call, and nobody can have bound it to anything.
-            let first_unknown = matches!(
-                first,
-                Fail::Api(ApiError::Unavailable | ApiError::RateLimited | ApiError::BadResponse)
+        if written.is_err() {
+            // The data stays where it is: nothing here may delete versions
+            // that another writer could have added since. It has no binding,
+            // so it is never offered, and a person has to finish or remove it.
+            tracing::warn!(
+                reason = "binding_not_written",
+                "A new KV secret could not be bound to its hosts: it exists without a binding (not offered to any agent) and needs a person"
             );
-            let undone = self
-                .authed(|t| async move { self.api.delete_metadata(&t, mount, path).await })
-                .await;
-            return Err(match undone {
-                Ok(()) if !first_unknown => {
-                    tracing::warn!(
-                        reason = "binding_not_written",
-                        "A new KV secret could not be bound to its hosts and was removed again"
-                    );
-                    FerroError::VaultWriteFailed
-                }
-                Ok(()) => {
-                    // The metadata may have been written too, and the delete
-                    // took everything: still nothing is left.
-                    tracing::warn!(
-                        reason = "binding_unknown_removed",
-                        "A new KV secret could not be bound to its hosts and was removed again"
-                    );
-                    FerroError::VaultWriteFailed
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        reason = "binding_not_written_not_removed",
-                        "A new KV secret could not be bound to its hosts and could not be removed again: it may exist without a binding (it is not offered to any agent)"
-                    );
-                    FerroError::VaultWriteUnknown
-                }
-            });
+            return Err(FerroError::CredentialCreateUnfinished(rel));
         }
         Ok(Some(map::secret_id(&self.id_key, &rel)))
     }
@@ -437,9 +437,6 @@ impl Inner {
         if record.id != rotation_id {
             return Err(FerroError::RotationMismatch(label.to_string()));
         }
-        let key = Self::password_key(&snap.data, label)?;
-        // The version the start wrote: gone (deleted or destroyed) is a state
-        // a person has to fix.
         let Some(started) = self.old_version(&path, record.version).await? else {
             return Err(FerroError::VaultConflict);
         };
@@ -462,11 +459,18 @@ impl Inner {
             return Err(FerroError::RotationMismatch(label.to_string()));
         }
         // A person changed the password since: not the one the rotation
-        // started from.
-        let same_password = match (started.data.get(&key), snap.data.get(&key)) {
-            (Some(then), Some(now)) => then.same_as(now),
-            _ => false,
-        };
+        // started from. The key is looked for in both versions and must be
+        // the same key with the same value (a person who removed `password`
+        // from a secret with another key would otherwise move the password
+        // to that key).
+        let key = Self::password_key(&started.data, label)?;
+        let same_password = Self::password_key(&snap.data, label).is_ok_and(|now_key| {
+            now_key == key
+                && match (started.data.get(&key), snap.data.get(&key)) {
+                    (Some(then), Some(now)) => then.same_as(now),
+                    _ => false,
+                }
+        });
         if !same_password {
             return Err(FerroError::VaultPasswordChanged);
         }
