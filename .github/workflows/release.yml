@@ -234,7 +234,9 @@ jobs:
 
   # ── SBOM: every dependency of the release, from Cargo.lock ───────────────────
   # A CycloneDX document listing each crate (name, version, licence, checksum)
-  # the release is built from. Runs on a dry run too. cargo-cyclonedx is a tool
+  # the release is built from, for every target (`--target all`: one SBOM is
+  # attested on every archive, so it must hold the Windows- and macOS-only
+  # crates too, not only the build host's). Runs on a dry run too. cargo-cyclonedx is a tool
   # of this job only, never a dependency of Ferrowarden; it is installed at a
   # pinned version with its own lock file.
   sbom:
@@ -260,7 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
-          cargo cyclonedx --format json --spec-version 1.5 --all-features --override-filename "ferrowarden-${version}.cdx"
+          cargo cyclonedx --format json --spec-version 1.5 --all-features --target all --override-filename "ferrowarden-${version}.cdx"
           mkdir -p dist
           mv "ferrowarden-${version}.cdx.json" dist/
           ls -l dist
@@ -308,11 +310,23 @@ jobs:
 
       # Binds the SBOM to each archive: `gh attestation verify` with
       # --predicate-type https://cyclonedx.org/bom shows it.
+      # attest-sbom reads `sbom-path` as one file name (no glob): find it.
+      - name: Find the SBOM file
+        id: sbom-file
+        run: |
+          set -euo pipefail
+          files=(sbom/ferrowarden-*.cdx.json)
+          if [ "${#files[@]}" -ne 1 ] || [ ! -f "${files[0]}" ]; then
+            echo "::error::expected exactly one SBOM, found: ${files[*]}"
+            exit 1
+          fi
+          echo "path=${files[0]}" >> "$GITHUB_OUTPUT"
+
       - name: Attest the SBOM
         uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
           subject-path: dist/ferrowarden-*
-          sbom-path: sbom/ferrowarden-*.cdx.json
+          sbom-path: ${{ steps.sbom-file.outputs.path }}
 
   # ── Upload to a draft release (tag pushes only) ──────────────────────────────
   # The only job with contents: write. It checks out no code and runs no code

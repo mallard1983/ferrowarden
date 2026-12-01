@@ -87,15 +87,19 @@ This checks a Sigstore signature that GitHub Actions made when the release workf
 
 ## 3. The SBOM lists what the release is built from
 
-The SBOM (`ferrowarden-X.Y.Z.cdx.json`) is generated from `Cargo.lock` by the release workflow and attested on each archive, so it is bound to the binaries you have:
+The SBOM (`ferrowarden-X.Y.Z.cdx.json`) is generated from `Cargo.lock` by the release workflow, for every target, and attested on each archive, so it is bound to the binaries you have. Take the SBOM **from the verified attestation**, so that what you scan is the one bound to your archive (not a file that could belong to another release):
 
 ```sh
 gh attestation verify ferrowarden-X.Y.Z-<target>.tar.gz \
   --repo mallard1983/ferrowarden \
-  --predicate-type https://cyclonedx.org/bom
+  --signer-workflow mallard1983/ferrowarden/.github/workflows/release.yml \
+  --predicate-type https://cyclonedx.org/bom \
+  --format json --jq '.[0].verificationResult.statement.predicate' > verified-sbom.cdx.json
 ```
 
-Feed the SBOM to the scanner you use (for example `grype sbom:ferrowarden-X.Y.Z.cdx.json`, or OSV-Scanner) to check the dependencies for known vulnerabilities, or read the licences: Ferrowarden depends on **no copyleft** crates, and every licence in the SBOM is a permissive one (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0 or similar).
+The command fails, and writes nothing useful, unless the attestation verifies. The SBOM attached to the release page should be the same document (`jq -S . verified-sbom.cdx.json` and `jq -S . ferrowarden-X.Y.Z.cdx.json` compare equal).
+
+Feed it to the scanner you use (for example `grype sbom:verified-sbom.cdx.json`, or OSV-Scanner) to check the dependencies for known vulnerabilities, or read the licences: Ferrowarden depends on **no copyleft** crates, and every licence in the SBOM is a permissive one (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0 or similar).
 
 ## What this proves, and what it does not
 
@@ -125,7 +129,7 @@ git config tag.gpgSign true
 To cut `vX.Y.Z`:
 
 1. Update the version in `Cargo.toml` (and `Cargo.lock`), turn the changelog's `Unreleased` section into `X.Y.Z`, write `docs/release-notes/vX.Y.Z.md`, and merge.
-2. On the merge commit: `git tag -s vX.Y.Z -m "Ferrowarden X.Y.Z"`, check it with `git verify-tag vX.Y.Z`, and `git push origin vX.Y.Z`.
+2. On the merge commit: `git tag -s vX.Y.Z -m "Ferrowarden X.Y.Z"`, check it against the keys on GitHub exactly as a user would ([step 1](#1-the-tag-is-signed-by-the-maintainer): the allowed-signers file from the API, then `git -c gpg.ssh.allowedSignersFile=... verify-tag vX.Y.Z`), and `git push origin vX.Y.Z`. (A plain `git verify-tag` needs `gpg.ssh.allowedSignersFile` set in your git config.)
 3. The release workflow verifies the tag's signature, builds, writes `SHA256SUMS` and the SBOM, attests the archives and uploads everything to a **draft** release.
 4. Check the draft (the files, and one archive with the commands above), paste the release notes, and publish it.
 5. In the next change, set `UPGRADE_FROM_TAG` in `scripts/ci-deploy-check.sh` to `vX.Y.Z`, so the deploy check upgrades from the release just made.
