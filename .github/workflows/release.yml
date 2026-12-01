@@ -204,6 +204,9 @@ jobs:
   checksums:
     name: Checksums
     needs: build
+    # Explicit: without it the job would be skipped whenever `verify-tag` was
+    # (a dry run), since a skipped job skips the jobs after it.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
