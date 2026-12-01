@@ -1,20 +1,20 @@
 <img src="../branding/assets/png/banners/ferrowarden-docs-header.png" width="100%" alt="">
 
-# Setup Guide
+# Setup guide
 
-This guide walks through a complete Ferrowarden deployment using Docker Compose. Ferrowarden runs as a sidecar to [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (it is not a fork or replacement, and is not affiliated with Vaultwarden or Bitwarden) and reads your vault itself, over the Bitwarden client protocol (the native vault backend). By the end you will have:
+This guide is for an operator setting up Ferrowarden in front of Vaultwarden with Docker Compose. Ferrowarden runs as a sidecar to [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (it is not a fork or replacement, and is not affiliated with or endorsed by Vaultwarden or Bitwarden) and reads your vault itself, over the Bitwarden client protocol (the [native backend](native-vault.md)). By the end you will have:
 
 - Vaultwarden running and configured, with an account and an API key
 - Ferrowarden signed in to that account and proxying credential requests
 - One agent key ready to use
 
-Using OpenBao or HashiCorp Vault instead of Vaultwarden? This guide is for the Vaultwarden stack; the KV backend has [its own deployment guide](deploy-kv.md) and Compose example.
+Using OpenBao or HashiCorp Vault instead of Vaultwarden? This guide is for the Vaultwarden stack. The KV backend has [its own deployment guide](deploy-kv.md) and Compose example.
 
-Upgrading from 0.1.0? The `bw-serve` container is gone from the default stack: read the [upgrade note](release-notes/v0.2.0.md#upgrading) first. Still on `bw-serve` in 0.2.0? Move to native on 0.2.0 first, then upgrade: [Upgrading from bw-serve](native-vault.md#upgrading-from-bw-serve).
+Upgrading from 0.1.0? The `bw-serve` container is gone from the default stack: read the [upgrade note](release-notes/v0.2.0.md#upgrading) first. Still on `bw-serve` in 0.2.0? Move to the native backend on 0.2.0 first, then upgrade: [Upgrading from bw-serve](native-vault.md#upgrading-from-bw-serve).
 
 ---
 
-## Get the Code
+## Get the code
 
 ```sh
 git clone https://github.com/mallard1983/ferrowarden.git
@@ -33,30 +33,30 @@ Run every command in this guide from the repository root.
 
 ### Windows development
 
-If building Ferrowarden from source on Windows, the MSVC Rust toolchain is required. The `ring` crate (pulled in by TLS support) requires a C compiler that the GNU toolchain does not provide without MinGW. With the MSVC toolchain and Visual Studio Build Tools installed, the build works out of the box.
+To build Ferrowarden from source on Windows you need the MSVC Rust toolchain. The `ring` crate (pulled in by TLS support) needs a C compiler that the GNU toolchain does not provide without MinGW. With the MSVC toolchain and Visual Studio Build Tools installed, the build needs nothing else.
 
 ```powershell
 rustup default stable-x86_64-pc-windows-msvc
 cargo build
 ```
 
-For the automated test environment setup, use the PowerShell script instead of the shell script:
+For the automated test environment, use the PowerShell script instead of the shell script:
 
 ```powershell
 .\scripts\dev-setup.ps1
 ```
 
-Both scripts perform identical steps. Use `dev-setup.sh` on Linux/Mac and `dev-setup.ps1` on Windows. The test stack is a Compose project of its own (`ferrowarden-test`) with its own secrets in `secrets-test/`, separate from the production `secrets/` used below; see [the test stack's project and secrets](cicd.md#the-test-stack-its-own-project-and-secrets).
+Both scripts perform the same steps: use `dev-setup.sh` on Linux and macOS and `dev-setup.ps1` on Windows. The test stack is a Compose project of its own (`ferrowarden-test`) with its own secrets in `secrets-test/`, separate from the production `secrets/` used below; see [the test stack's project and secrets](cicd.md#the-test-stack-its-own-project-and-secrets).
 
 ---
 
-## Step 0: Set Up TLS
+## Step 0: Set up TLS
 
-Ferrowarden requires TLS by default. The full TLS reference — including Pangolin/reverse-proxy setup, local CA generation, and installing the CA on Linux and Windows — is in **[docs/tls.md](tls.md)**.
+Ferrowarden serves TLS by default. The full reference, with reverse-proxy setup, a local CA, and installing the CA on Linux, macOS and Windows, is in **[TLS](tls.md)**.
 
-For a quick self-signed certificate to get started (the setup scripts do this automatically). Use EC P-256 with a `subjectAltName`: Windows' TLS stack (Schannel, used by `curl.exe` and PowerShell) cannot validate Ed25519 certificates, and most clients ignore a certificate's CN without a SAN. Add the host name agents will use (e.g. `DNS:ferro.example.lan`) to the SAN list.
+A self-signed certificate is enough to start (the setup scripts make one for you). Use EC P-256 with a `subjectAltName`: Windows' TLS stack (Schannel, used by `curl.exe` and PowerShell) cannot validate Ed25519 certificates, and most clients ignore a certificate's CN without a SAN. Add the host name agents will use (for example `DNS:ferro.example.lan`) to the SAN list.
 
-**Linux/Mac:**
+**Linux and macOS:**
 ```sh
 mkdir -p certs
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
@@ -78,17 +78,17 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 `
     -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' 2>$null
 ```
 
-`openssl` ships with Git for Windows. The `certs/` directory is gitignored — never commit cert files. (Docker Desktop on Windows/macOS does not enforce host file ownership, so no `chown` is needed there.)
+`openssl` ships with Git for Windows. The `certs/` directory is gitignored: never commit certificate files. (Docker Desktop on Windows and macOS does not enforce host file ownership, so no `chown` is needed there.)
 
-If the agent and Ferrowarden run on the same host (no network hop), you can skip TLS entirely with `FERROWARDEN_TLS_ENABLED=false`. Ferrowarden logs a prominent warning when this is set. See [Security: TLS](security.md#10-native-tls-transport-security) for when it is acceptable. Behind a TLS reverse proxy such as Pangolin, see [docs/tls.md](tls.md#pangolin).
+If the agent and Ferrowarden run on the same host (no network hop), you can turn TLS off with `FERROWARDEN_TLS_ENABLED=false`. Ferrowarden logs a prominent warning when this is set. The [Security model](security.md#10-native-tls-transport-security) says when that is acceptable. Behind a TLS reverse proxy such as Pangolin, see [TLS](tls.md#pangolin).
 
 ---
 
-## Step 1: Create Secret Files
+## Step 1: Create secret files
 
-Secret values are mounted as Docker secrets — files on disk that the containers read at startup. Create the `secrets/` directory and populate it. **Do not commit this directory.** Each file holds only the value — no trailing newline.
+Secret values are mounted as Docker secrets: files on disk that the containers read at startup. Create the `secrets/` directory and fill it. **Do not commit this directory.** Each file holds only the value, with no trailing newline.
 
-**Linux/Mac:**
+**Linux and macOS:**
 ```sh
 mkdir -p secrets
 
@@ -108,7 +108,7 @@ sudo chown 999:999 secrets/bw_master_password secrets/ferrowarden_admin_key \
 sudo chmod 600 secrets/*
 ```
 
-You will need `sudo` to write `bw_client_id` and `bw_client_secret` in Step 2 after this, or create them in Step 2 and `chown` them then.
+Writing `bw_client_id` and `bw_client_secret` in Step 2 needs `sudo` on Linux, because the `chown` above gave them to UID 999..
 
 **Windows (PowerShell):**
 ```powershell
@@ -130,13 +130,13 @@ $key   = -join (1..48 | ForEach-Object { $chars[[Security.Cryptography.RandomNum
 [IO.File]::WriteAllText("secrets\ferrowarden_admin_key", $key, [Text.UTF8Encoding]::new($false))
 ```
 
-Secret files must have no trailing newline — `[IO.File]::WriteAllText` with `UTF8Encoding($false)` handles this correctly on Windows (PowerShell's `Set-Content` and `Out-File` add a BOM or trailing newline by default).
+Secret files must have no trailing newline. `[IO.File]::WriteAllText` with `UTF8Encoding($false)` writes none on Windows (PowerShell's `Set-Content` and `Out-File` add a BOM or a trailing newline by default).
 
 ---
 
-## Step 2: First-Time Vaultwarden Setup
+## Step 2: First-time Vaultwarden setup
 
-Vaultwarden is your password manager: its web vault is where you create and manage the credentials agents use (and any other passwords — Bitwarden apps and browser extensions work with it too). The web vault is published on **https://127.0.0.1:8443** by default. To publish it elsewhere — on all interfaces for a reverse proxy such as Pangolin, or on your LAN — copy [`.env.example`](../.env.example) to `.env` and set `VAULTWARDEN_PUBLISH`, `VAULTWARDEN_DOMAIN` and, for direct LAN access, `VAULTWARDEN_CERT_SANS`. See [docs/tls.md](tls.md#the-vaultwarden-web-vault).
+Vaultwarden is your password manager: its web vault is where you create and manage the credentials agents use (and any other passwords; Bitwarden apps and browser extensions work with it too). The web vault is published on **https://127.0.0.1:8443** by default. To publish it elsewhere — on all interfaces for a reverse proxy such as Pangolin, or on your LAN — copy [`.env.example`](../.env.example) to `.env` and set `VAULTWARDEN_PUBLISH`, `VAULTWARDEN_DOMAIN` and, for direct LAN access, `VAULTWARDEN_CERT_SANS`. See [TLS](tls.md#the-vaultwarden-web-vault).
 
 New signups are disabled except while you create your first account. Start Vaultwarden with signups enabled:
 
@@ -149,7 +149,7 @@ $env:VAULTWARDEN_SIGNUPS_ALLOWED = 'true'; docker compose up -d vaultwarden; Rem
 
 This first runs the one-shot `internal-certs` service (`ferrowarden internal-certs`, from the Ferrowarden image: no Node.js, shell or openssl), which creates a private CA and Vaultwarden's certificate in the `internal-pki` volume, or keeps the ones already there. Vaultwarden serves **HTTPS** on the internal network, and Ferrowarden, which refuses plain-HTTP vault URLs, trusts that CA (`vault.ca_file`).
 
-Browse to **https://127.0.0.1:8443** (or your `VAULTWARDEN_DOMAIN`). Browsing directly, the browser warns about the certificate because it is issued by the internal CA; accept it, or install `ca.crt` from the `internal-pki` volume as a trusted CA (`docker compose cp internal-certs:/pki/ca.crt .` after a run). Behind a reverse proxy with its own certificate there is no warning.
+Browse to **https://127.0.0.1:8443** (or your `VAULTWARDEN_DOMAIN`). Browsing directly, the browser warns about the certificate because the internal CA issued it. Accept the warning, or install `ca.crt` from the `internal-pki` volume as a trusted CA (`docker compose cp internal-certs:/pki/ca.crt .` after a run). Behind a reverse proxy with its own certificate there is no warning.
 
 In the web vault:
 1. **Create account** with your email and the master password you wrote to `secrets/bw_master_password`.
@@ -167,24 +167,24 @@ In the web vault:
 
 4. Add at least one credential as a **Login** item (**Add → Login**). You can add more later.
 
-   - The item **name** is what agents use in `{{vault:name}}` placeholders. Names must be unique across login items — a duplicated name is refused as ambiguous.
-   - The item **password** is the default value substituted by `{{vault:name}}`. The username, TOTP code, notes and **custom fields** are available too (`{{vault:name:username}}`, `{{vault:name:field:api_key}}`, …) — store API keys as custom fields rather than separate items if you like. Secure notes work as well. Item and field names can contain any characters; agents get correctly quoted placeholders from the API.
-   - Items with **master password re-prompt** enabled are not available to agents, with or without approval — use it to mark credentials agents must never use.
-- The item **Website (URI)** decides where the credential may be sent. Add one URI per service it belongs to, e.g. `https://api.example.com` or `https://proxmox.lan:8006`. Ferrowarden refuses to send a credential to any other host, and an item with no URIs cannot be used. See [Security Model §13](security.md#13-credential-host-binding) for the matching rules.
+   - The item **name** is what agents use in `{{vault:name}}` placeholders. Names must be unique across login items: a duplicated name is refused as ambiguous.
+   - The item **password** is the default value substituted by `{{vault:name}}`. The username, TOTP code, notes and **custom fields** are available too (`{{vault:name:username}}`, `{{vault:name:field:api_key}}`, and so on), so you can store API keys as custom fields rather than as separate items. Secure notes work as well. Item and field names can contain any characters; agents get correctly quoted placeholders from the API.
+   - Items with **master password re-prompt** enabled are not available to agents, with or without approval. Use it to mark credentials that agents must never use.
+   - The item **Website (URI)** decides where the credential may be sent. Add one URI per service it belongs to, for example `https://api.example.com` or `https://proxmox.lan:8006`. Ferrowarden refuses to send a credential to any other host, and an item with no URIs cannot be used. [Security model, property 13](security.md#13-credential-host-binding) has the matching rules.
 
-   If the service lives on your private network (e.g. `192.168.1.0/24` or `proxmox.lan`), also add it to `allowed_targets` (`FERROWARDEN_ALLOWED_TARGETS`) — private and internal addresses are blocked by default.
+   If the service lives on your private network (for example `192.168.1.0/24` or `proxmox.lan`), also add it to `allowed_targets` (`FERROWARDEN_ALLOWED_TARGETS`): private and internal addresses are blocked by default.
 
-New items and URI changes are picked up automatically within `refresh_interval_secs` (default 5 minutes) — this is the day-to-day workflow: add or change a credential in the web vault, and agents can use it shortly after, without ever seeing it.
+New items and URI changes are picked up within `refresh_interval_secs` (default 5 minutes). This is the day-to-day workflow: add or change a credential in the web vault, and agents can use it shortly after, without ever seeing it.
 
 ---
 
-## Step 3: Start the Full Stack
+## Step 3: Start the full stack
 
 ```sh
 docker compose up -d
 ```
 
-Because `VAULTWARDEN_SIGNUPS_ALLOWED` is not set this time, this also restarts Vaultwarden with signups disabled. The web vault stays available for managing your credentials. Turn on two-step login for your account (**Settings → Security → Two-step login**) now that it is reachable.
+Because `VAULTWARDEN_SIGNUPS_ALLOWED` is not set this time, this also restarts Vaultwarden with signups disabled. The web vault stays available for managing your credentials. Now that it is reachable, turn on two-step login for your account (**Settings → Security → Two-step login**).
 
 Check that all services started cleanly:
 
@@ -207,9 +207,9 @@ If you see `VaultLocked` or connection errors, see [Troubleshooting](operations.
 
 ---
 
-## Step 4: Create an Agent Key
+## Step 4: Create an agent key
 
-The admin key (from `secrets/ferrowarden_admin_key`) is for operator use only. Create a separate key for each agent.
+The admin key (from `secrets/ferrowarden_admin_key`) is for the operator only. Create a separate agent key for each agent.
 
 ```sh
 # On Linux the file is owned by UID 999 with mode 600 (Step 1), so read it with sudo.
@@ -238,15 +238,15 @@ Response:
 
 `credentials` and `methods` are **required**: a key has no access until you say what it may use. `["*"]` allows everything (fine for a first test); `[]` allows nothing. For real agents, scope each key to the credentials it needs, for example `"credentials": ["uptime_kuma_*"], "methods": ["GET"]`. See [Staged rollout with scoped keys](operations.md#staged-rollout-with-scoped-keys).
 
-**The token is shown exactly once. Copy it and store it in your agent's configuration as an environment variable. It cannot be retrieved again — if it is lost, revoke it and create a new one.
+**The token is shown exactly once.** Copy it and store it in your agent's configuration, for example as an environment variable. It cannot be retrieved again: if it is lost, revoke the key and create a new one.
 
 ---
 
-## Step 5: Verify the Setup
+## Step 5: Verify the setup
 
-This walkthrough assumes the Login item from Step 2 is named `httpbin_token`, with any password and the URI `https://httpbin.org` — httpbin is a public service that echoes requests back, which makes the protections visible.
+This walkthrough assumes the Login item from Step 2 is named `httpbin_token`, with any password and the URI `https://httpbin.org`. httpbin is a public service that echoes requests back, which makes the protections visible.
 
-List available credentials (what the agent sees):
+List the available credentials (what the agent sees):
 
 ```sh
 AGENT_TOKEN="the-token-from-step-4"
@@ -301,7 +301,7 @@ The request is refused with `403` and nothing is sent.
 
 ---
 
-## Configuration Reference
+## Configuration reference
 
 See [`ferrowarden.toml.example`](../ferrowarden.toml.example) for all available settings with inline documentation.
 
@@ -336,7 +336,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `tls_cert_file` | `FERROWARDEN_TLS_CERT_FILE` | *(required when tls_enabled)* |
 | `tls_key_file` | `FERROWARDEN_TLS_KEY_FILE` | *(required when tls_enabled)* |
 | `allowed_targets` | `FERROWARDEN_ALLOWED_TARGETS` | *(empty)* — comma-separated CIDRs, IPs or host names of internal targets agents may reach |
-| `allow_private_targets` | `FERROWARDEN_ALLOW_PRIVATE_TARGETS` | `false` — allow all private/internal targets (the vault, Vaultwarden, stays blocked) |
+| `allow_private_targets` | `FERROWARDEN_ALLOW_PRIVATE_TARGETS` | `false` — allow all private and internal targets (the vault endpoint stays blocked) |
 | `enforce_credential_hosts` | `FERROWARDEN_ENFORCE_CREDENTIAL_HOSTS` | `true` — only send credentials to hosts in their vault item URIs |
 | `allow_http_credentials` | `FERROWARDEN_ALLOW_HTTP_CREDENTIALS` | `false` — credentials are only sent over `https`. `true` (read at startup, with a warning) also sends them over plain `http`, in clear text: with `enforce_credential_hosts` on, only to hosts whose vault item URI says `http://` explicitly (a URI without a scheme means `https`); with it off, to any target. Payment cards never go over `http`. See [security.md](security.md#13-credential-host-binding) |
 | `refresh_interval_secs` | `FERROWARDEN_REFRESH_INTERVAL_SECS` | `300` — sync/refresh interval; `0` disables |
@@ -373,9 +373,9 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 
 ---
 
-## Port Configuration
+## Port configuration
 
-Ferrowarden defaults to port **3000**. In a homelab this commonly collides with other services:
+Ferrowarden defaults to port **3000**, which often collides with other services in a homelab:
 
 | Service | Default port |
 |---|---|
@@ -395,11 +395,11 @@ ports:
   - "0.0.0.0:3443:3443"
 ```
 
-Both values must match — the `ports` mapping and the `FERROWARDEN_BIND_ADDR` inside the container.
+Both values must match: the `ports` mapping and the `FERROWARDEN_BIND_ADDR` inside the container.
 
 The agent then connects to `https://<ferrowarden-host>:3443` instead of the default `:3000`.
 
-If you are running Ferrowarden directly on the host (not Docker), set `bind_addr` in `ferrowarden.toml`:
+If you run Ferrowarden directly on the host (not in Docker), set `bind_addr` in `ferrowarden.toml`:
 
 ```toml
 bind_addr = "0.0.0.0:3443"
@@ -416,13 +416,13 @@ The `ferrowarden` image is a statically linked binary on `scratch`: no shell, no
 - Everything Ferrowarden writes must be on a volume. The agent key file (`/data/agent_keys.json`) and the approver file (`/data/approvers.json`) are on the `ferrowarden-keys` volume; if you enable the event file sink, put it under `/data` too (for example `/data/events/events.jsonl`).
 - Files you bind-mount (secrets, the TLS key) are still read as UID 999: see Steps 0 and 1.
 
-What the hardening covers, and what it does not: [Deployment Profiles](deployment-profiles.md).
+What the hardening covers, and what it does not: [Deployment profiles](deployment-profiles.md).
 
 ---
 
-## Running Without Docker
+## Running without Docker
 
-If you are running Ferrowarden directly on a host (development or bare-metal), you need a Vaultwarden account with a personal API key (see Step 2) and the URL it is served at. It must be `https://`; for a private CA, set `vault.ca_file` to the CA's PEM file.
+To run Ferrowarden directly on a host (development or bare metal), you need a Vaultwarden account with a personal API key (see Step 2) and the URL it is served at. The URL must be `https://`; for a private CA, set `vault.ca_file` to the CA's PEM file.
 
 ```sh
 export FERROWARDEN_VAULT__URL=https://your-vaultwarden-host
