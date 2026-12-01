@@ -2144,3 +2144,22 @@ fn only_a_digest_of_the_metrics_token_is_held() {
         .windows(token.len())
         .any(|w| w == token.as_bytes()));
 }
+
+#[test]
+fn the_admin_key_cannot_be_set_in_the_config_file() {
+    let from_file = crate::test_values::random_secret();
+    let cfg: Config = config::Config::builder()
+        .add_source(config::File::from_str(
+            &format!("unlock_mode = \"manual\"\nadmin_key = \"{from_file}\"\n"),
+            config::FileFormat::Toml,
+        ))
+        .build()
+        .unwrap()
+        .try_deserialize()
+        .unwrap();
+    // The field is skipped: what the file says is not read (and so is not
+    // taken for the key either: the key then comes from the environment or
+    // the load fails).
+    assert!(cfg.admin_key.is_empty());
+    assert!(!cfg.admin_key.contains(&from_file));
+}
