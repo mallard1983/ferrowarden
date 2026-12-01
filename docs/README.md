@@ -2,9 +2,9 @@
 
 # Documentation
 
-This is the index of Ferrowarden's documentation. Each page is listed once, under the reader who needs it, with the question it answers. A test (`cargo test`) fails when a page of `docs/` is missing from this index or a link in it points at nothing, so the list is complete.
+This is the index of Ferrowarden's documentation, for anyone deciding whether to run it, deploying it or using it. Each page is listed once, under the reader who needs it, with the question it answers. A test (`cargo test`) fails when a page of `docs/` is missing from this index or a link in it points at nothing, so the list is complete.
 
-Ferrowarden is a source-available credential proxy that runs alongside Vaultwarden. It is an independent project and is not affiliated with Vaultwarden or Bitwarden. The [project README](../README.md) is the short introduction.
+Ferrowarden is a source-available credential proxy that sits in front of Vaultwarden, OpenBao or HashiCorp Vault. It is an independent project and is not affiliated with or endorsed by any of them, or by Bitwarden. The [project README](../README.md) is the short introduction.
 
 - [Evaluating it](#evaluating-it): can I trust it with my credentials?
 - [Deploying it](#deploying-it): how do I run it, and how do I run it safely?
@@ -30,7 +30,7 @@ Read these in order to decide whether to run it.
 
 | Page | The question it answers |
 |---|---|
-| [Setup guide](setup.md) | How do I install it with Docker Compose, set up Vaultwarden, create the first key and make the first call? |
+| [Setup guide](setup.md) | How do I install it with Docker Compose in front of Vaultwarden, create the first key and make the first call? |
 | [Deployment profiles](deployment-profiles.md) | How much isolation should I put around it, and what does the hardened container do and not do? |
 | [TLS](tls.md) | How do I secure the agent's connection (a reverse proxy or a private CA), and how does the internal CA behind the Vaultwarden connection work and renew? |
 | [Deploying with OpenBao or HashiCorp Vault](deploy-kv.md) | How do I run Ferrowarden in front of a KV store, step by step? |
@@ -76,4 +76,4 @@ Read these in order to decide whether to run it.
 | [Changelog](../CHANGELOG.md) | Every change, release by release |
 | [Roadmap](../ROADMAP.md) | What is planned |
 | [Contributing](../CONTRIBUTING.md) | How to set up, test and propose a change |
-| [License](../LICENSE) | The Functional Source License (FSL-1.1-ALv2): source-available, not open source |
+| [Licence](../LICENSE) | The Functional Source License (FSL-1.1-ALv2): source-available, not open source |

@@ -148,7 +148,7 @@ The agent key is on the outer Ferrowarden request only. It is never forwarded.
 ## Checklist
 
 - [ ] Called `GET /v1/credentials` and confirmed the name exists before using it.
-- [ ] Placeholder syntax is exactly `{{vault:name}}` -- double braces, colon, no spaces.
+- [ ] Placeholder syntax is exactly `{{vault:name}}`: double braces, colon, no spaces. Copy it from the listing; a name with unusual characters is quoted there.
 - [ ] Target URL starts with `http://` or `https://`, and no placeholder is in its host or port.
 - [ ] The target is the service the credential belongs to (other hosts return 403).
 - [ ] `X-Agent-Key` is a header on the Ferrowarden request, not inside `request.headers`.
