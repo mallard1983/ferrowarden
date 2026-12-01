@@ -17,6 +17,11 @@
 //!     or one the operator listed in `allowed_targets` (that entry cannot
 //!     open a notifier, so a service that shares the notifier's address and
 //!     port cannot be allowed by name);
+//!   * Ferrowarden's own listeners (the API, the admin UI, the metrics port)
+//!     are never allowed: any address of this machine on one of their ports
+//!     is refused, whatever `allow_private_targets` and `allowed_targets`
+//!     say. A forward must not be a way round the listener each of them is
+//!     kept apart on;
 //!   * non-public addresses (loopback, RFC 1918, CGNAT, link-local, ULA, the
 //!     documentation and benchmarking ranges, …; see [`classify_v4`] and
 //!     [`classify_v6`] for the list) are allowed only when `allow_private_targets = true` or when they match
@@ -176,6 +181,23 @@ impl StdError for BlockedTarget {}
 /// the vault message does.
 const NOTIFIER_BLOCKED: &str = "Target is a notification endpoint, which agents may not call";
 
+/// Shown when a request names one of Ferrowarden's own listeners.
+const OWN_LISTENER_BLOCKED: &str =
+    "Target is one of Ferrowarden's own listeners, which agents may not call";
+
+/// Whether `ip` is an address of this machine: loopback, unspecified, or one
+/// that a socket can be bound to (the kernel refuses to bind an address that
+/// no interface has). A bound UDP socket sends nothing. Docker's published
+/// ports on another host's address cannot be told from any other address: see
+/// docs/security.md, section 16.
+fn is_local_address(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
 /// Shown when the vault's or a notifier's host name can't be resolved and
 /// never has been: without its addresses the deny list can't keep agents
 /// from reaching it by another name, so nothing is forwarded until it can.
@@ -197,6 +219,10 @@ pub struct TargetPolicy {
     /// Vaultwarden host name (lower-cased) and port — never a valid target.
     vault_host: Option<String>,
     vault_port: Option<u16>,
+    /// The ports Ferrowarden itself listens on (`bind_addr`, `ui.bind`,
+    /// `metrics.bind`): an address of this machine on one of them is never a
+    /// valid target.
+    own_ports: Vec<u16>,
     /// Host (lower-cased) and port of every notifier URL — never a valid
     /// target either.
     notifiers: Vec<(String, u16)>,
@@ -234,10 +260,23 @@ impl TargetPolicy {
         // holds the whole encrypted vault, or the KV store (`vault.kv.address`),
         // which holds the secrets and would take Ferrowarden's own token.
         let vault = Url::parse(cfg.vault.protected_url()).ok();
+        let mut own_ports: Vec<u16> = [
+            Some(cfg.bind_addr.as_str()),
+            cfg.ui.enabled().then_some(cfg.ui.bind.as_str()),
+            cfg.metrics.enabled().then_some(cfg.metrics.bind.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.trim().parse::<SocketAddr>().ok())
+        .map(|a| a.port())
+        .collect();
+        own_ports.sort_unstable();
+        own_ports.dedup();
         Self {
             allow_private: cfg.allow_private_targets,
             allowed_cidrs,
             allowed_hosts,
+            own_ports,
             vault_host: vault.as_ref().and_then(|u| u.host_str()).map(host_key),
             vault_port: vault.as_ref().and_then(|u| u.port_or_known_default()),
             notifiers: cfg
@@ -336,6 +375,13 @@ impl TargetPolicy {
         }
         if self.is_notifier_name(host) {
             return Err(NOTIFIER_BLOCKED.to_string());
+        }
+        // Ferrowarden's own listeners, on this machine's loopback, unspecified
+        // or any other local address: the admin UI and metrics listeners are
+        // kept off the agents' network, and a forward must not bring an agent
+        // to them. Like the vault, no setting opens this.
+        if self.own_ports.contains(&port) && is_local_address(ip) {
+            return Err(OWN_LISTENER_BLOCKED.to_string());
         }
         match classify(ip) {
             AddrClass::Forbidden => Err(format!("Target address {ip} is not routable")),

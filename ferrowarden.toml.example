@@ -83,7 +83,9 @@ enforce_credential_hosts = true
 
 # Private, loopback, link-local (cloud metadata) and other internal addresses
 # are blocked as targets by default. List the internal targets agents need:
-# CIDRs, single IPs, or host names, comma-separated. The vault endpoint is always blocked.
+# CIDRs, single IPs, or host names, comma-separated. The vault endpoint and
+# Ferrowarden's own listeners (this machine's addresses on bind_addr's, ui.bind's
+# and metrics.bind's ports) are always blocked.
 # allowed_targets = "192.168.1.0/24,proxmox.lan"
 
 # Allow ALL private/internal targets. Prefer allowed_targets.

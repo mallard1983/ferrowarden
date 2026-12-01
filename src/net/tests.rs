@@ -527,3 +527,138 @@ async fn a_name_that_is_allowed_cannot_reach_a_notifier_through_its_address() {
         .collect();
     assert!(addrs.iter().any(|a| a.ip() == notifier), "{addrs:?}");
 }
+
+// ── Ferrowarden's own listeners ──────────────────────────────────────────────
+
+/// A configuration with the three listeners on known ports.
+fn own_listeners_cfg(allowed: &str, allow_private: bool) -> Config {
+    let mut c = cfg(allowed, allow_private);
+    c.bind_addr = "0.0.0.0:3000".to_string();
+    c.ui.bind = "127.0.0.1:3001".to_string();
+    c.metrics.bind = "[::1]:9095".to_string();
+    c
+}
+
+/// The address of this machine's primary interface, when it has one.
+fn machine_address() -> Option<IpAddr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("192.0.2.1:9").ok()?;
+    let ip = probe.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+#[test]
+fn local_addresses_are_told_from_other_hosts() {
+    for local in [
+        "127.0.0.1",
+        "127.0.0.2",
+        "::1",
+        "0.0.0.0",
+        "::",
+        "::ffff:127.0.0.1",
+    ] {
+        assert!(is_local_address(local.parse().unwrap()), "{local}");
+    }
+    // Documentation addresses are nobody's.
+    for other in ["192.0.2.77", "198.51.100.7", "2001:db8::77"] {
+        assert!(!is_local_address(other.parse().unwrap()), "{other}");
+    }
+    if let Some(ip) = machine_address() {
+        assert!(is_local_address(ip), "{ip}");
+    }
+}
+
+#[tokio::test]
+async fn the_own_listeners_are_refused_even_when_private_targets_are_allowed() {
+    for (allowed, allow_private) in [("", true), ("127.0.0.0/8, ::1, 10.0.0.0/8", false)] {
+        let p = TargetPolicy::from_config(&own_listeners_cfg(allowed, allow_private));
+        for url in [
+            "http://127.0.0.1:3001/ui/approve/x",
+            "https://127.0.0.1:3001/",
+            "http://[::1]:3000/v1/forward",
+            "http://127.0.0.1:3000/",
+            "http://[::1]:9095/metrics",
+            "http://127.0.0.1:9095/metrics",
+            "http://127.0.0.2:3001/",
+            "http://[::ffff:127.0.0.1]:3001/",
+        ] {
+            let err = p.check_url(&Url::parse(url).unwrap()).await.unwrap_err();
+            let text = blocked_with(Err(err));
+            assert!(text.contains("own listeners"), "{url}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_port_on_loopback_is_still_allowed_when_private_targets_are() {
+    let p = TargetPolicy::from_config(&own_listeners_cfg("", true));
+    for url in [
+        "http://127.0.0.1:3002/",
+        "http://[::1]:3001/",
+        "http://127.0.0.1:80/",
+    ] {
+        // [::1]:3001 is the UI's port: refused. The others are not.
+        let r = p.check_url(&Url::parse(url).unwrap()).await;
+        if url.contains("[::1]:3001") {
+            assert!(r.is_err(), "{url}");
+        } else {
+            r.unwrap_or_else(|e| panic!("{url}: {e:?}"));
+        }
+    }
+    // Without the setting, loopback is refused as ever, own port or not.
+    let p = TargetPolicy::from_config(&own_listeners_cfg("", false));
+    assert!(p
+        .check_url(&Url::parse("http://127.0.0.1:3002/").unwrap())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_local_address_that_is_not_loopback_is_refused_on_a_listener_port() {
+    let Some(ip) = machine_address() else {
+        return; // no interface to try
+    };
+    let p = TargetPolicy::from_config(&own_listeners_cfg("", true));
+    let host = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let own = p
+        .check_url(&Url::parse(&format!("http://{host}:3001/")).unwrap())
+        .await
+        .unwrap_err();
+    assert!(blocked_with(Err(own)).contains("own listeners"));
+    // The same address on another port is an ordinary private one (allowed
+    // here), and a public one is allowed on any port.
+    if classify(ip) == AddrClass::Internal {
+        p.check_url(&Url::parse(&format!("http://{host}:3999/")).unwrap())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_resolver_path_refuses_the_own_listeners_too() {
+    let p = Arc::new(TargetPolicy::from_config(&own_listeners_cfg("", true)));
+    // `localhost` resolves to loopback: allowed with private targets, except
+    // on a listener's port.
+    let resolver = p.resolver(3001);
+    let res = resolver.resolve("localhost".parse().unwrap()).await;
+    let err = res.err().expect("refused");
+    assert!(err
+        .downcast_ref::<BlockedTarget>()
+        .is_some_and(|b| b.0.contains("own listeners")));
+    let resolver = p.resolver(3999);
+    assert!(resolver.resolve("localhost".parse().unwrap()).await.is_ok());
+}
+
+#[test]
+fn only_enabled_listeners_count() {
+    let mut c = cfg("", true);
+    c.ui.bind = String::new();
+    c.metrics.bind = String::new();
+    let p = TargetPolicy::from_config(&c);
+    assert_eq!(p.own_ports, vec![3000]);
+    let p = TargetPolicy::from_config(&own_listeners_cfg("", true));
+    assert_eq!(p.own_ports, vec![3000, 3001, 9095]);
+}

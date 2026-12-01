@@ -336,7 +336,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `tls_cert_file` | `FERROWARDEN_TLS_CERT_FILE` | *(required when tls_enabled)* |
 | `tls_key_file` | `FERROWARDEN_TLS_KEY_FILE` | *(required when tls_enabled)* |
 | `allowed_targets` | `FERROWARDEN_ALLOWED_TARGETS` | *(empty)* — comma-separated CIDRs, IPs or host names of internal targets agents may reach |
-| `allow_private_targets` | `FERROWARDEN_ALLOW_PRIVATE_TARGETS` | `false` — allow all private and internal targets (the vault endpoint stays blocked) |
+| `allow_private_targets` | `FERROWARDEN_ALLOW_PRIVATE_TARGETS` | `false` — allow all private and internal targets (the vault endpoint, the notifiers and Ferrowarden's own listeners stay blocked) |
 | `enforce_credential_hosts` | `FERROWARDEN_ENFORCE_CREDENTIAL_HOSTS` | `true` — only send credentials to hosts in their vault item URIs |
 | `allow_http_credentials` | `FERROWARDEN_ALLOW_HTTP_CREDENTIALS` | `false` — credentials are only sent over `https`. `true` (read at startup, with a warning) also sends them over plain `http`, in clear text: with `enforce_credential_hosts` on, only to hosts whose vault item URI says `http://` explicitly (a URI without a scheme means `https`); with it off, to any target. Payment cards never go over `http`. See [security.md](security.md#13-credential-host-binding) |
 | `refresh_interval_secs` | `FERROWARDEN_REFRESH_INTERVAL_SECS` | `300` — sync/refresh interval; `0` disables |
