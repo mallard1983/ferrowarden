@@ -174,7 +174,7 @@ When `FERROWARDEN_KEYS_FILE` is configured, agent keys survive container restart
 
 **Why SHA-256 for tokens and not bcrypt/argon2?**  Bcrypt and argon2 exist to protect low-entropy secrets (passwords) against offline brute-force. Agent tokens are 48 random alphanumeric characters (~286 bits of entropy). SHA-256 preimage attacks against 286-bit secrets are computationally infeasible. The deliberate slowness of bcrypt/argon2 would add latency to every authentication request with no security benefit against an attacker who would need to try 2^286 values regardless of hash speed.
 
-**What is stored:** A JSON array of `{ id, name, token_hash, created_at }` entries. The `token_hash` is the hex-encoded SHA-256 of the plaintext token. The plaintext is gone after the create response: it is not stored anywhere. In memory it is a wiped buffer that lives until the response has been written, and the HTTP stack holds a copy of the response bytes until they are sent.
+**What is stored:** A JSON array of entries with nine fields (`StoredKey`, `src/keys.rs`): `id`, `name`, `token_hash`, `created_at` and the key's policy, as the next paragraphs list it. The `token_hash` is the hex-encoded SHA-256 of the plaintext token. The plaintext is gone after the create response: it is not stored anywhere. In memory it is a wiped buffer that lives until the response has been written, and the HTTP stack holds a copy of the response bytes until they are sent.
 
 **Atomic writes:** The key file is written via a rename: a new temporary file with a random name in the same directory (created exclusively, mode 0600, so an existing file or symlink at that name is never opened or truncated), synced, then renamed over the key file; on failure the temporary file is removed. A crash or power loss during a write should not leave a corrupt key file — the rename is atomic on the OS filesystems Ferrowarden targets. The old file remains until the rename succeeds, and the temporary file never shares a name with the key file, whatever the key file is called. **Fail closed:** only a key file that does not exist counts as an empty store (first run). One that exists but cannot be read (permissions, an unreachable directory) stops startup with an error that names it, instead of starting with no agent keys.
 
@@ -480,10 +480,15 @@ Before going to production:
 
 ## Dependency Security
 
-The project uses `cargo audit` to scan for known vulnerabilities in dependencies. Run it regularly:
+The project uses `cargo audit` to scan `Cargo.lock` for known vulnerabilities in dependencies, in two places:
+
+- **The release workflow** runs it in its `audit` job before anything is built. A known vulnerability in a crate the release is built from **stops the release**; "unmaintained" and "yanked" warnings are shown and do not. It runs on a dry run too.
+- **A weekly run** (`.github/workflows/audit.yml`, Mondays, on the default branch) repeats the check, so an advisory published after the last release is noticed within a week. When it finds a vulnerability it opens one GitHub issue, or updates it, and closes it when a later run is clean. It is not a required check and fails no pull request.
+
+CI does not run it on every pull request. You can run it yourself at any time:
 
 ```sh
 cargo audit
 ```
 
-`cargo audit` is not run by CI; run it before you deploy a release, because its answer changes with the advisory database and this page cannot say what it will report today. At the initial release (v0.1.0) the only finding was one warning: `chrono` (the datetime library) is marked as unmaintained. A later run also lists `basic-toml`, which `askama_derive` uses at build time, as unmaintained. These are maintenance notices, not vulnerabilities, and there is no replacement with equivalent functionality yet. A vulnerability advisory is a different matter: it is fixed by updating the dependency (`cargo update -p <crate>`), not accepted. Subscribe to the [RustSec advisory database](https://rustsec.org/) for new advisories.
+Its answer changes with the advisory database, so this page cannot say what it will report today. A vulnerability advisory is fixed by updating the dependency (`cargo update -p <crate>`), not accepted. The one exception mechanism is the reviewed list in [`.cargo/audit.toml`](../.cargo/audit.toml), each entry with the reason it does not apply; it is empty. That file also records the two warnings the audit shows today and why they do not stop a release: `chrono` (the datetime library) is marked as unmaintained, and so is `basic-toml`, which `askama_derive` uses at build time only. These are maintenance notices, not vulnerabilities, and there is no replacement with equivalent functionality yet. Subscribe to the [RustSec advisory database](https://rustsec.org/) for new advisories.
