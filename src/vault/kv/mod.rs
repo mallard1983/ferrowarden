@@ -8,7 +8,8 @@
 //! - **A token, in memory only.** There is no master password. "Unlocked"
 //!   means Ferrowarden holds a token the server accepts ([`auth`]). It is
 //!   renewed by a background timer, replaced by a new AppRole login when it
-//!   cannot be renewed, and dropped by `lock()` (which revokes nothing).
+//!   cannot be renewed, and dropped by `lock()` (which revokes nothing). A graceful
+//!   stop revokes an AppRole token (`Vault::shutdown`).
 //! - **Metadata, never values, between requests.** A sync lists the prefix
 //!   recursively and reads each secret's metadata and the names of its data
 //!   keys ([`map`] says why the keys are read and the values are not kept).

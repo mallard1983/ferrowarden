@@ -45,4 +45,4 @@ Out of scope:
 
 ## Dependencies
 
-`cargo audit` is run before releases. Known advisories and their assessment are listed in [docs/security.md](docs/security.md#dependency-security).
+`cargo audit` checks `Cargo.lock` against the RustSec advisory database in two places: the release workflow runs it before it builds anything, and a known vulnerability stops the release; and a weekly scheduled run on the default branch opens (or updates) one GitHub issue when it finds one. "Unmaintained" and "yanked" warnings do not stop a release. Reviewed exceptions, each with its reason, are in [`.cargo/audit.toml`](.cargo/audit.toml). The advisories that bear on how Ferrowarden uses a crate are discussed in [docs/security.md](docs/security.md#dependency-security).
