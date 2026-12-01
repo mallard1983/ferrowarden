@@ -171,6 +171,21 @@ impl Feed {
     }
 }
 
+/// A feed that hands every event it is offered to the returned receiver, for
+/// tests of what reaches the notifier (and so what does not reach anything
+/// else).
+#[cfg(test)]
+pub(crate) fn test_feed() -> (Feed, mpsc::Receiver<Arc<SecurityEvent>>) {
+    let (tx, rx) = mpsc::channel(64);
+    let feed = Feed {
+        tx,
+        categories: CategorySet::of(&Category::DEFAULT),
+        pending_dropped: Arc::new(AtomicU64::new(0)),
+        stats: Arc::new(Stats::default()),
+    };
+    (feed, rx)
+}
+
 // ── The handle the rest of the program holds ──────────────────────────────────
 
 /// Result of one sender in a test notification.

@@ -551,11 +551,18 @@ impl UiConfig {
         Ok(warnings)
     }
 
-    /// The link to one approval in the admin UI, `<public_url>/approvals/<id>`,
-    /// or `None` without `ui.public_url`. `id` is a URL-safe token.
-    pub fn approval_link(&self, id: &str) -> Option<String> {
+    /// The link in the prompt of one approval,
+    /// `<public_url>/approvals/<id>?k=<token>`, or `None` without
+    /// `ui.public_url`. `id` and `token` are URL-safe. The token is the
+    /// approval's own secret ([`crate::approvals::LinkToken`]): the page
+    /// behind the link needs it as well as the id. It is in the query, not the
+    /// path, so that the path stays the one every log and metric already
+    /// treats as non-secret; the UI answers every page with
+    /// `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, and
+    /// Ferrowarden logs no request URL.
+    pub fn approval_link(&self, id: &str, token: &str) -> Option<String> {
         let base = self.public_url.trim().trim_end_matches('/');
-        (!base.is_empty()).then(|| format!("{base}/approvals/{id}"))
+        (!base.is_empty()).then(|| format!("{base}/approvals/{id}?k={token}"))
     }
 
     fn validate_public_url(&self) -> FerroResult<()> {

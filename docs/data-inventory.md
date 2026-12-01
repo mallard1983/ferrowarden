@@ -166,6 +166,7 @@ Nothing here is written to disk by Ferrowarden. Everything is lost when the proc
 | Approvals and grants | A pending approval for `approval.pending_ttl_secs` (10 minutes by default); a grant for the minutes the approver chose, at most `approval.max_grant_minutes` (8 hours by default) | n/a (no value) | A revocation or policy change of the key, a lock, a restart ([approvals.md](approvals.md#what-ends-a-grant-or-an-approval)) |
 | Admin UI sessions, CSRF tokens, pending two-step sign-ins, lockout counters | A session: 15 minutes idle, 8 hours at most (defaults); a pending sign-in: 3 minutes; lockouts: 15 minutes | Session ids are held as SHA-256 digests only. A pending two-step sign-in holds the login hash in a wiped buffer | Sign-out, expiry, a restart |
 | The key behind the notification link forms | The life of the process | Yes | A restart ends every open form |
+| The SHA-256 digest of each pending approval's **link token** (the token itself is in the notification, and in the memory of the code that writes it for the length of that call) | While the approval is pending | The token: yes (`Zeroizing`). The digest: n/a | A decision, expiry, a revocation or policy change of the key, a lock, a restart |
 | The event ring buffer behind `GET /v1/admin/audit` | The last `events.buffer_size` events (1000 by default) | n/a | A restart |
 | Rate-limit tables, DNS answers for the deny list, metric values | The life of the process | n/a | A restart |
 

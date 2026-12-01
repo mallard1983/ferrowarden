@@ -1648,3 +1648,66 @@ async fn a_lock_found_at_startup_is_reported_once_for_each_locked_approver() {
     assert_eq!(details["found_at_startup"], true);
     assert!(!all_events_text(&s.state).contains(&locked));
 }
+
+#[tokio::test]
+async fn the_prompts_link_carries_the_approvals_token_and_nothing_else_has_it() {
+    let s = setup(|c| c.ui.public_url = "https://fw.example.com".into()).await;
+    // The notifier is the one reader of the link.
+    let (feed, mut prompts) = crate::notify::test_feed();
+    s.state.events.attach_notifier(feed);
+    let (_, token) = s.key("agent-a", "[]").await;
+    let (st, resp) = fwd(&s.app, &token, s.payload("sensitive")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    let id = resp["approval_id"].as_str().unwrap().to_string();
+
+    // One prompt, with the link `<public_url>/approvals/<id>?k=<token>`.
+    let prompt = prompts.try_recv().expect("the prompt reached the notifier");
+    assert!(prompts.try_recv().is_err(), "one prompt");
+    let link = prompt.ferrowarden.details.as_ref().unwrap()["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let prefix = format!("https://fw.example.com/approvals/{id}?k=");
+    let link_token = link.strip_prefix(&prefix).expect("the link has its token");
+    assert_eq!(link_token.len(), 43, "256 bits as URL-safe base64");
+    // It is the token the page behind the link needs, and no other is.
+    assert!(s
+        .state
+        .approvals
+        .get_with_link(&id, link_token, chrono::Utc::now())
+        .is_some());
+    assert!(s
+        .state
+        .approvals
+        .get_with_link(&id, "x", chrono::Utc::now())
+        .is_none());
+
+    // It is nowhere the agent, the admin API, an event, a log of events or a
+    // `Debug` line can see: not in what the agent was told, not in the admin
+    // listing, not in the events of the buffer.
+    let (st, listing) = admin(&s.app, "GET", "/v1/admin/approvals", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let events = all_events_text(&s.state);
+    let views = format!("{:?}", s.state.approvals.list(chrono::Utc::now()));
+    for (what, text) in [
+        ("the forward response", resp.to_string()),
+        ("the admin listing", listing.to_string()),
+        ("the events", events.clone()),
+        ("a view", views),
+    ] {
+        assert!(!text.contains(link_token), "{what}");
+        assert!(!text.contains("?k="), "{what}");
+        assert!(!text.contains("fw.example.com/approvals"), "{what}");
+    }
+    // The requested event is there, without a link.
+    let requested = events_of(&s.state, "approval_requested");
+    assert_eq!(requested.len(), 1);
+    assert!(requested[0]["ferrowarden"]["details"].get("link").is_none());
+
+    // A retry reuses the open approval: no second prompt, no second token.
+    let (st, again) = fwd(&s.app, &token, s.payload("sensitive")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(again["approval_id"], id.as_str());
+    assert!(prompts.try_recv().is_err());
+    assert!(!again.to_string().contains(link_token));
+}

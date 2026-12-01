@@ -1144,6 +1144,58 @@ fn a_stalled_notifier_queue_never_blocks_emit_and_drops_are_counted() {
 }
 
 #[tokio::test]
+async fn the_link_of_a_prompt_reaches_the_notifier_and_no_sink_buffer_or_metric() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let log = EventLog::with_sinks(
+        100,
+        1000,
+        vec![crate::events::sinks::Sink::new(
+            "memory",
+            crate::events::sinks::SinkKind::Memory(lines.clone()),
+        )],
+    );
+    let (feed, mut prompts) = super::test_feed();
+    log.attach_notifier(feed);
+    // A token made for this run, so that no value is written in the source.
+    let marker = crate::test_values::random_secret();
+    let link = format!("https://fw.example.com/approvals/abc?k={marker}");
+    let event = crate::approvals::requested_event(
+        &ctx_from("172.20.0.5"),
+        &pending_view("https://pve.example.com:8006/x"),
+    );
+    log.emit_with_link(event, Some(link.clone()));
+    // The notifier's copy has the link, and the prompt text carries it.
+    let seen = prompts.try_recv().expect("one event for the notifier");
+    let details = seen.ferrowarden.details.as_ref().unwrap();
+    assert_eq!(details["link"], link.as_str());
+    let (mut e, _) = engine();
+    let out = e.process(Instant::now(), &seen);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].webhook_body().to_string().contains(&marker));
+    // The buffer and the sinks hold the event as it is, without it.
+    log.flush().await;
+    let buffered = serde_json::to_string(&log.recent(10)).unwrap();
+    assert!(!buffered.contains(&marker));
+    assert_eq!(log.recent(10).len(), 1);
+    let written = lines.lock().unwrap().join("\n");
+    assert!(written.contains("approval_requested"));
+    assert!(!written.contains(&marker) && !written.contains("?k="));
+    // Plain `emit` has no link at all.
+    log.emit(crate::approvals::requested_event(
+        &ctx_from("172.20.0.5"),
+        &pending_view("https://pve.example.com:8006/x"),
+    ));
+    let seen = prompts.try_recv().unwrap();
+    assert!(seen
+        .ferrowarden
+        .details
+        .as_ref()
+        .unwrap()
+        .get("link")
+        .is_none());
+}
+
+#[tokio::test]
 async fn overflow_is_reported_in_a_notification_and_other_sinks_are_unaffected() {
     let recv = receiver(vec![], Duration::ZERO).await;
     let cfg = NotifyConfig {
@@ -1858,11 +1910,11 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
 }
 
 fn prompt(url: &str, link: Option<&str>) -> Notification {
-    let ev = crate::approvals::requested_event(
-        &ctx_from("172.20.0.5"),
-        &pending_view(url),
-        link.map(str::to_string),
-    );
+    let mut ev = crate::approvals::requested_event(&ctx_from("172.20.0.5"), &pending_view(url));
+    if let Some(link) = link {
+        // As `EventLog::emit_with_link` gives it to the notifier.
+        ev = ev.detail("link", link);
+    }
     let (mut e, _) = engine();
     let mut out = e.process(Instant::now(), &ev);
     assert_eq!(out.len(), 1, "one prompt per new approval");
@@ -1956,8 +2008,8 @@ fn a_forged_link_in_an_event_is_not_shown() {
         let ev = crate::approvals::requested_event(
             &ctx_from("172.20.0.5"),
             &pending_view("https://pve.example.com:8006/x"),
-            Some(link.to_string()),
-        );
+        )
+        .detail("link", link);
         EventFields::from_event(Category::Approval, &ev, 1)
             .approval
             .unwrap()
@@ -1983,7 +2035,7 @@ fn every_new_approval_is_notified_once_and_is_not_held_back_by_the_limits() {
     let ev = |id: &str| {
         let mut v = pending_view("https://pve.example.com:8006/x");
         v.id = id.to_string();
-        crate::approvals::requested_event(&ctx_from("172.20.0.5"), &v, None)
+        crate::approvals::requested_event(&ctx_from("172.20.0.5"), &v)
     };
     // Same key, an interval of 60 s: two approvals, two prompts.
     let (mut e, stats) = engine();
@@ -2060,7 +2112,7 @@ fn the_approval_category_is_part_of_the_category_set() {
 fn an_approval_id_keeps_its_url_safe_characters() {
     let mut v = pending_view("https://pve.example.com:8006/x");
     v.id = "Ab-_9zZ-_Q0123456789abcd".into();
-    let ev = crate::approvals::requested_event(&ctx_from("172.20.0.5"), &v, None);
+    let ev = crate::approvals::requested_event(&ctx_from("172.20.0.5"), &v);
     let f = EventFields::from_event(Category::Approval, &ev, 1);
     assert_eq!(f.approval.unwrap().id, "Ab-_9zZ-_Q0123456789abcd");
 }
@@ -2110,8 +2162,10 @@ fn create_view() -> crate::approvals::PendingView {
 }
 
 fn create_prompt(view: &crate::approvals::PendingView, link: Option<&str>) -> Notification {
-    let ev =
-        crate::approvals::requested_event(&ctx_from("172.20.0.5"), view, link.map(str::to_string));
+    let mut ev = crate::approvals::requested_event(&ctx_from("172.20.0.5"), view);
+    if let Some(link) = link {
+        ev = ev.detail("link", link);
+    }
     let (mut e, _) = engine();
     let mut out = e.process(Instant::now(), &ev);
     assert_eq!(out.len(), 1, "one prompt per new approval");
@@ -2704,7 +2758,7 @@ fn hostile_names_in_a_digest_are_cleaned() {
 // ── The cap and the sessions in the prompt ────────────────────────────────────
 
 fn prompt_of(view: crate::approvals::PendingView) -> Notification {
-    let ev = crate::approvals::requested_event(&ctx_from("172.20.0.5"), &view, None);
+    let ev = crate::approvals::requested_event(&ctx_from("172.20.0.5"), &view);
     let (mut e, _) = engine();
     let mut out = e.process(Instant::now(), &ev);
     assert_eq!(out.len(), 1);

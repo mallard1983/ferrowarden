@@ -1598,16 +1598,16 @@ fn the_public_url_is_validated_and_makes_the_approval_link() {
     );
 
     let mut ui = UiConfig::default();
-    assert_eq!(ui.approval_link("abc"), None);
+    assert_eq!(ui.approval_link("abc", "tok"), None);
     ui.public_url = "https://fw.example.com/".into();
     assert_eq!(
-        ui.approval_link("abc").as_deref(),
-        Some("https://fw.example.com/approvals/abc")
+        ui.approval_link("abc", "tok").as_deref(),
+        Some("https://fw.example.com/approvals/abc?k=tok")
     );
     ui.public_url = "https://fw.example.com/base".into();
     assert_eq!(
-        ui.approval_link("abc").as_deref(),
-        Some("https://fw.example.com/base/approvals/abc")
+        ui.approval_link("abc", "tok").as_deref(),
+        Some("https://fw.example.com/base/approvals/abc?k=tok")
     );
 }
 

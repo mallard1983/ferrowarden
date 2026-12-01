@@ -203,7 +203,7 @@ The `approval` category is on by default, because an approval nobody hears about
 | target host **and port** | Shown with `:port` when the port is not the default |
 | **path** | As the agent sent it, **without the query string or fragment**, cut to 200 characters, printable ASCII only. It may contain placeholders such as `{{vault:name:username}}`, which are names, never values |
 | approval id, when it closes | |
-| link | `<ui.public_url>/approvals/<id>` when `ui.public_url` is set (it leads to a page that needs no sign-in: it approves with an approver's one-time code, and the prompt says so); otherwise the text says to open the Approvals page of the admin UI |
+| link | `<ui.public_url>/approvals/<id>?k=<token>` when `ui.public_url` is set (it leads to a page that needs no sign-in: it approves with an approver's one-time code, and the prompt says so). The token in it is the approval's own secret and is **in the notification only**: treat the message as the key to that one approval's page, and use a notifier you trust (the webhook, ntfy, Pushover and the others carry it to the approver's device); otherwise the text says to open the Approvals page of the admin UI |
 
 Still never in it: credential values (none has been read yet), the query string, headers, the body, tokens or anything the vault backend said. The path is chosen by the agent: treat it as text from the agent. If a notifier crossing a network you do not control is a concern, use an `https://` notifier, or leave `approval` out of `events` and watch the Approvals page of the admin UI instead.
 

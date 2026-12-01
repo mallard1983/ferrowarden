@@ -80,7 +80,7 @@ fn pending_id(c: Check) -> (String, bool, Option<WaiterGuard>) {
             guard,
             ..
         } => (view.id, created, Some(guard)),
-        Check::Pending { view, created } => (view.id, created, None),
+        Check::Pending { view, created, .. } => (view.id, created, None),
         Check::Granted => panic!("granted"),
         Check::Denied => panic!("denied"),
         Check::LimitReached => panic!("limit reached"),
@@ -432,7 +432,7 @@ fn held_requests_per_key_are_limited_and_counted_until_they_end() {
     assert!(g1.is_some() && g2.is_some());
     // The third is not held: it is told to retry at once.
     match a.check(&s, &["pve"], &c, t0()) {
-        Check::Pending { view, created } => {
+        Check::Pending { view, created, .. } => {
             assert_eq!(view.id, id);
             assert!(!created);
         }
@@ -867,16 +867,12 @@ fn the_views_say_what_a_create_asks_for_and_never_a_value() {
 
     // The prompt event names the kind and what is asked.
     let ctx = RequestContext::new("127.0.0.1".parse().unwrap());
-    let e = serde_json::to_value(requested_event(
-        &ctx,
-        &v,
-        Some("https://ui/approvals/x".into()),
-    ))
-    .unwrap();
+    let e = serde_json::to_value(requested_event(&ctx, &v)).unwrap();
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["kind"], "create");
     assert_eq!(d["create"]["name"], "agent_keycloak_admin");
-    assert_eq!(d["link"], "https://ui/approvals/x");
+    // The event never has the link: it carries the approval's token.
+    assert!(d.get("link").is_none());
     assert!(d.get("host").is_none() && d.get("path").is_none());
     assert!(e.get("url").is_none());
 
@@ -886,8 +882,84 @@ fn the_views_say_what_a_create_asks_for_and_never_a_value() {
     let fv = s.get(&fid, t0()).unwrap();
     assert_eq!(fv.to_json()["kind"], "forward");
     assert_eq!(fv.to_json()["method"], "GET");
-    let e = serde_json::to_value(requested_event(&ctx, &fv, None)).unwrap();
+    let e = serde_json::to_value(requested_event(&ctx, &fv)).unwrap();
     assert_eq!(e["ferrowarden"]["details"]["kind"], "forward");
+}
+
+// ── The link token ────────────────────────────────────────────────────────────
+
+fn link_of(c: Check) -> (String, Option<LinkToken>) {
+    match c {
+        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => (view.id, link),
+        _ => panic!("not opened"),
+    }
+}
+
+#[test]
+fn each_new_approval_has_its_own_256_bit_link_token_and_a_reused_one_has_none() {
+    let s = store();
+    let a = Ask::new("k1", "https://pve.example.com:8006/x");
+    let (id1, first) = link_of(a.check(&s, &["pve"], &cfg(), t0()));
+    let first = first.expect("a new approval has a token");
+    // 32 bytes, URL-safe base64 without padding.
+    assert_eq!(first.as_str().len(), 43);
+    assert!(valid_link_token_shape(first.as_str()));
+    // The same open approval again (a retry) is not new: no token.
+    let (again, none) = link_of(a.check(&s, &["pve"], &cfg(), t0()));
+    assert_eq!(again, id1);
+    assert!(none.is_none());
+    // Another approval has another token.
+    let b = Ask::new("k2", "https://pve.example.com:8006/x");
+    let (id2, second) = link_of(b.check(&s, &["pve"], &cfg(), t0()));
+    let second = second.unwrap();
+    assert_ne!(first.as_str(), second.as_str());
+    // A create, rotate or card use gets one too.
+    let (_, create) = link_of(check_create(&s, "k1", "fp-a", &cfg(), t0()));
+    assert_eq!(create.unwrap().as_str().len(), 43);
+
+    // The page's lookup needs the id and its own token, and says nothing else.
+    let now = t0();
+    assert_eq!(
+        s.get_with_link(&id1, first.as_str(), now).map(|v| v.id),
+        Some(id1.clone())
+    );
+    assert!(s.get_with_link(&id1, second.as_str(), now).is_none());
+    assert!(s.get_with_link(&id2, first.as_str(), now).is_none());
+    assert!(s.get_with_link("nope", first.as_str(), now).is_none());
+    for bad in ["", "x", &"a".repeat(65), "a b", "a.b", "é"] {
+        assert!(s.get_with_link(&id1, bad, now).is_none(), "{bad:?}");
+    }
+    // The same id with the token cut or extended by one character.
+    let t = first.as_str();
+    assert!(s.get_with_link(&id1, &t[..t.len() - 1], now).is_none());
+    assert!(s.get_with_link(&id1, &format!("{t}A"), now).is_none());
+    // An approval that has expired, or was decided, is not found by it.
+    assert!(s
+        .get_with_link(&id1, t, now + chrono::Duration::hours(2))
+        .is_none());
+    s.deny(&id1, Duration::from_secs(60), now).unwrap();
+    assert!(s.get_with_link(&id1, t, now).is_none());
+}
+
+#[test]
+fn the_token_is_not_in_a_view_a_listing_or_a_debug_line() {
+    let s = store();
+    let a = Ask::new("k1", "https://pve.example.com:8006/x");
+    let (id, link) = link_of(a.check(&s, &["pve"], &cfg(), t0()));
+    let link = link.unwrap();
+    let token = link.as_str().to_string();
+    assert_eq!(format!("{link:?}"), "LinkToken(<redacted>)");
+    let view = s.get(&id, t0()).unwrap();
+    let (pending, grants) = s.list(t0());
+    let shown = format!(
+        "{view:?} {} {pending:?} {grants:?}",
+        serde_json::to_string(&view.to_json()).unwrap()
+    );
+    assert!(!shown.contains(&token));
+    // The event of the prompt has no link either.
+    let ctx = RequestContext::new("127.0.0.1".parse().unwrap());
+    let event = serde_json::to_string(&requested_event(&ctx, &view)).unwrap();
+    assert!(!event.contains(&token) && !event.contains("\"link\""));
 }
 
 // ── Rotate approvals: the same one-shot approval ──────────────────────────────

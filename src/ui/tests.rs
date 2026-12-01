@@ -330,6 +330,9 @@ struct Harness {
     logs: LogBuf,
     /// Every body, header block (without Set-Cookie) the UI returned.
     seen: Arc<Mutex<Vec<String>>>,
+    /// The link token of each approval a test opened (what the prompt's link
+    /// carries), by approval id: a test is the notifier's reader here.
+    links: Mutex<std::collections::HashMap<String, String>>,
     keys_path: Option<std::path::PathBuf>,
     _dir: Option<tempfile::TempDir>,
     _guard: tracing::subscriber::DefaultGuard,
@@ -407,6 +410,7 @@ async fn harness(opts: Opts) -> Harness {
         mock,
         logs,
         seen: Arc::new(Mutex::new(Vec::new())),
+        links: Mutex::new(std::collections::HashMap::new()),
         keys_path,
         _dir: dir,
         _guard: guard,
@@ -591,8 +595,27 @@ impl Browser {
     }
 
     /// A same-origin form POST, as a browser sends it.
+    ///
+    /// The forms of the page behind a notification link carry the approval's
+    /// link token in a hidden field, which a browser sends back as it was
+    /// rendered: a POST to `/ui/approve/{id}/...` without a `link` field gets
+    /// the one the test's `id` has. A test that wants another one (or none)
+    /// sends the field itself (or uses [`post_with`](Self::post_with), which
+    /// adds nothing).
     async fn post(&mut self, h: &Harness, path: &str, fields: &[(&str, &str)]) -> Resp {
-        self.post_with(h, path, fields, &[("sec-fetch-site", "same-origin")])
+        let id = path
+            .strip_prefix("/ui/approve/")
+            .and_then(|rest| rest.split('/').next())
+            .map(str::to_string);
+        let mut all: Vec<(&str, &str)> = fields.to_vec();
+        let link;
+        if let Some(id) = id {
+            if !fields.iter().any(|(k, _)| *k == "link") {
+                link = h.link_of(&id);
+                all.push(("link", &link));
+            }
+        }
+        self.post_with(h, path, &all, &[("sec-fetch-site", "same-origin")])
             .await
     }
 
@@ -648,6 +671,32 @@ impl Browser {
 }
 
 impl Harness {
+    /// Keep the link token a test got when it opened approval `id`.
+    fn remember_link(&self, id: &str, link: Option<&crate::approvals::LinkToken>) {
+        if let Some(link) = link {
+            self.links
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), link.as_str().to_string());
+        }
+    }
+
+    /// The link token of approval `id` (empty for one that was not opened by
+    /// a helper).
+    fn link_of(&self, id: &str) -> String {
+        self.links
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The path of the page behind the prompt's link, with its token.
+    fn link_path(&self, id: &str) -> String {
+        format!("/ui/approve/{id}?k={}", self.link_of(id))
+    }
+
     fn events(&self) -> Vec<Value> {
         self.app
             .events

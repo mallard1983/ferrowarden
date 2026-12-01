@@ -120,7 +120,8 @@ The store's own encryption at rest is the store's.
 
 | What | How it is made | Used for |
 |---|---|---|
-| Approval id | 18 random bytes from the OS generator, base64url (144 bits) | Names an approval. Not a capability: opening it needs a session or a code |
+| Approval id | 18 random bytes from the OS generator, base64url (144 bits) | Names an approval. Not a capability: opening it needs a session, or the link token and a code |
+| Approval link token | 32 random bytes from the OS generator, base64url (256 bits, 43 characters); only its SHA-256 digest is kept, in memory, compared with `subtle` in constant time | The secret in the link of a notification: the page behind the link needs it as well as the id. In the notification only; not in a response, listing, event or log |
 | Notification link form token | `<expiry>.<hex of HMAC-SHA-256(key, label \|\| id \|\| 0 \|\| expiry)>`; the key is 32 random bytes made at start; valid 15 minutes; checked with `verify_slice` | Makes the form behind a link good for one approval only; a restart ends every open form |
 | Rotation id | 16 random bytes, base64url | Names a rotation, kept in the vault item |
 | Request, create, rotate and card fingerprints | SHA-256 over a canonical JSON of the request or operation | Bind an approval to exactly one operation. Contain no value |
@@ -175,6 +176,7 @@ Everything secret comes from the **operating system's** generator through the `g
 | Admin UI session ids and CSRF tokens | `ct_eq` on SHA-256 digests; a length difference is not hidden (the length is not secret) | `src/ui/session.rs` |
 | Metrics token | `ct_eq` on the two SHA-256 digests | `src/metrics/server.rs` |
 | Notification link form token | `verify_slice` | `src/ui/link_pages.rs` |
+| Approval link token (SHA-256 digests) | `subtle` `ct_eq` | `src/approvals.rs` |
 | The Ferrowarden keys in a forwarded request's headers | A scan that XORs every window of the value against each form of the key, without stopping at a match | `src/proxy/forward.rs` |
 
 ## Wiping memory
