@@ -527,6 +527,11 @@ pub fn capture(
     max_per_key: usize,
 ) -> CaptureOutcome {
     let name = capture.name.as_str();
+    // A body in a content coding is withheld from the agent and cannot be read
+    // here either: nothing is stored from it.
+    if up.is_content_encoded() {
+        return CaptureOutcome::failed(name, CaptureStatus::NotFound, Vec::new());
+    }
     let found = match extract(&capture.source, up, now) {
         Ok(found) => found,
         Err((status, candidates)) => return CaptureOutcome::failed(name, status, candidates),

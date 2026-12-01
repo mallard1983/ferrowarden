@@ -80,11 +80,13 @@ All other paths are captured and return 200 OK with {"captured": true, "id": N}.
 Paths containing "/echo" are captured and respond with the full captured
 request (headers, body, path) — like httpbin's /anything. Tests use this to
 prove that credentials echoed back by a target are scrubbed before they reach
-the agent. Paths containing "/echo-header" also copy every request header
+the agent. Paths containing "/gzip-echo" answer the same entry gzip-compressed, whatever
+the request asked for. Paths containing "/echo-header" also copy every request header
 value into a response header (X-Echo-<name>).
 """
 
 import base64
+import gzip
 import json
 import secrets
 import ssl
@@ -318,6 +320,18 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             for k, v in entry["headers"].items():
                 self.send_header(f"X-Echo-{k}", v)
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if "/gzip-echo" in self.path:
+            # Answers compressed whatever the request asked for, to show the
+            # proxy withholds a body it cannot scrub.
+            body = gzip.compress(json.dumps(entry).encode())
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return

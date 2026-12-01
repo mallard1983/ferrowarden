@@ -1481,3 +1481,33 @@ mod inheriting {
         assert_eq!(store.sweep(later).len(), 1);
     }
 }
+
+#[test]
+fn nothing_is_captured_from_an_encoded_response() {
+    let token = "a-session-token-of-some-length";
+    let body = format!(r#"{{"token":"{token}"}}"#);
+    for source in ["json:/token", "header:x-token", "cookie:sid"] {
+        let r = up(
+            body.as_bytes(),
+            &[
+                ("content-encoding", "gzip"),
+                ("x-token", token),
+                ("set-cookie", &format!("sid={token}; Path=/")),
+            ],
+        );
+        let (out, store) = run(source, None, &r);
+        assert_eq!(out.result.status, CaptureStatus::NotFound, "{source}");
+        assert!(out.unstored.is_none() && out.candidates.is_empty());
+        assert!(store.values_for_key("k1").is_empty(), "{source}");
+        // The same answer, not encoded, is captured.
+        let plain = up(
+            body.as_bytes(),
+            &[
+                ("x-token", token),
+                ("set-cookie", &format!("sid={token}; Path=/")),
+            ],
+        );
+        let (out, _) = run(source, None, &plain);
+        assert_eq!(out.result.status, CaptureStatus::Captured, "{source}");
+    }
+}

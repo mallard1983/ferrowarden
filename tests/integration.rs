@@ -417,6 +417,77 @@ async fn test_ferrowarden_credentials_never_reach_a_target() {
     assert_eq!(env.all_captured_requests().await.len(), 1);
 }
 
+/// Security property: the host a credential goes to is the URL's. A header
+/// that names another host or rewrites the path is refused with a 400
+/// `forbidden_header` before anything is sent.
+#[tokio::test]
+async fn test_host_routing_headers_are_refused() {
+    let Some(env) = TestEnv::load() else { return };
+    env.reset_mock().await;
+    for name in [
+        "Host",
+        "host",
+        "X-Forwarded-Host",
+        "Forwarded",
+        "X-Original-URL",
+        "x-rewrite-url",
+    ] {
+        let resp = env
+            .forward("GET", "/api/data", json!({ name: "other.example" }), None)
+            .await;
+        assert_eq!(resp.status(), 400, "{name}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "forbidden_header", "{name}: {body}");
+    }
+    assert!(
+        env.all_captured_requests().await.is_empty(),
+        "a refused request reached the target"
+    );
+}
+
+/// Security property: the target is always asked for the body as it is, and
+/// never for a range of it. An agent's `Accept-Encoding`, `Range` and
+/// `If-Range` are dropped, and a target that compresses anyway has its body
+/// withheld.
+#[tokio::test]
+async fn test_encoding_and_range_requests_are_not_forwarded() {
+    let Some(env) = TestEnv::load() else { return };
+    env.reset_mock().await;
+    let resp = env
+        .forward(
+            "GET",
+            "/api/echo",
+            json!({
+                "Accept-Encoding": "gzip, br",
+                "Range": "bytes=0-9",
+                "If-Range": "\"x\"",
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status(), 200);
+    let captured = env.last_captured_request().await;
+    assert_eq!(
+        captured_header(&captured, "accept-encoding"),
+        Some("identity")
+    );
+    assert!(captured_header(&captured, "range").is_none());
+    assert!(captured_header(&captured, "if-range").is_none());
+
+    let resp = env.forward("GET", "/api/gzip-echo", json!({}), None).await;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["body_encoding"], "utf8", "{body}");
+    assert!(
+        body["body"].as_str().unwrap_or("").starts_with("[WITHHELD"),
+        "{body}"
+    );
+    let headers = body["headers"].as_object().unwrap();
+    assert!(!headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("content-encoding")));
+}
+
 /// Security property: headers in the reserved `x-fw-` namespace are dropped
 /// before the request is forwarded.
 #[tokio::test]
