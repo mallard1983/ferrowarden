@@ -289,7 +289,7 @@ Vaultwarden allows a burst of 10 logins per source IP, and **every** attempt Fer
 - **Per client IP:** 5 failures (wrong password or wrong second-factor code) within 15 minutes lock that IP for 15 minutes.
 - **Global:** 10 failures within 15 minutes, from all IPs together, refuse **every password submission** for 15 minutes. A second-factor code for an already-pending sign-in is still accepted (its password was right), but its failures count towards both limits.
 
-Both are checked **before** any key derivation or upstream call, so a locked-out request costs Vaultwarden nothing. The page says only "invalid password or code" or "too many attempts"; the event says which limit applied (`details.scope`: `ip` or `global`). Tables are in memory, pruned, and capped.
+Both are checked **before** any key derivation or upstream call, so a locked-out request costs Vaultwarden nothing. A password submission is checked a second time once it has taken the one place for verifying (the sign-in gate), and the gate is not given up until the outcome of a failed attempt is counted, so a request that passed the first check just before another one's failure was counted is still refused: no attempt gets in over the limit. The page says only "invalid password or code" or "too many attempts"; the event says which limit applied (`details.scope`: `ip` or `global`). Tables are in memory, pruned, and capped.
 
 The global limit means 10 bad guesses can block your own sign-in for 15 minutes; that is the price of protecting Vaultwarden's budget. Waiting it out, or restarting Ferrowarden, clears it. Failures caused by Vaultwarden itself (rate limited, unreachable) do not count.
 
