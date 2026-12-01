@@ -63,6 +63,12 @@ pub enum FerroError {
     #[error("Target not allowed: {0}")]
     TargetBlocked(String),
 
+    // A forwarded header that is, or carries, a Ferrowarden credential
+    // (docs/security.md, property 9). Stable `code` `forbidden_header`; the
+    // text names the header, never its value.
+    #[error("Header not allowed: {0}")]
+    ForbiddenHeader(String),
+
     #[error("Target response exceeds the {0}-byte limit")]
     ResponseTooLarge(usize),
 
@@ -248,6 +254,7 @@ impl FerroError {
             FerroError::ApproverCodeRequired => Some("approver_code_required"),
             FerroError::ApproverCodeInvalid => Some("approver_code_invalid"),
             FerroError::ApproverLocked => Some("approver_locked"),
+            FerroError::ForbiddenHeader(_) => Some("forbidden_header"),
             _ => None,
         }
     }
@@ -294,6 +301,7 @@ impl FerroError {
                 (StatusCode::FORBIDDEN, self.to_string())
             }
             FerroError::TargetBlocked(_) => (StatusCode::FORBIDDEN, self.to_string()),
+            FerroError::ForbiddenHeader(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::ResponseTooLarge(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             FerroError::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
             FerroError::AgentKeyNotFound => (StatusCode::NOT_FOUND, self.to_string()),

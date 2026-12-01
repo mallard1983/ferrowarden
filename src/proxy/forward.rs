@@ -60,6 +60,75 @@ impl ProxyRequest {
     }
 }
 
+/// Header names that carry a Ferrowarden credential. They belong on the outer
+/// request, never on the one forwarded to a target.
+const FERROWARDEN_AUTH_HEADERS: [&str; 2] = ["x-agent-key", "x-admin-key"];
+
+impl ProxyRequest {
+    /// Refuse a request whose headers are, or carry, a Ferrowarden credential
+    /// (docs/security.md, property 9): a header named `X-Agent-Key` or
+    /// `X-Admin-Key` (any case), or a value that contains one of `secrets`
+    /// (the calling key's token, the admin key), as it is or in one of the
+    /// encodings the response scrubber knows, or inside `Authorization: Basic`.
+    ///
+    /// Values are compared in constant time over every window of the value, so
+    /// the time says nothing about how much of a secret a guess matched. Only
+    /// the header's name goes into the error, never a value.
+    pub fn check_no_ferrowarden_credentials(&self, secrets: &[&str]) -> FerroResult<()> {
+        let variants: Vec<Zeroizing<String>> = secrets
+            .iter()
+            .flat_map(|s| crate::proxy::scrub::variants(s))
+            .collect();
+        for (name, value) in &self.headers {
+            let refuse = || {
+                FerroError::ForbiddenHeader(format!(
+                    "header {:?} is, or carries, a Ferrowarden credential; it belongs on the request to Ferrowarden, not on the forwarded one",
+                    name.chars().take(64).collect::<String>()
+                ))
+            };
+            let lower = name.to_ascii_lowercase();
+            let mut hit = FERROWARDEN_AUTH_HEADERS.contains(&lower.as_str());
+            hit |= variants
+                .iter()
+                .fold(false, |acc, v| acc | contains_ct(value.as_bytes(), v.as_bytes()));
+            if let Some(basic) = value
+                .trim_start()
+                .get(..6)
+                .filter(|p| p.eq_ignore_ascii_case("basic "))
+                .map(|_| value.trim_start()[6..].trim())
+            {
+                if let Ok(decoded) = STANDARD.decode(basic) {
+                    let decoded = Zeroizing::new(decoded);
+                    hit |= variants
+                        .iter()
+                        .fold(false, |acc, v| acc | contains_ct(&decoded, v.as_bytes()));
+                }
+            }
+            if hit {
+                return Err(refuse());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `needle` occurs in `haystack`, without stopping at the first match
+/// or at a mismatch inside a window.
+fn contains_ct(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let mut found = 0u8;
+    for window in haystack.windows(needle.len()) {
+        let diff = window
+            .iter()
+            .zip(needle)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        found |= (diff == 0) as u8;
+    }
+    found != 0
+}
+
 /// The response returned to the agent after scrubbing.
 #[derive(Debug, Serialize)]
 pub struct ProxyResponse {

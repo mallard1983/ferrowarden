@@ -408,6 +408,7 @@ pub enum Reason {
     InvalidRequest,
     TargetBlocked,
     InvalidTargetUrl,
+    ForbiddenHeader,
     CredentialHostNotAllowed,
     CredentialOutOfScope,
     MethodNotAllowed,
@@ -461,7 +462,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 57] = [
+    pub const ALL: [Reason; 58] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -471,6 +472,7 @@ impl Reason {
         Reason::InvalidRequest,
         Reason::TargetBlocked,
         Reason::InvalidTargetUrl,
+        Reason::ForbiddenHeader,
         Reason::CredentialHostNotAllowed,
         Reason::CredentialOutOfScope,
         Reason::MethodNotAllowed,
@@ -533,6 +535,7 @@ impl Reason {
             Reason::InvalidRequest => "invalid_request",
             Reason::TargetBlocked => "target_blocked",
             Reason::InvalidTargetUrl => "invalid_target_url",
+            Reason::ForbiddenHeader => "forbidden_header",
             Reason::CredentialHostNotAllowed => "credential_host_not_allowed",
             Reason::CredentialOutOfScope => "credential_out_of_scope",
             Reason::MethodNotAllowed => "method_not_allowed",
@@ -598,6 +601,7 @@ impl Reason {
                 | Reason::InvalidJson
                 | Reason::InvalidRequest
                 | Reason::TargetBlocked
+                | Reason::ForbiddenHeader
                 | Reason::CredentialHostNotAllowed
                 | Reason::CredentialOutOfScope
                 | Reason::MethodNotAllowed
@@ -633,6 +637,7 @@ impl Reason {
             Reason::InvalidRequest => "invalid request",
             Reason::TargetBlocked => "target not allowed by the outbound policy",
             Reason::InvalidTargetUrl => "invalid target URL",
+            Reason::ForbiddenHeader => "forwarded header carries a Ferrowarden credential",
             Reason::CredentialHostNotAllowed => "credential not bound to target host",
             Reason::CredentialOutOfScope => "credential not available to this agent key",
             Reason::MethodNotAllowed => "method not allowed for this agent key",
@@ -707,6 +712,7 @@ impl From<&FerroError> for Reason {
             FerroError::MethodNotAllowed(_) => Reason::MethodNotAllowed,
             FerroError::ForwardFailed(_) => Reason::UpstreamError,
             FerroError::InvalidTargetUrl(_) => Reason::InvalidTargetUrl,
+            FerroError::ForbiddenHeader(_) => Reason::ForbiddenHeader,
             FerroError::TargetBlocked(_) => Reason::TargetBlocked,
             FerroError::ResponseTooLarge(_) => Reason::ResponseTooLarge,
             FerroError::UnknownPlaceholder(_) => Reason::UnknownCredential,

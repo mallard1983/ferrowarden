@@ -209,6 +209,7 @@ The startup event (shown formatted):
 | `invalid_request` | 400 | Valid JSON or query that is not acceptable (unknown field or parameter, bad value) |
 | `target_blocked` | 403 | The outbound target policy refused the destination |
 | `invalid_target_url` | 400 | URL cannot be parsed, or a placeholder tried to change scheme, host or port |
+| `forbidden_header` | 400 | A header of the forwarded request is `X-Agent-Key` or `X-Admin-Key`, or its value carries the calling key or the admin key (nothing was sent) |
 | `credential_host_not_allowed` | 403 | A credential is not bound to the target host |
 | `credential_exists` | 409 | A request to create a credential named a vault item that already exists |
 | `managed_collection_unavailable` | 503 | The managed collection cannot be written to (missing, "View only", "Hide passwords", ambiguous name, no organisation key) |

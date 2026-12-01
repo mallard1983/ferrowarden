@@ -81,7 +81,13 @@ pub async fn forward(
     // Parse every placeholder (URL, header values, body) and every `capture`
     // entry before anything else. A malformed one is rejected here rather than
     // forwarded literally, and nothing has been sent.
-    let (checked, captures, used) = match check_request(&state, &req, payload.capture.as_deref()) {
+    let agent_token = headers.get("x-agent-key").and_then(|v| v.to_str().ok());
+    let (checked, captures, used) = match check_request(
+        &state,
+        &req,
+        payload.capture.as_deref(),
+        agent_token,
+    ) {
         Ok((captures, used)) => (Ok(()), captures, used),
         Err(e) => (Err(e), Vec::new(), Collected::default()),
     };
@@ -252,8 +258,14 @@ fn check_request(
     state: &AppState,
     req: &ProxyRequest,
     capture: Option<&[CaptureSpec]>,
+    agent_token: Option<&str>,
 ) -> FerroResult<(Vec<Capture>, Collected)> {
     req.validate()?;
+    // No header of the forwarded request may be, or carry, a Ferrowarden
+    // credential: the calling key's token or the admin key.
+    let mut own = vec![state.config.admin_key.as_str()];
+    own.extend(agent_token);
+    req.check_no_ferrowarden_credentials(&own)?;
     let captures = sessions::parse_captures(capture, &state.config.sessions)?;
     let used = collect_placeholders(req)?;
     sessions::check_enabled(&state.config.sessions, &used.sessions)?;
@@ -322,7 +334,7 @@ pub(crate) async fn check_only(
     policy: &KeyPolicy,
     req: &ProxyRequest,
 ) -> FerroResult<Vec<ApprovalNeed>> {
-    let (_, used) = check_request(state, req, None)?;
+    let (_, used) = check_request(state, req, None, None)?;
     policy.check_request(&req.normalized_method(), &used.vault)?;
     let (_, plan) = prepare(state, req, &used.vault, true).await?;
     let required = approvals::required_items(policy, &plan.approval_fields());

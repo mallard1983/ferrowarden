@@ -3008,6 +3008,7 @@ components:
         - invalid_request
         - target_blocked
         - invalid_target_url
+        - forbidden_header
         - credential_host_not_allowed
         - credential_out_of_scope
         - method_not_allowed
