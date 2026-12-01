@@ -2073,7 +2073,7 @@ async fn shutting_down_revokes_the_approle_token_and_locks() {
     let token = r.vault.current_token().expect("signed in");
     r.vault.shutdown().await;
     // The server was told to end exactly that token, and it no longer works.
-    assert_eq!(r.mock.with(|s| s.revoked.clone()), [token.clone()]);
+    assert!(r.mock.with(|s| s.revoked == vec![token.clone()]));
     assert!(r.mock.with(|s| !s.tokens[&token].valid));
     assert_eq!(r.status().await, "locked");
     assert_eq!(r.vault.lock_cause(), "shutdown");

@@ -247,7 +247,7 @@ bao write auth/approle/role/ferrowarden \
   token_ttl=1h token_max_ttl=24h token_type=service
 ```
 
-Then set the folder in `.env` and recreate the container (Compose does that when the environment changed). Ferrowarden signs in again and gets a token with the new policy:
+Then set the folder in `.env` and recreate the container (Compose does that when the environment changed). The old container revokes its token as it stops, so the new one signs in at once and gets a token with the new policy (a token keeps the policies it was issued with: without that revocation the change would wait for the old token to run out):
 
 ```sh
 sed 's|^KV_MANAGED_PREFIX=.*|KV_MANAGED_PREFIX=agents/managed/|' .env > .env.new && mv .env.new .env
@@ -260,7 +260,7 @@ The status now has `managed_collection` with `"configured": true` and `"usable":
 
 The start checks that the two agree, in one direction ([kv-backend.md](kv-backend.md#a-token-that-can-do-more-is-refused)): **a managed prefix without the write policy** stops the start with ``the token has no `create` capability on `secret/data/agents/managed/*`, which Ferrowarden needs to create and rotate credentials under vault.kv.managed_prefix``, naming the first capability that is missing. Do the policy first and the setting second, as above.
 
-The other direction is **not** checked: a role with the write policy and no managed prefix starts, and holds write capabilities it never uses. Do not leave it that way. To go back to read-only, empty `KV_MANAGED_PREFIX`, give the role `ferrowarden-read` again (the `bao write auth/approle/role/ferrowarden` command of step 2) and recreate the container: the token Ferrowarden holds gets the narrower policy at its next sign-in.
+The other direction is **not** checked: a role with the write policy and no managed prefix starts, and holds write capabilities it never uses. Do not leave it that way. To go back to read-only, empty `KV_MANAGED_PREFIX`, give the role `ferrowarden-read` again (the `bao write auth/approle/role/ferrowarden` command of step 2) and recreate the container: the old container revokes its token as it stops, so the new one signs in at once with the narrower policy. (A token keeps the policies it was issued with; revoking it on the way down is what makes the change take effect now, not when the old token ends. A container that was killed instead of stopped does not revoke, and the old token runs out at the end of its lease.)
 
 ## HashiCorp Vault
 

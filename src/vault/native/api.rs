@@ -405,33 +405,38 @@ impl Api {
 
     /// API-key login (`grant_type=client_credentials`, `scope=api`).
     pub async fn login(&self, client_id: &str, client_secret: &str) -> Result<Login, ApiError> {
-        // The form is built in a buffer that is wiped on drop. The HTTP stack
-        // needs its own copy of the bytes to send, and that copy cannot be
-        // wiped from here (docs/security.md lists it among the limits).
-        let body = Zeroizing::new(
-            form_urlencoded::Serializer::new(String::new())
-                .append_pair("grant_type", "client_credentials")
-                .append_pair("client_id", client_id)
-                .append_pair("client_secret", client_secret)
-                .append_pair("scope", "api")
-                .append_pair(
-                    "device_identifier",
-                    &device_identifier(client_id).to_string(),
-                )
-                .append_pair("device_name", DEVICE_NAME)
-                .append_pair("device_type", DEVICE_TYPE)
-                .finish(),
+        // The form is built in a buffer that is wiped on drop, sized for the
+        // worst case so that it is never moved by growth, and the HTTP stack
+        // is handed that buffer. The bytes it writes to its socket are its own
+        // copy, which cannot be wiped from here (docs/security.md lists it
+        // among the limits).
+        let mut body = Zeroizing::new(
+            form_urlencoded::Serializer::new(String::with_capacity(
+                3 * (client_id.len() + client_secret.len()) + 256,
+            ))
+            .append_pair("grant_type", "client_credentials")
+            .append_pair("client_id", client_id)
+            .append_pair("client_secret", client_secret)
+            .append_pair("scope", "api")
+            .append_pair(
+                "device_identifier",
+                &device_identifier(client_id).to_string(),
+            )
+            .append_pair("device_name", DEVICE_NAME)
+            .append_pair("device_type", DEVICE_TYPE)
+            .finish(),
         );
         let resp = Self::with_client_headers(
             self.client
                 .post(format!("{}/identity/connect/token", self.base)),
         )
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(body.as_bytes().to_vec())
+        .body(crate::secret_buf::body(Zeroizing::new(
+            std::mem::take(&mut *body).into_bytes(),
+        )))
         .send()
         .await
         .map_err(|_| ApiError::Unavailable)?;
-        drop(body);
         Self::classify(resp.status(), true)?;
         let raw = Self::read_body(resp, MAX_SMALL_BODY).await?;
         let t: TokenBody = serde_json::from_slice(&raw).map_err(|_| ApiError::BadResponse)?;

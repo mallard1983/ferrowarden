@@ -1223,10 +1223,7 @@ fn the_full_config_validates_metrics() {
 #[test]
 fn the_metrics_token_comes_from_the_variable_or_the_file() {
     let direct = load_metrics_token(&[("FERROWARDEN_METRICS_TOKEN", METRICS_TOKEN)], &[]).unwrap();
-    assert_eq!(
-        direct.digest(),
-        MetricsToken::from_token(METRICS_TOKEN).digest()
-    );
+    assert!(direct.digest() == MetricsToken::from_token(METRICS_TOKEN).digest());
     assert!(direct.is_set());
 
     // A file: trailing newlines are removed, nothing else.
@@ -1236,10 +1233,7 @@ fn the_metrics_token_comes_from_the_variable_or_the_file() {
         &[("/run/secrets/metrics", &file_bytes)],
     )
     .unwrap();
-    assert_eq!(
-        from_file.digest(),
-        MetricsToken::from_token(METRICS_TOKEN).digest()
-    );
+    assert!(from_file.digest() == MetricsToken::from_token(METRICS_TOKEN).digest());
 
     // Neither: no token.
     assert!(!load_metrics_token(&[], &[]).unwrap().is_set());
@@ -2120,7 +2114,7 @@ fn debug_of_the_whole_config_shows_no_secret() {
         assert!(!shown.contains(secret.as_str()), "a secret was printed");
     }
     // The values are still there for the code that needs them.
-    assert_eq!(cfg.admin_key.as_str(), admin);
+    assert!(cfg.admin_key.as_str() == admin);
     assert!(shown.contains("[redacted]"));
 }
 
@@ -2130,7 +2124,7 @@ fn only_a_digest_of_the_metrics_token_is_held() {
     let token = crate::test_values::random_secret();
     let held = MetricsToken::from_token(&token);
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    assert_eq!(held.digest(), Some(digest));
+    assert!(held.digest() == Some(digest));
     // A presented token is compared by digest, in constant time.
     assert!(crate::metrics::server::token_matches(&digest, &token));
     let other = crate::test_values::random_secret();

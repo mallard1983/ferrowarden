@@ -209,10 +209,14 @@ impl KvLogin {
     /// `POST auth/<mount>/login/<username>`. No token. `username` must have
     /// passed [`valid_username`].
     pub async fn login(&self, username: &str, password: &str) -> Result<Login, KvError> {
-        let payload = Zeroizing::new(
-            serde_json::to_vec(&serde_json::json!({ "password": password }))
-                .map_err(|_| KvError::Upstream)?,
-        );
+        // Written straight from the string into a wiped buffer (no JSON value
+        // in between); the HTTP stack is handed that buffer.
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            password: &'a str,
+        }
+        let payload = crate::secret_buf::json_bytes(&Body { password }, 2 * password.len() + 64)
+            .map_err(|_| KvError::Upstream)?;
         let path = format!(
             "auth/{}/login/{}",
             encode_path(&self.mount),
@@ -222,12 +226,11 @@ impl KvLogin {
             self.api
                 .request(Method::POST, &path, None)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(payload.to_vec()),
+                .body(crate::secret_buf::body(payload)),
             MAX_SMALL_BODY,
         )
         .await
         .map_err(from_api)?;
-        drop(payload);
         debug_status("userpass login", status);
         classify_login(status, &body)
     }
@@ -241,23 +244,28 @@ impl KvLogin {
         method_id: &str,
         code: &str,
     ) -> Result<Zeroizing<String>, KvError> {
-        let payload = Zeroizing::new(
-            serde_json::to_vec(&serde_json::json!({
-                "mfa_request_id": request_id,
-                "mfa_payload": { method_id: [code] },
-            }))
-            .map_err(|_| KvError::Upstream)?,
-        );
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            mfa_request_id: &'a str,
+            mfa_payload: std::collections::BTreeMap<&'a str, [&'a str; 1]>,
+        }
+        let payload = crate::secret_buf::json_bytes(
+            &Body {
+                mfa_request_id: request_id,
+                mfa_payload: std::collections::BTreeMap::from([(method_id, [code])]),
+            },
+            2 * (request_id.len() + method_id.len() + code.len()) + 128,
+        )
+        .map_err(|_| KvError::Upstream)?;
         let (status, body) = Api::send_raw(
             self.api
                 .request(Method::POST, "sys/mfa/validate", None)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(payload.to_vec()),
+                .body(crate::secret_buf::body(payload)),
             MAX_SMALL_BODY,
         )
         .await
         .map_err(from_api)?;
-        drop(payload);
         debug_status("MFA validation", status);
         match classify_login(status, &body)? {
             Login::Token(token) => Ok(token),

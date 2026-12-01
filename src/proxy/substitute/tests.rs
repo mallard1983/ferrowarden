@@ -756,6 +756,6 @@ fn a_substituted_string_is_built_without_growing() {
     let long = crate::test_values::random_secret().repeat(20);
     let v = values(&[(ph("t", Selector::Password), long.as_str())]);
     let out = substitute_str("Bearer {{vault:t}}!", &v, &SessionValues::new());
-    assert_eq!(out.as_str(), format!("Bearer {long}!"));
+    assert!(out.as_str() == format!("Bearer {long}!"));
     assert_eq!(out.capacity(), out.len());
 }
