@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Added
 
+- **Documentation for evaluating Ferrowarden's security**, every statement checked against the code:
+  - [docs/data-inventory.md](docs/data-inventory.md) lists every file Ferrowarden writes and reads, what is secret and what is not encrypted, what is held only in memory and for how long, what leaves the process, and what a copy of the data volume gives an attacker. A test keeps it complete: every filesystem write in the source carries a `// data-inventory:` tag that must have a row on the page, and the reverse.
+  - [docs/cryptography.md](docs/cryptography.md) covers every algorithm, parameter, key location and library version (the versions are checked against `Cargo.lock` by a test), and what is not encrypted.
+  - [docs/README.md](docs/README.md) is an index of every page by reader. A test fails on a page it does not list or a broken link.
+  - Diagrams of the components and trust boundaries, the life of a forwarded request, approvals and sessions.
+  - A fuller `SECURITY.md` (supported versions, what to include, scope).
+  - A release checklist in [docs/cicd.md](docs/cicd.md#release-checklist).
 - **A dependency audit.** The release workflow runs `cargo audit` on `Cargo.lock` (cargo-audit 0.23.0, installed with `--locked` in that job only) before it builds: a known vulnerability stops the release. [`.cargo/audit.toml`](.cargo/audit.toml) holds the reviewed exceptions (none) and says why the `chrono` and `basic-toml` "unmaintained" warnings are accepted. A new weekly workflow, `.github/workflows/audit.yml`, runs the same audit on the default branch and opens or updates one issue when it finds a vulnerability (closing it when the audit is clean again). It is not a required check.
 - **Tests for claims that had none**: a forwarded redirect is returned and never followed, `x-fw-` headers are dropped, `HTTP_PROXY` and `ALL_PROXY` are ignored, and an `admin_key` in the config file is ignored.
 
@@ -138,6 +145,8 @@ All notable changes to this project are documented here. The format is based on 
 - **The `bw-serve` vault backend** (#48), deprecated in 0.2.0: the `bw serve` client, `vault.backend = "bw-serve"`, the `bw_serve_url` setting (`FERROWARDEN_BW_SERVE_URL`), the deprecation warning, `docker-compose.bw-serve.yml` and the `bw_serve_locked` lock cause. Nothing in the project or its CI runs Node.js or the Bitwarden CLI as part of Ferrowarden any more; the native backend is the only vault backend. The internal `Vault` interface stays so that another backend can be added later.
 
 ### Security
+
+- **The admin key is compared as SHA-256 digests in constant time.** Before, a length mismatch returned at once, so the time showed the key's length.
 
 From a check of every security claim in the documentation against the code. Where the documentation promised more than the code did, the code was changed; each item has tests.
 

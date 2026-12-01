@@ -20,6 +20,68 @@ Ferrowarden reduces this exposure by design: the agent works with the name of a 
 
 ## Components
 
+The parts, the boundaries between them and which side holds which secret. A box is a place that holds what its label says; an arrow is a connection and what crosses it.
+
+```mermaid
+flowchart LR
+    subgraph agentside["Agent side: holds an agent key, never a credential value"]
+        agent["AI agent"]
+        bridge["ferrowarden-mcp (optional bridge)"]
+    end
+
+    subgraph people["People"]
+        operator["Operator<br/>admin key, vault master password"]
+        approver["Approver<br/>authenticator app with a TOTP secret"]
+    end
+
+    subgraph fwbox["Ferrowarden (one trust domain: the process and its data volume)"]
+        api["API listener, TLS<br/>agent key or admin key"]
+        ui["Admin UI listener (optional)<br/>sign-in session, approval link page"]
+        metrics["Metrics listener (optional)<br/>bearer token"]
+        mem["In memory<br/>vault keys, credential map,<br/>one credential value per request,<br/>captured sessions, approvals"]
+        vol[("Data volume<br/>agent key hashes, approver and<br/>local account secrets, event file")]
+    end
+
+    subgraph vaultside["Vault backend"]
+        vault["Vaultwarden, or OpenBao / HashiCorp Vault<br/>holds the encrypted vault"]
+    end
+
+    target["Target services<br/>receive the credential value in the request"]
+    notifier["Notifier: Gotify, ntfy, webhook<br/>receives prompts: names, host"]
+    sinks["Event sinks: stdout, file, syslog<br/>receive events, never values"]
+    prom["Prometheus"]
+
+    agent -->|"agent key and placeholders"| api
+    bridge -->|"agent key"| api
+    operator -->|"admin key"| api
+    operator -->|"sign-in"| ui
+    approver -->|"approver name and code"| ui
+    prom -->|"bearer token"| metrics
+    api --- mem
+    ui --- mem
+    metrics --- mem
+    mem -->|"login and encrypted vault, HTTPS"| vault
+    ui -->|"login hash, to verify a sign-in"| vault
+    mem <-->|"request with the value in it, and the response"| target
+    mem -->|"approval prompt, alerts"| notifier
+    notifier -.->|"push message"| approver
+    mem -->|"events"| sinks
+    mem --> vol
+```
+
+| Place | Holds | Does not hold |
+|---|---|---|
+| The agent and the bridge | Its agent key (the bridge reads it from the environment or a file) | Any credential value, the admin key, the master password |
+| Ferrowarden, in memory | The admin key, the vault API key, the master password for the length of an unlock, the vault keys, a value for the length of a request, captured session values, the hashes of agent keys | Decrypted vault contents beyond names, URIs and field names |
+| Ferrowarden, on its volume | Agent key hashes and policies, approvers' TOTP secrets, local accounts' hashes and TOTP secrets, optional event file ([data-inventory.md](data-inventory.md)) | The vault, any credential value, any agent token |
+| The vault backend | The vault, encrypted under keys derived from the master password (Vaultwarden) or the secrets themselves (a KV store) | The master password (Vaultwarden never receives it) |
+| A target service | The credential value, for each request that uses it | Other credentials |
+| The notifier | Prompts and alerts: credential names, target host, key name, and for an approval the method, port and path | Values, tokens, queries, bodies |
+| The approver | The TOTP secret in an authenticator app | |
+| The operator | The admin key, the master password | |
+
+The agent needs only the API listener. The admin UI and the metrics listener are separate ports, with none of the API mounted on them; the vault is on an internal network; and the target policy refuses the vault and notifier hosts as forward targets ([security.md](security.md#14-outbound-target-policy-ssrf-protection)).
+
 ### Vaultwarden
 
 Vaultwarden is a self-hosted, open-source Bitwarden-compatible server written in Rust. It handles:
@@ -86,9 +148,11 @@ Agent                    Ferrowarden                Vaultwarden        Target Se
   │ }}                        │                         │                    │
   │──────────────────────────►│                         │                    │
   │                           │ 1. Authenticate agent   │                    │
-  │                           │ 2. Check vault locked   │                    │
-  │                           │ 3. Extract placeholder  │                    │
-  │                           │    names from request   │                    │
+  │                           │ 2. Extract placeholder  │                    │
+  │                           │    names; check the key's│                    │
+  │                           │    policy               │                    │
+  │                           │ 3. Check vault unlocked │                    │
+  │                           │    and the target       │                    │
   │                           │ 4. Validate names       │                    │
   │                           │    against cache; hold  │                    │
   │                           │    for a human if one   │                    │
@@ -118,6 +182,45 @@ A request can also carry `{{session:name}}` placeholders. They are resolved in s
 A credential that needs a person's approval ([approvals.md](approvals.md)) is held at the end of step 4: after every other check, before step 5 reads anything and before any connection is made. The request waits on an in-memory approval (a `watch` channel, no polling, no lock held) for up to `approval.wait_secs`; the decision comes from the admin UI or the admin API, never from the agent's key. Grants, open approvals and denials are in memory only, like sessions.
 
 Vaultwarden is not in the request path. Ferrowarden contacted it earlier (login and sync, then a cheap revision check on every refresh tick), and the only thing it received was ciphertext. Between steps 5 and 8 the credential value exists in Ferrowarden's memory, as a `Zeroizing<String>` that overwrites the memory location when it is dropped (the copies Ferrowarden makes of it, the header values and the body of the request, are wiped when the HTTP library lets go of them; the library's own write buffer and the parsed target `Url` are not, see [security.md](security.md#2-memory-zeroing-on-drop)).
+
+### The life of a forwarded request, in code order
+
+The numbered steps above are the short form. This is the order the code runs the checks in (`src/api/forward.rs`), which is the order that matters: the checks that need no vault run first, a value is read after the last decision, and the response is scrubbed before it is returned. A refusal at any step ends the request there, with an event, and nothing after it runs.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Agent
+    participant F as Ferrowarden
+    participant V as Vault backend
+    participant H as Approver
+    participant T as Target service
+
+    A->>F: POST /v1/forward with the agent key
+    Note over F: per-address rate limit, then the key is<br/>hashed and looked up
+    F->>F: parse the body strictly, reject a Ferrowarden<br/>key in any header, collect the placeholders
+    F->>F: key policy: method and credential names<br/>(no vault access yet)
+    F->>F: vault unlocked? target URL against the<br/>target policy (scheme, IP, deny list)
+    F->>F: every name known, unambiguous, no re-prompt,<br/>bound to this host, https rule (names only)
+    F->>F: each session placeholder is this key's,<br/>live, and for this origin
+    opt a credential needs approval, or a card is used
+        F-->>H: prompt, if no approval is open yet
+        Note over F,H: the request is held, no value read,<br/>nothing sent
+        H-->>F: approve, or deny, or nobody decides
+        F->>F: after a yes: every check above runs again<br/>on the vault and policy as they are now
+    end
+    F->>V: read the one field each placeholder names
+    V-->>F: the value, decrypted for this request
+    F->>F: substitute into URL, headers and body,<br/>scheme, host and port must be unchanged
+    F->>T: send (each resolved address checked,<br/>no redirects, no proxy, timeout)
+    T-->>F: response, read in chunks up to the size cap
+    F->>F: capture session values from the raw response,<br/>then scrub every encoding of every value
+    F->>F: events: forward, captures, session use
+    F-->>A: scrubbed response
+    Note over F: the value is wiped when the request ends
+```
+
+Which steps can be skipped: the approval block runs only when something needs approval; reading from the vault is a decryption in memory with the native backend and a request to the store with the KV backend ([native-vault.md](native-vault.md), [kv-backend.md](kv-backend.md)). The approval flow itself is drawn in [approvals.md](approvals.md#the-approval-flow).
 
 ---
 

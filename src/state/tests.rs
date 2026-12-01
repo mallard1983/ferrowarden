@@ -179,3 +179,20 @@ fn forward_ca_file_is_read_at_start_and_a_bad_one_stops_it() {
         }
     }
 }
+
+#[test]
+fn the_secret_comparison_matches_only_the_same_value() {
+    let secret = crate::test_values::random_secret();
+    let same = secret.clone();
+    assert!(constant_time_eq(&secret, &same));
+    let mut longer = secret.clone();
+    longer.push('x');
+    assert!(!constant_time_eq(&secret, &longer));
+    assert!(!constant_time_eq(&secret, &secret[..secret.len() - 1]));
+    assert!(!constant_time_eq(
+        &secret,
+        &crate::test_values::random_secret()
+    ));
+    let empty = String::new();
+    assert!(!constant_time_eq(&secret, &empty));
+}

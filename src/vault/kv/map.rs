@@ -137,6 +137,7 @@ impl IdKey {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let key = Self::random()?;
+                // data-inventory: kv-id-key-file
                 crate::keys::write_atomic(&path, &key.0[..]).map_err(|e| {
                     FerroError::Config(format!("cannot write {} ({:?})", path.display(), e.kind()))
                 })?;

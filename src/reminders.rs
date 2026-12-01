@@ -296,6 +296,7 @@ impl Store {
         };
         let json = serde_json::to_vec(&StateFile { last_check: date })
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // data-inventory: reminders-state-file
         crate::keys::write_atomic(path, &json)
     }
 }

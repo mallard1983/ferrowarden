@@ -297,8 +297,10 @@ impl LocalAccounts {
         lock_name.push(".lock");
         let lock_path = path.with_file_name(lock_name);
         if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            // data-inventory: ui-accounts-file
             std::fs::create_dir_all(dir)?;
         }
+        // data-inventory: ui-accounts-lock
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -513,6 +515,7 @@ fn save(path: &Path, list: &[StoredAccount]) -> io::Result<()> {
         serde_json::to_string_pretty(list)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
     );
+    // data-inventory: ui-accounts-file
     crate::keys::write_atomic(path, json.as_bytes())
 }
 

@@ -156,10 +156,14 @@ Already running [OpenBao](https://openbao.org) or HashiCorp Vault? Ferrowarden c
 
 ## Documentation
 
+The [documentation index](docs/README.md) lists every page by what you want to know, and a test keeps it complete.
+
 | Document | Contents |
 |---|---|
 | [Architecture](docs/architecture.md) | System design, data flow, component decisions |
 | [Security Model](docs/security.md) | Threat model, security properties, limits, design rationale |
+| [Cryptography](docs/cryptography.md) | Every algorithm, parameter, library and key source in one place, and what is not encrypted |
+| [Data inventory](docs/data-inventory.md) | Every file Ferrowarden writes and reads, what is secret and unencrypted, what is only in memory, and what leaves the process; a test keeps it in step with the code |
 | [Verifying a release](docs/verifying-releases.md) | Check that a release is what it says: the signed tag, the checksums, the build provenance and the SBOM, and what those prove and do not |
 | [Setup Guide](docs/setup.md) | Installation, Vaultwarden setup, first run |
 | [Deployment Profiles](docs/deployment-profiles.md) | The hardened container (scratch image, read-only, no capabilities) and the dedicated-VM profile with gVisor and outbound firewall rules, with what each does and does not protect against |

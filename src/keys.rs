@@ -221,6 +221,7 @@ pub fn load(path: &Path) -> io::Result<Vec<StoredKey>> {
 pub fn save(path: &Path, keys: &[StoredKey]) -> io::Result<()> {
     let json = serde_json::to_string_pretty(keys)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // data-inventory: agent-keys-file
     write_atomic(path, json.as_bytes())
 }
 
@@ -233,6 +234,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     // Create parent directories if they don't exist
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
+            // data-inventory: helper-keys-write-atomic
             std::fs::create_dir_all(parent)?;
             parent
         }
@@ -247,6 +249,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
     let tmp = dir.join(tmp_name);
 
+    // data-inventory: helper-keys-write-atomic
     let result = write_private(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -259,6 +262,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 /// written file. Fails if anything already exists at `path`.
 fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write;
+    // data-inventory: helper-keys-write-atomic
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
