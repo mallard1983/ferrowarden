@@ -1,0 +1,225 @@
+# Cryptography
+
+Every cryptographic operation Ferrowarden performs or relies on, in one place: what it protects, the algorithm and its parameters, the crate that does it (versions are those of `Cargo.lock` at the time of writing), where the key comes from and lives, and the source file. Nothing here is a design claim beyond what the code does; where a property depends on a library, the library is named.
+
+Ferrowarden uses primitives from established crates (the RustCrypto family, `ring`, `rustls`). It implements no cipher, hash or protocol itself. What it does implement is the Bitwarden client formats (the `EncString` text form and the key hierarchy) from published descriptions, with those primitives; no Bitwarden SDK code is used. No independent audit of that code has been published ([security.md](security.md)).
+
+## Contents
+
+- [At a glance](#at-a-glance)
+- [Vaultwarden vault decryption](#vaultwarden-vault-decryption)
+- [Writing items (managed credentials)](#writing-items-managed-credentials)
+- [The KV backend](#the-kv-backend)
+- [Agent keys and the admin key](#agent-keys-and-the-admin-key)
+- [The admin UI: sessions, sign-in and local accounts](#the-admin-ui-sessions-sign-in-and-local-accounts)
+- [One-time codes: approvers and TOTP fields](#one-time-codes-approvers-and-totp-fields)
+- [Other tokens, ids and fingerprints](#other-tokens-ids-and-fingerprints)
+- [TLS](#tls)
+- [The internal CA](#the-internal-ca)
+- [Release integrity](#release-integrity)
+- [Randomness](#randomness)
+- [Constant-time comparisons](#constant-time-comparisons)
+- [Wiping memory](#wiping-memory)
+- [What is not encrypted](#what-is-not-encrypted)
+- [Versions](#versions)
+
+## At a glance
+
+| Operation | Protects | Algorithm and parameters | Key source and where it lives | File |
+|---|---|---|---|---|
+| Master key derivation | The vault: turns the master password into a key | PBKDF2-HMAC-SHA-256 (5 000 to 2 000 000 iterations) or Argon2id v1.3 (16 to 1024 MiB, 2 to 10 passes, 1 to 16 lanes), 32-byte output; parameters from the server, bounded before use | The master password, read from the password file (file mode) or `POST /v1/unlock` (manual mode); the salt is the account email | `src/ui/crypto.rs` |
+| Key stretching | The master key becomes a 64-byte key | HKDF-Expand (SHA-256), the master key as the PRK, info `enc` and `mac`, 32 bytes each | The master key; in memory for the duration of the unlock | `src/vault/native/keys.rs` |
+| Symmetric decryption (`EncString` type 2) | The user key, organisation keys, per-item keys and every field of every item | AES-256-CBC with PKCS#7 padding, and HMAC-SHA-256 over `iv \|\| ciphertext`, verified first and in constant time | The 64-byte key (32 AES + 32 HMAC) in a wiped buffer: the user key from the stretched master key, an organisation key from RSA, an item key from its wrapping key | `src/vault/native/enc.rs` |
+| RSA unwrap (`EncString` type 3 and 4) | Organisation keys | RSA-OAEP with SHA-256 (type 3) or SHA-1 (type 4); the private key is 2048 to 4096 bits, PKCS#8 | The account's RSA private key, itself an `EncString` under the user key; in memory while unlocked | `src/vault/native/enc.rs`, `keys.rs` |
+| Login hash (admin UI sign-in only) | Proves the master password to Vaultwarden without sending it | Base64 of PBKDF2-HMAC-SHA-256(master key, password, 1 iteration) | Derived per sign-in and wiped | `src/ui/crypto.rs` |
+| Encrypting an item (managed credentials) | New and changed vault items | `EncString` type 2 with a fresh random IV; a per-item key of 64 random bytes, itself wrapped under the organisation key | The OS random generator | `src/vault/native/enc.rs`, `write.rs` |
+| Generated passwords | A password an agent asked for | Uniform choice from the character set, rejecting bytes that would bias it | The OS random generator | `src/generate.rs` |
+| KV backend | The connection to OpenBao or HashiCorp Vault | TLS 1.2 or 1.3 and the store's own tokens. No cryptography of Ferrowarden's on values | AppRole or token files | `src/vault/kv/` |
+| Agent key token | Authenticating an agent | 48 characters from 62 (about 285.8 bits), stored as a SHA-256 hash | `rand::rng()` | `src/api/key_service.rs`, `src/keys.rs` |
+| Admin key | Authenticating the operator's API calls | At least 32 characters, compared byte by byte in constant time for equal lengths | Environment or secret file, in memory | `src/state.rs`, `src/config/mod.rs` |
+| Admin UI sessions and CSRF tokens | The operator's browser session | 32 random bytes each, base64url; only the SHA-256 digest of a session id is kept | The OS random generator | `src/ui/session.rs` |
+| Local UI accounts | An account of the admin UI that is not a vault account | Argon2id v1.3, m = 64 MiB, t = 3, p = 1, 16-byte random salt, 32-byte output; plus a TOTP second factor | The account's password; the TOTP secret in `ui_accounts.json` | `src/ui/local_accounts.rs` |
+| Approvers' codes | A person's approval by code | TOTP (RFC 6238): HMAC-SHA-1, 6 digits, 30-second step, the step before, the current one and the one after accepted, each code once; 160-bit secret | The OS random generator; the secret in `approvers.json` | `src/approvers.rs`, `src/vault/totp.rs` |
+| Notification link forms | The form behind an approval link | HMAC-SHA-256 over a fixed label, the approval id and an expiry (15 minutes) | A 32-byte key made at start; in memory | `src/ui/link_pages.rs` |
+| Metrics token | The metrics listener | SHA-256 digest of the token; digests compared in constant time | Environment or secret file | `src/metrics/server.rs`, `src/config/mod.rs` |
+| KV secret ids in events | Names of excluded KV secrets | First 8 bytes of HMAC-SHA-256(name) under a 32-byte instance key | `kv_id_key` beside the key file | `src/vault/kv/map.rs` |
+| Vault item TOTP | A TOTP code an agent may ask for | HMAC-SHA-1, -256 or -512; 1 to 10 digits; any period; or Steam's variant | The item's TOTP field, decrypted for the request | `src/vault/totp.rs` |
+| TLS | All connections | rustls with `ring`, TLS 1.2 and 1.3 | Certificates and trust as the [TLS section](#tls) lists | `src/main.rs`, per client |
+| Internal CA | The Vaultwarden connection | ECDSA P-256 with SHA-256; CA 10 years, leaf up to 825 days | Generated by `ferrowarden internal-certs` | `src/pki/mod.rs` |
+| Approval and policy fingerprints | Binding an approval to one request or policy | SHA-256 over a canonical JSON text | Nothing secret | `src/card_use.rs`, `create.rs`, `rotate.rs`, `policy.rs` |
+| Release integrity | A release you download | Signed tag (SSH), SHA-256 sums, build provenance, an SBOM | The maintainer's signing key | [verifying-releases.md](verifying-releases.md) |
+
+## Vaultwarden vault decryption
+
+With the native backend ([native-vault.md](native-vault.md)) Ferrowarden logs in with the account's API key (an OAuth `client_credentials` request, `scope=api`), reads the account's KDF settings (from the login answer) and encrypted key material from Vaultwarden, and derives the vault keys itself. The chain, in the order the code does it:
+
+1. **Master key.** The account email is trimmed and lower-cased and used as the salt. With **PBKDF2**: PBKDF2-HMAC-SHA-256 over the password and that salt, with the account's iteration count, 32 bytes out (crate `pbkdf2` 0.13.0, `hmac` 0.13.0, `sha2` 0.11.1). With **Argon2id**: the salt is the SHA-256 of the lower-cased email (Argon2 wants at least 8 bytes), version 0x13, the account's memory (MiB, converted to KiB), iterations and lanes, 32 bytes out (`argon2` 0.6.0). The server chooses these numbers, so each is bounded before any work is done: PBKDF2 5 000 to 2 000 000 iterations; Argon2id 16 to 1024 MiB, 2 to 10 iterations, 1 to 16 lanes. A value outside refuses the unlock (`src/ui/crypto.rs`). Every intermediate is in a `Zeroizing` buffer.
+2. **Stretching.** HKDF-Expand with SHA-256 and the master key as the pseudo-random key (`hkdf` 0.13.0), once with the info `enc` and once with `mac`, 32 bytes each: a 64-byte key (`src/vault/native/keys.rs`).
+3. **The user key.** The account's encrypted user key (an `EncString`) is decrypted with the stretched key. A wrong password fails the MAC and is reported as a wrong password or a failed integrity check.
+4. **Item fields.** Each field of each item is an `EncString` under the user key, or under the organisation key for an organisation item, or under the item's own key when the item has one (that key is an `EncString` under the user or organisation key).
+5. **Organisation keys.** The account's RSA private key (PKCS#8 DER, 2048 to 4096 bits) is an `EncString` under the user key. Each organisation key is an RSA-OAEP ciphertext under the matching public key, decrypted with `rsa` 0.10.0 (hash SHA-256 for type 3, SHA-1 for type 4; `sha2`, `sha1` 0.11.0). Only the account's own organisation-key ciphertexts are decrypted ([security.md](security.md#18-the-native-vault-backend) covers why that matters for the RSA advisory).
+
+**The `EncString` rules** (`src/vault/native/enc.rs`):
+
+- Only type 2 (symmetric), 3 and 4 (RSA) are accepted, by an allow-list, before the payload is read. Type 0 (AES-CBC with no MAC), 1, 5, 6, 7 and every other number are refused. There is no decrypt path without a MAC.
+- Type 2 is `2.<iv>|<ciphertext>|<mac>` in standard padded base64 (trailing bits must be zero). The IV is 16 bytes, the MAC 32, the ciphertext a non-empty multiple of 16.
+- The MAC is HMAC-SHA-256 (`hmac` 0.13.0) over the IV and the ciphertext, checked with `verify_slice` (constant time) **before** the cipher sees the ciphertext. Then AES-256-CBC (`aes` 0.9.4, `cbc` 0.2.1) with PKCS#7 padding, in a wiped buffer.
+- A symmetric key must be exactly 64 bytes; an RSA key must be 2048 to 4096 bits. An `EncString` is at most 256 KiB.
+- An item that cannot be read under these rules is left out and counted, never read with something weaker.
+
+**Where the keys live:** in memory only, in `Zeroizing` buffers, while the vault is unlocked: the user key, the organisation keys and the RSA key. They are never written to disk and never sent anywhere. The vault is held as ciphertext and a value is decrypted for one request ([data-inventory.md](data-inventory.md#held-only-in-memory)). V2 accounts (COSE `EncString`, type 7) are not supported and their items are refused.
+
+**The admin UI sign-in** (not the unlock) uses the same derivation to compute the **login hash**, `base64(PBKDF2-HMAC-SHA-256(master key, password, 1))`, which is what a Bitwarden client sends to prove the password. Vaultwarden verifies it; the master key itself is never used to decrypt in that path, and the response (tokens, encrypted keys) is dropped unread ([security.md](security.md#16-the-admin-web-ui)).
+
+## Writing items (managed credentials)
+
+When an agent is allowed to create or rotate a credential ([managed-credentials.md](managed-credentials.md)), Ferrowarden writes items in the format clients write (`src/vault/native/write.rs`, `enc.rs`):
+
+- The password is generated by Ferrowarden from the OS random generator, by rejection sampling over the chosen character set, so no character is likelier than another (`src/generate.rs`).
+- A new item gets its own 64 random bytes as an item key. Every field of the item is `EncString` type 2 under it, each with a new random 16-byte IV, and the item key is itself an `EncString` type 2 under the organisation key.
+- Each URI's checksum is the base64 of its SHA-256, encrypted like the URI.
+- The write path is checked against vectors from Node's `crypto` and a second, independent reader in CI ([native-vault.md](native-vault.md#the-write-path-and-the-managed-collection)).
+
+## The KV backend
+
+With `vault.backend = "kv"` ([kv-backend.md](kv-backend.md)) Ferrowarden has **no cryptography of its own on the secrets**. The store holds them; Ferrowarden reads a value over TLS when a request uses it and holds it in a wiped buffer. What it does:
+
+- **TLS** to the store: `https://` only, `reqwest` 0.12.28 with rustls and `ring`; if `vault.kv.ca_file` is set it is the only trust anchor, otherwise the built-in public roots apply. No proxy, no redirect.
+- **A token** from an AppRole login or a file, renewed at two thirds of its lease; the role id, secret id and token are read from files into wiped buffers and are never logged. The sign-in of an admin UI user through the store revokes the token it received at once.
+- **Instance key**: 32 random bytes in `kv_id_key`, used to make the `kv_` ids in `vault_sync` events: HMAC-SHA-256 of the secret's name, first 8 bytes in hex. It is so that a reader of the event log cannot confirm a guessed name by hashing it.
+
+The store's own encryption at rest is the store's.
+
+## Agent keys and the admin key
+
+**Agent key tokens.** A token is 48 characters, each picked uniformly from the 62 letters and digits with the `rand` crate's thread-local generator (`rand::rng()`, `rand` 0.10.4: ChaCha12 from `chacha20` 0.10.2, seeded from the operating system and reseeded from it periodically), which is a cryptographic generator: about 285.8 bits (`src/api/key_service.rs`). The token is shown once in the create response, in a wiped buffer, and not stored. What is stored is its SHA-256 hash in lower-case hex (`sha2` 0.11.1, `src/keys.rs`) in `agent_keys.json` and in memory. A presented token is hashed and the hash is looked up in a map: nothing compares the token byte by byte, so there is no comparison to time, and the attacker cannot choose which hash prefix is compared. SHA-256 is used rather than a password hash because the token is not a password: guessing one takes about 2^285 tries whatever the hash costs. See [security.md](security.md#11-agent-key-persistence-sha-256-hashing-no-plaintext-on-disk).
+
+**The admin key** is set by the operator, at least 32 characters (checked at start, `src/config/mod.rs`), and is held in memory. It is compared with the presented value by a hand-written function that ORs the XOR of every byte pair, so the time does not depend on where the two differ (`src/state.rs`). It returns at once when the lengths differ, so the key's length is not hidden. The key is never written by Ferrowarden.
+
+## The admin UI: sessions, sign-in and local accounts
+
+- **Session ids and CSRF tokens**: 32 bytes from the OS generator (`getrandom` 0.4.3), base64url without padding. The server keeps only the SHA-256 digest of a session id and compares digests with `ct_eq` (`subtle` 2.6.1). Cookies are `__Host-`, `HttpOnly`, `Secure`, `SameSite=Strict` (`src/ui/session.rs`).
+- **The sign-in** derives the login hash as above and lets Vaultwarden (or the KV store) verify it. Ferrowarden never stores the password or the hash.
+- **Local accounts** (`ui.local_accounts`, off by default, [admin-ui.md](admin-ui.md#local-accounts)): the password is hashed with **Argon2id**, version 0x13, memory 64 MiB, 3 iterations, 1 lane, a fresh 16-byte random salt, a 32-byte hash, stored as a PHC string; each hash read from the file is checked to have exactly these parameters, so a file cannot make a sign-in allocate more. A name that does not exist is checked against a hash of a random throwaway password so the work is the same. The second factor is a TOTP secret of 160 bits and a code works once, as for approvers (`src/ui/local_accounts.rs`). The TOTP secret is stored **not encrypted** (below).
+- **Lockouts and the pending second step** are in memory ([data-inventory.md](data-inventory.md#held-only-in-memory)).
+
+## One-time codes: approvers and TOTP fields
+
+**Approvers** (`src/approvers.rs`, `src/vault/totp.rs`):
+
+- **Secret**: 20 random bytes (160 bits) from the OS generator, base32 (RFC 4648) in `approvers.json`.
+- **Code**: HMAC-SHA-1 (`hmac`, `sha1` 0.11.0), RFC 4226 truncation, 6 digits, a 30-second step (RFC 6238). The `otpauth://` link says `algorithm=SHA1&digits=6&period=30`.
+- **Window**: the step of the current time and the ones either side. All three are computed and compared in constant time, none skipped.
+- **Replay**: the step of the last accepted code is stored for each approver, in the file, before the code is accepted; a code at or before that step is refused, also across a restart. If the file cannot be written, the code is not accepted.
+- **Unknown names** are checked against a dummy secret, so the time does not say whether the approver exists.
+- **Lockout**: wrong codes count towards the same lockout as the sign-ins (5 per client address, 10 in all, in 15 minutes).
+
+**TOTP fields of vault items** (`{{vault:name:totp}}`): any of the secret forms Bitwarden stores, with HMAC-SHA-1, -256 or -512, 1 to 10 digits and any period, or Steam's 5-character variant. Computed from the decrypted field for one request. A TOTP code is not scrubbed from responses: it is short-lived and too short to match by value ([security.md](security.md#13-credential-host-binding)).
+
+## Other tokens, ids and fingerprints
+
+| What | How it is made | Used for |
+|---|---|---|
+| Approval id | 18 random bytes from the OS generator, base64url (144 bits) | Names an approval. Not a capability: opening it needs a session or a code |
+| Notification link form token | `<expiry>.<hex of HMAC-SHA-256(key, label \|\| id \|\| 0 \|\| expiry)>`; the key is 32 random bytes made at start; valid 15 minutes; checked with `verify_slice` | Makes the form behind a link good for one approval only; a restart ends every open form |
+| Rotation id | 16 random bytes, base64url | Names a rotation, kept in the vault item |
+| Request, create, rotate and card fingerprints | SHA-256 over a canonical JSON of the request or operation | Bind an approval to exactly one operation. Contain no value |
+| Policy fingerprint | SHA-256 over a canonical JSON of a key's policy | Lets a save fail if the policy changed since it was read |
+| Device identifier | UUIDv5 (SHA-1 inside the `uuid` crate) of a fixed label and the API key's client id | An identifier Vaultwarden keeps one device row for; not a security control |
+| Agent key id, request id, temporary file names | UUID v4 and v7 | Identifiers. Not secrets |
+
+## TLS
+
+Everything uses **rustls** (0.23.46) with the **`ring`** provider (0.17.14): no OpenSSL and no `aws-lc` in the dependency tree. The protocol versions are rustls's defaults, **TLS 1.2 and TLS 1.3**; the cipher suites are the `ring` provider's defaults, which are authenticated ones only (AES-GCM and ChaCha20-Poly1305), as rustls 0.23 documents them. Certificate verification is never switched off, except for the container health check, which trusts exactly one certificate (the next table).
+
+| Connection | Role | Certificate and trust |
+|---|---|---|
+| **The listeners** (API, admin UI, metrics) | Server (`axum-server` 0.9.2) | The operator's certificate and key (`tls_cert_file`, `tls_key_file`, PEM), loaded at start; one certificate for all three listeners; no client certificates; ALPN `h2` and `http/1.1`. Not rotated by Ferrowarden: restart after replacing |
+| **Vaultwarden** (native backend) and the **admin UI's sign-in to Vaultwarden** | Client (`reqwest` 0.12.28) | The public roots (`webpki-roots` 1.0.12) when `vault.ca_file` is not set; **only** the certificates of `vault.ca_file` when it is. `vault.url` must be `https://` (loopback excepted). No proxy, no redirects |
+| **The KV store** | Client | `https://` only; `vault.kv.ca_file` is the only trust anchor when set, the public roots otherwise |
+| **Forward targets** (what agents call) | Client | The public roots **plus** `forward_ca_file` when set. No proxy, no redirects; each address is checked by the target policy before connecting |
+| **Notifiers** (Gotify, ntfy, a webhook) | Client | The public roots plus `notify.ca_file`. `http://` is refused unless `notify.allow_http` |
+| **Syslog over TLS** | Client (`tokio-rustls` 0.26.6) | The public roots plus `events.syslog_ca_file`; the host name is verified |
+| **The container health check** | Client | Trusts exactly the certificate in `tls_cert_file` (it compares the certificate bytes and checks the server can sign with its key); it does not check the name: it compares the certificate itself |
+| **`ferrowarden-mcp`** | Client | The public roots plus `FERROWARDEN_CA_FILE`; no proxy, no redirects |
+
+Hostname and path validation are `rustls-webpki` 0.103.17's. The public roots are compiled into the binary; no operating-system trust store is read.
+
+## The internal CA
+
+`ferrowarden internal-certs` (`src/pki/mod.rs`, certificates made with `rcgen` 0.14.10 and `ring`) makes the CA and the certificate Vaultwarden serves on the internal network:
+
+- **CA**: ECDSA P-256 with SHA-256, a CA certificate with path length 0 (it may sign leaves only), key usages `keyCertSign` and `cRLSign`, valid for 10 years (3650 days), a random 16-byte serial, subject `ferrowarden-internal-ca-<year>`. The key is PKCS#8 PEM in `ca.key` in the `internal-pki` volume, **not encrypted**, mode 0600.
+- **Leaf**: ECDSA P-256 with SHA-256, `CA:FALSE`, `digitalSignature`, `serverAuth`, the requested names as subject alternative names, up to 825 days and never past the CA's end, issued again when it is missing, not valid, would not verify 30 days ahead, is signed by another CA, does not match its key or the names changed. After issuing, the certificate is verified against the CA with `rustls-webpki` before it is written.
+- **Rotation**: when the CA has a year or less left, a next CA is made and published beside the current one; at 90 days or less it takes over, and the old certificate is kept as `ca-previous.crt` while it can still verify something (the old key is deleted). An expired CA is replaced in one run. Details and the schedule are in [tls.md](tls.md#the-internal-ca-how-it-is-made).
+- **Trust**: Ferrowarden mounts only the public bundle (`ca.crt` of `internal-ca-public`), never `ca.key`.
+
+The listener's own certificate is **not** made by Ferrowarden: it is the operator's ([tls.md](tls.md)).
+
+## Release integrity
+
+A release is built from a **signed tag** (an SSH signature by a key the repository owner has on GitHub), and ships with `SHA256SUMS`, a build **provenance attestation** and an **SBOM** (CycloneDX) attested on each archive. How to check each, and what they do and do not prove, is in [verifying-releases.md](verifying-releases.md). The release workflow also runs `cargo audit` ([security.md](security.md#dependency-security)).
+
+## Randomness
+
+Everything secret comes from the **operating system's** generator through the `getrandom` crate (0.4.3): the TOTP secrets, session and CSRF tokens, approval and rotation ids, the notification-link key, the KV instance key, item keys, IVs, the salts of local-account hashes (through `argon2`'s `password-hash` 0.6.1, which uses `getrandom` too), generated passwords and the certificate serial numbers. `ring` uses the system generator for the CA and leaf keys. The one exception is the **agent key token**, which uses `rand::rng()`: a ChaCha12 generator that `rand` seeds from the operating system and reseeds from it periodically. If the operating system cannot supply random bytes, the operation fails; nothing falls back to a weaker source.
+
+## Constant-time comparisons
+
+| Comparison | How | File |
+|---|---|---|
+| Admin key | Hand-written XOR-fold over every byte; returns at once if the lengths differ | `src/state.rs` |
+| Agent token | Not compared: hashed with SHA-256 and looked up by hash | `src/state.rs`, `src/keys.rs` |
+| `EncString` MAC | `hmac`'s `verify_slice` | `src/vault/native/enc.rs` |
+| Approver and local-account codes | `subtle`'s `ct_eq` on every candidate step | `src/approvers.rs` |
+| Admin UI session ids and CSRF tokens | `ct_eq` on SHA-256 digests; a length difference is not hidden (the length is not secret) | `src/ui/session.rs` |
+| Metrics token | `ct_eq` on the two SHA-256 digests | `src/metrics/server.rs` |
+| Notification link form token | `verify_slice` | `src/ui/link_pages.rs` |
+| The Ferrowarden keys in a forwarded request's headers | A scan that XORs every window of the value against each form of the key, without stopping at a match | `src/proxy/forward.rs` |
+
+## Wiping memory
+
+Keys, values, tokens, the master password and their copies are in `Zeroizing` buffers (the `zeroize` crate, 1.9.2), overwritten when dropped. What is wiped and what cannot be (the HTTP stack's own buffers, the parser's scratch space, swap) is in [security.md](security.md#2-memory-zeroing-on-drop) and is not repeated here.
+
+## What is not encrypted
+
+Ferrowarden encrypts nothing at rest. Each of these is stored as it is, and protected by the file mode and the volume only (full detail in [data-inventory.md](data-inventory.md)):
+
+- **The approvers' TOTP secrets** (`approvers.json`), in base32. The server computes codes with them, so it must be able to read them. Whoever can read the volume can make codes.
+- **Local accounts' TOTP secrets** (`ui_accounts.json`). The password hashes in the same file are Argon2id, which is a hash, not encryption.
+- **The agent key file** (`agent_keys.json`): SHA-256 hashes of the tokens, and each key's policy in clear text.
+- **The CA private key, the next CA key and the Vaultwarden certificate key** (`internal-pki`), as PEM files.
+- **The `kv_id_key`**, 32 raw bytes.
+- **The event file**, if enabled, and the rotation state file.
+- **The secret files** an operator provides (the admin key, the master password in file mode, the API key, tokens, the TLS private key). Ferrowarden reads them and does not protect them at rest: that is the deployment's job (Docker secrets, file modes, an encrypted disk).
+- **Anything in memory**, as plain text for as long as it is held (a credential value for the length of a request; the keys for as long as the vault is unlocked). A memory dump or a core dump of the process contains them. Ferrowarden disables core dumps on Linux and does not lock memory ([security.md](security.md#18-the-native-vault-backend)).
+- **Data in transit on a deployment that disables TLS** (`tls_enabled = false`, `ui.insecure_http`, an `http://` notifier or credential target the operator allowed).
+
+## Versions
+
+Taken from `Cargo.lock` of this revision. A release's SBOM ([verifying-releases.md](verifying-releases.md#3-the-sbom-lists-what-the-release-is-built-from)) lists the versions it was built with; check that one, not this table, for a release.
+
+| Crate | Version | Used for |
+|---|---|---|
+| `aes` | 0.9.4 | AES-256 |
+| `cbc` | 0.2.1 | CBC mode, PKCS#7 |
+| `hmac` | 0.13.0 | HMAC (MACs, TOTP, link tokens, KV ids) |
+| `sha2` | 0.11.1 | SHA-256 and SHA-512 |
+| `sha1` | 0.11.0 | SHA-1 (RSA-OAEP type 4, TOTP) |
+| `hkdf` | 0.13.0 | HKDF-Expand |
+| `pbkdf2` | 0.13.0 | PBKDF2 |
+| `argon2` | 0.6.0 | Argon2id (vault KDF, local accounts) |
+| `password-hash` | 0.6.1 | PHC strings and salts for Argon2 |
+| `rsa` | 0.10.0 | RSA-OAEP |
+| `subtle` | 2.6.1 | Constant-time equality |
+| `zeroize` | 1.9.2 | Wiping |
+| `getrandom` | 0.4.3 | Operating-system randomness |
+| `rand` | 0.10.4 | The agent token generator |
+| `rustls` | 0.23.46 | TLS |
+| `rustls-webpki` | 0.103.17 | Certificate verification |
+| `tokio-rustls` | 0.26.6 | TLS for syslog and the health check |
+| `webpki-roots` | 1.0.12 | Public root certificates |
+| `ring` | 0.17.14 | Crypto provider for rustls, key generation and signing for the CA |
+| `rcgen` | 0.14.10 | Making certificates |
+| `reqwest` | 0.12.28 | HTTP client (rustls, `ring`) |
+| `axum-server` | 0.9.2 | TLS listeners |
