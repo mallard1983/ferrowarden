@@ -9,7 +9,7 @@
 
 ## 1. What Ferrowarden is
 
-Ferrowarden is a **source-available credential proxy for AI agents**, deployed alongside Vaultwarden. An agent sends an outbound API request containing a named placeholder such as `{{vault:name}}`. Ferrowarden reads the credential from the vault (Vaultwarden directly with the native backend, or an OpenBao or HashiCorp Vault KV store with the KV backend), makes the outbound request, and scrubs credential values from the response before returning it. The agent receives a proxy-scoped credential rather than direct vault access.
+Ferrowarden is a **source-available credential proxy for AI agents**, deployed alongside your vault (Vaultwarden, OpenBao or HashiCorp Vault). An agent sends an outbound API request containing a named placeholder such as `{{vault:name}}`. Ferrowarden reads the credential from the vault (Vaultwarden directly with the native backend, or an OpenBao or HashiCorp Vault KV store with the KV backend), makes the outbound request, and scrubs credential values from the response before returning it. The agent receives a proxy-scoped credential rather than direct vault access.
 
 **One-sentence description:** Ferrowarden lets AI agents use named credentials to make API calls without exposing credential values to the agent.
 

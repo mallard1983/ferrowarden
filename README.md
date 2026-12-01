@@ -8,7 +8,7 @@
 [![Test](https://github.com/mallard1983/ferrowarden/actions/workflows/test.yml/badge.svg)](https://github.com/mallard1983/ferrowarden/actions/workflows/test.yml)
 [![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg)](LICENSE)
 
-**The credential boundary for AI agents.** Ferrowarden is a source-available credential proxy that sits alongside Vaultwarden. AI agents send requests using `{{vault:name}}` placeholders; Ferrowarden resolves credentials and forwards requests, without returning the secret values to the agent by design.
+**The credential boundary for AI agents.** Ferrowarden is a source-available credential proxy that sits alongside your vault (Vaultwarden, OpenBao or HashiCorp Vault). AI agents send requests using `{{vault:name}}` placeholders; Ferrowarden resolves credentials and forwards requests, without returning the secret values to the agent by design.
 
 Ferrowarden resolves the credential by reading the vault itself, makes the outbound call, and scrubs known credential values from the response. The agent uses a scoped agent key instead of direct vault access.
 

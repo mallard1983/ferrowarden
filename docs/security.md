@@ -2,7 +2,7 @@
 
 # Security model
 
-This page covers what Ferrowarden is designed to protect against, the security properties it aims to provide, the design decisions behind them, and the limits of its protection. It is for anyone deciding whether to trust Ferrowarden with credentials. Ferrowarden is a sidecar to [Vaultwarden](https://github.com/dani-garcia/vaultwarden), not a fork or replacement, and is not affiliated with or endorsed by the Vaultwarden or Bitwarden projects. No independent security audit has been published. To report a vulnerability, follow the [Security Policy](../SECURITY.md).
+This page covers what Ferrowarden is designed to protect against, the security properties it aims to provide, the design decisions behind them, and the limits of its protection. It is for anyone deciding whether to trust Ferrowarden with credentials. Ferrowarden is a sidecar to your vault ([Vaultwarden](https://github.com/dani-garcia/vaultwarden), [OpenBao](https://openbao.org) or HashiCorp Vault), not a fork or replacement, and is not affiliated with or endorsed by the Vaultwarden, Bitwarden, OpenBao or HashiCorp projects. No independent security audit has been published. To report a vulnerability, follow the [Security Policy](../SECURITY.md).
 
 Every design decision here has a rationale, and the limits are stated next to the properties. If something that should be here is missing, that is a gap worth reporting.
 
