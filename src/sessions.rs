@@ -528,8 +528,10 @@ pub fn capture(
 ) -> CaptureOutcome {
     let name = capture.name.as_str();
     // A body in a content coding is withheld from the agent and cannot be read
-    // here either: nothing is stored from it.
-    if up.is_content_encoded() {
+    // here either: nothing is stored from it. Headers and cookies are not
+    // content-coded, so a capture from them works as usual (and the value is
+    // then scrubbed from the headers returned).
+    if matches!(capture.source, Source::Json(_)) && up.is_content_encoded() {
         return CaptureOutcome::failed(name, CaptureStatus::NotFound, Vec::new());
     }
     let found = match extract(&capture.source, up, now) {

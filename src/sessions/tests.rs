@@ -1483,31 +1483,31 @@ mod inheriting {
 }
 
 #[test]
-fn nothing_is_captured_from_an_encoded_response() {
+fn nothing_is_captured_from_an_encoded_body() {
     let token = "a-session-token-of-some-length";
     let body = format!(r#"{{"token":"{token}"}}"#);
-    for source in ["json:/token", "header:x-token", "cookie:sid"] {
-        let r = up(
-            body.as_bytes(),
-            &[
-                ("content-encoding", "gzip"),
-                ("x-token", token),
-                ("set-cookie", &format!("sid={token}; Path=/")),
-            ],
-        );
-        let (out, store) = run(source, None, &r);
-        assert_eq!(out.result.status, CaptureStatus::NotFound, "{source}");
-        assert!(out.unstored.is_none() && out.candidates.is_empty());
-        assert!(store.values_for_key("k1").is_empty(), "{source}");
-        // The same answer, not encoded, is captured.
-        let plain = up(
-            body.as_bytes(),
-            &[
-                ("x-token", token),
-                ("set-cookie", &format!("sid={token}; Path=/")),
-            ],
-        );
-        let (out, _) = run(source, None, &plain);
+    let headers = [
+        ("x-token", token.to_string()),
+        ("set-cookie", format!("sid={token}; Path=/")),
+    ];
+    let with = |encoded: bool| {
+        let mut h: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        if encoded {
+            h.push(("content-encoding", "gzip"));
+        }
+        up(body.as_bytes(), &h)
+    };
+    // From the body: nothing, since the body is withheld and cannot be read.
+    let (out, store) = run("json:/token", None, &with(true));
+    assert_eq!(out.result.status, CaptureStatus::NotFound);
+    assert!(out.unstored.is_none() && out.candidates.is_empty());
+    assert!(store.values_for_key("k1").is_empty());
+    let (out, _) = run("json:/token", None, &with(false));
+    assert_eq!(out.result.status, CaptureStatus::Captured);
+    // From a header or a cookie: headers are not content-coded, so the capture
+    // works (and its value is then scrubbed from the headers returned).
+    for source in ["header:x-token", "cookie:sid"] {
+        let (out, _) = run(source, None, &with(true));
         assert_eq!(out.result.status, CaptureStatus::Captured, "{source}");
     }
 }
