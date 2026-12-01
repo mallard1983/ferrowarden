@@ -69,7 +69,14 @@ async fn render(
             .into_iter()
             .map(|a| ApproverRow {
                 name: a.name,
-                created: fmt_time(a.created_at),
+                created: if a.locked {
+                    format!(
+                        "{} (locked by wrong codes: remove it and enrol it again)",
+                        fmt_time(a.created_at)
+                    )
+                } else {
+                    fmt_time(a.created_at)
+                },
             })
             .collect(),
         _ => {

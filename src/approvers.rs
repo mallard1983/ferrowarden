@@ -17,6 +17,14 @@
 //! * **The current step and the ones either side are accepted**, for a phone
 //!   clock that is a little off. Every candidate is compared, in constant
 //!   time, without stopping at the first.
+//! * **Ten wrong codes in a row lock an approver.** The count of consecutive
+//!   failures is kept for each approver, in the store; a correct code resets
+//!   it. At [`MAX_FAILED_CODES`] the approver refuses every code, a correct
+//!   one included, and the caller is told what it is told for a wrong code.
+//!   Only removing the approver and enrolling it again clears the lock, which
+//!   takes the signed-in admin UI or the container: no admin API call can. The
+//!   global lockout of the sign-in's limits stays in force beside it; this is
+//!   what bounds an admin-key holder who guesses slowly, over weeks.
 //! * **Enrolling is not an admin API operation.** It takes the signed-in admin
 //!   UI inside the sudo window, or access to the container (`ferrowarden
 //!   approver add NAME`). The secret is shown once, when it is made, and never
@@ -60,6 +68,9 @@ pub const SECRET_BYTES: usize = 20;
 pub const MAX_APPROVERS: usize = 64;
 /// The longest approver name.
 pub const MAX_NAME_LEN: usize = 64;
+/// Wrong codes in a row after which an approver is locked until it is
+/// enrolled again.
+pub const MAX_FAILED_CODES: u32 = 10;
 /// The issuer shown in an authenticator app.
 pub const ISSUER: &str = "Ferrowarden";
 
@@ -97,6 +108,9 @@ pub fn valid_code_shape(code: &str) -> bool {
 pub struct ApproverInfo {
     pub name: String,
     pub created_at: DateTime<Utc>,
+    /// Locked by wrong codes: it refuses every code until it is enrolled
+    /// again.
+    pub locked: bool,
 }
 
 /// One entry of the file.
@@ -110,6 +124,14 @@ struct StoredApprover {
     /// The step (seconds since the epoch / 30) of the last code accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_step: Option<u64>,
+    /// Wrong codes since the last correct one. At [`MAX_FAILED_CODES`] the
+    /// approver is locked. A file without it (written before this) reads as 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    failed_codes: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl std::fmt::Debug for StoredApprover {
@@ -119,6 +141,7 @@ impl std::fmt::Debug for StoredApprover {
             .field("secret", &"<redacted>")
             .field("created_at", &self.created_at)
             .field("last_step", &self.last_step)
+            .field("failed_codes", &self.failed_codes)
             .finish()
     }
 }
@@ -168,6 +191,12 @@ pub enum VerifyError {
     Invalid,
     /// Not a code, or the wrong one, or one at or before the last accepted.
     Replay,
+    /// The approver is locked (see [`MAX_FAILED_CODES`]): nothing was
+    /// checked.
+    Locked,
+    /// This wrong code was the one that locked the approver. Refused like
+    /// any wrong code; the caller records the lock.
+    JustLocked,
     /// The store could not be read or written. Nothing was accepted.
     Unavailable,
 }
@@ -373,6 +402,7 @@ impl ApproverStore {
                 .map(|a| ApproverInfo {
                     name: a.name.clone(),
                     created_at: a.created_at,
+                    locked: a.failed_codes >= MAX_FAILED_CODES,
                 })
                 .collect())
         })
@@ -422,6 +452,7 @@ impl ApproverStore {
                     secret: secret.clone(),
                     created_at: now,
                     last_step: None,
+                    failed_codes: 0,
                 });
                 Ok((Ok(()), true))
             })
@@ -451,6 +482,11 @@ impl ApproverStore {
     /// the step of the last accepted one, nothing is accepted. A code is
     /// accepted only after the step that used it has been written to the
     /// store; if that cannot be done, it is not accepted.
+    ///
+    /// Every code that is not accepted counts against the approver, and is
+    /// written down before the answer is given; at [`MAX_FAILED_CODES`] in a
+    /// row the approver is locked ([`VerifyError::JustLocked`] once, then
+    /// [`VerifyError::Locked`]). A correct code resets the count.
     pub fn verify(&self, name: &str, code: &str, now: u64) -> Result<(), VerifyError> {
         // The same work whether or not the approver exists, so that the time
         // taken does not say.
@@ -461,14 +497,31 @@ impl ApproverStore {
                 let found = list.iter_mut().find(|a| a.name == name);
                 let secret = found.as_ref().map_or(DUMMY, |a| a.secret.as_str());
                 let step = matching_step(secret, code, now);
-                let (Some(approver), Some(step), true) = (found, step, shaped) else {
+                let Some(approver) = found else {
                     return Err(Err(VerifyError::Invalid));
                 };
-                if approver.last_step.is_some_and(|last| step <= last) {
-                    return Err(Err(VerifyError::Replay));
+                if approver.failed_codes >= MAX_FAILED_CODES {
+                    return Err(Err(VerifyError::Locked));
                 }
-                approver.last_step = Some(step);
-                Ok((Ok(()), true))
+                let refused = match step.filter(|_| shaped) {
+                    None => VerifyError::Invalid,
+                    Some(step) if approver.last_step.is_some_and(|last| step <= last) => {
+                        VerifyError::Replay
+                    }
+                    Some(step) => {
+                        approver.last_step = Some(step);
+                        approver.failed_codes = 0;
+                        return Ok((Ok(()), true));
+                    }
+                };
+                approver.failed_codes += 1;
+                let refused = if approver.failed_codes >= MAX_FAILED_CODES {
+                    VerifyError::JustLocked
+                } else {
+                    refused
+                };
+                // The count is saved with the refusal.
+                Ok((Err(refused), true))
             })
             .map_err(|_| VerifyError::Unavailable)?;
         outcome
@@ -669,9 +722,10 @@ pub fn run_cli_at(
                 for a in list {
                     let _ = writeln!(
                         out,
-                        "{}\t{}",
+                        "{}\t{}{}",
                         a.name,
-                        a.created_at.format("%Y-%m-%d %H:%M UTC")
+                        a.created_at.format("%Y-%m-%d %H:%M UTC"),
+                        if a.locked { "\tlocked" } else { "" }
                     );
                 }
                 0

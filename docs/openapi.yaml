@@ -3130,6 +3130,7 @@ components:
                 - rotation_check
                 - approver_enrol
                 - approver_remove
+                - approver_locked
             category:
               type: array
               items:
