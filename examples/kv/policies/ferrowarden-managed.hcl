@@ -20,6 +20,9 @@ path "auth/token/lookup-self" {
 path "auth/token/renew-self" {
   capabilities = ["update"]
 }
+path "auth/token/revoke-self" {
+  capabilities = ["update"]
+}
 
 # Ferrowarden, read plus create and rotate under the managed prefix.
 path "secret/data/agents/managed/*" {

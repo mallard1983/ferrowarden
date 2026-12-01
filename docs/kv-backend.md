@@ -112,6 +112,9 @@ path "auth/token/lookup-self" {
 path "auth/token/renew-self" {
   capabilities = ["update"]
 }
+path "auth/token/revoke-self" {
+  capabilities = ["update"]
+}
 ```
 
 The same policy, with a role that signs in with AppRole (OpenBao's `bao` has the same commands as Vault's `vault`). The policy files are in [`examples/kv/policies/`](../examples/kv/policies/) (a test keeps them identical to the blocks on this page), and [deploy-kv.md](deploy-kv.md) has the whole setup:
@@ -302,7 +305,7 @@ There is no master password. The backend is **unlocked while Ferrowarden holds a
 
 - the credential map, captured sessions and approval grants are cleared, as for any lock;
 - `lock()` revokes nothing at the server and drops the token from memory;
-- a **graceful stop** (`docker stop`, `docker compose up -d` recreating the container, a restart: SIGTERM or Ctrl-C) revokes the token Ferrowarden got by AppRole login (`auth/token/revoke-self`, a few seconds at most), after the listeners have stopped, and logs the outcome (`Stopping: the KV token was revoked`, or why it could not be) without the token. A token that is not revoked (the server was down, or Ferrowarden was killed) simply runs out at the end of its lease. A static `auth = "token"` token is the operator's own: it is never revoked, and is read again at the next start;
+- a **graceful stop** (`docker stop`, `docker compose up -d` recreating the container, a restart: SIGTERM or Ctrl-C) revokes the token Ferrowarden got by AppRole login (`auth/token/revoke-self`, a few seconds at most), after the listeners have stopped, and logs the outcome (`Stopping: the KV token was revoked`, or why it could not be) without the token. It needs `update` on `auth/token/revoke-self`, which the policies on this page include; a role made with an older copy of the policy still works, and logs `could not be revoked ... Forbidden` at each stop until the path is added. A token that is not revoked (the server was down, or Ferrowarden was killed) simply runs out at the end of its lease. A static `auth = "token"` token is the operator's own: it is never revoked, and is read again at the next start;
 - the existing re-unlock path means **"log in again"**: with AppRole, the next request or the next refresh signs in with the files; with a token, it reads the token file again (so a token replaced on disk recovers it, and the same token that was revoked does not);
 - `POST /v1/unlock` does not exist for this backend (`unlock_mode` is `file`), and a password is refused if one is offered to the backend: KV does not unlock with a password.
 
