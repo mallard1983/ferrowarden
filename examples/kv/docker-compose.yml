@@ -38,7 +38,9 @@ services:
     # no privilege escalation, bounded processes and memory. Every path
     # Ferrowarden writes is on the volume below, so no tmpfs is needed:
     #   /data/agent_keys.json (+ .tmp, same directory, for the atomic rename)
-    #   /data/approvers.json  (the approvers' TOTP secrets, mode 0600; and its .lock file)
+    #   /data/approvers.json  (the approvers' TOTP secrets, mode 0600; + .tmp and .lock files)
+    #   /data/reminders_state.json (+ .tmp: the date of the last rotation check)
+    #   /data/ui_accounts.json (+ .tmp and .lock: only with ui.local_accounts)
     #   /data/kv_id_key       (the key of the ids of left-out secrets, docs/kv-backend.md)
     #   /data/events/*        (only if the event file sink is enabled)
     read_only: true

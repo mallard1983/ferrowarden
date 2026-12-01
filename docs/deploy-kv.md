@@ -4,7 +4,7 @@ This guide is for someone who already runs [OpenBao](https://openbao.org) (or Ha
 
 It shows commands; it does not repeat the reference. For what each setting means, how a secret becomes a credential, the startup checks and the limits, read [kv-backend.md](kv-backend.md). The commands below use OpenBao's `bao`; [HashiCorp Vault](#hashicorp-vault) has the same commands under the name `vault`.
 
-**The commands of steps 2 and 5 are tested.** CI runs them, as written here, against a real OpenBao and brings the example up on the result ([cicd.md](cicd.md#deploy-check)): a command in this guide that stops working fails a required check.
+**The marked commands of steps 2 and 5 are tested.** CI runs the shell blocks marked `<!-- deploy-check: ... -->` in this guide, as written (with `https://api.example.com` replaced by the check's mock), with `sh -eu` inside a real OpenBao container, and brings the example up on the result ([cicd.md](cicd.md#deploy-check)). Not run: the commands around them (the `git clone`, `mkdir`, `cp` and `export` lines, reading the operator token, `bao status`, creating `example-token`), and in step 5 the `sed` and `mv` that edit `.env` and the `docker compose up -d` (the check edits `.env` and starts the stack with its own commands). A marked command that stops working fails the `Deploy check` job.
 
 - [What you need](#1-what-you-need)
 - [On the store](#2-on-the-store)
@@ -59,7 +59,7 @@ bao secrets enable -path=secret -version=2 kv
 
 ### The policy
 
-[`policies/ferrowarden-read.hcl`](../examples/kv/policies/ferrowarden-read.hcl) lets Ferrowarden **read and list under `agents/` and nothing more** (and ask the store about itself: its own token, the mount and its own capabilities). It is the read-only policy of [kv-backend.md](kv-backend.md#the-tokens-policy), and the safe default: a token that can write refuses the start.
+[`policies/ferrowarden-read.hcl`](../examples/kv/policies/ferrowarden-read.hcl) lets Ferrowarden **read and list under `agents/` and nothing more** (and ask the store about itself: its own token, the mount and its own capabilities). It is the read-only policy of [kv-backend.md](kv-backend.md#the-tokens-policy), and the safe default: a token that can write to the prefix itself (`agents/` or `agents/*`, in the data or the metadata) refuses the start. Ferrowarden asks the store about those four paths only, so a write grant on any other path, such as a sub-folder like `agents/managed/*`, is not seen; the policy is what keeps the token narrow.
 
 <!-- deploy-check: store -->
 ```sh
@@ -231,7 +231,7 @@ curl -s --cacert certs/server.crt -H 'X-Agent-Key: <the token>' -H 'Content-Type
   https://localhost:3000/v1/forward
 ```
 
-Ferrowarden reads the secret at that moment, checks that `api.example.com` is one of its `ferrowarden_uris`, sends the call, and scrubs the value from the answer. The agent's side, the placeholder forms and the policies are in the [README](../README.md#production-deployment) and [agent-skill.md](agent-skill.md); to hold a request until a person approves it, set `ferrowarden_approval=required` in the secret's `custom_metadata` ([approvals.md](approvals.md)).
+Ferrowarden reads the secret at that moment, checks that `api.example.com` is one of its `ferrowarden_uris` (while `enforce_credential_hosts` is `true`, its default, and the example sets it explicitly), sends the call, and scrubs the value from the answer. The agent's side, the placeholder forms and the policies are in the [README](../README.md#production-deployment) and [agent-skill.md](agent-skill.md); to hold a request until a person approves it, set `ferrowarden_approval=required` in the secret's `custom_metadata` ([approvals.md](approvals.md)).
 
 ## 5. Turning on create and rotate
 
@@ -283,7 +283,7 @@ What differs is on your side of step 2:
 
 **Logs.** `docker compose logs -f ferrowarden`. Security events (JSON lines on standard output, [events.md](events.md)) include `startup` (with `vault_backend: "kv"`, the mount and the flavour, never the address), `vault_unlock` (`mode: "approle"`), `vault_lock` (`cause: "token_expired"` or `"token_revoked"`) and `vault_sync` (what was left out, and why).
 
-**Token renewal is automatic.** Ferrowarden renews at two thirds of the token's lease and signs in again with the two files when a renewal is refused or the maximum lifetime is near ([kv-backend.md](kv-backend.md#authentication-and-renewal)). While it cannot sign in at all (the store is down, the secret ID is gone) it keeps serving what it has until its token ends; then the vault locks, `vault_lock` is logged, the credential map is dropped, and the next request or refresh tries to sign in again.
+**Token renewal is automatic.** Ferrowarden renews at two thirds of the token's lease and signs in again with the two files when a renewal is refused or the maximum lifetime is near ([kv-backend.md](kv-backend.md#authentication-and-renewal)). While it cannot sign in at all (the store is down, the secret ID is gone) it keeps its list of credentials and keeps working while the store answers and its token lives (a value is read from the store for each request, so with the store down requests fail with the vault unavailable); when the token ends the vault locks, `vault_lock` is logged, the credential map is dropped, and the next request or refresh tries to sign in again.
 
 ### Rotating the secret ID
 
@@ -293,13 +293,15 @@ The secret ID is the one long-lived credential Ferrowarden holds. Replace it fro
 bao list auth/approle/role/ferrowarden/secret-id          # the accessors of the existing ones
 (umask 077; bao write -f -field=secret_id auth/approle/role/ferrowarden/secret-id > secrets/kv_secret_id.new)
 sudo chown 999:999 secrets/kv_secret_id.new
+sudo cp -p secrets/kv_secret_id secrets/kv_secret_id.old   # the way back, until the new one works
 sudo mv secrets/kv_secret_id.new secrets/kv_secret_id
 docker compose up -d --force-recreate ferrowarden
 docker compose logs --tail 20 ferrowarden                 # "Vault unlocked via file mode"
 bao write auth/approle/role/ferrowarden/secret-id-accessor/destroy secret_id_accessor=<the old accessor>
+sudo rm secrets/kv_secret_id.old
 ```
 
-**Recreate the container; a restart is not enough.** Compose mounts each secret file into the container on its own, and `mv` gives the host a new file: a running (or merely restarted) container keeps seeing the old one, and would sign in with the old secret ID until it is recreated. `--force-recreate` mounts the new file, and the sign-in in the log shows it works **before** you destroy the old one: destroy the old accessor only after that line. If the new secret ID does not work the log says `the KV store rejected the AppRole login`; the old one still works until you destroy it, so put the old file back and recreate again. (On Docker Desktop, skip `sudo` and `chown`.)
+**Recreate the container; a restart is not enough.** Compose mounts each secret file into the container on its own, and `mv` gives the host a new file: a running container keeps seeing the old one and would sign in with the old secret ID. Whether a plain restart picks up the new file depends on Docker and the platform, and this guide does not rely on it. `--force-recreate` mounts the new file, and the sign-in in the log shows it works **before** you destroy the old one: destroy the old accessor only after that line. If the new secret ID does not work the log says `the KV store rejected the AppRole login`; the old one still works until you destroy it, so put `secrets/kv_secret_id.old` back in place (`sudo mv secrets/kv_secret_id.old secrets/kv_secret_id`) and recreate again. Delete the `.old` copy only once the new secret ID has signed in. (On Docker Desktop, skip `sudo` and `chown`.)
 
 ### The role ID
 

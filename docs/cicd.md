@@ -77,6 +77,8 @@ A pull request into `main` merges only when all of these pass. They are set in t
 | `Deploy check` | the shipped `docker-compose.yml`, fresh and upgraded in place, and `examples/kv/` in front of a real OpenBao ([Deploy check](#deploy-check)) |
 | `CodeQL` | code scanning (no new alerts) |
 
+To see what the ruleset requires today, run `gh api repos/mallard1983/ferrowarden/rulesets` (and, for the one with the rules, `.../rulesets/<id>`); the eight names above are the ones it listed when this page was last checked. CodeQL is not a workflow of this repository: it runs from GitHub's code scanning default setup (Settings, Code security), which is why no workflow file defines it.
+
 The ruleset matches checks **by name**. Renaming a job, or changing the Vaultwarden version in the second integration job's name, without changing the ruleset in the same step leaves every pull request waiting for a check that never runs. A pull request that renames a job never reports the old name, so to rename one: take the old name out of the ruleset, merge the pull request with the new name (its checks must pass), then add the new name to the ruleset. The repository admin role can also bypass the ruleset for a pull request; use that only to land such a rename, and update the ruleset straight after.
 
 ### Workflow lint (actionlint)

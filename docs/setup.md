@@ -309,7 +309,7 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 
 | Config key | Environment variable | Default |
 |---|---|---|
-| `bind_addr` | `FERROWARDEN_BIND_ADDR` | `0.0.0.0:3000`: Ferrowarden normally runs in a container, where a loopback address would be unreachable from the published port. The Compose files publish it on the host's loopback only (`127.0.0.1:3000`). Running directly on a host, set `127.0.0.1:3000` unless the network is trusted |
+| `bind_addr` | `FERROWARDEN_BIND_ADDR` | `0.0.0.0:3000`: Ferrowarden normally runs in a container, where a loopback address would be unreachable from the published port. The Compose files publish it on **all of the host's interfaces** by default (`0.0.0.0:3000`, so that agents on other hosts can connect over TLS); set `FERROWARDEN_PUBLISH=127.0.0.1` in `.env` to publish it on the host's loopback only, which is enough when the agent runs on the same host. Running directly on a host, set `127.0.0.1:3000` unless the network is trusted |
 | `vault.backend` | `FERROWARDEN_VAULT__BACKEND` | `native` (the default): Ferrowarden reads Vaultwarden itself ([native-vault.md](native-vault.md)). `kv`: it reads the KV version 2 engine of OpenBao or HashiCorp Vault, and creates and rotates credentials under `vault.kv.managed_prefix` when that is set ([kv-backend.md](kv-backend.md)). `bw-serve` was removed in 0.3.0 and is a startup error |
 | `vault.url` | `FERROWARDEN_VAULT__URL` | `https://vaultwarden` — how Ferrowarden reaches Vaultwarden (the vault connection and the admin UI sign-in). Ignored with `vault.backend = "kv"` |
 | `vault.ca_file` | `FERROWARDEN_VAULT__CA_FILE` | *(empty; the Compose files set `/ca-public/ca.crt`)* — extra CA for `vault.url`, on top of the public roots |

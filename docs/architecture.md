@@ -57,17 +57,17 @@ A one-shot `internal-certs` service (`ferrowarden internal-certs`, the same bina
 
 Ferrowarden is the proxy. It manages:
 
-- **Agent authentication**: `X-Agent-Key` header check on every request (constant-time comparison)
+- **Agent authentication**: `X-Agent-Key` header check on every request (the token is hashed with SHA-256 and the hash looked up among the stored hashes; the admin key is compared in constant time)
 - **Admin authentication**: Separate admin key for management operations
 - **Vault lock state**: Tracks whether the vault backend is unlocked; rejects requests when locked
 - **Credential cache**: Item names, ids, URIs, field names and which values exist (never values), loaded at unlock and refreshed every `refresh_interval_secs` after a sync. The refresher also notices when the vault has locked (Ferrowarden saw the account's keys change) and, in file mode, unlocks it again
 - **Target policy**: Checks every address the target resolves to (inside the DNS resolver, so there is no rebinding gap); refuses the vault endpoint (Vaultwarden) and, unless allowed, private/internal addresses
 - **Substitution**: Finds `{{vault:name}}` placeholders, validates names against the cache (known, unambiguous, bound to the target host via the item's URIs), decrypts the one field each placeholder names, on demand, and substitutes it into the URL, headers, and the parsed JSON body
 - **Forwarding**: Sends the substituted request to the target with a configurable timeout (default 30 seconds), no redirect following, no HTTP proxy, and a response size cap
-- **Scrubbing**: Removes every encoding of each substituted value from the response body, headers and errors, then runs regex patterns that redact bearer tokens, API key JSON fields, Proxmox tokens, basic auth in URLs, and PEM private key blocks
+- **Scrubbing**: Removes every encoding of each substituted secret value (not usernames, TOTP codes, boolean fields or values under 4 characters) from the response body and headers (error messages are fixed text), then runs regex patterns that redact bearer tokens, API key JSON fields, Proxmox tokens, basic auth in URLs, and PEM private key blocks
 - **Captured sessions**: When a login request asks for it (`capture`), reads a token from the raw response (a JSON pointer, a header or a cookie), keeps it in memory under (agent key, name) and bound to the login's origin, and shows the agent `[CAPTURED:name]`. Later requests use `{{session:name}}`; every session value of the key is scrubbed from every response of that key. In memory only, never persisted; cleared on revoke, policy change, vault lock and restart ([sessions.md](sessions.md))
 - **Agent key persistence**: On create, appends a SHA-256 hash of the token to a JSON file (never the plaintext). On startup, re-loads those hashes so keys survive container restarts.
-- **Security event log**: Records every security-relevant action (forwards with credential names and outcome, failed authentication, key changes, vault lock/unlock, startup/shutdown) as structured events to stdout, an optional rotating file, optional syslog, and a ring buffer ([events.md](events.md))
+- **Security event log**: Records every security-relevant action of the running server (forwards with credential names and outcome, failed authentication, key changes, vault lock/unlock, startup/shutdown) as structured events to stdout, an optional rotating file, optional syslog, and a ring buffer ([events.md](events.md))
 
 ---
 
@@ -151,7 +151,5 @@ The tradeoff is longer build times and a steeper learning curve. For a credentia
 ## What Ferrowarden Is Not
 
 - **Not a secrets manager**: Vaultwarden handles storage. Ferrowarden only proxies.
-- **Not a firewall**: It does not enforce which target URLs the agent may call. That is the operator's responsibility (network policy, reverse proxy rules).
+- **Not a firewall**: Its outbound [target policy](security.md#14-outbound-target-policy-ssrf-protection) refuses the vault endpoint and, unless allowed, private and internal addresses, and a credential is only sent to the hosts bound to it. Beyond that it does not restrict which public URLs the agent may call without a credential. That is the operator's responsibility (network policy, reverse proxy rules).
 - **Not a durable audit trail on its own**: The in-memory ring buffer (default 1000 events) is lost on restart. Enable a sink (stdout shipped to Loki, the file sink, or syslog) for a durable trail.
-- **Not a firewall for target URLs**: It does not enforce which URLs the agent may call. That is the operator's responsibility (network policy, firewall rules).
-- **Not a durable audit trail on its own**: Ship the security events to Loki, Wazuh, a file or syslog for a durable trail.

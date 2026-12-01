@@ -48,7 +48,7 @@ An application log line:
 }
 ```
 
-Events are recorded for failed requests as well as successful ones, including requests with a missing or invalid agent key. Credential values, tokens, the admin key and the API prefix are never logged; only placeholder names appear. The full schema, every action and the reason codes are in [events.md](events.md).
+Events are recorded for failed requests as well as successful ones, including requests with a missing or invalid agent key. At the default level (`info`) and at `warn`, credential values, tokens, the admin key and the API prefix are never logged; only placeholder names appear (the CI secret gate checks the logs at those levels). At `debug` and `trace` the level also switches on the log output of the libraries Ferrowarden uses (HTTP, TLS and so on), which nothing here tests: treat those levels as diagnostics, not as covered by that promise. The full schema, every action and the reason codes are in [events.md](events.md).
 
 Besides stdout, events can go to a rotating file and to syslog; see [Event sinks](events.md#sinks-and-configuration).
 
@@ -63,7 +63,7 @@ Set `FERROWARDEN_LOG_LEVEL` in `docker-compose.yml` or the host environment:
 | `error` | Startup failures and fatal errors only |
 | `warn` | Errors plus warnings (TLS disabled, a failing event sink, failed credential refresh) |
 | `info` | **Default** — normal operation: startup/shutdown messages, vault unlock and refresh notes |
-| `debug` | Internal state transitions, vault calls, substitution details |
+| `debug` | A little more on failures and refreshes: why a forward failed (never the target URL), the text of a refused sign-in at the store or Vaultwarden (cut to 200 characters), the credential count after a refresh. Library output as well (see above) |
 | `trace` | Everything including HTTP internals — very verbose |
 
 ```yaml
@@ -80,7 +80,7 @@ FERROWARDEN_LOG_LEVEL: "ferrowarden=debug,tower_http=warn"
 
 ### Why log level requires a restart
 
-Log level is read once at startup and cannot be changed at runtime. This is intentional. The level applies to application logs only: **security events are always written**, whatever `FERROWARDEN_LOG_LEVEL` says, so lowering it cannot suppress the audit trail.
+Log level is read once at startup and cannot be changed at runtime. This is intentional. The level applies to application logs only: **security events are written whatever `FERROWARDEN_LOG_LEVEL` says**, so lowering it cannot suppress the audit trail. They are written to the sinks that are enabled, though: with `events.stdout = false` and no file or syslog sink, only the in-memory ring buffer behind `GET /v1/admin/audit` keeps them.
 
 Changing the log level requires a `docker compose restart ferrowarden`, which produces a container restart event visible in Docker logs and your monitoring system. An attacker who gains access to the running container cannot silently suppress or reduce logging without that restart event appearing. If you see an unexpected log level drop followed by suspicious activity, the restart timestamp bounds the window of reduced visibility.
 
@@ -247,7 +247,7 @@ Alloy keeps IPs, request ids and key names out of the labels; query them with `|
 
 ## Push notifications
 
-Events are for your log pipeline; to be told about the important ones right away (a blocked request, repeated authentication failures, the vault locking), Ferrowarden can also push a short message to Gotify, ntfy or a generic webhook. It is fed by the same event stream, never contains more than an allow-listed handful of fields (credential names, target host, key name, source IP, request id, reason; never values, paths, queries or headers), is rate limited, and never delays a request or an event sink. See [notifications.md](notifications.md).
+Events are for your log pipeline; to be told about the important ones right away (a blocked request, repeated authentication failures, the vault locking), Ferrowarden can also push a short message to Gotify, ntfy or a generic webhook. It is fed by the same event stream, never contains more than an allow-listed handful of fields (credential names, target host, key name, source IP, request id, reason; never values, queries, headers or bodies; the approval prompt also carries the method, the port and the path, which the agent chose), is rate limited, and never delays a request or an event sink. See [notifications.md](notifications.md).
 
 ---
 

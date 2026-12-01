@@ -70,7 +70,7 @@ All fields in `request`:
 }
 ```
 
-The `status` and `headers` are from the target service. The `body` is the target's response body — scrubbed to remove the credential values used in the request (shown as `[REDACTED]`) and other credential-shaped content. If the response is binary, `body` is base64 and `body_encoding` is `"base64"`.
+The `status` and `headers` are from the target service. The `body` is the target's response body — scrubbed to remove the secret values used in the request (passwords, notes, hidden and text fields, card numbers; shown as `[REDACTED]`) and other credential-shaped content. A username, a TOTP code, a boolean field and any value shorter than 4 characters are not matched by value. If the response is binary, `body` is base64 and `body_encoding` is `"base64"`.
 
 **Each credential only works with its own service.** The operator binds every credential to the host(s) it belongs to. Using `{{vault:grafana_token}}` in a request to any other host returns `403` and nothing is sent.
 
@@ -326,11 +326,11 @@ All errors return `{"error": "message"}` with an appropriate HTTP status. The an
 
 ## Important Constraints
 
-**You are not given credential values.** The proxy substitutes values only for the outbound request, and scrubs known credential values and common credential patterns from the response. This is by design; scrubbing has limits (see [security.md](security.md)), so do not ask a target to echo or transform a credential, and do not try to read values back.
+**You are not given credential values.** The proxy substitutes values only for the outbound request, and scrubs known secret values and common credential patterns from the response. This is by design; scrubbing has limits (see [security.md](security.md)), so do not ask a target to echo or transform a credential, and do not try to read values back.
 
 **Redirects are not followed.** If the target returns 301/302, you receive that redirect response directly. You can then follow it by making another `/v1/forward` call to the redirect destination.
 
-**Timeout is 30 seconds.** Target requests that take longer return a `502 Bad Gateway`.
+**Timeout is 30 seconds by default** (the operator can change it with `forward_timeout_secs`). Target requests that take longer return a `502 Bad Gateway`.
 
 **Only http and https targets are allowed.** `file://`, `data:`, and other schemes are rejected with `400`.
 

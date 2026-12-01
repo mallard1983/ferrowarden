@@ -160,9 +160,7 @@ The approver recorded is the approver's name, and the events say `via` `link`.
 
 **Anyone who can reach the page can lock out code approvals.** The lockout of wrong codes is shared by the admin API and this page, and its instance-wide limit (10 wrong codes in 15 minutes, from any addresses) holds for everyone. Someone who can reach the notification page and knows or guesses a pending approval id can spend those failures on purpose, and then no code is accepted anywhere until the window passes. That fails closed: nothing is approved by mistake, and **approving in the admin UI keeps working** because it takes a sign-in, not a code. It is one more reason not to expose the UI port to the public internet: keep it on an internal network or behind a VPN or an authenticating proxy, and send the notification link to people who can reach it.
 
-**Admin API** (the admin key **and** an approver's code):
-
-**Admin API** (the admin key, for automation):
+**Admin API** (the admin key; an approval also needs an approver's one-time code, listing, denying and ending a grant need the key only):
 
 | Route | |
 |---|---|

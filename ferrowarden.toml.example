@@ -27,9 +27,11 @@ bind_addr = "0.0.0.0:3000"
 # ── Unlocking the vault ─────────────────────────────────────────────────────
 
 # How the vault master password is supplied at startup.
-# "file"   — ferrowarden reads the password from unlock_file once at boot,
-#            unlocks the vault with it (Ferrowarden derives the keys from it),
-#            then zeros the value from memory. In this mode one process holds both the
+# "file"   — ferrowarden reads the password from unlock_file at boot (and
+#            again whenever the vault has to be unlocked again, so the file
+#            must stay readable), unlocks the vault with it (Ferrowarden
+#            derives the keys from it), then zeros the value from memory.
+#            In this mode one process holds both the
 #            API key and the master password; "manual" is the hardened option
 #            (docs/security.md).
 #            Use this in Docker with a Docker secret or a chmod 400 bind mount.
@@ -44,8 +46,10 @@ unlock_mode = "file"
 # Docker secret:   /run/secrets/bw_master_password
 # Bind mount:      /etc/ferrowarden/unlock.key  (chmod 400, owned by the process user)
 #
-# The file must contain only the master password. A single trailing newline
-# is tolerated and stripped; all other content is treated as part of the password.
+# The file must contain only the master password. Trailing line breaks (any
+# number of LF and CR characters at the end) are stripped; all other content,
+# including
+# other whitespace, is treated as part of the password.
 unlock_file = "/run/secrets/bw_master_password"
 
 
@@ -104,7 +108,8 @@ max_response_bytes = 10485760
 
 # ── Agent rate limit ────────────────────────────────────────────────────────
 
-# Per client IP, on /v1/forward and /v1/credentials. Requests beyond the burst
+# Per client IP, on every agent route (/v1/forward, /v1/credentials and its
+# rotate routes, /v1/sessions, /v1/openapi.json). Requests beyond the burst
 # are limited to the sustained rate and get 429 with Retry-After.
 # agent_rate_limit_per_minute = 120
 # agent_rate_limit_burst = 20

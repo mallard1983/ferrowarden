@@ -83,8 +83,9 @@ pub struct KvConfig {
     /// `prefix`, and not the prefix itself). Unset: creating and rotating are
     /// off and the token needs no write capability. Set: Ferrowarden writes
     /// only under it, with check-and-set, and the token needs `create`,
-    /// `update` and `read` on its data and `create`, `update`, `read`,
-    /// `list` and `delete` on its metadata (docs/kv-backend.md).
+    /// `update` and `read` on its data and `read`, `list` and `patch` on its
+    /// metadata; any capability beyond those (`delete`, say) is refused unless
+    /// `allow_extra_privilege` is set (docs/kv-backend.md).
     pub managed_prefix: String,
     /// Start although the token can do more than it needs: more than `read`
     /// and `list` under the prefix, and, under `managed_prefix`, more than the

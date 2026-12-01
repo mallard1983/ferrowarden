@@ -144,7 +144,7 @@ claude mcp add ferrowarden \
 
 Do not put the key itself, or a secret `api_prefix`, in a `.mcp.json` that is committed. Use `${VAR}` references to your environment, as above, or the `local` or `user` scope.
 
-How this was checked: the `claude mcp add` flags against `claude mcp add --help` of Claude Code 2.1.195, and the `.mcp.json` shape by having `claude mcp get` read it (it listed the server as a project server pending approval). The server was not started from Claude Code in that check; the tests in this repository drive the real binary over stdio instead.
+How this was checked: the `claude mcp add` flags against `claude mcp add --help` of Claude Code 2.1.195, and the `.mcp.json` shape by having `claude mcp get` read it (it listed the server as a project server pending approval). The server was not started from Claude Code in that check; the tests in this repository drive the real binary over stdio instead. This was a manual check by the maintainer, outside the repository: to check the flags against your own version, run `claude mcp add --help`, and `claude mcp get NAME` after adding the server.
 
 ### Claude Desktop
 
@@ -164,7 +164,7 @@ Edit `claude_desktop_config.json` (Settings, Developer, Edit Config; on macOS `~
 }
 ```
 
-Use the absolute path of the binary (on Windows, with doubled backslashes: `C:\\Tools\\ferrowarden-mcp.exe`) because Claude Desktop does not start it from your shell. Values are literal: Claude Desktop does not expand `${VAR}`. This snippet follows the format Anthropic documents for MCP servers in Claude Desktop; it was not run in Claude Desktop for this release.
+Use the absolute path of the binary (on Windows, with doubled backslashes: `C:\\Tools\\ferrowarden-mcp.exe`) because Claude Desktop does not start it from your shell. Values are literal: Claude Desktop does not expand `${VAR}`. This snippet follows the format Anthropic documents for MCP servers in Claude Desktop; it was not run in Claude Desktop for this release, so treat it as untested there.
 
 ### Other stdio MCP clients
 

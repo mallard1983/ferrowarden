@@ -28,8 +28,9 @@ pub enum UnlockMode {
 pub struct Config {
     /// Address the ferrowarden HTTP server binds to.
     /// Default: 0.0.0.0:3000. Ferrowarden normally runs in a container, where
-    /// a loopback default would be unreachable from the published port; the
-    /// Compose files publish it on the host's loopback only. When running
+    /// a loopback default would be unreachable from the published port. The
+    /// Compose files publish that port on all of the host's interfaces by
+    /// default (`FERROWARDEN_PUBLISH=127.0.0.1` narrows it). When running
     /// directly on a host, set 127.0.0.1:3000 unless the network is trusted.
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,

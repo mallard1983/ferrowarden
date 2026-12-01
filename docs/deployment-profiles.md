@@ -37,8 +37,14 @@ Neither profile makes a compromised Ferrowarden harmless. Ferrowarden has to dec
 | Path in the container | Written by | How it is mounted |
 |---|---|---|
 | `/data/agent_keys.json` (and a short-lived `.agent_keys.json.<random>.tmp`) | The agent key store: written to a freshly created temporary sibling, then renamed over the file, so the directory must be writable | The `ferrowarden-keys` named volume at `/data` |
+| `/data/approvers.json` (a short-lived `.approvers.json.<random>.tmp`, and `approvers.json.lock`) | The approver store (the approvers' TOTP secrets, mode 0600), written the same way. The lock file is created the first time the store is used and stays | The same volume (next to the key file, unless `approvers_file` moves it) |
+| `/data/ui_accounts.json` (a `.tmp` sibling as above, and `ui_accounts.json.lock`) | The local sign-in accounts, **only if you turn on `ui.local_accounts`** | The same volume (next to the approver store, unless `ui.local_accounts_file` moves it) |
+| `/data/reminders_state.json` (and its `.tmp` sibling) | The date of the last completed [rotation check](managed-credentials.md#rotation-reminders), written after each check | The same volume (next to the key file) |
+| `/data/kv_id_key` (created once, through a `.tmp` sibling) | The key of the ids of left-out secrets, **only with the KV backend** ([kv-backend.md](kv-backend.md)) | The same volume (next to the key file) |
 | `/data/events/events.jsonl` and its rotated copies | The event file sink, **only if you enable it** (`FERROWARDEN_EVENTS__FILE`) | The same volume: use a path under `/data` |
 | Nothing else | | There is no `tmpfs` and no writable layer in use |
+
+Without `FERROWARDEN_KEYS_FILE` nothing but the optional event file is written: there is no key store, and the files that sit next to it (the approver store, the reminders' state, `kv_id_key`) have no place to go (the approver store and the local accounts can still be given a path of their own). The `internal-certs` one-shot is a different container: it writes the `internal-pki` and `internal-ca-public` volumes and nothing else ([tls.md](tls.md#the-internal-ca-how-it-is-made)).
 
 If you point `FERROWARDEN_EVENTS__FILE` somewhere else, mount a volume there that UID 999 can write. A path in the image, such as `/tmp/...`, fails at startup under `read_only: true`.
 
