@@ -9648,7 +9648,15 @@ async fn rotation_started(env: &TestEnv, key_name: &str, token: &str, name: &str
     assert_eq!(open["kind"], "rotate");
     env.approve_rotation(open["id"].as_str().unwrap(), "rotate")
         .await;
-    let (status, started) = held.await.unwrap();
+    let (mut status, mut started) = held.await.unwrap();
+    // The instance holds a request for 3 seconds. An approval that lands just
+    // after the hold ended (the admin limiter can slow the polling down) is
+    // answered `approval_pending`, and the agent's next step is the one the
+    // API documents: the identical request again, which uses the approval.
+    if status == 403 && started["code"] == "approval_pending" {
+        let resp = env.post_rotation(token, name, "", None).await;
+        (status, started) = Spec::load().check(&rotate_template(""), "POST", resp).await;
+    }
     if status != 202 {
         // The reason, from the events (the admin API), not from the answer.
         let reasons: Vec<String> = env

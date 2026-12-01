@@ -64,7 +64,7 @@ fn old_data(r: &Rig, path: &str, version: u64) -> Json {
 }
 
 /// A synced backend with one secret under the managed prefix.
-async fn with_secret(data: Json) -> Rig {
+async fn managed_rig_with(data: Json) -> Rig {
     let r = managed_rig().await;
     r.mock.put("agents/managed/svc", data, bound(API));
     r.synced().await
@@ -605,7 +605,7 @@ async fn started(r: &Rig, next: &str) -> String {
 #[tokio::test]
 async fn a_rotation_start_commit_and_abort_change_only_what_they_say() {
     let (pw, next, user) = (random_secret(), random_secret(), random_secret());
-    let r = with_secret(json!({"password": pw, "username": user, "port": 5432,
+    let r = managed_rig_with(json!({"password": pw, "username": user, "port": 5432,
                                "tags": ["a", "b"], "flag": true}))
     .await;
     let id = r.id("managed/svc").await;
@@ -715,7 +715,7 @@ async fn a_rotation_start_commit_and_abort_change_only_what_they_say() {
 
 #[tokio::test]
 async fn a_rotation_that_is_pending_is_refused_again() {
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let rotation = started(&r, &random_secret()).await;
     let id = r.id("managed/svc").await;
     let before = version_at(&r, PATH);
@@ -743,7 +743,7 @@ async fn a_rotation_that_is_pending_is_refused_again() {
 #[tokio::test]
 async fn a_change_between_the_read_and_the_write_is_a_conflict_and_is_never_overwritten() {
     // Start.
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let id = r.id("managed/svc").await;
     let theirs = json!({"password": random_secret(), "added": random_secret()});
     r.mock
@@ -758,7 +758,7 @@ async fn a_change_between_the_read_and_the_write_is_a_conflict_and_is_never_over
     assert_eq!(version_at(&r, PATH), 2);
 
     // Commit.
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let rotation = started(&r, &random_secret()).await;
     let id = r.id("managed/svc").await;
     let mut theirs = data_of(&r, PATH);
@@ -774,7 +774,7 @@ async fn a_change_between_the_read_and_the_write_is_a_conflict_and_is_never_over
     assert_eq!(data_of(&r, PATH), theirs);
 
     // Abort.
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let rotation = started(&r, &random_secret()).await;
     let id = r.id("managed/svc").await;
     let mut theirs = data_of(&r, PATH);
@@ -792,7 +792,7 @@ async fn a_change_between_the_read_and_the_write_is_a_conflict_and_is_never_over
 
 #[tokio::test]
 async fn a_finish_must_name_the_rotation_it_finishes() {
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let _rotation = started(&r, &random_secret()).await;
     let id = r.id("managed/svc").await;
     let before = version_at(&r, PATH);
@@ -804,7 +804,7 @@ async fn a_finish_must_name_the_rotation_it_finishes() {
     }
     assert_eq!(version_at(&r, PATH), before, "nothing written");
     // Nothing is pending on a secret that has no rotation.
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let id = r.id("managed/svc").await;
     for result in [
         r.vault.rotate_commit(&id, "managed/svc", "x").await,
@@ -816,7 +816,7 @@ async fn a_finish_must_name_the_rotation_it_finishes() {
 
 #[tokio::test]
 async fn a_person_changing_the_password_stops_the_commit_but_not_the_abort() {
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let rotation = started(&r, &random_secret()).await;
     let id = r.id("managed/svc").await;
     let theirs = random_secret();
@@ -842,7 +842,7 @@ async fn a_person_changing_the_password_stops_the_commit_but_not_the_abort() {
 
 #[tokio::test]
 async fn a_person_replacing_the_pending_value_stops_the_commit() {
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let rotation = started(&r, &random_secret()).await;
     let id = r.id("managed/svc").await;
     let mut d = data_of(&r, PATH);
@@ -860,7 +860,7 @@ async fn a_person_replacing_the_pending_value_stops_the_commit() {
 #[tokio::test]
 async fn a_persons_edit_of_another_key_is_kept_by_the_commit() {
     let (pw, next) = (random_secret(), random_secret());
-    let r = with_secret(json!({"password": pw, "username": "old-name"})).await;
+    let r = managed_rig_with(json!({"password": pw, "username": "old-name"})).await;
     let rotation = started(&r, &next).await;
     let id = r.id("managed/svc").await;
     let mut d = data_of(&r, PATH);
@@ -880,7 +880,7 @@ async fn a_persons_edit_of_another_key_is_kept_by_the_commit() {
 #[tokio::test]
 async fn a_start_version_that_is_gone_or_a_record_that_is_broken_needs_a_person() {
     // The version the start wrote was destroyed.
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let rotation = started(&r, &random_secret()).await;
     let id = r.id("managed/svc").await;
     // Version 2 (the start) is current: make a newer one, then lose version 2.
@@ -918,7 +918,7 @@ async fn a_start_version_that_is_gone_or_a_record_that_is_broken_needs_a_person(
         ("no version", Some(json!(r#"{"id":"x"}"#))),
         ("no record", None),
     ] {
-        let r = with_secret(json!({"password": random_secret()})).await;
+        let r = managed_rig_with(json!({"password": random_secret()})).await;
         started(&r, &random_secret()).await;
         let id = r.id("managed/svc").await;
         r.mock.with(|s| {
@@ -945,7 +945,7 @@ async fn a_start_version_that_is_gone_or_a_record_that_is_broken_needs_a_person(
 #[tokio::test]
 async fn a_secret_with_one_key_rotates_and_keeps_working_during_the_rotation() {
     let (token, next) = (random_secret(), random_secret());
-    let r = with_secret(json!({"token": token})).await;
+    let r = managed_rig_with(json!({"token": token})).await;
     let id = r.id("managed/svc").await;
     let rotation = r
         .vault
@@ -1024,7 +1024,7 @@ async fn only_a_login_under_the_managed_prefix_is_ever_touched() {
 
 #[tokio::test]
 async fn a_blank_new_password_is_refused_before_anything_is_written() {
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let id = r.id("managed/svc").await;
     let err = r
         .vault
@@ -1072,7 +1072,7 @@ async fn rotation_is_off_without_a_managed_prefix_and_refused_when_locked() {
 
 #[tokio::test]
 async fn a_failed_rotation_write_says_what_is_known() {
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let id = r.id("managed/svc").await;
     r.mock.with(|s| s.fail_data_write = Some(500));
     let err = r
@@ -1096,7 +1096,7 @@ async fn a_failed_rotation_write_says_what_is_known() {
 
 #[tokio::test]
 async fn a_secret_deleted_since_the_sync_is_gone() {
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let id = r.id("managed/svc").await;
     r.mock.with(|s| {
         s.secrets.remove(PATH);
@@ -1232,7 +1232,7 @@ async fn no_password_pending_value_or_body_is_in_an_error_or_a_log_line() {
 #[tokio::test]
 async fn a_password_that_moved_to_another_key_is_a_changed_password() {
     let (pw, token, next) = (random_secret(), random_secret(), random_secret());
-    let r = with_secret(json!({"password": pw, "token": token})).await;
+    let r = managed_rig_with(json!({"password": pw, "token": token})).await;
     let id = r.id("managed/svc").await;
     let rotation = r
         .vault
@@ -1257,7 +1257,7 @@ async fn a_password_that_moved_to_another_key_is_a_changed_password() {
 
 #[tokio::test]
 async fn an_answer_without_metadata_is_paired_with_the_version_read_first() {
-    let r = with_secret(json!({"password": random_secret()})).await;
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
     let id = r.id("managed/svc").await;
     r.mock.with(|s| s.omit_data_metadata = true);
     r.mock.clear_log();
