@@ -19,8 +19,9 @@
 //! the data stays where it is, unbound, and the answer is
 //! [`FerroError::CredentialCreateUnfinished`]: a person binds or removes it
 //! (the same answer when the outcome of the data write is not known, since
-//! the listing cannot show an unbound secret). The other order would write custom metadata onto a secret that already
-//! exists before its existence had been checked.
+//! the listing cannot show an unbound secret). The other order would write
+//! custom metadata onto a secret that already exists before its existence had
+//! been checked.
 //!
 //! **A rotation** is two phases like on Vaultwarden (rotate.rs). The pending
 //! value is the data key `ferrowarden_next` and the record is the key
