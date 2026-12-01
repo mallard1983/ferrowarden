@@ -250,7 +250,7 @@ The webhook body is the usual envelope (`category` is `rotation`, `event` has th
 }
 ```
 
-`due` and `overdue` items have `name`, `due_date` (`YYYY-MM-DD`, UTC) and `days_left` (negative once overdue); `pending` items have `name` and `since` (the day the item was last edited, which started the rotation). Each list has at most 10 entries, and the `*_total` members count them all. An item that became overdue since the last check appears under `overdue` only. To change when it arrives, see `reminders.check_at` in [configuration.md](configuration.md). To run the check now, see [managed-credentials.md](managed-credentials.md#running-a-check-now). To leave the digest out, take `rotation` out of `events`: the events and the gauges stay ([events.md](events.md), [metrics.md](metrics.md)).
+`due` and `overdue` items have `name`, `due_date` (`YYYY-MM-DD`, UTC) and `days_left` (negative once overdue); `pending` items have `name` and `since` (the day the item was last edited, which started the rotation). Each list has at most 10 entries, and the `*_total` members count them all. An item that became overdue since the last check appears under `overdue` only. To change when it arrives, see `reminders.check_at` in [setup.md](setup.md#configuration-reference). To run the check now, see [managed-credentials.md](managed-credentials.md#running-a-check-now). To leave the digest out, take `rotation` out of `events`: the events and the gauges stay ([events.md](events.md), [metrics.md](metrics.md)).
 
 ## Notifier hosts are off-limits to agents
 
