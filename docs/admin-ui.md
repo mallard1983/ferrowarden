@@ -10,7 +10,7 @@ The UI is **off by default**. When you turn it on, it listens on its own port, s
 
 ## What you get
 
-- **Sign in with your Vaultwarden master password**, including two-step login (authenticator app, email code or YubiKey OTP). Vaultwarden itself checks the password; Ferrowarden has no password of its own to guard. With the KV backend, **sign in with an account of the store** (userpass, login MFA, a policy): [below](#signing-in-through-the-kv-store).
+- **Sign in with your Vaultwarden master password**, including two-step login (authenticator app, email code or YubiKey OTP). Vaultwarden itself checks the password; Ferrowarden has no password of its own to guard (unless you turn on [local accounts](#local-accounts), which are a file of accounts Ferrowarden does guard). With the KV backend, **sign in with an account of the store** (userpass, login MFA, a policy): [below](#signing-in-through-the-kv-store).
 - A **status page**: vault locked or unlocked, credential count, last sync, the **managed collection** (its name and id and whether it is usable, or that creating is off: [managed-credentials.md](managed-credentials.md)), Ferrowarden version, TLS/HTTPS state, agent key count and how many keys have **no policy** (those keys are deny-all until a policy is set), events dropped, the **rotation reminders** (how many items are due within 7 days, overdue, or have a rotation pending for over a day, and when the daily check runs: counts only, never names; [managed-credentials.md](managed-credentials.md#rotation-reminders)), the signed-in account and when your session ends. A **Sign out** button.
 - A **Notifications** section on the status page: which [push notifiers](notifications.md) are enabled (type and host only, never the URL or a token), which categories they cover, the counters (sent, failed, suppressed by the rate limits, dropped) and a **Send test notification** button that sends one test message to every sender and shows what each answered. It is a POST with the CSRF token and the same-origin check, needs no recent sign-in (it changes nothing), and accepts one test every 10 seconds.
 - **Keys, policy editor and audit pages**, described under [Managing keys](#managing-keys) and [Audit view](#audit-view).
@@ -153,13 +153,13 @@ Supported second factors:
 
 If the account has none of the supported ones, the page says so. Add an authenticator app, an email address or a YubiKey to the account (in the web vault) to use the UI.
 
-The pending sign-in (your verified password hash, waiting for the code) is kept in memory for **3 minutes** (Vaultwarden's own window), is bound to your client IP, allows **3 wrong codes**, and exists **once** globally: starting a new password sign-in replaces an older one. It is wiped on success, expiry, the third wrong code and logout. The password and hash never go into a cookie, form field or URL: the browser only holds a random id (`__Host-fw_pending`).
+The pending sign-in (your verified password hash, waiting for the code) is kept in memory for **3 minutes** (Vaultwarden's own window), is bound to your client IP, allows **3 wrong codes**, and exists **once** globally: starting a new password sign-in replaces an older one. It is wiped on success, on the third wrong code and on logout. Expiry is checked lazily, not by a timer: an expired pending sign-in is dropped (and wiped) at the next request that presents the pending cookie, or when the next password sign-in replaces it. The password and hash never go into a cookie, form field or URL: the browser only holds a random id (`__Host-fw_pending`).
 
 Codes are format-checked locally before anything is sent; a malformed code costs no attempt.
 
 ### The new-device email
 
-Vaultwarden can email you when a new device signs in. Ferrowarden registers one device, `ferrowarden-admin-ui` (device type 22), with an identifier derived from the account email, so it stays the same across restarts and you get **at most one** such email, not one per sign-in.
+Vaultwarden can email you when a new device signs in. Ferrowarden registers one device, `ferrowarden-admin-ui` (device type 22), with an identifier derived from the account email, so it stays the same across restarts and you get **at most one** such email, not one per sign-in. (That the email is sent once per device is Vaultwarden's behaviour, which this repository does not test.)
 
 ---
 
@@ -301,7 +301,7 @@ The global limit means 10 bad guesses can block your own sign-in for 15 minutes;
 - Idle timeout `session_idle_minutes` (15), absolute limit `session_max_hours` (8), at most **8** concurrent sessions (the oldest is evicted). Signing in always issues a **new** id and ends the session the browser presented.
 - Cookies: `__Host-fw_session`, `__Host-fw_pending`, `__Host-fw_login`: `HttpOnly; Secure; SameSite=Strict; Path=/`, no `Domain` (the `__Host-` prefix makes a browser refuse them otherwise, so a sibling subdomain cannot plant one). The session cookie has no `Max-Age`, so it dies with the browser.
 - **Every POST** needs a CSRF token in a hidden `csrf` field, compared in constant time, **and** a same-origin proof: `Sec-Fetch-Site: same-origin`, or, when the browser sent no `Sec-Fetch-Site`, an `Origin` equal to the request's own origin. A POST with neither is refused. Signed-in pages use a per-session token; the sign-in forms use a pre-session token (double-submit: a random value in `__Host-fw_login` and in the form). A refusal is `403`, a `request_rejected` event, and nothing reaches Vaultwarden.
-- Form bodies are parsed strictly: unknown or repeated fields, bad encodings and bodies over 8 KiB are `400`.
+- Form bodies are parsed strictly: unknown or repeated fields, bad encodings and bodies over the limit are `400`. The limit is 8 KiB for the sign-in, two-step, sign-out and link-page forms, and 160 KiB for the key, policy, approval and approver forms.
 - Every response carries `Content-Security-Policy: default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` (no scripts at all, nothing inline), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-store` (the static files, such as the hashed stylesheet, are cacheable for a day) and, on HTTPS, `Strict-Transport-Security`.
 
 ---
