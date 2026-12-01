@@ -114,6 +114,16 @@ pub trait Vault: Send + Sync {
     /// vault is locked.
     async fn managed_collection(&self) -> FerroResult<ManagedState>;
 
+    /// The name an agent uses for a credential created as `name` (the name
+    /// it asked for, unless the backend stores credentials under another: KV
+    /// puts them below `vault.kv.managed_prefix`), after the checks that can
+    /// be made before anything is asked or written: a name or a set of URIs
+    /// the backend cannot store is `InvalidRequest`. Only called when the
+    /// managed collection is usable.
+    fn prepare_create(&self, name: &str, _uris: &[String]) -> FerroResult<String> {
+        Ok(name.to_string())
+    }
+
     /// Create one login item in the managed collection and return the id the
     /// server gave it (`None` when the server created it but its answer could
     /// not be read: the item exists all the same). Refuses (without writing)
@@ -267,6 +277,10 @@ impl Vault for ActiveVault {
 
     async fn managed_collection(&self) -> FerroResult<ManagedState> {
         delegate!(self, v => Vault::managed_collection(v).await)
+    }
+
+    fn prepare_create(&self, name: &str, uris: &[String]) -> FerroResult<String> {
+        delegate!(self, v => Vault::prepare_create(v, name, uris))
     }
 
     async fn create_login(&self, new: NewLogin) -> FerroResult<Option<String>> {

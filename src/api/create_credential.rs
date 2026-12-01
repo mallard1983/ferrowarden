@@ -82,7 +82,7 @@ pub async fn create_credential(
     let mut event = SecurityEvent::new(Action::CredentialCreate)
         .request(&ctx)
         .key(&agent)
-        .credentials([req.name.as_str()])
+        .credentials([progress.name.as_deref().unwrap_or(req.name.as_str())])
         .duration(ctx.started.elapsed());
     if let Some(id) = &progress.collection_id {
         event = event.detail("collection_id", id.as_str());

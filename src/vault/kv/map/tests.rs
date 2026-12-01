@@ -408,7 +408,7 @@ fn the_entry_says_which_values_exist_and_offers_every_field_as_a_secret() {
         e.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
         ["a", "b"]
     );
-    // None of the Vaultwarden-only or part 3 state.
+    // None of the Vaultwarden-only state (a pending rotation is tested below).
     assert!(!e.reprompt && !e.has_next && e.rotation_id.is_none() && !e.next_replaced);
     assert!(e.collection_ids.is_empty() && e.card == Default::default());
 }
@@ -646,4 +646,150 @@ fn the_grant_cap_is_a_whole_number_and_anything_else_is_invalid() {
     assert_eq!(m.fields, ["a"]);
     let e = build_entry("kv_1", &r, &m, Utc::now());
     assert_eq!(e.approval_cap, ApprovalCap::Minutes(15));
+}
+
+// ── Rotation: the pending value, the record and what is written back ──────────
+
+use crate::test_values::random_secret;
+
+fn probe_of(data: serde_json::Value) -> Probed {
+    parse_probe(&data_body(data)).unwrap()
+}
+
+#[test]
+fn a_rotation_record_is_read_strictly() {
+    let r = RotationRecord::new(7).unwrap();
+    assert_eq!(r.version, 7);
+    assert_eq!(r.id.len(), 22, "16 random bytes, base64url, no padding");
+    assert_ne!(r.id, RotationRecord::new(7).unwrap().id);
+    assert_eq!(RotationRecord::parse(&r.to_text()), Some(r.clone()));
+    for bad in [
+        "",
+        "{}",
+        "[]",
+        r#"{"id":"","version":2}"#,
+        r#"{"id":"x","version":0}"#,
+        r#"{"id":"x","version":-1}"#,
+        r#"{"id":"x","version":"2"}"#,
+        r#"{"id":"x"}"#,
+        r#"{"version":2}"#,
+        r#"{"id":"x","version":2,"more":true}"#,
+        r#"{"id":"x","id":"y","version":2}"#,
+        r#"{"id":"x","version":2} {}"#,
+    ] {
+        assert!(RotationRecord::parse(bad).is_none(), "{bad:?}");
+    }
+    assert!(RotationRecord::parse(r#"{"id":"x","version":2}"#).is_some());
+}
+
+#[test]
+fn the_probe_keeps_the_shape_and_only_the_record_text() {
+    let record = RotationRecord::new(3).unwrap();
+    let p = probe_of(json!({
+        "password": random_secret(),
+        "ferrowarden_next": random_secret(),
+        "ferrowarden_rotation": record.to_text(),
+        "port": 5432,
+    }));
+    assert_eq!(p.record.as_deref(), Some(record.to_text().as_str()));
+    assert_eq!(p.shape.len(), 4);
+    assert!(matches!(p.shape["port"], Shape::Other));
+    let m = mapping_of_probe(&p);
+    assert!(m.has_next);
+    assert_eq!(m.rotation_id.as_deref(), Some(record.id.as_str()));
+    assert_eq!(m.password.as_deref(), Some("password"));
+    assert!(m.fields.is_empty(), "the reserved keys are not fields");
+
+    // No rotation: nothing pending, no record kept.
+    let p = probe_of(json!({"password": random_secret()}));
+    assert!(p.record.is_none());
+    let m = mapping_of_probe(&p);
+    assert!(!m.has_next && m.rotation_id.is_none());
+}
+
+#[test]
+fn a_rotation_that_cannot_be_finished_has_no_id() {
+    let record = RotationRecord::new(3).unwrap().to_text();
+    for (case, data) in [
+        (
+            "no record",
+            json!({"password": random_secret(), "ferrowarden_next": random_secret()}),
+        ),
+        (
+            "an unreadable record",
+            json!({"password": random_secret(), "ferrowarden_next": random_secret(),
+                   "ferrowarden_rotation": "{}"}),
+        ),
+        (
+            "an empty pending value",
+            json!({"password": random_secret(), "ferrowarden_next": "  ",
+                   "ferrowarden_rotation": record}),
+        ),
+        (
+            "a second spelling of the pending key",
+            json!({"password": random_secret(), "ferrowarden_next": random_secret(),
+                   " Ferrowarden_Next": random_secret(), "ferrowarden_rotation": record}),
+        ),
+        (
+            "a record that is not text",
+            json!({"password": random_secret(), "ferrowarden_next": random_secret(),
+                   "ferrowarden_rotation": 5}),
+        ),
+    ] {
+        let m = mapping_of_probe(&probe_of(data));
+        assert!(m.has_next, "{case}");
+        assert!(m.rotation_id.is_none(), "{case}");
+    }
+    // A record with no pending value is not a pending rotation.
+    let m = mapping_of_probe(&probe_of(
+        json!({"password": random_secret(), "ferrowarden_rotation": record}),
+    ));
+    assert!(!m.has_next && m.rotation_id.is_none());
+}
+
+#[test]
+fn the_only_key_rule_ignores_the_rotation_keys() {
+    let m = mapping_of(json!({
+        "token": random_secret(),
+        "ferrowarden_next": random_secret(),
+        "ferrowarden_rotation": "{}",
+    }));
+    assert_eq!(m.password.as_deref(), Some("token"));
+    // Two keys of the person's: no password by that rule.
+    let m = mapping_of(json!({
+        "a": random_secret(), "b": random_secret(), "ferrowarden_next": random_secret()
+    }));
+    assert!(m.password.is_none());
+}
+
+#[test]
+fn a_snapshot_is_written_back_as_it_was_read() {
+    let (pw, other) = (random_secret(), random_secret());
+    let data = json!({"password": pw, "other": other, "port": 5432, "ratio": 1.5,
+                      "tags": ["a", {"b": null}], "flag": false, "nothing": null,
+                      "nested": {"k": ["v"]}, "text": "unicode: é\n\"quoted\""});
+    let body =
+        serde_json::to_vec(&json!({"data": {"data": data, "metadata": {"version": 9}}})).unwrap();
+    let snap = parse_snapshot(&body).unwrap();
+    assert_eq!(snap.version, Some(9));
+    let written = serde_json::to_value(&snap.data).unwrap();
+    assert_eq!(written, data, "every value, whatever its type");
+    assert_eq!(snap.data["password"].text(), Some(pw.as_str()));
+    assert!(snap.data["port"].text().is_none());
+    assert!(snap.data["password"].same_as(&snap.data["password"]));
+    assert!(!snap.data["password"].same_as(&snap.data["other"]));
+    assert!(snap.data["tags"].same_as(&snap.data["tags"]));
+    assert!(!snap.data["tags"].same_as(&snap.data["password"]));
+    // The same limits as for a read: a repeated key and a deleted version.
+    assert!(matches!(
+        parse_snapshot(br#"{"data":{"data":{"a":"1","a":"2"},"metadata":{"version":1}}}"#),
+        Err(DataError::Malformed)
+    ));
+    assert!(matches!(
+        parse_snapshot(br#"{"data":{"data":null,"metadata":{"version":1}}}"#),
+        Err(DataError::NoData)
+    ));
+    // An answer without its metadata has no version.
+    let snap = parse_snapshot(br#"{"data":{"data":{"a":"1"}}}"#).unwrap();
+    assert_eq!(snap.version, None);
 }

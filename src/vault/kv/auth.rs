@@ -258,7 +258,9 @@ impl Credentials {
 
 fn login_error(e: ApiError) -> LoginError {
     match e {
-        ApiError::Forbidden | ApiError::Rejected | ApiError::NotFound => LoginError::Rejected,
+        ApiError::Forbidden | ApiError::Rejected | ApiError::NotFound | ApiError::Conflict => {
+            LoginError::Rejected
+        }
         ApiError::RateLimited | ApiError::Unavailable => LoginError::Unavailable,
         ApiError::BadResponse => LoginError::BadResponse,
     }

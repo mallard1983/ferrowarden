@@ -225,7 +225,7 @@ paths:
                     code: credential_create_out_of_scope
                 disabled:
                   value:
-                    error: "Creating and rotating credentials is switched off: no managed collection is configured (vault.managed.collection)"
+                    error: "Creating and rotating credentials is switched off: no managed collection is configured (vault.managed.collection, or vault.kv.managed_prefix with the KV backend)"
                     code: credential_create_disabled
                 approvalPending:
                   summary: Waiting for a human; retry the identical request after they approve

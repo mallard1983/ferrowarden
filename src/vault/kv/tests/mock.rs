@@ -45,7 +45,17 @@ pub(crate) enum Renew {
     Fail,
 }
 
+/// An earlier version of a secret.
+pub(crate) struct OldVersion {
+    pub data: Value,
+    pub created: String,
+    /// Deleted (soft) or destroyed: it cannot be read.
+    pub gone: bool,
+}
+
 pub(crate) struct MockSecret {
+    /// The versions before the current one, by number.
+    pub old: BTreeMap<u64, OldVersion>,
     pub data: Value,
     pub custom: Option<Value>,
     pub version: u64,
@@ -129,6 +139,21 @@ pub(crate) struct MockState {
     pub with_token: Vec<String>,
     /// The `mfa_payload` of every `sys/mfa/validate` call.
     pub validations: Vec<Value>,
+    /// Every write to a secret (data or metadata), as "METHOD path" and the
+    /// body: for the tests that look at what was sent.
+    pub writes: Vec<(String, Value)>,
+    /// Writes are refused with `403` (a policy without the capability).
+    pub deny_writes: bool,
+    /// A write of metadata answers this status instead of being applied.
+    pub fail_metadata_write: Option<u16>,
+    /// A delete of metadata answers this status instead of being applied.
+    pub fail_metadata_delete: Option<u16>,
+    /// A write of data answers this status instead of being applied.
+    pub fail_data_write: Option<u16>,
+    /// After the next read of this secret's current data (a path under the
+    /// mount), the mock writes a new version with this data: someone else's
+    /// edit between a read and a write. One entry is used once.
+    pub after_read: Vec<(String, Value)>,
 }
 
 /// The method id of the mock's TOTP login MFA.
@@ -219,6 +244,12 @@ impl MockState {
             revoke_fails: false,
             with_token: Vec::new(),
             validations: Vec::new(),
+            writes: Vec::new(),
+            deny_writes: false,
+            fail_metadata_write: None,
+            fail_metadata_delete: None,
+            fail_data_write: None,
+            after_read: Vec::new(),
         }
     }
 
@@ -266,6 +297,7 @@ impl MockState {
 
 pub(crate) fn secret(data: Value, custom: Option<Value>) -> MockSecret {
     MockSecret {
+        old: BTreeMap::new(),
         data,
         custom,
         version: 1,
@@ -275,6 +307,20 @@ pub(crate) fn secret(data: Value, custom: Option<Value>) -> MockSecret {
         destroyed: false,
         deny_data: false,
         deny_metadata: false,
+    }
+}
+
+impl MockSecret {
+    /// Move the current version into the history, before a new one is made.
+    pub fn retire(&mut self) {
+        self.old.insert(
+            self.version,
+            OldVersion {
+                data: self.data.clone(),
+                created: self.created.clone(),
+                gone: self.destroyed || !self.deletion_time.is_empty(),
+            },
+        );
     }
 }
 
@@ -319,6 +365,7 @@ impl Mock {
     pub fn bump(&self, name: &str, data: Value) {
         self.with(|s| {
             let secret = s.secrets.get_mut(name).unwrap();
+            secret.retire();
             secret.data = data;
             secret.version += 1;
             secret.updated = format!("2026-11-02T10:00:{:02}.000000Z", secret.version % 60);
@@ -620,6 +667,43 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
             }
             json_response(StatusCode::OK, json!({ "data": data }))
         }
+        (Method::POST | Method::DELETE, r) if r.starts_with(&format!("{}/", s.mount)) => {
+            if !s.token_ok(token.as_deref()) {
+                return forbidden();
+            }
+            let under = r[s.mount.len() + 1..].to_string();
+            s.writes
+                .push((format!("{method} {path}"), json_body.clone()));
+            if s.deny_writes {
+                return forbidden();
+            }
+            if let Some(name) = under.strip_prefix("data/") {
+                let name = urlencoding::decode(name).unwrap().into_owned();
+                if let Some(status) = s.fail_data_write {
+                    return errors(StatusCode::from_u16(status).unwrap(), "boom");
+                }
+                return data_write(&mut s, &name, &json_body);
+            }
+            if let Some(name) = under.strip_prefix("metadata/") {
+                let name = urlencoding::decode(name).unwrap().into_owned();
+                if method == Method::DELETE {
+                    if let Some(status) = s.fail_metadata_delete {
+                        return errors(StatusCode::from_u16(status).unwrap(), "boom");
+                    }
+                    s.secrets.remove(&name);
+                    return StatusCode::NO_CONTENT.into_response();
+                }
+                if let Some(status) = s.fail_metadata_write {
+                    return errors(StatusCode::from_u16(status).unwrap(), "boom");
+                }
+                let Some(secret) = s.secrets.get_mut(&name) else {
+                    return errors(StatusCode::NOT_FOUND, "");
+                };
+                secret.custom = json_body.get("custom_metadata").cloned();
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            errors(StatusCode::NOT_FOUND, "unsupported path")
+        }
         (Method::GET, r) if r.starts_with(&format!("{}/", s.mount)) => {
             if !s.token_ok(token.as_deref()) {
                 return forbidden();
@@ -634,7 +718,27 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
             }
             if let Some(name) = under.strip_prefix("data/") {
                 let name = urlencoding::decode(name).unwrap().into_owned();
-                return data_response(&s, &name);
+                let version = uri.query().and_then(|q| {
+                    q.split('&')
+                        .find_map(|p| p.strip_prefix("version="))
+                        .and_then(|v| v.parse::<u64>().ok())
+                });
+                let answer = match version {
+                    Some(v) => old_data_response(&s, &name, v),
+                    None => data_response(&s, &name),
+                };
+                // Someone else's edit, right after this read.
+                if version.is_none() {
+                    if let Some(i) = s.after_read.iter().position(|(n, _)| *n == name) {
+                        let (_, data) = s.after_read.remove(i);
+                        if let Some(secret) = s.secrets.get_mut(&name) {
+                            secret.retire();
+                            secret.data = data;
+                            secret.version += 1;
+                        }
+                    }
+                }
+                return answer;
             }
             errors(StatusCode::NOT_FOUND, "unsupported path")
         }
@@ -664,6 +768,14 @@ fn list_response(s: &MockState, folder: &str) -> Response {
 
 fn versions(secret: &MockSecret) -> Value {
     let mut map = serde_json::Map::new();
+    for (n, old) in &secret.old {
+        map.insert(
+            n.to_string(),
+            json!({"created_time": old.created,
+                   "deletion_time": if old.gone { "2026-11-02T10:00:00.000000Z" } else { "" },
+                   "destroyed": false}),
+        );
+    }
     map.insert(
         secret.version.to_string(),
         json!({"created_time": secret.created, "deletion_time": secret.deletion_time,
@@ -744,5 +856,72 @@ impl crate::vault::kv::auth::Clock for ManualClock {
             .unwrap()
             .with_timezone(&chrono::Utc);
         start + chrono::Duration::from_std(*self.offset.lock().unwrap()).unwrap()
+    }
+}
+
+/// `POST :mount/data/:path` with `options.cas`, as the server does it: the
+/// write is refused with `400` when the secret is not at that version.
+fn data_write(s: &mut MockState, name: &str, body: &Value) -> Response {
+    let current = s.secrets.get(name).map_or(0, |x| x.version);
+    if let Some(cas) = body["options"]["cas"].as_u64() {
+        if cas != current {
+            return errors(
+                StatusCode::BAD_REQUEST,
+                "check-and-set parameter did not match the current version",
+            );
+        }
+    }
+    let Some(data) = body.get("data").filter(|d| d.is_object()).cloned() else {
+        return errors(StatusCode::BAD_REQUEST, "no data provided");
+    };
+    let version = current + 1;
+    let now = format!("2026-11-03T10:00:{:02}.000000Z", version % 60);
+    match s.secrets.get_mut(name) {
+        Some(existing) => {
+            existing.retire();
+            existing.data = data;
+            existing.version = version;
+            existing.created = now.clone();
+            existing.updated = now.clone();
+            existing.deletion_time.clear();
+            existing.destroyed = false;
+        }
+        None => {
+            let mut fresh = secret(data, None);
+            fresh.version = version;
+            fresh.created = now.clone();
+            fresh.updated = now.clone();
+            s.secrets.insert(name.to_string(), fresh);
+        }
+    }
+    json_response(
+        StatusCode::OK,
+        json!({"data": {"created_time": now, "custom_metadata": null, "deletion_time": "",
+            "destroyed": false, "version": version}}),
+    )
+}
+
+/// `GET :mount/data/:path?version=N`.
+fn old_data_response(s: &MockState, name: &str, version: u64) -> Response {
+    let Some(secret) = s.secrets.get(name) else {
+        return errors(StatusCode::NOT_FOUND, "");
+    };
+    if version == secret.version {
+        return data_response(s, name);
+    }
+    match secret.old.get(&version) {
+        Some(old) if !old.gone => json_response(
+            StatusCode::OK,
+            json!({"data": {"data": old.data,
+                "metadata": {"created_time": old.created, "custom_metadata": secret.custom,
+                    "deletion_time": "", "destroyed": false, "version": version}}}),
+        ),
+        Some(old) => json_response(
+            StatusCode::NOT_FOUND,
+            json!({"data": {"data": null, "metadata": {"created_time": old.created,
+                "deletion_time": "2026-11-02T10:00:00.000000Z", "destroyed": false,
+                "version": version}}}),
+        ),
+        None => errors(StatusCode::NOT_FOUND, ""),
     }
 }

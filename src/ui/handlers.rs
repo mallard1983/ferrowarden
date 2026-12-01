@@ -943,7 +943,7 @@ pub(super) async fn status_page(
 /// The managed collection as the status page shows it.
 async fn managed_view(app: &crate::state::AppState) -> ManagedView {
     use crate::vault::model::ManagedState;
-    let setting = app.config.vault.managed.setting().is_some();
+    let setting = app.config.vault.managed_setting().is_some();
     match app.vault.managed_collection().await {
         Ok(ManagedState::Off) => ManagedView {
             configured: false,
@@ -969,13 +969,7 @@ async fn managed_view(app: &crate::state::AppState) -> ManagedView {
         Err(_) => ManagedView {
             configured: setting,
             usable: false,
-            name: app
-                .config
-                .vault
-                .managed
-                .setting()
-                .unwrap_or_default()
-                .to_string(),
+            name: app.config.vault.managed_setting().unwrap_or_default(),
             id: String::new(),
             problem: "the vault is locked, so it is not known yet".to_string(),
         },

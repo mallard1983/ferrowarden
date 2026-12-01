@@ -126,7 +126,7 @@ pub enum FerroError {
 
     // Creating credentials (docs/managed-credentials.md). Each has a stable
     // `code` in the response body.
-    #[error("Creating and rotating credentials is switched off: no managed collection is configured (vault.managed.collection)")]
+    #[error("Creating and rotating credentials is switched off: no managed collection is configured (vault.managed.collection, or vault.kv.managed_prefix with the KV backend)")]
     CredentialCreateDisabled,
 
     #[error("This agent key may not create a credential called {0}")]

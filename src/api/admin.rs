@@ -416,7 +416,7 @@ pub(crate) async fn managed_status(state: &AppState) -> serde_json::Value {
     match state.vault.managed_collection().await {
         Ok(managed) => managed.to_json(),
         Err(_) => serde_json::json!({
-            "configured": state.config.vault.managed.setting().is_some(),
+            "configured": state.config.vault.managed_setting().is_some(),
             "usable": false,
             "reason": "vault_locked",
             "message": "the vault is locked, so the managed collection is not known yet",

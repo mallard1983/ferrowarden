@@ -1,0 +1,526 @@
+//! Creating and rotating credentials on the KV backend: the only writes this
+//! backend makes, and only under `vault.kv.managed_prefix`
+//! (docs/kv-backend.md, "Creating and rotating").
+//!
+//! **Nothing is ever written over someone else's change.** Every write to a
+//! secret's data carries `options.cas`: the version the write is based on
+//! (`0` for a secret that must not exist yet). The server refuses it when the
+//! secret's current version is another, and that is [`FerroError::VaultConflict`]
+//! (never retried, never overwritten). Metadata cannot be written with
+//! check-and-set, so the only metadata write is the second step of a create
+//! of a secret that this very create made.
+//!
+//! **A create** writes the data first (`cas = 0`, so a path that exists is
+//! never touched), then the metadata that binds the secret to its hosts
+//! (`ferrowarden_uris`, the approval flag, who created it). Until the second
+//! step has landed the secret has no binding, and a sync leaves it out
+//! (`no_binding`): it is never offered half made. If the second step fails
+//! the secret is removed again (`DELETE metadata`, which takes every version).
+//! The other order would write custom metadata onto a secret that already
+//! exists before its existence had been checked.
+//!
+//! **A rotation** is two phases like on Vaultwarden (rotate.rs). The pending
+//! value is the data key `ferrowarden_next` and the record is the key
+//! `ferrowarden_rotation` (JSON: a random id and the **version** the start
+//! wrote). A commit reads that version again: if the password in it is not the
+//! current one a person changed the password, and if the pending value in it
+//! is not the current one a person replaced it. The old password is not lost:
+//! it stays in the secret's version history (KV keeps the last versions, 10 by
+//! default), as does a pending value that was aborted.
+//!
+//! The values pass through [`Zeroizing`] buffers, the request body is built
+//! in one function and dropped at the end of it, and nothing here logs a
+//! value, a body or a name: a warning carries a fixed text and a category.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+use super::api::ApiError;
+use super::map::{self, Held, RotationRecord, Snapshot};
+use super::{Fail, Inner, State};
+use crate::error::{FerroError, FerroResult};
+use crate::vault::model::{
+    is_next_field_name, is_rotation_field_name, NewLogin, APPROVAL_FIELD, BINDINGS_FIELD,
+    COLLECTION_CHANGED, CREATED_BY_FIELD, NEXT_FIELD, ROTATION_FIELD,
+};
+
+/// KV's limit on a `custom_metadata` value, in bytes.
+const MAX_METADATA_VALUE: usize = 512;
+
+/// The `options` of a write.
+#[derive(Serialize)]
+struct Options {
+    cas: u64,
+}
+
+/// The body of a data write.
+#[derive(Serialize)]
+struct DataBody<'a, D: Serialize> {
+    options: Options,
+    data: &'a D,
+}
+
+/// What a created secret holds: the password, and the user name when there is
+/// one. Nothing else is data.
+#[derive(Serialize)]
+struct NewData<'a> {
+    password: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    username: Option<&'a str>,
+}
+
+/// The body of a metadata write.
+#[derive(Serialize)]
+struct MetadataBody {
+    custom_metadata: BTreeMap<&'static str, String>,
+}
+
+/// A body in a buffer that is wiped when dropped. The buffer is made as big as
+/// it can get, so that it is not moved (and a copy left behind) while it
+/// grows.
+fn body_of<T: Serialize>(value: &T, room: usize) -> FerroResult<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(room));
+    serde_json::to_writer(&mut *out, value).map_err(|_| FerroError::VaultWriteFailed)?;
+    Ok(out)
+}
+
+/// What a failed write is to the caller, saying exactly what is known: a
+/// cas mismatch is a change someone else made; a refusal changed nothing; a
+/// timeout, a server error or an answer that cannot be read may have been
+/// applied.
+fn write_fail(f: Fail) -> FerroError {
+    match f {
+        Fail::Locked => FerroError::VaultLocked,
+        Fail::Api(e) => {
+            tracing::warn!(reason = ?e, "Writing to the KV store failed");
+            match e {
+                ApiError::Conflict => FerroError::VaultConflict,
+                ApiError::Forbidden | ApiError::Rejected | ApiError::NotFound => {
+                    FerroError::VaultWriteFailed
+                }
+                ApiError::RateLimited | ApiError::Unavailable | ApiError::BadResponse => {
+                    FerroError::VaultWriteUnknown
+                }
+            }
+        }
+    }
+}
+
+/// The text of a secret's pending-rotation key, in a form that cannot be
+/// mistaken for another.
+fn text_of(held: &Held) -> Option<&str> {
+    held.text()
+}
+
+impl Inner {
+    /// The credential name a secret created as `name` has: its path below
+    /// `vault.kv.prefix`. Refuses a name that cannot be a path, and a binding
+    /// that cannot be stored, before anything is asked or written.
+    pub(super) fn credential_name(&self, name: &str, uris: &[String]) -> FerroResult<String> {
+        let Some(rel) = self.managed_rel() else {
+            return Err(FerroError::CredentialCreateDisabled);
+        };
+        let full = format!("{rel}{name}");
+        if name.is_empty() || !map::valid_name(&full) {
+            return Err(FerroError::InvalidRequest(
+                "`name` cannot be used as the path of a KV secret: no empty part, no `.` or `..`, \
+                 no control character, at most 255 bytes a part and 1024 in all"
+                    .to_string(),
+            ));
+        }
+        if uris.iter().any(|u| u.chars().any(char::is_whitespace)) {
+            return Err(FerroError::InvalidRequest(
+                "a URI may not contain white space on the KV backend (they are stored in one \
+                 space-separated value)"
+                    .to_string(),
+            ));
+        }
+        if uris.join(" ").len() > MAX_METADATA_VALUE {
+            return Err(FerroError::InvalidRequest(format!(
+                "the URIs are too long for the KV backend: together at most {MAX_METADATA_VALUE} \
+                 bytes (the limit of one custom metadata value)"
+            )));
+        }
+        Ok(full)
+    }
+
+    /// The managed prefix and the unlocked state, or why a write is not
+    /// possible: locked, or creating and rotating are off.
+    async fn writable(&self) -> FerroResult<()> {
+        if matches!(&*self.state.read().await, State::Locked) {
+            return Err(FerroError::VaultLocked);
+        }
+        if self.managed_prefix.is_empty() {
+            return Err(FerroError::CredentialCreateDisabled);
+        }
+        Ok(())
+    }
+
+    /// The path of the secret with this id, which must be under the managed
+    /// prefix: nothing outside it is ever written.
+    async fn managed_path(&self, id: &str, label: &str) -> FerroResult<String> {
+        self.writable().await?;
+        let name = match &*self.state.read().await {
+            State::Locked => return Err(FerroError::VaultLocked),
+            State::Unlocked(u) => u.paths.get(id).cloned(),
+        }
+        .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        if !self.is_managed(&name) {
+            return Err(FerroError::CredentialNotManaged(label.to_string()));
+        }
+        Ok(format!("{}{name}", self.prefix))
+    }
+
+    /// One write of data: `data` goes in as the new version if the secret is
+    /// at version `cas` now. Returns the version written.
+    async fn put_data<D: Serialize>(
+        &self,
+        path: &str,
+        cas: u64,
+        data: &D,
+        room: usize,
+    ) -> FerroResult<u64> {
+        let body = body_of(
+            &DataBody {
+                options: Options { cas },
+                data,
+            },
+            room,
+        )?;
+        let mount = self.mount.as_str();
+        let body = body.as_slice();
+        self.authed(|t| async move { self.api.write_data(&t, mount, path, body).await })
+            .await
+            .map_err(write_fail)
+    }
+
+    /// The secret as it is now, in full, with the version that is the
+    /// check-and-set of the write that goes back on it.
+    async fn snapshot(&self, path: &str) -> FerroResult<(Snapshot, u64)> {
+        let mount = self.mount.as_str();
+        let body = self
+            .authed(|t| async move { self.api.data(&t, mount, path).await })
+            .await
+            .map_err(read_fail)?;
+        let snap = parse_snapshot(&body)?;
+        drop(body);
+        let version = match snap.version {
+            Some(v) => v,
+            // An answer without its metadata: the version is asked for, and
+            // must be the one the data is (the check-and-set refuses the write
+            // when it is not).
+            None => {
+                self.authed(|t| async move { self.api.metadata(&t, mount, path).await })
+                    .await
+                    .map_err(read_fail)?
+                    .current_version
+            }
+        };
+        if version == 0 {
+            return Err(FerroError::VaultItemGone);
+        }
+        Ok((snap, version))
+    }
+
+    /// One older version of the secret, or `None` when it is deleted or
+    /// destroyed.
+    async fn old_version(&self, path: &str, version: u64) -> FerroResult<Option<Snapshot>> {
+        let mount = self.mount.as_str();
+        match self
+            .authed(|t| async move { self.api.data_version(&t, mount, path, version).await })
+            .await
+        {
+            Ok(body) => match map::parse_snapshot(&body) {
+                Ok(snap) => Ok(Some(snap)),
+                Err(map::DataError::NoData) => Ok(None),
+                Err(map::DataError::Malformed) => Err(FerroError::VaultConflict),
+            },
+            Err(Fail::Api(ApiError::NotFound)) => Ok(None),
+            Err(e) => Err(read_fail(e)),
+        }
+    }
+
+    // ── Create ────────────────────────────────────────────────────────────────
+
+    pub(super) async fn create(&self, new: NewLogin) -> FerroResult<Option<String>> {
+        self.writable().await?;
+        if new.collection_id != self.managed_prefix {
+            return Err(FerroError::InvalidRequest(COLLECTION_CHANGED.to_string()));
+        }
+        let rel = self.credential_name(&new.name, &new.uris)?;
+        let path = format!("{}{rel}", self.prefix);
+        let path = path.as_str();
+        let mount = self.mount.as_str();
+
+        // 1. The data, for a path that does not exist: `cas = 0`.
+        let room = 6 * (new.password.len() + new.username.as_deref().map_or(0, str::len)) + 256;
+        self.put_data(
+            path,
+            0,
+            &NewData {
+                password: new.password.as_str(),
+                username: new.username.as_deref(),
+            },
+            room,
+        )
+        .await
+        .map_err(|e| match e {
+            // The path was taken (or was, once: a deleted secret keeps its
+            // metadata): nothing was written, and the name is not free.
+            FerroError::VaultConflict => FerroError::CredentialExists(rel.clone()),
+            other => other,
+        })?;
+
+        // 2. The binding and the settings. Until this lands the secret is not
+        // offered.
+        let mut custom = BTreeMap::new();
+        custom.insert(BINDINGS_FIELD, new.uris.join(" "));
+        if new.approval_required {
+            custom.insert(APPROVAL_FIELD, "required".to_string());
+        }
+        let mut by = new.created_by.clone();
+        if by.len() > MAX_METADATA_VALUE {
+            let mut end = MAX_METADATA_VALUE;
+            while !by.is_char_boundary(end) {
+                end -= 1;
+            }
+            by.truncate(end);
+        }
+        custom.insert(CREATED_BY_FIELD, by);
+        let meta = body_of(
+            &MetadataBody {
+                custom_metadata: custom,
+            },
+            2048,
+        )?;
+        let meta = meta.as_slice();
+        let written = self
+            .authed(|t| async move { self.api.write_metadata(&t, mount, path, meta).await })
+            .await;
+        if let Err(first) = written {
+            // 3. Take the half-made secret back: the data was written by this
+            // call, and nobody can have bound it to anything.
+            let first_unknown = matches!(
+                first,
+                Fail::Api(ApiError::Unavailable | ApiError::RateLimited | ApiError::BadResponse)
+            );
+            let undone = self
+                .authed(|t| async move { self.api.delete_metadata(&t, mount, path).await })
+                .await;
+            return Err(match undone {
+                Ok(()) if !first_unknown => {
+                    tracing::warn!(
+                        reason = "binding_not_written",
+                        "A new KV secret could not be bound to its hosts and was removed again"
+                    );
+                    FerroError::VaultWriteFailed
+                }
+                Ok(()) => {
+                    // The metadata may have been written too, and the delete
+                    // took everything: still nothing is left.
+                    tracing::warn!(
+                        reason = "binding_unknown_removed",
+                        "A new KV secret could not be bound to its hosts and was removed again"
+                    );
+                    FerroError::VaultWriteFailed
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        reason = "binding_not_written_not_removed",
+                        "A new KV secret could not be bound to its hosts and could not be removed again: it may exist without a binding (it is not offered to any agent)"
+                    );
+                    FerroError::VaultWriteUnknown
+                }
+            });
+        }
+        Ok(Some(map::secret_id(&self.id_key, &rel)))
+    }
+
+    // ── Rotation ──────────────────────────────────────────────────────────────
+
+    /// The key that holds the password, or why this secret is not a login
+    /// that can be rotated.
+    fn password_key(data: &BTreeMap<String, Held>, label: &str) -> FerroResult<String> {
+        let shape: BTreeMap<String, map::Shape> =
+            data.iter().map(|(k, v)| (k.clone(), v.shape())).collect();
+        map::resolve_mapping(&shape)
+            .password
+            .ok_or_else(|| FerroError::CredentialNotRotatable(label.to_string()))
+    }
+
+    pub(super) async fn rotate_start(
+        &self,
+        id: &str,
+        label: &str,
+        next: Zeroizing<String>,
+    ) -> FerroResult<String> {
+        let path = self.managed_path(id, label).await?;
+        let (mut snap, version) = self.snapshot(&path).await?;
+        if snap
+            .data
+            .keys()
+            .any(|k| is_next_field_name(k) || is_rotation_field_name(k))
+        {
+            return Err(FerroError::RotationInProgress(label.to_string()));
+        }
+        Self::password_key(&snap.data, label)?;
+        if next.trim().is_empty() {
+            return Err(FerroError::InvalidRequest(
+                "the new password must not be empty or only whitespace".to_string(),
+            ));
+        }
+        let record = RotationRecord::new(version + 1)
+            .ok_or_else(|| FerroError::Internal("the system has no randomness".to_string()))?;
+        let rotation_id = record.id.clone();
+        let room = 6 * next.len() + 4096 + snap.data.values().map(held_size).sum::<usize>();
+        snap.data.insert(NEXT_FIELD.to_string(), Held::Text(next));
+        snap.data.insert(
+            ROTATION_FIELD.to_string(),
+            Held::Text(Zeroizing::new(record.to_text())),
+        );
+        let written = self.put_data(&path, version, &snap.data, room).await?;
+        if written != version + 1 {
+            // The record names a version that is not the one written: a
+            // commit will find the secret in a state a person has to look at.
+            tracing::warn!("A KV write made another version than the one it was based on");
+            return Err(FerroError::VaultWriteUnknown);
+        }
+        Ok(rotation_id)
+    }
+
+    /// The record of a pending rotation, from the keys of the current
+    /// version. `NoRotationPending` when there is none, a state a person has
+    /// to fix (`VaultConflict`) when the keys are not exactly one pending
+    /// value and one record that reads.
+    fn pending(data: &BTreeMap<String, Held>, label: &str) -> FerroResult<RotationRecord> {
+        let next = data.get(NEXT_FIELD);
+        let record = data.get(ROTATION_FIELD);
+        if next.is_none()
+            && record.is_none()
+            && !data
+                .keys()
+                .any(|k| is_next_field_name(k) || is_rotation_field_name(k))
+        {
+            return Err(FerroError::NoRotationPending(label.to_string()));
+        }
+        // Another spelling of either key is as ambiguous as a second one.
+        let spellings = data
+            .keys()
+            .filter(|k| is_next_field_name(k) || is_rotation_field_name(k))
+            .count();
+        let (Some(next), Some(record)) = (next, record) else {
+            return Err(FerroError::VaultConflict);
+        };
+        if spellings != 2 || next.shape() == map::Shape::Other {
+            return Err(FerroError::VaultConflict);
+        }
+        match next.shape() {
+            map::Shape::Text { blank: false, .. } => {}
+            _ => return Err(FerroError::VaultConflict),
+        }
+        text_of(record)
+            .and_then(RotationRecord::parse)
+            .ok_or(FerroError::VaultConflict)
+    }
+
+    pub(super) async fn rotate_commit(
+        &self,
+        id: &str,
+        label: &str,
+        rotation_id: &str,
+    ) -> FerroResult<()> {
+        let path = self.managed_path(id, label).await?;
+        let (mut snap, version) = self.snapshot(&path).await?;
+        let record = Self::pending(&snap.data, label)?;
+        if record.id != rotation_id {
+            return Err(FerroError::RotationMismatch(label.to_string()));
+        }
+        let key = Self::password_key(&snap.data, label)?;
+        // The version the start wrote: gone (deleted or destroyed) is a state
+        // a person has to fix.
+        let Some(started) = self.old_version(&path, record.version).await? else {
+            return Err(FerroError::VaultConflict);
+        };
+        let same_record = started
+            .data
+            .get(ROTATION_FIELD)
+            .and_then(text_of)
+            .and_then(RotationRecord::parse)
+            .is_some_and(|r| r.id == record.id);
+        if !same_record {
+            return Err(FerroError::VaultConflict);
+        }
+        // A person replaced the pending value since: another value than the
+        // one the start wrote.
+        let same_next = match (started.data.get(NEXT_FIELD), snap.data.get(NEXT_FIELD)) {
+            (Some(then), Some(now)) => then.same_as(now),
+            _ => false,
+        };
+        if !same_next {
+            return Err(FerroError::RotationMismatch(label.to_string()));
+        }
+        // A person changed the password since: not the one the rotation
+        // started from.
+        let same_password = match (started.data.get(&key), snap.data.get(&key)) {
+            (Some(then), Some(now)) => then.same_as(now),
+            _ => false,
+        };
+        if !same_password {
+            return Err(FerroError::VaultPasswordChanged);
+        }
+        let Some(next) = snap.data.remove(NEXT_FIELD) else {
+            return Err(FerroError::VaultConflict);
+        };
+        snap.data.remove(ROTATION_FIELD);
+        let room = 6 * snap.data.values().map(held_size).sum::<usize>() + 4096 + held_size(&next);
+        snap.data.insert(key, next);
+        self.put_data(&path, version, &snap.data, room).await?;
+        Ok(())
+    }
+
+    pub(super) async fn rotate_abort(
+        &self,
+        id: &str,
+        label: &str,
+        rotation_id: &str,
+    ) -> FerroResult<()> {
+        let path = self.managed_path(id, label).await?;
+        let (mut snap, version) = self.snapshot(&path).await?;
+        let record = Self::pending(&snap.data, label)?;
+        if record.id != rotation_id {
+            return Err(FerroError::RotationMismatch(label.to_string()));
+        }
+        snap.data.remove(NEXT_FIELD);
+        snap.data.remove(ROTATION_FIELD);
+        let room = 6 * snap.data.values().map(held_size).sum::<usize>() + 4096;
+        self.put_data(&path, version, &snap.data, room).await?;
+        Ok(())
+    }
+}
+
+/// A rough size of a value, for the buffer a body is built in.
+fn held_size(h: &Held) -> usize {
+    match h {
+        Held::Text(t) => t.len(),
+        Held::Json(v) => v.to_string().len(),
+    }
+}
+
+/// A read that failed: the item is gone, or the store cannot be used.
+fn read_fail(f: Fail) -> FerroError {
+    match f {
+        Fail::Api(ApiError::NotFound) => FerroError::VaultItemGone,
+        other => other.into(),
+    }
+}
+
+/// The data of the answer, or why it cannot be written back to: a secret
+/// whose data is not the documented shape is for a person to fix.
+fn parse_snapshot(body: &[u8]) -> FerroResult<Snapshot> {
+    map::parse_snapshot(body).map_err(|e| match e {
+        map::DataError::NoData => FerroError::VaultItemGone,
+        map::DataError::Malformed => FerroError::VaultConflict,
+    })
+}

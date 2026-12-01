@@ -10,7 +10,10 @@
 //!   `GET /v1/sys/internal/ui/mounts/:path` ("System backend" pages);
 //! - KV version 2: `GET /v1/:mount/metadata/:path?list=true`,
 //!   `GET /v1/:mount/metadata/:path` and `GET /v1/:mount/data/:path`
-//!   ("KV secrets engine, version 2 (API)").
+//!   ("KV secrets engine, version 2 (API)"), and for the managed prefix the
+//!   writes: `POST :mount/data/:path` with `options.cas`, `POST
+//!   :mount/metadata/:path` (custom metadata), `DELETE :mount/metadata/:path`
+//!   and `GET :mount/data/:path?version=N`.
 //!
 //! The HTTP client is locked down like the native backend's: no proxy (vault
 //! traffic never goes through `HTTP(S)_PROXY`), **no redirects** (a standby
@@ -61,6 +64,10 @@ pub enum ApiError {
     Rejected,
     /// `404`: no such secret, mount or version.
     NotFound,
+    /// A write with `options.cas` that the secret's current version did not
+    /// match (`400`, "check-and-set parameter did not match"): somebody else
+    /// changed the secret. Only writes answer it.
+    Conflict,
     /// `429`.
     RateLimited,
     /// A network error, a timeout, a redirect, a sealed or standby server or
@@ -229,6 +236,12 @@ struct MountBody {
     #[serde(default)]
     options: Option<std::collections::BTreeMap<String, String>>,
     path: String,
+}
+
+/// The answer to a data write: the version it made.
+#[derive(Deserialize)]
+struct WrittenBody {
+    version: u64,
 }
 
 #[derive(Deserialize)]
@@ -407,6 +420,32 @@ impl Api {
         limit: usize,
     ) -> Result<Zeroizing<Vec<u8>>, ApiError> {
         let resp = rb.send().await.map_err(|_| ApiError::Unavailable)?;
+        Self::classify(resp.status())?;
+        Self::read_body(resp, limit).await
+    }
+
+    /// Send a write and read its answer. A `400` is told apart: a
+    /// check-and-set mismatch is [`ApiError::Conflict`] (the secret was
+    /// changed by someone else, and nothing was written), any other `400` is
+    /// [`ApiError::Rejected`]. The error body is looked at for that and never
+    /// kept.
+    async fn call_write(
+        rb: reqwest::RequestBuilder,
+        limit: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, ApiError> {
+        let resp = rb.send().await.map_err(|_| ApiError::Unavailable)?;
+        if resp.status() == StatusCode::BAD_REQUEST {
+            let body = Self::read_body(resp, MAX_SMALL_BODY)
+                .await
+                .unwrap_or_default();
+            return Err(
+                if String::from_utf8_lossy(&body).contains("check-and-set") {
+                    ApiError::Conflict
+                } else {
+                    ApiError::Rejected
+                },
+            );
+        }
         Self::classify(resp.status())?;
         Self::read_body(resp, limit).await
     }
@@ -664,6 +703,102 @@ impl Api {
             MAX_DATA_BODY,
         )
         .await
+    }
+
+    /// `GET :mount/data/:path?version=N`: one older (or the current) version,
+    /// the raw response in a buffer that is wiped on drop. `NotFound` also
+    /// covers a version that was deleted or destroyed.
+    pub async fn data_version(
+        &self,
+        token: &str,
+        mount: &str,
+        path: &str,
+        version: u64,
+    ) -> Result<Zeroizing<Vec<u8>>, ApiError> {
+        Self::call(
+            self.request(
+                Method::GET,
+                &format!(
+                    "{}/data/{}?version={version}",
+                    encode_path(mount),
+                    encode_path(path)
+                ),
+                Some(token),
+            ),
+            MAX_DATA_BODY,
+        )
+        .await
+    }
+
+    /// `POST :mount/data/:path`: write a new version. `body` is the whole
+    /// request (`{"options": {"cas": N}, "data": {...}}`), built by the caller
+    /// in a buffer that is wiped on drop; the HTTP stack needs its own copy of
+    /// the bytes to send, and that copy cannot be wiped from here (the same
+    /// limit as the AppRole login, docs/kv-backend.md). Returns the version
+    /// that was written.
+    pub async fn write_data(
+        &self,
+        token: &str,
+        mount: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<u64, ApiError> {
+        let answer = Self::call_write(
+            self.request(
+                Method::POST,
+                &format!("{}/data/{}", encode_path(mount), encode_path(path)),
+                Some(token),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec()),
+            MAX_SMALL_BODY,
+        )
+        .await?;
+        let Envelope { data }: Envelope<WrittenBody> = Self::parse(&answer)?;
+        Ok(data.version)
+    }
+
+    /// `POST :mount/metadata/:path`: set the secret's `custom_metadata`
+    /// (replacing what it had). `body` is `{"custom_metadata": {...}}`.
+    pub async fn write_metadata(
+        &self,
+        token: &str,
+        mount: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(), ApiError> {
+        Self::call_write(
+            self.request(
+                Method::POST,
+                &format!("{}/metadata/{}", encode_path(mount), encode_path(path)),
+                Some(token),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec()),
+            MAX_SMALL_BODY,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `DELETE :mount/metadata/:path`: remove the secret and every version of
+    /// it. Used to take back a create whose second step failed.
+    pub async fn delete_metadata(
+        &self,
+        token: &str,
+        mount: &str,
+        path: &str,
+    ) -> Result<(), ApiError> {
+        Self::call_write(
+            self.request(
+                Method::DELETE,
+                &format!("{}/metadata/{}", encode_path(mount), encode_path(path)),
+                Some(token),
+            ),
+            MAX_SMALL_BODY,
+        )
+        .await
+        .map(|_| ())
     }
 }
 
