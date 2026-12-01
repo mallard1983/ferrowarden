@@ -1,0 +1,5 @@
+# What a deployment of this example puts here: never commit it.
+/secrets/
+/certs/
+/ca/
+.env
