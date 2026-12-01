@@ -680,8 +680,7 @@ fn ten_wrong_codes_lock_and_a_right_one_is_then_refused() {
     for t in [now, now + STEP_SECS, now + 5 * STEP_SECS] {
         assert_eq!(
             store.verify("alice", &code_at(&secret, t), t),
-            Err(VerifyError::Locked),
-            "{t}"
+            Err(VerifyError::Locked)
         );
     }
     // Others are not affected.

@@ -328,6 +328,9 @@ pub async fn send_request(
     let hint = resp
         .content_length()
         .map_or(8 * 1024, |len| len as usize)
+        // A declared length is only a claim: reserve at most 64 KiB up front,
+        // and let the (wiping) buffer grow as bytes actually arrive.
+        .min(64 * 1024)
         .min(limits.max_response_bytes);
     let mut raw = crate::secret_buf::WipingBuf::with_capacity(hint);
     let mut total = 0usize;

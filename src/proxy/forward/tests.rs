@@ -638,8 +638,8 @@ async fn an_identity_response_is_returned_as_before() {
 
 #[tokio::test]
 async fn a_response_that_grows_the_buffer_arrives_whole() {
-    // No Content-Length: the buffer starts small and grows.
-    let body = "x".repeat(1000);
+    // No Content-Length: the buffer starts at 8 KiB and grows.
+    let body = "x".repeat(20 * 1024);
     let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
     let (target, _) = recording_server(reply).await;
     let up = send_request(
@@ -648,9 +648,12 @@ async fn a_response_that_grows_the_buffer_arrives_whole() {
         HashMap::new(),
         None,
         &policy("127.0.0.1"),
-        &limits(),
+        &ForwardLimits {
+            max_response_bytes: 64 * 1024,
+            ..limits()
+        },
     )
     .await
     .unwrap();
-    assert_eq!(up.body.as_slice(), body.as_bytes());
+    assert!(up.body.as_slice() == body.as_bytes());
 }

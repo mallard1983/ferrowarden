@@ -662,3 +662,21 @@ fn only_enabled_listeners_count() {
     let p = TargetPolicy::from_config(&own_listeners_cfg("", true));
     assert_eq!(p.own_ports, vec![3000, 3001, 9095]);
 }
+
+#[test]
+fn a_failed_locality_probe_counts_as_local_unless_the_address_is_not_ours() {
+    use std::io::{Error, ErrorKind};
+    assert!(probe_says_local(Ok(())));
+    // Only "address not available" proves the address is another machine's.
+    assert!(!probe_says_local(Err(Error::from(
+        ErrorKind::AddrNotAvailable
+    ))));
+    // Anything else (no free port, a permission error) proves nothing: refuse.
+    for kind in [
+        ErrorKind::AddrInUse,
+        ErrorKind::PermissionDenied,
+        ErrorKind::Other,
+    ] {
+        assert!(probe_says_local(Err(Error::from(kind))), "{kind:?}");
+    }
+}

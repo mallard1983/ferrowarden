@@ -2157,3 +2157,25 @@ fn the_admin_key_cannot_be_set_in_the_config_file() {
     assert!(cfg.admin_key.is_empty());
     assert!(!cfg.admin_key.contains(&from_file));
 }
+
+#[test]
+fn a_listener_on_port_zero_is_refused() {
+    for (field, set) in [
+        (
+            "bind_addr",
+            (|c: &mut Config| c.bind_addr = "127.0.0.1:0".into()) as fn(&mut Config),
+        ),
+        ("ui.bind", |c: &mut Config| c.ui.bind = "127.0.0.1:0".into()),
+        ("metrics.bind", |c: &mut Config| {
+            c.metrics.bind = "127.0.0.1:0".into()
+        }),
+    ] {
+        let mut cfg = base_config(UnlockMode::Manual);
+        set(&mut cfg);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains(field) && err.contains("port other than 0"),
+            "{field}: {err}"
+        );
+    }
+}

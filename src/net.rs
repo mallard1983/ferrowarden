@@ -195,7 +195,18 @@ fn is_local_address(ip: IpAddr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() {
         return true;
     }
-    std::net::UdpSocket::bind((ip, 0)).is_ok()
+    probe_says_local(std::net::UdpSocket::bind((ip, 0)).map(drop))
+}
+
+/// Read the bind probe. Only "address not available" shows that an address
+/// is not this machine's; any other failure (no free port, for one) proves
+/// nothing, so the address is treated as local and a listener port on it is
+/// refused: the check fails closed.
+fn probe_says_local(bound: std::io::Result<()>) -> bool {
+    match bound {
+        Ok(()) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::AddrNotAvailable,
+    }
 }
 
 /// Shown when the vault's or a notifier's host name can't be resolved and
