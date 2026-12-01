@@ -440,7 +440,33 @@ impl Inner {
     /// logged without the token, and never an error: a token that is not
     /// revoked simply runs out.
     async fn revoke_on_shutdown(&self) {
-        let _gate = self.gate.lock().await;
+        self.revoke_within(SHUTDOWN_REVOKE_TIMEOUT).await;
+    }
+
+    /// [`revoke_on_shutdown`](Self::revoke_on_shutdown) with one deadline for
+    /// everything: waiting for the gate (a sync or a reminder check that is
+    /// running holds it), waiting for a login in flight, and the revocation.
+    ///
+    /// The locks are taken in the order a sync takes them (the gate, then the
+    /// login gate that `relogin` holds): a login in flight then finishes and
+    /// installs its token before it is captured here, so that token is the one
+    /// revoked, and neither side can wait for the other. If the deadline
+    /// passes first nothing is changed (the process is ending anyway) and the
+    /// token runs out at the end of its lease.
+    async fn revoke_within(&self, budget: Duration) {
+        let deadline = tokio::time::Instant::now() + budget;
+        let Ok(_gate) = tokio::time::timeout_at(deadline, self.gate.lock()).await else {
+            tracing::warn!(
+                "Stopping: the KV backend was busy for too long to revoke its token; it runs out at the end of its lease"
+            );
+            return;
+        };
+        let Ok(_login) = tokio::time::timeout_at(deadline, self.login_gate.lock()).await else {
+            tracing::warn!(
+                "Stopping: a KV sign-in was still running; its token runs out at the end of its lease"
+            );
+            return;
+        };
         let token = lock(&self.session).as_ref().map(|s| s.token.clone());
         // Locked from here on: nothing renews or uses the token meanwhile.
         self.lock_inner("shutdown").await;
@@ -449,8 +475,7 @@ impl Inner {
             tracing::info!("Stopping: the KV token is the operator's own and is left as it is");
             return;
         }
-        let outcome =
-            tokio::time::timeout(SHUTDOWN_REVOKE_TIMEOUT, self.api.revoke_self(&token)).await;
+        let outcome = tokio::time::timeout_at(deadline, self.api.revoke_self(&token)).await;
         match outcome {
             Ok(Ok(())) => tracing::info!("Stopping: the KV token was revoked"),
             Ok(Err(e)) => tracing::warn!(

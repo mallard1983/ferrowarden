@@ -823,6 +823,19 @@ impl SessionStore {
         Ok((out, sources))
     }
 
+    /// The credentials every one of `names` was captured with (approval or
+    /// not), for a new session that a request makes through them: it inherits
+    /// their bindings, so it ends when any of them changes. A name that is
+    /// absent is skipped (the request has been judged already).
+    pub fn bound_of(&self, key_id: &str, names: &BTreeSet<String>) -> Vec<BoundItem> {
+        let map = self.lock();
+        names
+            .iter()
+            .filter_map(|name| map.get(&(key_id.to_string(), name.clone())))
+            .flat_map(|entry| entry.bound.iter().cloned())
+            .collect()
+    }
+
     /// Every session that has source items: key id, name, origin, the
     /// sources and the capture revision. Never a value.
     pub fn snapshot_sources(&self) -> Vec<SourceSnapshot> {

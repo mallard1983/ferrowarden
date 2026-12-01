@@ -767,12 +767,22 @@ async fn run_forward(
     let bound: Vec<sessions::BoundItem> = if card_forward || captures.is_empty() {
         Vec::new()
     } else {
-        parts_ids
+        // This request's own credentials, and those of the sessions it used:
+        // a session made through `{{session:X}}` ends with X's credentials
+        // too. Each once.
+        let mut all: BTreeSet<(String, String)> = parts_ids
             .iter()
-            .map(|(item, item_id)| sessions::BoundItem {
-                item: item.clone(),
-                item_id: item_id.clone(),
-            })
+            .map(|(item, item_id)| (item.clone(), item_id.clone()))
+            .collect();
+        all.extend(
+            state
+                .sessions
+                .bound_of(&agent.id, &used.sessions)
+                .into_iter()
+                .map(|b| (b.item, b.item_id)),
+        );
+        all.into_iter()
+            .map(|(item, item_id)| sessions::BoundItem { item, item_id })
             .collect()
     };
     let owner = Owner {
