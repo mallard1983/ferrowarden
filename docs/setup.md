@@ -195,7 +195,7 @@ docker compose logs ferrowarden
 
 Ferrowarden's log should show:
 
-```
+```text
 {"level":"INFO","message":"Ferrowarden starting"}
 {"level":"INFO","message":"File unlock mode: reading password from ..."}
 {"level":"INFO","message":"Vault unlocked via file mode"}

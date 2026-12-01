@@ -54,7 +54,7 @@ Ferrowarden narrows how credentials are exposed; it does not remove every risk. 
 
 ## Architecture
 
-```
+```text
   ┌─────────────────────────────────────────────────────────────┐
   │                        Host / Docker                         │
   │                                                             │

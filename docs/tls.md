@@ -1,36 +1,35 @@
-# TLS Configuration
+# TLS
 
-Ferrowarden's proxy endpoint carries real credential values on every forwarded request. Encrypting that connection is mandatory whenever the agent and Ferrowarden communicate over a network. This document covers both ways to achieve that.
+This page is for operators who secure the connection between an agent and Ferrowarden, and the connection to Vaultwarden's web vault. The proxy endpoint carries real credential values on every forwarded request, so that connection must be encrypted whenever the agent and Ferrowarden talk over a network. The page covers two ways to do that (a TLS reverse proxy, or Ferrowarden's own TLS), the web vault's certificate, and how the internal CA behind the Vaultwarden connection is made and renewed.
 
 ---
 
-## Choosing an Approach
+## Choosing an approach
 
 | Approach | When to use |
 |---|---|
-| **Option A: Behind a TLS proxy** (Pangolin, Caddy, Nginx, Traefik) | You already run a reverse proxy in your homelab, or you want a real certificate from Let's Encrypt without managing cert rotation. Recommended. |
-| **Option B: Ferrowarden's built-in TLS** with a local CA | No existing reverse proxy; you want a direct TLS connection; or the agent is on a different host with no proxy in between. |
-| **No TLS** (`tls_enabled = false`) | Only acceptable when the agent and Ferrowarden run on the same host with no network hop — e.g. two containers on the same Docker network on the same machine. Ferrowarden logs a prominent warning. |
+| **Option A: behind a TLS proxy** (Pangolin, Caddy, Nginx, Traefik) | You already run a reverse proxy in your homelab, or you want a real certificate from Let's Encrypt without managing certificate rotation. Recommended. |
+| **Option B: Ferrowarden's built-in TLS** with a local CA | There is no reverse proxy, you want a direct TLS connection, or the agent is on a different host with no proxy in between. |
+| **No TLS** (`tls_enabled = false`) | Acceptable only when the agent and Ferrowarden run on the same host with no network hop, for example two containers on the same Docker network on the same machine. Ferrowarden logs a prominent warning. |
 
 ---
 
-## Option A: Behind a Reverse Proxy
+## Option A: behind a reverse proxy
 
 When a TLS-terminating proxy sits in front of Ferrowarden, the proxy handles the certificate. Ferrowarden sees plain HTTP from the proxy.
 
 ### Pangolin
 
-[Pangolin](https://github.com/fosrl/pangolin) is a self-hosted tunnelling and reverse proxy stack that provisions Let's Encrypt certificates automatically. It is a natural fit for homelab use where you do not want to manage certificate rotation yourself.
+[Pangolin](https://github.com/fosrl/pangolin) is a self-hosted tunnelling and reverse proxy stack that provisions Let's Encrypt certificates automatically. It suits a homelab where you do not want to manage certificate rotation yourself.
 
 **Architecture:**
 
-```
+```text
 Agent  ──HTTPS──►  Pangolin (Let's Encrypt cert)  ──HTTP──►  Ferrowarden
                    (public or LAN interface)         (internal Docker network)
 ```
 
-**When this is safe without internal TLS:**
-Pangolin and Ferrowarden must run on the same host (same Docker Compose stack or same machine). The HTTP hop between Pangolin and Ferrowarden is then on `localhost` or an internal bridge network — it never crosses a physical network segment. If they are on different hosts, that internal segment must also be encrypted (use a WireGuard tunnel, which Pangolin can provide).
+**When this is safe without internal TLS.** Pangolin and Ferrowarden must run on the same host (the same Docker Compose stack or the same machine). The HTTP hop between them is then on `localhost` or an internal bridge network, and never crosses a physical network segment. If they are on different hosts, that segment must also be encrypted (use a WireGuard tunnel, which Pangolin can provide).
 
 **Ferrowarden configuration (`docker-compose.yml`):**
 
@@ -41,7 +40,7 @@ ferrowarden:
     # on the same Docker network. No certificate files are needed here.
     FERROWARDEN_TLS_ENABLED: "false"
     FERROWARDEN_BIND_ADDR: "0.0.0.0:3000"
-  # Do NOT expose ferrowarden's port to the host — only Pangolin needs it.
+  # Do NOT expose ferrowarden's port to the host: only Pangolin needs it.
   # Remove the `ports:` section and let Pangolin reach it by service name.
   networks:
     - vault-internal
@@ -50,9 +49,9 @@ ferrowarden:
 
 Point Pangolin at `http://ferrowarden:3000` as the upstream. Pangolin provides the public HTTPS endpoint; your agent connects to Pangolin's URL.
 
-**Match the target scheme to Ferrowarden.** If the Pangolin target (site resource) is configured as `https://…:3000`, Pangolin opens a TLS connection to Ferrowarden. A plaintext Ferrowarden then answers with garbage and Pangolin returns a bare `500 Internal Server Error`. Either set the target to `http://`, or keep it `https://` and enable Ferrowarden's built-in TLS (`FERROWARDEN_TLS_ENABLED=true` with a certificate — a self-signed/local-CA certificate is accepted by Pangolin). The second option encrypts the Pangolin → Ferrowarden hop too, which is what you want whenever that hop crosses a network. Both setups were tried by hand, end to end, behind Pangolin with a Let's Encrypt certificate (a manual check by the maintainer, not part of CI: CI tests the TLS stack of `docker-compose.test-tls.yml` only).
+**Match the target scheme to Ferrowarden.** If the Pangolin target (site resource) is configured as `https://…:3000`, Pangolin opens a TLS connection to Ferrowarden. A plaintext Ferrowarden then answers with something Pangolin cannot read, and Pangolin returns a bare `500 Internal Server Error`. Either set the target to `http://`, or keep it `https://` and enable Ferrowarden's built-in TLS (`FERROWARDEN_TLS_ENABLED=true` with a certificate; Pangolin accepts a self-signed or local-CA certificate). The second option encrypts the Pangolin → Ferrowarden hop too, which is what you want whenever that hop crosses a network. Both setups were tried by hand, end to end, behind Pangolin with a Let's Encrypt certificate (a manual check by the maintainer, not part of CI: CI tests the TLS stack of `docker-compose.test-tls.yml` only).
 
-A `504 Gateway Timeout` from Pangolin usually means it cannot reach the port at all — e.g. Ferrowarden is published on `127.0.0.1` only while Pangolin's connector reaches the host on another interface.
+A `504 Gateway Timeout` from Pangolin usually means it cannot reach the port at all, for example because Ferrowarden is published on `127.0.0.1` only while Pangolin's connector reaches the host on another interface.
 
 **Putting the site behind SSO.** Agents cannot complete an SSO login, so add a bypass rule (in Pangolin, a resource rule that allows a path without authentication) for the agent endpoints only:
 
@@ -60,11 +59,11 @@ A `504 Gateway Timeout` from Pangolin usually means it cannot reach the port at 
 |---|---|---|
 | `{prefix}/v1/forward`, `{prefix}/v1/credentials` | Agents (`X-Agent-Key`) | Yes |
 | `/health` | Monitoring | Optional |
-| `{prefix}/v1/admin/*`, `{prefix}/v1/unlock` | Operator (`X-Admin-Key`) | No — call these from inside your network, or add a separate rule |
+| `{prefix}/v1/admin/*`, `{prefix}/v1/unlock` | Operator (`X-Admin-Key`) | No: call these from inside your network, or add a separate rule |
 
-`{prefix}` is `api_prefix` (empty by default). Setting a hard-to-guess prefix such as `/k7f3q9` means the bypass rule only matches a path scanners do not know — a cheap extra layer, though the agent key remains the real control.
+`{prefix}` is `api_prefix` (empty by default). A hard-to-guess prefix such as `/k7f3q9` means the bypass rule only matches a path that scanners do not know. That is a cheap extra layer; the agent key remains the real control.
 
-**Rate limiting behind Pangolin.** Every request reaches Ferrowarden from Pangolin's connector address, so all agents would share one rate-limit bucket. Set `FERROWARDEN_TRUSTED_PROXIES` to that address (for a connector running on the Docker host and reaching a published port, typically the Docker bridge gateway, e.g. `172.17.0.1`) and Ferrowarden will rate-limit by the client IP in `X-Forwarded-For`. Only list the proxy itself — any client in that range could otherwise forge the header.
+**Rate limiting behind Pangolin.** Every request reaches Ferrowarden from Pangolin's connector address, so all agents would share one rate-limit bucket. Set `FERROWARDEN_TRUSTED_PROXIES` to that address (for a connector running on the Docker host and reaching a published port, typically the Docker bridge gateway, e.g. `172.17.0.1`) and Ferrowarden will rate-limit by the client IP in `X-Forwarded-For`. List only the proxy itself: any client in a wider range could forge the header.
 
 **Testing through Pangolin with the test stack:** `docker-compose.test-tls.yml` serves the test stack's Ferrowarden over TLS on all interfaces; see the comments in that file.
 
@@ -79,9 +78,9 @@ The same pattern applies to any TLS-terminating proxy:
 
 ---
 
-## The Vaultwarden Web Vault
+## The Vaultwarden web vault
 
-The web vault (your password manager) is published separately from Ferrowarden, on `VAULTWARDEN_PUBLISH:VAULTWARDEN_PORT` (default `127.0.0.1:8443`). It always serves HTTPS, using a certificate from the stack's internal CA (the `internal-pki` volume).
+This section applies to the Vaultwarden stack only. The web vault (your password manager) is published separately from Ferrowarden, on `VAULTWARDEN_PUBLISH:VAULTWARDEN_PORT` (default `127.0.0.1:8443`). It always serves HTTPS, using a certificate from the stack's internal CA (the `internal-pki` volume).
 
 **Behind Pangolin (or any reverse proxy):** in `.env` set
 
@@ -96,15 +95,15 @@ and point the proxy at `https://<this-host>:8443`. Pangolin accepts the internal
 
 ```sh
 docker compose run --rm internal-certs                     # (re)issues the cert with the new names
-docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt  # the published CA bundle; then trust vault-ca.crt (see Step 4 below)
+docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt  # the published CA bundle; then trust vault-ca.crt (see Option B, step 4)
 docker compose restart vaultwarden
 ```
 
 ### The internal CA: how it is made
 
-The internal CA and the web vault's certificate are made by `ferrowarden internal-certs`, a subcommand of the same static binary that runs the proxy. The `internal-certs` service in `docker-compose.yml` runs it once on every `docker compose up`, from the Ferrowarden image. The default deployment therefore contains no Node.js, no shell and no openssl for this job, and the code that handles the CA key is the code you already audit.
+The internal CA and the web vault's certificate are made by `ferrowarden internal-certs`, a subcommand of the same static binary that runs the proxy. The `internal-certs` service in `docker-compose.yml` runs it once on every `docker compose up`, from the Ferrowarden image. The default deployment therefore contains no Node.js, no shell and no openssl for this job, and the code that handles the CA key is the code you already run.
 
-It reads the same settings as the shell script it replaced (set them in the service's `environment:`, or `VAULTWARDEN_CERT_SANS` in `.env`):
+It is configured with these variables (set them in the service's `environment:`, or `VAULTWARDEN_CERT_SANS` in `.env`):
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -113,7 +112,7 @@ It reads the same settings as the shell script it replaced (set them in the serv
 | `VW_HOSTNAME` | `vaultwarden` | The certificate's subject and first name. |
 | `VW_EXTRA_SANS` | empty | Comma-separated extra names and IP addresses. An entry with `:` is an IPv6 address, an entry of only digits and dots is an IPv4 address, anything else is a DNS name. Spaces are ignored and empty entries skipped. An entry that does not parse is an error that names it, and nothing is written. |
 
-Files in `PKI_DIR`, as before:
+Files in `PKI_DIR`:
 
 | File | Mode | What it is |
 |---|---|---|
@@ -137,7 +136,7 @@ Every file is written to a temporary file in the same directory, synced and rena
 
 Each run says which: `[certs] Internal CA exists`, `[certs] Vaultwarden certificate is valid`, or the reason followed by `[certs] Issuing Vaultwarden certificate for ...`. Vaultwarden loads its certificate at start, so restart it after a renewal (`docker compose restart vaultwarden`).
 
-**Renewing the CA.** The CA is renewed before it expires, in two phases with an overlap, so that nothing that trusts the published `ca.crt` stops working at the switch. See [Renewing the CA](#renewing-the-ca) below.
+**Renewing the CA.** The CA is renewed before it expires, in two phases with an overlap, so that nothing that trusts the published `ca.crt` stops working at the switch. See [Renewing the CA](#renewing-the-ca).
 
 **A half-written CA.** If only one of `ca.crt` and `ca.key` exists, or `ca.key` is not the key of `ca.crt`, the command stops with an error that says which file is missing or wrong and changes nothing: it never makes a new CA beside an old file you may still need. Restore the missing file from a backup, or start over as below. A new CA is written as a pair: if the second file cannot be written, the first is removed again.
 
@@ -154,7 +153,7 @@ docker compose run --rm internal-certs
 docker compose restart vaultwarden ferrowarden
 ```
 
-Ferrowarden's own warning (below) is also only checked at its start. What each run does:
+Ferrowarden's own warning (below) is also checked only at its start. What each run does:
 
 | When the current CA has | What `internal-certs` does |
 |---|---|
@@ -180,7 +179,7 @@ A next CA made inside the 90 days (an install that was not running earlier) is s
    docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt   # the published bundle: both CAs
    ```
 
-   then import it as in [Importing a bundle](#importing-a-bundle-of-two-cas) below: most platforms need the file split into one certificate per file.
+   then import it as in [Importing a bundle of two CAs](#importing-a-bundle-of-two-cas): most platforms need the file split into one certificate per file.
 
 **After the switch line appears**, restart both containers: Vaultwarden loads the new certificate only when it starts, and Ferrowarden reads the bundle only when it starts (and refreshes its `vault_ca_*` startup details):
 
@@ -210,7 +209,7 @@ Check the number of files against the number of certificates (`openssl crl2pkcs7
   ```
 
   To drop the old CA later (after the previous CA has expired): `sudo rm /usr/local/share/ca-certificates/ferrowarden-internal-ca-*.crt`, copy the new split files and run `sudo update-ca-certificates --fresh`.
-- **RHEL / Fedora / CentOS / Rocky and Arch Linux:** `update-ca-trust` and `trust extract-compat` take PEM files with several certificates, but splitting is just as good: copy the split files into the `anchors` directory shown in Step 4 and run the same command.
+- **RHEL / Fedora / CentOS / Rocky and Arch Linux:** `update-ca-trust` and `trust extract-compat` take PEM files with several certificates, but splitting is just as good: copy the split files into the `anchors` directory shown in [Option B, step 4](#step-4-trust-the-ca-on-each-connecting-machine) and run the same command.
 - **macOS:** `security add-trusted-cert` takes one certificate per call:
 
   ```sh
@@ -241,30 +240,30 @@ Check the number of files against the number of certificates (`openssl crl2pkcs7
 
 ---
 
-## Option B: Built-in TLS with a Local Certificate Authority
+## Option B: built-in TLS with a local certificate authority
 
-For direct TLS (no proxy), generate a local CA and sign a server certificate with it. Installing the CA once on every machine that connects means all future certs you issue from it are trusted automatically — you do not need to distribute individual server certs.
+For direct TLS (no proxy), generate a local CA and sign a server certificate with it. Install the CA once on every machine that connects, and every certificate you issue from it later is trusted automatically: you do not need to distribute individual server certificates.
 
-### Why a local CA instead of a bare self-signed cert
+### Why a local CA instead of a bare self-signed certificate
 
-A bare self-signed certificate (the same cert that is both the CA and the server cert) must be explicitly trusted on every client machine for every server you run. With a local CA:
+A bare self-signed certificate (one that is both the CA and the server certificate) must be explicitly trusted on every client machine for every server you run. With a local CA:
 
 - Install the CA certificate **once** on each machine.
-- Issue as many server certs as you need — they are all trusted immediately.
-- When a cert expires, replace only the server cert; you do not need to re-trust anything.
+- Issue as many server certificates as you need; they are all trusted immediately.
+- When a certificate expires, replace only the server certificate. You do not need to trust anything again.
 
-### Step 1: Generate the Root CA
+### Step 1: Generate the root CA
 
-Run these commands once. Keep `ca.key` somewhere safe — anyone who has it can issue certs trusted by your machines.
+Run these commands once. Keep `ca.key` somewhere safe: anyone who has it can issue certificates that your machines trust.
 
 **Linux/Mac:**
 ```sh
 mkdir -p certs
 
-# CA private key — keep this secret
+# CA private key: keep this secret
 openssl genrsa -out certs/ca.key 4096
 
-# Self-signed CA certificate — 10 years is fine for a local CA
+# Self-signed CA certificate: 10 years is fine for a local CA
 openssl req -x509 -new -nodes \
     -key certs/ca.key \
     -sha256 -days 3650 \
@@ -285,7 +284,7 @@ openssl req -x509 -new -nodes `
     -subj '/CN=Homelab CA/O=Homelab'
 ```
 
-### Step 2: Generate the Server Certificate
+### Step 2: Generate the server certificate
 
 Modern TLS stacks (curl, browsers, Go, Rust's rustls) reject certificates that do not include a Subject Alternative Name (SAN). The Common Name (CN) alone is no longer sufficient. The extension file below sets the SANs.
 
@@ -300,7 +299,7 @@ openssl req -new \
     -out certs/server.csr \
     -subj "/CN=ferrowarden"
 
-# SAN extension file — list every hostname and IP the cert should cover
+# SAN extension file: list every hostname and IP the certificate should cover
 cat > certs/server.ext << 'EOF'
 authorityKeyIdentifier=keyid,issuer
 basicConstraints=CA:FALSE
@@ -315,7 +314,7 @@ DNS.2=ferrowarden.lan
 IP.1=192.168.1.100
 EOF
 
-# Sign with the CA — 825 days keeps macOS/iOS happy (they cap server certs)
+# Sign with the CA: 825 days keeps macOS and iOS happy (they cap server certificates)
 openssl x509 -req \
     -in certs/server.csr \
     -CA certs/ca.crt \
@@ -366,7 +365,7 @@ openssl x509 -req `
     -extfile certs\server.ext
 ```
 
-Edit `server.ext` to match your environment — replace the IP address and add any additional hostnames. If you access Ferrowarden by IP rather than hostname, the IP entry is what matters.
+Edit `server.ext` to match your environment: replace the IP address and add any further host names. If you reach Ferrowarden by IP address rather than host name, the IP entry is what matters.
 
 ### Step 3: Configure Ferrowarden
 
@@ -382,9 +381,9 @@ environment:
   FERROWARDEN_TLS_KEY_FILE:  "/run/certs/server.key"
 ```
 
-The CA cert (`certs/ca.crt`) is not needed by Ferrowarden — only by the machines that connect to it.
+Ferrowarden does not need the CA certificate (`certs/ca.crt`), only the machines that connect to it do.
 
-### Step 4: Trust the CA on Each Connecting Machine
+### Step 4: Trust the CA on each connecting machine
 
 Do this on every machine where the agent runs (and any machine you will use to call the admin API). These commands import one certificate, as `certs/ca.crt` is here. The published `ca.crt` of the internal CA can hold two or three: use [Importing a bundle of two CAs](#importing-a-bundle-of-two-cas) for that file.
 
@@ -406,7 +405,7 @@ sudo cp certs/ca.crt /etc/ca-certificates/trust-source/anchors/homelab-ca.crt
 sudo trust extract-compat
 ```
 
-**Windows (PowerShell — requires admin):**
+**Windows (PowerShell, as administrator):**
 ```powershell
 # Option 1: certutil (reliable, works in all PowerShell versions)
 certutil -addstore -f "Root" "certs\ca.crt"
@@ -415,7 +414,7 @@ certutil -addstore -f "Root" "certs\ca.crt"
 Import-Certificate -FilePath "certs\ca.crt" -CertStoreLocation Cert:\LocalMachine\Root
 ```
 
-Both options install to the Machine store (all users). After installing, `curl`, `Invoke-RestMethod`, browsers, and any other tool that uses the Windows certificate store will trust certs issued by this CA — no `--cacert` flag needed.
+Both options install to the Machine store (all users). After installing, `curl`, `Invoke-RestMethod`, browsers and any other tool that uses the Windows certificate store trust certificates issued by this CA, and no `--cacert` flag is needed.
 
 **macOS:**
 ```sh
@@ -435,29 +434,29 @@ curl https://ferrowarden:3000/v1/admin/status \
 If you get a certificate error, check:
 1. The hostname you are connecting to matches a DNS entry in `server.ext`.
 2. The CA was installed correctly (`update-ca-certificates` or `certutil` returned success).
-3. The CA cert in `/usr/local/share/ca-certificates/` has a `.crt` extension (not `.pem`).
+3. The CA certificate in `/usr/local/share/ca-certificates/` has a `.crt` extension (not `.pem`).
 
 ---
 
-## Certificate Rotation
+## Certificate rotation
 
 Ferrowarden reads the certificate files at startup and does not reload them live. To rotate:
 
 1. Replace `certs/server.crt` and `certs/server.key` with the new files. On a Linux host, give the new key the same ownership as before: `sudo chown 999:999 certs/server.key && sudo chmod 400 certs/server.key` (the old key is owned by UID 999, so replacing it needs `sudo` too).
 2. Restart the ferrowarden container: `docker compose restart ferrowarden`
 
-If you are rotating because the CA is compromised, you must also re-issue the server cert from the new CA and re-install the new CA on all machines.
+If you are rotating because the CA is compromised, you must also issue the server certificate again from a new CA and install the new CA on all machines.
 
 ---
 
-## Files Summary
+## Files summary
 
 | File | Tracked in git | Description |
 |---|---|---|
-| `certs/ca.key` | No | CA private key — keep secret, never share |
-| `certs/ca.crt` | No | CA certificate — distribute to connecting machines |
-| `certs/server.key` | No | Server private key — stays on the Ferrowarden host |
-| `certs/server.crt` | No | Server certificate — mounted into the container |
-| `certs/server.csr` | No | Certificate signing request — not needed after signing |
-| `certs/server.ext` | No | SAN extension file — keep for re-issuance |
+| `certs/ca.key` | No | CA private key: keep secret, never share |
+| `certs/ca.crt` | No | CA certificate: distribute to connecting machines |
+| `certs/server.key` | No | Server private key: stays on the Ferrowarden host |
+| `certs/server.crt` | No | Server certificate: mounted into the container |
+| `certs/server.csr` | No | Certificate signing request: not needed after signing |
+| `certs/server.ext` | No | SAN extension file: keep for re-issuance |
 | `certs/README.md` | Yes | This directory's index |

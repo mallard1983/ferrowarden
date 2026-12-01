@@ -8,7 +8,7 @@ user-invocable: false
 
 All paths are relative to the Ferrowarden base URL the operator configured. It may include a path prefix (e.g. `https://ferro.example.com/k7f3q9`); if so, `/v1/credentials` means `https://ferro.example.com/k7f3q9/v1/credentials`.
 
-```
+```http
 GET /v1/credentials          -- list what names are available
 X-Agent-Key: <token>
 
@@ -50,7 +50,7 @@ Credential values stay outside the agent context by design. Ferrowarden substitu
 
 If a service answers a login with a token (a JWT, a ticket, a session cookie), do not copy the token into your next request: it would pass through your context. Add `capture` to the login request, and use `{{session:name}}` afterwards.
 
-```
+```http
 POST /v1/forward
 {
   "request": {
@@ -64,7 +64,7 @@ POST /v1/forward
 
 The response shows `[CAPTURED:portainer]` and a `captures` list (`status: "captured"`, or why not). Then use it:
 
-```
+```text
 "headers": { "Authorization": "Bearer {{session:portainer}}" }
 ```
 
@@ -115,7 +115,7 @@ To change the password of a credential in the managed collection, rotate it in t
 
 To set up a service that needs a new account, ask Ferrowarden to generate the credential. You get a placeholder, never the password. Your key needs a `create` pattern for the name (`403` `credential_create_out_of_scope` otherwise: tell the user), and a person approves each request.
 
-```
+```http
 POST /v1/credentials
 {
   "name": "agent_keycloak_admin",
