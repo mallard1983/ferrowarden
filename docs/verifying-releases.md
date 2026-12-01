@@ -99,7 +99,7 @@ gh attestation verify ferrowarden-X.Y.Z-<target>.tar.gz \
 
 The command fails, and writes nothing useful, unless the attestation verifies. The SBOM attached to the release page should be the same document (`jq -S . verified-sbom.cdx.json` and `jq -S . ferrowarden-X.Y.Z.cdx.json` compare equal).
 
-Feed it to the scanner you use (for example `grype sbom:verified-sbom.cdx.json`, or OSV-Scanner) to check the dependencies for known vulnerabilities, or read the licences: Ferrowarden depends on **no copyleft** crates, and every licence in the SBOM is a permissive one (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0 or similar).
+Feed it to the scanner you use (for example `grype sbom:verified-sbom.cdx.json`, or OSV-Scanner) to check the dependencies for known vulnerabilities, or read the licences: Ferrowarden depends on **no copyleft** crates, and every licence in the SBOM is a permissive one: MIT, MIT-0, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, CC0-1.0, BSL-1.0 or CDLA-Permissive-2.0. `cargo deny check licenses` enforces this with the list in [`deny.toml`](../deny.toml): it runs in CI on every push and before every release build, and a crate under another licence fails it. A crate that offers a choice (one dependency is `MIT OR Apache-2.0 OR LGPL-2.1-or-later`) passes by one of its permissive options, and Ferrowarden uses it under that one.
 
 ## What this proves, and what it does not
 

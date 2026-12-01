@@ -257,6 +257,8 @@ fn check_request(
     agent_token: Option<&str>,
 ) -> FerroResult<(Vec<Capture>, Collected)> {
     req.validate()?;
+    // The host is the URL's, never a header's.
+    req.check_no_routing_headers()?;
     // No header of the forwarded request may be, or carry, a Ferrowarden
     // credential: the calling key's token or the admin key.
     let mut own = vec![state.config.admin_key.as_str()];

@@ -629,3 +629,170 @@ fn a_file_that_others_can_read_is_refused_with_the_fix() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(store.list().unwrap().len(), 1);
 }
+
+// ── Ten wrong codes lock an approver ─────────────────────────────────────────
+
+#[test]
+fn nine_wrong_codes_then_a_right_one_resets_the_count() {
+    let (store, _dir, _path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    let wrong = wrong_code_for(&secret, now);
+    for _ in 0..MAX_FAILED_CODES - 1 {
+        assert_eq!(
+            store.verify("alice", &wrong, now),
+            Err(VerifyError::Invalid)
+        );
+    }
+    assert_eq!(store.verify("alice", &code_at(&secret, now), now), Ok(()));
+    // The count is back to 0: nine more are refused as wrong, none locks.
+    let later = now + STEP_SECS;
+    for _ in 0..MAX_FAILED_CODES - 1 {
+        assert_eq!(
+            store.verify("alice", &wrong_code_for(&secret, later), later),
+            Err(VerifyError::Invalid)
+        );
+    }
+    assert_eq!(
+        store.verify("alice", &code_at(&secret, later), later),
+        Ok(())
+    );
+    assert!(!store.list().unwrap()[0].locked);
+}
+
+#[test]
+fn ten_wrong_codes_lock_and_a_right_one_is_then_refused() {
+    let (store, _dir, _path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    let wrong = wrong_code_for(&secret, now);
+    for _ in 0..MAX_FAILED_CODES - 1 {
+        assert_eq!(
+            store.verify("alice", &wrong, now),
+            Err(VerifyError::Invalid)
+        );
+    }
+    // The tenth is the one that locks, and is told once.
+    assert_eq!(
+        store.verify("alice", &wrong, now),
+        Err(VerifyError::JustLocked)
+    );
+    assert!(store.list().unwrap()[0].locked);
+    // From now on nothing is accepted, the right code of any step included.
+    for t in [now, now + STEP_SECS, now + 5 * STEP_SECS] {
+        assert_eq!(
+            store.verify("alice", &code_at(&secret, t), t),
+            Err(VerifyError::Locked)
+        );
+    }
+    // Others are not affected.
+    let (other, _) = enrolled(&store, "bob");
+    assert_eq!(store.verify("bob", &code_at(&other, now), now), Ok(()));
+}
+
+#[test]
+fn a_used_code_counts_as_a_wrong_one() {
+    let (store, _dir, _path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    let code = code_at(&secret, now);
+    assert_eq!(store.verify("alice", &code, now), Ok(()));
+    for _ in 0..MAX_FAILED_CODES - 1 {
+        assert_eq!(store.verify("alice", &code, now), Err(VerifyError::Replay));
+    }
+    assert_eq!(
+        store.verify("alice", &code, now),
+        Err(VerifyError::JustLocked)
+    );
+}
+
+#[test]
+fn the_lock_survives_a_reload_of_the_store() {
+    let (store, _dir, path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    let wrong = wrong_code_for(&secret, now);
+    for _ in 0..MAX_FAILED_CODES {
+        let _ = store.verify("alice", &wrong, now);
+    }
+    drop(store);
+    let again = ApproverStore::new(Some(path.clone()));
+    assert!(again.list().unwrap()[0].locked);
+    assert_eq!(
+        again.verify("alice", &code_at(&secret, now), now),
+        Err(VerifyError::Locked)
+    );
+    // A count short of the limit survives too.
+    let (store, _dir2, path2) = file_store();
+    let (secret, now) = enrolled(&store, "bob");
+    for _ in 0..MAX_FAILED_CODES - 1 {
+        let _ = store.verify("bob", &wrong_code_for(&secret, now), now);
+    }
+    drop(store);
+    let again = ApproverStore::new(Some(path2));
+    assert_eq!(
+        again.verify("bob", &wrong_code_for(&secret, now), now),
+        Err(VerifyError::JustLocked)
+    );
+}
+
+#[test]
+fn enrolling_again_clears_the_lock_and_nothing_else_does() {
+    let (store, _dir, _path) = file_store();
+    let (secret, now) = enrolled(&store, "alice");
+    for _ in 0..MAX_FAILED_CODES {
+        let _ = store.verify("alice", &wrong_code_for(&secret, now), now);
+    }
+    assert!(store.list().unwrap()[0].locked);
+    // The store has no call that clears it: only remove and enrol.
+    assert!(store.remove("alice").unwrap());
+    let fresh = store.enrol("alice", Utc::now()).unwrap();
+    assert!(!store.list().unwrap()[0].locked);
+    assert_eq!(
+        store.verify("alice", &code_at(&fresh.secret, now), now),
+        Ok(())
+    );
+    // The old secret is no use.
+    assert!(store
+        .verify("alice", &code_at(&secret, now + STEP_SECS), now + STEP_SECS)
+        .is_err());
+}
+
+#[test]
+fn a_file_without_the_counter_loads_as_zero_and_a_zero_is_not_written() {
+    let (store, _dir, path) = file_store();
+    write_private(
+        &path,
+        r#"[{"name":"alice","secret":"MZXW6YTBMZXW6YTB","created_at":"2026-01-01T00:00:00Z","last_step":5}]"#,
+    );
+    let list = store.list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].locked);
+    // One wrong code is written down...
+    assert_eq!(
+        store.verify("alice", "000000", 1_700_000_000),
+        Err(VerifyError::Invalid)
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"failed_codes\": 1"), "{text}");
+    // ...and the file with the counter loads too. A correct code takes it
+    // back out of the file.
+    let again = ApproverStore::new(Some(path.clone()));
+    let now = 1_700_000_000 / STEP_SECS * STEP_SECS + 15;
+    assert_eq!(
+        again.verify("alice", &code_at("MZXW6YTBMZXW6YTB", now), now),
+        Ok(())
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("failed_codes"), "{text}");
+}
+
+#[test]
+fn an_approver_that_does_not_exist_leaves_no_trace() {
+    let (store, _dir, path) = file_store();
+    let _ = enrolled(&store, "alice");
+    let before = std::fs::read_to_string(&path).unwrap();
+    for _ in 0..MAX_FAILED_CODES + 2 {
+        assert_eq!(
+            store.verify("mallory", "000000", 1_700_000_000),
+            Err(VerifyError::Invalid)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}

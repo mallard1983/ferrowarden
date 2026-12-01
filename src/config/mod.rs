@@ -1822,6 +1822,28 @@ impl Config {
         }
         self.notify.validate()?;
         self.metrics.validate(&self.bind_addr, &self.ui.bind)?;
+        // Every listener has a fixed port: the target policy refuses forwards
+        // to Ferrowarden's own ports, and cannot know one the OS assigns.
+        for (name, bind, on) in [
+            ("bind_addr", self.bind_addr.as_str(), true),
+            ("ui.bind", self.ui.bind.as_str(), self.ui.enabled()),
+            (
+                "metrics.bind",
+                self.metrics.bind.as_str(),
+                self.metrics.enabled(),
+            ),
+        ] {
+            if on
+                && bind
+                    .trim()
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|a| a.port() == 0)
+            {
+                return Err(FerroError::Config(format!(
+                    "{name} {bind:?} must name a port other than 0: the outbound policy refuses forwards to Ferrowarden's own ports, and cannot know one the system assigns"
+                )));
+            }
+        }
         self.sessions.validate()?;
         self.approval.validate()?;
         self.reminders.validate()?;

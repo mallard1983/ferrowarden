@@ -199,7 +199,7 @@ Scrubbing is exact-value matching, plus a structural pass for JSON bodies that e
 | `status` | Meaning | Stored | Value in the response |
 |---|---|---|---|
 | `captured` | Stored. `expires_at` says until when. | yes | `[CAPTURED:name]` |
-| `not_found` | Nothing at the source. | no | n/a |
+| `not_found` | Nothing at the source, or, for a `json:` source, the target compressed its answer (a `Content-Encoding` other than `identity`: Ferrowarden asks for `identity` and does not decompress, and the whole body is withheld from the agent). | no | n/a |
 | `not_a_string` | The JSON pointer points at a number, object, array or `null`, or the body is not JSON, or a header is not text. | no | n/a |
 | `ambiguous` | More than one header or cookie of that name, or a JSON body that repeats a key. | no | `[REDACTED]` for every candidate of a repeated header or cookie; not hidden for a JSON body that repeats a key (there is no candidate) |
 | `too_short` | Shorter than 4 characters. | no | **not hidden** |

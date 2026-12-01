@@ -465,3 +465,195 @@ async fn proxy_environment_variables_are_ignored() {
     assert_eq!(target_seen.lock().unwrap().len(), 1);
     assert!(proxy_seen.lock().unwrap().is_empty(), "proxy was used");
 }
+
+// ── Routing headers (docs/security.md, property 13) ──────────────────────────
+
+#[test]
+fn a_header_that_names_the_host_is_refused_in_any_case() {
+    for name in [
+        "Host",
+        "host",
+        "HOST",
+        "X-Forwarded-Host",
+        "x-FORWARDED-host",
+        "Forwarded",
+        "FORWARDED",
+        "X-Original-URL",
+        "x-original-url",
+        "X-Rewrite-URL",
+        "X-REWRITE-url",
+    ] {
+        let err = with_headers(&[("Accept", "*/*"), (name, "other.example")])
+            .check_no_routing_headers()
+            .unwrap_err();
+        assert!(matches!(err, FerroError::ForbiddenHeader(_)), "{name}");
+        let text = err.to_string();
+        assert!(text.contains(name), "{text}");
+        assert!(!text.contains("other.example"), "{text}");
+    }
+    // Names that only look like them pass.
+    assert!(
+        with_headers(&[("X-Host", "a"), ("Hostname", "b"), ("Forwarded-For", "c")])
+            .check_no_routing_headers()
+            .is_ok()
+    );
+}
+
+// ── Content coding and ranges (docs/security.md, properties 8 and 20) ────────
+
+fn head_of(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> String {
+    seen.lock().unwrap()[0].to_ascii_lowercase()
+}
+
+#[tokio::test]
+async fn accept_encoding_is_always_identity() {
+    let (target, seen) = recording_server(ok_reply()).await;
+    send_request(
+        "GET",
+        &Url::parse(&format!("http://{target}/")).unwrap(),
+        zheaders(&[
+            ("Accept-Encoding", "gzip, br"),
+            ("accept-encoding", "deflate"),
+        ]),
+        None,
+        &policy("127.0.0.1"),
+        &limits(),
+    )
+    .await
+    .unwrap();
+    let head = head_of(&seen);
+    assert_eq!(head.matches("accept-encoding").count(), 1, "{head}");
+    assert!(head.contains("accept-encoding: identity"), "{head}");
+    assert!(
+        !head.contains("gzip") && !head.contains("deflate"),
+        "{head}"
+    );
+}
+
+#[tokio::test]
+async fn accept_encoding_is_identity_when_the_agent_sent_none() {
+    let (target, seen) = recording_server(ok_reply()).await;
+    send_request(
+        "GET",
+        &Url::parse(&format!("http://{target}/")).unwrap(),
+        HashMap::new(),
+        None,
+        &policy("127.0.0.1"),
+        &limits(),
+    )
+    .await
+    .unwrap();
+    assert!(head_of(&seen).contains("accept-encoding: identity"));
+}
+
+#[tokio::test]
+async fn range_and_if_range_are_not_forwarded() {
+    let (target, seen) = recording_server(ok_reply()).await;
+    send_request(
+        "GET",
+        &Url::parse(&format!("http://{target}/")).unwrap(),
+        zheaders(&[
+            ("Range", "bytes=0-9"),
+            ("if-range", "\"etag\""),
+            ("X-Kept", "yes"),
+        ]),
+        None,
+        &policy("127.0.0.1"),
+        &limits(),
+    )
+    .await
+    .unwrap();
+    let head = head_of(&seen);
+    assert!(!head.contains("range"), "{head}");
+    assert!(head.contains("x-kept: yes"), "{head}");
+}
+
+fn encoded_reply(coding: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: {coding}\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"a\":\"secret\"}}"
+    )
+}
+
+#[tokio::test]
+async fn an_encoded_response_is_withheld_whatever_the_request_asked() {
+    for coding in [
+        "gzip",
+        "GZIP",
+        "br",
+        "deflate",
+        "identity, gzip",
+        "gzip, br",
+        "x-unknown",
+    ] {
+        let (target, _) = recording_server(encoded_reply(coding)).await;
+        let up = send_request(
+            "GET",
+            &Url::parse(&format!("http://{target}/")).unwrap(),
+            zheaders(&[("Accept-Encoding", "gzip")]),
+            None,
+            &policy("127.0.0.1"),
+            &limits(),
+        )
+        .await
+        .unwrap();
+        assert!(up.is_content_encoded(), "{coding}");
+        for card in [false, true] {
+            let out = render_response(&up, &[], card);
+            assert_eq!(out.body, ENCODED_BODY_WITHHELD, "{coding}");
+            assert_eq!(out.body_encoding, "utf8");
+            assert!(
+                !out.headers
+                    .keys()
+                    .any(|n| n.eq_ignore_ascii_case("content-encoding")),
+                "{coding}: {:?}",
+                out.headers
+            );
+            // The rest of the answer is returned.
+            assert_eq!(out.status, 200);
+            assert!(out.headers.contains_key("content-type"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_identity_response_is_returned_as_before() {
+    for coding in ["identity", "Identity"] {
+        let (target, _) = recording_server(encoded_reply(coding)).await;
+        let up = send_request(
+            "GET",
+            &Url::parse(&format!("http://{target}/")).unwrap(),
+            HashMap::new(),
+            None,
+            &policy("127.0.0.1"),
+            &limits(),
+        )
+        .await
+        .unwrap();
+        assert!(!up.is_content_encoded());
+        let out = render_response(&up, &[], false);
+        assert_eq!(out.body, r#"{"a":"secret"}"#);
+        assert!(out.headers.contains_key("content-encoding"));
+    }
+}
+
+#[tokio::test]
+async fn a_response_that_grows_the_buffer_arrives_whole() {
+    // No Content-Length: the buffer starts at 8 KiB and grows.
+    let body = "x".repeat(20 * 1024);
+    let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+    let (target, _) = recording_server(reply).await;
+    let up = send_request(
+        "GET",
+        &Url::parse(&format!("http://{target}/")).unwrap(),
+        HashMap::new(),
+        None,
+        &policy("127.0.0.1"),
+        &ForwardLimits {
+            max_response_bytes: 64 * 1024,
+            ..limits()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(up.body.as_slice() == body.as_bytes());
+}

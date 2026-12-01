@@ -1442,3 +1442,55 @@ async fn no_approver_secret_or_code_is_in_an_event_a_response_or_a_debug_line() 
         assert_eq!(st, StatusCode::NOT_FOUND, "{method} {path}");
     }
 }
+
+#[tokio::test]
+async fn ten_wrong_codes_lock_the_approver_with_one_event_and_the_same_answer() {
+    let s = setup(|_| {}).await;
+    let id = held_forward(&s, "agent-a").await;
+    let secret = enrol(&s.state, "alice");
+    let right = code_now(&secret);
+    let wrong = crate::approvers::wrong_code_for(&secret, crate::approvers::unix_now());
+    let path = format!("/v1/admin/approvals/{id}/approve");
+
+    // The sign-in's limits (5 per address) are cleared between batches, as if
+    // the guesses came over days: only the approver's own count is left.
+    let mut answers = Vec::new();
+    for i in 0..crate::approvers::MAX_FAILED_CODES {
+        if i % 4 == 0 {
+            *s.state.approver_lockouts.lock().unwrap() = crate::ui::lockout::Lockouts::new();
+        }
+        let (st, resp) = admin(&s.app, "POST", &path, Some(&with_code("alice", &wrong, 5))).await;
+        answers.push((st, resp));
+    }
+    // Every answer is the one for a wrong code, the tenth too.
+    assert!(answers.iter().all(|a| a == &answers[0]), "{answers:?}");
+    assert_eq!(answers[0].0, StatusCode::FORBIDDEN);
+    assert_eq!(answers[0].1["code"], "approver_code_invalid");
+
+    // One event says the approver is locked: its name, never a code.
+    let locked = events_of(&s.state, "approver_locked");
+    assert_eq!(locked.len(), 1, "{locked:?}");
+    assert_eq!(locked[0]["ferrowarden"]["details"]["approver"], "alice");
+    assert_eq!(locked[0]["event"]["category"][0], "iam");
+
+    // The right code now gets the same answer, and no second lock event.
+    *s.state.approver_lockouts.lock().unwrap() = crate::ui::lockout::Lockouts::new();
+    let (st, resp) = admin(&s.app, "POST", &path, Some(&with_code("alice", &right, 5))).await;
+    assert_eq!((st, &resp), (answers[0].0, &answers[0].1));
+    assert_eq!(events_of(&s.state, "approver_locked").len(), 1);
+    assert_eq!(s.pending().len(), 1, "nothing was approved");
+    let text = all_events_text(&s.state);
+    assert!(!text.contains(&wrong) && !text.contains(&right) && !text.contains(&secret));
+
+    // Enrolling the approver again is what lets codes in.
+    assert!(s.state.approvers.remove("alice").unwrap());
+    let fresh = enrol(&s.state, "alice");
+    let (st, resp) = admin(
+        &s.app,
+        "POST",
+        &path,
+        Some(&with_code("alice", &code_now(&fresh), 5)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+}

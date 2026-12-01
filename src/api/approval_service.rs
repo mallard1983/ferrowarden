@@ -319,33 +319,56 @@ pub async fn verify_approver_code(
     let checked = tokio::task::spawn_blocking(move || {
         let mut lockouts = lockouts.lock().unwrap_or_else(|e| e.into_inner());
         if lockouts.check_password(ip, now).is_err() {
-            Err(FerroError::ApproverLocked)
+            (Err(FerroError::ApproverLocked), false)
         } else {
             match approvers.verify(&name_owned, &code_owned, crate::approvers::unix_now()) {
                 Ok(()) => {
                     lockouts.record_success(ip);
-                    Ok(())
+                    (Ok(()), false)
                 }
                 Err(crate::approvers::VerifyError::Unavailable) => {
                     // Not a wrong code: nothing is counted, nothing accepted.
                     tracing::error!("the approver store could not be read or written");
-                    Err(FerroError::Internal(
-                        "the approver store is not available".to_string(),
-                    ))
+                    (
+                        Err(FerroError::Internal(
+                            "the approver store is not available".to_string(),
+                        )),
+                        false,
+                    )
                 }
-                Err(_) => {
+                // A locked approver, and the code that locks one, are
+                // answered like any wrong code: a guesser learns nothing.
+                Err(e) => {
                     lockouts.record_failure(ip, now);
-                    Err(FerroError::ApproverCodeInvalid)
+                    (
+                        Err(FerroError::ApproverCodeInvalid),
+                        e == crate::approvers::VerifyError::JustLocked,
+                    )
                 }
             }
         }
     })
     .await;
-    let result = checked.unwrap_or_else(|_| {
-        Err(FerroError::Internal(
-            "the approver check did not finish".to_string(),
-        ))
+    let (result, just_locked) = checked.unwrap_or_else(|_| {
+        (
+            Err(FerroError::Internal(
+                "the approver check did not finish".to_string(),
+            )),
+            false,
+        )
     });
+    if just_locked {
+        // The one event that says an approver now refuses every code until a
+        // person enrols it again.
+        tracing::warn!("an approver was locked after repeated wrong codes");
+        state.events.emit(
+            caller
+                .event(Action::ApproverLocked)
+                .status(403)
+                .detail_str("approver", crate::approvers::name_for_event(name))
+                .detail("failed_codes", crate::approvers::MAX_FAILED_CODES),
+        );
+    }
     if let Err(e) = &result {
         let mut event = caller
             .event(Action::ApprovalGranted)

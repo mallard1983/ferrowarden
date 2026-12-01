@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::error::Error as StdError;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -64,7 +65,35 @@ impl ProxyRequest {
 /// request, never on the one forwarded to a target.
 const FERROWARDEN_AUTH_HEADERS: [&str; 2] = ["x-agent-key", "x-admin-key"];
 
+/// Header names that name the host a request is for, or a path to rewrite. The
+/// host comes from the URL alone: it is what the credential's hosts were
+/// checked against, and a proxy in front of the target would route by these
+/// instead (docs/security.md, property 13).
+const ROUTING_HEADERS: [&str; 5] = [
+    "host",
+    "x-forwarded-host",
+    "forwarded",
+    "x-original-url",
+    "x-rewrite-url",
+];
+
 impl ProxyRequest {
+    /// Refuse a request that sets a header which could send it to another
+    /// virtual host than the URL's: `Host`, `X-Forwarded-Host`, `Forwarded`,
+    /// `X-Original-URL` or `X-Rewrite-URL` (any case). Only the name goes into
+    /// the error.
+    pub fn check_no_routing_headers(&self) -> FerroResult<()> {
+        for name in self.headers.keys() {
+            if ROUTING_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+                return Err(FerroError::ForbiddenHeader(format!(
+                    "header {:?} is not allowed on a forwarded request: the host comes from the URL alone",
+                    name.chars().take(64).collect::<String>()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a request whose headers are, or carry, a Ferrowarden credential
     /// (docs/security.md, property 9): a header named `X-Agent-Key` or
     /// `X-Admin-Key` (any case), or a value that contains one of `secrets`
@@ -167,6 +196,36 @@ pub struct UpstreamResponse {
     pub body: Zeroizing<Vec<u8>>,
 }
 
+impl UpstreamResponse {
+    /// Whether the body arrived in a content coding (`Content-Encoding` other
+    /// than `identity`, a list included). Such a body cannot be scrubbed, or
+    /// read for a capture, because a secret in it does not appear as its own
+    /// bytes. Ferrowarden asks for `identity` and does not decode, so this is
+    /// a target that ignores the request.
+    pub fn is_content_encoded(&self) -> bool {
+        self.headers
+            .get_all(reqwest::header::CONTENT_ENCODING)
+            .iter()
+            .any(|v| match v.to_str() {
+                Ok(text) => text
+                    .split(',')
+                    .map(str::trim)
+                    .any(|c| !c.is_empty() && !c.eq_ignore_ascii_case("identity")),
+                Err(_) => true,
+            })
+    }
+}
+
+/// Request headers an agent may not set on the forwarded request, because
+/// Ferrowarden sets them itself or because they would let a secret past the
+/// scrubber (docs/security.md, properties 8 and 20): `Accept-Encoding` (the
+/// request always says `identity`, so the answer is not compressed) and
+/// `Range` / `If-Range` (a range could return a secret in slices that each
+/// escape an exact-value match). They are dropped, not refused.
+fn is_dropped_request_header(lower: &str) -> bool {
+    matches!(lower, "accept-encoding" | "range" | "if-range")
+}
+
 /// Send a fully-substituted request to its target and read the whole answer.
 ///
 /// `target` is the parsed URL with credentials already substituted; it has
@@ -219,7 +278,11 @@ pub async fn send_request(
         let lower = key.to_ascii_lowercase();
         // Drop ferrowarden-internal headers (x-fw-*) — forward everything else
         // including Authorization which now contains the real credential value
-        if lower.starts_with("x-fw-") || is_hop_by_hop(&lower) || nominated.contains(&lower) {
+        if lower.starts_with("x-fw-")
+            || is_hop_by_hop(&lower)
+            || is_dropped_request_header(&lower)
+            || nominated.contains(&lower)
+        {
             continue;
         }
         // The value itself goes to the HTTP library, not a copy of it: the
@@ -231,6 +294,12 @@ pub async fn send_request(
             .map_err(|_| FerroError::ForwardFailed(INVALID_HEADERS.to_string()))?;
         req = req.header(name, value);
     }
+
+    // Always ask for the body as it is: a compressed one cannot be scrubbed.
+    req = req.header(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
 
     if let Some(body) = substituted_body {
         let mut body = body;
@@ -252,18 +321,32 @@ pub async fn send_request(
 
     // Read the body in chunks so an oversized response is rejected without
     // being buffered in full.
-    let mut raw: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    // The buffer is a wiping one: the body can hold an echoed credential or a
+    // login token, and growth must not leave the old block unwiped. It starts
+    // at the declared length (already checked against the limit), or a small
+    // block when the target gave none.
+    let hint = resp
+        .content_length()
+        .map_or(8 * 1024, |len| len as usize)
+        // A declared length is only a claim: reserve at most 64 KiB up front,
+        // and let the (wiping) buffer grow as bytes actually arrive.
+        .min(64 * 1024)
+        .min(limits.max_response_bytes);
+    let mut raw = crate::secret_buf::WipingBuf::with_capacity(hint);
+    let mut total = 0usize;
     while let Some(chunk) = resp.chunk().await.map_err(|e| map_send_error(&e))? {
-        if raw.len() + chunk.len() > limits.max_response_bytes {
+        total += chunk.len();
+        if total > limits.max_response_bytes {
             return Err(FerroError::ResponseTooLarge(limits.max_response_bytes));
         }
-        raw.extend_from_slice(&chunk);
+        // Writing to the buffer cannot fail.
+        let _ = io::Write::write_all(&mut raw, &chunk);
     }
 
     Ok(UpstreamResponse {
         status,
         headers,
-        body: raw,
+        body: raw.into_inner(),
     })
 }
 
@@ -279,7 +362,13 @@ pub async fn send_request(
 pub const CARD_BINARY_WITHHELD: &str =
     "[WITHHELD: a response that is not text is not returned for a request that used a payment card]";
 
+/// The body returned in place of a response that arrived in a content coding
+/// (`Content-Encoding` other than `identity`).
+pub const ENCODED_BODY_WITHHELD: &str =
+    "[WITHHELD: the target compressed this response, and a compressed body cannot be checked for secrets]";
+
 pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool) -> ProxyResponse {
+    let encoded = up.is_content_encoded();
     // Collect response headers — filter out transfer-encoding and similar
     // hop-by-hop headers that shouldn't be proxied (the fixed ones and any
     // the `Connection` header names) — and scrub every value. A header whose
@@ -298,6 +387,9 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool
             let name = name.as_str();
             !(is_hop_by_hop(name)
                 || name == "content-length"
+                // The body is withheld when it is encoded, so the header that
+                // says how to decode it goes too.
+                || (encoded && name == "content-encoding")
                 || nominated.iter().any(|n| n == name))
         })
         .filter(|(name, _)| {
@@ -320,6 +412,7 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool
         .collect();
 
     let (body, body_encoding) = match std::str::from_utf8(&up.body) {
+        _ if encoded => (ENCODED_BODY_WITHHELD.to_string(), "utf8"),
         Ok(text) => {
             let scrubbed = scrub_json_body(text, secrets);
             (

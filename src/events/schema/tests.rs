@@ -72,6 +72,7 @@ fn all_actions_are_listed() {
             Action::RotationCheck => 43,
             Action::ApproverEnrol => 44,
             Action::ApproverRemove => 45,
+            Action::ApproverLocked => 46,
         }
     }
     for (i, a) in Action::ALL.into_iter().enumerate() {
