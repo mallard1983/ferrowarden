@@ -2,7 +2,7 @@
 
 `ferrowarden-mcp` exposes Ferrowarden to agent harnesses that speak the [Model Context Protocol](https://modelcontextprotocol.io/). It gives the agent two typed tools, `list_credentials` and `http_request`, instead of free-form HTTP calls to the Ferrowarden API. It is the same API with the same rules, in a smaller surface that is easier for a model to use correctly.
 
-It is a client-side bridge. It runs next to the agent, holds one agent key, and talks to a running Ferrowarden over HTTPS. It has no vault access, reads no vault state and does not start the proxy. The credential values stay where they were: in Vaultwarden and in Ferrowarden's memory during a request.
+It is a client-side bridge. It runs next to the agent, holds one agent key, and talks to a running Ferrowarden over HTTPS. It has no vault access, reads no vault state and does not start the proxy. The credential values stay where they were: in the vault and, during a request, in Ferrowarden's memory.
 
 ```
 agent harness  <-- MCP over stdio -->  ferrowarden-mcp  <-- HTTPS + agent key -->  Ferrowarden  -->  target API
@@ -102,13 +102,13 @@ If Ferrowarden cannot be reached at all (connection, TLS or timeout), the tool e
 ## Security notes
 
 - **The agent key** is read once from the environment or the key file, held in memory that is zeroed on drop, and sent only in the `X-Agent-Key` header, marked sensitive. It is never logged and never placed in tool output or an error message. The HTTP client library keeps its own copy of the header value for the life of the process, which this program cannot zero. The key is in the environment of the process that starts `ferrowarden-mcp`, as for any program configured this way; use `FERROWARDEN_AGENT_KEY_FILE` with a file only the user can read where that matters.
-- **The base URL path** may be a secret `api_prefix`. It is never echoed in tool output, error text or logs. Logs show the host only. If Ferrowarden's own error text were ever to contain the key or the path, both are replaced before the text reaches the agent.
+- **The base URL path** may be a secret `api_prefix`. It is not echoed in tool output, error text or logs. Logs show the host only. If Ferrowarden's own error text were ever to contain the key or the path, both are replaced before the text reaches the agent.
 - **HTTPS.** Certificates are always verified. A private CA is added with `FERROWARDEN_CA_FILE`, on top of the built-in roots. Plain `http://` is limited to loopback unless you set `FERROWARDEN_MCP_ALLOW_HTTP=1`.
 - **stdout is the protocol channel.** Nothing but MCP messages is written to it once the server runs (`--help` and `--version` print and exit before that). Logs and startup errors go to stderr. The binary is built with clippy's `print_stdout` lint denied, and a test starts the real binary and checks that every stdout line is a JSON-RPC message.
 - **Logs.** Plain text on stderr, level `warn` by default. At `info` there is one line per call: tool name, Ferrowarden's status, request id and duration. Request and response headers and bodies, URL paths and queries, the key and the base URL path are never logged. `FERROWARDEN_MCP_LOG` takes a level only, so the HTTP and TLS libraries cannot be switched to a verbose level that might show URLs.
 - **No admin operations.** The program has two tools and uses only the agent endpoints (`GET /v1/credentials` and `POST /v1/forward`). It cannot create keys, read the audit log or change a policy.
 - **No tool for creating or rotating credentials yet.** `POST /v1/credentials` and the rotation calls ([managed-credentials.md](managed-credentials.md)) are not exposed as a third tool in this release: a tool would need its own result rendering for the approval hold, the `409` and the `503` answers, which is more than the two tools' pattern shares. An agent that has the HTTP API (see [agent-skill.md](agent-skill.md)) can call it; the MCP bridge can still use a credential that was created this way, because it is listed by `list_credentials` like any other. The MCP listing does not show a pending rotation or its `next` placeholder. It does show a credential's rotation due date (`rotation: due 2026-12-02`, or `OVERDUE`) when the operator set one ([rotation reminders](managed-credentials.md#rotation-reminders)), so the agent can tell the user.
-- **Limits.** The bridge adds no new secret exposure, but it does not change what Ferrowarden can and cannot do: the [security model](security.md) lists the limits of scrubbing and host binding. A target that is allowed to receive a credential has it.
+- **Limits.** The bridge does not change what Ferrowarden can and cannot do: the [security model](security.md) lists the limits of scrubbing and host binding. A target that is allowed to receive a credential has it.
 
 ## Using it with an agent harness
 

@@ -1,8 +1,8 @@
 <img src="../branding/assets/png/banners/ferrowarden-docs-header.png" width="100%" alt="">
 
-# API Reference
+# API reference
 
-This page is the narrative reference. The machine-readable description of the same API is the [OpenAPI 3.1 specification](openapi.yaml), which Ferrowarden also serves at [`GET /v1/openapi.json`](#get-v1openapijson). Where the two ever disagree, the running server is the authority: please open an issue.
+This page is the narrative reference for the Ferrowarden HTTP API, for people writing agents, scripts and clients. The machine-readable description of the same API is the [OpenAPI 3.1 specification](openapi.yaml), which Ferrowarden also serves at [`GET /v1/openapi.json`](#get-v1openapijson). Where the two ever disagree, the running server is the authority: please open an issue.
 
 All requests require an authentication header. The header name depends on the endpoint:
 
@@ -27,11 +27,11 @@ Responses are JSON. Errors follow a consistent shape:
 
 ---
 
-## Agent Endpoints
+## Agent endpoints
 
 ### `GET /v1/credentials`
 
-List the credentials available in the vault — Login and Secure note items. This is the only way for an agent to discover what credentials exist — values are never included.
+List the credentials available in the vault — Login and Secure note items. This is the only way for an agent to discover what credentials exist. It never includes a value.
 
 **Headers**
 - `X-Agent-Key: <token>` — required
@@ -96,7 +96,7 @@ Each key is present only when that value exists on the item. `bound_to` lists th
 
 Ask Ferrowarden to **create** a credential: a login in the operator's managed collection, with a password Ferrowarden generates. The agent gets a name and a placeholder, never the password. The key needs a matching `create` pattern ([Key policy](#key-policy)), and a human has to approve every request. The full description, with the order of the checks, the charsets and a walkthrough, is [managed-credentials.md](managed-credentials.md).
 
-**Request Body**
+**Request body**
 ```json
 {
   "name": "agent_keycloak_admin",
@@ -168,7 +168,7 @@ The request is held up to `approval.wait_secs` (60 s by default) while a person 
      "rotation_id": "6WnQ3xZk0m1YtV5pUa9bLw" }
    ```
 
-   `rotation_id` identifies exactly this pending value; a commit and an abort must send it. It is also shown, with `rotation_pending: true`, in the detailed credential listing, so a lost answer can be recovered. `{{vault:NAME}}` is still the current password and `{{vault:NAME:next}}` is the new one ([Placeholder Syntax](#placeholder-syntax)). The answer never has a value.
+   `rotation_id` identifies exactly this pending value; a commit and an abort must send it. It is also shown, with `rotation_pending: true`, in the detailed credential listing, so a lost answer can be recovered. `{{vault:NAME}}` is still the current password and `{{vault:NAME:next}}` is the new one ([Placeholder syntax](#placeholder-syntax)). The answer never has a value.
 2. Change the password at the service with a normal [`/v1/forward`](#post-v1forward), signing in with the current password and sending the new one.
 3. **`POST /v1/credentials/{name}/rotate/commit`**: the new password becomes the password; the old one goes to the item's password history. **`200`**: `{ "name": "...", "placeholder": "{{vault:...}}" }`. No approval. The body is required and strict: `{ "rotation_id": "..." }`; `409 rotation_mismatch` (nothing written) if the pending value is not the one it names.
 4. **`POST /v1/credentials/{name}/rotate/abort`**: throw the pending password away; the password stays as it was and the discarded value goes to the item's password history. **Abort only after the service confirmed that it rejected the change**; if the outcome is unknown, first check which password the service accepts (for example with a harmless call using `{{vault:NAME:next}}`), then commit or abort, and if that cannot be established ask a human. **`200`**: the same shape. No approval; the same `{ "rotation_id": "..." }` body.
@@ -240,7 +240,7 @@ The agent sends the request it wants to make, with `{{vault:name}}` placeholders
 - `X-Agent-Key: <token>` — required
 - `Content-Type: application/json` — required
 
-**Request Body**
+**Request body**
 ```json
 {
   "request": {
@@ -259,7 +259,7 @@ The agent sends the request it wants to make, with `{{vault:name}}` placeholders
 | `request.method` | string | yes | One of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` (case-insensitive, normalised to upper case). Any other method, including `TRACE` and `CONNECT`, is a `400` for every key. |
 | `request.url` | string | yes | Target URL. Must be `http://` or `https://`. |
 | `request.headers` | object | no | Headers to send. `x-fw-*` headers are stripped. |
-| `request.body` | any JSON | no | Request body. A JSON **string** is sent as raw text (e.g. form data). An object, array, number or boolean is serialized and sent as JSON, with `Content-Type: application/json` added if you did not set one. `null` sends no body. |
+| `request.body` | any JSON | no | Request body. A JSON **string** is sent as raw text (e.g. form data). An object, array, number or boolean is serialised and sent as JSON, with `Content-Type: application/json` added if you did not set one. `null` sends no body. |
 | `capture` | array | no | 1 to 8 values of the response to keep inside Ferrowarden instead of returning them: a login token. Each entry is `{ "from": "json:/pointer" or "header:Name" or "cookie:name", "as": "name", "ttl_secs": 1800 }` (`ttl_secs` optional). `null` and `[]` are errors. See [Captured sessions](#captured-sessions) and [sessions.md](sessions.md). |
 
 Placeholders (`{{vault:name}}`) may appear in the URL's path, query or user info, in any header value, and anywhere in the body (inside JSON string values and object keys). They may **not** appear in the URL's scheme, host or port. `{{session:name}}` placeholders follow the same rules.
@@ -270,7 +270,7 @@ In a JSON body, values are substituted into the parsed structure, so a credentia
 - The request is well formed: strict JSON, no duplicate headers, no header named `X-Agent-Key` or `X-Admin-Key` and none whose value carries your key or the admin key (`400`, `forbidden_header`), a method from the list above, every `capture` entry is valid, every placeholder parses (`400` / `422`). With `sessions.enabled = false`, a `capture` or a `{{session:` is a `400` (`sessions_disabled`).
 - **The key's method policy** allows the method (`403`, reason `method_not_allowed`).
 - **The key's credential scope** covers every `{{vault:...}}` placeholder's credential name (`403`, reason `credential_out_of_scope`). This runs before the vault, the target or DNS is touched, and **before the unknown-credential check**: an out-of-scope name returns the same `403`, with the same message format and the same security event, whether or not a credential of that name exists, so an agent cannot use it to discover what is in the vault. The message is `Credential <name> is not available to this agent key`, where `<name>` is the placeholder the agent sent.
-- The target is allowed by the outbound policy: never the vault endpoint (Vaultwarden); private/internal addresses only if listed in `allowed_targets` (`403`). See [Security Model §14](security.md#14-outbound-target-policy-ssrf-protection).
+- The target is allowed by the outbound policy: never the vault endpoint (Vaultwarden or the KV store); private or internal addresses only if listed in `allowed_targets` (`403`). See [Security Model §14](security.md#14-outbound-target-policy-ssrf-protection).
 - Every placeholder names exactly one vault login item (`422` unknown, `409` ambiguous).
 - Each credential is bound to the target: the target's host (and scheme/port, if the item's URI states them) matches one of the URIs on the vault item (`403`). See [Security Model §13](security.md#13-credential-host-binding).
 - Every `{{session:NAME}}` is a live session of this key (`422`, reason `unknown_session`, the same answer when it is absent, expired or another key's) captured from the target's origin: scheme, host and port (`403`, reason `session_host_not_allowed`). Session names are not credential names and are not matched against the key's credential patterns.
@@ -300,7 +300,7 @@ When the request had a `capture`, the response also has a `captures` list, in re
 |---|---|
 | `400 Bad Request` | Malformed request JSON; duplicate or unknown JSON fields; header names that differ only by case; unparseable URL; scheme not http/https; a method outside the list above; placeholder in the URL host/port |
 | `401 Unauthorized` | Missing or invalid agent key |
-| `403 Forbidden` | Credential not bound to the target host, or target refused by the outbound policy (the vault endpoint, private/internal address not in `allowed_targets`) |
+| `403 Forbidden` | Credential not bound to the target host, or target refused by the outbound policy (the vault endpoint, a private or internal address not in `allowed_targets`) |
 | `403 Forbidden` (method) | `Method <M> is not allowed for this agent key` (the key's `methods` list does not include it) |
 | `403 Forbidden` (scope) | `Credential <name> is not available to this agent key` (no `credentials` pattern matches it; same response whether or not it exists) |
 | `403 Forbidden` (re-prompt) | The item has master password re-prompt enabled |
@@ -309,7 +309,7 @@ When the request had a `capture`, the response also has a `captures` list, in re
 | `429 Too Many Requests` (approval) | `code` `approval_limit_reached`: this key has too many open or recent approval requests. A JSON body, unlike the rate limiter's plain text |
 | `409 Conflict` | Placeholder name matches more than one vault item, or a field name appears more than once on the item |
 | `422 Unprocessable Entity` | Malformed placeholder, unknown credential, or a value/field the item does not have; a `{{session:NAME}}` that is unknown, expired or another key's (`unknown_session`) |
-| `502 Bad Gateway` | Forward to target failed (connection error, timeout) or response exceeded `max_response_bytes`. The message never includes the target URL. |
+| `502 Bad Gateway` | Forward to target failed (connection error, timeout) or response exceeded `max_response_bytes`. The message does not include the target URL. |
 | `503 Service Unavailable` | Vault is locked |
 
 ### Approvals
@@ -366,7 +366,7 @@ Forgets one captured session of the calling key. `204 No Content`, or `422` (`un
 
 ---
 
-## Admin Endpoints
+## Admin endpoints
 
 Admin endpoints require `X-Admin-Key: <key>` where the key matches `FERROWARDEN_ADMIN_KEY`; `Authorization: Bearer <key>` is accepted in its place on every admin endpoint.
 
@@ -380,7 +380,7 @@ Returns `404 Not Found` when `unlock_mode = file` (file mode unlocks automatical
 - `X-Admin-Key: <key>` — required (`Authorization: Bearer <key>` is accepted in its place, as on every admin endpoint)
 - `Content-Type: application/json` — required
 
-**Request Body**
+**Request body**
 ```json
 { "password": "your-vault-master-password" }
 ```
@@ -398,7 +398,7 @@ On success Ferrowarden also syncs with Vaultwarden and reloads the credential li
 | `400 Bad Request` | Malformed JSON, duplicate or unknown fields, or missing `password` |
 | `401 Unauthorized` | Invalid admin key, or the vault backend rejected the master password |
 | `404 Not Found` | Unlock mode is `file` |
-| `503 Service Unavailable` | Vaultwarden unreachable |
+| `503 Service Unavailable` | The vault is unreachable |
 
 ---
 
@@ -410,7 +410,6 @@ Every agent key carries a policy, set when the key is created and changed with `
 |---|---|
 | `credentials` | List of patterns matched against the credential (item) name: the name in the placeholder after unquoting, e.g. `Proxmox (prod)` for `{{vault:'Proxmox (prod)'}}`. |
 | `methods` | List of allowed HTTP methods: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. Case-insensitive on input, returned upper case. |
-
 | `approval` | Optional list of patterns, matched like `credentials`: a credential whose name matches needs a human's approval before this key can use it ([approvals.md](approvals.md)). `[]` (the default when left out) adds no requirement. A vault item that carries a `ferrowarden_approval` field needs approval whatever this list says. |
 | `rotate` | Optional list of patterns, matched like `credentials`: the names this key may ask Ferrowarden to **rotate** the password of, for items in the managed collection, with `POST /v1/credentials/{name}/rotate` ([managed-credentials.md](managed-credentials.md#rotating-a-credential)). `[]` (the default when left out) means the key cannot rotate anything. Its own permission, independent of `create`, `credentials` and `methods`: a rotation needs the name in **both** `rotate` and `credentials` (and the key needs `credentials` to use the placeholders anyway). Adding or broadening a pattern widens the key's access. |
 | `create` | Optional list of patterns, matched like `credentials`: the names this key may ask Ferrowarden to **create** in the managed collection with `POST /v1/credentials` ([managed-credentials.md](managed-credentials.md)). `[]` (the default when left out) means the key cannot create anything. It is its own permission, independent of `credentials` and `methods`. Adding or broadening a pattern widens the key's access. |
@@ -436,7 +435,7 @@ Every agent key carries a policy, set when the key is created and changed with `
 
 Create a new agent API key with an explicit policy.
 
-**Request Body**
+**Request body**
 ```json
 {
   "name": "homelab-agent",
@@ -502,7 +501,7 @@ List all active agent keys with their policies. Token values are never included.
 
 Change a key's policy. The new policy applies to the very next request made with that key's token. The token stays the same.
 
-**Request Body**: any of `credentials`, `methods`, `approval`, `create` and `rotate`.
+**Request body**: any of `credentials`, `methods`, `approval`, `create` and `rotate`.
 ```json
 { "credentials": ["uptime_kuma_*", "lab_*"] }
 ```
@@ -550,7 +549,7 @@ Emits `credential_rotate_abort` with `by: "admin"`. The admin UI does the same f
 
 Show what a draft policy would allow for an existing key, **without saving anything, reading any credential value or sending anything**. Use it to check a change before you `PATCH` it.
 
-**Request Body** (every field optional)
+**Request body** (every field optional)
 ```json
 {
   "credentials": ["uptime_kuma_*"],
@@ -713,7 +712,7 @@ Run the daily [rotation reminder check](managed-credentials.md#rotation-reminder
 | `400 Bad Request` | A query parameter other than `replay`, `replay` repeated, or not `true` or `false` |
 | `401 Unauthorized` | Missing or invalid admin key |
 | `429 Too Many Requests` | The admin rate limit |
-| `503 Service Unavailable` | The vault is locked, or the sync did not reach Vaultwarden. Nothing was emitted or recorded |
+| `503 Service Unavailable` | The vault is locked, or the sync did not reach the vault. Nothing was emitted or recorded |
 
 ---
 
@@ -765,9 +764,9 @@ What the last vault sync left out, so that an operator can find it. Admin key re
 
 ---
 
-## Placeholder Syntax
+## Placeholder syntax
 
-Placeholders select a value of a Vaultwarden **Login** or **Secure note** item:
+Placeholders select a value of a **Login** or **Secure note** item in the vault:
 
 | Placeholder | Substitutes |
 |---|---|
