@@ -4,17 +4,22 @@
 # targets and, for a version tag, attaches them to a DRAFT GitHub release.
 # See docs/cicd.md and docs/mcp.md.
 #
-#   push of a tag v*     build, checksums, provenance attestation, then upload
-#                        to a draft release for that tag. The release is never
-#                        published by this workflow: a maintainer reviews the
-#                        draft and publishes it by hand.
+#   push of a tag v*     the tag's signature is checked against the signing
+#                        keys on the repository owner's GitHub profile (an
+#                        unsigned tag, or one signed by another key, stops the
+#                        release); then build, checksums, an SBOM, provenance
+#                        and SBOM attestations, and an upload to a draft
+#                        release for that tag. The release is never published
+#                        by this workflow: a maintainer reviews the draft and
+#                        publishes it by hand. docs/verifying-releases.md says
+#                        how anyone can check each of these.
 #   workflow_dispatch    dry run. Builds and packages and keeps the archives as
 #                        workflow artifacts. It cannot upload to a release: the
 #                        jobs that hold write permissions only run for a tag push.
 #
 # Least privilege: the workflow default is read-only. Only `release` gets
 # contents: write (and checks out no code); only `attest` gets id-token and
-# attestations write. Actions are pinned to commit SHAs (version in the
+# attestations write. `verify-tag` and `sbom` read only. Actions are pinned to commit SHAs (version in the
 # comment); Dependabot keeps them current. No build cache is used, so a cache
 # entry written by another workflow cannot end up in a release binary.
 
@@ -33,9 +38,53 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # ── The tag is signed by the maintainer (tag pushes only) ────────────────────
+  # A release is built only from an annotated tag signed with an SSH key that
+  # the repository owner has added to GitHub as a *signing* key. The keys come
+  # from GitHub's API (public data), never from the repository: a key committed
+  # to the repository could be added by whoever can push to it. Skipped on a
+  # dry run; `build` and `sbom` run after it when it succeeded or was skipped.
+  verify-tag:
+    name: Verify the tag's signature
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OWNER: ${{ github.repository_owner }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the signature against the owner's signing keys
+        run: |
+          set -euo pipefail
+          # The annotated tag object itself, not a lightweight copy of the ref.
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          if [ "$(git cat-file -t "refs/tags/${TAG}")" != "tag" ]; then
+            echo "::error::${TAG} is a lightweight tag: a release needs a signed, annotated tag (git tag -s)"
+            exit 1
+          fi
+          keys="$(gh api "users/${OWNER}/ssh_signing_keys" --paginate --jq '.[].key')"
+          if [ -z "$keys" ]; then
+            echo "::error::${OWNER} has no SSH signing keys on GitHub"
+            exit 1
+          fi
+          # Any principal: what is checked is the key, which only the owner can
+          # add to their own profile.
+          printf '%s\n' "$keys" | sed 's/^/* /' > "$RUNNER_TEMP/allowed_signers"
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" \
+            verify-tag "refs/tags/${TAG}"
+          echo "${TAG} is signed by a signing key of ${OWNER}"
+
   # ── Build and package, one job per target ────────────────────────────────────
   build:
     name: Build ${{ matrix.target }}
+    needs: verify-tag
+    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -180,14 +229,55 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # ── SBOM: every dependency of the release, from Cargo.lock ───────────────────
+  # A CycloneDX document listing each crate (name, version, licence, checksum)
+  # the release is built from. Runs on a dry run too. cargo-cyclonedx is a tool
+  # of this job only, never a dependency of Ferrowarden; it is installed at a
+  # pinned version with its own lock file.
+  sbom:
+    name: SBOM
+    needs: verify-tag
+    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+
+      - name: Install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx --version 0.5.10
+
+      - name: Write the SBOM
+        run: |
+          set -euo pipefail
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          cargo cyclonedx --format json --spec-version 1.5 --all-features --override-filename "ferrowarden-${version}.cdx"
+          mkdir -p dist
+          mv "ferrowarden-${version}.cdx.json" dist/
+          ls -l dist
+
+      - name: Keep the SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SBOM
+          path: dist/ferrowarden-*.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
   # ── Build provenance (tag pushes only) ───────────────────────────────────────
   # Signs a SLSA provenance statement for each archive. Needs the OIDC token,
   # so it is the only job besides `release` with extra permissions, and it
   # cannot write to the repository or to releases.
   attest:
-    name: Attest provenance
+    name: Attest provenance and SBOM
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, checksums]
+    needs: [build, checksums, sbom]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -202,10 +292,24 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Download the SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: SBOM
+          path: sbom
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/ferrowarden-*
+
+      # Binds the SBOM to each archive: `gh attestation verify` with
+      # --predicate-type https://cyclonedx.org/bom shows it.
+      - name: Attest the SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/ferrowarden-*
+          sbom-path: sbom/ferrowarden-*.cdx.json
 
   # ── Upload to a draft release (tag pushes only) ──────────────────────────────
   # The only job with contents: write. It checks out no code and runs no code
@@ -216,7 +320,7 @@ jobs:
   release:
     name: Upload to draft release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, checksums, attest]
+    needs: [build, checksums, sbom, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -226,7 +330,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
-      - name: Download the archives and SHA256SUMS
+      - name: Download the archives, SHA256SUMS and the SBOM
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
