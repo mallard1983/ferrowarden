@@ -80,6 +80,9 @@ impl Default for Limits {
     }
 }
 
+/// How long the revocation of the token at shutdown may take.
+const SHUTDOWN_REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A token the server confirmed this recently is not asked about again when a
 /// read is refused.
 const VERIFIED_FOR: Duration = Duration::from_secs(30);
@@ -424,6 +427,38 @@ impl Inner {
             self.wake.notify_one();
             self.set_cause(cause);
             *self.state.write().await = State::Locked;
+        }
+    }
+
+    /// The process is stopping: end the token Ferrowarden signed in with, on
+    /// the server, so it cannot outlive the process (and a change made to the
+    /// role's policy takes effect at the next start, not when an old token's
+    /// lease ends). Only a token this backend got by AppRole login: a static
+    /// `token` is the operator's own, is not Ferrowarden's to revoke, and is
+    /// needed again at the next start. Bounded by [`SHUTDOWN_REVOKE_TIMEOUT`],
+    /// logged without the token, and never an error: a token that is not
+    /// revoked simply runs out.
+    async fn revoke_on_shutdown(&self) {
+        let _gate = self.gate.lock().await;
+        let token = lock(&self.session).as_ref().map(|s| s.token.clone());
+        // Locked from here on: nothing renews or uses the token meanwhile.
+        self.lock_inner("shutdown").await;
+        let Some(token) = token else { return };
+        if self.creds.method() != KvAuth::AppRole {
+            tracing::info!("Stopping: the KV token is the operator's own and is left as it is");
+            return;
+        }
+        let outcome =
+            tokio::time::timeout(SHUTDOWN_REVOKE_TIMEOUT, self.api.revoke_self(&token)).await;
+        match outcome {
+            Ok(Ok(())) => tracing::info!("Stopping: the KV token was revoked"),
+            Ok(Err(e)) => tracing::warn!(
+                reason = ?e,
+                "Stopping: the KV token could not be revoked; it runs out at the end of its lease"
+            ),
+            Err(_) => tracing::warn!(
+                "Stopping: revoking the KV token took too long; it runs out at the end of its lease"
+            ),
         }
     }
 
@@ -1265,6 +1300,10 @@ impl Vault for KvVault {
     async fn lock(&self) {
         let _gate = self.inner.gate.lock().await;
         self.inner.lock_inner("vault_locked").await;
+    }
+
+    async fn shutdown(&self) {
+        self.inner.revoke_on_shutdown().await;
     }
 
     async fn sync(&self) -> FerroResult<()> {

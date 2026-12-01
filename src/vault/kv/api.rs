@@ -601,6 +601,17 @@ impl Api {
         Self::grant(&body)
     }
 
+    /// `POST auth/token/revoke-self`: end the token now, on the server. The
+    /// token stops working at once, and so does everything it created.
+    pub async fn revoke_self(&self, token: &str) -> Result<(), ApiError> {
+        Self::call(
+            self.request(Method::POST, "auth/token/revoke-self", Some(token)),
+            MAX_SMALL_BODY,
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// `GET auth/token/lookup-self`: the token's remaining lifetime, and
     /// whether the server still knows it at all.
     pub async fn lookup_self(&self, token: &str) -> Result<TokenInfo, ApiError> {

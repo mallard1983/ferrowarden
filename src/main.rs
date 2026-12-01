@@ -634,6 +634,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // The backend lets go of what it holds on a server (the KV backend revokes
+    // its token), now that nothing is using it any more.
+    state.vault.shutdown().await;
+
     // Graceful stop: tell the stream, then flush the sinks before exiting.
     events.emit(
         SecurityEvent::new(Action::Shutdown)
