@@ -143,11 +143,11 @@ Then the body is run through a set of regex patterns that redact:
 
 There are two separate protections:
 
-**Agent and admin keys are on the outer request, not the inner one.** The agent authenticates by putting `X-Agent-Key` in the HTTP request headers sent to Ferrowarden. The inner `request.headers` field inside the JSON body is what Ferrowarden forwards to the target — a completely different structure. `X-Agent-Key` is read and consumed by Ferrowarden's auth layer and is never inserted into the outbound request.
+**Agent and admin keys are on the outer request, not the inner one.** The agent authenticates by putting `X-Agent-Key` in the HTTP request headers sent to Ferrowarden. The inner `request.headers` field inside the JSON body is what Ferrowarden forwards to the target — a completely different structure. `X-Agent-Key` is read and consumed by Ferrowarden's auth layer and is never inserted into the outbound request. An agent cannot put it there either: a request whose inner `request.headers` has a header named `X-Agent-Key` or `X-Admin-Key` (any case), or any header whose value contains the calling key's token or the admin key (as it is, URL-encoded, JSON-escaped, in base64, or inside `Authorization: Basic`), is refused with `400` and the code `forbidden_header`, and nothing is sent. The values are compared in constant time over every position, and the refusal names the header, never its value. Only the headers are checked: the URL and the body are not searched for these keys.
 
 **`x-fw-*` headers in the inner request are stripped.** If an agent includes any header whose name starts with `x-fw-` inside its `request.headers` body field, that header is dropped before the request is forwarded. This namespace is reserved for future Ferrowarden-internal use.
 
-**Why this matters:** Together these two properties mean no Ferrowarden authentication credential can reach a target service, whether by accident or by a malicious agent trying to exfiltrate its own key by including it in a forwarded header.
+**Why this matters:** Together these two properties mean the agent key that made the request and the admin key cannot reach a target service in a forwarded header, whether by accident or by a malicious agent trying to exfiltrate its own key. (Other agents' keys are stored only as hashes and an agent does not hold them; the metrics token is not something an agent is given.)
 
 ### 10. Native TLS (Transport Security)
 
