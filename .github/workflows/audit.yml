@@ -1,0 +1,129 @@
+# .github/workflows/audit.yml
+#
+# Weekly dependency audit. The same check as the `audit` job of the release
+# workflow (cargo audit of Cargo.lock, settings in .cargo/audit.toml), run on
+# the default branch every Monday, so an advisory published after the last
+# release shows up in a week and not at the next release.
+#
+# It is not a required check and it fails no pull request. When the audit
+# finds a vulnerability it opens one issue, "Dependency audit: known
+# vulnerabilities", or updates that issue if it is open; when a later run is
+# clean it closes the issue. Unmaintained and yanked crates are warnings: they
+# are in the log, not in an issue.
+#
+# Least privilege: the workflow default is read-only. The audit job reads the
+# repository and writes nothing. Only `report` has `issues: write`; it checks
+# out no code and runs nothing from the repository, it only calls `gh` with
+# the audit's output.
+
+name: Dependency audit
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: dependency-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Audit Cargo.lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      found: ${{ steps.audit.outputs.found }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+
+      # The version is the one the release workflow uses.
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit --version 0.23.0
+
+      # cargo audit exits 1 for a vulnerability and 0 for a clean lock file
+      # or warnings only. Any other failure (the advisory database could not
+      # be fetched) fails this step, and no issue is opened or closed on it.
+      - name: Audit Cargo.lock
+        id: audit
+        run: |
+          set -uo pipefail
+          status=0
+          cargo audit --file Cargo.lock --color never > audit.txt 2>&1 || status=$?
+          cat audit.txt
+          if [ "$status" -eq 0 ]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          elif grep -q "vulnerabilit" audit.txt; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::cargo audit failed without a result"
+            exit 1
+          fi
+
+      - name: Keep the output
+        if: steps.audit.outputs.found == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit
+          path: audit.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  report:
+    name: Open, update or close the issue
+    needs: audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      FOUND: ${{ needs.audit.outputs.found }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TITLE: "Dependency audit: known vulnerabilities"
+    steps:
+      - name: Download the output
+        if: env.FOUND == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: audit
+          path: audit
+
+      - name: Open, update or close the issue
+        run: |
+          set -euo pipefail
+          number="$(gh issue list --state open --limit 100 --json number,title \
+            --jq "map(select(.title == env.TITLE)) | .[0].number // empty")"
+          if [ "$FOUND" = "true" ]; then
+            {
+              echo "The weekly dependency audit found a known vulnerability in a crate that Ferrowarden is built from."
+              echo
+              echo "Run: ${RUN_URL}"
+              echo
+              echo "Update the crate (\`cargo update -p <crate> --precise <fixed version>\`) or, if the advisory does not apply, add a reviewed entry with its reason to \`.cargo/audit.toml\`. The release workflow runs the same audit and stops on it."
+              echo
+              echo '```'
+              head -c 30000 audit/audit.txt
+              echo '```'
+            } > body.md
+            if [ -n "$number" ]; then
+              gh issue edit "$number" --body-file body.md
+              echo "Updated issue #${number}"
+            else
+              gh issue create --title "$TITLE" --body-file body.md
+            fi
+          elif [ -n "$number" ]; then
+            gh issue close "$number" --comment "The audit is clean again (${RUN_URL})."
+          fi

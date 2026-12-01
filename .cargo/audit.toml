@@ -1,0 +1,41 @@
+# Settings of `cargo audit` (cargo-audit), read from this file by the release
+# workflow (.github/workflows/release.yml, job `audit`) and by the weekly
+# check (.github/workflows/audit.yml). docs/cicd.md and SECURITY.md say what
+# each does.
+#
+# What stops a release: an advisory against a crate in Cargo.lock that is a
+# vulnerability (a RUSTSEC entry with a CVSS score or a fix to take), unless it
+# is listed under `ignore` below. A known exception needs a reviewed entry:
+# the advisory's id, and a comment that says why it does not apply here, who
+# looked and when. There are none at present: every advisory found so far has
+# been fixed by updating the crate.
+#
+# What does not stop a release: "unmaintained", "unsound" and "yanked"
+# warnings. They are shown in the log and listed below with the reason they
+# are accepted for now; a person looks at them when the list changes.
+
+[advisories]
+# Reviewed exceptions. Format:
+#   "RUSTSEC-YYYY-NNNN", # why it does not apply to Ferrowarden, reviewed on DATE
+ignore = []
+
+# Show unmaintained, unsound and notice advisories as warnings, not as
+# failures. (A warning exits 0; only a vulnerability exits 1.)
+informational_warnings = ["unmaintained", "unsound", "notice"]
+
+# Warnings are not turned into failures (no `[output] deny = ["warnings"]`):
+# that would stop a release for an unmaintained crate that has no replacement
+# yet.
+
+# Accepted warnings, as of 2026-12 (a warning is not an `ignore`: it stays in
+# the log until the crate is replaced or fixed, so it is not forgotten):
+#
+#   RUSTSEC-2026-0543  chrono 0.4.x is unmaintained. Ferrowarden uses it for
+#                      timestamps and calendar arithmetic (its own code, and
+#                      rmcp and schemars for the MCP bridge). The advisory
+#                      says "unmaintained", not that a flaw is known. Replacing
+#                      it (`jiff` or `time`) is a change of its own, not one
+#                      to make in a release.
+#   RUSTSEC-2026-0374  basic-toml 0.1.x is unmaintained. It comes in through
+#                      askama_derive, which runs at build time only (it is not
+#                      in the binary). Wait for askama to drop it.

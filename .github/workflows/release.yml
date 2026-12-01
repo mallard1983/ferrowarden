@@ -7,7 +7,8 @@
 #   push of a tag v*     the tag's signature is checked against the signing
 #                        keys on the repository owner's GitHub profile (an
 #                        unsigned tag, or one signed by another key, stops the
-#                        release); then build, checksums, an SBOM, provenance
+#                        release); a dependency audit of Cargo.lock (a known
+#                        vulnerability stops the release); then build, checksums, an SBOM, provenance
 #                        and SBOM attestations, and an upload to a draft
 #                        release for that tag. The release is never published
 #                        by this workflow: a maintainer reviews the draft and
@@ -19,7 +20,7 @@
 #
 # Least privilege: the workflow default is read-only. Only `release` gets
 # contents: write (and checks out no code); only `attest` gets id-token and
-# attestations write. `verify-tag` and `sbom` read only. Actions are pinned to commit SHAs (version in the
+# attestations write. `verify-tag`, `audit` and `sbom` read only. Actions are pinned to commit SHAs (version in the
 # comment); Dependabot keeps them current. No build cache is used, so a cache
 # entry written by another workflow cannot end up in a release binary.
 
@@ -80,11 +81,42 @@ jobs:
             verify-tag "refs/tags/${TAG}"
           echo "${TAG} is signed by a signing key of ${OWNER}"
 
+  # ── Dependency audit ─────────────────────────────────────────────────────────
+  # `cargo audit` checks Cargo.lock against the RustSec advisory database. A
+  # known vulnerability in a crate the release is built from fails this job,
+  # and `build` (so every job after it) does not run. Reviewed exceptions are
+  # in .cargo/audit.toml, each with its reason; "unmaintained" and "yanked"
+  # warnings are shown, and do not stop a release. Runs on a dry run too.
+  # cargo-audit is a tool of this job only, never a dependency of Ferrowarden;
+  # it is installed at a pinned version with its own lock file. The weekly run
+  # of the same check is .github/workflows/audit.yml.
+  audit:
+    name: Dependency audit
+    needs: verify-tag
+    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit --version 0.23.0
+
+      - name: Audit Cargo.lock
+        run: cargo audit --file Cargo.lock
+
   # ── Build and package, one job per target ────────────────────────────────────
   build:
     name: Build ${{ matrix.target }}
-    needs: verify-tag
-    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') }}
+    needs: [verify-tag, audit]
+    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') && needs.audit.result == 'success' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
