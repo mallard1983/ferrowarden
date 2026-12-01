@@ -54,11 +54,11 @@ A notification is built **only** from an allow-list of event fields:
 | category, action, outcome, reason code | Fixed vocabularies |
 | key name and the first 8 characters of its id | Names are reduced to letters, digits and a few punctuation marks, and cut short |
 | credential **names** | Placeholder labels such as `grafana_service_account`, never values; at most three are spelled out in the message |
-| target **host** | `url.domain` only: never the path, the query, the port or a user name |
+| target **host** | `url.domain` only: never the path, the query, the port or a user name (the [approval prompt](#the-approval-prompt) is the exception: it adds the method, the port and the path) |
 | source IP, request id, timestamp | |
 | counts | Failures in the window, events dropped, occurrences suppressed |
 
-Never in a notification: credential values, tokens, URLs with their path or query, header names or values, request or response bodies, the master password, the `api_prefix`, anything Vaultwarden said, or any free-text `details` of an event. This is enforced in code, not by convention: `EventFields::from_event` is the one function that reads an event for a notification, it reads exactly the fields above, and every title, message and webhook `event` object is built from its output. Tests build hostile events (URLs with userinfo, path, query, fragment and placeholders; details carrying header text, bodies and a secret-looking value) for every category and check what Gotify, ntfy and the webhook would put on the wire.
+Never in a notification: credential values, tokens, URLs with their query (and, outside the approval prompt, their path), header names or values, request or response bodies, the master password, the `api_prefix`, anything Vaultwarden said, or any free-text `details` of an event. This is enforced in code, not by convention: `EventFields::from_event` is the one function that reads an event for a notification, it reads exactly the fields above, and every title, message and webhook `event` object is built from its output. Tests build hostile events (URLs with userinfo, path, query, fragment and placeholders; details carrying header text, bodies and a secret-looking value) for every category and check what Gotify, ntfy and the webhook would put on the wire.
 
 Example, as shown on the phone:
 
@@ -116,7 +116,7 @@ Tokens are **never read from the config file**. They come from the environment, 
 | `FERROWARDEN_NOTIFY_NTFY_TOKEN` | `FERROWARDEN_NOTIFY_NTFY_TOKEN_FILE` | ntfy access token (optional) |
 | `FERROWARDEN_NOTIFY_WEBHOOK_TOKEN` | `FERROWARDEN_NOTIFY_WEBHOOK_TOKEN_FILE` | Bearer token for the webhook (optional) |
 
-Setting both a variable and its `_FILE` is a startup error, as is an empty file or a token that is not printable ASCII. Surrounding whitespace is trimmed. A token is held in memory that is wiped when it is dropped, sent only as a header marked sensitive, and never written to a log, an event, an error message or the status page. Error messages name the variable and the kind of problem, not the value.
+Setting both a variable and its `_FILE` is a startup error, as is an empty file or a token that is not printable ASCII. Surrounding whitespace is trimmed. A token is held in memory that is wiped when it is dropped (the HTTP client library keeps its own copy of the header value while a request is built and sent, which this program cannot zero), sent only as a header marked sensitive, and never written to a log, an event, an error message or the status page. Error messages name the variable and the kind of problem, not the value.
 
 ### Gotify
 

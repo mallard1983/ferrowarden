@@ -15,7 +15,7 @@ This all happens before the HTTP server starts accepting connections. If the unl
 - You want zero-touch restarts (the container restarts and unlocks automatically)
 - You accept that the master password exists on disk (protected by file permissions and Docker secret management)
 
-**The file is read once and the value is zeroed.** The file remaining on disk after startup is not a security concern — the running process holds no reference to it after unlock.
+**The file is read at startup and again whenever the vault has to be unlocked again, and each time the value is zeroed once the vault is unlocked.** Ferrowarden keeps the path, not the password: if the vault locks (the account's password or keys changed, or a sync found them different), the refresher or the next request reads the file again and unlocks without you. So the file has to stay readable by the Ferrowarden user (UID 999) for as long as the process runs, and the plaintext master password stays on disk with it: anyone who can read the file or a backup of `secrets/` has the master password. That is the trade-off of this mode (see the first list above); [manual mode](#manual-mode-unlock_mode--manual) is the alternative.
 
 ### Manual Mode (`unlock_mode = "manual"`)
 
@@ -38,7 +38,7 @@ curl -X POST https://<ferrowarden-host>:3000/v1/unlock \
 
 ## Checking the vault backend
 
-`vault.backend` is `native`, the only value ([native-vault.md](native-vault.md)); the `bw-serve` backend was removed in 0.3.0, and a configuration that still names it fails at startup with a pointer to the [upgrade note](native-vault.md#upgrading-from-bw-serve). Ferrowarden stores nothing between runs.
+`vault.backend` is `native` (the default, [native-vault.md](native-vault.md)) or `kv` ([kv-backend.md](kv-backend.md)); the `bw-serve` backend was removed in 0.3.0, and a configuration that still names it fails at startup with a pointer to the [upgrade note](native-vault.md#upgrading-from-bw-serve). Ferrowarden stores nothing between runs.
 
 1. **After an upgrade or a change.** `GET /v1/admin/status` reports `"vault_backend": "native"`, and so do the startup event, the `ferrowarden_build_info` metric and the admin UI's status page. The value is `native` (Vaultwarden) or `kv` ([kv-backend.md](kv-backend.md)). With `kv`, `GET /v1/admin/status` also shows the mount and how long the token has left. A `vault_sync` event with an `excluded` count means some items were left out: see its `excluded_reasons`. Most reasons mean an item could not be read safely; `hidden_password` means its collection hides passwords from this account (`vault.allow_hidden_passwords` is off, [native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them)).
 2. **From a 0.1.0 deployment.** Follow the [0.2.0 release notes](release-notes/v0.2.0.md#upgrading) first: it gives the ferrowarden service the `bw_client_id` / `bw_client_secret` secrets and sets `FERROWARDEN_VAULT_CLIENT_ID_FILE`, `FERROWARDEN_VAULT_CLIENT_SECRET_FILE`, `FERROWARDEN_VAULT__URL` and `FERROWARDEN_VAULT__CA_FILE` (`ui.vaultwarden_*` still work as deprecated aliases). Outside Compose, set those yourself. Then upgrade.
@@ -332,7 +332,7 @@ Treat a compromised admin key as a full-access breach of key management:
 
 ## Debugging a container with no shell
 
-The `ferrowarden` image is a static binary on `scratch`: there is no `sh`, `ls`, `cat` or `curl` in it, so `docker exec -it ferrowarden sh` fails with "executable file not found". That is deliberate (see [Deployment Profiles](deployment-profiles.md)). The same goes for a custom `entrypoint:` wrapper script around the binary. `bw-serve` and `vaultwarden` are unchanged: they still have a shell.
+The `ferrowarden` image is a static binary on `scratch`: there is no `sh`, `ls`, `cat` or `curl` in it, so `docker exec -it ferrowarden sh` fails with "executable file not found". That is deliberate (see [Deployment Profiles](deployment-profiles.md)). The same goes for a custom `entrypoint:` wrapper script around the binary. The `vaultwarden` container is unchanged: it still has a shell.
 
 What to use instead:
 
@@ -424,14 +424,16 @@ logging:
 Useful LogQL queries:
 
 ```logql
-# All requests from a specific agent
-{service="ferrowarden"} | json | agent_name="homelab-agent"
+# All requests from a specific agent key (Loki's json parser flattens
+# ferrowarden.key.name to ferrowarden_key_name)
+{service="ferrowarden"} | json | ferrowarden_key_name="homelab-agent"
 
-# All failed requests
-{service="ferrowarden"} | json | outcome!="Success"
+# All failed security events
+{service="ferrowarden"} | json | event_dataset="ferrowarden.security" | event_outcome="failure"
 
-# Requests using a specific credential
-{service="ferrowarden"} | json | line_format "{{.credential_names}}" |= "proxmox_api_token"
+# Requests using a specific credential (ferrowarden.credentials is a list, so a
+# line filter is the simple way to match a name)
+{service="ferrowarden"} |= "proxmox_api_token" | json | event_action="forward"
 ```
 
 ### Creating and rotating credentials for agents
@@ -539,7 +541,7 @@ The vault is locked. Check `GET /v1/admin/status`. If `locked: true`:
 The placeholder name does not match any login item in the vault. Options:
 1. Check the credential name spelling — names are case-sensitive.
 2. The credential was added recently: Ferrowarden syncs with Vaultwarden and refreshes its list every `refresh_interval_secs` (default 5 minutes). Wait, or restart / re-unlock to refresh immediately.
-3. The item is not a **Login** item (secure notes, cards and identities have no password and are not listed).
+3. The item is not usable here: Logins and secure notes are listed, a payment card only when `vault.allow_cards` is on, and identities and SSH keys are never listed ([native-vault.md](native-vault.md)).
 
 ### `403 Forbidden` with `approval_pending` or `approval_denied`
 

@@ -153,7 +153,8 @@ A value that was **found** at a capture source but could not be stored is remove
 Two cases cannot be hidden:
 
 - `too_short`: a value shorter than 4 characters is not stored, and the scrubber does not match values that short, because it would shred ordinary text. Such a value is not a useful secret anyway.
-- Nothing was found (`not_found`, `ambiguous`, `not_a_string` for a body that is not JSON): there is no value to remove, and if the response carries a token elsewhere, it is visible. Look at `captures` and fix the capture.
+- Nothing was found (`not_found`, `not_a_string` for a body that is not JSON): there is no value to remove, and if the response carries a token elsewhere, it is visible. Look at `captures` and fix the capture.
+- `ambiguous`: none was chosen and none is stored. Every candidate of a repeated header or cookie is removed from the response as `[REDACTED]`. A JSON body that repeats a key has no candidate to remove, so a token in it is visible.
 
 Scrubbing is exact-value matching, plus a structural pass for JSON bodies that escape the value in another way (`\/`, `\u0026`, `\uXXXX`). If a target returns the token in a form Ferrowarden does not know (cut in half, hex-encoded, run through a hash), it is not covered. See [what this does not protect against](#what-this-does-not-protect-against).
 
@@ -164,7 +165,7 @@ Scrubbing is exact-value matching, plus a structural pass for JSON bodies that e
 | `captured` | Stored. `expires_at` says until when. | yes | `[CAPTURED:name]` |
 | `not_found` | Nothing at the source. | no | n/a |
 | `not_a_string` | The JSON pointer points at a number, object, array or `null`, or the body is not JSON, or a header is not text. | no | n/a |
-| `ambiguous` | More than one header or cookie of that name, or a JSON body that repeats a key. | no | not hidden (nothing was chosen) |
+| `ambiguous` | More than one header or cookie of that name, or a JSON body that repeats a key. | no | `[REDACTED]` for every candidate of a repeated header or cookie; not hidden for a JSON body that repeats a key (there is no candidate) |
 | `too_short` | Shorter than 4 characters. | no | **not hidden** |
 | `too_long` | Longer than 16384 bytes. | no | `[REDACTED]` |
 | `expired` | Already past its own expiry (an expired JWT, `Max-Age=0`). | no | `[REDACTED]` |

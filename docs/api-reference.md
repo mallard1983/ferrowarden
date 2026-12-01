@@ -7,7 +7,7 @@ This page is the narrative reference. The machine-readable description of the sa
 All requests require an authentication header. The header name depends on the endpoint:
 
 - **Agent endpoints** (`GET` and `POST /v1/credentials`, `POST /v1/credentials/{name}/rotate` and its `/commit` and `/abort`, `/v1/forward`, `/v1/sessions`, `/v1/openapi.json`): `X-Agent-Key: <token>`
-- **Admin endpoints** (`/v1/admin/*`, `/v1/unlock`): `X-Admin-Key: <key>`
+- **Admin endpoints** (`/v1/admin/*`, `/v1/unlock`): `X-Admin-Key: <key>`. `Authorization: Bearer <key>` is accepted instead on **every** admin endpoint (not only `/v1/unlock`), so a proxy that filters `Authorization` headers to protect the admin routes does not protect them.
 
 `GET /health` needs no authentication.
 
@@ -270,9 +270,9 @@ In a JSON body, values are substituted into the parsed structure, so a credentia
 - The request is well formed: strict JSON, no duplicate headers, a method from the list above, every `capture` entry is valid, every placeholder parses (`400` / `422`). With `sessions.enabled = false`, a `capture` or a `{{session:` is a `400` (`sessions_disabled`).
 - **The key's method policy** allows the method (`403`, reason `method_not_allowed`).
 - **The key's credential scope** covers every `{{vault:...}}` placeholder's credential name (`403`, reason `credential_out_of_scope`). This runs before the vault, the target or DNS is touched, and **before the unknown-credential check**: an out-of-scope name returns the same `403`, with the same message format and the same security event, whether or not a credential of that name exists, so an agent cannot use it to discover what is in the vault. The message is `Credential <name> is not available to this agent key`, where `<name>` is the placeholder the agent sent.
+- The target is allowed by the outbound policy: never the vault endpoint (Vaultwarden); private/internal addresses only if listed in `allowed_targets` (`403`). See [Security Model §14](security.md#14-outbound-target-policy-ssrf-protection).
 - Every placeholder names exactly one vault login item (`422` unknown, `409` ambiguous).
 - Each credential is bound to the target: the target's host (and scheme/port, if the item's URI states them) matches one of the URIs on the vault item (`403`). See [Security Model §13](security.md#13-credential-host-binding).
-- The target is allowed by the outbound policy: never the vault endpoint (Vaultwarden); private/internal addresses only if listed in `allowed_targets` (`403`). See [Security Model §14](security.md#14-outbound-target-policy-ssrf-protection).
 - Every `{{session:NAME}}` is a live session of this key (`422`, reason `unknown_session`, the same answer when it is absent, expired or another key's) captured from the target's origin: scheme, host and port (`403`, reason `session_host_not_allowed`). Session names are not credential names and are not matched against the key's credential patterns.
 - **Human approval**, the last check, before any value is fetched or any connection is opened: a credential that needs approval (its vault item has a `ferrowarden_approval` field, or the key's `approval` patterns match it) holds the request until a person decides. See [Approvals](#approvals).
 
@@ -291,7 +291,7 @@ In a JSON body, values are substituted into the parsed structure, so a credentia
 
 The `body` is always a string. If the target returned JSON, it is a JSON string (not parsed). If the response was not valid UTF-8 (an image, a binary file), `body` is its base64 encoding and `body_encoding` is `"base64"`. Hop-by-hop headers (`transfer-encoding`, `connection`, etc.) and `content-length` are excluded from the response headers.
 
-Every credential value used in the request is redacted (`[REDACTED]`) wherever it appears in the response body or header values, in raw, JSON-escaped, URL-encoded or base64 form. Every captured session value of the calling key is replaced with `[CAPTURED:name]` the same way, whether or not the request used it. Responses larger than `max_response_bytes` (default 10 MiB) are rejected.
+Every secret value used in the request (passwords, notes, hidden and text custom fields, card numbers) is redacted (`[REDACTED]`) wherever it appears in the response body or header values, in raw, JSON-escaped, URL-encoded or base64 form. Usernames, TOTP codes and boolean fields are not matched by value, and neither is a value shorter than 4 characters; the common credential patterns still apply to the body ([Security Model §8](security.md#8-response-scrubbing)). Every captured session value of the calling key is replaced with `[CAPTURED:name]` the same way, whether or not the request used it. Responses larger than `max_response_bytes` (default 10 MiB) are rejected.
 
 When the request had a `capture`, the response also has a `captures` list, in request order: `[{ "as": "portainer", "status": "captured", "expires_at": "2026-01-01T12:30:00Z" }]`. `status` is one of `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired`, `limit_reached`, `card_number` (the value holds a card number: never stored), `vault_locked` (the vault was locked while the request was out: not stored into the next unlock); `expires_at` is only there for `captured`. It never holds a value.
 
@@ -368,16 +368,16 @@ Forgets one captured session of the calling key. `204 No Content`, or `422` (`un
 
 ## Admin Endpoints
 
-Admin endpoints require `X-Admin-Key: <key>` where the key matches `FERROWARDEN_ADMIN_KEY`.
+Admin endpoints require `X-Admin-Key: <key>` where the key matches `FERROWARDEN_ADMIN_KEY`; `Authorization: Bearer <key>` is accepted in its place on every admin endpoint.
 
 ### `POST /v1/unlock`
 
 Unlock the vault by supplying the master password. Only valid when `unlock_mode = manual`.
 
-Returns `404 Not Found` when `unlock_mode = file` (file mode unlocks automatically at startup; this endpoint is disabled to prevent confusion).
+Returns `404 Not Found` when `unlock_mode = file` (file mode unlocks automatically at startup; this endpoint is disabled to prevent confusion). The `404` comes after the admin key was checked and the body was parsed: without a valid key the answer is `401`, and with a malformed body it is `400`.
 
 **Headers**
-- `X-Admin-Key: <key>` — required (`Authorization: Bearer <key>` is also accepted, for compatibility with earlier releases)
+- `X-Admin-Key: <key>` — required (`Authorization: Bearer <key>` is accepted in its place, as on every admin endpoint)
 - `Content-Type: application/json` — required
 
 **Request Body**
@@ -590,7 +590,7 @@ Show what a draft policy would allow for an existing key, **without saving anyth
 - `gained` / `lost`: credential names reachable under the draft but not the saved policy, and the reverse.
 - `approval_required`: the credentials the draft reaches that would need a human's approval, each with its `reasons` (`vault_field`, `key_policy`, and `every_use` for a payment card). With a `request`, `request_check.approval` lists the request's credentials that would need one. A preview never creates an approval request.
 - `request_check` (only when `request` is given): runs every check `/v1/forward` would run, in the same order and with the same status codes, reasons and messages: request validation, placeholder parsing, method policy, credential scope, the outbound target policy, then unknown / ambiguous / re-prompt / missing value or field / host binding. It never fetches a value or connects. `allowed: true` carries no reason. **The target check is by name and IP literal only**: the private-address check on a resolved DNS name happens only when a request is really forwarded. `{{session:name}}` placeholders are checked for syntax (and for sessions being switched on), but **not** against the session store: sessions are runtime state of an agent key, so the preview answers the same for a name nobody has captured. The preview takes a `request` only, so it does not check `capture` entries ([sessions.md](sessions.md#policy)).
-- With the vault locked, the answer comes from the cached credential list; with no cache it is `503`.
+- With the vault locked the answer is `503`: a lock empties the cached credential list the preview works from.
 
 **Errors**
 | Status | Condition |

@@ -69,7 +69,7 @@ One JSON object per line. Field names follow the [Elastic Common Schema](https:/
 | `ferrowarden.sessions` | Names of the [captured sessions](sessions.md) the request used (`{{session:NAME}}`), e.g. `["portainer"]`. Names only, never values. Left out when the request used none |
 | `ferrowarden.details` | Small, action-specific object; see below |
 
-Every string that comes from a request (URL, method, key and field names) is truncated (URL 2048 characters, everything else 128) and only ever written through JSON serialization, so a hostile value cannot add or alter log lines.
+Every string that comes from a request (URL, method, key and field names) is truncated (URL 2048 characters, an `error` detail 256, an approval's `path` 200, everything else 128) and only ever written through JSON serialization, so a hostile value cannot add or alter log lines.
 
 ### Request IDs
 
@@ -106,7 +106,7 @@ Every response, including `/health`, 404s and 429s, carries an `X-Request-Id` he
 | `ui_logout` | authentication / end | The operator signed out of the admin UI |
 | `ui_session_expired` | authentication / end | An admin UI session that ran out (idle or absolute limit) was detected on its next request |
 | `ui_two_factor_email_sent` | authentication / info | The UI asked Vaultwarden to email a second-factor code (failure: reason `upstream_rate_limited` or `upstream_error`). Never the code |
-| `session_capture` | authentication / creation | One event per `capture` entry of a forward, after the target answered. Details: `session` (the name), `status` (the capture status: `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired` or `limit_reached`) and, on success, `expires_at` and, when the request needed approval, `source_items` (the credential names the session inherits approval from). `event.outcome` is `failure` with reason `capture_failed` for every status but `captured`. `url.domain` is the target host. Never the value |
+| `session_capture` | authentication / creation | One event per `capture` entry of a forward, after the target answered. Details: `session` (the name), `status` (the capture status: `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired`, `limit_reached`, `card_number` or `vault_locked`: [sessions.md](sessions.md#statuses-and-limits)) and, on success, `expires_at` and, when the request needed approval, `source_items` (the credential names the session inherits approval from). `event.outcome` is `failure` with reason `capture_failed` for every status but `captured`. `url.domain` is the target host. Never the value |
 | `session_use` | authentication / access | A forward that used one or more `{{session:NAME}}`. `ferrowarden.sessions` lists the names; `details.source_items` lists the credentials they inherit approval from (names, when any); `url.domain` is the host. `event.outcome` is `failure` when a session was refused: reason `unknown_session` (absent, expired or another key's) or `session_host_not_allowed` (captured from another origin). A forward that fails for any other reason leaves no `session_use` |
 | `session_expire` | authentication / end | The sweep removed a session whose lifetime ran out. Details: `session`. `ferrowarden.key` is the key that held it. No request: no `source.ip` |
 | `session_delete` | authentication / deletion | A session was removed before it expired. Details: `session` and `cause`: `agent` (`DELETE /v1/sessions/{name}`), `key_revoke`, `key_policy_change`, `vault_lock` or `source_changed` (the item it came from is gone, replaced, unbound or hidden from the key). One event per session, so revoking a key that held three sessions records three events |
@@ -289,7 +289,7 @@ syslog_ca_file = ""         # extra CA bundle for tls://
 | `syslog_facility` | `FERROWARDEN_EVENTS__SYSLOG_FACILITY` |
 | `syslog_ca_file` | `FERROWARDEN_EVENTS__SYSLOG_CA_FILE` |
 
-Invalid settings (an unknown URL scheme, `file_keep = 0`, an unknown facility) stop Ferrowarden at startup with an error.
+Invalid settings (an unknown URL scheme, `file_keep = 0`, an unknown facility) stop Ferrowarden at startup with an error. The file settings are checked only when `events.file` is set, and the facility only when `events.syslog` is set: a bad value of a sink that is not in use is not an error.
 
 ### stdout
 
