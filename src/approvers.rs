@@ -146,13 +146,18 @@ struct StoredApprover {
     /// version kept. It carries no time, so on the first check it is turned
     /// into that many failures at that moment (and a count of
     /// [`MAX_FAILED_CODES`] or more into a lock), and the member is no longer
-    /// written.
-    #[serde(default, skip_serializing)]
+    /// written. Until then it is written back as it was: a save of the whole
+    /// list for another approver (enrolling one, say) must not drop it.
+    #[serde(default, skip_serializing_if = "is_zero")]
     failed_codes: u32,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl StoredApprover {

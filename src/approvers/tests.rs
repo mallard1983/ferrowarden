@@ -943,6 +943,38 @@ fn a_legacy_failure_count_is_migrated_to_times_and_not_written_again() {
 }
 
 #[test]
+fn a_legacy_count_survives_a_save_made_for_another_approver() {
+    const SECRET: &str = "MZXW6YTBMZXW6YTB";
+    let now = 1_700_000_000 / STEP_SECS * STEP_SECS + 15;
+    let (store, _dir, path) = file_store();
+    write_private(
+        &path,
+        format!(
+            r#"[{{"name":"alice","secret":"{SECRET}","created_at":"2026-01-01T00:00:00Z","failed_codes":10}}]"#
+        ),
+    );
+    // Enrolling another approver saves the whole list before alice is checked.
+    store
+        .enrol(
+            "bob",
+            chrono::DateTime::from_timestamp(now as i64, 0).unwrap(),
+        )
+        .unwrap();
+    // Alice is still locked: her legacy count was kept, then migrated.
+    let alice = store
+        .list_at(now)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.name == "alice")
+        .unwrap();
+    assert!(alice.locked);
+    assert_eq!(
+        store.verify("alice", &code_at(SECRET, now), now),
+        Err(VerifyError::Locked)
+    );
+}
+
+#[test]
 fn more_times_than_the_limit_in_a_file_load_as_a_lock() {
     let (store, _dir, path) = file_store();
     let times: Vec<u64> = (0..12).map(|i| 1_700_000_000 + i).collect();
