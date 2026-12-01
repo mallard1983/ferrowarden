@@ -9649,7 +9649,18 @@ async fn rotation_started(env: &TestEnv, key_name: &str, token: &str, name: &str
     env.approve_rotation(open["id"].as_str().unwrap(), "rotate")
         .await;
     let (status, started) = held.await.unwrap();
-    assert_eq!(status, 202, "the start was accepted");
+    if status != 202 {
+        // The reason, from the events (the admin API), not from the answer.
+        let reasons: Vec<String> = env
+            .events(200)
+            .await
+            .into_iter()
+            .filter(|e| e["event"]["action"] == "credential_rotate_start")
+            .map(|e| format!("{}", e["event"]["reason"]))
+            .take(3)
+            .collect();
+        panic!("the start was not accepted: HTTP {status}, latest start reasons {reasons:?}");
+    }
     started
 }
 
