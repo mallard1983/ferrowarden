@@ -69,7 +69,7 @@ Only credentials the agent key's [policy](#key-policy) allows are listed; the re
     "name": "root_token",
     "type": "login",
     "bound_to": ["https://pve.lan:8006"],
-    "unavailable": "master password re-prompt is enabled on this item; agents cannot use it until approvals are supported"
+    "unavailable": "master password re-prompt is enabled on this item; it is not available to agents, with or without approval"
   }
 ]
 ```

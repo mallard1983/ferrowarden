@@ -142,7 +142,7 @@ fn detail(name: &str, entries: &[CredentialEntry], today: chrono::NaiveDate) -> 
     }
     if entry.reprompt {
         d.unavailable = Some(
-            "master password re-prompt is enabled on this item; agents cannot use it until approvals are supported"
+            "master password re-prompt is enabled on this item; it is not available to agents, with or without approval"
                 .to_string(),
         );
         return d;
