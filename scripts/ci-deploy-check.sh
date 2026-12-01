@@ -829,9 +829,13 @@ make_store_pki() {
         > /dev/null 2>&1 || fail "signing the store's certificate failed"
     cp "$pki/ca.crt" "$WORK/kv-store/ca.crt"
     cp "$OVERRIDES/openbao.hcl" "$WORK/kv-store/openbao.hcl"
-    # The container is root without capabilities: it reads a key that others
-    # can read. A throwaway key, in a directory only this script can enter.
-    chmod 644 "$WORK/kv-store/server.key"
+    # The container is root without capabilities (no DAC override): it reads
+    # only what others may read, whatever the caller's umask made of the
+    # directory and the copies. A throwaway key; the directory is inside the
+    # check's temporary directory, which only this script's user can list.
+    chmod 755 "$WORK/kv-store"
+    chmod 644 "$WORK/kv-store/server.key" "$WORK/kv-store/server.crt" \
+        "$WORK/kv-store/ca.crt" "$WORK/kv-store/openbao.hcl"
 }
 
 # The guide's step 3, on the host: Ferrowarden's own certificate, the admin

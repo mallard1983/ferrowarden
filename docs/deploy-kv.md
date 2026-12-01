@@ -154,6 +154,14 @@ For a second person, set `UI_USER` to their name and run the second block and th
 
 Still in `examples/kv/`, on the machine that will run Ferrowarden (the same one if it is your workstation).
 
+**If you ran step 2 on another machine,** the three files it wrote are there, not here: `ca/kv-ca.crt`, `secrets/kv_role_id` and `secrets/kv_secret_id`. Make the directories private first, then copy the files over an encrypted channel (scp, or your configuration management), and delete the copies on the other machine once Ferrowarden runs:
+
+```sh
+mkdir -p ca certs && (umask 077; mkdir -p secrets)
+scp you@workstation:path/to/examples/kv/ca/kv-ca.crt ca/
+(umask 077; scp you@workstation:'path/to/examples/kv/secrets/kv_*' secrets/)
+```
+
 **Ferrowarden's own TLS certificate**, for the agent listener and the admin UI. A self-signed one is the quick start (the SAN must name the host agents use); [tls.md](tls.md) has the other ways, a reverse proxy included:
 
 ```sh
@@ -242,9 +250,11 @@ bao write auth/approle/role/ferrowarden \
 Then set the folder in `.env` and recreate the container (Compose does that when the environment changed). Ferrowarden signs in again and gets a token with the new policy:
 
 ```sh
-sed -i 's|^KV_MANAGED_PREFIX=.*|KV_MANAGED_PREFIX=agents/managed/|' .env
+sed 's|^KV_MANAGED_PREFIX=.*|KV_MANAGED_PREFIX=agents/managed/|' .env > .env.new && mv .env.new .env
 docker compose up -d
 ```
+
+(Or edit the line in `.env` by hand. `sed -i` is not used because macOS's `sed` reads it differently.)
 
 The status now has `managed_collection` with `"configured": true` and `"usable": true`, and `"name": "agents/managed/"`.
 
@@ -284,12 +294,12 @@ bao list auth/approle/role/ferrowarden/secret-id          # the accessors of the
 (umask 077; bao write -f -field=secret_id auth/approle/role/ferrowarden/secret-id > secrets/kv_secret_id.new)
 sudo chown 999:999 secrets/kv_secret_id.new
 sudo mv secrets/kv_secret_id.new secrets/kv_secret_id
-docker compose restart ferrowarden
+docker compose up -d --force-recreate ferrowarden
 docker compose logs --tail 20 ferrowarden                 # "Vault unlocked via file mode"
 bao write auth/approle/role/ferrowarden/secret-id-accessor/destroy secret_id_accessor=<the old accessor>
 ```
 
-Ferrowarden reads the file again at every login, so even without the restart the new one is used the next time it signs in (at most a day later); the restart makes that now and shows it works **before** you destroy the old one. If the new secret ID does not work the log says `the KV store rejected the AppRole login`, and the old one still does until you destroy it. (On Docker Desktop, skip `sudo` and `chown`.)
+**Recreate the container; a restart is not enough.** Compose mounts each secret file into the container on its own, and `mv` gives the host a new file: a running (or merely restarted) container keeps seeing the old one, and would sign in with the old secret ID until it is recreated. `--force-recreate` mounts the new file, and the sign-in in the log shows it works **before** you destroy the old one: destroy the old accessor only after that line. If the new secret ID does not work the log says `the KV store rejected the AppRole login`; the old one still works until you destroy it, so put the old file back and recreate again. (On Docker Desktop, skip `sudo` and `chown`.)
 
 ### The role ID
 

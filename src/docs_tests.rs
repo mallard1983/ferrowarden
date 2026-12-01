@@ -70,14 +70,38 @@ fn the_read_policy_grants_no_write() {
     // The file is what an operator applies as the read-only policy: a write
     // capability in it would be a mistake even if the documentation changed
     // with it.
-    let granted: Vec<&str> = READ
-        .lines()
-        .filter(|l| l.trim_start().starts_with("capabilities"))
-        .collect();
+    //
+    // Each `capabilities` line with the path of its stanza. `update` is a
+    // write on the store's own paths, and the read policy needs it only on
+    // Ferrowarden's own `sys/` and `auth/` calls (capabilities-self,
+    // renew-self): anywhere else it is refused too.
+    let mut path = "";
+    let mut granted: Vec<(&str, &str)> = Vec::new();
+    for line in READ.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("path \"") {
+            path = rest.split('"').next().unwrap_or("");
+        } else if t.starts_with("capabilities") {
+            granted.push((path, line));
+        }
+    }
     assert!(!granted.is_empty());
-    for line in granted {
-        for word in ["create", "patch", "delete", "sudo", "root"] {
-            assert!(!line.contains(&format!("\"{word}\"")), "{word} in {line}");
+    assert!(
+        granted.iter().all(|(p, _)| !p.is_empty()),
+        "a grant outside a path"
+    );
+    for (path, line) in granted {
+        let own_call = path.starts_with("sys/") || path.starts_with("auth/");
+        let refused: &[&str] = if own_call {
+            &["create", "patch", "delete", "sudo", "root"]
+        } else {
+            &["create", "update", "patch", "delete", "sudo", "root"]
+        };
+        for word in refused {
+            assert!(
+                !line.contains(&format!("\"{word}\"")),
+                "{word} on {path}: {line}"
+            );
         }
     }
 }
