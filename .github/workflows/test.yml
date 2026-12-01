@@ -53,6 +53,16 @@ jobs:
       - name: Run unit tests
         run: cargo test --bins
 
+      # The licence policy (deny.toml): every crate is under a permissive
+      # licence, none is copyleft. cargo-deny is a tool of this job only, never
+      # a dependency of Ferrowarden, installed at a pinned version with its
+      # own lock file. A step of this job, not a job of its own: this job is a
+      # required check already.
+      - name: Check the licences of the dependencies
+        run: |
+          cargo install --locked cargo-deny --version 0.20.2
+          cargo deny --locked check licenses
+
       # docs/openapi.yaml is hand-written. Lint it with the recommended
       # Redocly ruleset (redocly.yaml). The CLI is pinned to an exact version;
       # npx and Node come with the ubuntu runner image.

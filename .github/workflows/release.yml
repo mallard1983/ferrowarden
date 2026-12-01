@@ -112,6 +112,14 @@ jobs:
       - name: Audit Cargo.lock
         run: cargo audit --file Cargo.lock
 
+      # The licence policy in deny.toml: nothing but permissive licences is
+      # built into a release. Like cargo-audit, a tool of this job only.
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version 0.20.2
+
+      - name: Check the licences of the dependencies
+        run: cargo deny --locked check licenses
+
   # ── Build and package, one job per target ────────────────────────────────────
   build:
     name: Build ${{ matrix.target }}
