@@ -293,13 +293,15 @@ The secret ID is the one long-lived credential Ferrowarden holds. Replace it fro
 bao list auth/approle/role/ferrowarden/secret-id          # the accessors of the existing ones
 (umask 077; bao write -f -field=secret_id auth/approle/role/ferrowarden/secret-id > secrets/kv_secret_id.new)
 sudo chown 999:999 secrets/kv_secret_id.new
+sudo cp -p secrets/kv_secret_id secrets/kv_secret_id.old   # the way back, until the new one works
 sudo mv secrets/kv_secret_id.new secrets/kv_secret_id
 docker compose up -d --force-recreate ferrowarden
 docker compose logs --tail 20 ferrowarden                 # "Vault unlocked via file mode"
 bao write auth/approle/role/ferrowarden/secret-id-accessor/destroy secret_id_accessor=<the old accessor>
+sudo rm secrets/kv_secret_id.old
 ```
 
-**Recreate the container; a restart is not enough.** Compose mounts each secret file into the container on its own, and `mv` gives the host a new file: a running container keeps seeing the old one and would sign in with the old secret ID. Whether a plain restart picks up the new file depends on Docker and the platform, and this guide does not rely on it. `--force-recreate` mounts the new file, and the sign-in in the log shows it works **before** you destroy the old one: destroy the old accessor only after that line. If the new secret ID does not work the log says `the KV store rejected the AppRole login`; the old one still works until you destroy it, so put the old file back and recreate again. (On Docker Desktop, skip `sudo` and `chown`.)
+**Recreate the container; a restart is not enough.** Compose mounts each secret file into the container on its own, and `mv` gives the host a new file: a running container keeps seeing the old one and would sign in with the old secret ID. Whether a plain restart picks up the new file depends on Docker and the platform, and this guide does not rely on it. `--force-recreate` mounts the new file, and the sign-in in the log shows it works **before** you destroy the old one: destroy the old accessor only after that line. If the new secret ID does not work the log says `the KV store rejected the AppRole login`; the old one still works until you destroy it, so put `secrets/kv_secret_id.old` back in place (`sudo mv secrets/kv_secret_id.old secrets/kv_secret_id`) and recreate again. Delete the `.old` copy only once the new secret ID has signed in. (On Docker Desktop, skip `sudo` and `chown`.)
 
 ### The role ID
 

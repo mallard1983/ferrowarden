@@ -214,7 +214,7 @@ A sync leaves out, and counts by reason in the `vault_sync` event (`excluded`, `
 | Reason | Why |
 |---|---|
 | `deleted` | its current version is deleted (its deletion time has passed) or destroyed |
-| `no_binding` | has no `ferrowarden_uris`, or none that is a URI |
+| `no_binding` | has no `ferrowarden_uris`, or an empty one (no entry after splitting at white space). Entries that are not URIs do not make it `no_binding`: such a secret is offered and matches no target |
 | `malformed_metadata` | its metadata is not the documented shape, or its `custom_metadata` is beyond KV's own limits (64 keys, 128-byte keys, 512-byte values) |
 | `malformed_data` | its data is not a map of keys (too many keys, a repeated key) |
 | `unreadable` | the token may list it but not read its metadata or data (a policy narrower than the prefix) |

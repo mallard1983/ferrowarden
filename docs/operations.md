@@ -431,9 +431,10 @@ Useful LogQL queries:
 # All failed security events
 {service="ferrowarden"} | json | event_dataset="ferrowarden.security" | event_outcome="failure"
 
-# Requests using a specific credential (ferrowarden.credentials is a list, so a
-# line filter is the simple way to match a name)
-{service="ferrowarden"} |= "proxmox_api_token" | json | event_action="forward"
+# Requests using a specific credential. ferrowarden.credentials is a list:
+# extract it as JSON and match a whole element (with its quotes), so that
+# proxmox_api_token does not also match proxmox_api_token_backup.
+{service="ferrowarden"} | json event_action="event.action", creds="ferrowarden.credentials" | event_action="forward" | creds=~`.*"proxmox_api_token".*`
 ```
 
 ### Creating and rotating credentials for agents

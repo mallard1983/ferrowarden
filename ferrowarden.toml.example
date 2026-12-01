@@ -47,8 +47,8 @@ unlock_mode = "file"
 # Bind mount:      /etc/ferrowarden/unlock.key  (chmod 400, owned by the process user)
 #
 # The file must contain only the master password. Trailing line breaks (any
-# number of 
- and  at the end) are stripped; all other content, including
+# number of LF and CR characters at the end) are stripped; all other content,
+# including
 # other whitespace, is treated as part of the password.
 unlock_file = "/run/secrets/bw_master_password"
 

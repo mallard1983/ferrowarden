@@ -66,7 +66,7 @@ Ferrowarden narrows how credentials are exposed; it does not remove every risk. 
                                           └─────────────────┘
 ```
 
-The agent connects only to Ferrowarden. You manage credentials in Vaultwarden's web vault (published on `:8443`, or behind your reverse proxy), which works with Bitwarden-compatible clients. Ferrowarden holds the vault as ciphertext and decrypts only the one field a request needs, so no decrypted value crosses the network between Vaultwarden and Ferrowarden (a value leaves Ferrowarden only inside the request to a host it is bound to) and there is no Bitwarden CLI or Node.js in the deployment.
+The agent connects only to Ferrowarden. You manage credentials in Vaultwarden's web vault (published on `:8443`, or behind your reverse proxy), which works with Bitwarden-compatible clients. Ferrowarden holds the vault as ciphertext and decrypts only the one field a request needs, so no decrypted value crosses the network between Vaultwarden and Ferrowarden (a value leaves Ferrowarden only inside the request to a host it is bound to; that host's response is scrubbed of it before the agent sees it, except usernames, TOTP codes, boolean fields and values shorter than 4 characters, which a host that echoes them can show to the agent: [Security Model](docs/security.md)) and there is no Bitwarden CLI or Node.js in the deployment.
 
 ---
 
