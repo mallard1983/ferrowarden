@@ -1,6 +1,6 @@
 # Deploying Ferrowarden in front of OpenBao or HashiCorp Vault
 
-This guide is for someone who already runs [OpenBao](https://openbao.org) (or HashiCorp Vault) and wants Ferrowarden in front of it, so that AI agents use credentials stored there without ever holding them. It ends with Ferrowarden running from [`examples/kv/`](../examples/kv/), signed in to your store with AppRole, with the admin UI signing in through the store too.
+This guide is for an operator who already runs [OpenBao](https://openbao.org) (or HashiCorp Vault) and wants Ferrowarden in front of it, so that AI agents use credentials stored there without holding them. It ends with Ferrowarden running from [`examples/kv/`](../examples/kv/), signed in to your store with AppRole, with the admin UI signing in through the store too.
 
 It shows commands; it does not repeat the reference. For what each setting means, how a secret becomes a credential, the startup checks and the limits, read [kv-backend.md](kv-backend.md). The commands below use OpenBao's `bao`; [HashiCorp Vault](#hashicorp-vault) has the same commands under the name `vault`.
 
@@ -287,7 +287,7 @@ What differs is on your side of step 2:
   vault status
   ```
 - With a namespace (Vault Enterprise, HCP Vault, OpenBao namespaces), `export VAULT_NAMESPACE=...` for the commands and set `KV_NAMESPACE` in `.env`. The userpass mount, the AppRole role and the policies are then in that namespace.
-- HashiCorp Vault is under the BUSL licence since 2023. Ferrowarden only talks to it over HTTP, with no linked code and no SDK, so that licence does not touch Ferrowarden's ([kv-backend.md](kv-backend.md#openbao-and-hashicorp-vault)). Using Vault is subject to its own terms, which are for you to read.
+- HashiCorp Vault has been under the Business Source License (BUSL-1.1) since 2023. Ferrowarden only talks to it over HTTP, with no linked code and no SDK, so that licence does not touch Ferrowarden's ([kv-backend.md](kv-backend.md#openbao-and-hashicorp-vault)). Using Vault is subject to its own terms, which are for you to read.
 
 ## Operations
 
@@ -319,7 +319,7 @@ The role ID is not secret on its own, and it only changes if you delete and recr
 
 ### Upgrading
 
-As for the native stack: pull the new files, rebuild, restart:
+As for the Vaultwarden stack: pull the new files, rebuild, restart:
 
 ```sh
 git pull

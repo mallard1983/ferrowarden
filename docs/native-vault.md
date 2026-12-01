@@ -1,6 +1,6 @@
 # The native vault backend
 
-Ferrowarden reads the vault itself: it speaks the Bitwarden client protocol to Vaultwarden and does the cryptography in Rust. This is the default vault backend (`vault.backend = "native"`); the other is the [KV backend](kv-backend.md). The Bitwarden CLI's `bw serve`, which 0.1.0 used and 0.2.0 deprecated, was removed in 0.3.0: see [Upgrading from bw-serve](#upgrading-from-bw-serve).
+This page is for operators and for anyone reviewing how Ferrowarden reads a Vaultwarden vault: the protocol, the cryptography, the item formats it accepts, the one place it writes, and how all of that is verified. Ferrowarden speaks the Bitwarden client protocol to Vaultwarden and does the cryptography in Rust. This is the default vault backend (`vault.backend = "native"`); the other is the [KV backend](kv-backend.md). The Bitwarden CLI's `bw serve`, which 0.1.0 used and 0.2.0 deprecated, was removed in 0.3.0: see [Upgrading from bw-serve](#upgrading-from-bw-serve).
 
 - No extra containers: no Bitwarden CLI and no Node.js.
 - Secrets are decrypted in Ferrowarden, one value at a time, on request. Nothing decrypted crosses the network between Ferrowarden and Vaultwarden; a value leaves Ferrowarden only inside the request to a host the credential is bound to.
@@ -26,7 +26,7 @@ FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret
 
 (`FERROWARDEN_VAULT_CLIENT_ID` and `FERROWARDEN_VAULT_CLIENT_SECRET` also work; a direct variable wins over its `_FILE`.) The secret files keep the names `bw_client_id` and `bw_client_secret` from earlier releases, so an existing `secrets/` directory works unchanged. The values never come from `ferrowarden.toml`. If either is missing, startup fails with a message that names both variables and `vault.url`.
 
-- `unlock_mode` and `unlock_file` work exactly as before: **file mode** logs in, syncs and unlocks at startup and again when the vault locks; **manual mode** waits for `POST /v1/unlock` to supply the master password (the admin UI does not unlock the vault: signing in there starts a UI session and nothing more).
+- `unlock_mode` and `unlock_file` choose how the vault is unlocked: **file mode** logs in, syncs and unlocks at startup and again when the vault locks; **manual mode** waits for `POST /v1/unlock` to supply the master password (the admin UI does not unlock the vault: signing in there starts a UI session and nothing more). [Operations](operations.md#unlock-modes) compares them.
 - `vault.backend` accepts `native` (the default) and `kv`. `vault.backend = "bw-serve"` (or `FERROWARDEN_VAULT__BACKEND=bw-serve`) is a **startup error**, never a silent fallback. A leftover `bw_serve_url` (or `FERROWARDEN_BW_SERVE_URL`) is ignored, with a warning at startup.
 - `vault.url` and `vault.ca_file` are *the* setting for how Ferrowarden reaches Vaultwarden. They replace `ui.vaultwarden_url` and `ui.vaultwarden_ca_file`, which still work as deprecated aliases (a warning is logged; if both are set and differ, `vault.*` wins, including a `vault.url` set explicitly to the default `https://vaultwarden`). `vault.url` must be `https://` (plain `http://` only for loopback hosts, for tests). Certificate verification is never switched off.
 - `vault.allow_hidden_passwords` (`FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS`, default `false`): see [Hidden passwords](#hidden-passwords-collections-that-hide-them).
@@ -43,7 +43,7 @@ If you were still on `bw-serve` in 0.2.0 (you used `docker-compose.bw-serve.yml`
 
 1. **Move to native on 0.2.0 first.** Follow the 0.2.0 upgrade steps ([release-notes/v0.2.0.md](release-notes/v0.2.0.md#upgrading)): stop using the override file, `chown 999:999` the API key files (`secrets/bw_client_id`, `secrets/bw_client_secret`), and set `vault.url` if Vaultwarden is not at `https://vaultwarden` (that is, you run outside the bundled Compose file). Check that the vault loads and your agents work.
 2. **Then upgrade to 0.3.0.** Remove `vault.backend = "bw-serve"` from `ferrowarden.toml` and `FERROWARDEN_VAULT__BACKEND` from the environment (or set it to `native`), and delete `bw_serve_url` / `FERROWARDEN_BW_SERVE_URL`.
-3. **Remove the `bw-data` volume** once nothing uses it: `docker volume rm <project>_bw-data` (list the volumes with `docker volume ls`). It held only the Bitwarden CLI's local login state, which nothing reads any more. Take the same care as with any volume: do not remove `vaultwarden-data`, which is your vault. Neither back end stores anything else between runs, so there is nothing to migrate.
+3. **Remove the `bw-data` volume** once nothing uses it: `docker volume rm <project>_bw-data` (list the volumes with `docker volume ls`). It held only the Bitwarden CLI's local login state, which nothing reads any more. Take the same care as with any volume: do not remove `vaultwarden-data`, which is your vault. Neither backend stores anything else between runs, so there is nothing to migrate.
 
 Starting 0.3.0 with `vault.backend = "bw-serve"` set fails with an error that points here; it does not fall back to native.
 
@@ -59,7 +59,7 @@ Starting 0.3.0 with `vault.backend = "bw-serve"` set fails with an error that po
 
 ## Reserved custom fields
 
-Eight custom field names are Ferrowarden's own. None is offered as a field (a placeholder cannot name them, and they are not in the credential listing). `ferrowarden_uris` and `ferrowarden_created_by` are matched by their exact lower-case name (a field spelled `Ferrowarden_URIs` is an ordinary field and binds nothing: no override); the other six are matched trimmed and in any letter case. The code is the list: `is_reserved_key` in `src/vault/kv/map.rs` and the field loop in `src/vault/native/cipher.rs`.
+Eight custom field names are Ferrowarden's own. None is offered as a field: a placeholder cannot name them, and they are not in the credential listing. `ferrowarden_uris` and `ferrowarden_created_by` are matched by their exact lower-case name (a field spelled `Ferrowarden_URIs` is an ordinary field and binds nothing: no override); the other six are matched trimmed and in any letter case. The code is the list: `is_reserved_key` in `src/vault/kv/map.rs` and the field loop in `src/vault/native/cipher.rs`.
 
 | Field | Value | Effect |
 |---|---|---|
@@ -260,4 +260,4 @@ Ferrowarden is licensed under FSL-1.1-ALv2. The native backend is **implemented 
 | `rsa` 0.10 | RSA-OAEP (0.10 or later: earlier releases carry RUSTSEC-2023-0071, the Marvin timing side channel, according to the RustSec database; `cargo audit` checks the locked version) |
 | `libc` 0.2 (Linux) | `PR_SET_DUMPABLE`, `RLIMIT_CORE` |
 
-All are pure Rust (except the two `libc` calls) and build for the static musl image. See [security.md](security.md) for the security trade-offs of this back end.
+All are pure Rust (except the two `libc` calls) and build for the static musl image. See [security.md](security.md) for the security trade-offs of this backend.

@@ -51,32 +51,25 @@ A leftover `bw_serve_url` is ignored, with a warning at startup. With the native
 
 ## Seeding test credentials
 
-For development and testing, a standard set of credentials can be seeded into Vaultwarden automatically. The seeder is idempotent: it checks for existing credentials by name before creating them, so it is safe to run on every spin-up without creating duplicates.
+The throwaway test stack ([CONTRIBUTING.md](../CONTRIBUTING.md#development-setup)) seeds a standard set of fake credentials into its Vaultwarden. This is part of the test stack, not of the production `docker-compose.yml`. The seeder is idempotent: it skips a credential whose name already exists, so it is safe to run again.
 
 ### Credential definitions
 
-Test credentials are defined in [`tests/seed/credentials.json`](../tests/seed/credentials.json). Each entry has a `name` (the placeholder name used in `{{vault:name}}`), a `value` (an obviously fake test value), and an optional `note`.
+The test credentials are defined in [`tests/seed/credentials.json`](../tests/seed/credentials.json). Each entry has a `name` (the placeholder name used in `{{vault:name}}`), a `value` (an obviously fake test value), a `note` and the `uris` the credential may be sent to. The file holds richer items too (custom fields, TOTP, cards, organisation items); the existing entries show the shapes.
 
 Edit this file to add, rename or remove credentials for your test environment.
 
 ### Running the seeder
 
-The seeder is a Docker Compose service under the `seed` profile. It runs once and exits.
+`./scripts/dev-setup.sh` (or `.\scripts\dev-setup.ps1`) runs the seeder when it builds the stack. To run it by itself, for example after editing `credentials.json`, use the `vault-seeder` service of `docker-compose.test.yml`. The card values come from files that the setup run wrote; without them the seeder records the `test_card` item as failed.
 
 ```sh
-# Seed credentials into a running Vaultwarden instance
-docker compose --profile seed up vault-seeder
-
-# Full dev spin-up: seed first, then bring up the stack
-docker compose --profile seed up --wait vault-seeder && docker compose up -d
+TEST_CARD_NUMBER="$(cat secrets-test/test_card_number)" \
+TEST_CARD_CODE="$(cat secrets-test/test_card_code)" \
+  docker compose -f docker-compose.test.yml run --rm vault-seeder
 ```
 
-The seeder does this:
-1. Wait for Vaultwarden to become ready (up to 60 seconds)
-2. Log in using the same API key as Ferrowarden
-3. Unlock the vault with the master password
-4. For each credential in `credentials.json`: skip if name already exists, create if not
-5. Lock the vault and exit
+The seeder waits for Vaultwarden to become ready (60 seconds by default), creates each credential of `credentials.json` that does not exist yet, and then seeds the item whose collection hides passwords from the test account ([native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them)).
 
 ### Adding test credentials
 
@@ -86,30 +79,16 @@ Add entries to `tests/seed/credentials.json`:
 {
   "name": "my_new_service_token",
   "value": "test-my-service-00000000",
-  "note": "Token for my-new-service integration tests"
+  "note": "Token for my-new-service integration tests",
+  "uris": ["http://mock-api:7777"]
 }
 ```
 
-Re-run the seeder. Existing credentials are unchanged; only the new entry is created.
+Run the seeder again. Existing credentials are unchanged; only the new entry is created.
 
 ### Resetting to a clean state
 
-To wipe all credentials and re-seed from scratch:
-
-```sh
-# Stop the stack and delete vault data
-docker compose down
-docker volume rm ferrowarden_vaultwarden-data
-
-# Bring up Vaultwarden, re-register your account (see setup.md, Step 2)
-docker compose up -d vaultwarden
-
-# Re-seed
-docker compose --profile seed up vault-seeder
-
-# Start the full stack
-docker compose up -d
-```
+To start over, follow the reset steps in [CONTRIBUTING.md](../CONTRIBUTING.md#development-setup): remove the test stack's volumes and seed secrets, then run the setup script again.
 
 ---
 
