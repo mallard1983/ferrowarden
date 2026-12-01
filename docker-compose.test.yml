@@ -705,10 +705,15 @@ services:
     environment:
       MOCK_API_PORT: "7777"
     networks:
+      # The alias is on both networks, like the service name: a name resolves
+      # to the address on each network the asker is on, so the two names must
+      # resolve alike for Ferrowarden, which is on both.
       vault-internal:
         aliases:
           - notify-alt
-      test-net: {}
+      test-net:
+        aliases:
+          - notify-alt
     ports:
       - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:7778:7777"
 
