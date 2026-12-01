@@ -190,12 +190,25 @@ const OWN_LISTENER_BLOCKED: &str =
 /// no interface has). A bound UDP socket sends nothing. Docker's published
 /// ports on another host's address cannot be told from any other address: see
 /// docs/security.md, section 16.
+#[cfg(test)]
 fn is_local_address(ip: IpAddr) -> bool {
+    is_local_with(ip, bind_probe)
+}
+
+/// [`is_local_address`] with the bind probe given, so a test can make it fail.
+fn is_local_with(ip: IpAddr, probe: LocalProbe) -> bool {
     let ip = ip.to_canonical();
     if ip.is_loopback() || ip.is_unspecified() {
         return true;
     }
-    probe_says_local(std::net::UdpSocket::bind((ip, 0)).map(drop))
+    probe_says_local(probe(ip))
+}
+
+/// Try to bind a UDP socket to `ip` (any port), and let it go.
+type LocalProbe = fn(IpAddr) -> std::io::Result<()>;
+
+fn bind_probe(ip: IpAddr) -> std::io::Result<()> {
+    std::net::UdpSocket::bind((ip, 0)).map(drop)
 }
 
 /// Read the bind probe. Only "address not available" shows that an address
@@ -234,6 +247,9 @@ pub struct TargetPolicy {
     /// `metrics.bind`): an address of this machine on one of them is never a
     /// valid target.
     own_ports: Vec<u16>,
+    /// How an address is found to be this machine's ([`bind_probe`]; a test
+    /// replaces it to make the probe fail).
+    local_probe: LocalProbe,
     /// Host (lower-cased) and port of every notifier URL — never a valid
     /// target either.
     notifiers: Vec<(String, u16)>,
@@ -288,6 +304,7 @@ impl TargetPolicy {
             allowed_cidrs,
             allowed_hosts,
             own_ports,
+            local_probe: bind_probe,
             vault_host: vault.as_ref().and_then(|u| u.host_str()).map(host_key),
             vault_port: vault.as_ref().and_then(|u| u.port_or_known_default()),
             notifiers: cfg
@@ -391,7 +408,7 @@ impl TargetPolicy {
         // or any other local address: the admin UI and metrics listeners are
         // kept off the agents' network, and a forward must not bring an agent
         // to them. Like the vault, no setting opens this.
-        if self.own_ports.contains(&port) && is_local_address(ip) {
+        if self.own_ports.contains(&port) && is_local_with(ip, self.local_probe) {
             return Err(OWN_LISTENER_BLOCKED.to_string());
         }
         match classify(ip) {

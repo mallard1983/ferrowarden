@@ -680,3 +680,24 @@ fn a_failed_locality_probe_counts_as_local_unless_the_address_is_not_ours() {
         assert!(probe_says_local(Err(Error::from(kind))), "{kind:?}");
     }
 }
+
+#[tokio::test]
+async fn an_own_port_is_refused_when_the_locality_probe_fails() {
+    // A public address, which the policy would otherwise allow,
+    // and a probe that fails with something other than "address not
+    // available" (no free port, say): it proves nothing, so the own port is
+    // refused. Another port on the same address is not affected.
+    let mut p = TargetPolicy::from_config(&own_listeners_cfg("", false));
+    p.local_probe = |_| Err(std::io::Error::from(std::io::ErrorKind::AddrInUse));
+    let err = p
+        .check_url(&Url::parse("http://8.8.8.8:3001/").unwrap())
+        .await
+        .unwrap_err();
+    assert!(blocked_with(Err(err)).contains("own listeners"));
+    // The same probe saying "not this machine's" lets the public address by.
+    p.local_probe = |_| Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable));
+    assert!(p
+        .check_url(&Url::parse("http://8.8.8.8:3001/").unwrap())
+        .await
+        .is_ok());
+}
