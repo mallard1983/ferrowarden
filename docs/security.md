@@ -280,10 +280,10 @@ The Ferrowarden image is a static binary on `scratch`, run as UID 999 with a rea
 
 `vault.backend = "native"` ([native-vault.md](native-vault.md)) is Ferrowarden's own implementation of the Bitwarden client protocol, and the default one (the other is the KV backend, [kv-backend.md](kv-backend.md)). It replaced `bw serve`, which 0.2.0 deprecated and 0.3.0 removed. What it gives:
 
-- **Decrypted vault:** never. Only metadata is decrypted at sync; **a secret is decrypted for one request** (decrypt-on-demand: only the requested field).
-- **A secret on the wire:** never. It does not leave the process until it is substituted into the outbound request.
-- **Whole-item fetch:** none.
-- **Extra attack surface:** one Rust module (about 3,400 lines of production code, counted with `wc -l` over the `.rs` files of `src/vault/native/` other than the test files; the tests are about 2,000 lines more) and RustCrypto crates. No Bitwarden CLI, no Node.js, no npm dependency tree.
+- **Decrypted vault:** never. Sync decrypts names, URIs and the reserved metadata fields, and nothing else. No item is ever decrypted as a whole: a secret value is decrypted only when a forward uses it, or, for a rotation's pending value, when a commit or abort checks that it is readable.
+- **A secret on the wire:** a stored secret's plaintext leaves the process only inside the outbound request that uses it. Toward Vaultwarden everything is ciphertext, a generated or rotated password included.
+- **Whole items:** sync fetches every item, and a rotation's start, commit and abort fetch one and write it back, all as ciphertext. No whole item is decrypted.
+- **Extra attack surface:** one Rust module (about 3,400 lines of production code, counted with `wc -l` over the `.rs` files of `src/vault/native/` other than the test files; the test files are about 6,700 lines more) and RustCrypto crates. No Bitwarden CLI, no Node.js, no npm dependency tree.
 - **Containers:** Vaultwarden and Ferrowarden (and the one-shot `internal-certs`, which only makes certificates).
 
 The cost is that the tests no longer have an independent reference implementation, the Bitwarden CLI, to compare Ferrowarden with. [native-vault.md](native-vault.md#how-formats-are-verified) lists what replaces it: known-answer vectors, a capture from a real web vault, fail-closed exclusion counts and two Vaultwarden versions in CI.
