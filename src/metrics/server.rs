@@ -59,11 +59,7 @@ impl MetricsServer {
         Arc::new(Self {
             app,
             metrics,
-            token_digest: cfg
-                .token
-                .0
-                .as_ref()
-                .map(|t| Sha256::digest(t.as_bytes()).into()),
+            token_digest: cfg.token.digest(),
             ui,
             reports: RateLimitReports::default(),
             scrape: tokio::sync::Mutex::new(()),

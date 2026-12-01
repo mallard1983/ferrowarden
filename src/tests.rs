@@ -84,7 +84,7 @@ fn metrics_router() -> axum::Router {
         .try_deserialize()
         .unwrap();
     cfg.admin_key = "a".repeat(32).into();
-    cfg.metrics.token = config::MetricsToken(Some(METRICS_TEST_TOKEN.to_string().into()));
+    cfg.metrics.token = config::MetricsToken::from_token(METRICS_TEST_TOKEN);
     let events = Arc::new(EventLog::buffer_only(100));
     let state = Arc::new(AppState::new(cfg.clone(), events));
     let metrics = metrics::Metrics::new("0.0.0", "native", false);
