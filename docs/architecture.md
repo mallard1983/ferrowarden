@@ -1,12 +1,14 @@
 # Architecture
 
+This page describes how Ferrowarden is built: its components, the path of a forwarded request, and the life of a credential value. It is for operators and reviewers who want to know what handles a credential, and where.
+
 ## Overview
 
-Ferrowarden is a source-available credential proxy — a small HTTP service that sits between an AI agent and the services it needs to call. It runs as a sidecar to [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (it is not a fork or replacement, and is not affiliated with Vaultwarden or Bitwarden). By design, the agent is never handed credential values. Instead, it sends requests with named placeholders; Ferrowarden looks up the real values, makes the call on the agent's behalf, and returns the response with known credential values and common credential patterns scrubbed out.
+Ferrowarden is a source-available credential proxy: a small HTTP service that sits between an AI agent and the services it needs to call. It runs as a sidecar to your vault ([Vaultwarden](https://github.com/dani-garcia/vaultwarden), [OpenBao](https://openbao.org) or HashiCorp Vault): it is not a fork or replacement, and is not affiliated with Vaultwarden, Bitwarden, OpenBao or HashiCorp. By design, the agent is never handed credential values. Instead, it sends requests with named placeholders; Ferrowarden looks up the real values, makes the call on the agent's behalf, and returns the response with known credential values and common credential patterns scrubbed out.
 
 ---
 
-## Why This Exists
+## Why this exists
 
 AI agents that manage infrastructure need credentials to do their job. The obvious approaches all have the same failure mode: the credential value ends up somewhere the LLM can see it.
 
@@ -14,7 +16,7 @@ AI agents that manage infrastructure need credentials to do their job. The obvio
 - **Pass credentials in tool call arguments**: They appear in the conversation history.
 - **Have the agent retrieve credentials itself**: Any retrieval response containing a value can be echoed back.
 
-Ferrowarden reduces this exposure by design: the agent works with the name of a credential and the result of an API call that used it, and is not handed the value. [Security Model](security.md) describes the controls and their limits.
+Ferrowarden reduces this exposure by design: the agent works with the name of a credential and the result of an API call that used it, and is not handed the value. [Security model](security.md) describes the controls and their limits.
 
 ---
 
@@ -84,7 +86,7 @@ The agent needs only the API listener. The admin UI and the metrics listener are
 
 ### Vaultwarden
 
-Vaultwarden is a self-hosted, open-source Bitwarden-compatible server written in Rust. It handles:
+Vaultwarden is a self-hosted, open-source Bitwarden-compatible server written in Rust. With the native backend it handles:
 
 - Encrypted storage of credentials at rest (AES-256)
 - The human-facing web UI for managing credential names and values
@@ -93,7 +95,7 @@ Vaultwarden is a self-hosted, open-source Bitwarden-compatible server written in
 Ferrowarden reads credentials from Vaultwarden itself, with the **native vault backend**: it speaks the Bitwarden client protocol to Vaultwarden and decrypts in process (see [Vault backend](#vault-backend) below). The optional [admin web UI](admin-ui.md) also sends an operator's sign-in to Vaultwarden to be verified.
 
 **Why Vaultwarden instead of a database?**
-Using an existing, widely deployed password manager means we do not have to implement encrypted credential storage ourselves. Vaultwarden is an independent, community-maintained implementation of the Bitwarden server API, and it handles the hard parts: key derivation, encryption, authenticated sync. Building equivalent storage from scratch would introduce far more risk.
+Using an existing, widely deployed password manager means Ferrowarden does not have to implement encrypted credential storage. Vaultwarden is an independent, community-maintained implementation of the Bitwarden server API. Building equivalent storage from scratch would add risk.
 
 ### Vault backend
 
@@ -113,7 +115,7 @@ Ferrowarden logs in to Vaultwarden with the account's API key, syncs, and derive
 
 Trade-off: in file unlock mode one process holds both the API key and the master password. [security.md](security.md#native-backend-one-process-holds-both-secrets) covers it, and manual unlock mode as the hardened option.
 
-A one-shot `internal-certs` service (`ferrowarden internal-certs`, the same binary and image as the proxy: no Node.js, no shell, no openssl) issues Vaultwarden's certificate from a private CA kept in the `internal-pki` volume, so the connection between Ferrowarden and Vaultwarden is HTTPS and verified against that CA ([Security Model §6a](security.md#6a-internal-tls-between-ferrowarden-and-vaultwarden)).
+A one-shot `internal-certs` service (`ferrowarden internal-certs`, the same binary and image as the proxy: no Node.js, no shell, no openssl) issues Vaultwarden's certificate from a private CA kept in the `internal-pki` volume, so the connection between Ferrowarden and Vaultwarden is HTTPS and verified against that CA ([Security model §6a](security.md#6a-internal-tls-between-ferrowarden-and-vaultwarden)).
 
 ### Ferrowarden
 
@@ -123,19 +125,19 @@ Ferrowarden is the proxy. It manages:
 - **Admin authentication**: Separate admin key for management operations
 - **Vault lock state**: Tracks whether the vault backend is unlocked; rejects requests when locked
 - **Credential cache**: Item names, ids, URIs, field names and which values exist (never values), loaded at unlock and refreshed every `refresh_interval_secs` after a sync. The refresher also notices when the vault has locked (Ferrowarden saw the account's keys change) and, in file mode, unlocks it again
-- **Target policy**: Checks every address the target resolves to (inside the DNS resolver, so there is no rebinding gap); refuses the vault endpoint (Vaultwarden) and, unless allowed, private/internal addresses
+- **Target policy**: Checks every address the target resolves to (inside the DNS resolver, so there is no rebinding gap); refuses the vault endpoint (Vaultwarden, or the KV store) and, unless allowed, private/internal addresses
 - **Substitution**: Finds `{{vault:name}}` placeholders, validates names against the cache (known, unambiguous, bound to the target host via the item's URIs), decrypts the one field each placeholder names, on demand, and substitutes it into the URL, headers, and the parsed JSON body
 - **Forwarding**: Sends the substituted request to the target with a configurable timeout (default 30 seconds), no redirect following, no HTTP proxy, and a response size cap
 - **Scrubbing**: Removes every encoding of each substituted secret value (not usernames, TOTP codes, boolean fields or values under 4 characters) from the response body and headers (error messages are fixed text), then runs regex patterns that redact bearer tokens, API key JSON fields, Proxmox tokens, basic auth in URLs, and PEM private key blocks
 - **Captured sessions**: When a login request asks for it (`capture`), reads a token from the raw response (a JSON pointer, a header or a cookie), keeps it in memory under (agent key, name) and bound to the login's origin, and shows the agent `[CAPTURED:name]`. Later requests use `{{session:name}}`; every session value of the key is scrubbed from every response of that key. In memory only, never persisted; cleared on revoke, policy change, vault lock and restart ([sessions.md](sessions.md))
-- **Agent key persistence**: On create, appends a SHA-256 hash of the token to a JSON file (never the plaintext). On startup, re-loads those hashes so keys survive container restarts.
+- **Agent key persistence**: On create, writes a SHA-256 hash of the token to a JSON file (never the plaintext). On startup, loads those hashes so keys survive container restarts.
 - **Security event log**: Records every security-relevant action of the running server (forwards with credential names and outcome, failed authentication, key changes, vault lock/unlock, startup/shutdown) as structured events to stdout, an optional rotating file, optional syslog, and a ring buffer ([events.md](events.md))
 
 ---
 
-## Data Flow
+## Data flow
 
-```
+```text
 Agent                    Ferrowarden                Vaultwarden        Target Service
   │                           │                         │                    │
   │ POST /v1/forward          │                         │                    │
@@ -149,7 +151,7 @@ Agent                    Ferrowarden                Vaultwarden        Target Se
   │──────────────────────────►│                         │                    │
   │                           │ 1. Authenticate agent   │                    │
   │                           │ 2. Extract placeholder  │                    │
-  │                           │    names; check the key's│                    │
+  │                           │    names; check key     │                    │
   │                           │    policy               │                    │
   │                           │ 3. Check vault unlocked │                    │
   │                           │    and the target       │                    │
@@ -224,7 +226,9 @@ Which steps can be skipped: the approval block runs only when something needs ap
 
 ---
 
-## Credential Lifecycle
+## Credential lifecycle
+
+This is the native backend. With the [KV backend](kv-backend.md) the store holds the secrets, and a value is read from it for each request and not cached.
 
 1. **At rest**: Encrypted in Vaultwarden (AES-256, key derived from the master password with PBKDF2 or Argon2id).
 2. **In transit (Vaultwarden ↔ Ferrowarden)**: The vault as ciphertext, over HTTPS on the internal Docker network, verified against the internal CA. Nothing decrypted is transmitted.
@@ -241,18 +245,18 @@ By design, the agent is not part of steps 1–5.
 
 The language choice was deliberate for a security-sensitive component:
 
-- **Memory safety**: In safe Rust, the ownership model rules out use-after-free, double-free, and buffer overflow classes of bugs at compile time — without a garbage collector that might delay memory clearing.
+- **Memory safety**: In safe Rust, the ownership model rules out use-after-free and double-free at compile time, and out-of-bounds access is checked at run time, all without a garbage collector that might delay memory clearing.
 - **`Zeroizing`**: The `zeroize` crate provides explicit memory zeroing on drop that the compiler is not allowed to optimise away. In garbage-collected languages, there is no equivalent control: the runtime may move objects, delay collection, or leave copies in memory at unpredictable times.
-- **No null pointer exceptions, no data races**: The type system enforces these at compile time.
-- **Explicit error handling**: `Result<T, E>` forces every error path to be handled. No unchecked exceptions can bypass security checks.
+- **No null pointers, no data races**: In safe Rust, the type system rules these out at compile time.
+- **Explicit error handling**: `Result<T, E>` makes each error path visible in the code, and errors are values, not exceptions that can skip a check.
 - **Minimal runtime**: No JVM, no interpreter, no runtime that adds its own attack surface.
 
 The tradeoff is longer build times and a steeper learning curve. For a credential proxy, the security properties outweigh the inconvenience.
 
 ---
 
-## What Ferrowarden Is Not
+## What Ferrowarden is not
 
-- **Not a secrets manager**: Vaultwarden handles storage. Ferrowarden only proxies.
+- **Not a secrets manager**: Vaultwarden (or the KV store) handles storage. Ferrowarden only proxies.
 - **Not a firewall**: Its outbound [target policy](security.md#14-outbound-target-policy-ssrf-protection) refuses the vault endpoint and, unless allowed, private and internal addresses, and a credential is only sent to the hosts bound to it. Beyond that it does not restrict which public URLs the agent may call without a credential. That is the operator's responsibility (network policy, reverse proxy rules).
 - **Not a durable audit trail on its own**: The in-memory ring buffer (default 1000 events) is lost on restart. Enable a sink (stdout shipped to Loki, the file sink, or syslog) for a durable trail.

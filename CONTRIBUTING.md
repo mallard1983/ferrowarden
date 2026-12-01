@@ -1,8 +1,8 @@
 # Contributing to Ferrowarden
 
-Thanks for your interest in improving Ferrowarden! Bug reports, documentation fixes, tests and code are all welcome.
+Bug reports, documentation fixes, tests and code are all welcome. Thank you for taking the time.
 
-Ferrowarden is a security tool: its job is to keep credential values out of AI agents' context. That shapes how changes are reviewed, so please read the [Security Model](docs/security.md) before working on anything in the request path.
+Ferrowarden is a security tool: its job is to keep credential values out of AI agents' context. That shapes how changes are reviewed, so please read the [Security model](docs/security.md) before working on anything in the request path.
 
 ## Reporting security issues
 
@@ -13,8 +13,8 @@ Ferrowarden is a security tool: its job is to keep credential values out of AI a
 Open an issue with:
 
 - what you expected and what happened instead,
-- how to reproduce it (configuration, the `/v1/forward` payload, logs — **with any credential values, admin keys and agent tokens removed**),
-- your platform (Linux / Windows / macOS, Docker version) and the Ferrowarden version or commit.
+- how to reproduce it (configuration, the `/v1/forward` payload, logs, **with any credential values, admin keys and agent tokens removed**),
+- your platform (Linux, Windows or macOS, and the Docker version) and the Ferrowarden version or commit.
 
 For larger changes, open an issue to discuss the approach before writing code. Looking for something to work on? The [roadmap](ROADMAP.md) links issues with design notes and acceptance criteria.
 
@@ -32,13 +32,13 @@ cd ferrowarden
 .\scripts\dev-setup.ps1           # Windows (PowerShell 7)
 ```
 
-The stack runs three Ferrowarden instances against the same vault: the default one (port 3000), one with `vault.allow_cards = true` (port 3002, for the card tests; the default one proves cards are off by default) and one with `vault.allow_hidden_passwords = true` (port 3004, for the hidden-password tests; the default one leaves that item out). The seeded test card is generated at setup time, never a literal.
+The native stack runs three Ferrowarden instances against the same Vaultwarden: the default one (port 3000), one with `vault.allow_cards = true` (port 3002, for the card tests; the default one proves cards are off by default) and one with `vault.allow_hidden_passwords = true` (port 3004, for the hidden-password tests; the default one leaves that item out). The seeded test card is generated at setup time, never a literal.
 
 The test stack is its own Compose project, `ferrowarden-test`, with its secrets in `secrets-test/`, so it never touches a production stack or `secrets/` in the same checkout ([docs/cicd.md](docs/cicd.md#the-test-stack-its-own-project-and-secrets)). To start over: `docker compose -f docker-compose.test.yml down -v` (this deletes the test stack's volumes), delete `secrets-test/bw_client_id`, `secrets-test/bw_client_secret`, `secrets-test/test_agent_key` and `secrets-test/test_cards_agent_key`, and run the setup script again.
 
 The **KV backend** has a stack of its own (OpenBao or HashiCorp Vault in server mode, no Vaultwarden): `FERROWARDEN_TEST_KV=openbao ./scripts/dev-setup.sh` (or `vault`; the `.ps1` takes the same variable). It adds the `FERROWARDEN_TEST_KV_*` lines to `.env.test`; run the suites against it with `FERROWARDEN_TEST_BACKEND=kv` ([docs/cicd.md](docs/cicd.md#the-kv-stack-in-ci)).
 
-## Checks — run these before opening a pull request
+## Checks to run before opening a pull request
 
 CI runs all of them on every push and pull request.
 
@@ -82,14 +82,14 @@ FERROWARDEN_TEST_BACKEND=kv bash scripts/check-no-secrets.sh
 - Keep pull requests focused: one change per PR, with a description of what and why.
 - Add or update tests for behaviour changes. End-to-end behaviour goes in `tests/integration.rs`.
 - **Unit tests live in their own files**, never inline in production code: `src/foo/bar.rs` declares `#[cfg(test)] mod tests;` and the tests go in `src/foo/bar/tests.rs` (`src/foo/mod.rs` → `src/foo/tests.rs`). Test fixtures, keys, passwords and vectors belong there or under a `testdata/` directory, so anyone can tell test code from production code by its file name. Only small `#[cfg(test)]` hooks that need private access (an accessor, a test clock) may stay next to the code they expose, and they must not hold fixtures or secret-looking values.
-- Update the docs (`docs/`, `README.md`, `.env.example`, `ferrowarden.toml.example`, the agent skill under `.claude/skills/`) when behaviour or configuration changes.
+- Update the docs (`docs/`, `README.md`, `.env.example`, `ferrowarden.toml.example`, the agent skill under `.claude/skills/`) when behaviour or configuration changes. A test fails when a page of `docs/` is missing from the index, [docs/README.md](docs/README.md).
 - Add an entry under **[Unreleased]** in [CHANGELOG.md](CHANGELOG.md); call out anything that needs action when upgrading.
 - New dependencies need a reason; prefer well-maintained crates and check them with `cargo audit`.
 - Line endings are handled by `.gitattributes` (scripts that run in containers must stay LF).
 
 ## Branding
 
-The [`branding/`](branding/README.md) kit is the source of truth for the Ferrowarden logo, colours, typography and voice (see [`branding/docs/VOICE_AND_MESSAGING.md`](branding/docs/VOICE_AND_MESSAGING.md) for the claims rules: no absolute security guarantees, no implied affiliation with Vaultwarden or Bitwarden). Use its assets as they are, regenerate exported files with the scripts in `branding/scripts/` (see [`branding/docs/MAINTAINING_ASSETS.md`](branding/docs/MAINTAINING_ASSETS.md)), and do not hand-edit exported PNG, SVG or favicon files.
+The [`branding/`](branding/README.md) kit is the source of truth for the Ferrowarden logo, colours, typography and voice (see [`branding/docs/VOICE_AND_MESSAGING.md`](branding/docs/VOICE_AND_MESSAGING.md) for the claims rules: no absolute security guarantees, no implied affiliation with Vaultwarden, Bitwarden, OpenBao or HashiCorp). Use its assets as they are, regenerate exported files with the scripts in `branding/scripts/` (see [`branding/docs/MAINTAINING_ASSETS.md`](branding/docs/MAINTAINING_ASSETS.md)), and do not hand-edit exported PNG, SVG or favicon files.
 
 ## Licence and Contributor License Agreement
 
@@ -99,4 +99,4 @@ Ferrowarden is source-available under the [FSL-1.1-ALv2](LICENSE) licence (each 
 
 > I have read the Ferrowarden CLA (CLA.md) and agree to its terms for this and all my future contributions to Ferrowarden.
 
-Pull requests without it can't be merged. Contributions on behalf of a company need a separate agreement: open an issue first.
+Pull requests without it cannot be merged. Contributions on behalf of a company need a separate agreement: open an issue first.

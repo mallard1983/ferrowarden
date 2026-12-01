@@ -1,8 +1,8 @@
 <img src="../branding/assets/png/banners/ferrowarden-docs-header.png" width="100%" alt="">
 
-# Deployment Profiles
+# Deployment profiles
 
-How much isolation you put around Ferrowarden is your decision, and it should match what the vault protects. This page describes two profiles, what each one defends against, and what it does not. The profiles add up: *Hardened* is *Standard* plus a dedicated machine.
+How much isolation you put around Ferrowarden is your decision, and it should match what the vault protects. This page is for operators choosing how to run it. It describes two profiles, what each one defends against, and what it does not. The profiles add up: *Hardened* is *Standard* plus a dedicated machine.
 
 | | Standard | Hardened |
 |---|---|---|
@@ -12,13 +12,13 @@ How much isolation you put around Ferrowarden is your decision, and it should ma
 | Defends against | A bug in Ferrowarden that gives an attacker code execution inside a container | The same, plus a container escape reaching other workloads, plus data leaving to destinations you did not intend |
 | Does not defend against | A kernel or runtime vulnerability that escapes the container; a compromise of the Docker host | A compromise of the hypervisor; a compromised Ferrowarden using the hosts you allowed it to reach |
 
-Neither profile makes a compromised Ferrowarden harmless. Ferrowarden has to decrypt a credential to use it, so an attacker who controls the process can use whatever it can reach. The profiles limit what that attacker can *do next* and how far they can get. [Security Model](security.md) states the threat model and the limits.
+Neither profile makes a compromised Ferrowarden harmless. Ferrowarden has to decrypt a credential to use it, so an attacker who controls the process can use whatever it can reach. The profiles limit what that attacker can *do next* and how far they can get. The [Security model](security.md) states the threat model and the limits.
 
 ---
 
 ## Standard: the hardened Compose file
 
-`docker-compose.yml` ships hardened. Nothing needs to be switched on. The example for Ferrowarden in front of OpenBao or HashiCorp Vault ([`examples/kv/docker-compose.yml`](../examples/kv/docker-compose.yml), [deploy-kv.md](deploy-kv.md)) has the same hardening on its one container, and the deploy check applies and verifies it the same way.
+`docker-compose.yml` is already hardened. Nothing needs to be switched on. The example for Ferrowarden in front of OpenBao or HashiCorp Vault ([`examples/kv/docker-compose.yml`](../examples/kv/docker-compose.yml), [deploy-kv.md](deploy-kv.md)) has the same hardening on its one container, and the deploy check applies and verifies it the same way.
 
 ### What the `ferrowarden` container has
 
@@ -105,7 +105,7 @@ Practical points:
 
 - A minimal, regularly patched Linux guest (Debian or similar) with automatic security updates. Only the ports you publish are reachable: the Ferrowarden port, and the Vaultwarden web vault if you use it (see `VAULTWARDEN_PUBLISH` and `FERROWARDEN_PUBLISH` in `.env.example`).
 - SSH to the VM by key only, from your management network only.
-- Treat the VM's disk like the vault: it holds the secret files, the `internal-pki` volume (the internal CA key) and the Vaultwarden data. Use full-disk encryption on the VM or the datastore, and back the volumes up as described in [setup](setup.md).
+- Treat the VM's disk like the vault: it holds the secret files, the `internal-pki` volume (the internal CA key) and the Vaultwarden data. Use full-disk encryption on the VM or the datastore, and back the volumes up as described in [Operations](operations.md#backup-and-recovery).
 - Keep the hypervisor's own management interface off the networks agents and Ferrowarden can reach.
 
 ### Optional: gVisor
@@ -166,7 +166,7 @@ iptables -A DOCKER-USER -s $AGENT_NET -j LOG --log-prefix "fw-egress-drop: "
 iptables -A DOCKER-USER -s $AGENT_NET -j DROP
 ```
 
-These rules are an outline, not a tested rule set: persist them with your distribution's tooling, and test that the legitimate calls still work. Two things make them more useful than they look. Ferrowarden's own target policy (`allowed_targets`, [SSRF protection](security.md)) already refuses private and internal targets unless you list them, so the firewall is the second layer that holds when that layer has a bug. And a log of dropped connections from `ferrowarden` is a strong signal: it should never try to reach a host you did not expect.
+These rules are an outline, not a tested rule set: persist them with your distribution's tooling, and test that the legitimate calls still work. Two things make them more useful than they look. Ferrowarden's own target policy (`allowed_targets`, described in the [Security model](security.md)) already refuses private and internal targets unless you list them, so the firewall is the second layer that holds when that layer has a bug. And a log of dropped connections from `ferrowarden` is a strong signal: it should never try to reach a host you did not expect.
 
 ### What Hardened protects against, and what it does not
 
@@ -174,7 +174,7 @@ It protects against a container escape reaching anything beyond this stack, and 
 
 ---
 
-## Choosing
+## Choosing a profile
 
 - **Homelab, low-value credentials, nothing else exposed:** Standard is a sound baseline and needs nothing from you.
 - **Credentials that matter, or a shared Docker host:** put the stack on its own VM and add the outbound rules.

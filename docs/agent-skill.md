@@ -1,4 +1,6 @@
-# Ferrowarden Agent Skill
+# Ferrowarden agent skill
+
+*This page is written to the agent. Operators give it to an agent as a skill or instruction file; it is the agent's guide to the Ferrowarden API, the rules it has to follow and what to do when a call is refused.*
 
 You are connected to a **Ferrowarden** credential proxy. Ferrowarden lets you make API calls that require credentials without being handed the credential values. You send requests with `{{vault:name}}` placeholders; Ferrowarden substitutes real values, forwards the request to the target, and returns the response. Credential values stay outside your context by design.
 
@@ -9,7 +11,7 @@ You are connected to a **Ferrowarden** credential proxy. Ferrowarden lets you ma
 
 ---
 
-## Step 1 — List Available Credentials
+## Step 1 — List available credentials
 
 Before making any forwarded request, list the credentials available to you. This tells you exactly which placeholder names are valid.
 
@@ -27,7 +29,7 @@ Names are **case-sensitive**. Use them exactly as returned. These are the only n
 
 ---
 
-## Step 2 — Forward a Request
+## Step 2 — Forward a request
 
 ```
 POST /v1/forward
@@ -53,7 +55,7 @@ All fields in `request`:
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `method` | string | yes | HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD) |
+| `method` | string | yes | HTTP method (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS) |
 | `url` | string | yes | Full target URL — must start with `http://` or `https://` |
 | `headers` | object | no | Headers to send to the target — string values only |
 | `body` | string or JSON | no | A JSON string is sent as raw text (e.g. form data); an object/array is sent as JSON (with `Content-Type: application/json` added if you did not set one) |
@@ -126,7 +128,7 @@ The operator can mark a credential with a due date (a `ferrowarden_rotate_days` 
 
 ## Rotating a credential's password
 
-When the user wants the password of a credential changed (it must be one in the managed collection, and your key needs a `rotate` pattern for its name: otherwise `403` `credential_rotate_out_of_scope` or `credential_not_managed`: tell the user, do not try other names), rotate it in **two phases**, so that the service is never locked out. You never see either password.
+When the user wants the password of a credential changed (it must be one in the managed collection, and your key needs a `rotate` pattern for its name; otherwise the answer is `403` `credential_rotate_out_of_scope` or `credential_not_managed`: tell the user and do not try other names), rotate it in **two phases**, so that the service is never locked out. You never see either password.
 
 1. **Start**: `POST /v1/credentials/{name}/rotate` (the name URL-encoded: a space is `%20`, a `/` is `%2F`; the body may be left out, or `{ "generate": { "length": 32, "charset": "alphanumeric" } }`). A person approves it. The answer is `202` with `{ "name", "current": "{{vault:name}}", "next": "{{vault:name:next}}", "rotation_id" }`. Keep the `rotation_id`: a commit and an abort must send it (`{ "rotation_id": "..." }`), and `GET /v1/credentials?detail=true` shows it next to `rotation_pending` if you lose the answer. `current` is still the password; `next` is the new one.
 2. **Change it at the service**, with the service's own change-password call through `POST /v1/forward`, signing in with `{{vault:name}}` and sending `{{vault:name:next}}`.
@@ -174,11 +176,11 @@ Cards are off unless the operator switched them on (`vault.allow_cards`); if `GE
 - An approval covers that one request and is used up by it. There is no approval window: do not expect the next payment to pass, and do not try to reuse an approval for a different request. `approval_denied`: stop, tell the user, do not try another way.
 - Never put a card value in a message or a file; if a response contains one it is scrubbed, and you should not try to recover it.
 
-## Placeholder Syntax
+## Placeholder syntax
 
-Use placeholders anywhere inside the `url` (path/query), header values, or `body` field. The simplest way to get them right: call `GET /v1/credentials?detail=true` and **copy the placeholder strings it returns** — they are already correctly quoted.
+Use placeholders anywhere inside the `url` (path/query), header values, or `body` field. The most reliable way to get them right: call `GET /v1/credentials?detail=true` and **copy the placeholder strings it returns** — they are already correctly quoted.
 
-Placeholders select a value of a Vaultwarden **Login** or **Secure note** item:
+Placeholders select a value of a **Login** or **Secure note** item in the vault:
 
 | Placeholder | Substitutes |
 |---|---|
@@ -291,7 +293,7 @@ Examples:
 
 ---
 
-## Error Responses
+## Error responses
 
 All errors return `{"error": "message"}` with an appropriate HTTP status. The answers about a human's approval also have a stable `code` (and `approval_id` for `approval_pending`). A request that uses a credential that needs approval can be **held** for up to a minute or more while the user decides, so do not give it a short timeout.
 
@@ -324,7 +326,7 @@ All errors return `{"error": "message"}` with an appropriate HTTP status. The an
 
 ---
 
-## Important Constraints
+## Important constraints
 
 **You are not given credential values.** The proxy substitutes values only for the outbound request, and scrubs known secret values and common credential patterns from the response. This is by design; scrubbing has limits (see [security.md](security.md)), so do not ask a target to echo or transform a credential, and do not try to read values back.
 
@@ -342,7 +344,7 @@ All errors return `{"error": "message"}` with an appropriate HTTP status. The an
 
 ---
 
-## Workflow Pattern
+## Workflow pattern
 
 When you need to make an API call that requires credentials:
 
@@ -354,6 +356,6 @@ When you need to make an API call that requires credentials:
 6. If you are setting up a new service that needs a new account, ask for the credential with `POST /v1/credentials` (a person approves it) and use the placeholder it returns: see "Creating a credential for a new service".
 7. If the user wants a credential's password changed, rotate it in two phases (start, change it at the service with `{{vault:name:next}}`, commit): see "Rotating a credential's password". A credential whose listing entry shows `rotation_due` or `rotation_overdue` is due for it: see "Credentials that are due for rotation".
 
-A machine-readable description of this API is available too: `GET /v1/openapi.json` with your `X-Agent-Key` returns an OpenAPI 3.1 document listing the operations you can call.
+A machine-readable description of this API is also available: `GET /v1/openapi.json` with your `X-Agent-Key` returns an OpenAPI 3.1 document listing the operations you can call.
 
 If the credential you need is not in the list, do not guess names or attempt to call the target directly. Tell the user which credential name you need added to the vault.

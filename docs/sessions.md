@@ -6,13 +6,14 @@ Without help, the login works through Ferrowarden, because the password is subst
 
 A **captured session** keeps the token inside Ferrowarden. The agent asks for a value of the login response to be captured under a name. Ferrowarden stores it in memory and shows the agent `[CAPTURED:name]` in its place. Later requests write `{{session:name}}` where the token belongs, and Ferrowarden substitutes it, the same way it substitutes `{{vault:name}}`.
 
-This page describes what it does and where it stops. For the API itself see [api-reference.md](api-reference.md#post-v1forward) and the `CaptureSpec` schema in [openapi.yaml](openapi.yaml).
+This page is for operators and agent authors who call login-then-use APIs. It describes what captured sessions do and where they stop. For the API itself see [api-reference.md](api-reference.md#post-v1forward) and the `CaptureSpec` schema in [openapi.yaml](openapi.yaml).
 
 ## Contents
 
 - [The life of a session](#the-life-of-a-session)
 - [Log in and capture](#log-in-and-capture)
 - [Use a session](#use-a-session)
+- [Sessions and approval](#sessions-and-approval)
 - [Sources](#sources)
 - [How long a session lives](#how-long-a-session-lives)
 - [What a session is bound to](#what-a-session-is-bound-to)
@@ -134,7 +135,6 @@ The checks run in this order, and none of them opens a connection:
 2. The key's method policy and credential scope, for the `{{vault:...}}` placeholders. Session names are **not** credential names and are not matched against the key's credential patterns.
 3. The vault is unlocked, the target passes the outbound policy, every vault placeholder is valid and bound to the target.
 4. Every `{{session:NAME}}` is a live session of this key, captured from the target's origin.
-
 5. **Approval:** the credentials of the request, and the **source credentials of its sessions**, are checked against the [approval](approvals.md) rules (see [Sessions and approval](#sessions-and-approval)). A request that uses only sessions is gated too.
 
 A session that is absent, expired or belongs to another key gets the same `422` (`unknown_session`: `Session NAME is unknown or expired; log in again`). It cannot be used to find out what other keys hold. A session captured from another origin is a `403` (`session_host_not_allowed`).
@@ -186,7 +186,7 @@ Every session value of the calling key is removed from every response of that ke
 
 A value that was **found** at a capture source but could not be stored is removed too, as `[REDACTED]`: it was `too_long`, `expired`, a `card_number`, the vault was locked meanwhile (`vault_locked`), or the key was at its `limit_reached`.
 
-Two cases cannot be hidden:
+Some cases cannot be hidden:
 
 - `too_short`: a value shorter than 4 characters is not stored, and the scrubber does not match values that short, because it would shred ordinary text. Such a value is not a useful secret anyway.
 - Nothing was found (`not_found`, `not_a_string` for a body that is not JSON): there is no value to remove, and if the response carries a token elsewhere, it is visible. Look at `captures` and fix the capture.
@@ -277,7 +277,7 @@ Metrics ([metrics.md](metrics.md)): `ferrowarden_session_captures_total{outcome}
 
 ## Example: Portainer
 
-Portainer's `POST /api/auth` takes `{"username", "password"}` and answers `{"jwt": "..."}`. Store the login in Vaultwarden as an item named `portainer` with its URL, then:
+Portainer's `POST /api/auth` takes `{"username", "password"}` and answers `{"jwt": "..."}`. Store the login in your vault as an item named `portainer` with its URL, then:
 
 ```json
 {

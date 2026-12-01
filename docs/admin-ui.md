@@ -1,6 +1,6 @@
-# Admin Web UI
+# Admin UI
 
-Ferrowarden has an optional web UI for its operator. It covers sign-in, a status page, **agent key management** (list, create, edit policy with a dry-run, revoke) and an **audit view**. Everything the UI does to keys goes through the same code as the [admin API](api-reference.md), so both behave identically.
+This page describes the optional admin UI, the web interface for the operator of a Ferrowarden: how to turn it on and expose it safely, how sign-in works with each backend, and what each page does. It covers sign-in, a status page, **agent key management** (list, create, edit policy with a dry-run, revoke) and an **audit view**. Everything the UI does to keys goes through the same code as the [admin API](api-reference.md), so both behave identically.
 
 The UI is **off by default**. When you turn it on, it listens on its own port, separate from the agent and admin API.
 
@@ -30,7 +30,7 @@ The layout is made for phones as well as desktops:
 - The keys list becomes one card per key below about 720 px, and the audit list one card per event below about 1120 px (it has more columns). Wide screens keep a real table. Ids, request ids, URLs, patterns and placeholders wrap; they are never cut off.
 - The audit filters, the key editor (the method checkboxes wrap in a grid, the action buttons wrap) and the Check policy results fit the screen without sideways scrolling.
 
-The pages are served with the same strict content security policy as before, plus `font-src 'self'` for the font. Nothing inline is allowed: no `style=` attributes and no `<style>` blocks.
+The pages are served under the content security policy listed in [Sessions, CSRF and cookies](#sessions-csrf-and-cookies). Nothing inline is allowed: no `style=` attributes and no `<style>` blocks.
 
 ---
 
@@ -55,8 +55,6 @@ FERROWARDEN_UI__BIND: "0.0.0.0:3001"
 | `ui.bind` | `FERROWARDEN_UI__BIND` | *(empty: UI disabled)* |
 | `vault.url` (was `ui.vaultwarden_url`) | `FERROWARDEN_VAULT__URL` | `https://vaultwarden` |
 | `vault.ca_file` (was `ui.vaultwarden_ca_file`) | `FERROWARDEN_VAULT__CA_FILE` | *(empty; the Compose files set `/ca-public/ca.crt`)* |
-
-The two `ui.vaultwarden_*` names still work as deprecated aliases (a warning is logged); `vault.*` is also how the native vault backend reaches Vaultwarden ([native-vault.md](native-vault.md)). The status page shows the vault backend in use.
 | `ui.insecure_http` | `FERROWARDEN_UI__INSECURE_HTTP` | `false` |
 | `ui.session_idle_minutes` | `FERROWARDEN_UI__SESSION_IDLE_MINUTES` | `15` |
 | `ui.session_max_hours` | `FERROWARDEN_UI__SESSION_MAX_HOURS` | `8` |
@@ -65,7 +63,9 @@ The two `ui.vaultwarden_*` names still work as deprecated aliases (a warning is 
 | `ui.local_accounts` | `FERROWARDEN_UI__LOCAL_ACCOUNTS` | `false` (see [Local accounts](#local-accounts)) |
 | `ui.local_accounts_file` | `FERROWARDEN_UI__LOCAL_ACCOUNTS_FILE` | `ui_accounts.json` next to the approver store |
 
-The last two apply only with `vault.backend = "kv"` and are checked at startup: `kv_login_mount` is the path of the userpass auth method (the same path rules as `vault.kv.mount`), and setting either to something other than its default with the native backend is a startup error. See [Signing in through the KV store](#signing-in-through-the-kv-store). `ui.local_accounts` and `ui.local_accounts_file` work with either backend; read [Local accounts](#local-accounts) before switching them on.
+The two `ui.vaultwarden_*` names still work as deprecated aliases (a warning is logged); `vault.*` is also how the native vault backend reaches Vaultwarden ([native-vault.md](native-vault.md)). The status page shows the vault backend in use.
+
+The two `ui.kv_*` settings apply only with `vault.backend = "kv"` and are checked at startup: `kv_login_mount` is the path of the userpass auth method (the same path rules as `vault.kv.mount`), and setting either to something other than its default with the native backend is a startup error. See [Signing in through the KV store](#signing-in-through-the-kv-store). `ui.local_accounts` and `ui.local_accounts_file` work with either backend; read [Local accounts](#local-accounts) before switching them on.
 
 Then publish the port. In `docker-compose.yml` the mapping is commented out; for a reverse proxy on the same host, bind it to loopback:
 
@@ -136,7 +136,7 @@ What happens when you submit:
 3. It derives the Bitwarden login hash on a blocking thread, wipes the password, and sends **the hash** (not the password) to `POST /identity/connect/token`, exactly as the Bitwarden clients do.
 4. Vaultwarden's answer decides: success, two-step required, wrong password, or an upstream problem.
 
-On success Ferrowarden **drops Vaultwarden's response unread**: the access and refresh tokens and the encrypted vault keys in it are never deserialized or stored. All that survives is a Ferrowarden session.
+On success Ferrowarden **drops Vaultwarden's response unread**: the access and refresh tokens and the encrypted vault keys in it are never deserialised or stored. All that survives is a Ferrowarden session.
 
 ### Two-step login
 
@@ -192,7 +192,7 @@ vault policy write ferrowarden-ui-admin ferrowarden-ui-admin.hcl
 vault write auth/userpass/users/alice password=@alice-password token_policies=ferrowarden-ui-admin
 ```
 
-(`bao` instead of `vault` for OpenBao.) The account's token also needs the store's `default` policy (the default for a token): it is what lets the token ask `sys/capabilities-self` and revoke itself. A user whose token has `token_no_default_policy` cannot be authorized. Give the policy only to the people who may administer Ferrowarden; the policy that **Ferrowarden itself** signs in with ([kv-backend.md](kv-backend.md#the-tokens-policy)) is a different one and is never given to a person.
+(`bao` instead of `vault` for OpenBao.) The account's token also needs the store's `default` policy (the default for a token): it is what lets the token ask `sys/capabilities-self` and revoke itself. A user whose token has `token_no_default_policy` cannot be authorised. Give the policy only to the people who may administer Ferrowarden; the policy that **Ferrowarden itself** signs in with ([kv-backend.md](kv-backend.md#the-tokens-policy)) is a different one and is never given to a person.
 
 ### Login MFA
 
@@ -379,7 +379,7 @@ The **Approvals** page (`/ui/approvals`) lists the requests waiting for your dec
 | Page | What it does |
 |---|---|
 | `/ui/approvals` | Approvals waiting (agent key, kind (`forward`, `create`, `rotate` or `card_use`), credentials, method, target and path (or, for a create or a rotation, the collection involved), when asked, when it closes, a Review link), the **rotations in progress** (credentials of the managed collection whose rotation was started and not yet committed or aborted, each with an **Abort rotation** button (only where the abort would be accepted; otherwise "needs manual repair in Vaultwarden"), which needs a recent sign-in, tells you to check which password the service accepts first, and removes the pending new password without touching the current one, keeping the discarded value in the item's password history: [managed-credentials.md](managed-credentials.md#a-rotation-that-is-stuck)) and live grants (key, credentials, target, who approved, when it ends, a **Revoke** button). |
-| `/ui/approvals/{id}` | One approval, as the agent sent it: key, each credential and why it needs approval (vault field, key policy), method, scheme, host and port, path, the **full URL with placeholders**, request id, asked and closes. **Approve** with a preset (5, 15, 60 or 240 minutes) or a number of minutes from 1 to `approval.max_grant_minutes`, or **Deny**. Needs a recent sign-in on the GET and the POST. A **create** approval shows instead what the agent asked to have created: the credential name, the username, the URLs, the character set and length, whether the new item will need approval too, and the managed collection. A **rotate** approval shows the credential name, the managed collection it is in, and the length and character set of the new password; it has **Approve and start the rotation** and **Deny** and **no duration** either. A **create** approval has **Approve and create** and **Deny** and **no duration**: it covers that one credential. A **card use** approval says it is a payment card and shows the key, the card, which of its values the request uses, any other credentials it uses, the method, target, path (no query, no full URL) and request id, never a value; it has **Approve this one request** and **Deny** and **no duration**, and no grant follows ([approvals.md](approvals.md#cards-every-use)). |
+| `/ui/approvals/{id}` | One approval, as the agent sent it: key, each credential and why it needs approval (vault field, key policy), method, scheme, host and port, path, the **full URL with placeholders**, request id, asked and closes. **Approve** with a preset (5, 15, 60 or 240 minutes) or a number of minutes from 1 to `approval.max_grant_minutes`, or **Deny**. Needs a recent sign-in on the GET and the POST. A **create** approval shows instead what the agent asked to have created: the credential name, the username, the URLs, the character set and length, whether the new item will need approval too, and the managed collection. It has **Approve and create** and **Deny** and **no duration**: it covers that one credential. A **rotate** approval shows the credential name, the managed collection it is in, and the length and character set of the new password; it has **Approve and start the rotation** and **Deny** and **no duration** either. A **card use** approval says it is a payment card and shows the key, the card, which of its values the request uses, any other credentials it uses, the method, target, path (no query, no full URL) and request id, never a value; it has **Approve this one request** and **Deny** and **no duration**, and no grant follows ([approvals.md](approvals.md#cards-every-use)). |
 | `/approvals/{id}` | The short link (what the prompt's link is: `<ui.public_url>/approvals/<id>`). It redirects to `/ui/approve/{id}` below. |
 | `/approvals` | A short link to `/ui/approvals`; it needs a session like everything else. |
 | `/ui/approve/{id}` | **The page behind a notification link. It needs no sign-in.** The request as the agent sent it (never a value), and a form: the approver's name, the current code from their authenticator app, and the same duration choice as `/ui/approvals/{id}`. The link alone approves nothing; a right code does. The form has its own token (bound to that approval, 15 minutes) and needs the same-origin proof; **Deny** is offered without a code. Served only while the approval is pending: anything else is one neutral "no longer pending" page. Wrong codes count towards a lockout (5 per client address and 10 in all, in 15 minutes). See [approvals.md](approvals.md#deciding). |

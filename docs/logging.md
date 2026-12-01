@@ -1,5 +1,7 @@
 # Logging
 
+This page is for operators who run Ferrowarden in Docker and want to read its logs, set the log level or ship them to Loki or Wazuh.
+
 Ferrowarden produces two kinds of JSON lines on stdout:
 
 - **Security events**: one structured line for everything security-relevant (every forward, failed authentication, key change, vault lock/unlock, startup and shutdown). They have a stable schema and are what you alert on. See [events.md](events.md).
@@ -7,7 +9,7 @@ Ferrowarden produces two kinds of JSON lines on stdout:
 
 Event lines are distinguished by `event.dataset == "ferrowarden.security"`.
 
-## Log Format
+## Log format
 
 A security event (a blocked forward):
 
@@ -54,7 +56,7 @@ Besides stdout, events can go to a rotating file and to syslog; see [Event sinks
 
 ---
 
-## Log Level
+## Log level
 
 Set `FERROWARDEN_LOG_LEVEL` in `docker-compose.yml` or the host environment:
 
@@ -82,11 +84,11 @@ FERROWARDEN_LOG_LEVEL: "ferrowarden=debug,tower_http=warn"
 
 Log level is read once at startup and cannot be changed at runtime. This is intentional. The level applies to application logs only: **security events are written whatever `FERROWARDEN_LOG_LEVEL` says**, so lowering it cannot suppress the audit trail. They are written to the sinks that are enabled, though: with `events.stdout = false` and no file or syslog sink, only the in-memory ring buffer behind `GET /v1/admin/audit` keeps them.
 
-Changing the log level requires a `docker compose restart ferrowarden`, which produces a container restart event visible in Docker logs and your monitoring system. An attacker who gains access to the running container cannot silently suppress or reduce logging without that restart event appearing. If you see an unexpected log level drop followed by suspicious activity, the restart timestamp bounds the window of reduced visibility.
+Changing the log level means editing `FERROWARDEN_LOG_LEVEL` and recreating the container with `docker compose up -d ferrowarden` (`docker compose restart` keeps the old environment, so the new level would not apply). That shows up as a container restart in Docker logs and your monitoring system, so a drop in verbosity leaves a visible restart behind. If you see an unexpected log level drop followed by suspicious activity, the restart timestamp bounds the window of reduced visibility.
 
 ---
 
-## Log Persistence: Local Files
+## Log persistence: local files
 
 By default, Docker's `json-file` logging driver writes container stdout to disk. The production `docker-compose.yml` configures rotation limits:
 
@@ -251,12 +253,12 @@ Events are for your log pipeline; to be told about the important ones right away
 
 ---
 
-## Log Retention Recommendations
+## Log retention recommendations
 
 | Destination | Retention | Notes |
 |---|---|---|
 | Local `json-file` | Last 500 MB (~10 files × 50 MB) | Fast access, bounded disk usage |
 | Loki | 30–90 days | Query with LogQL in Grafana |
-| Wazuh | 90–365 days | Required for compliance/incident response |
+| Wazuh | 90–365 days | Typical for compliance and incident response |
 
 Security events are the most important log entries. Treat them as security-relevant data with the same retention requirements as your firewall logs. The in-memory buffer behind `GET /v1/admin/audit` is lost on restart: rely on a sink for retention.

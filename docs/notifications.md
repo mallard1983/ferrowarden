@@ -2,7 +2,9 @@
 
 # Push notifications
 
-Blocked requests are the most interesting thing Ferrowarden produces. An agent that tries to send a credential to a host it is not bound to, to reach the vault, or to use a revoked key is either buggy or being steered. Ferrowarden can tell you about these events as they happen, on your phone or in your chat, through Gotify, ntfy or a generic webhook.
+This page is for operators who want Ferrowarden to tell them about security events as they happen: what is sent, how to configure Gotify, ntfy or a generic webhook, and what a notification never contains.
+
+A blocked request is the event most worth hearing about at once. An agent that tries to send a credential to a host it is not bound to, to reach the vault, or to use a revoked key is either buggy or being steered. Ferrowarden can send these events to your phone or your chat as they happen.
 
 Notifications are **best effort** and **optional**: nothing is sent unless you configure a sender, and a slow or broken notifier never delays or fails a request. They are an alert, not an audit trail. For history, use the [event sinks](events.md#sinks-and-configuration).
 
@@ -58,7 +60,7 @@ A notification is built **only** from an allow-list of event fields:
 | source IP, request id, timestamp | |
 | counts | Failures in the window, events dropped, occurrences suppressed |
 
-Never in a notification: credential values, tokens, URLs with their query (and, outside the approval prompt, their path), header names or values, request or response bodies, the master password, the `api_prefix`, anything Vaultwarden said, or any free-text `details` of an event. This is enforced in code, not by convention: `EventFields::from_event` is the one function that reads an event for a notification, it reads exactly the fields above, and every title, message and webhook `event` object is built from its output. Tests build hostile events (URLs with userinfo, path, query, fragment and placeholders; details carrying header text, bodies and a secret-looking value) for every category and check what Gotify, ntfy and the webhook would put on the wire.
+Never in a notification: credential values, tokens, URLs with their query (and, outside the approval prompt, their path), header names or values, request or response bodies, the master password, the `api_prefix`, anything the vault backend said, or any free-text `details` of an event. This is enforced in code, not by convention: `EventFields::from_event` is the one function that reads an event for a notification, it reads exactly the fields above, and every title, message and webhook `event` object is built from its output. Tests build hostile events (URLs with userinfo, path, query, fragment and placeholders; details carrying header text, bodies and a secret-looking value) for every category and check what Gotify, ntfy and the webhook would put on the wire.
 
 Example, as shown on the phone:
 
@@ -203,7 +205,7 @@ The `approval` category is on by default, because an approval nobody hears about
 | approval id, when it closes | |
 | link | `<ui.public_url>/approvals/<id>` when `ui.public_url` is set (it leads to a page that needs no sign-in: it approves with an approver's one-time code, and the prompt says so); otherwise the text says to open the Approvals page of the admin UI |
 
-Still never in it: credential values (none has been read yet), the query string, headers, the body, tokens or anything Vaultwarden said. The path is chosen by the agent: treat it as text from the agent. If a notifier crossing a network you do not control is a concern, use an `https://` notifier, or leave `approval` out of `events` and watch the Approvals page of the admin UI instead.
+Still never in it: credential values (none has been read yet), the query string, headers, the body, tokens or anything the vault backend said. The path is chosen by the agent: treat it as text from the agent. If a notifier crossing a network you do not control is a concern, use an `https://` notifier, or leave `approval` out of `events` and watch the Approvals page of the admin UI instead.
 
 > **Ferrowarden: approval needed**
 > Key "homelab-agent" (id 3f2b8c1e) wants to use proxmox_root for GET pve.example.com:8006/api2/json/nodes. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
@@ -218,7 +220,9 @@ A request that uses a **payment card** ([approvals.md](approvals.md#cards-every-
 A request to **create a credential** ([managed-credentials.md](managed-credentials.md)) sends the same prompt, in the same category, with what the agent asked for instead of a request: the key, the credential name, the username, the URLs, the length and character set of the password, whether the new item will need approval too, and the collection it goes to. There is no method, target or path (`kind` is `create` and the `approval` member has a `create` object), and no value: none has been generated yet. The names and URLs are chosen by the agent, so they are cleaned like every other field.
 
 > **Ferrowarden: approval needed**
-> Key "homelab-claude" (id 3f2b8c1e) wants to create the credential agent_keycloak_admin with username admin for https://keycloak.example.com in the collection Ferrowarden managed: a 32-character alphanumeric password that Ferrowarden generates and the agent never sees. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC. If an approval is opened and no notifier is configured, Ferrowarden logs a warning once; the admin UI and the admin API still work.
+> Key "homelab-claude" (id 3f2b8c1e) wants to create the credential agent_keycloak_admin with username admin for https://keycloak.example.com in the collection Ferrowarden managed: a 32-character alphanumeric password that Ferrowarden generates and the agent never sees. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
+
+If an approval is opened and no notifier is configured, Ferrowarden logs a warning once; the admin UI and the admin API still work.
 
 ## The rotation digest
 
@@ -259,7 +263,7 @@ The notifier URLs are operator configuration and are not subject to the agent ta
 - A request to a notifier's **host name** is refused with `403` and reason `target_blocked`, on any port, even if the name is also in `allowed_targets`.
 - An **IP address** that a notifier name resolves to (or an IP-literal notifier URL) is refused on the notifier's port, in the pre-flight check and again when the connection is made. A different host name that resolves to the notifier's address, listed in `allowed_targets` or not, is refused on the notifier's port all the same: an `allowed_targets` entry opens a name to private addresses, it cannot open a notification endpoint. (The test stack therefore runs its notification sink in a container of its own.)
 
-A trailing dot (`gotify.lan.`) names the same host and is refused the same way. If a notifier's host name can't be resolved, the addresses it last resolved to stay on the deny list; if it has never resolved, forwarding is paused until it does (see [security.md](security.md#14-outbound-target-policy-ssrf-protection)). The deny list is checked in the same two places as the vault-endpoint block: the pre-flight check of the target URL and the DNS resolver the outbound connection uses. Forwarded requests never follow redirects.
+A trailing dot (`gotify.lan.`) names the same host and is refused the same way. If a notifier's host name cannot be resolved, the addresses it last resolved to stay on the deny list; if it has never resolved, forwarding is paused until it does (see [security.md](security.md#14-outbound-target-policy-ssrf-protection)). The deny list is checked in the same two places as the vault-endpoint block: the pre-flight check of the target URL and the DNS resolver the outbound connection uses. Forwarded requests never follow redirects.
 
 ## Testing the setup
 

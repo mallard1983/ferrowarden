@@ -70,7 +70,7 @@ sequenceDiagram
     end
 ```
 
-A card use, an item whose cap is 0, a create and a rotate are approved for **one request** or operation: the approval is used up by it and no grant is made ([Two kinds of approval](#two-kinds-of-approval), [Cards](#cards-every-use)). The agent's own key can never decide, and the admin key alone cannot either: approving without the admin UI takes an approver's one-time code.
+A card use, an item whose cap is 0, a create and a rotate are approved for **one request** or operation: the approval is used up by it and no grant is made ([Two kinds of approval](#two-kinds-of-approval), [Cards](#cards-every-use)). Who can decide is described at the top of this page and under [Deciding](#deciding).
 
 ## Two kinds of approval
 
@@ -101,7 +101,7 @@ Payment cards are different from every other credential, and Ferrowarden treats 
 - **Binding.** A card has no URIs. It is usable only through a `ferrowarden_uris` field, like a secure note; a card without one is left out and counted as `card_unbound`. The bare `{{vault:NAME}}` password selector is not valid for a card.
 - **Only over https.** A card value is sent only to an `https://` URL, whatever its binding says and even with `allow_http_credentials` on or `enforce_credential_hosts` off: anything else is `403` before anyone is asked. A target behind a private CA needs `forward_ca_file`.
 - **Checked again after the wait.** When a held request is approved, every check runs again on the vault, the bindings and the target policy as they are then, before any value is read: a card whose binding changed meanwhile, or a request whose cards changed (`400`), is refused, and the approval is used up.
-- **The answer is scrubbed of card shapes.** The number is scrubbed like a password and in the other ways it is written (digits only, groups of four with spaces, dashes or plus signs, 4-6-5 for an Amex). The security code and the expiry are too short to scrub by value without shredding responses, so they are not scrubbed by value; instead a response to a request that used a card is also scrubbed of JSON members named like a security code (`cvv`, `cvc`, `cvv2`, `cvc2`, `security_code`, `card_code`, and `code` only inside an object that also has a card-number-like member) or like an expiry (`exp_month`, `exp_year`, `expiry` and the like), of `cvv=...` parameters, and of any 13 to 19 digit sequence that passes the Luhn check and starts like a card number. A response body that is not text is not returned at all (the body says it was withheld; the status and the scrubbed headers are). A request that uses a card cannot `capture` a session (`400`), and no request stores a captured value that holds a card number (`card_number`). See [security.md](security.md).
+- **The answer is scrubbed of card shapes.** The number is scrubbed like a password and in the other ways it is written (digits only, groups of four with spaces, dashes or plus signs, 4-6-5 for an Amex). The security code and the expiry are too short to scrub by value without shredding responses, so they are not scrubbed by value; instead a response to a request that used a card is also scrubbed of JSON members named like a security code (`cvv`, `cvc`, `cvv2`, `cvc2`, `security_code`, `card_code`, and `code` only inside an object that also has a card-number-like member) or like an expiry (`exp_month`, `exp_year`, `expiry` and the like), of `cvv=...` parameters, and of any 13 to 19 digit sequence that passes the Luhn check and starts like a card number. A response body that is not valid UTF-8 is not returned at all (the body says it was withheld; the status and the scrubbed headers are). A request that uses a card cannot `capture` a session (`400`), and no request stores a captured value that holds a card number (`card_number`). See [security.md](security.md).
 
 The same hold-then-retry flow, reuse of an open approval, denial cooldown and per-key limits apply as for the other kinds. Revoking the key, changing its policy or locking the vault clears open card approvals and approved ones that were not used yet.
 
@@ -209,7 +209,7 @@ The approver recorded is the approver's name, and the events say `via` `link`.
 
 **Anyone who can reach the page can lock out code approvals.** The lockout of wrong codes is shared by the admin API and this page, and its instance-wide limit (10 wrong codes in 15 minutes, from any addresses) holds for everyone. Someone who can reach the notification page and knows or guesses a pending approval id can spend those failures on purpose, and then no code is accepted anywhere until the window passes. That fails closed: nothing is approved by mistake, and **approving in the admin UI keeps working** because it takes a sign-in, not a code. It is one more reason not to expose the UI port to the public internet: keep it on an internal network or behind a VPN or an authenticating proxy, and send the notification link to people who can reach it.
 
-**Admin API** (the admin key; an approval also needs an approver's one-time code, listing, denying and ending a grant need the key only):
+**Admin API** (the admin key; approving also needs an approver's one-time code, while listing, denying and ending a grant need the key only):
 
 | Route | |
 |---|---|
@@ -244,7 +244,7 @@ Requests that wait on an approval that is already open do not count against the 
 
 A new approval sends **one** notification, in the category `approval`. It is on by default whenever a notifier is configured: an approval nobody hears about is useless. Decisions and expiry do not notify by default; they are [events](#events-and-metrics). The prompt has the agent key name, the credential names, the method, the target host (with the port when it is not the default), the path **without the query string**, cut to 200 characters, the approval id, when it closes and a link.
 
-The prompt carries the **path**, which other notifications do not (they show the host only). You need it to decide, and the query string, headers and body are still never included. A path can still hold something the agent chose to put there: the agent writes it. Never a credential value: Ferrowarden has not read one yet. See [notifications.md](notifications.md#the-approval-prompt).
+The prompt carries the **path**, which other notifications do not (they show the host only). You need it to decide, and the query string, headers and body are still never included. The agent writes the path, so it can hold anything the agent chose to put there. Ferrowarden has not read a credential value from the vault at this point, so none can come from there. See [notifications.md](notifications.md#the-approval-prompt).
 
 The link is `<ui.public_url>/approvals/<id>`. Set `ui.public_url` to the address you reach the admin UI at: an absolute `https://` URL, or `http://` only with `ui.insecure_http`. Without it, the prompt says to open the Approvals page of the admin UI. If an approval is opened and no notifier is configured, Ferrowarden logs a warning once; the UI and the API still work.
 

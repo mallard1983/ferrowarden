@@ -1,10 +1,12 @@
-# CI/CD Pipeline
+# CI/CD pipeline
+
+This page describes how Ferrowarden is built, tested and released in CI. It is for contributors and maintainers; operators do not need it to run Ferrowarden.
 
 > **Status:** the **GitHub Actions** workflow (`.github/workflows/test.yml`) runs on every push to [github.com/mallard1983/ferrowarden](https://github.com/mallard1983/ferrowarden/actions) — formatting, clippy, unit tests and the full Docker integration suite. The **GitLab CI** file is still an untested draft; known unknowns are called out inline.
 
 ---
 
-## What the Pipeline Needs to Do
+## What the pipeline needs to do
 
 ```
 push → build → unit tests → integration tests → (optional) build Docker image
@@ -20,7 +22,7 @@ The integration tests (`tests/integration.rs`) require the full Docker Compose s
 
 Place `.gitlab-ci.yml` at the repo root. A draft is provided at `.gitlab-ci.yml` in this repository.
 
-### Runner Requirements
+### Runner requirements
 
 The unit test job requires only a standard GitLab runner with Docker executor.
 
@@ -38,7 +40,7 @@ With the Docker executor, `localhost` in the job container is the job's own loop
 
 > **Unknown:** Whether the job container can reach the published ports of the dind service in your runner setup. If the `until curl` health checks in `dev-setup.sh` time out, check the service alias and the network mode of the runner.
 
-### Draft Pipeline
+### Draft pipeline
 
 See [`.gitlab-ci.yml`](../.gitlab-ci.yml).
 
@@ -48,11 +50,11 @@ See [`.gitlab-ci.yml`](../.gitlab-ci.yml).
 
 `.github/workflows/test.yml` is in use and passing. Its actions are pinned to commit SHAs and the token is read-only (`permissions: contents: read`).
 
-### Services vs Docker Compose
+### Services versus Docker Compose
 
 GitHub Actions supports `services:` for simple containers but not Docker Compose stacks. The integration test workflow uses `docker compose` directly (the runner has Docker available).
 
-> **Unknown:** Whether `docker compose` is available on GitHub-hosted runners by default. As of mid-2024 it is available on `ubuntu-latest`, but this may change. If not available, `pip install docker-compose` or `apt-get install docker-compose-plugin` may be needed.
+`docker compose` (Compose v2) is available on the GitHub-hosted `ubuntu-latest` runners the workflow uses. If a runner image does not have it, install the `docker-compose-plugin` package.
 
 ### Secrets
 
@@ -146,9 +148,9 @@ It checks the working tree as it is on disk, committed or not. On failure it pri
 
 ---
 
-## Release Workflow
+## Release workflow
 
-`.github/workflows/release.yml` builds the release binaries. It is separate from the test workflow and never publishes anything.
+`.github/workflows/release.yml` builds the release binaries. It is separate from the test workflow and does not publish anything: a person publishes the draft.
 
 - **Trigger.** A push of a tag `v*` (the tag must equal `v` plus the `Cargo.toml` version), or a manual run. A manual run is a dry run: it builds, packages, writes the SBOM and keeps them as workflow artifacts for 14 days, and cannot upload, because the upload jobs run only for a tag push.
 - **The tag's signature.** On a tag push, `verify-tag` runs first: the tag must be an annotated tag signed with an SSH key that the repository owner has on GitHub as a signing key (read from `users/<owner>/ssh_signing_keys`, never from the repository). An unsigned or lightweight tag, or a signature by any other key, stops the release before anything is built.
@@ -176,7 +178,7 @@ For the maintainer, in order. The signing and publishing steps are in [verifying
 7. **Verify the draft release** the workflow makes: the files, one archive, the checksums, the provenance and the SBOM, with the commands in [verifying-releases.md](verifying-releases.md). Then paste the release notes and publish it.
 8. **After publishing**, set `UPGRADE_FROM_TAG` in `scripts/ci-deploy-check.sh` to the new tag.
 
-## The Test Stack in CI
+## The test stack in CI
 
 The test stack runs one Ferrowarden against one Vaultwarden account (see [native-vault.md](native-vault.md)): `ferrowarden` with the native backend, on port 3000 (admin UI 3001, metrics 9095). Two more instances run beside it against the same account, each with one setting switched on so the default one keeps proving the default: `ferrowarden-cards` (`vault.allow_cards = true`; ports 3002, 3003, 9096; the card tests) and `ferrowarden-hidden` (`vault.allow_hidden_passwords = true`; ports 3004, 3005, 9097; the opt-in tests for the seeded item whose collection hides its password, see [native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them)). Each has its own keys volume and agent key (`dev-setup.*` writes `FERROWARDEN_TEST_CARDS_*` and `FERROWARDEN_TEST_HIDDEN_*` to `.env.test`). **Every instance also has a pool of test approvers** (`test-approver-1` to `test-approver-12`, `FERROWARDEN_TEST_APPROVERS` changes the number): approving through the admin API or a notification link needs an approver's one-time code ([read-write-credentials.md](read-write-credentials.md#approvers-and-their-codes)), so `dev-setup.*` enrol the pool through the CLI (`docker compose exec -T <service> /app/ferrowarden approver add NAME`) and write the `otpauth://` links, one per line, to `secrets-test/test_approvers`, `test_cards_approvers`, `test_hidden_approvers` and `test_kv_approvers` (mode 600; never printed). `.env.test` names the files (`FERROWARDEN_TEST_APPROVERS_FILE` and its `CARDS`, `HIDDEN` and `KV` variants). `ferrowarden-hidden` also runs with `ui.local_accounts` on, and `dev-setup.*` add the account `test-ui-admin` to it (`ferrowarden ui-account add`, a generated password on stdin) and write its name, password and link to `secrets-test/test_hidden_ui_accounts` (`FERROWARDEN_TEST_HIDDEN_UI_ACCOUNTS_FILE`; mode 600, never printed, searched for by the secret gate) for the `test_local_ui_*` tests, which skip on the KV backend. A code works once per approver and 30-second step, so a test takes an approver that has not been used in the current step, and waits for the next only when the whole pool has been; the tests make the codes with their own TOTP. The secret gate searches the logs, events and metrics for the approvers' secrets, and not for the six-digit codes: a code is short enough to match ordinary numbers (ports, durations, timestamps), is dead after 90 seconds and cannot be used twice. The tests that send wrong codes add to the lockout of the instance (5 per client address, 10 in all, in 15 minutes): a run adds a few, so do not run the suite more than three times in 15 minutes against one stack. The integration job runs, in this order:
 
@@ -210,7 +212,7 @@ Account setup, the seeders and the API key script (`docker/bw-register.js`, `bw-
 
 When a Vaultwarden release comes out, move the pair forward: the new release becomes the first row, the old one the second, and recapture the [web-vault fixture](native-vault.md#how-formats-are-verified) from the new release.
 
-## The KV Stack in CI
+## The KV stack in CI
 
 The second way to run the same suites (#75, [kv-backend.md](kv-backend.md#how-it-is-tested)): the **KV backend against a real OpenBao or HashiCorp Vault server**, with no Vaultwarden. It is the same Compose project (`docker-compose.test.yml`, `ferrowarden-test`), and the services are:
 
@@ -250,7 +252,7 @@ In `.github/workflows/test.yml`, the job `integration-kv` has a matrix of two en
 
 Each runs, in order: `scripts/dev-setup.sh`, the integration suite, the MCP suite and the secret gate (with `FERROWARDEN_TEST_BACKEND=kv`: the KV instance's log, events and metrics, and the root token, the unseal key, the role ID and secret ID, the KV agent key and every seeded KV value). Both are **required checks** (see the [table](#required-checks)): each is added to the ruleset once it has passed on GitHub. The images are pinned by tag, as every image in the test stack is.
 
-## Secret Gate
+## Secret gate
 
 After the integration tests, the GitHub workflow runs `scripts/check-no-secrets.sh` while the stack is still up. It collects every secret the test stack knows about (passwords, notes, custom field values and TOTP seeds from `tests/seed/credentials.json`, the password, username and note of the hidden-password item in `tests/seed/hidden.json`, the agent and admin keys from `.env.test`, the vault master password, the metrics token, and any agent token the integration tests created through the UI, which they write to `target/integration-secrets.txt`), and every session token the mock API's login services issued during the run, and every password Ferrowarden generated for a created credential and sent to the mock's setup API (the same `/__issued__` list, kind `created_password`), and every password a rotation generated and the agent set at the mock's rotating service (kind `rotated_password`; the password the service was set up with is kind `rotating_password`, and the gate requires at least one of each) (the gate reads them from the mock's `/__issued__` endpoint, raw and URL-encoded, for [captured sessions](sessions.md)), then greps the logs, the security event file and a scrape of the Prometheus `/metrics` (fetched with the metrics token from the published port) of each Ferrowarden instance (`ferrowarden` on 9095, `ferrowarden-cards` on 9096 and `ferrowarden-hidden` on 9097; `FERROWARDEN_GATE_SERVICES` selects others) for each of them (fixed-string) and fails if any appears. The test stack enables the file sink at `/data/events/events.jsonl` inside the container (on the `ferrowarden-keys` volume, because the root filesystem is read-only); the script copies it out with `docker compose cp`, so no host directory is mounted and host UIDs do not matter. Secret values are never printed, only the name of the leaked item. It needs `python3` (preinstalled on `ubuntu-latest`). To see it fail, pass an extra file containing a seeded password: `bash scripts/check-no-secrets.sh some-file`. With `FERROWARDEN_TEST_BACKEND=kv` it checks the KV stack instead ([above](#the-kv-stack-in-ci)): `ferrowarden-kv` on 9098, and the KV server's root token and unseal key, the role ID and secret ID, the KV agent key and every seeded KV value as the secrets. The checks for generated passwords (`created_password`), for the rotating service's passwords (`rotating_password`) and for the passwords a rotation generated (`rotated_password`) apply in both modes (the KV instance creates and rotates under `vault.kv.managed_prefix`, #75 part 3): each needs at least one value from the run, and a passing gate says none of them is in the logs, events or metrics of the instance. It also requires at least one issued session token (every kind except those three password kinds).
 
@@ -258,7 +260,7 @@ The integration job runs against the hardened `docker-compose.test.yml` (read-on
 
 ---
 
-## Separating Unit and Integration Tests
+## Separating unit and integration tests
 
 The integration tests are gated behind the `FERROWARDEN_INTEGRATION` environment variable. Without it, `cargo test` skips them entirely and only runs unit tests.
 
@@ -273,7 +275,7 @@ cargo test
 FERROWARDEN_INTEGRATION=1 cargo test --test integration -- --test-threads=1
 ```
 
-A pipeline that only wants fast feedback on every push can skip integration tests and run them only on merge requests or on a schedule.
+A pipeline that wants fast feedback on every push can skip the integration tests and run them only on merge requests or on a schedule.
 
 ---
 
@@ -304,11 +306,11 @@ cache:
 
 ---
 
-## The Test Stack: Its Own Project and Secrets
+## The test stack: its own project and secrets
 
 `docker-compose.test.yml` sets `name: ferrowarden-test`, so the test stack is a Compose project of its own, whatever directory it runs from. Its containers, volumes (`ferrowarden-test_...`) and networks are separate from the production stack's (`docker-compose.yml`, project `ferrowarden` by default). Its secrets are in `secrets-test/` (git-ignored), not in `secrets/`: the setup run writes `bw_client_id` and `bw_client_secret` of the test account there, and would otherwise overwrite a production deployment's files. The setup scripts, the secret gate (`scripts/check-no-secrets.sh`), the CI workflows and the integration test (the master password, `secrets-test/bw_master_password`) all use that directory. Production (`docker-compose.yml`, `secrets/`) is unchanged. Always start the test stack with `-f docker-compose.test.yml` (the setup scripts do), which carries the project name.
 
-### Cleaning up a test stack made before this change
+### Cleaning up a test stack from an earlier version
 
 Earlier versions ran the test stack in the same project as production (named after the checkout directory, `ferrowarden`) with its secrets in `secrets/`. The new stack starts empty and ignores that one, so the old one is only leftovers, and it may have left production in a mixed state. These commands are for you to run yourself, after reading them. **Anything with `down -v` or `volume rm` deletes volumes, and their data cannot be recovered.**
 
@@ -327,10 +329,10 @@ Earlier versions ran the test stack in the same project as production (named aft
 
 ---
 
-## Known Issues and Gotchas
+## Known issues
 
 **`--test-threads=1` is required for integration tests.**
-The 11 integration tests share mock-api state and must run serially. Without this flag, two tests that modify the mock state will race.
+The integration tests share mock-api state (and the instance's rate limits and lockouts), so they must run serially. Without this flag, two tests that modify that state will race.
 
 **Ferrowarden needs a moment to log in and sync at startup.**
 The dev-setup script waits for `GET /v1/admin/status` before it creates the test agent key. In CI the Docker network round-trip may be slower. If tests fail with "vault locked" or connection refused on the first few runs, increase the wait time in `scripts/dev-setup.sh`.
@@ -343,4 +345,4 @@ If running on a Windows GitHub Actions runner, use the MSVC toolchain:
 The GNU toolchain requires MinGW and will fail to build `ring`.
 
 **Docker volume ownership.**
-The first run creates named volumes. If a previous run left behind a root-owned volume (from a failed setup), the next run's `ferrowarden` container will fail to write to it. Add `docker compose down -v` at the start of the integration test job to ensure a clean state.
+The first run creates named volumes. If a previous run left behind a root-owned volume (from a failed setup), the next run's `ferrowarden` container fails to write to it. Add `docker compose down -v` at the start of the integration test job to start from a clean state.

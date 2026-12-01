@@ -1,16 +1,16 @@
 <img src="../branding/assets/png/banners/ferrowarden-docs-header.png" width="100%" alt="">
 
-# Security Model
+# Security model
 
-This document describes what Ferrowarden is designed to protect against, the security properties it aims to provide, the design decisions behind them, and the limits of its protection. Ferrowarden is a sidecar to [Vaultwarden](https://github.com/dani-garcia/vaultwarden), not a fork or replacement, and is not affiliated with or endorsed by the Vaultwarden or Bitwarden projects. No independent security audit has been published. To report a vulnerability, follow the [Security Policy](../SECURITY.md).
+This page covers what Ferrowarden is designed to protect against, the security properties it aims to provide, the design decisions behind them, and the limits of its protection. It is for anyone deciding whether to trust Ferrowarden with credentials. Ferrowarden is a sidecar to your vault ([Vaultwarden](https://github.com/dani-garcia/vaultwarden), [OpenBao](https://openbao.org) or HashiCorp Vault), not a fork or replacement, and is not affiliated with or endorsed by the Vaultwarden, Bitwarden, OpenBao or HashiCorp projects. No independent security audit has been published. To report a vulnerability, follow the [Security Policy](../SECURITY.md).
 
-**Transparency is intentional.** Every design decision here has a rationale, and the limits are stated next to the properties. If something seems like it should be here and is not, that is a gap worth reporting.
+Every design decision here has a rationale, and the limits are stated next to the properties. If something that should be here is missing, that is a gap worth reporting.
 
 ---
 
-## Threat Model
+## Threat model
 
-### Who We Trust
+### Who we trust
 
 | Actor | Trust Level | Rationale |
 |---|---|---|
@@ -19,7 +19,7 @@ This document describes what Ferrowarden is designed to protect against, the sec
 | Vaultwarden | Full trust | Chosen by the operator; runs on the same host |
 | Docker daemon | Full trust | Same host; controls container isolation |
 
-### Who We Do Not Trust
+### Who we do not trust
 
 | Actor | Threat | Mitigation |
 |---|---|---|
@@ -33,33 +33,33 @@ This document describes what Ferrowarden is designed to protect against, the sec
 | A network observer between agent and Ferrowarden | Reads credentials in transit | Native TLS (rustls) is enabled by default; TLS should be disabled only when both agent and Ferrowarden run on the same host (Ferrowarden warns at startup when it is off, but does not enforce this) |
 | Another container or process on the internal Docker network | Reads decrypted credential values off the wire between the vault component and Ferrowarden | There are none: the only traffic to Vaultwarden is the login and the encrypted vault, over verified HTTPS, and a value is decrypted inside Ferrowarden only for the request that needs it |
 
-### Out of Scope
+### Out of scope
 
 The following threats are explicitly out of scope. Mitigation requires infrastructure choices beyond Ferrowarden's responsibility:
 
 - **Host-level compromise**: If an attacker gains code execution on the Ferrowarden host, they can read Ferrowarden's memory or the secret files. This is a physical/OS security problem.
 - **Vaultwarden vulnerabilities**: Ferrowarden depends on Vaultwarden's security. Keep Vaultwarden updated.
 - **Credential theft at the target service**: Once Ferrowarden forwards a request, the credential is in the target's logs and memory. This is the same risk as any HTTP client.
-- **Agent key theft**: If the agent key is compromised, an attacker can use Ferrowarden to make API calls to any service whose credentials are in the vault. Rotate keys immediately if compromised (see [Operations](operations.md)).
+- **Agent key theft**: If the agent key is compromised, an attacker can use Ferrowarden to make the API calls that key's policy allows. Rotate keys immediately if compromised (see [Operations](operations.md)).
 
 ---
 
-## Security Properties
+## Security properties
 
-### 1. Credential Values Stay Out of the Agent's Context
+### 1. Credential values stay out of the agent's context
 
 The agent sends `{{vault:name}}` placeholders. The substituted values are built in Ferrowarden's memory, used for one outbound HTTP request, and zeroed (every copy Ferrowarden makes is wiped; the HTTP library holds its own copy of what it sends, see [property 2](#2-memory-zeroing-on-drop)). Four controls stop the agent from getting a value back:
 
 1. **Credential host binding** (property 13) — a credential is only sent to the hosts listed in its vault item's URIs, so the agent cannot send it to a service that reflects it.
 2. **Outbound target policy** (property 14) — the vault endpoint, cloud metadata and other internal addresses cannot be used as targets.
-3. **Exact-value scrubbing** (property 8) — every substituted secret value (passwords, notes, hidden and text fields, card numbers) is removed from the response body and response headers, in its raw, JSON-escaped, URL-encoded and base64 forms. Usernames, TOTP codes, boolean fields and values shorter than 4 characters are not matched by value (property 8). Error messages are fixed text that never includes a value or the target URL.
-4. **URL-free errors** — forward errors never include the target URL, which contains substituted values.
+3. **Exact-value scrubbing** (property 8) — every substituted secret value (passwords, notes, hidden and text fields, card numbers) is removed from the response body and response headers, in its raw, JSON-escaped, URL-encoded and base64 forms. Usernames, TOTP codes, boolean fields and values shorter than 4 characters are not matched by value (property 8).
+4. **URL-free errors** — error messages are fixed text; they never include a value or the target URL, which contains substituted values.
 
 **What this means:** Credential values are not part of the agent's request or response, so a model provider logging the conversation does not see them, and an agent that echoes back its context does not echo a value. This holds while the controls above are in place and the credential is bound only to services that do not transform and return it (see below).
 
 **What this does not mean:** It does not prevent the agent from learning that a credential exists (it can list credential names). A target that is *bound* to a credential could still transform it into an unrecognisable form (e.g. reversed, or base64 inside a larger string) and return it — only bind credentials to the services they belong to. It does not prevent the agent from making API calls that would indirectly expose data.
 
-### 2. Memory Zeroing on Drop
+### 2. Memory zeroing on drop
 
 With the native backend a credential value is **decrypted on demand**: only the requested field, for the one request that needs it, into a `Zeroizing<String>` (from the `zeroize` crate). The vault itself stays ciphertext in memory. When the value is dropped — when the request is finished, after the response has been scrubbed (the value is alive during the outbound call, because the scrub set borrows it) — the crate overwrites the memory location with zeros. The vault keys are `Zeroizing` buffers too.
 
@@ -67,9 +67,9 @@ With the native backend a credential value is **decrypted on demand**: only the 
 
 **What is wiped, and what is not.** Every copy that Ferrowarden itself makes of a secret is in a `Zeroizing` buffer, sized up front so that it is never moved by growth: the substituted URL, header values and body of a forwarded request (the header values and the body are handed to the HTTP library as the very buffers Ferrowarden made, which are wiped when the library drops them), the login hash and second-factor code of an admin UI sign-in, the manual unlock password, the AppRole login and the KV write bodies, and a new agent key's token. A request body that arrives with a secret in it (the unlock password) is wiped after it is parsed, when nothing else holds it.
 
-**Limitation:** the HTTP stack keeps copies that cannot be wiped from Rust: the bytes hyper writes to the socket (for a forwarded request that includes the credential value in its headers, URL and body; for the Vaultwarden login, the API key secret), the `Url` object that holds the target URL with its substituted values for the life of the request, the response buffer of a created agent key's token, serde_json's scratch space when it parses a string with escapes (a JSON request body that holds a secret, the Vaultwarden token response), and the response buffer of a forwarded answer before scrubbing. These live for the request and are freed, not overwritten. The decrypted value never passes through a response of the *vault*, so unlike the deprecated bw-serve backend there is no copy of it in an HTTP response buffer.
+**Limitation:** the HTTP stack keeps copies that cannot be wiped from Rust: the bytes hyper writes to the socket (for a forwarded request that includes the credential value in its headers, URL and body; for the Vaultwarden login, the API key secret), the `Url` object that holds the target URL with its substituted values for the life of the request, the response buffer of a created agent key's token, serde_json's scratch space when it parses a string with escapes (a JSON request body that holds a secret, the Vaultwarden token response), and the response buffer of a forwarded answer before scrubbing. These live for the request and are freed, not overwritten. The decrypted value never passes through a response of the *vault*, so unlike the removed `bw serve` backend there is no copy of it in an HTTP response buffer.
 
-### 3. Admin Key Never Comes From a Config File
+### 3. Admin key never comes from a config file
 
 The `admin_key` field in the `Config` struct is marked `#[serde(skip)]`. It cannot be set from `ferrowarden.toml`. It comes from the environment variable `FERROWARDEN_ADMIN_KEY` or, in a container, from the file named by `FERROWARDEN_ADMIN_KEY_FILE` (a Docker secret). Ferrowarden reads that file itself, into `Zeroizing` memory, and never exports the value into its own environment. The notifier tokens and the unlock password file follow the same rules.
 
@@ -79,7 +79,7 @@ The `admin_key` field in the `Config` struct is marked `#[serde(skip)]`. It cann
 
 **The 32-character minimum is enforced at startup.** A short key expands the brute-force search space to an attackable range. 32 random alphanumeric characters provides ~190 bits of entropy — well beyond any feasible attack.
 
-### 4. Constant-Time Token Comparison
+### 4. Constant-time token comparison
 
 **Admin key:** the presented key and the configured one are hashed with SHA-256 and the digests compared in constant time (`subtle`), so the time does not depend on where they differ, and a different length does not end the comparison early.
 
@@ -87,7 +87,7 @@ The `admin_key` field in the `Config` struct is marked `#[serde(skip)]`. It cann
 
 **Why this matters:** A naive string comparison (`==` or `strcmp`) returns early on the first mismatched byte. An attacker who can measure response time can determine how many bytes of their guess were correct, iterating toward the full key. Constant-time comparison eliminates this timing channel.
 
-### 5. Credential Name Validation Before Vault Calls
+### 5. Credential name validation before vault calls
 
 Before fetching any credential value, Ferrowarden validates all placeholder names against the in-memory cache. If any name is unknown, the entire request is rejected immediately.
 
@@ -97,13 +97,19 @@ The cache is populated at unlock time and refreshed every `refresh_interval_secs
 
 Values are decrypted by **item id**, not by name, so a name search can never return a different item than the one validated. If two login items share a name, the name is rejected as ambiguous (`409`) rather than guessing.
 
-### 6. No Decrypted Values on the Network
+### 6. No decrypted values on the network
 
 In the default deployment no component serves decrypted credentials over a network. Ferrowarden holds the vault as ciphertext and decrypts a field inside its own process; the connection to Vaultwarden (on the `internal: true` `vault-internal` network) carries the login and the encrypted vault only. Nothing on that network, and nothing that can reach it, can read a credential value from the wire.
 
 This is a deliberate change from 0.1.0, where `bw serve` held the whole vault decrypted and answered `GET /object/password/<id>` to anyone on the network. 0.2.0 replaced it with the native backend and 0.3.0 removed `bw serve`, which took Node.js, the Bitwarden CLI and its npm dependency tree out of the trust base along with one container from the deployment.
 
-### 6b. The Vaultwarden Web Vault Is User-Facing
+### 6a. Internal TLS between Ferrowarden and Vaultwarden
+
+Ferrowarden refuses plain-HTTP vault URLs (the one exception is a loopback address, `localhost` or `127.0.0.1`, which is accepted for tests and local development and is never what the Compose files use), so Vaultwarden serves HTTPS on the `vault-internal` network. A one-shot `internal-certs` service creates a private CA (10 years, renewed in two phases from a year before it ends, with the old and new CA both in the published bundle during the overlap) and a certificate for `vaultwarden` (825 days, never longer than its CA, re-issued automatically within 30 days of expiry; never signed under an expired CA) in the `internal-pki` volume. Vaultwarden mounts it read-only; Ferrowarden trusts only that CA for the internal hop, through `vault.ca_file`, which points at the public copy in `internal-ca-public`. The CA private keys (the current one, and the next one while it waits) never leave the `internal-pki` volume, which Ferrowarden does not mount; the key of a replaced CA is deleted at the switch, and only its certificate is kept for the overlap. Ferrowarden reads the published bundle at startup and warns (log, admin UI status page, `vault_ca_renewal_due` in the `startup` event) when the newest CA ends within a year. `internal-certs` is `ferrowarden internal-certs`: a one-shot run of the same audited, static binary as the proxy, from the same image. The default deployment has no Node.js, no shell and no openssl for this job. It runs with no network (`network_mode: none`), a read-only root filesystem, all capabilities dropped and `no-new-privileges`, as root only because the existing `internal-pki` volume is root-owned (without capabilities, root cannot read or change files it does not own). Its keys are ECDSA P-256 in PKCS#8, created with mode 0600 and written atomically, and nothing it logs contains key material. An existing CA, including one made by an earlier release with openssl, is reused. See [tls.md](tls.md#the-internal-ca-how-it-is-made).
+
+This hop carries Vaultwarden's end-to-end-encrypted vault data and the API-key authentication, and has transport encryption and server authentication too.
+
+### 6b. The Vaultwarden web vault is user-facing
 
 Vaultwarden is the user's password manager, so its web vault is published (`127.0.0.1:8443` by default, configurable via `.env`). This is the same exposure as any self-hosted Vaultwarden: vault data is end-to-end encrypted with the master password, and the server never sees plaintext. Signups are off except while creating the first account, and the `/admin` panel is disabled because no `ADMIN_TOKEN` is set.
 
@@ -111,19 +117,13 @@ What is *not* exposed: Ferrowarden, which holds the vault keys, stays off the we
 
 Ferrowarden's target policy treats the web vault like any other internal service: an agent cannot reach the vault endpoint (`https://vaultwarden` on the internal network): it is **always** refused, whatever `allowed_targets` says (property 14). The published web vault is a different target, reached by an address and port on the host; that is a loopback or private address, so it is refused unless `allowed_targets` or `allow_private_targets` permits it like any other, and even if an agent could reach it, it would only see end-to-end-encrypted data without the master password. Do not bind a credential to the vault's own URL.
 
-### 6a. Internal TLS Between Ferrowarden and Vaultwarden
-
-Ferrowarden refuses plain-HTTP vault URLs (the one exception is a loopback address, `localhost` or `127.0.0.1`, which is accepted for tests and local development and is never what the Compose files use), so Vaultwarden serves HTTPS on the `vault-internal` network. A one-shot `internal-certs` service creates a private CA (10 years, renewed in two phases from a year before it ends, with the old and new CA both in the published bundle during the overlap) and a certificate for `vaultwarden` (825 days, never longer than its CA, re-issued automatically within 30 days of expiry; never signed under an expired CA) in the `internal-pki` volume. Vaultwarden mounts it read-only; Ferrowarden trusts only that CA for the internal hop, through `vault.ca_file`, which points at the public copy in `internal-ca-public`. The CA private keys (the current one, and the next one while it waits) never leave the `internal-pki` volume, which Ferrowarden does not mount; the key of a replaced CA is deleted at the switch, and only its certificate is kept for the overlap. Ferrowarden reads the published bundle at startup and warns (log, admin UI status page, `vault_ca_renewal_due` in the `startup` event) when the newest CA ends within a year. `internal-certs` is `ferrowarden internal-certs`: a one-shot run of the same audited, static binary as the proxy, from the same image. The default deployment has no Node.js, no shell and no openssl for this job. It runs with no network (`network_mode: none`), a read-only root filesystem, all capabilities dropped and `no-new-privileges`, as root only because the existing `internal-pki` volume is root-owned (without capabilities, root cannot read or change files it does not own). Its keys are ECDSA P-256 in PKCS#8, created with mode 0600 and written atomically, and nothing it logs contains key material. An existing CA, including one made by an earlier release with openssl, is reused. See [tls.md](tls.md#the-internal-ca-how-it-is-made).
-
-This hop carries Vaultwarden's end-to-end-encrypted vault data and the API-key authentication, and has transport encryption and server authentication too.
-
-### 7. No Redirect Following
+### 7. No redirect following
 
 Ferrowarden's HTTP client is configured with `redirect::Policy::none()`, so it does not follow HTTP redirects.
 
 **Why this matters:** A target service could respond with a redirect to an attacker-controlled URL. If Ferrowarden followed the redirect, the credential value in the original request's Authorization header could be forwarded to that URL. With redirect following disabled, this attack does not apply — the agent receives the redirect response and decides whether to follow it.
 
-### 8. Response Scrubbing
+### 8. Response scrubbing
 
 First, every credential value substituted into the request is removed from the response body, every response header value, and any error message — in its raw form and its JSON-escaped, URL-encoded, and base64 (standard and URL-safe, padded and unpadded) encodings. Values shorter than 4 characters are not exact-matched (they would shred ordinary text), and usernames, TOTP codes and boolean fields are not exact-matched at all ([what is scrubbed](#13-credential-host-binding)); payment card codes and expiries are handled by shape instead (property 23). The URL-encoded form is matched with upper and lower case hex. A UTF-8 body that is JSON is checked **member by member, duplicate members included** (a parsed value keeps only the last of two members with one name, so an earlier one is looked at in the text): every string, member name and number, decoded, so a value the target escaped in a way the text match does not know is found too (PHP's `\/`, Go's `\u0026`, every character as `\uXXXX`). A body with nothing to remove keeps its exact bytes; when replacing the value in the text leaves valid JSON with nothing left in any member (and no two members made alike), that is returned, formatting kept. Otherwise the body is scrubbed member by member and re-serialized: a replacement never breaks an escape or leaves a number unquoted, a secret that came back as a JSON number becomes the string `[REDACTED]`, and two member names that scrub alike keep both members (`[REDACTED] (2)`). Last, the text that will be returned is searched once more for every encoding of every value, so a value spread across JSON tokens is removed too. A **response header whose name** holds a value is left out whole. Matches are replaced longest first across all values. Non-UTF-8 bodies are scrubbed byte-wise and returned base64-encoded.
 
@@ -139,9 +139,9 @@ Then the body is run through a set of regex patterns that redact:
 
 **Why this matters:** A target service might echo back a credential value in its response (e.g., a 401 that includes the rejected token). Without scrubbing, the agent would receive the value and it would enter its context.
 
-**Limitations:** Exact-value scrubbing catches direct echoes, but a target can transform a value in ways no scrubber recognises. This is why host binding (property 13) is the primary control and scrubbing is defense in depth. The regex patterns cannot catch all formats of credentials the request did *not* use. The scrubber errs on the side of false positives (over-redacting) rather than false negatives.
+**Limitations:** Exact-value scrubbing catches direct echoes, but a target can transform a value in ways no scrubber recognises. This is why host binding (property 13) is the primary control and scrubbing is defence in depth. The regex patterns cannot catch all formats of credentials the request did *not* use. The scrubber errs on the side of false positives (over-redacting) rather than false negatives.
 
-### 9. Auth Headers Never Forwarded; `x-fw-*` Namespace Reserved
+### 9. Auth headers never forwarded; `x-fw-*` namespace reserved
 
 There are two separate protections:
 
@@ -151,11 +151,11 @@ There are two separate protections:
 
 **Why this matters:** Together these two properties mean the agent key that made the request and the admin key cannot reach a target service in a forwarded header, whether by accident or by a malicious agent trying to exfiltrate its own key. (Other agents' keys are stored only as hashes and an agent does not hold them; the metrics token is not something an agent is given.)
 
-### 10. Native TLS (Transport Security)
+### 10. Native TLS (transport security)
 
 Ferrowarden serves HTTPS by default using rustls (a pure-Rust TLS implementation). The certificate and key are configured by the operator.
 
-**Why native TLS instead of a reverse proxy?**  Anyone who wants this level of infrastructure security is already managing their own certificate chain. A built-in TLS layer avoids the operational dependency on a correctly-configured reverse proxy and removes one failure mode (proxy misconfigured without TLS, Ferrowarden exposed unencrypted).
+**Why native TLS instead of a reverse proxy?** Anyone who wants this level of infrastructure security is already managing their own certificate chain. A built-in TLS layer avoids the operational dependency on a correctly-configured reverse proxy and removes one failure mode (proxy misconfigured without TLS, Ferrowarden exposed unencrypted).
 
 **TLS can be disabled** by setting `tls_enabled = false`. This is only acceptable when both conditions hold:
 
@@ -168,11 +168,11 @@ When TLS is disabled, Ferrowarden logs a prominent multi-line warning at startup
 
 **Crypto backend:** We use `axum-server` with the `tls-rustls-ring` feature (ring crypto provider). This is preferred over the `aws-lc-rs` backend for easier cross-platform builds, particularly on Windows development environments with MinGW toolchains.
 
-### 11. Agent Key Persistence: SHA-256 Hashing, No Plaintext on Disk
+### 11. Agent key persistence: SHA-256 hashing, no plaintext on disk
 
 When `FERROWARDEN_KEYS_FILE` is configured, agent keys survive container restarts. Only the SHA-256 hash of each token is written to disk — the plaintext token is never stored.
 
-**Why SHA-256 for tokens and not bcrypt/argon2?**  Bcrypt and argon2 exist to protect low-entropy secrets (passwords) against offline brute-force. Agent tokens are 48 random alphanumeric characters (~286 bits of entropy). SHA-256 preimage attacks against 286-bit secrets are computationally infeasible. The deliberate slowness of bcrypt/argon2 would add latency to every authentication request with no security benefit against an attacker who would need to try 2^286 values regardless of hash speed.
+**Why SHA-256 for tokens and not bcrypt/argon2?** Bcrypt and argon2 exist to protect low-entropy secrets (passwords) against offline brute-force. Agent tokens are 48 random alphanumeric characters (~286 bits of entropy). SHA-256 preimage attacks against 286-bit secrets are computationally infeasible. The deliberate slowness of bcrypt/argon2 would add latency to every authentication request with no security benefit against an attacker who would need to try 2^286 values regardless of hash speed.
 
 **What is stored:** A JSON array of entries with nine fields (`StoredKey`, `src/keys.rs`): `id`, `name`, `token_hash`, `created_at` and the key's policy, as the next paragraphs list it. The `token_hash` is the hex-encoded SHA-256 of the plaintext token. The plaintext is gone after the create response: it is not stored anywhere. In memory it is a wiped buffer that lives until the response has been written, and the HTTP stack holds a copy of the response bytes until they are sent.
 
@@ -182,13 +182,13 @@ When `FERROWARDEN_KEYS_FILE` is configured, agent keys survive container restart
 
 **Key revocation** removes the entry from the file. Revoked keys are not reloaded on restart.
 
-### 12. Hop-by-Hop Header Stripping
+### 12. Hop-by-hop header stripping
 
 The following headers are removed in both directions, from the agent's request before it is sent and from the target's response: `connection`, `proxy-connection`, `keep-alive`, `proxy-authenticate`, `proxy-authorization`, `te`, `trailer`, `transfer-encoding`, `upgrade`, and every header that a `Connection` header names. `content-length` is also dropped from the response (the body may have changed size).
 
 **Why this matters:** These headers are specific to a single hop and have no meaning when proxied. Including them could confuse the agent's HTTP client or expose internal connection details.
 
-### 13. Credential Host Binding
+### 13. Credential host binding
 
 With `enforce_credential_hosts = true` (the default), each credential may only be substituted into a request whose target matches one of the URIs on its Vaultwarden login item:
 
@@ -216,7 +216,7 @@ Placeholders may not appear in the URL's scheme, host, or port: the host is fixe
 
 **Why this matters:** Without binding, any agent can send any credential to any host it can reach — including one that simply echoes the request back (`httpbin.org/anything`), defeating every other control.
 
-### 14. Outbound Target Policy (SSRF Protection)
+### 14. Outbound target policy (SSRF protection)
 
 Every address a target resolves to is checked inside Ferrowarden's DNS resolver, so the address checked is the address connected to (no DNS-rebinding gap):
 
@@ -230,11 +230,11 @@ Host names are compared in one form: lower case, without IPv6 brackets, and with
 
 **Why this matters:** The vault endpoint must never be a forward target: it holds the whole encrypted vault and answers the API-key login. With 0.1.0's `bw serve`, which had no authentication, any agent could otherwise have forwarded `GET http://bw-serve:8087/object/password/<name>` and read every password in plaintext; the rule stayed when that backend went.
 
-### 15. Response Size Limit
+### 15. Response size limit
 
 Forwarded responses are read in chunks and rejected with `502` once they exceed `max_response_bytes` (default 10 MiB), so a hostile or broken target cannot exhaust Ferrowarden's memory.
 
-### 16. The Admin Web UI
+### 16. The admin web UI
 
 The optional [admin web UI](admin-ui.md) (`ui.bind`) accepts the **vault master password**, which decrypts the whole vault, so it is held to a stricter standard than the rest of Ferrowarden. It is off by default.
 
@@ -259,7 +259,7 @@ The optional [admin web UI](admin-ui.md) (`ui.bind`) accepts the **vault master 
 
 ---
 
-### 17. A Minimal, Read-Only Container
+### 17. A minimal, read-only container
 
 The Ferrowarden image is a static binary on `scratch`, run as UID 999 with a read-only root filesystem, no capabilities and `no-new-privileges`; Vaultwarden is the only other long-running service (a one-shot `internal-certs` container, run from the same image, makes the internal certificates; [Deployment Profiles](deployment-profiles.md)). There is no shell, package manager or `curl` to use, and nothing in the image can be modified at run time.
 
@@ -269,7 +269,7 @@ The Ferrowarden image is a static binary on `scratch`, run as UID 999 with a rea
 
 ---
 
-### 18. The Native Vault Backend
+### 18. The native vault backend
 
 `vault.backend = "native"` ([native-vault.md](native-vault.md)) is Ferrowarden's own implementation of the Bitwarden client protocol, and the default one (the other is the KV backend, [kv-backend.md](kv-backend.md)). It replaced `bw serve`, which 0.2.0 deprecated and 0.3.0 removed. What it gives:
 
@@ -308,7 +308,24 @@ The cost is that the tests no longer have an independent reference implementatio
 
 ---
 
-### 20. Captured Sessions
+### 19. The metrics listener
+
+The optional [Prometheus endpoint](metrics.md) (`metrics.bind`) is a third listener, off by default. It exposes counts and state, not secrets, but it is still an information source about your vault and your agents, so it is built to leak as little as possible and to be hard to misconfigure.
+
+| Risk | Control |
+|---|---|
+| An agent, or anything on the agent network, reading the metrics | A **separate listener** on its own port. `/metrics` does not exist on the API or UI ports, and nothing of the API or UI exists on the metrics port: it serves `GET /metrics` only (other paths `404`, other methods `405`). Do not put its port on an agent network |
+| Anyone who can reach the port reading them | A **bearer token by default** (`FERROWARDEN_METRICS_TOKEN_FILE`, read in Rust into wiped memory like the other secrets, so the value is never in the process environment; or `FERROWARDEN_METRICS_TOKEN`, which puts it there, as any variable set directly does; never in a config file). The check hashes both sides with SHA-256 and compares the digests in constant time, so neither the token nor its length can be probed by timing. Only a digest of the token is kept after start |
+| Running open by accident | A bind address that is **not loopback** with no token is **refused at start**, unless `metrics.allow_unauthenticated = true`, which logs a warning and is recorded in the `startup` event (`metrics_auth: "none"`). A token together with that flag is refused too |
+| Guessing the token | Every failure is a `401` and is counted (`ferrowarden_auth_failures_total{kind="metrics"}`); a `metrics_auth` event is emitted at most once per source address per minute, so a scan cannot flood the event stream, and it never contains the token or the presented value. Use a random token of at least 16 characters (Ferrowarden enforces the minimum; `openssl rand` makes 40) |
+| The token on the wire | With `tls_enabled = true` the listener serves TLS with the API's certificate. Without it the token and the metrics cross the network **in clear text**: Ferrowarden warns, and the port should be internal-only |
+| Secrets, URLs or names in the output | Label values come only from fixed enums and from names the administrator chose (agent key names); no URL, host, IP, header name, placeholder or value can reach a label because the label types have no field for them. Credential names are **not** exported unless `metrics.credential_labels = true`, which is capped at 500 names and logged as a warning. Tested with hostile events, against real traffic on both backends, and by the CI secret gate scanning a scrape |
+| Metrics slowing or breaking the proxy | The event consumer has its own bounded queue read with `try_send` from `emit`: a full queue only loses metrics (and counts the loss). A scrape reads in-memory state and makes no call to Vaultwarden or any other service |
+| Cardinality attacks | Nothing an agent sends becomes a label value, so an agent cannot create series. Key names and credential names are capped (1000 and 500) and overflow to `_other` |
+
+**What the metrics still tell a reader:** how many agents and credentials there are, how much traffic each agent key (by its name) sends and how often it is refused and why, when the vault was last synced and whether it is locked. That is operational intelligence about your setup. Treat the metrics endpoint, Prometheus and Grafana as part of the system you protect, and keep the token out of dashboards and chat.
+
+### 20. Captured sessions
 
 Some APIs log in first and return a session token (a JWT, a cookie, a ticket). Without help the login works through Ferrowarden, but the token comes back to the agent: a live credential in its context. With `capture` ([sessions.md](sessions.md)) the agent names a value of the login response, Ferrowarden keeps it, and the agent sees `[CAPTURED:name]`. Later requests write `{{session:name}}`.
 
@@ -326,13 +343,13 @@ Some APIs log in first and return a session token (a JWT, a cookie, a ticket). W
 **What this does not protect against.** It narrows what the agent can *see*, not what it can *do*:
 
 - While a session lives, the agent can use it for any request the key's method policy and the outbound target policy allow to that origin. A prompt-injected agent can act as the logged-in user. Keep TTLs short and policies tight.
-- A target that returns a token in a form the scrubber does not know (cut up, hex-encoded, hashed) leaks it. The exact-value scrubber is defense in depth, as for vault credentials (property 8).
+- A target that returns a token in a form the scrubber does not know (cut up, hex-encoded, hashed) leaks it. The exact-value scrubber is defence in depth, as for vault credentials (property 8).
 - Tokens in the login response that you did not capture (a refresh token, a second cookie) stay visible. Capture each one you do not want the agent to see.
 - The URL-encoded cookie form: Proxmox sets the ticket in a cookie URL-encoded. Capture the ticket from the JSON body; its URL-encoded form is scrubbed from `Set-Cookie`. Captured from the cookie, the raw ticket in the JSON body would be a different string and stay visible.
 - A process memory dump contains the sessions, as it contains the vault's keys (property 18).
 - There is no key-policy field for sessions in this release. A key that may call a login endpoint may capture; `sessions.enabled = false` turns the feature off. The decision, and why every policy change clears the key's sessions, are in [sessions.md](sessions.md#policy).
 
-### 21. Human Approval
+### 21. Human approval
 
 A credential can be marked as needing a person's decision before an agent uses it: by a reserved `ferrowarden_approval` field on its vault item, or by a pattern in the agent key's `approval` list ([approvals.md](approvals.md)). Either is enough and neither can switch off the other. The new property: **a value for such an item is never fetched from the vault, and nothing is sent to the target, without a human decision for that key, that item and that target origin.**
 
@@ -357,7 +374,7 @@ A credential can be marked as needing a person's decision before an agent uses i
 - **Approving by API or by link takes an approver's code** (TOTP, one use per code, rate-limited, lockout shared with the sign-in's limits), so the admin key alone cannot approve. The approvers' secrets are in `approvers.json` in the data volume, mode 0600 and **not encrypted at rest** (the server computes with them, and the key store, which holds hashes, has no encryption to reuse): whoever can read the volume can make codes. Enrolling takes the admin UI (a signed-in admin, inside the sudo window) or the container; no admin API creates or reveals an approver. The page behind a notification link needs no sign-in, so its only protection is the code, the lockout and the unguessable id: keep `ui.bind` on an internal address and put TLS in front of it. See [read-write-credentials.md](read-write-credentials.md#approvers-and-their-codes).
 - A held request occupies a connection for up to `approval.wait_secs`; a reverse proxy in front of the API needs a read timeout above it ([approvals.md](approvals.md#reverse-proxies-and-timeouts)).
 
-### 22. Generated Credentials and the Managed Collection
+### 22. Generated credentials and the managed collection
 
 An agent key can be allowed to ask for a **new credential**, or for a **new password for a credential** that is already in the managed collection: Ferrowarden generates the password, stores it in one Vaultwarden collection and answers with a placeholder ([managed-credentials.md](managed-credentials.md)). The properties:
 
@@ -367,7 +384,6 @@ An agent key can be allowed to ask for a **new credential**, or for a **new pass
 - **Agents ask, a human decides.** The key's `create` patterns bound what it may *ask for*; they are separate from `credentials` and `methods`. A name that already exists anywhere in the vault is refused before any prompt, so an agent cannot use a create to overwrite or shadow one of your items.
 - **Only places Ferrowarden may reach.** Each URI of the new credential is checked against the outbound target policy, and it becomes the credential's host binding. An IP address is refused at creation if the policy refuses it; a host name is checked again every time a request is forwarded to it, so a name that resolves to a refused address can be created but never reached.
 - **New cryptography, small and checked.** Items are written in the same format as clients write them (a per-item key wrapped under the organisation key, EncString type 2), by about a hundred lines of Rust built from the format and RustCrypto primitives. It is checked against vectors from Node's `crypto` and cross-read by an independent Node reader in CI ([native-vault.md](native-vault.md#the-write-path-and-the-managed-collection)). Randomness comes from the operating system; the password is picked by rejection sampling, so no character is likelier than another.
-
 - **Rotation changes only the managed collection, and only after a human approved the start.** The `rotate` patterns bound what a key may *ask for*, and a start is approved for exactly one operation (the key, the item, its name and the generation options), like a create. An item can be rotated only if it is in the managed collection, is a login with a password, has no master password re-prompt and has a unique name; anything else is refused before any prompt, and a name that is not in the collection, does not exist, or is outside the key's `credentials` scope all get the same answer. The vault code checks the collection again, on the item as the server holds it **now**, before it writes, and the item written is the one the human approved (a different item that has the name by then is `409 vault_conflict`). A commit or an abort names the rotation it finishes (`rotation_id`: 16 random bytes made at the start and kept in the rotation record on the item) and writes only if the pending value on the item is that one.
 - **A rotation never overwrites a person.** The item is edited as a round-trip: read as it is now, only the members Ferrowarden owns are changed (a hidden `ferrowarden_next` field, and on a commit the password, its history entry and its change date), and every other member is sent back as it came. Every write names the revision that was read, so a change made by a person in between makes the write fail (`409 vault_conflict`) instead of replacing it. A person's edit of the notes, URIs or other fields during a rotation is kept, not refused. A person's change of the **password** is never replaced: a start stores, in a second hidden field (`ferrowarden_rotation`), a record of a random rotation id and the ciphertexts of the password it started from and of the pending value (nothing is hashed), and a commit refuses (`409 vault_conflict` or `409 rotation_mismatch`, nothing written) when the password is not that one or the pending value was replaced. That binding is on the item, so it survives a restart. An abort checks only the rotation id, but it still needs an item it can edit: it is refused for an item that is archived or trashed, has master password re-prompt on, or has no pending field or a damaged record, and then a person has to look ([native-vault.md](native-vault.md#editing-an-item-the-rotation)). Vaultwarden compares revisions with a tolerance of a little under two seconds, so on its own an edit made just after Ferrowarden's read could be overwritten; Ferrowarden closes that window by writing only when the server read the item at least 3 seconds after the revision it names, and otherwise waiting and reading again (so a rotation of an item edited moments ago takes a few seconds longer). The KV backend uses the store's check-and-set instead ([native-vault.md](native-vault.md#vaultwardens-one-second-tolerance), [kv-backend.md](kv-backend.md)). See [native-vault.md](native-vault.md#editing-an-item-the-rotation).
 - **The service is never locked out.** The new password is only stored beside the old one until the agent commits, so the agent changes the service's password with both in hand (`{{vault:NAME}}` and `{{vault:NAME:next}}`); an aborted or stuck rotation leaves the password as it was, and both a commit and an abort keep the replaced or discarded value in the item's history, so nothing is lost even if the service had already switched. The pending value is reachable only through `{{vault:NAME:next}}`, which has the host binding, scope, approval rules and scrubbing of the item's password, and is not a field an agent can name.
@@ -382,7 +398,7 @@ An agent key can be allowed to ask for a **new credential**, or for a **new pass
 - A rotation moves the vault and the service in two steps that Ferrowarden cannot make atomic: an agent that changes the service's password and then never commits leaves a vault that is behind the service until a person commits it by asking the agent again, or reads the pending value in Vaultwarden. The pending value is kept for exactly that reason, and a stuck rotation is shown to the operator ([managed-credentials.md](managed-credentials.md#a-rotation-that-is-stuck)).
 - An agent that may rotate `x_*` can ask for it as often as it likes; each start needs a human, and the per-key approval limits apply, but a human who approves without reading approves it.
 
-### 23. Payment Cards: Off by Default, a Human's Approval for Every Use
+### 23. Payment cards: off by default, a human's approval for every use
 
 A card value is never sent without a human's approval of that exact request.
 
@@ -394,7 +410,7 @@ A card value is never sent without a human's approval of that exact request.
 - **Nothing shows a value.** The approval page, the prompt, the admin API, events (`NAME:number` labels), metrics and logs name the card and the values used (`number`, `code`) and never a value, a digit or the last four digits.
 - **Scrubbing.** The number is scrubbed like a password and in every common written form (digits, groups of four with spaces, dashes or plus signs, Amex 4-6-5). The security code and expiry are too short to scrub by value (`MIN_SCRUB_LEN` is 4), so they are marked unscrubbed like a TOTP code, and a response to a request that used a card is scrubbed of the shapes they come back in: JSON members named like a security code (`code` only beside a card-number-like member) or like an expiry (`exp_month`, `exp_year`, `expiry`, `expiration_date` and the like), `cvv=` parameters, any 13 to 19 digit Luhn-valid sequence that starts like a card number (millisecond timestamps and other ids are left alone), a JSON number whose integer digits are one (the whole number goes), and a header whose name holds one. A response body that is not valid UTF-8 is withheld whole rather than scrubbed, since a code in it could be in any encoding. A code that a target writes in some other way is not caught: the human's approval of the request is the protection that matters. ([approvals.md](approvals.md#cards-every-use))
 
-### 24. The KV Backend (OpenBao and HashiCorp Vault)
+### 24. The KV backend (OpenBao and HashiCorp Vault)
 
 `vault.backend = "kv"` reads the KV version 2 engine of OpenBao or HashiCorp Vault ([kv-backend.md](kv-backend.md)). It is read-only unless you set `vault.kv.managed_prefix`, and the default stays Vaultwarden. The properties, which differ from the native backend's:
 
@@ -409,26 +425,9 @@ A card value is never sent without a human's approval of that exact request.
 - **No name in an event.** Names are not put in `vault_sync`: a secret that was left out is identified by `kv_` and a keyed hash (HMAC-SHA256 under a random instance key, kept beside the agent key file) of its name, so that reading the event log does not let anyone confirm a guessed name. An operator finds the name with `GET /v1/admin/vault/excluded` (admin key), which the event for it answers with a count only.
 - **Limits.** The HTTP stack keeps its own copy of the AppRole login's bytes and of a request's headers, and a value with JSON escapes may be copied once into the parser's buffer: none of these can be wiped from here. A token that can read the data of the prefix is as powerful as the secrets under it: scope the prefix and the policy to what agents need. The admin UI signs in through the store (userpass, login MFA, a sentinel policy): Ferrowarden revokes the token of every sign-in as soon as it knows the answer and keeps only a session, so no person's token is held ([admin-ui.md](admin-ui.md#signing-in-through-the-kv-store)).
 
-### 19. The Metrics Listener
-
-The optional [Prometheus endpoint](metrics.md) (`metrics.bind`) is a third listener, off by default. It exposes counts and state, not secrets, but it is still an information source about your vault and your agents, so it is built to leak as little as possible and to be hard to misconfigure.
-
-| Risk | Control |
-|---|---|
-| An agent, or anything on the agent network, reading the metrics | A **separate listener** on its own port. `/metrics` does not exist on the API or UI ports, and nothing of the API or UI exists on the metrics port: it serves `GET /metrics` only (other paths `404`, other methods `405`). Do not put its port on an agent network |
-| Anyone who can reach the port reading them | A **bearer token by default** (`FERROWARDEN_METRICS_TOKEN` or `_FILE`, read in Rust into wiped memory like the other secrets, never in the process environment, never in a config file). The check hashes both sides with SHA-256 and compares the digests in constant time, so neither the token nor its length can be probed by timing. Only a digest of the token is kept after start |
-| Running open by accident | A bind address that is **not loopback** with no token is **refused at start**, unless `metrics.allow_unauthenticated = true`, which logs a warning and is recorded in the `startup` event (`metrics_auth: "none"`). A token together with that flag is refused too |
-| Guessing the token | Every failure is a `401` and is counted (`ferrowarden_auth_failures_total{kind="metrics"}`); a `metrics_auth` event is emitted at most once per source address per minute, so a scan cannot flood the event stream, and it never contains the token or the presented value. Use a random token of at least 16 characters (Ferrowarden enforces the minimum; `openssl rand` makes 40) |
-| The token on the wire | With `tls_enabled = true` the listener serves TLS with the API's certificate. Without it the token and the metrics cross the network **in clear text**: Ferrowarden warns, and the port should be internal-only |
-| Secrets, URLs or names in the output | Label values come only from fixed enums and from names the administrator chose (agent key names); no URL, host, IP, header name, placeholder or value can reach a label because the label types have no field for them. Credential names are **not** exported unless `metrics.credential_labels = true`, which is capped at 500 names and logged as a warning. Tested with hostile events, against real traffic on both backends, and by the CI secret gate scanning a scrape |
-| Metrics slowing or breaking the proxy | The event consumer has its own bounded queue read with `try_send` from `emit`: a full queue only loses metrics (and counts the loss). A scrape reads in-memory state and makes no call to Vaultwarden or any other service |
-| Cardinality attacks | Nothing an agent sends becomes a label value, so an agent cannot create series. Key names and credential names are capped (1000 and 500) and overflow to `_other` |
-
-**What the metrics still tell a reader:** how many agents and credentials there are, how much traffic each agent key (by its name) sends and how often it is refused and why, when the vault was last synced and whether it is locked. That is operational intelligence about your setup. Treat the metrics endpoint, Prometheus and Grafana as part of the system you protect, and keep the token out of dashboards and chat.
-
 ---
 
-## Security Event Log
+## Security event log
 
 Every security-relevant action of the running server produces one structured event with a stable schema (see [events.md](events.md)). The one exception: enrolling or removing an approver (`ferrowarden approver`) or a local account (`ferrowarden ui-account`) from the command line runs as a separate process and is not an event ([events.md](events.md#actions)):
 
@@ -451,7 +450,7 @@ Events are written to stdout (default), optionally a rotating file and syslog (U
 
 ---
 
-## Deployment Security Checklist
+## Deployment security checklist
 
 Before going to production:
 
@@ -478,7 +477,7 @@ Before going to production:
 
 ---
 
-## Dependency Security
+## Dependency security
 
 The project uses `cargo audit` to scan `Cargo.lock` for known vulnerabilities in dependencies, in two places:
 

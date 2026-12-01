@@ -1,6 +1,6 @@
 # Data inventory
 
-This page lists everything Ferrowarden keeps: every file and directory it writes or reads while it runs, what is held only in memory, and what leaves the process. It says what is secret, what is encrypted and what is not, and what an attacker gets from a copy of each.
+This page is for operators and reviewers who need to know what Ferrowarden keeps. It lists everything: every file and directory it writes or reads while it runs, what is held only in memory, and what leaves the process. It says what is secret, what is encrypted and what is not, and what an attacker gets from a copy of each.
 
 It is kept true by a test. Every place in the source that writes to the filesystem carries a `// data-inventory: <id>` comment, and `cargo test` fails when such a comment names an id that has no row on this page, when a row names an id that no comment uses, or when a write has no comment. [How the page is kept true](#how-this-page-is-kept-true) says what the test can and cannot see. For the cryptography behind the "encrypted" columns see [cryptography.md](cryptography.md); for the properties these files support see [security.md](security.md).
 
@@ -39,7 +39,7 @@ The data volume (`/data` in the Compose files) holds the files below that are in
 
 Every file and directory the Ferrowarden binary writes, creates, renames, removes or changes the mode of. "Written by" is the process: the server (`ferrowarden`), or one of its commands (`ferrowarden approver`, `ferrowarden ui-account`, `ferrowarden internal-certs`). Modes are those set on Unix (Linux, in the container); on Windows no mode is set.
 
-"Encrypted" means encrypted by Ferrowarden. Every file here is stored as it is: none is encrypted by Ferrowarden, and the volume may be encrypted by the host (full-disk encryption, an encrypted Docker volume driver), which Ferrowarden does not know about.
+"Encrypted" means encrypted by Ferrowarden, and no file here is. The volume may be encrypted by the host (full-disk encryption, an encrypted Docker volume driver), which Ferrowarden does not know about.
 
 | Inventory id | Path (default) and the setting that moves it | Written by | What is in it | Secret? | Encrypted? | Mode and owner |
 |---|---|---|---|---|---|---|
@@ -91,7 +91,9 @@ A copy of `ca.key`, `ca-next.key` or `vaultwarden.key` is ended only by no longe
 
 ```sh
 docker compose stop vaultwarden ferrowarden
-docker run --rm -v ferrowarden_internal-pki:/pki alpine   rm -f /pki/ca.crt /pki/ca.key /pki/ca-next.crt /pki/ca-next.key /pki/ca-previous.crt         /pki/vaultwarden.crt /pki/vaultwarden.key /pki/vaultwarden.sans
+docker run --rm -v ferrowarden_internal-pki:/pki alpine \
+  rm -f /pki/ca.crt /pki/ca.key /pki/ca-next.crt /pki/ca-next.key /pki/ca-previous.crt \
+        /pki/vaultwarden.crt /pki/vaultwarden.key /pki/vaultwarden.sans
 docker compose run --rm internal-certs
 docker compose up -d
 ```
