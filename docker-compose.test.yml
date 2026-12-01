@@ -53,6 +53,9 @@ x-kv-environment: &kv-environment
   FERROWARDEN_VAULT__KV__CA_FILE: "/ca-public/ca.crt"
   FERROWARDEN_VAULT__KV__MOUNT: "secret"
   FERROWARDEN_VAULT__KV__PREFIX: "agents/"
+  # Creating and rotating (docs/kv-backend.md): the folder of the prefix that
+  # Ferrowarden may write, with the policy of the write section there.
+  FERROWARDEN_VAULT__KV__MANAGED_PREFIX: "agents/managed/"
   FERROWARDEN_ADMIN_KEY_FILE: "/run/secrets/ferrowarden_admin_key"
   FERROWARDEN_BIND_ADDR: "0.0.0.0:3000"
   # TLS is disabled in the test stack, as on the first instance.

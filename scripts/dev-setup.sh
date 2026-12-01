@@ -53,7 +53,8 @@
 #   2. starts kv-server (OpenBao 2.7.2 or HashiCorp Vault 2.2.1: server mode,
 #      raft storage, TLS from the internal CA)
 #   3. runs kv-seed-prep and kv-setup: init and unseal, KV v2 at secret/, AppRole, userpass, the
-#      documented read-only policy, the Ferrowarden role, and the seed
+#      documented policies (read-only, and with the write section for the managed
+#      prefix agents/managed/), the Ferrowarden role, and the seed
 #      credentials as KV secrets under agents/. It writes kv_root_token and
 #      kv_unseal_key (mode 600), kv_role_id and kv_secret_id to secrets-test/
 #   4. starts mock-api and ferrowarden-kv (vault.backend = "kv", AppRole), waits

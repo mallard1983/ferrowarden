@@ -371,15 +371,14 @@ for kind, tokens in sorted(issued.items()):
                 print(f"issued_{kind}_{n}\t{form}")
 PY
     # Session tokens only: a generated or rotated password in the list must not
-    # satisfy this (those kinds are counted on their own below, in native mode).
+    # satisfy this (those kinds are counted on their own below).
     issued_n="$(grep -v -e '^issued_created_password_' -e '^issued_rotating_password_' -e '^issued_rotated_password_' "$secrets" | grep -c '^issued_' || true)"
     [ "$issued_n" -ge 1 ] || fail "the mock API has issued no session tokens; run the integration tests first (nothing meaningful to check)"
     echo "Including $issued_n issued session token form(s) from the mock API."
     # The credential-create tests deliver each generated password to the mock's
     # setup API; without at least one the check below would prove nothing about
-    # generated values. (Creating and rotating are the native stack's: the KV
-    # backend is read-only in part 1 of #75.)
-    if [ "$BACKEND" = "native" ]; then
+    # generated values. (On both backends: the KV backend creates and rotates
+    # under its managed prefix, #75 part 3.)
     created_n="$(grep -c '^issued_created_password' "$secrets" || true)"
     [ "$created_n" -ge 1 ] || fail "the mock API received no generated password; run the credential-create integration tests first (nothing meaningful to check)"
     echo "Including $created_n generated-password form(s) from the mock API."
@@ -389,7 +388,6 @@ PY
     rotated_n="$(grep -c '^issued_rotated_password' "$secrets" || true)"
     [ "$rotated_n" -ge 1 ] || fail "the mock API received no replacement password from a rotation; run the credential-rotation integration tests first (nothing meaningful to check)"
     echo "Including $rotated_n replacement password form(s) a rotation generated, from the mock API."
-    fi
 fi
 
 count="$(wc -l < "$secrets" | tr -d ' ')"

@@ -12,6 +12,10 @@
 //   policy.hcl                 the first ```hcl block of docs/kv-backend.md,
 //                              as it is written there, so that the
 //                              documentation is what is tested
+//   policy-managed.hcl         that block and the second one (the write
+//                              section for creating and rotating under
+//                              agents/managed/), as the documentation says
+//                              to put them together
 //   secrets/NNNN/name          the secret's name below `agents/`
 //   secrets/NNNN/data.json     its data, for `kv put @file`
 //   secrets/NNNN/meta.json     {"custom_metadata": {...}}, for `write @file`
@@ -40,7 +44,7 @@
 // It stops, writing nothing, on a duplicate name (a duplicate would silently
 // overwrite an earlier entry), on a name or a value the CLI step cannot pass
 // on faithfully, and on a documentation whose first hcl block is not the
-// read-only policy. Its messages are fixed text.
+// read-only policy or whose second one is not the managed write section. Its messages are fixed text.
 
 'use strict';
 
@@ -113,20 +117,35 @@ function mapItem(item) {
 
 // The documented minimal read-only policy: the first ```hcl block of
 // docs/kv-backend.md, as it is written there.
-function documentedPolicy() {
+function documentedPolicies() {
   let text;
   try {
     text = fs.readFileSync(DOCS, 'utf8');
   } catch {
     return fail('cannot read the documentation');
   }
-  const m = /```hcl\r?\n([\s\S]*?)```/.exec(text);
-  if (!m) return fail('the documentation has no hcl block');
-  const policy = m[1];
+  const blocks = [...text.matchAll(/```hcl\r?\n([\s\S]*?)```/g)].map((m) => m[1]);
+  if (blocks.length < 2) return fail('the documentation has fewer than two hcl blocks');
+  const [policy, writes] = blocks;
   if (!policy.includes(`path "${MOUNT}/data/${PREFIX}/*"`) || policy.includes('"create"')) {
     return fail('the first hcl block of the documentation is not the read-only policy');
   }
-  return policy;
+  // The second block is what is added for creating and rotating: the managed
+  // folder and nothing else.
+  const managed = `${MOUNT}/data/${PREFIX}/managed/*`;
+  const managedMeta = `${MOUNT}/metadata/${PREFIX}/managed/*`;
+  if (
+    !writes.includes(`path "${managed}"`) ||
+    !writes.includes(`path "${managedMeta}"`) ||
+    writes.includes('"patch"') ||
+    writes.includes('"sudo"') ||
+    (writes.match(/^path "/gm) || []).length !== 2
+  ) {
+    return fail('the second hcl block of the documentation is not the managed write policy');
+  }
+  // The policy of the stack's role: the read-only policy and the write
+  // section, as the documentation says to add it.
+  return { policy, managedPolicy: `${policy}\n${writes}` };
 }
 
 function readJson(file) {
@@ -197,7 +216,7 @@ function main() {
     if (seen.has(entry.name)) fail('the seed has a secret name more than once; nothing was written');
     seen.add(entry.name);
   }
-  const policy = documentedPolicy();
+  const { policy, managedPolicy } = documentedPolicies();
 
   // Nothing is written before every check has passed. The volume's own
   // contents are replaced, so a run after the seed changed leaves nothing
@@ -205,6 +224,7 @@ function main() {
   fs.mkdirSync(OUT, { recursive: true });
   for (const child of fs.readdirSync(OUT)) fs.rmSync(path.join(OUT, child), { recursive: true, force: true });
   write(path.join(OUT, 'policy.hcl'), policy);
+  write(path.join(OUT, 'policy-managed.hcl'), managedPolicy);
   const dir = path.join(OUT, 'secrets');
   fs.mkdirSync(dir, { mode: 0o755 });
   entries.forEach((entry, i) => {
