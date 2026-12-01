@@ -15,6 +15,10 @@
 //! to the key or replaced by another item is dropped ([`inherit`] reports it;
 //! [`prune`] drops them when the vault changes).
 //!
+//! That last rule holds for **every** credential the capturing request used,
+//! not only those that needed approval ([`BoundItem`]): a session never
+//! outlives the credential it was captured with.
+//!
 //! Nothing here holds or shows a value: item names, ids, reasons and minutes.
 
 use chrono::Utc;
@@ -40,6 +44,35 @@ pub struct ApprovalSource {
     pub reasons: Reasons,
     /// The longest grant it allowed then, in minutes (`0`: every use).
     pub cap: u32,
+}
+
+/// One credential of the request that captured a session, approval or not:
+/// the name, and the vault item behind it then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundItem {
+    pub item: String,
+    pub item_id: String,
+}
+
+/// Whether a credential the session was captured with can still be used for
+/// it: it is there under its name, unique, the same item, without master
+/// password re-prompt, available to the key and (with host binding on) bound
+/// to the session's origin.
+pub fn bound_usable(
+    credentials: &CredentialMap,
+    policy: &KeyPolicy,
+    rules: HostRules,
+    target: &Url,
+    bound: &BoundItem,
+) -> bool {
+    match credentials.get(&bound.item).map(Vec::as_slice) {
+        Some([one]) if one.id == bound.item_id => {
+            !one.reprompt
+                && policy.allows_credential(&bound.item)
+                && (!rules.enforce_hosts || credential_allows(&one.uris, target).is_ok())
+        }
+        _ => false,
+    }
 }
 
 /// A session and one of its sources.
@@ -159,12 +192,13 @@ impl Origin {
     }
 }
 
-/// Drop every session whose source item can no longer be used, under the
-/// credential map as it is now: called after the vault was synced, so a
+/// Drop every session whose source credential can no longer be used, under
+/// the credential map as it is now: called after the vault was synced, so a
 /// session never outlives its source being allowed (a field removed or added
-/// is covered at use, by the union of reasons; an item that is gone, replaced,
-/// unbound or hidden from the key is dropped here). Records each as a
-/// `session_delete` with the cause `source_changed`.
+/// is covered at use, by the union of reasons; a credential that is gone,
+/// replaced, unbound from the session's host, hidden from the key or made
+/// re-prompt is dropped here, whether or not it ever needed approval).
+/// Records each as a `session_delete` with the cause `source_changed`.
 pub async fn prune(state: &AppState) {
     let snapshot = state.sessions.snapshot_sources();
     if snapshot.is_empty() {
@@ -178,14 +212,19 @@ pub async fn prune(state: &AppState) {
         for snap in snapshot {
             let live = state.live_key(&snap.key_id).await;
             let ok = match (live, snap.origin.to_url()) {
-                (Some(key), Some(target)) => snap.sources.iter().all(|source| {
-                    let one = [SessionSource {
-                        session: snap.name.clone(),
-                        source: source.clone(),
-                        revision: snap.revision,
-                    }];
-                    inherit(&credentials, &key.policy, rules, global, &target, &one).is_ok()
-                }),
+                (Some(key), Some(target)) => {
+                    snap.bound
+                        .iter()
+                        .all(|b| bound_usable(&credentials, &key.policy, rules, &target, b))
+                        && snap.sources.iter().all(|source| {
+                            let one = [SessionSource {
+                                session: snap.name.clone(),
+                                source: source.clone(),
+                                revision: snap.revision,
+                            }];
+                            inherit(&credentials, &key.policy, rules, global, &target, &one).is_ok()
+                        })
+                }
                 _ => false,
             };
             if !ok {

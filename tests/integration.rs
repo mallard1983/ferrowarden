@@ -10660,6 +10660,8 @@ impl TestEnv {
             admin_key: need("FERROWARDEN_TEST_ADMIN_KEY"),
             agent_key: need("FERROWARDEN_TEST_CARDS_AGENT_KEY"),
             mock_url: env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".into()),
+            sink_url: env::var("NOTIFY_SINK_URL")
+                .unwrap_or_else(|_| "http://localhost:7778".into()),
             client: Client::new(),
             approvers_var: "FERROWARDEN_TEST_CARDS_APPROVERS_FILE",
         })
@@ -11469,6 +11471,8 @@ impl TestEnv {
             admin_key: need("FERROWARDEN_TEST_ADMIN_KEY"),
             agent_key: need("FERROWARDEN_TEST_HIDDEN_AGENT_KEY"),
             mock_url: env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".into()),
+            sink_url: env::var("NOTIFY_SINK_URL")
+                .unwrap_or_else(|_| "http://localhost:7778".into()),
             client: Client::new(),
             approvers_var: "FERROWARDEN_TEST_HIDDEN_APPROVERS_FILE",
         })

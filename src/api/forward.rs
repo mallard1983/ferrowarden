@@ -762,12 +762,26 @@ async fn run_forward(
         approvals::session_sources(&required, &approval_limits, &parts_ids, &inherited, global)
     };
     gate.capture_items = sessions::sources::source_names(&new_sources);
+    // Every credential the request used, approval or not, so that the session
+    // ends when any of them changes (sessions.md, "When a session ends").
+    let bound: Vec<sessions::BoundItem> = if card_forward || captures.is_empty() {
+        Vec::new()
+    } else {
+        parts_ids
+            .iter()
+            .map(|(item, item_id)| sessions::BoundItem {
+                item: item.clone(),
+                item_id: item_id.clone(),
+            })
+            .collect()
+    };
     let owner = Owner {
         key_id: &agent.id,
         key_name: &agent.name,
         origin: &origin,
         generation,
         sources: &new_sources,
+        bound: &bound,
     };
     let now = Utc::now();
     let mut results = Vec::with_capacity(captures.len());

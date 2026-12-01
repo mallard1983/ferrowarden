@@ -69,6 +69,7 @@ fn run(source: &str, ttl: Option<u64>, up: &UpstreamResponse) -> (CaptureOutcome
         origin: &o,
         generation: 0,
         sources: &[],
+        bound: &[],
     };
     let c = parse_captures(Some(&[spec(source, "tok", ttl)]), &cfg())
         .unwrap()
@@ -617,6 +618,7 @@ fn the_key_limit_counts_live_sessions_and_replacing_is_not_new() {
         origin: &o,
         generation: 0,
         sources: &[],
+        bound: &[],
     };
     let put = |name: &str, v: &str, expires: DateTime<Utc>, max: usize| {
         store.insert(
@@ -723,6 +725,7 @@ fn put(store: &SessionStore, key: &str, name: &str, value: &str, url: &str, ttl:
         origin: &o,
         generation: 0,
         sources: &[],
+        bound: &[],
     };
     store
         .insert(
@@ -1172,6 +1175,7 @@ fn a_capture_from_before_a_vault_lock_is_not_stored_into_the_next_unlock() {
         origin: &o,
         generation: started,
         sources: &[],
+        bound: &[],
     };
     // The vault is locked while the login request is out.
     store.clear_all();
@@ -1342,6 +1346,7 @@ mod inheriting {
             origin: &o,
             generation: 0,
             sources: &sources,
+            bound: &[],
         };
         store
             .insert(
@@ -1405,6 +1410,7 @@ mod inheriting {
             origin: o,
             generation: 0,
             sources,
+            bound: &[],
         };
         store
             .insert(
