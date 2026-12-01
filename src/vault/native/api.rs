@@ -319,8 +319,8 @@ pub struct Api {
 }
 
 impl Api {
-    /// Build the HTTP client once. `ca_file` is an optional PEM bundle trusted
-    /// in addition to the public roots.
+    /// Build the HTTP client once. `ca_file` is an optional PEM bundle; when it
+    /// is set it is the only trust anchor (the public roots are not used).
     pub fn new(base_url: &str, ca_file: &str) -> Result<Self, String> {
         let mut builder = Client::builder()
             .timeout(REQUEST_TIMEOUT)
@@ -335,6 +335,9 @@ impl Api {
             if certs.is_empty() {
                 return Err("vault.ca_file contains no certificate".to_string());
             }
+            // The operator's CA is the whole trust: a server certificate from
+            // a public CA is not accepted for this connection.
+            builder = builder.tls_built_in_root_certs(false);
             for cert in certs {
                 builder = builder.add_root_certificate(cert);
             }

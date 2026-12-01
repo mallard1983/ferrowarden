@@ -91,7 +91,7 @@ docker run --rm -v ferrowarden_internal-ca-public:/ca-public:ro busybox ls -l /c
 # -rw-r--r-- 1 root root 639 ... ca.crt        <- and nothing else
 ```
 
-The copy runs on every `docker compose up` (the one-shot is re-run), so an existing deployment gets the new volume the next time you start the stack, and a regenerated CA is picked up. The file is world-readable (`0644`) because Ferrowarden runs as UID 999; the key stays `0600` in `internal-pki`. `vault.ca_file` adds the CA **on top of** the public roots; certificate verification is never disabled.
+The copy runs on every `docker compose up` (the one-shot is re-run), so an existing deployment gets the new volume the next time you start the stack, and a regenerated CA is picked up. The file is world-readable (`0644`) because Ferrowarden runs as UID 999; the key stays `0600` in `internal-pki`. When `vault.ca_file` is set, that CA is the **only** trust anchor for the Vaultwarden connection (the public roots are not used); certificate verification is never disabled.
 
 If you run Ferrowarden without Docker, point `vault.ca_file` at your CA certificate, or leave it empty when Vaultwarden has a publicly trusted certificate. `vault.url` must be `https://` (plain `http://` is accepted for loopback addresses only, for tests).
 

@@ -23,6 +23,8 @@ mod rotate;
 mod sessions;
 mod state;
 #[cfg(test)]
+mod test_tls;
+#[cfg(test)]
 mod test_values;
 mod ui;
 mod vault;

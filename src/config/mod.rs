@@ -426,8 +426,8 @@ pub struct UiConfig {
     /// Must be `https://` (plain `http://` is accepted for loopback hosts
     /// only, for tests).
     pub vaultwarden_url: String,
-    /// PEM file with an extra CA certificate to trust for `vaultwarden_url`,
-    /// on top of the public roots. Never replaces certificate verification.
+    /// PEM file with the CA certificate to trust for `vaultwarden_url`: the
+    /// only trust anchor when set. Deprecated alias of `vault.ca_file`.
     pub vaultwarden_ca_file: String,
     /// Serve the sign-in form over plain HTTP too. Off by default: without
     /// TLS (here or at a trusted reverse proxy) the master password would
@@ -909,8 +909,9 @@ pub struct VaultConfig {
     /// sign-in. Must be `https://` (plain `http://` only for loopback hosts).
     /// Replaces `ui.vaultwarden_url`, which still works as an alias.
     pub url: String,
-    /// PEM file with an extra CA certificate to trust for `url`, on top of the
-    /// public roots. Never replaces certificate verification. Replaces
+    /// PEM file with the CA certificate to trust for `url`. When it is set it
+    /// is the only trust anchor for that connection (the public roots are not
+    /// used); certificate verification is never switched off. Replaces
     /// `ui.vaultwarden_ca_file`, which still works as an alias.
     pub ca_file: String,
     /// Keep items whose collection hides passwords from this account

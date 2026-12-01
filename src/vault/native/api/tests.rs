@@ -62,3 +62,45 @@ fn a_sync_without_ciphers_is_not_an_empty_vault() {
         serde_json::from_str(&format!("{{{profile},\"ciphers\":[]}}")).unwrap();
     assert!(empty.ciphers.is_empty());
 }
+
+// ── The connection trusts only the configured CA ─────────────────────────────
+
+fn ca_file_with(pem: &str) -> tempfile::NamedTempFile {
+    use std::io::Write;
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(pem.as_bytes()).unwrap();
+    f
+}
+
+#[tokio::test]
+async fn only_the_configured_ca_is_trusted() {
+    let server = crate::test_tls::serve().await;
+    let own = ca_file_with(&server.ca_pem);
+    let client = Api::new("https://localhost", own.path().to_str().unwrap())
+        .unwrap()
+        .client;
+    let resp = client.get(server.url()).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // A certificate that does not chain to the configured CA is refused.
+    let other = ca_file_with(&crate::test_tls::unrelated_ca_pem());
+    let client = Api::new("https://localhost", other.path().to_str().unwrap())
+        .unwrap()
+        .client;
+    assert!(client.get(server.url()).send().await.is_err());
+}
+
+/// Needs the internet. Run with `cargo test -- --ignored`: a server whose
+/// certificate chains to a public root is refused once a CA file is set,
+/// which shows the built-in roots are off (and it is accepted without one).
+#[tokio::test]
+#[ignore]
+async fn a_public_certificate_is_refused_when_a_ca_file_is_set() {
+    let other = ca_file_with(&crate::test_tls::unrelated_ca_pem());
+    let client = Api::new("https://localhost", other.path().to_str().unwrap())
+        .unwrap()
+        .client;
+    assert!(client.get("https://example.com/").send().await.is_err());
+    let client = Api::new("https://localhost", "").unwrap().client;
+    assert!(client.get("https://example.com/").send().await.is_ok());
+}

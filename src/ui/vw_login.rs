@@ -282,7 +282,7 @@ pub struct VwClient {
 
 impl VwClient {
     /// Build the HTTP client once: no proxy, redirects off, 10 s timeout, the
-    /// public roots plus (optionally) the operator's CA. Certificate
+    /// public roots, or only the operator's CA when one is set. Certificate
     /// verification is never switched off.
     pub fn new(cfg: &UiConfig) -> Result<Self, String> {
         let mut builder = Client::builder()
@@ -297,6 +297,9 @@ impl VwClient {
             if certs.is_empty() {
                 return Err("vault.ca_file contains no certificate".to_string());
             }
+            // The operator's CA is the whole trust: a server certificate from
+            // a public CA is not accepted for this connection.
+            builder = builder.tls_built_in_root_certs(false);
             for cert in certs {
                 builder = builder.add_root_certificate(cert);
             }
