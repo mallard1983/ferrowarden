@@ -6,9 +6,9 @@ It can also **rotate** the password of a credential in that collection, in two p
 
 It also **reminds you to rotate**: an item that says when it is due is checked once a day, and you get one message listing what is due, overdue or stuck. That works for **any item Ferrowarden can read**, not only the managed collection ([Rotation reminders](#rotation-reminders)).
 
-This page describes creating, rotating and reminding. It is written for the Vaultwarden backend; **the [KV backend](kv-backend.md#creating-and-rotating-credentials) (OpenBao and HashiCorp Vault) does the same, under `vault.kv.managed_prefix`**, and [On the KV backend](#on-the-kv-backend) below lists what differs.
+This page is for operators who let agents create and rotate credentials, and for anyone who wants reminders before a credential expires. It describes creating, rotating and reminding. It is written for the native (Vaultwarden) backend; **the [KV backend](kv-backend.md#creating-and-rotating-credentials) (OpenBao and HashiCorp Vault) does the same, under `vault.kv.managed_prefix`**, and [On the KV backend](#on-the-kv-backend) below lists what differs.
 
-What the feature guarantees, and what it asks you to trust:
+What the feature is designed to do, and what it asks you to trust:
 
 - **The generated value never reaches the agent.** It is generated inside Ferrowarden, encrypted there and sent to Vaultwarden. The response to the agent, every event, every log line and every metric carry names and codes, never the value.
 - **Writes go to one collection only.** Ferrowarden creates items in the **managed collection** and nowhere else, whatever an agent key's policy says. Your own items are out of reach.
@@ -73,7 +73,7 @@ curl -s -X POST http://localhost:3000/v1/admin/keys \
 
 ## The request
 
-```
+```text
 POST /v1/credentials
 X-Agent-Key: <the agent key>
 Content-Type: application/json
@@ -195,7 +195,7 @@ You ask your agent to deploy Keycloak and give it an admin account. The agent ne
 
 1. **Create** the credential. The agent sends:
 
-   ```json
+   ```text
    POST /v1/credentials
    { "name": "agent_keycloak_admin", "username": "admin",
      "uris": ["https://keycloak.example.com"],
@@ -206,7 +206,7 @@ You ask your agent to deploy Keycloak and give it an admin account. The agent ne
 2. **Approve** it in the admin UI (or with the admin API). The held request goes on: Ferrowarden generates the password, writes it, and answers `201` with `{{vault:agent_keycloak_admin}}`.
 3. **Forward the password into the service's setup API.** The agent uses the placeholder in the request that creates the admin account, so Ferrowarden substitutes the value on the way out:
 
-   ```json
+   ```text
    POST /v1/forward
    { "request": { "method": "POST",
        "url": "https://keycloak.example.com/admin/setup",
@@ -261,7 +261,7 @@ curl -s -X POST http://localhost:3000/v1/admin/keys \
 
 ### The requests
 
-```
+```text
 POST /v1/credentials/{name}/rotate           start (a human approves)
 POST /v1/credentials/{name}/rotate/commit    make the pending password the password
 POST /v1/credentials/{name}/rotate/abort     throw the pending password away
@@ -337,7 +337,7 @@ A service account `agent_keycloak_svc` for Keycloak was created earlier (see abo
 2. **Approve.** The held request goes on, and the answer is `202` with the two placeholders. In Vaultwarden the item now has a hidden custom field `ferrowarden_next`; its password has not changed.
 3. **Change it at the service.** The agent changes the password through Keycloak's **Admin REST API** (`PUT /admin/realms/{realm}/users/{id}/reset-password`), authenticated with an admin token it captured from the token endpoint (see [sessions](sessions.md)), and sends the new password as the value:
 
-   ```json
+   ```text
    POST /v1/forward
    { "request": { "method": "PUT",
        "url": "https://keycloak.example.com/admin/realms/lab/users/USER-ID/reset-password",
@@ -347,7 +347,7 @@ A service account `agent_keycloak_svc` for Keycloak was created earlier (see abo
    ```
 
    Keycloak answers `204` when it took the password. (The admin token comes from `POST /realms/master/protocol/openid-connect/token` with an admin account's credentials, captured with `"capture": [{ "from": "json:/access_token", "as": "kc_admin" }]`; the user id is in `GET /admin/realms/lab/users?username=...`. This reflects Keycloak's documented Admin REST API of the current releases, written from the documentation and not re-verified against a running Keycloak here; check the paths against your version.)
-4. **Commit.** If the service accepted the change, `POST /v1/credentials/agent_keycloak_svc/rotate/commit` with the `rotation_id`. `{{vault:agent_keycloak_svc}}` is now the new password, and the old one is the newest entry of the item's **password history** in Vaultwarden (you can still read it there). **Abort only if the service confirmed that it rejected the change** (`.../rotate/abort`, with the same `rotation_id`): the password stays as it was, and the discarded value goes to the item's password history, so nothing is ever lost from the vault. **If the outcome is unknown** (a timeout, a lost answer), first find out which password the service accepts, for example with a harmless authenticated call that uses `{{vault:agent_keycloak_svc:next}}`: if the service takes it, commit; if it does not, abort. If that cannot be established, ask a human. A service that took the new password never ends up with a vault that does not have it.
+4. **Commit.** If the service accepted the change, `POST /v1/credentials/agent_keycloak_svc/rotate/commit` with the `rotation_id`. `{{vault:agent_keycloak_svc}}` is now the new password, and the old one is the newest entry of the item's **password history** in Vaultwarden (you can still read it there). **Abort only if the service confirmed that it rejected the change** (`.../rotate/abort`, with the same `rotation_id`): the password stays as it was, and the discarded value goes to the item's password history, so nothing is ever lost from the vault. **If the outcome is unknown** (a timeout, a lost answer), first find out which password the service accepts, for example with a harmless authenticated call that uses `{{vault:agent_keycloak_svc:next}}`: if the service takes it, commit; if it does not, abort. If that cannot be established, ask a human. Followed in this order, this keeps the vault from ending up without a password the service accepts.
 
 What the operator sees: the prompt, the pending approval, the events `credential_rotate_start` and `credential_rotate_commit` (or `..._abort`), and in Vaultwarden the item's revision history. Nothing contains either password.
 
@@ -364,8 +364,6 @@ A rotation stays pending until it is committed or aborted, by design, so that an
 ### Conflicts: a person edited the item
 
 Ferrowarden edits the item as it is **now** (it reads it, changes only the members it owns and writes everything else back as it came) and names the revision it read in every write. If a person edited the item in the vault since, the write is refused and the answer is `409 vault_conflict`. **Ferrowarden does not overwrite a person's change.** Vaultwarden's own revision check has a tolerance of a little under two seconds, which Ferrowarden closes itself: it writes only when the server read the item at least 3 seconds after the revision it names, and otherwise waits and reads again ([native vault](native-vault.md#vaultwardens-one-second-tolerance)); a rotation of an item edited moments ago takes a few seconds longer. The message says what to do: read the credential again and retry. The pending value is still there, and the retry works on the item as the person left it, so their change survives. The same answer is given, and for the same reason, when the item has two `ferrowarden_next` fields, or a pending value that is empty or does not decrypt, or a base that is missing, repeated or unreadable: those need a person to fix them. A deleted item is `409 vault_conflict` too, saying that it no longer exists.
-
-Vaultwarden compares the revision with a tolerance of a second, so Ferrowarden adds its own protections: it re-reads the item immediately before every write, and it writes only to the pending value the `rotation_id` names.
 
 **What a person may change during a rotation.** Every write is built from a fresh read of the item, so a person's edit of the **notes, URIs or other fields** is kept, and the commit goes through. A change of the **password**, or of the **pending value**, is different: a commit would replace it. A start therefore also stores a second reserved hidden field, `ferrowarden_rotation` (a record, encrypted under the item's key, of a random rotation id and the ciphertexts of the password the rotation started from and of the pending value; nothing is hashed; like `ferrowarden_next` it is never offered as a field and is not in the listing), and a commit refuses with `409 vault_conflict` ("the password was changed after the rotation started; nothing was changed") when the password is no longer that one, and with `409 rotation_mismatch` when the pending value is no longer the one written. The record is on the item, so this holds after a restart of Ferrowarden too. Abort the rotation (it checks only the rotation id, so it works whatever a person changed in the password or the pending value, and the pending value goes to the item's history; it still needs a login with master password re-prompt off that is not archived or trashed and has a pending field and one readable record) or ask a person to look at the item. A missing, repeated or unreadable record is a `409 vault_conflict`. The same-second tolerance of Vaultwarden's revision check is closed by a wait, as above ([native vault](native-vault.md#vaultwardens-one-second-tolerance)).
 

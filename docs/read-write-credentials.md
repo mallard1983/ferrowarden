@@ -1,6 +1,6 @@
 # Read-only and write credentials
 
-Most of what an agent does with a service is reading: list the nodes, check a status, fetch a log. A little of it writes: stop a VM, delete a volume, change a setting. The two do not deserve the same trust. This guide shows how to give an agent **a read-only credential it can use freely and a write credential it can only use with a person's yes**, with Proxmox as the example, and how that yes is given: by an **approver's one-time code**, so that the admin key alone cannot approve.
+Most of what an agent does with a service is reading: list the nodes, check a status, fetch a log. A little of it writes: stop a VM, delete a volume, change a setting. The two do not deserve the same trust. This guide is for operators who want that split. It shows how to give an agent **a read-only credential it can use freely and a write credential it can only use with a person's yes**, with Proxmox as the example, and how that yes is given: by an **approver's one-time code**, so that the admin key alone cannot approve.
 
 It puts together features that are described in full elsewhere: [human approval](approvals.md), [captured sessions](sessions.md), the [admin UI](admin-ui.md) and [notifications](notifications.md). Read this first for the picture, and those for the details.
 
@@ -19,7 +19,7 @@ For `proxmox_write`, add these custom fields to the item (on a [KV secret](kv-ba
 
 | Field | Value | Why |
 |---|---|---|
-| `ferrowarden_uris` | `https://pve.lan:8006` | Binds the item to the Proxmox host ([host binding](security.md)). Both items need it |
+| `ferrowarden_uris` | `https://pve.lan:8006` | Binds the item to the Proxmox host ([host binding](security.md#13-credential-host-binding)). Both items need it |
 | `ferrowarden_approval` | `required` | A request that uses the item is held until a person approves |
 | `ferrowarden_approval_max_minutes` | `15` | The longest approval may last 15 minutes. `0` would mean every single use asks again |
 
