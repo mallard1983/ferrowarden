@@ -82,15 +82,11 @@ pub async fn forward(
     // entry before anything else. A malformed one is rejected here rather than
     // forwarded literally, and nothing has been sent.
     let agent_token = headers.get("x-agent-key").and_then(|v| v.to_str().ok());
-    let (checked, captures, used) = match check_request(
-        &state,
-        &req,
-        payload.capture.as_deref(),
-        agent_token,
-    ) {
-        Ok((captures, used)) => (Ok(()), captures, used),
-        Err(e) => (Err(e), Vec::new(), Collected::default()),
-    };
+    let (checked, captures, used) =
+        match check_request(&state, &req, payload.capture.as_deref(), agent_token) {
+            Ok((captures, used)) => (Ok(()), captures, used),
+            Err(e) => (Err(e), Vec::new(), Collected::default()),
+        };
     // Audit labels: the canonical placeholder text, e.g. `grafana_token` or
     // `'Proxmox (prod)':username` — never values. Sessions are listed apart.
     let placeholder_names: Vec<String> = used.vault.iter().map(Placeholder::label).collect();

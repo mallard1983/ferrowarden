@@ -262,3 +262,206 @@ fn a_response_header_whose_name_holds_a_secret_or_is_hop_by_hop_is_left_out() {
     let card = render_response(&up, &[Secret::redacted(&secret)], true);
     assert!(!card.headers.keys().any(|n| n.contains(&pan)));
 }
+
+// ── No Ferrowarden credential reaches a target ───────────────────────────────
+
+fn with_headers(headers: &[(&str, &str)]) -> ProxyRequest {
+    ProxyRequest {
+        method: "GET".to_string(),
+        url: "http://x".to_string(),
+        headers: headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        body: None,
+    }
+}
+
+#[test]
+fn headers_named_for_a_ferrowarden_key_are_refused_in_any_case() {
+    for name in ["x-agent-key", "X-Agent-Key", "X-ADMIN-KEY", "x-admin-key"] {
+        let err = with_headers(&[(name, "anything")])
+            .check_no_ferrowarden_credentials(&[])
+            .unwrap_err();
+        assert!(matches!(err, FerroError::ForbiddenHeader(_)), "{name}");
+        assert_eq!(err.approval_code(), Some("forbidden_header"));
+        assert_eq!(err.status_code(), reqwest::StatusCode::BAD_REQUEST);
+    }
+}
+
+#[test]
+fn a_value_that_carries_the_agent_or_admin_key_is_refused_in_any_header() {
+    let agent = crate::test_values::random_secret();
+    let admin = crate::test_values::random_secret();
+    let secrets = [agent.as_str(), admin.as_str()];
+    let b64 = |s: &str| STANDARD.encode(s);
+    let cases = [
+        agent.clone(),
+        format!("Bearer {admin}"),
+        format!("prefix-{agent}-suffix"),
+        format!("token={}", urlencoding::encode(&agent)),
+        b64(&admin),
+        format!("Basic {}", b64(&format!("someone:{agent}"))),
+        format!("basic {}", b64(&format!("{admin}:x"))),
+    ];
+    for value in &cases {
+        let err = with_headers(&[("X-Anything", value)])
+            .check_no_ferrowarden_credentials(&secrets)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, FerroError::ForbiddenHeader(_)));
+        // The answer names the header, never the value.
+        assert!(!text.contains(agent.as_str()) && !text.contains(admin.as_str()));
+        assert!(text.contains("X-Anything"), "{text}");
+    }
+}
+
+#[test]
+fn ordinary_headers_pass_the_ferrowarden_credential_check() {
+    let agent = crate::test_values::random_secret();
+    let other = crate::test_values::random_secret();
+    let basic = format!("Basic {}", STANDARD.encode(format!("user:{other}")));
+    let req = with_headers(&[
+        ("Authorization", "Bearer {{vault:github}}"),
+        ("Accept", "application/json"),
+        ("X-Other", &other),
+        ("Authorization-Extra", &basic),
+        ("X-Agent-Key-Note", "a header that only starts like it"),
+    ]);
+    assert!(req.check_no_ferrowarden_credentials(&[&agent]).is_ok());
+    // An empty secret never matches.
+    assert!(with_headers(&[("a", "b")])
+        .check_no_ferrowarden_credentials(&[""])
+        .is_ok());
+}
+
+#[test]
+fn the_constant_time_search_agrees_with_the_ordinary_one() {
+    for (hay, needle) in [
+        ("abcdef", "cde"),
+        ("abcdef", "abcdef"),
+        ("abcdef", "abcdefg"),
+        ("abcdef", "xyz"),
+        ("aaa", "aa"),
+        ("", "a"),
+        ("a", ""),
+    ] {
+        assert_eq!(
+            contains_ct(hay.as_bytes(), needle.as_bytes()),
+            !needle.is_empty() && hay.contains(needle),
+            "{hay} {needle}"
+        );
+    }
+}
+
+// ── What the client does and does not do (docs/security.md) ──────────────────
+
+/// A server that records the head of every request it gets and answers each
+/// with `reply` (a full HTTP response).
+async fn recording_server(
+    reply: String,
+) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            log.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = s.write_all(reply.as_bytes()).await;
+        }
+    });
+    (addr, seen)
+}
+
+fn ok_reply() -> String {
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+}
+
+fn zheaders(pairs: &[(&str, &str)]) -> ZeroizingHeaders {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), Zeroizing::new(v.to_string())))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_redirect_is_returned_to_the_agent_and_never_followed() {
+    let (target, target_seen) = recording_server(ok_reply()).await;
+    let (redirector, _) = recording_server(format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://{target}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    let up = send_request(
+        "GET",
+        &Url::parse(&format!("http://{redirector}/")).unwrap(),
+        zheaders(&[("X-Carried", "a header a redirect must not carry")]),
+        None,
+        &policy("127.0.0.1"),
+        &limits(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(up.status, 302);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(target_seen.lock().unwrap().is_empty(), "redirect followed");
+}
+
+#[tokio::test]
+async fn x_fw_and_hop_by_hop_headers_are_not_forwarded() {
+    let (target, seen) = recording_server(ok_reply()).await;
+    send_request(
+        "GET",
+        &Url::parse(&format!("http://{target}/")).unwrap(),
+        zheaders(&[
+            ("X-FW-Internal", "one"),
+            ("x-fw-other", "two"),
+            ("Keep-Alive", "timeout=5"),
+            ("X-Kept", "three"),
+        ]),
+        None,
+        &policy("127.0.0.1"),
+        &limits(),
+    )
+    .await
+    .unwrap();
+    let head = seen.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(head.contains("x-kept: three"), "{head}");
+    assert!(!head.contains("x-fw-"), "{head}");
+    assert!(!head.contains("keep-alive"), "{head}");
+}
+
+#[tokio::test]
+async fn proxy_environment_variables_are_ignored() {
+    let (proxy, proxy_seen) = recording_server(ok_reply()).await;
+    let (target, target_seen) = recording_server(ok_reply()).await;
+    // Only this test touches these variables; they are put back at the end.
+    let names = ["HTTP_PROXY", "http_proxy", "ALL_PROXY"];
+    let before: Vec<_> = names.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+    for k in names {
+        std::env::set_var(k, format!("http://{proxy}"));
+    }
+    let result = send_request(
+        "GET",
+        &Url::parse(&format!("http://{target}/")).unwrap(),
+        HashMap::new(),
+        None,
+        &policy("127.0.0.1"),
+        &limits(),
+    )
+    .await;
+    for (k, v) in &before {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+    }
+    result.unwrap();
+    assert_eq!(target_seen.lock().unwrap().len(), 1);
+    assert!(proxy_seen.lock().unwrap().is_empty(), "proxy was used");
+}

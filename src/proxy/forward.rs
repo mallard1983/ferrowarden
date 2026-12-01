@@ -88,9 +88,9 @@ impl ProxyRequest {
             };
             let lower = name.to_ascii_lowercase();
             let mut hit = FERROWARDEN_AUTH_HEADERS.contains(&lower.as_str());
-            hit |= variants
-                .iter()
-                .fold(false, |acc, v| acc | contains_ct(value.as_bytes(), v.as_bytes()));
+            hit |= variants.iter().fold(false, |acc, v| {
+                acc | contains_ct(value.as_bytes(), v.as_bytes())
+            });
             if let Some(basic) = value
                 .trim_start()
                 .get(..6)

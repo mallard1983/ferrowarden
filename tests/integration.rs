@@ -365,6 +365,74 @@ async fn test_placeholder_text_never_reaches_target() {
     );
 }
 
+/// Security property: no Ferrowarden credential reaches a target.
+///
+/// A forwarded header that is named `X-Agent-Key` or `X-Admin-Key`, or whose
+/// value carries the calling key or the admin key (as it is, encoded, or in
+/// Basic auth), is refused with a 400 `forbidden_header` and nothing is sent.
+/// The mock API, which plays the target, must have seen no request at all.
+#[tokio::test]
+async fn test_ferrowarden_credentials_never_reach_a_target() {
+    let Some(env) = TestEnv::load() else { return };
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    env.reset_mock().await;
+
+    let cases = [
+        json!({ "X-Agent-Key": "anything" }),
+        json!({ "x-admin-key": "anything" }),
+        json!({ "X-Note": env.agent_key.clone() }),
+        json!({ "Authorization": format!("Bearer {}", env.agent_key) }),
+        json!({ "Authorization": format!("Bearer {}", env.admin_key) }),
+        json!({ "X-Note": format!("pre-{}-post", env.admin_key) }),
+        json!({ "Authorization": format!("Basic {}", b64(&format!("u:{}", env.agent_key))) }),
+        json!({ "X-Note": b64(&env.admin_key) }),
+    ];
+    for headers in cases {
+        let resp = env.forward("GET", "/api/data", headers, None).await;
+        assert_eq!(resp.status(), 400);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "forbidden_header", "{body}");
+        let text = body.to_string();
+        assert!(
+            !text.contains(&env.agent_key) && !text.contains(&env.admin_key),
+            "the refusal repeated a key"
+        );
+    }
+    assert!(
+        env.all_captured_requests().await.is_empty(),
+        "a refused request reached the target"
+    );
+
+    // An ordinary request still goes through.
+    let resp = env
+        .forward("GET", "/api/data", json!({ "X-Note": "fine" }), None)
+        .await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(env.all_captured_requests().await.len(), 1);
+}
+
+/// Security property: headers in the reserved `x-fw-` namespace are dropped
+/// before the request is forwarded.
+#[tokio::test]
+async fn test_x_fw_headers_are_not_forwarded() {
+    let Some(env) = TestEnv::load() else { return };
+    env.reset_mock().await;
+    let resp = env
+        .forward(
+            "GET",
+            "/api/data",
+            json!({ "X-FW-Internal": "one", "x-fw-other": "two", "X-Kept": "three" }),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status(), 200);
+    let captured = env.last_captured_request().await;
+    assert_eq!(captured_header(&captured, "x-kept"), Some("three"));
+    assert!(captured_header(&captured, "x-fw-internal").is_none());
+    assert!(captured_header(&captured, "x-fw-other").is_none());
+}
+
 /// Security property: response body is scrubbed before reaching the agent.
 ///
 /// A target service might echo back a credential value in its response — for
