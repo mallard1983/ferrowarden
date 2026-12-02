@@ -50,6 +50,7 @@ Run commands and deploy files on hosts without the agent holding SSH keys or see
 
 | Issue | Summary |
 |---|---|
+| [#102](https://github.com/mallard1983/ferrowarden/issues/102) | **First: a full code audit** for dead and unreachable code, before the SSH work starts |
 | [#20](https://github.com/mallard1983/ferrowarden/issues/20) | **Design and tracking** — the agreed design, the threat model and the work items |
 | [#17](https://github.com/mallard1983/ferrowarden/issues/17) | **`POST /v1/ssh/exec`** — operator-defined targets, pinned host keys, keys stay inside Ferrowarden |
 | [#18](https://github.com/mallard1983/ferrowarden/issues/18) | **`POST /v1/ssh/write-file`** — write `.env`/config files with substituted secrets over SFTP |
