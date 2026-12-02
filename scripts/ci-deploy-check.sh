@@ -187,18 +187,20 @@ ACTIVE_PROJECTS=()
 #  - a run whose create succeeded but whose answer was lost finds its own ID
 #    on the lock and keeps it;
 #  - the lock is released by container ID, never by name, so a run can never
-#    remove another run's lock, and each stage checks the lock is still this
-#    run's before it removes anything;
-#  - a lock older than LOCK_MAX_AGE (6 hours, a GitHub job's limit, so no
-#    live run is that old) is a killed run's, and is removed (by its ID).
+#    remove another run's lock;
+#  - everything that removes a project's containers or volumes (down_project,
+#    start_mock) first checks the lock is still this run's, and does nothing
+#    if it is not (the exit trap then leaves the projects as they are);
+#  - a lock is never taken over: its age does not prove its run has stopped
+#    (a suspended run can be old), so a run that finds one stops and says how
+#    to remove it once no run is left.
 LOCK_CONTAINER="ferrowarden-deploy-check-lock"
 LOCK_IMAGE="ferrowarden-deploy-check-lock:local"
-LOCK_MAX_AGE=21600
 RUN_ID="$(openssl rand -hex 8)"
 LOCK_ID=""
 
 take_lock() {
-    local attempt id run started age
+    local attempt id run started age=""
     printf 'FROM scratch\nLABEL ferrowarden.deploy-check=lock\n' | docker build -q -t "$LOCK_IMAGE" - > /dev/null \
         || fail "could not build the lock image"
     for attempt in 1 2 3; do
@@ -208,7 +210,8 @@ take_lock() {
             LOCK_ID="$id"
             return 0
         fi
-        # Held: by this run (a lost answer), by a live run, or by a killed one.
+        # Held: by this run (a lost answer), by another live run, or by a
+        # killed one, which cannot be told from a live one here.
         read -r id run started < <(docker container inspect \
             -f '{{.Id}} {{index .Config.Labels "ferrowarden.deploy-check.run"}} {{index .Config.Labels "ferrowarden.deploy-check.started"}}' \
             "$LOCK_CONTAINER" 2> /dev/null) || continue   # gone meanwhile: try again
@@ -216,25 +219,23 @@ take_lock() {
             LOCK_ID="$id"
             return 0
         fi
-        case "$started" in '' | *[!0-9]*) started=0 ;; esac
-        age=$(( $(date -u +%s) - started ))
-        if [ "$age" -gt "$LOCK_MAX_AGE" ]; then
-            say "removing a lock left by a run that started $((age / 3600)) h ago"
-            docker rm "$id" > /dev/null 2>&1 || true
-            continue
-        fi
-        echo "[deploy-check] another deploy check holds this Docker daemon (started $((age / 60)) min ago); not starting." >&2
-        echo "[deploy-check] If none is running (a run was killed), remove the lock: docker rm $LOCK_CONTAINER" >&2
+        case "$started" in '' | *[!0-9]*) ;; *) age="$(( ($(date -u +%s) - started) / 60 )) min ago" ;; esac
+        echo "[deploy-check] another deploy check holds this Docker daemon (started ${age:-at an unknown time}); not starting." >&2
+        echo "[deploy-check] If no deploy check is running on this daemon (a run was killed), remove the lock: docker rm $LOCK_CONTAINER" >&2
         exit 1
     done
     fail "could not take the lock $LOCK_CONTAINER"
 }
 
-# Before a stage removes a project: the lock must still be this run's.
-check_lock_held() {
+# Whether the lock is still this run's (its container, by ID, under the name).
+lock_is_held() {
     local id
     id="$(docker container inspect -f '{{.Id}}' "$LOCK_CONTAINER" 2> /dev/null || true)"
-    [ -n "$LOCK_ID" ] && [ "$id" = "$LOCK_ID" ] || fail "this run no longer holds the lock $LOCK_CONTAINER: stopping before it removes anything"
+    [ -n "$LOCK_ID" ] && [ "$id" = "$LOCK_ID" ]
+}
+
+check_lock_held() {
+    lock_is_held || fail "this run no longer holds the lock $LOCK_CONTAINER: stopping before it removes anything"
 }
 
 release_lock() {
@@ -257,6 +258,10 @@ down_project() {
         "$FRESH_PROJECT" | "$UPGRADE_PROJECT" | "$KV_PROJECT" | "$KV_UPGRADE_PROJECT") ;;
         *) echo "refusing to remove project '$project'" >&2; return 1 ;;
     esac
+    if ! lock_is_held; then
+        echo "[deploy-check] not removing $project: this run no longer holds the lock $LOCK_CONTAINER" >&2
+        return 1
+    fi
     docker rm -f "${project}-mock-api" > /dev/null 2>&1 || true
     ( cd "$WORK" && docker compose -p "$project" down -v --remove-orphans --timeout 10 ) > /dev/null 2>&1 || true
 }
@@ -290,7 +295,7 @@ on_exit() {
     if [ "$status" -ne 0 ]; then
         for project in "${ACTIVE_PROJECTS[@]}"; do dump_logs "$project"; done
     fi
-    for project in "${ACTIVE_PROJECTS[@]}"; do down_project "$project"; done
+    for project in "${ACTIVE_PROJECTS[@]}"; do down_project "$project" || true; done
     release_lock
     # Files the docs' chown handed to UID 999 may need root to remove.
     rm -rf "$WORK" 2> /dev/null || as_root rm -rf "$WORK" 2> /dev/null || true
@@ -329,6 +334,9 @@ ADMIN_KEY="" MASTER_PW="" CLIENT_ID="" CLIENT_SECRET="" SEED_VALUE="" AGENT_TOKE
 STORE_DIR="" KV_STORE="" KV_PKI="" OPENBAO_IMAGE=""
 
 dc() {
+    # Every Compose call acts on a fixed-name project: only while this run
+    # holds the lock.
+    check_lock_held
     ( cd "$COMPOSE_DIR" && DEPLOY_CHECK_IMAGE="$IMAGE" DEPLOY_CHECK_STORE_DIR="$STORE_DIR"         DEPLOY_CHECK_OPENBAO_IMAGE="$OPENBAO_IMAGE" docker compose -p "$PROJECT" "${COMPOSE_FILES[@]}" "$@" )
 }
 
@@ -531,6 +539,7 @@ create_agent_key() {
 start_mock() { # [pki-dir cert-name key-name]: where the certificate is, default the stack's volume
     local name="${PROJECT}-mock-api" pki="${PROJECT}_internal-pki" cert="vaultwarden.crt" key="vaultwarden.key"
     if [ "$#" -gt 0 ]; then pki="$(hostpath "$1")" cert="$2" key="$3"; fi
+    check_lock_held
     docker rm -f "$name" > /dev/null 2>&1 || true
     docker run -d --name "$name" --network "${PROJECT}_agent-facing" --network-alias mock-api \
         -v "$pki:/pki:ro" \
@@ -760,7 +769,7 @@ start_stage() { # project tag image ports
     # A leftover of an interrupted earlier run (the deploy-check names only).
     # A store volume left behind would make the next init fail, so it must be
     # gone, not just asked to go.
-    down_project "$PROJECT"
+    down_project "$PROJECT" || fail "could not remove project $PROJECT"
     check_project_removed "$PROJECT"
 }
 
@@ -779,7 +788,7 @@ check_project_removed() { # project
 }
 
 finish_stage() {
-    down_project "$PROJECT"
+    down_project "$PROJECT" || fail "could not remove project $PROJECT"
     check_project_removed "$PROJECT"
     ACTIVE_PROJECTS=()
     say "removed project $PROJECT"
