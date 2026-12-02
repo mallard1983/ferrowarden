@@ -123,11 +123,28 @@ This applies to every runtime: the `docker`, `docker compose`, `docker container
 - the vault it reads: Vaultwarden, OpenBao or HashiCorp Vault;
 - the containers of its own deployment.
 
+**Volumes are protected for their own sake, not only through a live container.** A volume is protected when:
+- it has the label `ferrowarden.protected=true`;
+- it belongs to a protected Compose project (the `com.docker.compose.project` label of a project a protected container is or was in, which the wrapper records when it sees one);
+- its name matches the fixed name patterns.
+
+This stays true after the container is removed. `run` or `create` with such a volume mounted is refused, and a runtime that holds a protected volume counts like one that runs a protected container in the access check below.
+
 **The boundary is the run user's access, not the command line.** A program that is allowed can start any child process: a shell, an Ansible module, a Terraform provider. No check on argv sees those. Anyone who can reach a container runtime's socket controls every container on it, Ferrowarden and the vault included. So `ferrowarden-exec` refuses to run anything when **its run user can reach a runtime that runs a protected container**. Before every run it checks:
 - every runtime socket the user can open: the system Docker and Podman sockets, the user's rootless sockets, and a `DOCKER_HOST` or `CONTAINER_HOST`, which it clears from the program's environment anyway. Over each one, it lists the containers by image and label (below);
 - the user's `sudo -n -l`: a rule that allows a runtime, `nsenter`, a shell or `ALL` counts as access to the runtime.
 
 The result: on the host that runs Ferrowarden or the vault, a target's user must have no runtime access. On every other host, Docker work runs as usual. This is checked on every run, so adding the user to the `docker` group later is caught too. If a check can't be completed, the run is refused.
+
+**A runtime reached over the network is outside what the wrapper can check.** That covers a Docker API on TCP, a Podman service socket forwarded elsewhere, or an SSH-tunnelled `docker` context on another host. An allowed `curl` rule could talk to one, and no check on argv or on local sockets would see it. So the gate also needs this from the deployment, and the docs say so plainly:
+- the runtime that runs Ferrowarden or the vault exposes **no API beyond its root-owned local socket**: no `-H tcp://`, and no socket forwarded to another host;
+- no target's run user has a key or certificate for a remote context.
+
+What Ferrowarden itself refuses:
+- a rule whose argv names a known runtime API port (`2375`, `2376`) or a `docker`/`podman` context or `--host`;
+- for HTTP forwards, the vault's endpoint, which is already an internal target that can never be forwarded to.
+
+The operator guide includes a check to run on the host. Where this can't hold, for example a runtime API that must stay open to other hosts, the host that runs Ferrowarden or the vault must not be reachable at all from targets' run users. That is a firewall rule, and the guide shows it.
 
 On top of that, commands are refused **by their argv**, so an agent gets a clear refusal before anything runs. These are recognised at two layers, and each refuses independently:
 1. **In Ferrowarden, on argv, before anything is sent.** The container argument is checked against:
@@ -138,7 +155,7 @@ On top of that, commands are refused **by their argv**, so an agent gets a clear
    A volume argument is checked against the same names.
 2. **In `ferrowarden-exec`, on the host, just before the program runs.** The wrapper resolves the named container with the runtime itself and refuses it when any of the following hold:
    - its image is one of `ferrowarden`, `vaultwarden/server`, `openbao/openbao` or `hashicorp/vault` (any registry, tag or digest);
-   - it has the label `ferrowarden.protected=true`, which the shipped compose files set on both services;
+   - it has the label `ferrowarden.protected=true`, which the shipped compose files set on both services and on their volumes;
    - it belongs to the Compose project of a container that matches either of the above.
 
    The same is checked for the containers that own a volume or namespace being requested. A container whose name doesn't look like either still can't be entered this way.
@@ -175,7 +192,7 @@ The owner's idea: tools that need credentials in their environment run through S
 - the general credential patterns;
 - the profile's `redact` rules. For example, `json_fields = ["apiKey", "token"]` for `/initialize.json`, or a regex for a known token shape.
 
-**When a run ends, every process it started ends too.** The program runs in a new session and process group. On a timeout, or when the channel closes, `ferrowarden-exec` sends `SIGTERM` to the group, waits a grace period (10 s by default), then sends `SIGKILL`. It then sweeps the run user: since a run user belongs to one target and logs in only through the wrapper, every process of that uid that isn't a live run's (the wrapper keeps a record of each live run's process group) is left over from a run, including one that daemonised, and is killed. The response says how the run ended: `exit_code`, `timed_out` and `ended_cleanly`. `ended_cleanly` is false when processes of the run user were still alive after the sweep. While that is so, the target is marked `unsettled`, and every new run on it is refused with that reason until a check finds no leftover processes. A retried `terraform apply` can't overlap the first one.
+**When a run ends, every process it started ends too.** The program runs in a new session and process group. On a timeout, or when the channel closes, `ferrowarden-exec` sends `SIGTERM` to the group, waits a grace period (10 s by default), then sends `SIGKILL`. It then sweeps the run user, but only once it can take the user's lock exclusively, that is, when no other run of that user is live. A process can leave its run's process group (a daemon makes a new session), so while two runs overlap, nothing can say whose a stray process is, and neither run kills it. Once no run is live, every process of the uid is a leftover, because a run user belongs to one target and logs in only through the wrapper. It is killed, including one that daemonised. If the lock isn't free when a run ends, the sweep waits for the last live run of that user to end. The response says how the run ended: `exit_code`, `timed_out` and `ended_cleanly`. `ended_cleanly` is false when processes of the run user were still alive after the sweep. While that is so, the target is marked `unsettled`, and every new run on it is refused with that reason until a check finds no leftover processes. A retried `terraform apply` can't overlap the first one.
 
 This also covers gap 3, secrets that a service hands out and Ferrowarden never knew, for output that goes through a profile. The same `redact` rules can then be offered per credential for HTTP forwards.
 
@@ -199,7 +216,13 @@ The existing flow is reused: the agent's request is held, the notifier sends the
 
     Before it takes the exclusive lock, a `bind_file` run also checks that **no process of the run user is alive** apart from its own session. If one is, it waits for the sweep (above) or refuses with `unsettled`. So no other run of that user can start or still be running, a daemonised leftover included, while the copy is hashed and read. So the bytes that were approved are the bytes the program reads.
 
-  If the hash of the copy doesn't match the approved hash, the run is refused. The prompt can include the scrubbed output of the run that made the file (the `terraform plan`), so the approver sees what will change. The fingerprint is built the way card approvals are today: exact, consumed by its run, and never a grant.
+  If the hash of the copy doesn't match the approved hash, the run is refused. The prompt can show what will change, but only if that output is bound to the same bytes:
+  - a rule that makes the file (`terraform plan -out=…`, marked `makes_bind_file`) runs under the user's exclusive lock;
+  - when it ends, `ferrowarden-exec` hashes the file it made and returns that hash with the output;
+  - Ferrowarden keeps the scrubbed output under that hash;
+  - the prompt for the `apply` shows only the output kept under the hash in the approval's fingerprint. When there is none, it says so and shows no output.
+
+  So an approver never sees one plan's output while another plan is approved. The fingerprint is built the way card approvals are today: exact, consumed by its run, and never a grant.
 
 **Time conditions**, for exec and forwards alike:
 - **The approver can choose "not before".** For example, "approve, but only after 02:30". Until that time the agent's retries get `approval_pending` with `runs_after`.
