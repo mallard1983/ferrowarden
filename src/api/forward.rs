@@ -231,6 +231,13 @@ pub async fn forward(
         Some(result) => event.detail("approval", result),
         None => event,
     };
+    // A request that got through the gate names the human decisions it got
+    // through on (never a code or a link token: the store holds none).
+    let event = if gate.passed.is_some() {
+        approvals::name_approvals(event, &gate.by)
+    } else {
+        event
+    };
     // A card was used: the gate was a card's, whatever its outcome.
     let event = if gate.card {
         event.detail("card_use", true)
@@ -592,7 +599,7 @@ async fn run_forward(
             &parts_pairs,
         )?;
         gate.card = true;
-        approvals::gate_card_use(
+        let by = approvals::gate_card_use(
             state,
             agent,
             ctx,
@@ -606,6 +613,7 @@ async fn run_forward(
         )
         .await?;
         gate.passed = Some(GateResult::CardUse);
+        gate.by = vec![by];
         approved.card_use = Some(fingerprint);
     } else {
         approved.items = required.keys().cloned().collect();
@@ -620,7 +628,7 @@ async fn run_forward(
                 &parts_ids,
                 &parts_pairs,
             )?;
-            approvals::gate_forward_once(
+            let by = approvals::gate_forward_once(
                 state,
                 agent,
                 ctx,
@@ -635,20 +643,21 @@ async fn run_forward(
             )
             .await?;
             gate.passed = Some(GateResult::OneShot);
+            gate.by = vec![by];
             approved.once = Some(fingerprint);
         } else if !required.is_empty() {
-            gate.passed = Some(
-                approvals::gate(
-                    state,
-                    agent,
-                    ctx,
-                    &req.normalized_method(),
-                    &req.url,
-                    &origin,
-                    (&required, &approval_limits),
-                )
-                .await?,
-            );
+            let passed = approvals::gate(
+                state,
+                agent,
+                ctx,
+                &req.normalized_method(),
+                &req.url,
+                &origin,
+                (&required, &approval_limits),
+            )
+            .await?;
+            gate.passed = Some(passed.result);
+            gate.by = passed.by;
         }
     }
 

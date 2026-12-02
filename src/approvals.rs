@@ -648,6 +648,74 @@ impl GrantView {
     }
 }
 
+/// Who decided, and through which door: what the store records with a
+/// decision so that the requests it lets through can name it.
+#[derive(Debug, Clone, Copy)]
+pub struct Decider<'a> {
+    /// The approver's name, as `approval_granted` records it.
+    pub approver: &'a str,
+    /// `api`, `ui` or `link`: the door the decision came through.
+    pub via: &'a str,
+}
+
+/// The human decision an action got through the approval gate on: what the
+/// event of the action names, so that "who approved this" is answered by the
+/// event itself. Taken from the decision when it is used, so that a grant
+/// that is revoked afterwards still shows. Never a code, a link token or a
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedBy {
+    /// The approval that was decided.
+    pub approval_id: String,
+    /// The grant it made. `None` for an approval of one operation (a create,
+    /// a rotation, a card use, or a forward that needs approval for every
+    /// use): it makes no grant.
+    pub grant_id: Option<String>,
+    /// The approver, as `approval_granted` records it.
+    pub approver: String,
+    /// `api`, `ui` or `link`.
+    pub via: String,
+}
+
+impl ApprovedBy {
+    fn to_json(&self) -> Value {
+        let mut body = json!({
+            "approval_id": self.approval_id,
+            "approver": self.approver,
+            "via": self.via,
+        });
+        if let Some(grant) = &self.grant_id {
+            body["grant_id"] = json!(grant);
+        }
+        body
+    }
+}
+
+/// Add the decisions an action got through the gate on to its event. None:
+/// the event is unchanged. One (the usual case): `approval_id`, `grant_id`
+/// (when it made a grant), `approver` and `via`, the names `approval_granted`
+/// uses. Several (a request whose items were approved by different
+/// decisions): the same fields of each, as objects in `approvals`.
+pub fn name_approvals(event: SecurityEvent, by: &[ApprovedBy]) -> SecurityEvent {
+    match by {
+        [] => event,
+        [one] => {
+            let event = event.detail("approval_id", one.approval_id.as_str());
+            let event = match &one.grant_id {
+                Some(grant) => event.detail("grant_id", grant.as_str()),
+                None => event,
+            };
+            event
+                .detail_str("approver", &one.approver)
+                .detail("via", one.via.as_str())
+        }
+        many => event.detail(
+            "approvals",
+            Value::Array(many.iter().map(ApprovedBy::to_json).collect()),
+        ),
+    }
+}
+
 // ── The store ─────────────────────────────────────────────────────────────────
 
 struct Pending {
@@ -666,6 +734,19 @@ struct Pending {
 struct Grant {
     view: GrantView,
     origin: Origin,
+    /// `api`, `ui` or `link`: the door the approval came through.
+    via: String,
+}
+
+impl Grant {
+    fn approved_by(&self) -> ApprovedBy {
+        ApprovedBy {
+            approval_id: self.view.approval_id.clone(),
+            grant_id: Some(self.view.id.clone()),
+            approver: self.view.approver.clone(),
+            via: self.via.clone(),
+        }
+    }
 }
 
 struct Denial {
@@ -683,6 +764,8 @@ struct ApprovedCreate {
     key_id: String,
     fingerprint: String,
     until: DateTime<Utc>,
+    /// The decision, for the event of the operation that uses it up.
+    by: ApprovedBy,
 }
 
 #[derive(Default)]
@@ -854,8 +937,10 @@ impl Drop for WaiterGuard {
 
 /// What the gate has to do for one request.
 pub enum Check {
-    /// Every required item has a live grant.
-    Granted,
+    /// Every required item has a live grant (or, for one operation, the
+    /// operation was approved already and is used up now): the decisions
+    /// that gave them.
+    Granted(Vec<ApprovedBy>),
     /// A required item was denied recently.
     Denied,
     /// Too many open approvals, or too many prompts this hour.
@@ -930,12 +1015,16 @@ impl ApprovalStore {
         let inner: &mut Inner = &mut guard;
 
         // 1. Items without a live grant. None: the request may go on.
-        let needed: Vec<&String> = required
-            .keys()
-            .filter(|item| !inner.has_grant(ask.key_id, ask.origin, item, now))
-            .collect();
+        let mut covered = Vec::new();
+        let mut needed: Vec<&String> = Vec::new();
+        for item in required.keys() {
+            match inner.grant_for(ask.key_id, ask.origin, item, now) {
+                Some(grant) => covered.push(grant.approved_by()),
+                None => needed.push(item),
+            }
+        }
         if needed.is_empty() {
-            return Ok(Check::Granted);
+            return Ok(Check::Granted(distinct(covered)));
         }
 
         // 2. A recent denial of any of them stands.
@@ -1182,8 +1271,8 @@ impl ApprovalStore {
         let inner: &mut Inner = &mut guard;
 
         // 1. Approved already, and not used yet: used now.
-        if inner.consume_create(ask.key_id, ask.fingerprint, now) {
-            return Ok(Check::Granted);
+        if let Some(by) = inner.consume_create(ask.key_id, ask.fingerprint, now) {
+            return Ok(Check::Granted(vec![by]));
         }
         // 2. A recent denial of this operation stands.
         let denial_item = create_denial_item(ask.fingerprint);
@@ -1305,7 +1394,12 @@ impl ApprovalStore {
     /// request that was woken by the approval, and by [`check_create`].
     ///
     /// [`check_create`]: Self::check_create
-    pub fn consume_create(&self, key_id: &str, fingerprint: &str, now: DateTime<Utc>) -> bool {
+    pub fn consume_create(
+        &self,
+        key_id: &str,
+        fingerprint: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ApprovedBy> {
         self.lock().consume_create(key_id, fingerprint, now)
     }
 
@@ -1319,18 +1413,26 @@ impl ApprovalStore {
             .map(|p| p.view.kind)
     }
 
-    /// Does the key hold a live grant for every one of `required`, at `origin`?
-    pub fn all_granted(
+    /// The grants that cover every one of `required` for the key at `origin`
+    /// (taken together, under one lock), or `None` when an item has no live
+    /// grant.
+    pub fn covering_grants(
         &self,
         key_id: &str,
         origin: &Origin,
         required: &Required,
         now: DateTime<Utc>,
-    ) -> bool {
+    ) -> Option<Vec<ApprovedBy>> {
         let inner = self.lock();
-        required
+        let by = required
             .keys()
-            .all(|item| inner.has_grant(key_id, origin, item, now))
+            .map(|item| {
+                inner
+                    .grant_for(key_id, origin, item, now)
+                    .map(Grant::approved_by)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(distinct(by))
     }
 
     /// Approve `id`: a grant of `minutes` for every item of the approval,
@@ -1341,7 +1443,7 @@ impl ApprovalStore {
         id: &str,
         grant_id: String,
         minutes: u32,
-        approver: &str,
+        by: &Decider<'_>,
         now: DateTime<Utc>,
     ) -> Result<(PendingView, GrantView), ApproveError> {
         let mut inner = self.lock();
@@ -1378,7 +1480,7 @@ impl ApprovalStore {
             scheme: view.scheme.clone(),
             host: view.host.clone(),
             port: view.port,
-            approver: truncate(approver, 128),
+            approver: truncate(by.approver, 128),
             created: now,
             expires: now + ChronoDuration::minutes(i64::from(minutes)),
         };
@@ -1392,6 +1494,7 @@ impl ApprovalStore {
             Grant {
                 view: grant.clone(),
                 origin: pending.origin.clone().ok_or(ApproveError::NotPending)?,
+                via: by.via.to_string(),
             },
         );
         let _ = pending.tx.send(Decision::Approved);
@@ -1406,6 +1509,7 @@ impl ApprovalStore {
         &self,
         id: &str,
         ttl: Duration,
+        by: &Decider<'_>,
         now: DateTime<Utc>,
     ) -> Result<PendingView, NotPending> {
         let mut inner = self.lock();
@@ -1434,6 +1538,12 @@ impl ApprovalStore {
             key_id: pending.view.key_id.clone(),
             fingerprint,
             until: now + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::zero()),
+            by: ApprovedBy {
+                approval_id: pending.view.id.clone(),
+                grant_id: None,
+                approver: truncate(by.approver, 128),
+                via: by.via.to_string(),
+            },
         });
         let _ = pending.tx.send(Decision::Approved);
         Ok(pending.view)
@@ -1654,13 +1764,28 @@ impl ApprovalStore {
 }
 
 impl Inner {
-    fn has_grant(&self, key_id: &str, origin: &Origin, item: &str, now: DateTime<Utc>) -> bool {
-        self.grants.values().any(|g| {
-            g.view.key_id == key_id
-                && g.origin == *origin
-                && g.view.expires > now
-                && g.view.items.iter().any(|i| i == item)
-        })
+    /// The live grant that covers `item` for the key at `origin`: when
+    /// several do, the one that lasts longest (then the smaller id), so that
+    /// the same request always names the same grant.
+    fn grant_for(
+        &self,
+        key_id: &str,
+        origin: &Origin,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Option<&Grant> {
+        self.grants
+            .values()
+            .filter(|g| {
+                g.view.key_id == key_id
+                    && g.origin == *origin
+                    && g.view.expires > now
+                    && g.view.items.iter().any(|i| i == item)
+            })
+            .max_by(|a, b| {
+                (a.view.expires, std::cmp::Reverse(&a.view.id))
+                    .cmp(&(b.view.expires, std::cmp::Reverse(&b.view.id)))
+            })
     }
 
     fn is_denied(
@@ -1696,21 +1821,28 @@ impl Inner {
 
     /// Remove (and report) one live approved create of this key and
     /// operation.
-    fn consume_create(&mut self, key_id: &str, fingerprint: &str, now: DateTime<Utc>) -> bool {
+    fn consume_create(
+        &mut self,
+        key_id: &str,
+        fingerprint: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ApprovedBy> {
         // Expired entries are dropped on the way, so none can be used late.
         self.approved_creates.retain(|a| a.until > now);
-        match self
+        let i = self
             .approved_creates
             .iter()
-            .position(|a| a.key_id == key_id && a.fingerprint == fingerprint)
-        {
-            Some(i) => {
-                self.approved_creates.remove(i);
-                true
-            }
-            None => false,
-        }
+            .position(|a| a.key_id == key_id && a.fingerprint == fingerprint)?;
+        Some(self.approved_creates.remove(i).by)
     }
+}
+
+/// The decisions of `by`, each once (two items can have one grant), in a
+/// fixed order so that the same request always names them the same way.
+fn distinct(mut by: Vec<ApprovedBy>) -> Vec<ApprovedBy> {
+    by.sort_by(|a, b| (&a.approval_id, &a.grant_id).cmp(&(&b.approval_id, &b.grant_id)));
+    by.dedup();
+    by
 }
 
 /// The `item` of a create's denial record: the operation's fingerprint, marked
@@ -1750,6 +1882,13 @@ impl GateResult {
     }
 }
 
+/// A forward request that got through the gate: how, and on whose decisions.
+#[derive(Debug)]
+pub struct Passed {
+    pub result: GateResult,
+    pub by: Vec<ApprovedBy>,
+}
+
 /// What the approval gate did for one forward request, for its `forward`
 /// event: how the request got through it (`None`: it did not, or it did not
 /// run), and whether the request used a payment card (so the gate was a
@@ -1757,6 +1896,8 @@ impl GateResult {
 #[derive(Debug, Default)]
 pub struct GateTrace {
     pub passed: Option<GateResult>,
+    /// The decisions it got through on: set together with `passed`.
+    pub by: Vec<ApprovedBy>,
     pub card: bool,
     /// The items the request's sessions inherit approval from (names).
     pub session_items: Vec<String>,
@@ -1800,8 +1941,8 @@ async fn wait_for_decision(
 /// before any value is fetched or any connection is opened.
 ///
 /// `required` is the set of items of the request that need approval (never
-/// empty here). Returns how the request got through, or the refusal:
-/// `approval_denied`, `approval_pending` (with the id to approve) or
+/// empty here). Returns how the request got through and on which decisions
+/// ([`Passed`]), or the refusal: `approval_denied`, `approval_pending` (with the id to approve) or
 /// `approval_limit_reached`. No lock is held while the request waits.
 pub async fn gate(
     state: &Arc<AppState>,
@@ -1811,7 +1952,7 @@ pub async fn gate(
     url: &str,
     origin: &Origin,
     (required, limits): (&Required, &Limits),
-) -> FerroResult<GateResult> {
+) -> FerroResult<Passed> {
     let cfg = &state.config.approval;
     let store = &state.approvals;
     let ask = AskFor {
@@ -1824,7 +1965,10 @@ pub async fn gate(
         limits,
     };
     match store.check(&ask, required, cfg, Utc::now())? {
-        Check::Granted => Ok(GateResult::GrantedByGrant),
+        Check::Granted(by) => Ok(Passed {
+            result: GateResult::GrantedByGrant,
+            by,
+        }),
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
         Check::Pending {
@@ -1858,10 +2002,12 @@ pub async fn gate(
                 Waited::Decision(Decision::Approved) => {
                     // Re-check: the grant may have been revoked, or cleared
                     // by a key change, in the instant since it was made.
-                    if store.all_granted(&agent.id, origin, required, Utc::now()) {
-                        Ok(GateResult::ApprovedWhileWaiting)
-                    } else {
-                        Err(FerroError::ApprovalPending { id: view.id })
+                    match store.covering_grants(&agent.id, origin, required, Utc::now()) {
+                        Some(by) => Ok(Passed {
+                            result: GateResult::ApprovedWhileWaiting,
+                            by,
+                        }),
+                        None => Err(FerroError::ApprovalPending { id: view.id }),
                     }
                 }
                 Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
@@ -1879,8 +2025,8 @@ pub async fn gate(
 /// and **before anything is generated or written**: the request is held, and
 /// only a human's approval of exactly this operation lets it go on.
 ///
-/// Returns `Ok(())` when the operation was approved (and the approval is
-/// used up), or the refusal: `approval_denied`, `approval_pending` (with the
+/// Returns the decision when the operation was approved (and the approval
+/// is used up), or the refusal: `approval_denied`, `approval_pending` (with the
 /// id to approve) or `approval_limit_reached`. No lock is held while the
 /// request waits.
 pub async fn gate_create(
@@ -1889,7 +2035,7 @@ pub async fn gate_create(
     ctx: &RequestContext,
     fingerprint: &str,
     detail: &CreateDetail,
-) -> FerroResult<()> {
+) -> FerroResult<ApprovedBy> {
     let ask = CreateAsk {
         key_id: &agent.id,
         key_name: &agent.name,
@@ -1913,7 +2059,7 @@ pub async fn gate_rotate(
     ctx: &RequestContext,
     fingerprint: &str,
     detail: &RotateDetail,
-) -> FerroResult<()> {
+) -> FerroResult<ApprovedBy> {
     let ask = RotateAsk {
         key_id: &agent.id,
         key_name: &agent.name,
@@ -1933,8 +2079,8 @@ pub async fn gate_rotate(
 /// exactly this request lets it go on. No grant is made or consulted: the
 /// approval is used up by the request it was given for.
 ///
-/// Returns `Ok(())` when the request was approved (and the approval is used
-/// up), or the refusal: `approval_denied`, `approval_pending` (with the id to
+/// Returns the decision when the request was approved (and the approval is
+/// used up), or the refusal: `approval_denied`, `approval_pending` (with the id to
 /// approve) or `approval_limit_reached`. No lock is held while the request
 /// waits.
 pub async fn gate_card_use(
@@ -1942,7 +2088,7 @@ pub async fn gate_card_use(
     agent: &AgentKey,
     ctx: &RequestContext,
     request: &CardRequest<'_>,
-) -> FerroResult<()> {
+) -> FerroResult<ApprovedBy> {
     let fingerprint = request.fingerprint;
     let ask = CardAsk {
         key_id: &agent.id,
@@ -1972,7 +2118,7 @@ pub async fn gate_forward_once(
     agent: &AgentKey,
     ctx: &RequestContext,
     request: &OnceRequest<'_>,
-) -> FerroResult<()> {
+) -> FerroResult<ApprovedBy> {
     let ask = OnceAsk {
         key_id: &agent.id,
         key_name: &agent.name,
@@ -1998,11 +2144,13 @@ async fn gate_one_shot(
     ctx: &RequestContext,
     fingerprint: &str,
     check: Check,
-) -> FerroResult<()> {
+) -> FerroResult<ApprovedBy> {
     let cfg = &state.config.approval;
     let store = &state.approvals;
     match check {
-        Check::Granted => Ok(()),
+        Check::Granted(by) => by.into_iter().next().ok_or_else(|| {
+            FerroError::Internal("an approved operation without its decision".into())
+        }),
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
         Check::Pending {
@@ -2038,11 +2186,9 @@ async fn gate_one_shot(
                     // first uses it up. If another request (an identical
                     // retry) was first, or the key was changed in the
                     // instant since, this one asks again.
-                    if store.consume_create(&agent.id, fingerprint, Utc::now()) {
-                        Ok(())
-                    } else {
-                        Err(FerroError::ApprovalPending { id: view.id })
-                    }
+                    store
+                        .consume_create(&agent.id, fingerprint, Utc::now())
+                        .ok_or(FerroError::ApprovalPending { id: view.id })
                 }
                 Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
                 Waited::Decision(_) | Waited::Timeout | Waited::Shutdown => {

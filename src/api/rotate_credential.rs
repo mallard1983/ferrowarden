@@ -63,6 +63,8 @@ fn emit_outcome<T>(
     if let Some(id) = &progress.item_id {
         event = event.detail("item_id", id.as_str());
     }
+    // Success or not, a start that got past the gate names who approved it.
+    event = crate::approvals::name_approvals(event, progress.approved_by.as_slice());
     match result {
         Ok(_) => {
             if let Some(refreshed) = progress.cache_refreshed {

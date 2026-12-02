@@ -226,6 +226,9 @@ async fn a_create_is_held_approved_and_written_and_the_value_is_nowhere() {
     assert_eq!(ev["ferrowarden"]["details"]["collection_id"], COLLECTION_ID);
     assert_eq!(ev["ferrowarden"]["key"]["name"], "agent-a");
     assert_eq!(ev["ferrowarden"]["credentials"][0], NAME);
+    // The creation names the approval it ran on: no grant, the approver and
+    // the door the decision came through.
+    assert_names_decision(ev, granted);
 
     // An approved create is not a grant.
     assert!(s.state.approvals.list(chrono::Utc::now()).1.is_empty());
@@ -347,6 +350,16 @@ async fn an_undecided_create_is_pending_and_the_identical_retry_uses_the_approva
     let (st, resp) = s.create(&token, body_for(NAME)).await;
     assert_eq!(st, StatusCode::CREATED, "{resp}");
     assert_eq!(fake(&s.state).created().len(), 1);
+    // The retry names the approval it was refused for; the refusals name none.
+    let creates = events_of(&s.state, "credential_create");
+    assert_eq!(creates.len(), 3);
+    assert_names_decision(&creates[0], &events_of(&s.state, "approval_granted")[0]);
+    assert_eq!(
+        creates[0]["ferrowarden"]["details"]["approval_id"],
+        id.as_str()
+    );
+    assert_names_no_decision(&creates[1]);
+    assert_names_no_decision(&creates[2]);
 
     // The approval was used up: the same request again is a conflict (the
     // name exists now), checked before any prompt.
@@ -515,6 +528,7 @@ async fn a_name_that_exists_is_a_conflict_before_any_prompt() {
     let ev = &events_of(&s.state, "credential_create")[0];
     assert_eq!(ev["event"]["outcome"], "failure");
     assert_eq!(ev["event"]["reason"], "credential_exists");
+    assert_names_no_decision(ev);
 }
 
 #[tokio::test]
@@ -783,6 +797,8 @@ async fn a_failed_write_is_a_502_and_leaves_no_value_anywhere() {
     let ev = &events_of(&s.state, "credential_create")[0];
     assert_eq!(ev["event"]["outcome"], "failure");
     assert_eq!(ev["event"]["reason"], "vault_write_failed");
+    // A write that failed still ran on the approval, and says so.
+    assert_names_decision(ev, &events_of(&s.state, "approval_granted")[0]);
     // The approval was used by that attempt: another needs a new one.
     let (st, resp) = s.create(&token, body_for(NAME)).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");

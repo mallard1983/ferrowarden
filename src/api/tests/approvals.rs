@@ -223,6 +223,10 @@ async fn a_request_is_held_and_goes_through_when_it_is_approved_while_waiting() 
         .starts_with("tester"));
     assert_eq!(granted["ferrowarden"]["details"]["minutes"], 15);
     assert_eq!(granted["ferrowarden"]["details"]["via"], "api");
+    // The request that waited names the decision it got through on, grant
+    // included.
+    assert_names_decision(ev, granted);
+    assert!(ev["ferrowarden"]["details"]["grant_id"].is_string());
 
     // The grant covers the next requests with no hold at all.
     let started = std::time::Instant::now();
@@ -233,6 +237,8 @@ async fn a_request_is_held_and_goes_through_when_it_is_approved_while_waiting() 
         forward_events(&s)[0]["ferrowarden"]["details"]["approval"],
         "granted_by_grant"
     );
+    // A later request on the grant names the same decision.
+    assert_names_decision(&forward_events(&s)[0], granted);
     assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
 
     // No event carries a value.
@@ -267,6 +273,7 @@ async fn a_denial_answers_the_held_request_and_every_retry_without_a_new_prompt(
     let ev = &forward_events(&s)[0];
     assert_eq!(ev["ferrowarden"]["details"]["approval"], "denied");
     assert_eq!(ev["event"]["reason"], "approval_denied");
+    assert_names_no_decision(ev);
     let denied = &events_of(&s.state, "approval_denied")[0];
     assert_eq!(denied["ferrowarden"]["details"]["approver"], "admin_api");
 }
@@ -296,6 +303,8 @@ async fn an_undecided_request_is_answered_pending_and_a_late_approval_lets_the_r
         "pending"
     );
     assert_eq!(forward_events(&s)[0]["event"]["reason"], "approval_pending");
+    // Not approved: no decision is named.
+    assert_names_no_decision(&forward_events(&s)[0]);
 
     // The approval stays open, and a retry finds it: no second prompt.
     assert_eq!(s.pending().len(), 1);
@@ -313,6 +322,14 @@ async fn an_undecided_request_is_answered_pending_and_a_late_approval_lets_the_r
     assert_eq!(
         forward_events(&s)[0]["ferrowarden"]["details"]["approval"],
         "granted_by_grant"
+    );
+    // The retry names the approval it passed on, which is the one it was
+    // refused for.
+    let granted = &events_of(&s.state, "approval_granted")[0];
+    assert_names_decision(&forward_events(&s)[0], granted);
+    assert_eq!(
+        forward_events(&s)[0]["ferrowarden"]["details"]["approval_id"],
+        id.as_str()
     );
 }
 
@@ -376,6 +393,22 @@ async fn the_key_policy_can_require_approval_and_the_vault_field_cannot_be_exemp
     // A plain item needs nothing for either key.
     let (st, _) = fwd(&s.app, &with_policy, s.payload("ordinary")).await;
     assert_eq!(st, StatusCode::OK);
+    // Requests that needed no approval name no decision.
+    let plain = forward_events(&s);
+    assert_eq!(plain.len(), 3);
+    for ev in plain
+        .iter()
+        .filter(|e| e["ferrowarden"]["details"].get("approval").is_none())
+    {
+        assert_names_no_decision(ev);
+    }
+    assert_eq!(
+        plain
+            .iter()
+            .filter(|e| e["ferrowarden"]["details"].get("approval").is_none())
+            .count(),
+        2
+    );
 
     // The vault field asks whatever the key's list says (here: nothing).
     let (st, r) = fwd(&s.app, &without, s.payload("sensitive")).await;
@@ -887,6 +920,75 @@ async fn the_list_and_the_grant_revocation_work_through_the_admin_api() {
         let (st, _) = admin(&s.app, "DELETE", &format!("/v1/admin/grants/{id}"), None).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
     }
+}
+
+#[tokio::test]
+async fn a_request_that_got_through_on_two_decisions_names_both() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", r#"["policy_*"]"#).await;
+    // The first decision covers `sensitive` alone.
+    let held = spawn_forward(&s, &token, s.payload("sensitive"));
+    let open = s.wait_for_pending(1).await;
+    assert_eq!(s.approve(&open[0].id, 15).await.0, StatusCode::OK);
+    assert_eq!(held.await.unwrap().0, StatusCode::OK);
+
+    // A request that uses both is asked about `policy_item` only; it passes
+    // on the first grant and the one it waited for.
+    let both = json!({"request": {
+        "method": "GET",
+        "url": format!("{}/x", s.up.base()),
+        "headers": {"A": "{{vault:sensitive}}", "B": "{{vault:policy_item}}"}
+    }});
+    let held = spawn_forward(&s, &token, both);
+    let open = s.wait_for_pending(1).await;
+    assert_eq!(open[0].item_names(), ["policy_item"]);
+    assert_eq!(s.approve(&open[0].id, 15).await.0, StatusCode::OK);
+    assert_eq!(held.await.unwrap().0, StatusCode::OK);
+
+    let ev = &forward_events(&s)[0]["ferrowarden"]["details"];
+    assert_eq!(ev["approval"], "approved_while_waiting");
+    for flat in ["approval_id", "grant_id", "approver", "via"] {
+        assert!(ev.get(flat).is_none(), "{flat} is in `approvals`");
+    }
+    let named = ev["approvals"].as_array().unwrap();
+    let granted = events_of(&s.state, "approval_granted");
+    assert_eq!((named.len(), granted.len()), (2, 2));
+    for g in &granted {
+        let g = &g["ferrowarden"]["details"];
+        assert!(
+            named
+                .iter()
+                .any(|n| ["approval_id", "grant_id", "approver", "via"]
+                    .iter()
+                    .all(|k| n[*k] == g[*k])),
+            "{g} is named in {named:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_grant_stays_named_by_the_requests_it_let_through() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let held = spawn_forward(&s, &token, s.payload("sensitive"));
+    let open = s.wait_for_pending(1).await;
+    assert_eq!(s.approve(&open[0].id, 15).await.0, StatusCode::OK);
+    assert_eq!(held.await.unwrap().0, StatusCode::OK);
+    let grant_id = s.state.approvals.list(chrono::Utc::now()).1[0].id.clone();
+    let (st, _) = admin(
+        &s.app,
+        "DELETE",
+        &format!("/v1/admin/grants/{grant_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let granted = &events_of(&s.state, "approval_granted")[0];
+    assert_names_decision(&forward_events(&s)[0], granted);
+    assert_eq!(
+        forward_events(&s)[0]["ferrowarden"]["details"]["grant_id"],
+        grant_id.as_str()
+    );
 }
 
 // ── Preview and key policy ────────────────────────────────────────────────────

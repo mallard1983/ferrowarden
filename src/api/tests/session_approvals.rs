@@ -428,12 +428,14 @@ async fn a_request_that_uses_only_a_session_is_still_gated() {
     let (st, _) = s.send(payload).await;
     assert_eq!(st, StatusCode::OK);
     let forwards = events_of(&s.state, "forward");
-    assert!(
-        forwards
-            .iter()
-            .any(|e| e["ferrowarden"]["details"]["approval"] == "granted_by_grant"),
-        "the session request passed the gate by the grant"
-    );
+    let by_grant = forwards
+        .iter()
+        .find(|e| e["ferrowarden"]["details"]["approval"] == "granted_by_grant")
+        .expect("the session request passed the gate by the grant");
+    // It names the grant of the session's source, which the request inherits.
+    let granted = &events_of(&s.state, "approval_granted")[0];
+    assert_names_decision(by_grant, granted);
+    assert!(by_grant["ferrowarden"]["details"]["grant_id"].is_string());
 }
 
 #[tokio::test]
@@ -515,6 +517,24 @@ async fn a_one_shot_approval_does_not_carry_over_to_the_session() {
     assert_eq!(s.send(s.use_session()).await.0, StatusCode::OK);
     assert!(s.grants().is_empty());
     s.held(s.use_session()).await;
+
+    // Each request that got through names the approval of that one request,
+    // and no grant; the one that was only held names none.
+    let granted = events_of(&s.state, "approval_granted");
+    let forwards = events_of(&s.state, "forward");
+    let once: Vec<_> = forwards
+        .iter()
+        .filter(|e| e["ferrowarden"]["details"]["approval"] == "one_shot")
+        .collect();
+    assert_eq!((once.len(), granted.len()), (2, 2));
+    assert_names_decision(once[0], &granted[0]);
+    assert_names_decision(once[1], &granted[1]);
+    for held in forwards
+        .iter()
+        .filter(|e| e["ferrowarden"]["details"]["approval"] == "pending")
+    {
+        assert_names_no_decision(held);
+    }
 }
 
 #[tokio::test]

@@ -354,12 +354,16 @@ async fn a_rotation_is_held_approved_started_listed_committed_and_the_value_is_n
         COLLECTION_ID
     );
     assert_eq!(start["ferrowarden"]["details"]["by"], "agent");
+    // The start names the approval it ran on (no grant); the commit, which
+    // needs no approval, names none.
+    assert_names_decision(&start, granted);
     let commits = events_of(&s.state, "credential_rotate_commit");
     let commit = commits
         .iter()
         .find(|e| e["event"]["outcome"] == "success")
         .expect("a commit was recorded");
     assert_eq!(commit["ferrowarden"]["details"]["by"], "agent");
+    assert_names_no_decision(commit);
     assert!(commits
         .iter()
         .any(|e| e["event"]["reason"] == "no_rotation_pending"));
@@ -700,6 +704,7 @@ async fn a_denied_start_writes_nothing_and_stays_denied_without_a_new_prompt() {
     assert!(fake(&s.state).rotate_calls().is_empty());
     let ev = &events_of(&s.state, "credential_rotate_start");
     assert_eq!(ev[0]["event"]["reason"], "approval_denied");
+    assert_names_no_decision(&ev[0]);
 }
 
 #[tokio::test]
@@ -727,6 +732,14 @@ async fn an_undecided_start_is_pending_and_the_identical_retry_uses_the_approval
     let (st, resp) = s.start(&token, NAME).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{resp}");
     assert_eq!(fake(&s.state).rotate_calls().len(), 1);
+    // The retry names the approval it was refused for; the refusals name none.
+    let starts = events_of(&s.state, "credential_rotate_start");
+    assert_names_decision(&starts[0], &events_of(&s.state, "approval_granted")[0]);
+    assert_eq!(
+        starts[0]["ferrowarden"]["details"]["approval_id"],
+        id.as_str()
+    );
+    assert_names_no_decision(&starts[1]);
     // Used up: a new start (after the rotation was aborted) asks again.
     let rid = resp["rotation_id"].as_str().unwrap().to_string();
     assert_eq!(

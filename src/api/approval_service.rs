@@ -76,7 +76,7 @@ pub fn approve(
     minutes: u32,
     approver: &str,
 ) -> FerroResult<(PendingView, GrantView)> {
-    let result = approve_inner(state, id, minutes, approver);
+    let result = approve_inner(state, id, minutes, &decider(caller, approver));
     match &result {
         Ok((pending, grant)) => state.events.emit(
             caller
@@ -110,11 +110,20 @@ pub fn approve(
     result
 }
 
+/// Who is deciding and through which door, for the store to keep with the
+/// decision.
+fn decider<'a>(caller: Caller<'_>, approver: &'a str) -> approvals::Decider<'a> {
+    approvals::Decider {
+        approver,
+        via: caller.via.as_str(),
+    }
+}
+
 fn approve_inner(
     state: &AppState,
     id: &str,
     minutes: u32,
-    approver: &str,
+    by: &approvals::Decider<'_>,
 ) -> FerroResult<(PendingView, GrantView)> {
     if !approvals::valid_id(id) {
         return Err(FerroError::ApprovalNotPending);
@@ -123,7 +132,7 @@ fn approve_inner(
         .ok_or_else(|| FerroError::Internal("no random id for a grant".to_string()))?;
     state
         .approvals
-        .approve(id, grant_id, minutes, approver, Utc::now())
+        .approve(id, grant_id, minutes, by, Utc::now())
         .map_err(approve_error)
 }
 
@@ -145,7 +154,7 @@ pub fn approve_create(
     let result = if approvals::valid_id(id) {
         state
             .approvals
-            .approve_create(id, ttl, Utc::now())
+            .approve_create(id, ttl, &decider(caller, approver), Utc::now())
             .map_err(|_| FerroError::ApprovalNotPending)
     } else {
         Err(FerroError::ApprovalNotPending)
