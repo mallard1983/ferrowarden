@@ -648,7 +648,7 @@ Unknown or repeated parameters, and values outside the range, return `400`.
     "source": { "ip": "172.20.0.5" },
     "http": { "request": { "method": "POST" }, "response": { "status_code": 403 } },
     "url": { "original": "https://api.example.com/x?token={{vault:t}}", "domain": "api.example.com" },
-    "service": { "name": "ferrowarden", "version": "0.2.0" },
+    "service": { "name": "ferrowarden", "version": "0.3.0" },
     "ferrowarden": {
       "schema_version": 1,
       "request_id": "01a1fede-aa62-717e-b0dd-10a8660ac84d",
