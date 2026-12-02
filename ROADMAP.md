@@ -22,13 +22,13 @@ Make Ferrowarden a drop-in for more services and more agent harnesses. Released 
 | [#34](https://github.com/mallard1983/ferrowarden/issues/34) | **Hardened container** — no shell, secrets read in Rust, `ferrowarden healthcheck` |
 | [#36](https://github.com/mallard1983/ferrowarden/issues/36) | **Native vault backend** — Ferrowarden reads the vault itself; no `bw serve`, Node.js or openssl in the default deployment |
 
-## v0.3.0 — Human in the loop and credential lifecycle
+## v0.3.0 — Human in the loop and credential lifecycle (released)
 
-Keep humans in control of sensitive actions, and keep derived and newly created credentials away from the agent too. Planned order: remove `bw-serve` first, so the vault write path for #16 is built once; #15 is self-contained; #14 builds on the notifiers and the admin UI.
+Keep humans in control of sensitive actions, and keep derived and newly created credentials away from the agent too. Released on 2026-12-01: see the [release notes](docs/release-notes/v0.3.0.md).
 
 | Issue | Summary |
 |---|---|
-| [#48](https://github.com/mallard1983/ferrowarden/issues/48) | **Remove the deprecated `bw-serve` backend** — the native backend only |
+| [#48](https://github.com/mallard1983/ferrowarden/issues/48) | **Remove the deprecated `bw-serve` backend** — Vaultwarden is read by the native backend only |
 | [#15](https://github.com/mallard1983/ferrowarden/issues/15) | **Server-side session tokens** — capture login JWTs/tickets so the agent is not handed them |
 | [#14](https://github.com/mallard1983/ferrowarden/issues/14) | **Human approval** for sensitive credentials, with time-boxed grants |
 | [#16](https://github.com/mallard1983/ferrowarden/issues/16) | **Generate and store** new credentials without the agent seeing the value (native vault writes) |
