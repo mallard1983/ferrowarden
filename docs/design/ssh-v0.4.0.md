@@ -48,7 +48,7 @@ A target is operator-defined: a name, the host, port and user, the vault item th
 | `pve1-ro` | `agent-ro`: no sudo, or sudo limited to read commands | `pve1_ssh_ro` | Used freely |
 | `pve1-rw` | `agent-rw`: sudo for the write commands | `pve1_ssh_rw`, with `ferrowarden_approval: required` and `ferrowarden_approval_max_minutes` | Held for approval, like `proxmox_write` today |
 
-The same goes for git: pushing is done with a write key that needs approval, and fetching with a read key. That answers the question of the agent's own identity in git and CI.
+Git works the same way, with its own keys: two deploy keys for the git server, kept as vault items. The read key can fetch and is used freely. The write key can push, and its item needs approval. A git rule's profile names its key. `ferrowarden-exec` starts a private `ssh-agent` for that run, with its socket in the run's private directory, loads the key into it from the request frame (never to disk), and sets `SSH_AUTH_SOCK` for `git`. It kills the agent when the program exits. The key never appears in argv, a file or the output. A `git push` rule is a write (below), and so is held for approval. This gives the agent its own identity on the git server, separate from the owner's, and branch protection there stays a second gate.
 
 ### Rules and profiles
 
@@ -88,6 +88,13 @@ The agent sends argv. Ferrowarden finds the first rule that matches and runs it 
    - before every run, `ferrowarden-exec` checks, as the run user, that it can't open any protected path, and refuses the run if it can. A file that has been made readable is caught on the next run, not trusted from the time it was written.
 
    The test: a permitted recursive search over a directory that holds a protected file returns no part of that file, and the run is refused once the file is made readable.
+
+**A `sudo` rule can't read what the run user can't.** A command under `sudo` runs as root, so the file-system layer doesn't protect it. A rule whose argv starts with `sudo` is therefore held to these limits, in code:
+- its arguments are literals, or typed placeholders that can't hold a `/`: `{id}` (digits), `{name}` (`[A-Za-z0-9_.-]+`). `*` and `**` are refused in a `sudo` rule;
+- no literal path in it may be a protected path or a directory that contains one, checked when the rule is saved and again before every run;
+- the run user's `sudo -n -l` must allow nothing beyond the commands its `sudo` rules name. If it allows more, every run is refused.
+
+So `sudo qm config {id}` is allowed. `sudo grep -r . /srv/app` is refused when `/srv/app` holds a protected file, and `sudo cat *` is never allowed.
 
 **Interpreters and wrappers can't be allowed with code in their arguments.** A rule may not allow any of the following, and this is hard-coded:
 - a shell with `-c`;
@@ -163,10 +170,12 @@ The owner's idea: tools that need credentials in their environment run through S
 
 ### Output
 
-Output is capped, with a timeout that kills the channel. Stdout and stderr are both scrubbed with:
+**Scrubbing comes before the cap.** `ferrowarden-exec` sends all of stdout and stderr, up to a hard ceiling (16 MiB by default). Ferrowarden scrubs the whole of what it received, and only then cuts it to the cap the agent asked for. A cut can therefore never leave part of a secret that the full-value match would have caught. If a run passes the hard ceiling, its output is withheld whole, with `[WITHHELD: …]`, as a compressed HTTP body is, because a cut there could split a secret. Stdout and stderr are both scrubbed with:
 - every value the run substituted, in every form the HTTP scrubber knows;
 - the general credential patterns;
 - the profile's `redact` rules. For example, `json_fields = ["apiKey", "token"]` for `/initialize.json`, or a regex for a known token shape.
+
+**When a run ends, every process it started ends too.** The program runs in a new session and process group. On a timeout, or when the channel closes, `ferrowarden-exec` sends `SIGTERM` to the group, waits a grace period (10 s by default), then sends `SIGKILL`. It then sweeps the run user: since a run user belongs to one target and logs in only through the wrapper, every process of that uid that isn't a live run's (the wrapper keeps a record of each live run's process group) is left over from a run, including one that daemonised, and is killed. The response says how the run ended: `exit_code`, `timed_out` and `ended_cleanly`. `ended_cleanly` is false when processes of the run user were still alive after the sweep. While that is so, the target is marked `unsettled`, and every new run on it is refused with that reason until a check finds no leftover processes. A retried `terraform apply` can't overlap the first one.
 
 This also covers gap 3, secrets that a service hands out and Ferrowarden never knew, for output that goes through a profile. The same `redact` rules can then be offered per credential for HTTP forwards.
 
@@ -188,7 +197,7 @@ The existing flow is reused: the agent's request is held, the notifier sends the
     - Ferrowarden runs one run at a time on a target while a `bind_file` run is in progress;
     - `ferrowarden-exec` takes a host-wide lock for its uid, which every run of that user takes shared and a `bind_file` run takes exclusively, and holds it until the program exits. The lock is `flock` on a file under a root-owned `/run/ferrowarden-exec/`, made at install.
 
-    No other run of that user can start, or still be running, while the copy is hashed and read. So the bytes that were approved are the bytes the program reads.
+    Before it takes the exclusive lock, a `bind_file` run also checks that **no process of the run user is alive** apart from its own session. If one is, it waits for the sweep (above) or refuses with `unsettled`. So no other run of that user can start or still be running, a daemonised leftover included, while the copy is hashed and read. So the bytes that were approved are the bytes the program reads.
 
   If the hash of the copy doesn't match the approved hash, the run is refused. The prompt can include the scrubbed output of the run that made the file (the `terraform plan`), so the approver sees what will change. The fingerprint is built the way card approvals are today: exact, consumed by its run, and never a grant.
 
