@@ -64,7 +64,10 @@
 # ferrowarden-deploy-check-kv and ferrowarden-deploy-check-kv-upgrade), so it
 # cannot touch the test stack
 # (ferrowarden-test) or a real deployment. The projects are removed with
-# `down -v` on success and on failure; no other project is ever named. Secrets are generated here, kept in shell variables and
+# `down -v` on success and on failure; no other project is ever named. A stage
+# fails if its project is not gone before it starts or after it ends. The
+# names are fixed, so run one deploy check at a time per Docker daemon: a
+# second run would remove the first one's projects. Secrets are generated here, kept in shell variables and
 # files in the temporary directory, and never printed. On failure the logs of
 # the containers are printed, unless one holds a generated secret value.
 #
@@ -684,12 +687,30 @@ start_stage() { # project tag image ports
     STACK_DIR="$WORK/$TAG"
     COMPOSE_DIR="$STACK_DIR"
     ACTIVE_PROJECTS+=("$PROJECT")
-    # A leftover of an interrupted earlier run (these two names only).
+    # A leftover of an interrupted earlier run (the deploy-check names only).
+    # A store volume left behind would make the next init fail, so it must be
+    # gone, not just asked to go.
     down_project "$PROJECT"
+    check_project_removed "$PROJECT"
+}
+
+# down_project ignores errors (it also runs in the exit trap); this says
+# whether a project's containers, volumes and mock API are really gone. Only
+# containers Compose made count (they have a container number): Compose puts
+# the project label on the images it builds too, so a container someone ran
+# from the check's image by hand has it, and is not the project's.
+check_project_removed() { # project
+    local left
+    left="$(docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.container-number" \
+        && docker ps -aq --filter "name=^/?$1-mock-api\$" \
+        && docker volume ls -q --filter "label=com.docker.compose.project=$1")" \
+        || fail "could not list what is left of project $1"
+    [ -z "$left" ] || fail "project $1 was not removed: containers or volumes are left (another run on this Docker daemon?)"
 }
 
 finish_stage() {
     down_project "$PROJECT"
+    check_project_removed "$PROJECT"
     ACTIVE_PROJECTS=()
     say "removed project $PROJECT"
 }
