@@ -137,7 +137,7 @@ This stays true after the container is removed. `run` or `create` with such a vo
 
 **The boundary is the run user's access, not the command line.** A program that is allowed can start any child process: a shell, an Ansible module, a Terraform provider. No check on argv sees those. Anyone who can reach a container runtime's socket controls every container on it, Ferrowarden and the vault included. So `ferrowarden-exec` refuses to run anything when **its run user can reach a runtime that runs a protected container**. Before every run it checks:
 - every runtime socket the user can open: the system Docker and Podman sockets, the user's rootless sockets, and a `DOCKER_HOST` or `CONTAINER_HOST`, which it clears from the program's environment anyway. Over each one, it lists the containers by image and label (below);
-- the user's `sudo -n -l`: a rule that allows a runtime, `nsenter`, a shell or `ALL` counts as access to the runtime. There is one exception, and never on the host that runs Ferrowarden or the vault: a sudoers entry for a runtime with a fixed, complete argv (no wildcards) that is exactly the argv of one of this target's `sudo` rules, when that rule passes the compose checks below. Sudo runs such an entry with only that argv, so it gives no more access than the rule itself.
+- the user's `sudo -n -l`: a rule that allows a runtime, `nsenter`, a shell or `ALL` counts as access to the runtime. There is one exception, and never on the host that runs Ferrowarden or the vault: a sudoers entry for `docker compose` with a fixed, complete argv (no wildcards) that is exactly the argv of one of this target's `sudo` rules, when that rule passes the compose checks below. Sudo runs such an entry with only that argv, so it gives no more access than the rule itself.
 
 The result: on the host that runs Ferrowarden or the vault, a target's user must have no runtime access. On every other host, Docker work runs as usual. This is checked on every run, so adding the user to the `docker` group later is caught too. If a check can't be completed, the run is refused.
 
@@ -145,7 +145,11 @@ The result: on the host that runs Ferrowarden or the vault, a target's user must
 
 Docker work on such a host goes through `sudo` rules instead, under the `sudo` limits above. The usual case is the deploy in the roadmap: `write-file` installs the compose `.env` owned by root, and `sudo docker compose -f /srv/app/compose.yaml up -d` starts the stack, so the run user never reads the file. For that:
 - the compose file and everything it reads (included files, `.env`, Dockerfiles, build contexts) must be impossible for the run user to change, checked like a read rule's `reads` before every run, because whoever can edit a compose file run as root can mount anything;
-- every bind-mount source the compose file names is checked against the protected paths, except one it hands to the service it belongs to (`secrets:`, `env_file:`).
+- every bind-mount source the compose file names is checked against the protected paths, except one it hands to the service it belongs to (`secrets:`, `env_file:`);
+- the argv pins every input Compose loads: an absolute `-f` and an absolute `--project-directory`, so the working directory a run starts in, or a child process moves to, changes nothing. Sudo's `env_reset` stays on and the entry has no `SETENV`, so `COMPOSE_FILE` and the like can't be passed in. The checks above cover the files those paths load, `.env` included;
+- the subcommand is one of `up`, `down`, `pull`, `start`, `stop`, `restart`, `ps` or `logs`. `config`, `run`, `exec`, `cp`, `create` and the rest are refused, because `config` prints the values Compose read and the others run commands in a container.
+
+Compose still reads the protected `.env` as root, and a service can log what it was given. So every value Ferrowarden wrote into a protected file on a target is scrubbed from the output of every run on that target, whether or not the run used it. The test: the permitted `sudo docker compose … logs` against a service that prints its `.env` returns none of its values.
 
 On a host without protected paths or protected containers, Docker works as usual.
 
