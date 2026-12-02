@@ -238,10 +238,19 @@ check_lock_held() {
     lock_is_held || fail "this run no longer holds the lock $LOCK_CONTAINER: stopping before it removes anything"
 }
 
+# Fails if this run's lock could not be removed: a run that leaves its lock
+# blocks the next one, so it must not pass.
 release_lock() {
-    if [ -n "$LOCK_ID" ]; then
-        docker rm "$LOCK_ID" > /dev/null 2>&1 || echo "[deploy-check] could not remove this run's lock container $LOCK_CONTAINER" >&2
-        LOCK_ID=""
+    local id="$LOCK_ID"
+    [ -n "$id" ] || return 0
+    LOCK_ID=""
+    if ! docker rm "$id" > /dev/null 2>&1; then
+        if docker container inspect "$id" > /dev/null 2>&1; then
+            echo "[deploy-check] could not remove this run's lock container $LOCK_CONTAINER: the next run will refuse to start until it is removed (docker rm $LOCK_CONTAINER)" >&2
+        else
+            echo "[deploy-check] this run's lock container was already gone (removed while the run held it)" >&2
+        fi
+        return 1
     fi
 }
 
@@ -296,7 +305,7 @@ on_exit() {
         for project in "${ACTIVE_PROJECTS[@]}"; do dump_logs "$project"; done
     fi
     for project in "${ACTIVE_PROJECTS[@]}"; do down_project "$project" || true; done
-    release_lock
+    if ! release_lock && [ "$status" -eq 0 ]; then status=1; fi
     # Files the docs' chown handed to UID 999 may need root to remove.
     rm -rf "$WORK" 2> /dev/null || as_root rm -rf "$WORK" 2> /dev/null || true
     if [ "$status" -eq 0 ]; then
