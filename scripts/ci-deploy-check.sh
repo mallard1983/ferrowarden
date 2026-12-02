@@ -3,10 +3,11 @@
 #
 # The deploy check (docs/cicd.md): brings up the USER-FACING docker-compose.yml
 # the way a person does, checks it, checks an in-place upgrade from the
-# previous release, and brings up examples/kv/docker-compose.yml (Ferrowarden
-# in front of an external OpenBao) the way docs/deploy-kv.md says.
+# previous release, brings up examples/kv/docker-compose.yml (Ferrowarden in
+# front of an external OpenBao) the way docs/deploy-kv.md says, and checks an
+# in-place upgrade of that example from the previous release.
 #
-#   scripts/ci-deploy-check.sh [all|fresh|upgrade|kv]      (default: all)
+#   scripts/ci-deploy-check.sh [all|fresh|upgrade|kv|kv-upgrade]      (default: all)
 #
 # fresh    A copy of this checkout, prepared as README.md and docs/setup.md say:
 #          TLS certificate, secret files, a Vaultwarden account with signups on,
@@ -47,12 +48,21 @@
 #            7. "Turning on create and rotate": the guide's steps, .env set to a
 #               managed prefix, `docker compose up -d`: the startup check
 #               passes and the status says the managed prefix is usable
-#          There is no upgrade stage for the KV backend yet: it is new in
-#          0.3.0, the first release it can be upgraded from.
+# kv-upgrade
+#          The previous release's examples/kv (UPGRADE_FROM_TAG), in front of a
+#          throwaway OpenBao of its own, prepared as the kv stage does, with
+#          the commands of THAT release's docs/deploy-kv.md. Built, started,
+#          an agent key made, and its listing and a forward checked. Then the
+#          directory gets this checkout's files (the volumes and examples/kv's
+#          secrets/, certs/, ca/ and .env stay), the documented upgrade is
+#          applied (`docker compose up -d --build`), and it checks: healthy,
+#          status kv and unlocked, the same agent key lists and forwards the
+#          secret, and checks 5 and 6 of kv (*_FILE environments, hardening).
 #
 # Everything runs in copies in a temporary directory, under Compose projects of
-# their own (ferrowarden-deploy-check, ferrowarden-deploy-check-upgrade and
-# ferrowarden-deploy-check-kv), so it cannot touch the test stack
+# their own (ferrowarden-deploy-check, ferrowarden-deploy-check-upgrade,
+# ferrowarden-deploy-check-kv and ferrowarden-deploy-check-kv-upgrade), so it
+# cannot touch the test stack
 # (ferrowarden-test) or a real deployment. The projects are removed with
 # `down -v` on success and on failure; no other project is ever named. Secrets are generated here, kept in shell variables and
 # files in the temporary directory, and never printed. On failure the logs of
@@ -67,6 +77,7 @@
 #   DEPLOY_CHECK_FRESH_PORTS    "<ferrowarden>:<web vault>" host ports (default 3110:8453)
 #   DEPLOY_CHECK_UPGRADE_PORTS  the same for the upgrade project (default 3111:8454)
 #   DEPLOY_CHECK_KV_PORTS       "<ferrowarden>:<admin UI>" host ports of the kv project (default 3112:3113)
+#   DEPLOY_CHECK_KV_UPGRADE_PORTS  the same for the kv-upgrade project (default 3114:3115)
 #   DEPLOY_CHECK_OPENBAO_IMAGE  the store's image (default: the test stack's KV_SERVER_IMAGE default)
 
 set -Eeuo pipefail
@@ -84,9 +95,11 @@ UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.3.0}"
 FRESH_PROJECT="ferrowarden-deploy-check"
 UPGRADE_PROJECT="ferrowarden-deploy-check-upgrade"
 KV_PROJECT="ferrowarden-deploy-check-kv"
+KV_UPGRADE_PROJECT="ferrowarden-deploy-check-kv-upgrade"
 FRESH_PORTS="${DEPLOY_CHECK_FRESH_PORTS:-3110:8453}"
 UPGRADE_PORTS="${DEPLOY_CHECK_UPGRADE_PORTS:-3111:8454}"
 KV_PORTS="${DEPLOY_CHECK_KV_PORTS:-3112:3113}"
+KV_UPGRADE_PORTS="${DEPLOY_CHECK_KV_UPGRADE_PORTS:-3114:3115}"
 
 SETUP_IMAGE="ferrowarden-deploy-check-setup:local"
 MOCK_IMAGE="ferrowarden-deploy-check-mock-api:local"
@@ -165,12 +178,12 @@ register_secret() {
     printf '%s\n' "$1" >> "$SECRET_VALUES"
 }
 
-# Removes one of the three deploy-check projects with its volumes. The only
+# Removes one of the four deploy-check projects with its volumes. The only
 # place `down -v` is run, and it refuses every other project name.
 down_project() {
     local project="$1"
     case "$project" in
-        "$FRESH_PROJECT" | "$UPGRADE_PROJECT" | "$KV_PROJECT") ;;
+        "$FRESH_PROJECT" | "$UPGRADE_PROJECT" | "$KV_PROJECT" | "$KV_UPGRADE_PROJECT") ;;
         *) echo "refusing to remove project '$project'" >&2; return 1 ;;
     esac
     docker rm -f "${project}-mock-api" > /dev/null 2>&1 || true
@@ -238,8 +251,10 @@ LONG_RUNNING=()
 # The environment variables the checks look for in ferrowarden's container.
 WANT_ENV=()
 ADMIN_KEY="" MASTER_PW="" CLIENT_ID="" CLIENT_SECRET="" SEED_VALUE="" AGENT_TOKEN=""
-# The kv stage's store: the directory its container mounts, and its image.
-STORE_DIR="" OPENBAO_IMAGE=""
+# The kv stages' store: the directory its container mounts (as docker takes
+# it), the same directory as this shell names it, the throwaway CA's
+# directory, and the store's image.
+STORE_DIR="" KV_STORE="" KV_PKI="" OPENBAO_IMAGE=""
 
 dc() {
     ( cd "$COMPOSE_DIR" && DEPLOY_CHECK_IMAGE="$IMAGE" DEPLOY_CHECK_STORE_DIR="$STORE_DIR"         DEPLOY_CHECK_OPENBAO_IMAGE="$OPENBAO_IMAGE" docker compose -p "$PROJECT" "${COMPOSE_FILES[@]}" "$@" )
@@ -276,11 +291,23 @@ switch_tree() {
     copy_working_tree "$STACK_DIR"
 }
 
+# The same for the KV example, whose deployment files are in examples/kv
+# (secrets/, certs/, ca/ and .env, ignored by its .gitignore): they stay, and
+# so do the directories examples/ and examples/kv themselves (the store's
+# container has examples/kv mounted; a new directory would not be the one it
+# sees).
+switch_tree_kv() {
+    find "$STACK_DIR" -mindepth 1 -maxdepth 1 ! -name examples -exec rm -rf {} +
+    find "$STACK_DIR/examples" -mindepth 1 -maxdepth 1 ! -name kv -exec rm -rf {} +
+    find "$COMPOSE_DIR" -mindepth 1 -maxdepth 1 ! -name secrets ! -name certs ! -name ca ! -name .env -exec rm -rf {} +
+    copy_working_tree "$STACK_DIR"
+}
+
 # ── Preparing a deployment as the README and docs/setup.md say ───────────────
 
 build_helper_images() {
-    # The setup/seed image (Node) is Vaultwarden's; the kv stage does not use it.
-    if [ "$mode" != "kv" ]; then
+    # The setup/seed image (Node) is Vaultwarden's; the kv stages do not use it.
+    if [ "$mode" != "kv" ] && [ "$mode" != "kv-upgrade" ]; then
         say "building the setup/seed image"
         docker build -q -t "$SETUP_IMAGE" -f "$(hostpath "$ROOT/docker/setup.Dockerfile")" "$(hostpath "$ROOT/docker")" > /dev/null
     fi
@@ -813,29 +840,29 @@ run_guide() { # name
 # The throwaway CA, and the certificate the store and the mock API serve (both
 # names are on it, and localhost for the commands run inside the container).
 make_store_pki() {
-    local pki="$WORK/kv-pki"
-    mkdir -p "$pki" "$WORK/kv-store"
+    local pki="$KV_PKI"
+    mkdir -p "$pki" "$KV_STORE"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
         -keyout "$(hostpath "$pki/ca.key")" -out "$(hostpath "$pki/ca.crt")" -subj "/CN=deploy-check-ca" \
         -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
         > /dev/null 2>&1 || fail "generating the CA failed"
     openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-        -keyout "$(hostpath "$WORK/kv-store/server.key")" -out "$(hostpath "$pki/server.csr")" -subj "/CN=openbao" \
+        -keyout "$(hostpath "$KV_STORE/server.key")" -out "$(hostpath "$pki/server.csr")" -subj "/CN=openbao" \
         > /dev/null 2>&1 || fail "generating the store's key failed"
     printf 'subjectAltName=DNS:openbao,DNS:mock-api,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' \
         > "$pki/server.ext"
     openssl x509 -req -in "$(hostpath "$pki/server.csr")" -CA "$(hostpath "$pki/ca.crt")" -CAkey "$(hostpath "$pki/ca.key")" \
-        -CAcreateserial -days 2 -extfile "$(hostpath "$pki/server.ext")" -out "$(hostpath "$WORK/kv-store/server.crt")" \
+        -CAcreateserial -days 2 -extfile "$(hostpath "$pki/server.ext")" -out "$(hostpath "$KV_STORE/server.crt")" \
         > /dev/null 2>&1 || fail "signing the store's certificate failed"
-    cp "$pki/ca.crt" "$WORK/kv-store/ca.crt"
-    cp "$OVERRIDES/openbao.hcl" "$WORK/kv-store/openbao.hcl"
+    cp "$pki/ca.crt" "$KV_STORE/ca.crt"
+    cp "$OVERRIDES/openbao.hcl" "$KV_STORE/openbao.hcl"
     # The container is root without capabilities (no DAC override): it reads
     # only what others may read, whatever the caller's umask made of the
     # directory and the copies. A throwaway key; the directory is inside the
     # check's temporary directory, which only this script's user can list.
-    chmod 755 "$WORK/kv-store"
-    chmod 644 "$WORK/kv-store/server.key" "$WORK/kv-store/server.crt" \
-        "$WORK/kv-store/ca.crt" "$WORK/kv-store/openbao.hcl"
+    chmod 755 "$KV_STORE"
+    chmod 644 "$KV_STORE/server.key" "$KV_STORE/server.crt" \
+        "$KV_STORE/ca.crt" "$KV_STORE/openbao.hcl"
 }
 
 # The guide's step 3, on the host: Ferrowarden's own certificate, the admin
@@ -845,7 +872,7 @@ prepare_kv_files() {
     local d="$COMPOSE_DIR"
     say "preparing the files of the example ($PROJECT)"
     mkdir -p "$d/ca" "$d/secrets" "$d/certs"
-    cp "$WORK/kv-pki/ca.crt" "$d/ca/kv-ca.crt"
+    cp "$KV_PKI/ca.crt" "$d/ca/kv-ca.crt"
     chmod 644 "$d/ca/kv-ca.crt"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
         -keyout "$(hostpath "$d/certs/server.key")" -out "$(hostpath "$d/certs/server.crt")" \
@@ -897,20 +924,20 @@ start_store() {
         [ "$SECONDS" -lt "$end" ] || fail "the store did not answer within 90 s"
         sleep 2
     done
-    store_exec bao operator init -key-shares=1 -key-threshold=1 -format=json > "$WORK/store-init.json" \
+    store_exec bao operator init -key-shares=1 -key-threshold=1 -format=json > "$WORK/store-init-$TAG.json" \
         || fail "the store's init failed"
     py -c 'import json, sys
 d = json.load(open(sys.argv[1]))
 open(sys.argv[2], "w").write(d["root_token"])
 open(sys.argv[3], "w").write(d["unseal_keys_b64"][0])' \
-        "$(hostpath "$WORK/store-init.json")" "$(hostpath "$WORK/store-root-token")" "$(hostpath "$WORK/store-unseal-key")" \
+        "$(hostpath "$WORK/store-init-$TAG.json")" "$(hostpath "$WORK/store-root-token-$TAG")" "$(hostpath "$WORK/store-unseal-key-$TAG")" \
         || fail "the store's init answer was not what was expected"
-    rm -f "$WORK/store-init.json"
-    chmod 600 "$WORK/store-root-token" "$WORK/store-unseal-key"
-    KV_ROOT_TOKEN="$(cat "$WORK/store-root-token")"
+    rm -f "$WORK/store-init-$TAG.json"
+    chmod 600 "$WORK/store-root-token-$TAG" "$WORK/store-unseal-key-$TAG"
+    KV_ROOT_TOKEN="$(cat "$WORK/store-root-token-$TAG")"
     register_secret "$KV_ROOT_TOKEN"
-    register_secret "$(cat "$WORK/store-unseal-key")"
-    store_exec bao write sys/unseal key=- < "$WORK/store-unseal-key" > /dev/null || fail "unsealing the store failed"
+    register_secret "$(cat "$WORK/store-unseal-key-$TAG")"
+    store_exec bao write sys/unseal key=- < "$WORK/store-unseal-key-$TAG" > /dev/null || fail "unsealing the store failed"
     end=$((SECONDS + 60))
     until store_exec bao secrets list > /dev/null 2>&1; do
         [ "$SECONDS" -lt "$end" ] || fail "the store did not become active within 60 s"
@@ -960,13 +987,17 @@ sys.stdout.write("backend=%s locked=%s configured=%s usable=%s" % (s.get("vault_
     ok "with KV_MANAGED_PREFIX and the managed policy the start check passes: $result"
 }
 
-stage_kv() {
-    local began=$SECONDS
-    say "== examples/kv in front of a throwaway OpenBao =="
-    start_stage "$KV_PROJECT" kv "ferrowarden-deploy-check:kv" "$KV_PORTS"
+# The settings of a kv stage: the example's directory in the copy, the store,
+# the secret the guide seeds (in a folder: a name with a slash is quoted,
+# docs/kv-backend.md) and the files ferrowarden's environment names.
+start_kv_stage() { # project tag image ports
+    start_stage "$@"
     UI_PORT="$VW_PORT"
     COMPOSE_DIR="$STACK_DIR/examples/kv"
-    STORE_DIR="$(hostpath "$WORK/kv-store")"
+    KV_STORE="$WORK/kv-store-$TAG"
+    KV_PKI="$WORK/kv-pki-$TAG"
+    STORE_DIR="$(hostpath "$KV_STORE")"
+    KV_ROOT_TOKEN=""
     OPENBAO_IMAGE="${DEPLOY_CHECK_OPENBAO_IMAGE:-$(sed -n 's/.*KV_SERVER_IMAGE:-\([^}]*\)}.*/\1/p' "$ROOT/docker-compose.test.yml" | head -n 1)}"
     [ -n "$OPENBAO_IMAGE" ] || fail "could not read the store's image from docker-compose.test.yml"
     CRED_REF="'apps/example-api'"
@@ -974,8 +1005,12 @@ stage_kv() {
     WANT_ENV=(FERROWARDEN_ADMIN_KEY_FILE=/run/secrets/ferrowarden_admin_key
         FERROWARDEN_VAULT__KV__ROLE_ID_FILE=/run/secrets/kv_role_id
         FERROWARDEN_VAULT__KV__SECRET_ID_FILE=/run/secrets/kv_secret_id)
-    copy_working_tree "$STACK_DIR"
     COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/kv.yml")" -f "$(hostpath "$OVERRIDES/openbao.yml")")
+}
+
+# The store and the example's files, by the guide of the copy (for the upgrade
+# stage, the previous release's docs/deploy-kv.md).
+prepare_kv_deployment() {
     make_store_pki
     prepare_kv_files
     write_headers
@@ -992,10 +1027,18 @@ stage_kv() {
     [ ! -e "$COMPOSE_DIR/example-token" ] || fail "the guide's seed block left the value file"
     ok "the store is configured: policy, role, a seeded secret, an admin UI account"
     own_kv_files
+}
+
+stage_kv() {
+    local began=$SECONDS
+    say "== examples/kv in front of a throwaway OpenBao =="
+    start_kv_stage "$KV_PROJECT" kv "ferrowarden-deploy-check:kv" "$KV_PORTS"
+    copy_working_tree "$STACK_DIR"
+    prepare_kv_deployment
     say "docker compose up -d --build (builds the image)"
     dc up -d --build
     load_long_running
-    start_mock "$WORK/kv-store" server.crt server.key
+    start_mock "$KV_STORE" server.crt server.key
     check_services
     check_status kv
     check_ui_login
@@ -1009,16 +1052,58 @@ stage_kv() {
     say "kv: passed in $((SECONDS - began)) s"
 }
 
+stage_kv_upgrade() {
+    local began=$SECONDS
+    say "== examples/kv: upgrade in place from $UPGRADE_FROM_TAG =="
+    start_kv_stage "$KV_UPGRADE_PROJECT" kv-upgrade "ferrowarden-deploy-check:kv-upgrade" "$KV_UPGRADE_PORTS"
+    # The previous release as a person runs it: its example and its guide. The
+    # overrides are this checkout's (the image tag, the store, the mock's CA).
+    copy_release_tree "$STACK_DIR"
+    prepare_kv_deployment
+    # --build: the last run left this tag holding the *upgraded* release;
+    # without it the baseline would start with that binary.
+    say "$UPGRADE_FROM_TAG: docker compose up -d --build (builds its image)"
+    dc up -d --build
+    load_long_running
+    start_mock "$KV_STORE" server.crt server.key
+    check_services
+    check_status kv
+    create_agent_key
+    check_agent_key
+    check_forward
+    ok "$UPGRADE_FROM_TAG is running; the agent key lists and forwards the secret"
+
+    say "switching the directory to this checkout's files (volumes, and examples/kv's secrets/, certs/, ca/ and .env stay)"
+    switch_tree_kv
+    # CHANGELOG.md, [Unreleased] > Upgrading: pull the new files, rebuild,
+    # restart: `docker compose up -d --build`. The store's service is the same
+    # as before, so Compose leaves it running and unsealed, as a person's
+    # store (outside the file) is.
+    say "docker compose up -d --build (the documented upgrade)"
+    dc up -d --build
+    load_long_running
+    start_mock "$KV_STORE" server.crt server.key
+    check_services
+    check_status kv
+    check_agent_key
+    check_forward
+    check_environments
+    check_hardening ferrowarden,openbao
+    finish_stage
+    say "kv upgrade: passed in $((SECONDS - began)) s"
+}
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 mode="${1:-all}"
 case "$mode" in
-    all | fresh | upgrade | kv) ;;
-    *) echo "usage: $0 [all|fresh|upgrade|kv]" >&2; exit 2 ;;
+    all | fresh | upgrade | kv | kv-upgrade) ;;
+    *) echo "usage: $0 [all|fresh|upgrade|kv|kv-upgrade]" >&2; exit 2 ;;
 esac
 
 build_helper_images
 if [ "$mode" = "all" ] || [ "$mode" = "fresh" ]; then stage_fresh; fi
 if [ "$mode" = "all" ] || [ "$mode" = "upgrade" ]; then stage_upgrade; fi
 if [ "$mode" = "all" ] || [ "$mode" = "kv" ]; then stage_kv; fi
+if [ "$mode" = "all" ] || [ "$mode" = "kv-upgrade" ]; then stage_kv_upgrade; fi
 say "all checks passed"
