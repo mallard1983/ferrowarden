@@ -60,7 +60,7 @@
 <text x="404.0" y="121.5" fill="#A85A2E" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PROXY</text>
 <text x="472.0" y="145.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Ferrowarden</text>
 <text x="472.0" y="160.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">credential proxy</text>
-<text x="472.0" y="174.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">decrypts one field</text>
+<text x="472.0" y="174.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">decrypts on demand</text>
 <rect x="680" y="104" width="160" height="88" rx="6" fill="#F6F8F9"/>
 <rect x="680" y="104" width="160" height="88" rx="6" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.3"/>
 <rect x="688" y="112" width="44" height="13" rx="2" fill="none" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.22"/>

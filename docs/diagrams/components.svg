@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 960 724" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="components-title components-desc" id="components-root">
 <title id="components-title">Ferrowarden components and trust boundaries</title>
-<desc id="components-desc">Which part holds which secret: the agent side holds an agent key, people hold the admin key, master password and TOTP secrets, Ferrowarden holds keys and one credential value per request in memory, and the vault, target services, notifiers, event sinks and Prometheus each receive only what their connection carries.</desc>
+<desc id="components-desc">Which part holds which secret: the agent side holds an agent key, people hold the admin key, master password and TOTP secrets, Ferrowarden holds keys in memory, and the values a request names for as long as it runs, and the vault, target services, notifiers, event sinks and Prometheus each receive only what their connection carries.</desc>
 <defs>
       <style>#components-root { --color-paper: #F6F8F9;
       --color-ink: #17212B;
@@ -136,7 +136,7 @@
 <text x="628.0" y="352.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">In memory</text>
 <text x="628.0" y="367.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">vault keys</text>
 <text x="628.0" y="381.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">credential map</text>
-<text x="628.0" y="395.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">one value per request</text>
+<text x="628.0" y="395.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">values a request names</text>
 <text x="628.0" y="409.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">captured sessions</text>
 <text x="628.0" y="423.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">approvals</text>
 <rect x="536" y="552" width="184" height="96" rx="6" fill="#F6F8F9"/>
