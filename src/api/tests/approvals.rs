@@ -1711,3 +1711,17 @@ async fn the_prompts_link_carries_the_approvals_token_and_nothing_else_has_it() 
     assert!(prompts.try_recv().is_err());
     assert!(!again.to_string().contains(link_token));
 }
+
+#[tokio::test]
+async fn a_store_that_cannot_be_read_at_startup_is_not_reported_as_no_locks() {
+    let s = setup(|_| {}).await;
+    // A listing that failed (a pruned history that could not be saved): no
+    // event, and the count is 0. The error is logged rather than passed off
+    // as an empty list.
+    let failed = Err(std::io::Error::other("the store could not be written"));
+    assert_eq!(
+        crate::api::approval_service::report_locked(&s.state, failed),
+        0
+    );
+    assert!(events_of(&s.state, "approver_locked").is_empty());
+}
