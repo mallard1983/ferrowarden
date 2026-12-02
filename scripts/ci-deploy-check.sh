@@ -47,8 +47,8 @@
 #            7. "Turning on create and rotate": the guide's steps, .env set to a
 #               managed prefix, `docker compose up -d`: the startup check
 #               passes and the status says the managed prefix is usable
-#          There is no upgrade stage for the KV backend: it is new in 0.3.0 and
-#          has no previous release to upgrade from.
+#          There is no upgrade stage for the KV backend yet: it is new in
+#          0.3.0, the first release it can be upgraded from.
 #
 # Everything runs in copies in a temporary directory, under Compose projects of
 # their own (ferrowarden-deploy-check, ferrowarden-deploy-check-upgrade and
@@ -79,7 +79,7 @@ trap 'printf "[deploy-check] error at line %s: %s
 # The release the upgrade starts from: the PREVIOUS release. Bump it at every
 # release (to the version just released), and say so in the release notes'
 # checklist; docs/cicd.md ("Deploy check") says the same.
-UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.2.0}"
+UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.3.0}"
 
 FRESH_PROJECT="ferrowarden-deploy-check"
 UPGRADE_PROJECT="ferrowarden-deploy-check-upgrade"
