@@ -191,7 +191,7 @@ enum Cli {
     /// `internal-certs`: create or renew the internal CA and the Vaultwarden
     /// certificate, then exit. The one-shot service of the default deployment.
     InternalCerts,
-    /// `approver add NAME | list | remove NAME`: manage the approvers from
+    /// `approver add NAME | list | remove NAME | unlock NAME`: manage the approvers from
     /// inside the container (docs/read-write-credentials.md). The arguments
     /// after `approver`.
     Approver(Vec<String>),
@@ -253,6 +253,8 @@ Commands:
                                          URI, once, on stdout
                    approver list         Print the names and dates
                    approver remove NAME  Remove NAME
+                   approver unlock NAME  Clear NAME's lock and its count of
+                                         wrong codes
                  See docs/read-write-credentials.md.
   ui-account     Manage the local accounts of the admin UI (off unless
                  ui.local_accounts is set; less secure than signing in through
@@ -376,6 +378,10 @@ async fn main() -> anyhow::Result<()> {
             "No approver is enrolled: approvals through the admin API and notification links need one              (ferrowarden approver add NAME, or the admin UI); the admin UI approves without"
         );
     }
+
+    // An approver that is locked stays locked across restarts: say so, so that
+    // a lock is visible even if the event that made it was lost.
+    api::approval_service::report_locked_at_startup(&state);
 
     // Load persisted agent keys if a key file is configured. Keys written by
     // 0.1.0 carry no policy and load as deny-all; they are counted so the

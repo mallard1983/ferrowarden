@@ -27,7 +27,7 @@ use crate::api::key_service::{Caller, Via};
 use crate::api::strict_json::OptionalStrictJson;
 use crate::approvals::{self, GrantView, PendingView};
 use crate::error::{FerroError, FerroResult};
-use crate::events::{emit_rejected, Action};
+use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::state::AppState;
 
@@ -291,6 +291,17 @@ impl std::fmt::Debug for ApproveBody {
 
 // ── The approver's code ───────────────────────────────────────────────────────
 
+/// Why a code was refused, beyond the error the caller sees.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// Nothing more to say (a wrong code, or no refusal).
+    None,
+    /// This wrong code was the one that locked the approver.
+    JustLocked,
+    /// The approver was locked already: the code was not checked.
+    Locked,
+}
+
 /// Check an approver's one-time code for a decision on approval `id`, and use
 /// it up. The admin API and the page behind a notification link both call
 /// this before they decide anything; the admin UI does not (its approver is
@@ -319,12 +330,12 @@ pub async fn verify_approver_code(
     let checked = tokio::task::spawn_blocking(move || {
         let mut lockouts = lockouts.lock().unwrap_or_else(|e| e.into_inner());
         if lockouts.check_password(ip, now).is_err() {
-            (Err(FerroError::ApproverLocked), false)
+            (Err(FerroError::ApproverLocked), Refusal::None)
         } else {
             match approvers.verify(&name_owned, &code_owned, crate::approvers::unix_now()) {
                 Ok(()) => {
                     lockouts.record_success(ip);
-                    (Ok(()), false)
+                    (Ok(()), Refusal::None)
                 }
                 Err(crate::approvers::VerifyError::Unavailable) => {
                     // Not a wrong code: nothing is counted, nothing accepted.
@@ -333,7 +344,7 @@ pub async fn verify_approver_code(
                         Err(FerroError::Internal(
                             "the approver store is not available".to_string(),
                         )),
-                        false,
+                        Refusal::None,
                     )
                 }
                 // A locked approver, and the code that locks one, are
@@ -342,31 +353,39 @@ pub async fn verify_approver_code(
                     lockouts.record_failure(ip, now);
                     (
                         Err(FerroError::ApproverCodeInvalid),
-                        e == crate::approvers::VerifyError::JustLocked,
+                        match e {
+                            crate::approvers::VerifyError::JustLocked => Refusal::JustLocked,
+                            crate::approvers::VerifyError::Locked => Refusal::Locked,
+                            _ => Refusal::None,
+                        },
                     )
                 }
             }
         }
     })
     .await;
-    let (result, just_locked) = checked.unwrap_or_else(|_| {
+    let (result, refusal) = checked.unwrap_or_else(|_| {
         (
             Err(FerroError::Internal(
                 "the approver check did not finish".to_string(),
             )),
-            false,
+            Refusal::None,
         )
     });
-    if just_locked {
+    if refusal == Refusal::JustLocked {
         // The one event that says an approver now refuses every code until a
-        // person enrols it again.
+        // person resets it or enrols it again.
         tracing::warn!("an approver was locked after repeated wrong codes");
         state.events.emit(
             caller
                 .event(Action::ApproverLocked)
                 .status(403)
                 .detail_str("approver", crate::approvers::name_for_event(name))
-                .detail("failed_codes", crate::approvers::MAX_FAILED_CODES),
+                .detail("failed_codes", crate::approvers::MAX_FAILED_CODES)
+                .detail(
+                    "window_days",
+                    crate::approvers::FAILURE_WINDOW_SECS / 86_400,
+                ),
         );
     }
     if let Err(e) = &result {
@@ -375,12 +394,43 @@ pub async fn verify_approver_code(
             .failed_with(e)
             .status(e.status_code().as_u16())
             .detail_str("approver", crate::approvers::name_for_event(name));
+        if refusal == Refusal::Locked {
+            // The code was not checked: the approver was locked already.
+            // The caller is told what it is told for a wrong code; the
+            // event says why, so that a lock is visible in the log of
+            // refusals even if the event that made it was lost.
+            event = event.detail_str("approver_state", "locked");
+        }
         if approvals::valid_id(id) {
             event = event.detail("approval_id", id);
         }
         state.events.emit(event);
     }
     result
+}
+
+/// At start: say, in a warning and one `approver_locked` event for each, which
+/// approvers are locked already, so that a lock is visible even if the event
+/// that made it was lost (a restart, a sink that was down). Returns how many.
+pub fn report_locked_at_startup(state: &AppState) -> usize {
+    let names = state.approvers.locked_names().unwrap_or_default();
+    for name in &names {
+        tracing::warn!(
+            approver = crate::approvers::name_for_event(name),
+            "an approver is locked by wrong codes (reset the lock in the admin UI, or run `ferrowarden approver unlock NAME` in the container)"
+        );
+        state.events.emit(
+            SecurityEvent::new(Action::ApproverLocked)
+                .detail_str("approver", crate::approvers::name_for_event(name))
+                .detail("failed_codes", crate::approvers::MAX_FAILED_CODES)
+                .detail(
+                    "window_days",
+                    crate::approvers::FAILURE_WINDOW_SECS / 86_400,
+                )
+                .detail("found_at_startup", true),
+        );
+    }
+    names.len()
 }
 
 /// GET /v1/admin/approvals

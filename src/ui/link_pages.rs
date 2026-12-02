@@ -1,10 +1,25 @@
 //! The page behind the link in an approval prompt (`/ui/approve/{id}`).
 //!
-//! The link in a notification (`<ui.public_url>/approvals/<id>`) leads here,
-//! and this page needs **no sign-in**: the person holding the phone decides
-//! with an approver's one-time code instead (docs/read-write-credentials.md).
-//! That makes it the page an attacker who learns an approval id would try, so:
+//! The link in a notification (`<ui.public_url>/approvals/<id>?k=<token>`)
+//! leads here, and this page needs **no sign-in**: the person holding the
+//! phone decides with an approver's one-time code instead
+//! (docs/read-write-credentials.md). That makes it the page an attacker who
+//! learns an approval id would try, so:
 //!
+//! * **the id alone opens nothing.** The requesting agent is told its own
+//!   approval's id, so the id is not a capability. Each approval has a second,
+//!   random **link token** (256 bits), made when the approval is opened and
+//!   put into the prompt's link and nowhere else; the approval keeps only its
+//!   SHA-256 digest, in memory, and the digests are compared in constant time
+//!   ([`approvals::ApprovalStore::get_with_link`]). The page and every POST
+//!   from it need it. A missing or wrong token gets the answer of an unknown
+//!   id, is never passed to the code verifier, and so cannot spend an
+//!   approver's budget of wrong codes; it costs the client address one request
+//!   of the page's own rate limit, like every request to it. The token is in
+//!   the query of the link (`?k=`), and the forms send it back in their body,
+//!   so no other URL carries it; every page of the UI is answered with
+//!   `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, and
+//!   Ferrowarden logs no request URL;
 //! * the link alone approves nothing. Approving needs an enrolled approver's
 //!   name and current code, checked by the same function the admin API uses
 //!   ([`approval_service::verify_approver_code`]): a code is good once, wrong
@@ -30,12 +45,13 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::{
-    extract::{Extension, Path, Request, State},
+    extract::{Extension, Path, RawQuery, Request, State},
     http::StatusCode,
 };
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::api::approval_service;
 use crate::api::key_service::{Caller, Via};
@@ -140,6 +156,7 @@ fn gone(ui: &UiState, status: StatusCode) -> Reply {
 fn form_page(
     ui: &UiState,
     v: &PendingView,
+    link: &str,
     no_approvers: bool,
     status: StatusCode,
     error: Option<&str>,
@@ -157,6 +174,7 @@ fn form_page(
             presets: presets(None, v.max_minutes),
             max_minutes: v.max_minutes,
             token: &token,
+            link,
             no_approvers,
         }
         .render(),
@@ -183,30 +201,44 @@ fn limited(ui: &UiState, ctx: &RequestContext) -> Option<Reply> {
     })
 }
 
-/// `GET /ui/approve/{id}`: the request and the form, while it is pending.
+/// The link token in the query of the page's address (`?k=<token>`), if there
+/// is exactly that.
+fn link_of_query(query: Option<&str>) -> Option<Zeroizing<String>> {
+    let mut form = parse_form(query?.as_bytes(), &["k"]).ok()?;
+    form.take("k")
+}
+
+/// `GET /ui/approve/{id}?k=<token>`: the request and the form, while it is
+/// pending and the token is the one of its link.
 pub async fn link_get(
     State(ui): State<Arc<UiState>>,
     ctx: RequestContext,
     Path(id): Path<String>,
+    RawQuery(query): RawQuery,
 ) -> Reply {
     if let Some(reply) = limited(&ui, &ctx) {
         return reply;
     }
+    let Some(link) = link_of_query(query.as_deref()) else {
+        return gone(&ui, StatusCode::NOT_FOUND);
+    };
     if !approvals::valid_id(&id) {
         return gone(&ui, StatusCode::NOT_FOUND);
     }
-    match ui.app.approvals.get(&id, Utc::now()) {
+    match ui.app.approvals.get_with_link(&id, &link, Utc::now()) {
         Some(v) => {
             let none = no_approvers(&ui).await;
-            form_page(&ui, &v, none, StatusCode::OK, None)
+            form_page(&ui, &v, &link, none, StatusCode::OK, None)
         }
         None => gone(&ui, StatusCode::NOT_FOUND),
     }
 }
 
 /// The checks every POST of this page starts with: the same-origin proof, a
-/// well-formed form, a valid id and this approval's token. Nothing is decided
-/// before all of them pass.
+/// well-formed form, a valid id and this approval's form token. Nothing is
+/// decided before all of them pass. The link token is the next check
+/// ([`approvals::ApprovalStore::get_with_link`]), once the form is known to
+/// come from the page.
 async fn begin(
     ui: &UiState,
     ctx: &RequestContext,
@@ -265,19 +297,23 @@ pub async fn link_approve_post(
         request,
         "/ui/approve/{id}/approve",
         &id,
-        &["token", "approver", "code", "preset", "minutes"],
+        &["token", "link", "approver", "code", "preset", "minutes"],
     )
     .await
     {
         Ok(form) => form,
         Err(reply) => return reply,
     };
-    // Gone: nothing is said, and no code is used up.
-    let Some(open) = ui.app.approvals.get(&id, Utc::now()) else {
+    // Gone, or not the token of this approval's link: nothing is said, the
+    // code is not looked at and no code is used up. A wrong token is not a
+    // wrong code and does not count towards any approver's lock.
+    let link = form.take("link").unwrap_or_default();
+    let Some(open) = ui.app.approvals.get_with_link(&id, &link, Utc::now()) else {
         return gone(&ui, StatusCode::CONFLICT);
     };
     let none = no_approvers(&ui).await;
-    let again = |status: StatusCode, text: &str| form_page(&ui, &open, none, status, Some(text));
+    let again =
+        |status: StatusCode, text: &str| form_page(&ui, &open, &link, none, status, Some(text));
 
     let name = form.take("approver").map(|n| n.trim().to_string());
     let code = form.take("code").map(|c| c.trim().to_string());
@@ -384,18 +420,28 @@ pub async fn link_deny_post(
     if let Some(reply) = limited(&ui, &ctx) {
         return reply;
     }
-    if let Err(reply) = begin(
+    let mut form = match begin(
         &ui,
         &ctx,
         &transport,
         request,
         "/ui/approve/{id}/deny",
         &id,
-        &["token"],
+        &["token", "link"],
     )
     .await
     {
-        return reply;
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    let link = form.take("link").unwrap_or_default();
+    if ui
+        .app
+        .approvals
+        .get_with_link(&id, &link, Utc::now())
+        .is_none()
+    {
+        return gone(&ui, StatusCode::CONFLICT);
     }
     match approval_service::deny(&ui.app, caller(&ctx), &id, LINK_DENIER) {
         Ok(_) => ui.message(

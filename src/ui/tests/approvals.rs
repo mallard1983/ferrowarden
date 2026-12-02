@@ -63,7 +63,10 @@ fn open_approval(h: &Harness, key: &str, items: &[&str], url: &str) -> String {
         .check(&ask, &required, &cfg, chrono::Utc::now())
         .unwrap()
     {
-        Check::Wait { view, .. } | Check::Pending { view, .. } => view.id,
+        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
+            h.remember_link(&view.id, link.as_ref());
+            view.id
+        }
         _ => panic!("not opened"),
     }
 }
@@ -242,13 +245,34 @@ async fn the_short_links_of_a_prompt_lead_to_the_pages_and_the_sign_in() {
     // `<public_url>/approvals/<id>` -> the page behind the link, which needs no
     // session (it approves with an approver's code), while the signed-in detail
     // page leads to the sign-in.
-    let r = anon.get(&h, &format!("/approvals/{id}")).await;
+    // The prompt's link carries the approval's own token; the redirect
+    // carries it on.
+    let link = h.link_of(&id);
+    assert!(link.len() >= 43, "256 bits, URL-safe: 43 characters");
+    let r = anon.get(&h, &format!("/approvals/{id}?k={link}")).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), format!("/ui/approve/{id}?k={link}"));
+    assert_eq!(anon.get(&h, &h.link_path(&id)).await.status, StatusCode::OK);
+    // Without a token (an old link, an id typed by hand) the redirect goes to
+    // the page without one, which says the same as for an unknown approval.
+    let r = anon.get(&h, &format!("/approvals/{id}")).await;
     assert_eq!(r.location(), format!("/ui/approve/{id}"));
-    assert_eq!(
-        anon.get(&h, &format!("/ui/approve/{id}")).await.status,
-        StatusCode::OK
-    );
+    let bare = anon.get(&h, &format!("/ui/approve/{id}")).await;
+    assert_eq!(bare.status, StatusCode::NOT_FOUND);
+    assert!(bare.body.contains("No longer pending"));
+    // Only a token-shaped value is carried: nothing else of the query is
+    // echoed into the Location header.
+    for junk in [
+        "a%20b",
+        "a%0d%0aSet-Cookie:x",
+        "%3Cscript%3E",
+        &"a".repeat(65),
+    ] {
+        let r = anon.get(&h, &format!("/approvals/{id}?k={junk}")).await;
+        assert_eq!(r.location(), format!("/ui/approve/{id}"), "{junk}");
+    }
+    let r = anon.get(&h, &format!("/approvals/{id}?k={link}&x=1")).await;
+    assert_eq!(r.location(), format!("/ui/approve/{id}"));
     assert_eq!(anon.get(&h, "/approvals").await.location(), "/ui/approvals");
     assert_eq!(
         anon.get(&h, &format!("/ui/approvals/{id}"))
@@ -900,7 +924,10 @@ fn open_create(h: &Harness, key: &str, name: &str) -> String {
         .check_create(&ask, &cfg, chrono::Utc::now())
         .unwrap()
     {
-        Check::Wait { view, .. } | Check::Pending { view, .. } => view.id,
+        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
+            h.remember_link(&view.id, link.as_ref());
+            view.id
+        }
         _ => panic!("not opened"),
     }
 }
@@ -1185,7 +1212,10 @@ fn open_rotate(h: &Harness, key: &str, name: &str) -> String {
         .check_rotate(&ask, &cfg, chrono::Utc::now())
         .unwrap()
     {
-        Check::Wait { view, .. } | Check::Pending { view, .. } => view.id,
+        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
+            h.remember_link(&view.id, link.as_ref());
+            view.id
+        }
         _ => panic!("not opened"),
     }
 }
@@ -1698,7 +1728,10 @@ fn open_card(h: &Harness, key: &str, name: &str) -> String {
         .check_card_use(&ask, &cfg, chrono::Utc::now())
         .unwrap()
     {
-        Check::Wait { view, .. } | Check::Pending { view, .. } => view.id,
+        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
+            h.remember_link(&view.id, link.as_ref());
+            view.id
+        }
         _ => panic!("not opened"),
     }
 }
@@ -1925,7 +1958,10 @@ fn open_capped(h: &Harness, items: &[&str], caps: &[(&str, u32)], via: &[(&str, 
         .check(&ask, &required, &cfg, chrono::Utc::now())
         .unwrap()
     {
-        Check::Wait { view, .. } | Check::Pending { view, .. } => view.id,
+        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
+            h.remember_link(&view.id, link.as_ref());
+            view.id
+        }
         _ => panic!("not opened"),
     }
 }
@@ -2068,7 +2104,10 @@ fn open_every_use(h: &Harness, items: &[&str]) -> String {
         )
         .unwrap()
     {
-        Check::Wait { view, .. } | Check::Pending { view, .. } => view.id,
+        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
+            h.remember_link(&view.id, link.as_ref());
+            view.id
+        }
         _ => panic!("not opened"),
     }
 }
@@ -2144,7 +2183,7 @@ fn link_token(r: &Resp) -> String {
 }
 
 async fn link_page(h: &Harness, b: &mut Browser, id: &str) -> Resp {
-    let r = b.get(h, &format!("/ui/approve/{id}")).await;
+    let r = b.get(h, &h.link_path(id)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     r
 }
@@ -2212,10 +2251,178 @@ async fn the_link_page_for_anything_that_is_not_pending_is_one_neutral_page() {
         .post(&h, &format!("/ui/approve/{id}/deny"), &[("token", &token)])
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let gone = anon.get(&h, &format!("/ui/approve/{id}")).await;
+    let gone = anon.get(&h, &h.link_path(&id)).await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
     assert_eq!(gone.body.replace(&id, ""), missing.body.replace("nope", ""));
     assert!(!gone.body.contains("agent-a") && !gone.body.contains("pve_root"));
+}
+
+#[tokio::test]
+async fn the_approval_id_alone_opens_nothing_and_a_wrong_token_is_the_neutral_page() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let other = open_approval(&h, "agent-b", &["nas_admin"], URL);
+    let mut anon = Browser::new();
+    let unknown = anon.get(&h, "/ui/approve/nope?k=abc").await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    let own = h.link_of(&id);
+    let mut wrong = own.clone();
+    wrong.replace_range(..1, if own.starts_with('A') { "B" } else { "A" });
+    for (what, query) in [
+        ("no query", String::new()),
+        ("empty token", "?k=".to_string()),
+        ("a made-up token", format!("?k={}", "z".repeat(43))),
+        ("one character changed", format!("?k={wrong}")),
+        (
+            "another approval's token",
+            format!("?k={}", h.link_of(&other)),
+        ),
+        (
+            "a prefix of the token",
+            format!("?k={}", &own[..own.len() - 1]),
+        ),
+        ("too long", format!("?k={own}{own}")),
+        ("another name", format!("?link={own}")),
+        ("twice", format!("?k={own}&k={own}")),
+    ] {
+        let r = anon.get(&h, &format!("/ui/approve/{id}{query}")).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{what}");
+        // The same page as for an id that never existed, with nothing about
+        // the approval.
+        assert_eq!(
+            r.body.replace(&id, ""),
+            unknown.body.replace("nope", ""),
+            "{what}"
+        );
+        assert!(
+            !r.body.contains("agent-a") && !r.body.contains("pve_root"),
+            "{what}"
+        );
+    }
+    // The right pair opens it, and the page sends the token back with its
+    // forms, in the body (never in the address of a POST).
+    let page = link_page(&h, &mut anon, &id).await;
+    assert_security_headers(&page);
+    assert_eq!(page.headers["referrer-policy"], "no-referrer");
+    assert_eq!(page.headers["cache-control"], "no-store");
+    assert_eq!(
+        page.body
+            .matches(&format!("name=\"link\" value=\"{own}\""))
+            .count(),
+        2,
+        "one in each form"
+    );
+    assert!(!page.body.contains(&format!("?k={own}")));
+    assert!(!page.body.contains(&h.link_of(&other)));
+    // The sign-in-protected pages never show it.
+    let mut b = signed_in(&h).await;
+    for path in ["/ui/approvals".to_string(), format!("/ui/approvals/{id}")] {
+        let r = b.get(&h, &path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        assert!(!r.body.contains(&own), "{path}");
+    }
+    h.assert_not_logged(&[&own, &h.link_of(&other)]);
+}
+
+#[tokio::test]
+async fn a_wrong_or_missing_link_token_never_reaches_the_code_check() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let secret = enrol_approver(&h, "alice");
+    let mut anon = Browser::new();
+    let token = link_token(&link_page(&h, &mut anon, &id).await);
+    let path = format!("/ui/approve/{id}/approve");
+    let own = h.link_of(&id);
+    let wrong_code = wrong_code(&secret);
+    let mut other = own.clone();
+    other.replace_range(..1, if own.starts_with('A') { "B" } else { "A" });
+    // The form token is right (it is the page's), the link token is not: the
+    // same neutral answer as for an approval that is gone, and the code is
+    // never looked at. Nine such POSTs would lock the approver if they
+    // counted.
+    for (i, link) in [
+        None,
+        Some(""),
+        Some(other.as_str()),
+        Some("x"),
+        Some(&own[1..]),
+    ]
+    .into_iter()
+    .cycle()
+    .take(9)
+    .enumerate()
+    {
+        let mut fields = vec![
+            ("token", token.as_str()),
+            ("approver", "alice"),
+            ("code", wrong_code.as_str()),
+            ("preset", "15"),
+        ];
+        if let Some(link) = link {
+            fields.push(("link", link));
+        }
+        let r = anon
+            .post_with(&h, &path, &fields, &[("sec-fetch-site", "same-origin")])
+            .await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "#{i}: {}", r.body);
+        assert!(r.body.contains("No longer pending"), "#{i}");
+    }
+    // Deny needs the token too.
+    let deny = format!("/ui/approve/{id}/deny");
+    for link in [None, Some(other.as_str())] {
+        let mut fields = vec![("token", token.as_str())];
+        if let Some(link) = link {
+            fields.push(("link", link));
+        }
+        let r = anon
+            .post_with(&h, &deny, &fields, &[("sec-fetch-site", "same-origin")])
+            .await;
+        assert_eq!(r.status, StatusCode::CONFLICT);
+    }
+    // Nothing was decided or counted: no refused-code event, no lock, and the
+    // approver still has its whole budget of ten.
+    assert_eq!(counts(&h), (1, 0));
+    assert!(h.events_of("approval_granted").is_empty());
+    assert!(h.events_of("approval_denied").is_empty());
+    assert!(h.events_of("approver_locked").is_empty());
+    assert!(!h.app.approvers.list().unwrap()[0].locked);
+    let now = crate::approvers::unix_now();
+    for _ in 0..crate::approvers::MAX_FAILED_CODES - 1 {
+        let wrong = crate::approvers::wrong_code_for(&secret, now);
+        assert!(h.app.approvers.verify("alice", &wrong, now).is_err());
+    }
+    // The right pair still decides.
+    assert!(!h.app.approvers.list().unwrap()[0].locked);
+}
+
+#[tokio::test]
+async fn a_flood_of_wrong_tokens_spends_the_clients_page_budget_and_nothing_else() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let secret = enrol_approver(&h, "alice");
+    let mut one = Browser::new();
+    let mut limited = false;
+    for _ in 0..(crate::ui::LINK_BURST + 5) {
+        let r = one
+            .get(&h, &format!("/ui/approve/{id}?k={}", "z".repeat(43)))
+            .await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+    }
+    assert!(limited, "wrong tokens use the page's per-address limit");
+    // The approver's budget and the instance-wide code lockout were not
+    // touched: ten wrong codes are still needed to lock it.
+    assert!(!h.app.approvers.list().unwrap()[0].locked);
+    let now = crate::approvers::unix_now();
+    for _ in 0..crate::approvers::MAX_FAILED_CODES - 1 {
+        let wrong = crate::approvers::wrong_code_for(&secret, now);
+        assert!(h.app.approvers.verify("alice", &wrong, now).is_err());
+    }
+    assert!(!h.app.approvers.list().unwrap()[0].locked);
+    assert!(h.events_of("approval_granted").is_empty());
 }
 
 #[tokio::test]
@@ -2804,6 +3011,114 @@ async fn removing_an_approver_needs_csrf_and_ends_its_codes() {
     );
 }
 
+/// Lock `name` with ten wrong codes, as a guesser would.
+fn lock_approver(h: &Harness, name: &str, secret: &str) {
+    let now = crate::approvers::unix_now();
+    for _ in 0..crate::approvers::MAX_FAILED_CODES {
+        let wrong = crate::approvers::wrong_code_for(secret, now);
+        let _ = h.app.approvers.verify(name, &wrong, now);
+    }
+}
+
+#[tokio::test]
+async fn a_locked_approver_is_reset_in_the_ui_with_sign_in_sudo_csrf_and_origin() {
+    let h = harness(full_opts()).await;
+    let secret = enrol_approver(&h, "alice");
+    let _other = enrol_approver(&h, "bob");
+    let mut anon = Browser::new();
+    // Not signed in: nothing happens.
+    let r = anon
+        .post(&h, "/ui/approvers/alice/unlock", &[("csrf", "x")])
+        .await;
+    assert_eq!(r.location(), "/ui/login");
+
+    let mut b = signed_in(&h).await;
+    // Not locked yet: the page offers no reset.
+    let page = b.get(&h, "/ui/approvers").await;
+    assert!(!page.body.contains("/unlock"), "no button without a lock");
+    lock_approver(&h, "alice", &secret);
+    let page = b.get(&h, "/ui/approvers").await;
+    let csrf = page.csrf();
+    assert!(page.body.contains("action=\"/ui/approvers/alice/unlock\""));
+    assert!(!page.body.contains("action=\"/ui/approvers/bob/unlock\""));
+    assert!(page.body.contains("reset the lock"));
+
+    let path = "/ui/approvers/alice/unlock";
+    // The CSRF token and the same-origin proof are checked.
+    assert_eq!(
+        b.post(&h, path, &[("csrf", "wrong")]).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let r = b
+        .post_with(
+            &h,
+            path,
+            &[("csrf", &csrf)],
+            &[("origin", "https://evil.example")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(h.app.approvers.list().unwrap()[0].locked);
+    assert!(h.events_of("approver_unlocked").is_empty());
+    // Past the sudo window it sends back to the sign-in and does nothing.
+    h.ui.advance(Duration::from_secs(10 * 60 + 1));
+    let r = b.post(&h, path, &[("csrf", &csrf)]).await;
+    assert_eq!(r.location(), "/ui/login?m=sudo&next=/ui/approvers");
+    assert!(h.app.approvers.list().unwrap()[0].locked);
+}
+
+#[tokio::test]
+async fn resetting_a_lock_clears_it_and_the_history_and_is_an_event() {
+    let h = harness(full_opts()).await;
+    let secret = enrol_approver(&h, "alice");
+    let mut b = signed_in(&h).await;
+    lock_approver(&h, "alice", &secret);
+    let csrf = b.get(&h, "/ui/approvers").await.csrf();
+    let r = b
+        .post(&h, "/ui/approvers/alice/unlock", &[("csrf", &csrf)])
+        .await;
+    assert_eq!(r.location(), "/ui/approvers?m=unlocked");
+    let page = b.get(&h, "/ui/approvers?m=unlocked").await;
+    assert!(page.body.contains("Approver unlocked"));
+    assert!(!page.body.contains("/unlock"), "the button is gone");
+    assert!(!h.app.approvers.list().unwrap()[0].locked);
+    // The code of the approver works again, and the full budget is back:
+    // nine wrong codes after the reset do not lock it.
+    let now = crate::approvers::unix_now();
+    for _ in 0..crate::approvers::MAX_FAILED_CODES - 1 {
+        let wrong = crate::approvers::wrong_code_for(&secret, now);
+        assert!(h.app.approvers.verify("alice", &wrong, now).is_err());
+    }
+    assert!(!h.app.approvers.list().unwrap()[0].locked);
+    assert_eq!(
+        h.app.approvers.verify("alice", &code_now(&secret), now),
+        Ok(())
+    );
+    // One event: the approver and the signed-in account, no code or secret.
+    let events = h.events_of("approver_unlocked");
+    assert_eq!(events.len(), 1);
+    let details = &events[0]["ferrowarden"]["details"];
+    assert_eq!(details["approver"], "alice");
+    assert_eq!(details["by"], EMAIL);
+    assert_eq!(details["via"], "ui");
+    assert_eq!(details["was_locked"], true);
+    assert_eq!(events[0]["event"]["category"][0], "iam");
+    h.assert_not_logged(&[&secret]);
+    // An approver that does not exist, or a name that cannot be one: 404.
+    assert_eq!(
+        b.post(&h, "/ui/approvers/nobody/unlock", &[("csrf", &csrf)])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        b.post(&h, "/ui/approvers/a%20b/unlock", &[("csrf", &csrf)])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
 #[tokio::test]
 async fn the_link_page_is_rate_limited_per_client_for_get_and_post() {
     let h = harness(full_opts()).await;
@@ -2811,7 +3126,7 @@ async fn the_link_page_is_rate_limited_per_client_for_get_and_post() {
     let mut one = Browser::new();
     let mut limited = false;
     for _ in 0..(crate::ui::LINK_BURST + 5) {
-        let r = one.get(&h, &format!("/ui/approve/{id}")).await;
+        let r = one.get(&h, &h.link_path(&id)).await;
         if r.status == StatusCode::TOO_MANY_REQUESTS {
             limited = true;
             assert!(r.body.contains("Too many requests"));

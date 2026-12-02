@@ -103,6 +103,58 @@ pub fn new_id() -> Option<String> {
     Some(URL_SAFE_NO_PAD.encode(bytes))
 }
 
+/// The secret in the link of an approval prompt: 256 random bits, URL-safe,
+/// from the operating system.
+///
+/// It is made when the approval is opened and handed out **once**, to the code
+/// that writes the prompt for the approver. The approval keeps only its
+/// SHA-256 digest ([`link_digest`]), in memory. It is in no view, no listing, no
+/// event, no log line and no `Debug` output, and it is wiped when dropped.
+pub struct LinkToken(zeroize::Zeroizing<String>);
+
+impl LinkToken {
+    /// A new token and its digest. `None` only if the OS RNG fails.
+    fn generate() -> Option<(Self, [u8; 32])> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *bytes).ok()?;
+        let token = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.encode(*bytes));
+        let digest = link_digest(&token);
+        Some((Self(token), digest))
+    }
+
+    /// The token, to be put into the link of the prompt and nowhere else.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for LinkToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkToken(<redacted>)")
+    }
+}
+
+/// The longest link token that is looked at: a token is 43 characters.
+const MAX_LINK_TOKEN_CHARS: usize = 64;
+
+/// Is `token` shaped like a link token: short, and URL-safe characters only?
+/// Checked before a query value is hashed, compared, or put into a redirect.
+pub fn valid_link_token_shape(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_LINK_TOKEN_CHARS
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The SHA-256 digest a pending approval keeps of its link token.
+fn link_digest(token: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes()).into()
+}
+
 /// Is `id` shaped like an id [`new_id`] makes? Checked before a path segment
 /// is looked up, so nothing else is ever compared or echoed.
 pub fn valid_id(id: &str) -> bool {
@@ -605,6 +657,9 @@ struct Pending {
     /// The fingerprint of the one operation a create, rotate or card-use
     /// approval covers.
     fingerprint: Option<String>,
+    /// SHA-256 of the token in the link of the prompt (never the token). The
+    /// page behind the link needs the token as well as the id.
+    link_digest: [u8; 32],
     tx: watch::Sender<Decision>,
 }
 
@@ -807,11 +862,19 @@ pub enum Check {
     LimitReached,
     /// An approval is open, but this request is not held (the key has too
     /// many held requests). `created`: a new prompt went out for it.
-    Pending { view: PendingView, created: bool },
+    ///
+    /// `link` is the token for the link of the new prompt: `Some` exactly
+    /// when `created`, and only here.
+    Pending {
+        view: PendingView,
+        created: bool,
+        link: Option<LinkToken>,
+    },
     /// An approval is open; hold the request until it is decided.
     Wait {
         view: PendingView,
         created: bool,
+        link: Option<LinkToken>,
         rx: watch::Receiver<Decision>,
         guard: WaiterGuard,
     },
@@ -921,8 +984,8 @@ impl ApprovalStore {
                 }
                 (p.view.clone(), p.tx.subscribe())
             });
-        let (view, rx, created) = match found {
-            Some((view, rx)) => (view, rx, false),
+        let (view, rx, link) = match found {
+            Some((view, rx)) => (view, rx, None),
             None => {
                 // 4. A new one, within the limits.
                 if !inner.within_limits(ask.key_id, cfg, now) {
@@ -930,6 +993,9 @@ impl ApprovalStore {
                 }
                 let id = new_id()
                     .ok_or_else(|| FerroError::Internal("no random id for an approval".into()))?;
+                let (link, link_digest) = LinkToken::generate().ok_or_else(|| {
+                    FerroError::Internal("no random link token for an approval".into())
+                })?;
                 inner
                     .prompts
                     .entry(ask.key_id.to_string())
@@ -970,13 +1036,14 @@ impl ApprovalStore {
                         view: view.clone(),
                         origin: Some(ask.origin.clone()),
                         fingerprint: None,
+                        link_digest,
                         tx,
                     },
                 );
-                (view, rx, true)
+                (view, rx, Some(link))
             }
         };
-        Ok(self.hold(inner, ask.key_id, view, rx, created, cfg))
+        Ok(self.hold(inner, ask.key_id, view, rx, link, cfg))
     }
 
     /// The same for a **create**: an approved operation that matches is used
@@ -1134,8 +1201,8 @@ impl ApprovalStore {
                     && p.view.expires > now
             })
             .map(|p| (p.view.clone(), p.tx.subscribe()));
-        let (view, rx, created) = match found {
-            Some((view, rx)) => (view, rx, false),
+        let (view, rx, link) = match found {
+            Some((view, rx)) => (view, rx, None),
             None => {
                 // 4. A new one, within the limits.
                 if !inner.within_limits(ask.key_id, cfg, now) {
@@ -1143,6 +1210,9 @@ impl ApprovalStore {
                 }
                 let id = new_id()
                     .ok_or_else(|| FerroError::Internal("no random id for an approval".into()))?;
+                let (link, link_digest) = LinkToken::generate().ok_or_else(|| {
+                    FerroError::Internal("no random link token for an approval".into())
+                })?;
                 inner
                     .prompts
                     .entry(ask.key_id.to_string())
@@ -1189,13 +1259,14 @@ impl ApprovalStore {
                         view: view.clone(),
                         origin: None,
                         fingerprint: Some(ask.fingerprint.to_string()),
+                        link_digest,
                         tx,
                     },
                 );
-                (view, rx, true)
+                (view, rx, Some(link))
             }
         };
-        Ok(self.hold(inner, ask.key_id, view, rx, created, cfg))
+        Ok(self.hold(inner, ask.key_id, view, rx, link, cfg))
     }
 
     /// Hold the request, unless the key already has too many held.
@@ -1205,17 +1276,23 @@ impl ApprovalStore {
         key_id: &str,
         view: PendingView,
         rx: watch::Receiver<Decision>,
-        created: bool,
+        link: Option<LinkToken>,
         cfg: &ApprovalConfig,
     ) -> Check {
+        let created = link.is_some();
         let held = inner.waiters.get(key_id).copied().unwrap_or(0);
         if held >= cfg.max_waiters_per_key {
-            return Check::Pending { view, created };
+            return Check::Pending {
+                view,
+                created,
+                link,
+            };
         }
         *inner.waiters.entry(key_id.to_string()).or_default() += 1;
         Check::Wait {
             view,
             created,
+            link,
             rx,
             guard: WaiterGuard {
                 store: self.clone(),
@@ -1437,6 +1514,25 @@ impl ApprovalStore {
             .get(id)
             .filter(|p| p.view.expires > now)
             .map(|p| p.view.clone())
+    }
+
+    /// The open approval `id`, if `token` is the token of its prompt's link.
+    /// The page behind a notification link uses this and nothing else: an
+    /// unknown id, an expired approval, a missing or a wrong token all give
+    /// `None`, and nothing tells them apart. The token's SHA-256 digest is
+    /// compared with the stored one in constant time, and the same work is
+    /// done whether or not the id exists.
+    pub fn get_with_link(&self, id: &str, token: &str, now: DateTime<Utc>) -> Option<PendingView> {
+        use subtle::ConstantTimeEq;
+        if !valid_link_token_shape(token) {
+            return None;
+        }
+        let given = link_digest(token);
+        let inner = self.lock();
+        let found = inner.pending.get(id).filter(|p| p.view.expires > now);
+        let stored = found.map_or([0u8; 32], |p| p.link_digest);
+        let same = bool::from(given.as_slice().ct_eq(stored.as_slice()));
+        found.filter(|_| same).map(|p| p.view.clone())
     }
 
     /// How many approvals are open and how many grants are live (the metrics
@@ -1731,20 +1827,25 @@ pub async fn gate(
         Check::Granted => Ok(GateResult::GrantedByGrant),
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
-        Check::Pending { view, created } => {
+        Check::Pending {
+            view,
+            created,
+            link,
+        } => {
             if created {
-                announce(state, ctx, &view);
+                announce(state, ctx, &view, link.as_ref());
             }
             Err(FerroError::ApprovalPending { id: view.id })
         }
         Check::Wait {
             view,
             created,
+            link,
             rx,
             guard,
         } => {
             if created {
-                announce(state, ctx, &view);
+                announce(state, ctx, &view, link.as_ref());
             }
             let waited = wait_for_decision(
                 rx,
@@ -1904,20 +2005,25 @@ async fn gate_one_shot(
         Check::Granted => Ok(()),
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
-        Check::Pending { view, created } => {
+        Check::Pending {
+            view,
+            created,
+            link,
+        } => {
             if created {
-                announce(state, ctx, &view);
+                announce(state, ctx, &view, link.as_ref());
             }
             Err(FerroError::ApprovalPending { id: view.id })
         }
         Check::Wait {
             view,
             created,
+            link,
             rx,
             guard,
         } => {
             if created {
-                announce(state, ctx, &view);
+                announce(state, ctx, &view, link.as_ref());
             }
             let waited = wait_for_decision(
                 rx,
@@ -1947,9 +2053,11 @@ async fn gate_one_shot(
     }
 }
 
-/// A new approval was opened: record `approval_requested` (which the notifier
-/// turns into the prompt) and, once, warn when nobody will be told.
-fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView) {
+/// A new approval was opened: record `approval_requested` and, once, warn when
+/// nobody will be told. The notifier turns the event into the prompt; it gets
+/// the link, which carries the approval's own token, in a copy of the event
+/// that no sink, buffer or metric ever sees ([`EventLog::emit_with_link`]).
+fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView, token: Option<&LinkToken>) {
     if !state.notify.snapshot().enabled() && state.approvals.warn_no_notifier_once() {
         tracing::warn!(
             "An approval is waiting but no notifier is configured: nobody is told. \
@@ -1957,8 +2065,10 @@ fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView) {
              (docs/notifications.md)."
         );
     }
-    let link = state.config.ui.approval_link(&view.id);
-    state.events.emit(requested_event(ctx, view, link));
+    let link = token.and_then(|t| state.config.ui.approval_link(&view.id, t.as_str()));
+    state
+        .events
+        .emit_with_link(requested_event(ctx, view), link);
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────
@@ -1973,12 +2083,10 @@ fn reasons_json(items: &[ApprovalNeed]) -> Value {
 }
 
 /// `approval_requested`: key, items and why, method, host, path (no query),
-/// approval id, expiry and the link. Never a value.
-pub fn requested_event(
-    ctx: &RequestContext,
-    v: &PendingView,
-    link: Option<String>,
-) -> SecurityEvent {
+/// approval id and expiry. Never a value, and never the link: the link carries
+/// the approval's token, and only the notifier's copy of the event has it
+/// ([`announce`]).
+pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
     let mut event = SecurityEvent::new(Action::ApprovalRequested)
         .request(ctx)
         .key_named(&v.key_id, &v.key_name)
@@ -2018,9 +2126,6 @@ pub fn requested_event(
             event
         }
     };
-    if let Some(link) = link {
-        event = event.detail("link", link);
-    }
     event
 }
 

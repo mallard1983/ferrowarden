@@ -15,7 +15,13 @@
 //!   shown as text, which every authenticator app can take, and the secret
 //!   alone for apps that are typed into;
 //! * enrolling and removing are `approver_enrol` and `approver_remove`
-//!   events naming the approver and the signed-in account, never a secret.
+//!   events naming the approver and the signed-in account, never a secret;
+//! * **resetting a lock** (`POST /ui/approvers/{name}/unlock`) clears a locked
+//!   approver's count of wrong codes, under the same rules. It is here and in
+//!   the container's `ferrowarden approver unlock NAME`, and **nowhere in the
+//!   admin API or the agent API**: the admin key alone must not be able to
+//!   clear the count and keep guessing. It is an `approver_unlocked` event
+//!   naming the approver and the signed-in account.
 
 use std::sync::Arc;
 
@@ -41,6 +47,7 @@ const BACK: Option<(&str, &str)> = Some(("/ui/approvers", "Approvers"));
 fn notice_text(code: &str) -> Option<&'static str> {
     match code {
         "removed" => Some("Approver removed. Its codes no longer work."),
+        "unlocked" => Some("Approver unlocked. Its count of wrong codes is cleared."),
         _ => None,
     }
 }
@@ -71,12 +78,13 @@ async fn render(
                 name: a.name,
                 created: if a.locked {
                     format!(
-                        "{} (locked by wrong codes: remove it and enrol it again)",
+                        "{} (locked by wrong codes: reset the lock, or remove it and enrol it again)",
                         fmt_time(a.created_at)
                     )
                 } else {
                     fmt_time(a.created_at)
                 },
+                locked: a.locked,
             })
             .collect(),
         _ => {
@@ -263,6 +271,65 @@ pub async fn approver_remove_post(
                 &view,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not remove",
+                "Ferrowarden could not write the approver store. See the logs.",
+                BACK,
+            )
+            .await
+        }
+    }
+}
+
+/// `POST /ui/approvers/{name}/unlock`: clear an approver's lock and its
+/// count of wrong codes. Signed in, inside the sudo window, with the CSRF
+/// token and the same-origin proof, like enrolling and removing.
+pub async fn approver_unlock_post(
+    State(ui): State<Arc<UiState>>,
+    ctx: RequestContext,
+    Extension(transport): Extension<Transport>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Reply {
+    let (view, _form) = match begin_post(
+        &ui,
+        &ctx,
+        &transport,
+        request,
+        "/ui/approvers/{name}/unlock",
+        &["csrf"],
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(reply) => return reply,
+    };
+    if let Err(redirect) = ui.require_sudo(&view, "/ui/approvers") {
+        return redirect;
+    }
+    if !approvers::valid_name(&name) {
+        return not_found(&ui, &view).await;
+    }
+    let wanted = name.clone();
+    let unlocked = crate::approvers::blocking(&ui.app.approvers, move |s| s.unlock(&wanted))
+        .await
+        .unwrap_or_else(|| Err(std::io::Error::other("task lost")));
+    match unlocked {
+        Ok(Some(was_locked)) => {
+            ui.app.events.emit(
+                SecurityEvent::new(Action::ApproverUnlocked)
+                    .request(&ctx)
+                    .detail("via", "ui")
+                    .detail_str("approver", &name)
+                    .detail("was_locked", was_locked)
+                    .detail_str("by", &account(&ui, &view).await),
+            );
+            Reply::redirect("/ui/approvers?m=unlocked")
+        }
+        Ok(None) => not_found(&ui, &view).await,
+        Err(_) => {
+            ui.message_in(
+                &view,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not unlock",
                 "Ferrowarden could not write the approver store. See the logs.",
                 BACK,
             )

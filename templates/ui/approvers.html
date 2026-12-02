@@ -38,6 +38,12 @@
 <th scope="row"><code>{{ row.name }}</code></th>
 <td data-label="Enrolled">{{ row.created }}</td>
 <td data-label="Actions">
+{% if row.locked %}
+<form method="post" action="/ui/approvers/{{ row.name }}/unlock">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit">Reset lock</button>
+</form>
+{% endif %}
 <form method="post" action="/ui/approvers/{{ row.name }}/remove">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <button type="submit" class="danger">Remove</button>

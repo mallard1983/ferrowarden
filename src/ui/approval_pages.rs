@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::{
-    extract::{Extension, Path, Request, State},
+    extract::{Extension, Path, RawQuery, Request, State},
     http::{HeaderMap, StatusCode, Uri},
 };
 use chrono::Utc;
@@ -763,14 +763,29 @@ pub async fn alias_list() -> Reply {
     Reply::redirect("/ui/approvals")
 }
 
-/// `/approvals/{id}` -> `/ui/approve/{id}` (a valid id only): the page behind
-/// the link in a notification, which needs no sign-in and approves with an
-/// approver's code (`link_pages`). The signed-in detail page stays at
+/// `/approvals/{id}?k=<token>` -> `/ui/approve/{id}?k=<token>` (a valid id
+/// only): the page behind the link in a notification, which needs no sign-in
+/// and approves with an approver's code (`link_pages`). The short form is what
+/// the prompt carries (`ui.public_url` plus a short path); the page lives
+/// under `/ui` with the rest of the UI. The signed-in detail page stays at
 /// `/ui/approvals/{id}`.
-pub async fn alias_detail(Path(id): Path<String>) -> Reply {
-    if approvals::valid_id(&id) {
-        Reply::redirect(&format!("/ui/approve/{id}"))
-    } else {
-        Reply::redirect("/ui/approvals")
+///
+/// The link token is carried across, but only if it is shaped like one (short,
+/// URL-safe characters), so that nothing else in the query is echoed into the
+/// `Location` header. Without a token (an old link, or an id typed by hand) the
+/// redirect goes to the page without one, which answers as for an approval
+/// that is not pending: the id alone opens nothing. Whether the token is the
+/// right one is the page's business, not this redirect's.
+pub async fn alias_detail(Path(id): Path<String>, RawQuery(query): RawQuery) -> Reply {
+    if !approvals::valid_id(&id) {
+        return Reply::redirect("/ui/approvals");
+    }
+    let token = query
+        .and_then(|q| parse_form(q.as_bytes(), &["k"]).ok())
+        .and_then(|mut f| f.take("k"))
+        .filter(|k| approvals::valid_link_token_shape(k));
+    match token {
+        Some(k) => Reply::redirect(&format!("/ui/approve/{id}?k={}", k.as_str())),
+        None => Reply::redirect(&format!("/ui/approve/{id}")),
     }
 }

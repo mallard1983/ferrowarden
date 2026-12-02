@@ -411,6 +411,10 @@ pub fn router(ui: Arc<UiState>) -> Router {
             "/ui/approvers/{name}/remove",
             post(approver_pages::approver_remove_post),
         )
+        .route(
+            "/ui/approvers/{name}/unlock",
+            post(approver_pages::approver_unlock_post),
+        )
         // The page behind a notification link: no sign-in, an approver's code.
         .route("/ui/approve/{id}", get(link_pages::link_get))
         .route(

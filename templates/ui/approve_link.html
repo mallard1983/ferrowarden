@@ -11,6 +11,7 @@
 <h2 id="approve-h">Approve</h2>
 <form method="post" action="/ui/approve/{{ d.id }}/approve" autocomplete="off">
 <input type="hidden" name="token" value="{{ token }}">
+<input type="hidden" name="link" value="{{ link }}">
 <div class="field">
 <label for="approver">Approver name</label>
 <input id="approver" name="approver" type="text" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" required>
@@ -40,6 +41,7 @@
 <p class="muted">Nothing is done. The agent is refused for the next few minutes, and asked to tell its human. No code is needed.</p>
 <form method="post" action="/ui/approve/{{ d.id }}/deny">
 <input type="hidden" name="token" value="{{ token }}">
+<input type="hidden" name="link" value="{{ link }}">
 <p class="actions"><button type="submit" class="danger">Deny</button></p>
 </form>
 </section>

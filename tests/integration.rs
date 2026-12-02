@@ -7523,6 +7523,32 @@ impl TestEnv {
     }
 }
 
+impl TestEnv {
+    /// The link the approver was sent for approval `approval_id`, read from the
+    /// notification the test stack's sink received (the one place the link is
+    /// ever written): the path and query on the UI port, and the token.
+    async fn prompt_link(&self, approval_id: &str) -> (String, String) {
+        let n = self
+            .wait_for_notification("the approval prompt", |b| {
+                b["category"] == "approval" && b["event"]["approval"]["id"] == approval_id
+            })
+            .await;
+        let link = notification_json(&n)["event"]["approval"]["link"]
+            .as_str()
+            .expect("the prompt has a link")
+            .to_string();
+        let rest = link
+            .strip_prefix(self.ui_public_url())
+            .expect("the link is on ui.public_url")
+            .to_string();
+        let (_, token) = rest.split_once("?k=").expect("the link carries a token");
+        // The secret gate scans the logs of the stack for it.
+        record_secret_for_gate(token);
+        let token = token.to_string();
+        (rest, token)
+    }
+}
+
 /// The form token in a link page.
 fn link_page_token(r: &UiResp) -> String {
     let marker = "name=\"token\" value=\"";
@@ -8267,15 +8293,25 @@ async fn test_approval_prompt_notification_has_the_request_details_and_no_values
     assert_eq!(a["target"], "mock-api:7777");
     assert_eq!(a["path"], "/mock-api/api2/json/nodes");
     assert!(a["expires_at"].as_str().unwrap().ends_with('Z'));
-    assert_eq!(
-        a["link"],
-        format!("{}/approvals/{approval_id}", env.ui_public_url())
-    );
+    // The link carries the approval's own token (256 bits, URL-safe).
+    let link = a["link"].as_str().unwrap();
+    let prefix = format!("{}/approvals/{approval_id}?k=", env.ui_public_url());
+    let link_token = link
+        .strip_prefix(&prefix)
+        .expect("the link carries the approval's token");
+    assert_eq!(link_token.len(), 43);
+    record_secret_for_gate(link_token);
     let message = b["message"].as_str().unwrap();
-    assert!(message.contains(&format!(
-        "Approve or deny: {}/approvals/{approval_id}",
-        env.ui_public_url()
-    )));
+    assert!(message.contains(&format!("Approve or deny: {link}")));
+    // And it is nowhere else: not in what the agent was told, not in the
+    // admin API's listing, not in an event.
+    assert!(!body.to_string().contains(link_token));
+    assert!(!env.approvals().await.to_string().contains(link_token));
+    let events = serde_json::to_string(&env.events(1000).await).unwrap();
+    assert!(
+        !events.contains(link_token),
+        "the link token is in an event"
+    );
     assert!(message.contains("GET mock-api:7777/mock-api/api2/json/nodes"));
 
     let text = n["body"].as_str().unwrap();
@@ -8348,6 +8384,9 @@ async fn test_approval_ui_approve_and_deny() {
     // The page behind the link needs no sign-in: it approves with an
     // approver's code (test_the_notification_page_approves_only_with_an_approvers_code).
     assert_eq!(r.header("location"), format!("/ui/approve/{approval_id}"));
+    // The id alone opens nothing there: the link token is what the page needs.
+    let r = b.get(&format!("/ui/approve/{approval_id}")).await;
+    assert_eq!(r.status, 404);
     let r = b.get(&format!("/ui/approvals/{approval_id}")).await;
     assert_eq!(r.status, 303);
     assert_eq!(r.header("location"), "/ui/login");
@@ -13494,11 +13533,32 @@ async fn test_the_notification_page_approves_only_with_an_approvers_code() {
     let approval_id = open["id"].as_str().unwrap().to_string();
     let mut b = env.ui_browser();
 
-    // The link of a prompt leads to the page; nothing needs a session.
-    let r = b.get(&format!("/approvals/{approval_id}")).await;
+    // The link of a prompt, as the notification brought it to the approver,
+    // leads to the page; nothing needs a session.
+    let (link, link_token) = env.prompt_link(&approval_id).await;
+    assert_eq!(link, format!("/approvals/{approval_id}?k={link_token}"));
+    let r = b.get(&link).await;
     assert_eq!(r.status, 303);
-    assert_eq!(r.header("location"), format!("/ui/approve/{approval_id}"));
-    let page = b.get(&format!("/ui/approve/{approval_id}")).await;
+    assert_eq!(
+        r.header("location"),
+        format!("/ui/approve/{approval_id}?k={link_token}")
+    );
+    // The id alone (which the agent was told) opens nothing, and nor does a
+    // wrong token: the page for an approval that is not there.
+    let unknown = b.get("/ui/approve/nope?k=abc").await;
+    assert_eq!(unknown.status, 404);
+    for wrong in [
+        format!("/ui/approve/{approval_id}"),
+        format!("/ui/approve/{approval_id}?k={}", "A".repeat(43)),
+        format!("/ui/approve/{approval_id}?k={}", &link_token[1..]),
+    ] {
+        let r = b.get(&wrong).await;
+        assert_eq!(r.status, 404, "{wrong}");
+        assert_eq!(r.body.replace(&approval_id, ""), unknown.body);
+    }
+    let page = b
+        .get(&format!("/ui/approve/{approval_id}?k={link_token}"))
+        .await;
     assert_eq!(page.status, 200, "{}", page.body);
     assert_ui_security_headers(&page);
     for needle in [
@@ -13524,7 +13584,14 @@ async fn test_the_notification_page_approves_only_with_an_approvers_code() {
     let path = format!("/ui/approve/{approval_id}/approve");
     // No code: nothing is approved (and it is not a wrong code).
     let r = b
-        .post(&path, &[("token", &token_field), ("preset", "5")])
+        .post(
+            &path,
+            &[
+                ("token", &token_field),
+                ("link", &link_token),
+                ("preset", "5"),
+            ],
+        )
         .await;
     assert_eq!(r.status, 400, "{}", r.body);
     let r = b
@@ -13532,6 +13599,7 @@ async fn test_the_notification_page_approves_only_with_an_approvers_code() {
             &path,
             &[
                 ("token", &token_field),
+                ("link", &link_token),
                 ("approver", "test-approver-1"),
                 ("preset", "5"),
             ],
@@ -13545,6 +13613,7 @@ async fn test_the_notification_page_approves_only_with_an_approvers_code() {
             &path,
             &[
                 ("token", "nope"),
+                ("link", &link_token),
                 ("approver", &approver),
                 ("code", &code),
                 ("preset", "5"),
@@ -13552,15 +13621,33 @@ async fn test_the_notification_page_approves_only_with_an_approvers_code() {
         )
         .await;
     assert_eq!(r.status, 403);
+    // With the form's token but without the link's (or with a wrong one): the
+    // answer for an approval that is not there, and the code is not looked at.
+    for link in [None, Some("x"), Some(&"A".repeat(43)[..])] {
+        let mut fields = vec![
+            ("token", token_field.as_str()),
+            ("approver", approver.as_str()),
+            ("code", code.as_str()),
+            ("preset", "5"),
+        ];
+        if let Some(link) = link {
+            fields.push(("link", link));
+        }
+        let r = b.post(&path, &fields).await;
+        assert_eq!(r.status, 409, "{}", r.body);
+        assert!(r.body.contains("No longer pending"));
+    }
     assert_eq!(env.pending_of(&name).await.len(), 1, "still open");
     assert!(env.all_captured_requests().await.is_empty(), "held");
 
-    // The right code approves, and the held request goes through.
+    // The right code approves, and the held request goes through. (The code
+    // was not used up by the refusals above.)
     let r = b
         .post(
             &path,
             &[
                 ("token", &token_field),
+                ("link", &link_token),
                 ("approver", &approver),
                 ("code", &code),
                 ("preset", "5"),
@@ -13582,7 +13669,9 @@ async fn test_the_notification_page_approves_only_with_an_approvers_code() {
     assert_eq!(granted[0]["ferrowarden"]["details"]["via"], "link");
 
     // The approval is decided: the page is the neutral one, with nothing.
-    let gone = b.get(&format!("/ui/approve/{approval_id}")).await;
+    let gone = b
+        .get(&format!("/ui/approve/{approval_id}?k={link_token}"))
+        .await;
     assert_eq!(gone.status, 404);
     assert!(!gone.body.contains(&name) && !gone.body.contains(APPROVAL_ITEM));
     let events = serde_json::to_string(&env.events(1000).await).unwrap();
@@ -13600,11 +13689,29 @@ async fn test_the_notification_page_denies_without_a_code() {
     let open = env.wait_for_pending(&name, 1).await.remove(0);
     let approval_id = open["id"].as_str().unwrap().to_string();
     let mut b = env.ui_browser();
-    let page = b.get(&format!("/ui/approve/{approval_id}")).await;
+    let (_, link_token) = env.prompt_link(&approval_id).await;
+    let page = b
+        .get(&format!("/ui/approve/{approval_id}?k={link_token}"))
+        .await;
     assert_eq!(page.status, 200);
     let path = format!("/ui/approve/{approval_id}/deny");
-    assert_eq!(b.post(&path, &[("token", "nope")]).await.status, 403);
-    let r = b.post(&path, &[("token", &link_page_token(&page))]).await;
+    assert_eq!(
+        b.post(&path, &[("token", "nope"), ("link", &link_token)])
+            .await
+            .status,
+        403
+    );
+    let form_token = link_page_token(&page);
+    // Without the link's token, or with a wrong one, nothing is denied.
+    assert_eq!(b.post(&path, &[("token", &form_token)]).await.status, 409);
+    let r = b
+        .post(&path, &[("token", &form_token), ("link", "x")])
+        .await;
+    assert_eq!(r.status, 409);
+    assert_eq!(env.pending_of(&name).await.len(), 1, "still open");
+    let r = b
+        .post(&path, &[("token", &form_token), ("link", &link_token)])
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
     let (status, body) = held.await.unwrap();
     assert_eq!(status, 403, "{body}");

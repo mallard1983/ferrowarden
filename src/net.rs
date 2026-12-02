@@ -142,8 +142,11 @@ fn classify_v6(ip: Ipv6Addr) -> AddrClass {
     if ip.is_unspecified() || ip.is_multicast() {
         return AddrClass::Forbidden;
     }
-    let seg0 = ip.segments()[0];
+    let seg = ip.segments();
+    let seg0 = seg[0];
     let internal = ip.is_loopback()
+        || seg[..6] == [0; 6]          // ::/96 IPv4-compatible (deprecated): ::a.b.c.d
+        || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0) // ::ffff:0:0:0/96 SIIT: ::ffff:0:a.b.c.d
         || (seg0 & 0xfe00) == 0xfc00   // fc00::/7 unique local
         || (seg0 & 0xffc0) == 0xfe80   // fe80::/10 link-local
         || (seg0 & 0xffc0) == 0xfec0   // fec0::/10 site-local (deprecated)

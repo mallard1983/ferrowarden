@@ -463,6 +463,20 @@ fn documentation_and_benchmarking_ranges_are_not_public() {
         "64:ff9b::c000:201",
         // An IPv4-mapped address is judged as the IPv4 address.
         "::ffff:192.0.2.1",
+        // IPv4-compatible (::/96, deprecated) and SIIT-translated
+        // (::ffff:0:0:0/96) addresses embed an IPv4 address the same way,
+        // whatever it is: all are internal, public IPv4 inside included.
+        "::8.8.8.8",
+        "::808:808",
+        "::c000:201",
+        "::7f00:1",
+        "::a00:1",
+        "::2",
+        "::ffff:0:8.8.8.8",
+        "::ffff:0:808:808",
+        "::ffff:0:a9fe:a9fe",
+        "::ffff:0:7f00:1",
+        "0:0:0:0:ffff:0:1:2",
     ] {
         assert_eq!(
             classify(ip.parse().unwrap()),
@@ -483,9 +497,20 @@ fn documentation_and_benchmarking_ranges_are_not_public() {
         "2001:3::1",
         "3ffe::1",
         "4000::1",
+        // Just outside ::/96 and ::ffff:0:0:0/96.
+        "::1:0:0:1",
+        "0:0:0:1:0:0:0:1",
+        "0:0:0:0:1:0:0:1",
+        "0:0:0:0:ffff:1:0:1",
+        "0:0:0:1:ffff:0:0:1",
+        "1::ffff:0:0:1",
     ] {
         assert_eq!(classify(ip.parse().unwrap()), AddrClass::Public, "{ip}");
     }
+    // The unspecified address is still never a destination, and the loopback
+    // address is internal as before.
+    assert_eq!(classify("::".parse().unwrap()), AddrClass::Forbidden);
+    assert_eq!(classify("::1".parse().unwrap()), AddrClass::Internal);
 }
 
 #[tokio::test]

@@ -176,12 +176,25 @@ impl EventLog {
 
     /// Record an event. Never blocks, never fails.
     pub fn emit(&self, event: SecurityEvent) {
+        self.emit_with_link(event, None);
+    }
+
+    /// Record an event, and give the push notifier a copy of it with `link`
+    /// as the extra detail `link`. Used for the prompt of an approval, whose
+    /// link carries the approval's own token: the token reaches the approver
+    /// through the notifier and **nowhere else**. The ring buffer (and so the
+    /// audit views and the admin API), the sinks and the metrics see the event
+    /// without it.
+    pub fn emit_with_link(&self, event: SecurityEvent, link: Option<String>) {
         let event = Arc::new(event);
         self.shared.push(event.clone());
         // The notifier has its own queue: a stalled sink cannot hold it up,
         // and it cannot hold up the sinks.
         if let Some(feed) = self.shared.notify.get() {
-            feed.offer(&event);
+            match link {
+                Some(link) => feed.offer(&Arc::new(event.as_ref().clone().detail("link", link))),
+                None => feed.offer(&event),
+            }
         }
         if let Some(feed) = self.shared.metrics.get() {
             feed.offer(&event);

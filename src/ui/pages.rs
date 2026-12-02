@@ -534,6 +534,9 @@ pub struct ApproveLinkPage<'a> {
     pub presets: Vec<Preset>,
     pub max_minutes: u32,
     pub token: &'a str,
+    /// The approval's link token, sent back with each form (in the body, so
+    /// that no URL but the one in the prompt carries it).
+    pub link: &'a str,
     /// No approver is enrolled: the page says so.
     pub no_approvers: bool,
 }
@@ -541,6 +544,8 @@ pub struct ApproveLinkPage<'a> {
 pub struct ApproverRow {
     pub name: String,
     pub created: String,
+    /// Locked by wrong codes: the row offers a reset.
+    pub locked: bool,
 }
 
 /// The secret of an approver that was just enrolled, shown once.

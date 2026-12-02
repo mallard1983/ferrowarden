@@ -1114,6 +1114,20 @@ pub async fn login_post(
             None,
         );
     };
+    // The lockout is checked again now that this request is the only one
+    // verifying: the check above came before the permit, so a failure that was
+    // recorded while this request waited for it (the one before it holds the
+    // permit until it has recorded) would otherwise let one more attempt in.
+    if let Err(by) = lock(&ui.lockouts).check_password(ip, ui.now()) {
+        drop(verifying);
+        ui.locked_event(&ctx, by, None);
+        return ui.message(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts",
+            MSG_LOCKED,
+            None,
+        );
+    }
 
     let upstream_error = |status: StatusCode| {
         ui.login_event(
@@ -1626,9 +1640,23 @@ async fn kv_login_post(
             None,
         );
     };
+    // Checked again now that this request is the only one verifying (see the
+    // master-password sign-in).
+    if let Err(by) = lock(&ui.lockouts).check_password(ip, ui.now()) {
+        drop(verifying);
+        ui.locked_event_as(ctx, Method::KvUserpass, by, None);
+        return ui.message(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts",
+            MSG_LOCKED,
+            None,
+        );
+    }
     let result = kv.login(&username, &password).await;
     drop(password);
-    drop(verifying);
+    // The permit is held until this function has recorded the outcome, so that
+    // the next request's second check sees a failure that this one counted.
+    let _verifying = verifying;
 
     match result {
         Ok(Login::Token(token)) => {
@@ -2149,6 +2177,18 @@ pub async fn local_login_post(
             None,
         );
     };
+    // Checked again now that this request is the only one verifying (see the
+    // master-password sign-in).
+    if let Err(by) = lock(&ui.lockouts).check_password(ip, ui.now()) {
+        drop(verifying);
+        ui.locked_event_as(&ctx, Method::Local, by, None);
+        return ui.message(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts",
+            MSG_LOCKED,
+            None,
+        );
+    }
 
     // Argon2id is CPU- and memory-heavy: off the async workers. The closure
     // owns the password and wipes it when it returns, and it owns the gate
