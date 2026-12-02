@@ -220,6 +220,33 @@ fn events_of(state: &AppState, action: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The event `event` names the decision that `granted` (an `approval_granted`
+/// event) records: the same approval id, approver and door, and the same grant
+/// (`None` for an approval of one operation, which makes none).
+fn assert_names_decision(event: &serde_json::Value, granted: &serde_json::Value) {
+    let (e, g) = (
+        &event["ferrowarden"]["details"],
+        &granted["ferrowarden"]["details"],
+    );
+    for key in ["approval_id", "approver", "via"] {
+        assert!(e[key].is_string(), "{key} in {event}");
+        assert_eq!(e[key], g[key], "{key}");
+    }
+    match g.get("grant_id") {
+        Some(grant) => assert_eq!(e["grant_id"], *grant),
+        None => assert!(e.get("grant_id").is_none(), "no grant in {event}"),
+    }
+    assert!(e.get("approvals").is_none(), "one decision: {event}");
+}
+
+/// The event names no human decision.
+fn assert_names_no_decision(event: &serde_json::Value) {
+    let e = &event["ferrowarden"]["details"];
+    for key in ["approval_id", "grant_id", "approver", "via", "approvals"] {
+        assert!(e.get(key).is_none(), "{key} in {event}");
+    }
+}
+
 fn all_events_text(state: &AppState) -> String {
     state
         .events

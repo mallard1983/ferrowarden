@@ -87,6 +87,8 @@ pub async fn create_credential(
     if let Some(id) = &progress.collection_id {
         event = event.detail("collection_id", id.as_str());
     }
+    // Success or not, a create that got past the gate names who approved it.
+    event = crate::approvals::name_approvals(event, progress.approved_by.as_slice());
     match &result {
         Ok(created) => state.events.emit(
             event

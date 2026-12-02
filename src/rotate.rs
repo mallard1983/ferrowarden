@@ -279,6 +279,8 @@ pub struct Progress {
     /// False when the item was written but the credential cache could not be
     /// refreshed (the next refresh catches up).
     pub cache_refreshed: Option<bool>,
+    /// The human decision a start got through, once it has.
+    pub approved_by: Option<approvals::ApprovedBy>,
 }
 
 fn placeholder(name: &str, selector: Selector) -> String {
@@ -438,14 +440,16 @@ async fn start_inner(
 
     // 6. A human approves this one operation. Nothing has been generated.
     let approved_item = entry.id.clone();
-    approvals::gate_rotate(
-        state,
-        agent,
-        ctx,
-        &req.fingerprint(&agent.id, &entry.id, name),
-        &req.detail(name, &collection.name),
-    )
-    .await?;
+    progress.approved_by = Some(
+        approvals::gate_rotate(
+            state,
+            agent,
+            ctx,
+            &req.fingerprint(&agent.id, &entry.id, name),
+            &req.detail(name, &collection.name),
+        )
+        .await?,
+    );
 
     // 7. One write at a time from here: the item is checked again against a
     // fresh copy, so that whatever happened while the request waited for the

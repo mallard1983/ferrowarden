@@ -15,6 +15,13 @@ fn t0() -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+fn dec(approver: &str) -> Decider<'_> {
+    Decider {
+        approver,
+        via: "api",
+    }
+}
+
 fn secs(n: i64) -> ChronoDuration {
     ChronoDuration::seconds(n)
 }
@@ -81,14 +88,14 @@ fn pending_id(c: Check) -> (String, bool, Option<WaiterGuard>) {
             ..
         } => (view.id, created, Some(guard)),
         Check::Pending { view, created, .. } => (view.id, created, None),
-        Check::Granted => panic!("granted"),
+        Check::Granted(_) => panic!("granted"),
         Check::Denied => panic!("denied"),
         Check::LimitReached => panic!("limit reached"),
     }
 }
 
 fn approve(s: &Arc<ApprovalStore>, id: &str, minutes: u32, now: DateTime<Utc>) -> GrantView {
-    s.approve(id, new_id().unwrap(), minutes, "tester", now)
+    s.approve(id, new_id().unwrap(), minutes, &dec("tester"), now)
         .unwrap()
         .1
 }
@@ -185,11 +192,11 @@ fn a_grant_covers_the_key_the_items_and_the_origin_of_the_approval() {
     // placeholder. A subset of the items passes too.
     assert!(matches!(
         a.check(&s, &["pve"], &c, t0() + secs(60)),
-        Check::Granted
+        Check::Granted(_)
     ));
     assert!(matches!(
         a.check(&s, &["nas", "pve"], &c, t0() + secs(60)),
-        Check::Granted
+        Check::Granted(_)
     ));
     // Another origin (host, scheme or port), another key, another item: asks.
     for other in [
@@ -283,7 +290,7 @@ fn a_denial_stands_for_its_time_and_a_later_approval_replaces_it() {
     approve(&s, &second, 5, t0() + secs(3));
     assert!(matches!(
         a.check(&s, &["pve"], &cfg(), t0() + secs(4)),
-        Check::Granted
+        Check::Granted(_)
     ));
 }
 
@@ -295,7 +302,8 @@ fn deciding_twice_or_after_expiry_changes_nothing() {
     approve(&s, &id, 5, t0());
     // Decided: neither another approval nor a denial, and no second grant.
     assert_eq!(
-        s.approve(&id, new_id().unwrap(), 5, "x", t0()).unwrap_err(),
+        s.approve(&id, new_id().unwrap(), 5, &dec("x"), t0())
+            .unwrap_err(),
         ApproveError::NotPending
     );
     assert_eq!(
@@ -308,7 +316,7 @@ fn deciding_twice_or_after_expiry_changes_nothing() {
     let (id2, _, _g2) = pending_id(a.check(&s, &["nas"], &cfg(), t0()));
     let late = t0() + secs(cfg().pending_ttl_secs as i64);
     assert_eq!(
-        s.approve(&id2, new_id().unwrap(), 5, "x", late)
+        s.approve(&id2, new_id().unwrap(), 5, &dec("x"), late)
             .unwrap_err(),
         ApproveError::NotPending
     );
@@ -319,7 +327,7 @@ fn deciding_twice_or_after_expiry_changes_nothing() {
     assert!(s.get(&id2, late).is_none());
     // Unknown id.
     assert_eq!(
-        s.approve("nope", new_id().unwrap(), 5, "x", t0())
+        s.approve("nope", new_id().unwrap(), 5, &dec("x"), t0())
             .unwrap_err(),
         ApproveError::NotPending
     );
@@ -333,7 +341,7 @@ fn a_grant_can_be_revoked_early_and_then_the_next_request_asks_again() {
     let grant = approve(&s, &id, 60, t0());
     assert!(matches!(
         a.check(&s, &["pve"], &cfg(), t0()),
-        Check::Granted
+        Check::Granted(_)
     ));
     let revoked = s.revoke_grant(&grant.id, t0() + secs(1)).unwrap();
     assert_eq!(revoked.id, grant.id);
@@ -519,7 +527,10 @@ fn clearing_a_key_drops_its_approvals_grants_and_denials_only() {
         Check::Wait { created: true, .. }
     ));
     // The other key keeps its grant.
-    assert!(matches!(k2.check(&s, &["a"], &cfg(), t0()), Check::Granted));
+    assert!(matches!(
+        k2.check(&s, &["a"], &cfg(), t0()),
+        Check::Granted(_)
+    ));
 }
 
 #[test]
@@ -646,7 +657,8 @@ fn check_create(
 }
 
 fn approve_create(s: &Arc<ApprovalStore>, id: &str, now: DateTime<Utc>) -> PendingView {
-    s.approve_create(id, Duration::from_secs(600), now).unwrap()
+    s.approve_create(id, Duration::from_secs(600), &dec("tester"), now)
+        .unwrap()
 }
 
 #[test]
@@ -686,12 +698,12 @@ fn an_approved_create_is_used_up_by_the_first_matching_request() {
     assert!(s.list(t0() + secs(5)).1.is_empty());
 
     // Not for another operation or another key.
-    assert!(!s.consume_create("k1", "fp-b", t0() + secs(6)));
-    assert!(!s.consume_create("k2", "fp-a", t0() + secs(6)));
+    assert!(s.consume_create("k1", "fp-b", t0() + secs(6)).is_none());
+    assert!(s.consume_create("k2", "fp-a", t0() + secs(6)).is_none());
     // The first matching request uses it; the second needs a new approval.
     assert!(matches!(
         check_create(&s, "k1", "fp-a", &cfg(), t0() + secs(7)),
-        Check::Granted
+        Check::Granted(_)
     ));
     let (new_id, created, _g) = pending_id(check_create(&s, "k1", "fp-a", &cfg(), t0() + secs(8)));
     assert!(created);
@@ -703,8 +715,8 @@ fn a_woken_request_and_a_retry_cannot_both_use_one_approval() {
     let s = store();
     let (id, _, _g) = pending_id(check_create(&s, "k1", "fp-a", &cfg(), t0()));
     approve_create(&s, &id, t0());
-    assert!(s.consume_create("k1", "fp-a", t0()), "the first");
-    assert!(!s.consume_create("k1", "fp-a", t0()), "not twice");
+    assert!(s.consume_create("k1", "fp-a", t0()).is_some(), "the first");
+    assert!(s.consume_create("k1", "fp-a", t0()).is_none(), "not twice");
 }
 
 #[test]
@@ -713,13 +725,13 @@ fn an_approved_create_that_is_not_used_expires() {
     let (id, _, _g) = pending_id(check_create(&s, "k1", "fp-a", &cfg(), t0()));
     approve_create(&s, &id, t0());
     // It is kept for the 600 seconds `approve_create` gives it.
-    assert!(!s.consume_create("k1", "fp-a", t0() + secs(601)));
+    assert!(s.consume_create("k1", "fp-a", t0() + secs(601)).is_none());
 
     // The sweep drops it too.
     let (id, _, _g) = pending_id(check_create(&s, "k1", "fp-b", &cfg(), t0() + secs(700)));
     approve_create(&s, &id, t0() + secs(700));
     s.sweep(t0() + secs(2000));
-    assert!(!s.consume_create("k1", "fp-b", t0() + secs(701)));
+    assert!(s.consume_create("k1", "fp-b", t0() + secs(701)).is_none());
 }
 
 #[test]
@@ -753,7 +765,7 @@ fn approving_replaces_a_denial_of_the_same_operation() {
     approve_create(&s, &id2, t0() + secs(602));
     assert!(matches!(
         check_create(&s, "k1", "fp-a", &cfg(), t0() + secs(603)),
-        Check::Granted
+        Check::Granted(_)
     ));
 }
 
@@ -768,12 +780,12 @@ fn the_two_kinds_are_decided_with_their_own_calls_only() {
     // A create cannot be given a grant, and a forward cannot be approved as
     // a create: each call refuses the other kind and changes nothing.
     assert_eq!(
-        s.approve(&create_id, new_id().unwrap(), 5, "x", t0())
+        s.approve(&create_id, new_id().unwrap(), 5, &dec("x"), t0())
             .unwrap_err(),
         ApproveError::NotPending
     );
     assert_eq!(
-        s.approve_create(&fwd_id, Duration::from_secs(60), t0())
+        s.approve_create(&fwd_id, Duration::from_secs(60), &dec("tester"), t0())
             .unwrap_err(),
         NotPending
     );
@@ -843,7 +855,7 @@ fn clearing_a_key_or_the_vault_drops_create_approvals_and_approved_creates() {
     assert_eq!(cleared.pending[0].id, a);
     assert_eq!(cleared.pending[0].kind, ApprovalKind::Create);
     // The approved-but-unused one of that key went too.
-    assert!(!s.consume_create("k1", "fp-b", t0()));
+    assert!(s.consume_create("k1", "fp-b", t0()).is_none());
     assert_eq!(s.counts(t0()).0, 1, "the other key still has one open");
 
     let cleared = s.clear_all();
@@ -1024,10 +1036,10 @@ fn an_approved_rotation_is_used_up_once_and_is_never_a_grant() {
     let view = approve_create(&s, &id, t0() + secs(5));
     assert_eq!(view.kind, ApprovalKind::Rotate);
     assert_eq!(s.counts(t0() + secs(5)), (0, 0), "no grant");
-    assert!(!s.consume_create("k2", "fp-a", t0() + secs(6)));
+    assert!(s.consume_create("k2", "fp-a", t0() + secs(6)).is_none());
     assert!(matches!(
         check_rotate(&s, "k1", "fp-a", &cfg(), t0() + secs(7)),
-        Check::Granted
+        Check::Granted(_)
     ));
     let (_, created, _g) = pending_id(check_rotate(&s, "k1", "fp-a", &cfg(), t0() + secs(8)));
     assert!(created, "used up: the next one asks again");
@@ -1039,10 +1051,10 @@ fn a_forward_approval_cannot_be_approved_as_a_rotation_and_the_reverse() {
     let a = Ask::new("k1", "https://pve.example.com:8006/x");
     let (fwd, _, _g) = pending_id(a.check(&s, &["item"], &cfg(), t0()));
     assert!(s
-        .approve_create(&fwd, Duration::from_secs(60), t0())
+        .approve_create(&fwd, Duration::from_secs(60), &dec("tester"), t0())
         .is_err());
     let (rot, _, _g2) = pending_id(check_rotate(&s, "k1", "fp-a", &cfg(), t0()));
-    assert!(s.approve(&rot, "g1".into(), 5, "x", t0()).is_err());
+    assert!(s.approve(&rot, "g1".into(), 5, &dec("x"), t0()).is_err());
 }
 
 #[test]
@@ -1155,7 +1167,7 @@ fn an_approved_card_use_is_used_up_by_the_first_matching_request_and_is_never_a_
     let (id, _, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0()));
     // The approval of a forward makes a grant: it does not apply to this one.
     assert!(s
-        .approve(&id, "g1".into(), 15, "me", t0() + secs(5))
+        .approve(&id, "g1".into(), 15, &dec("me"), t0() + secs(5))
         .is_err());
     let view = approve_create(&s, &id, t0() + secs(5));
     assert_eq!(view.kind, ApprovalKind::CardUse);
@@ -1166,19 +1178,21 @@ fn an_approved_card_use_is_used_up_by_the_first_matching_request_and_is_never_a_
     );
     assert!(s.list(t0() + secs(5)).1.is_empty());
     let o = origin("https://shop.example.com/pay");
-    assert!(!s.all_granted("k1", &o, &req(&["Visa"]), t0() + secs(5)));
+    assert!(s
+        .covering_grants("k1", &o, &req(&["Visa"]), t0() + secs(5))
+        .is_none());
 
     assert!(
-        !s.consume_create("k1", "fp-b", t0() + secs(6)),
+        s.consume_create("k1", "fp-b", t0() + secs(6)).is_none(),
         "another request"
     );
     assert!(
-        !s.consume_create("k2", "fp-a", t0() + secs(6)),
+        s.consume_create("k2", "fp-a", t0() + secs(6)).is_none(),
         "another key"
     );
     assert!(matches!(
         check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(7)),
-        Check::Granted
+        Check::Granted(_)
     ));
     let (new_id, created, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(8)));
     assert!(created, "the second identical request is a new question");
@@ -1189,7 +1203,7 @@ fn an_approved_card_use_is_used_up_by_the_first_matching_request_and_is_never_a_
 fn an_approved_card_use_that_is_not_used_in_time_is_gone() {
     let s = store();
     let (id, _, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0()));
-    s.approve_create(&id, Duration::from_secs(10), t0() + secs(1))
+    s.approve_create(&id, Duration::from_secs(10), &dec("tester"), t0() + secs(1))
         .unwrap();
     let (_, created, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(60)));
     assert!(created, "late: asked again");
@@ -1219,11 +1233,11 @@ fn an_existing_grant_never_covers_a_card_and_a_card_use_never_matches_a_forward(
     // A grant for the item `Visa` (as a forward approval makes it).
     let a = Ask::new("k1", "https://shop.example.com/pay");
     let (id, _, _g) = pending_id(a.check(&s, &["Visa"], &cfg(), t0()));
-    s.approve(&id, "g1".into(), 30, "me", t0() + secs(1))
+    s.approve(&id, "g1".into(), 30, &dec("me"), t0() + secs(1))
         .unwrap();
     assert!(matches!(
         a.check(&s, &["Visa"], &cfg(), t0() + secs(2)),
-        Check::Granted
+        Check::Granted(_)
     ));
     // The card-use gate does not look at it.
     let (_, created, _g) = pending_id(check_card(&s, "k1", "fp-a", &cfg(), t0() + secs(3)));
@@ -1268,7 +1282,7 @@ fn clearing_a_key_removes_its_card_approvals_pending_and_approved() {
     assert_eq!(cleared.pending.len(), 1);
     assert_eq!(cleared.pending[0].id, id_a);
     assert!(
-        !s.consume_create("k1", "fp-b", t0() + secs(2)),
+        s.consume_create("k1", "fp-b", t0() + secs(2)).is_none(),
         "the approved one is gone too"
     );
     assert!(s.get(&id_a, t0() + secs(2)).is_none());
@@ -1357,11 +1371,14 @@ fn an_open_approval_knows_its_maximum_and_refuses_a_longer_grant() {
     assert_eq!(json["one_shot"], false);
 
     // Too long: refused with the maximum, and still open. Not cut to fit.
-    let too_long = s.approve(&id, new_id().unwrap(), 16, "x", t0());
+    let too_long = s.approve(&id, new_id().unwrap(), 16, &dec("x"), t0());
     assert_eq!(too_long.unwrap_err(), ApproveError::TooLong { max: 15 });
     assert_eq!(s.counts(t0()), (1, 0));
     // The cap itself is fine.
-    let grant = s.approve(&id, new_id().unwrap(), 15, "x", t0()).unwrap().1;
+    let grant = s
+        .approve(&id, new_id().unwrap(), 15, &dec("x"), t0())
+        .unwrap()
+        .1;
     assert_eq!(grant.expires, t0() + ChronoDuration::minutes(15));
 }
 
@@ -1377,7 +1394,7 @@ fn without_a_cap_the_global_maximum_applies() {
             &id,
             new_id().unwrap(),
             cfg().max_grant_minutes + 1,
-            "x",
+            &dec("x"),
             t0()
         )
         .unwrap_err(),
@@ -1452,7 +1469,8 @@ fn an_every_use_forward_is_one_shot_and_makes_no_grant() {
     let (again, created, _g2) = pending_id(s.check_forward_once(&ask, &cfg(), t0()).unwrap());
     assert_eq!((again.as_str(), created), (id.as_str(), false));
     assert_eq!(
-        s.approve(&id, new_id().unwrap(), 1, "x", t0()).unwrap_err(),
+        s.approve(&id, new_id().unwrap(), 1, &dec("x"), t0())
+            .unwrap_err(),
         ApproveError::NotPending
     );
     assert_eq!(s.counts(t0()), (1, 0));
@@ -1462,7 +1480,7 @@ fn an_every_use_forward_is_one_shot_and_makes_no_grant() {
     assert!(s.list(t0() + secs(1)).1.is_empty());
     assert!(matches!(
         s.check_forward_once(&ask, &cfg(), t0() + secs(2)).unwrap(),
-        Check::Granted
+        Check::Granted(_)
     ));
     let (new_id, created, _g3) =
         pending_id(s.check_forward_once(&ask, &cfg(), t0() + secs(3)).unwrap());
@@ -1473,7 +1491,7 @@ fn an_every_use_forward_is_one_shot_and_makes_no_grant() {
     assert!(!matches!(
         s.check_forward_once(&other, &cfg(), t0() + secs(3))
             .unwrap(),
-        Check::Granted
+        Check::Granted(_)
     ));
 }
 
@@ -1484,7 +1502,7 @@ fn a_grant_for_an_item_is_not_looked_at_when_the_request_needs_approval_for_ever
     approve(&s, &id, 60, t0());
     assert!(matches!(
         check_capped(&s, &["pve"], &limits(&[]), &cfg(), t0() + secs(1)),
-        Check::Granted
+        Check::Granted(_)
     ));
     // The same item with a cap of 0 now: the gate for a one-shot request never
     // consults the grant.
@@ -1494,7 +1512,7 @@ fn a_grant_for_an_item_is_not_looked_at_when_the_request_needs_approval_for_ever
     let ask = once_ask(&required, &l, &o, "fp-1");
     assert!(!matches!(
         s.check_forward_once(&ask, &cfg(), t0() + secs(2)).unwrap(),
-        Check::Granted
+        Check::Granted(_)
     ));
 }
 
@@ -1515,4 +1533,117 @@ fn a_grant_prompt_shows_the_sessions_its_request_came_in_through() {
         view.to_json()["sessions"],
         json!([{"session": "pve_ticket", "credential": "pve"}])
     );
+}
+
+// ── Who approved: what the gate hands to the event of an action ──────────────
+
+#[test]
+fn a_grant_names_its_approval_its_approver_and_the_door_while_it_lives() {
+    let s = store();
+    let k = Ask::new("k1", "https://pve.example.com:8006/");
+    let (id, _, _g) = pending_id(k.check(&s, &["a"], &cfg(), t0()));
+    let by = Decider {
+        approver: "alice",
+        via: "link",
+    };
+    let (_, grant) = s
+        .approve(&id, "g-1".into(), 5, &by, t0() + secs(1))
+        .unwrap();
+    let want = ApprovedBy {
+        approval_id: id.clone(),
+        grant_id: Some("g-1".into()),
+        approver: "alice".into(),
+        via: "link".into(),
+    };
+    assert_eq!(grant.approver, "alice");
+    // The request that comes next, and the one that was waiting, name it.
+    match k.check(&s, &["a"], &cfg(), t0() + secs(2)) {
+        Check::Granted(by) => assert_eq!(by, std::slice::from_ref(&want)),
+        _ => panic!("granted"),
+    }
+    assert_eq!(
+        s.covering_grants("k1", &k.origin, &req(&["a"]), t0() + secs(2)),
+        Some(vec![want.clone()])
+    );
+    // An item with no grant is not covered, so nothing is named.
+    assert_eq!(
+        s.covering_grants("k1", &k.origin, &req(&["a", "b"]), t0() + secs(2)),
+        None
+    );
+    // Another key has none of it.
+    assert_eq!(
+        s.covering_grants("k2", &k.origin, &req(&["a"]), t0() + secs(2)),
+        None
+    );
+}
+
+#[test]
+fn two_items_on_one_grant_are_named_once_and_on_two_grants_twice() {
+    let s = store();
+    let k = Ask::new("k1", "https://pve.example.com:8006/");
+    let (id, _, _g) = pending_id(k.check(&s, &["a", "b"], &cfg(), t0()));
+    s.approve(&id, "g-1".into(), 5, &dec("alice"), t0() + secs(1))
+        .unwrap();
+    let both = s
+        .covering_grants("k1", &k.origin, &req(&["a", "b"]), t0() + secs(2))
+        .unwrap();
+    assert_eq!(both.len(), 1);
+
+    let (id, _, _g2) = pending_id(k.check(&s, &["c"], &cfg(), t0() + secs(3)));
+    s.approve(&id, "g-2".into(), 5, &dec("bob"), t0() + secs(4))
+        .unwrap();
+    let all = s
+        .covering_grants("k1", &k.origin, &req(&["a", "b", "c"]), t0() + secs(5))
+        .unwrap();
+    let mut approvers: Vec<_> = all.iter().map(|b| b.approver.as_str()).collect();
+    approvers.sort_unstable();
+    assert_eq!(approvers, ["alice", "bob"]);
+}
+
+#[test]
+fn an_approved_operation_names_its_approval_once_and_never_a_grant() {
+    let s = store();
+    let (id, _, _g) = pending_id(check_create(&s, "k1", "fp-a", &cfg(), t0()));
+    let by = Decider {
+        approver: "carol",
+        via: "ui",
+    };
+    s.approve_create(&id, Duration::from_secs(600), &by, t0() + secs(1))
+        .unwrap();
+    let want = ApprovedBy {
+        approval_id: id,
+        grant_id: None,
+        approver: "carol".into(),
+        via: "ui".into(),
+    };
+    assert_eq!(s.consume_create("k1", "fp-a", t0() + secs(2)), Some(want));
+    assert_eq!(s.consume_create("k1", "fp-a", t0() + secs(2)), None);
+}
+
+#[test]
+fn the_event_names_none_one_or_several_decisions() {
+    let by = |n: &str, grant: Option<&str>| ApprovedBy {
+        approval_id: format!("ap-{n}"),
+        grant_id: grant.map(str::to_string),
+        approver: n.to_string(),
+        via: "api".into(),
+    };
+    let details = |by: &[ApprovedBy]| {
+        let event = name_approvals(SecurityEvent::new(Action::Forward), by);
+        serde_json::to_value(&event).unwrap()["ferrowarden"]["details"].clone()
+    };
+    assert!(details(&[]).is_null());
+    let one = details(&[by("alice", Some("g-1"))]);
+    assert_eq!(
+        one,
+        json!({"approval_id": "ap-alice", "grant_id": "g-1", "approver": "alice", "via": "api"})
+    );
+    let one_shot = details(&[by("bob", None)]);
+    assert_eq!(
+        one_shot,
+        json!({"approval_id": "ap-bob", "approver": "bob", "via": "api"})
+    );
+    let two = details(&[by("alice", Some("g-1")), by("bob", Some("g-2"))]);
+    assert_eq!(two["approvals"].as_array().unwrap().len(), 2);
+    assert!(two.get("approval_id").is_none());
 }

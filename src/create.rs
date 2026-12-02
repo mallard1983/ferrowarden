@@ -293,6 +293,8 @@ pub struct Progress {
     /// that was asked for (the KV backend keeps it below its managed
     /// prefix): the one an agent uses, and the one the event names.
     pub name: Option<String>,
+    /// The human decision the create got through, once it has.
+    pub approved_by: Option<approvals::ApprovedBy>,
 }
 
 /// The answer to a create request: names only.
@@ -384,14 +386,16 @@ async fn run_inner(
     ensure_absent(state, &name).await?;
 
     // 5. A human approves this one operation. Nothing has been generated.
-    approvals::gate_create(
-        state,
-        agent,
-        ctx,
-        &req.fingerprint(&agent.id, &collection.id),
-        &req.detail(&collection.name),
-    )
-    .await?;
+    progress.approved_by = Some(
+        approvals::gate_create(
+            state,
+            agent,
+            ctx,
+            &req.fingerprint(&agent.id, &collection.id),
+            &req.detail(&collection.name),
+        )
+        .await?,
+    );
 
     // 6. One create at a time from here: of two requests for one name that
     // were both approved, the second sees the first's item and gets 409.

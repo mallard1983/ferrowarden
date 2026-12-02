@@ -1005,11 +1005,13 @@ async fn approving_a_create_in_the_ui_allows_one_operation_and_gives_no_grant() 
     assert!(h
         .app
         .approvals
-        .consume_create("agent-a-id", "fp-agent_one", chrono::Utc::now()));
-    assert!(!h
+        .consume_create("agent-a-id", "fp-agent_one", chrono::Utc::now())
+        .is_some());
+    assert!(h
         .app
         .approvals
-        .consume_create("agent-a-id", "fp-agent_one", chrono::Utc::now()));
+        .consume_create("agent-a-id", "fp-agent_one", chrono::Utc::now())
+        .is_none());
 
     // The event names the kind and the approver, with no grant.
     let granted = h.events_of("approval_granted");
@@ -1045,10 +1047,11 @@ async fn a_create_can_be_denied_in_the_ui_and_a_duration_field_is_refused() {
         .await;
     assert_eq!(r.location(), "/ui/approvals?m=denied", "{}", r.body);
     assert_eq!(counts(&h), (0, 0));
-    assert!(!h
+    assert!(h
         .app
         .approvals
-        .consume_create("agent-a-id", "fp-agent_two", chrono::Utc::now()));
+        .consume_create("agent-a-id", "fp-agent_two", chrono::Utc::now())
+        .is_none());
     // And a second decision is "no longer pending".
     let r = b
         .post(
@@ -1294,11 +1297,11 @@ async fn approving_a_rotation_in_the_ui_allows_one_operation_and_gives_no_grant(
     assert_eq!(counts(&h), (0, 0), "no open approval and no grant");
     let r = b.get(&h, "/ui/approvals?m=approved_rotate").await;
     assert!(r.body.contains("covers that one rotation only"));
-    assert!(h.app.approvals.consume_create(
-        "agent-a-id",
-        "fp-rotate-agent_one",
-        chrono::Utc::now()
-    ));
+    assert!(h
+        .app
+        .approvals
+        .consume_create("agent-a-id", "fp-rotate-agent_one", chrono::Utc::now())
+        .is_some());
     let granted = h.events_of("approval_granted");
     let d = &granted[0]["ferrowarden"]["details"];
     assert_eq!(d["kind"], "rotate");
@@ -1316,11 +1319,11 @@ async fn a_rotation_can_be_denied_in_the_ui() {
         .post(&h, &format!("/ui/approvals/{id}/deny"), &[("csrf", &csrf)])
         .await;
     assert_eq!(r.location(), "/ui/approvals?m=denied", "{}", r.body);
-    assert!(!h.app.approvals.consume_create(
-        "agent-a-id",
-        "fp-rotate-agent_two",
-        chrono::Utc::now()
-    ));
+    assert!(h
+        .app
+        .approvals
+        .consume_create("agent-a-id", "fp-rotate-agent_two", chrono::Utc::now())
+        .is_none());
 }
 
 #[tokio::test]
@@ -1810,11 +1813,13 @@ async fn approving_a_card_use_in_the_ui_allows_one_request_and_gives_no_grant() 
     assert!(h
         .app
         .approvals
-        .consume_create("agent-a-id", "fp-Visa", chrono::Utc::now()));
-    assert!(!h
+        .consume_create("agent-a-id", "fp-Visa", chrono::Utc::now())
+        .is_some());
+    assert!(h
         .app
         .approvals
-        .consume_create("agent-a-id", "fp-Visa", chrono::Utc::now()));
+        .consume_create("agent-a-id", "fp-Visa", chrono::Utc::now())
+        .is_none());
 
     let granted = h.events_of("approval_granted");
     assert_eq!(granted.len(), 1);
@@ -1849,10 +1854,11 @@ async fn a_card_use_takes_no_duration_and_can_be_denied() {
         .await;
     assert_eq!(r.location(), "/ui/approvals?m=denied", "{}", r.body);
     assert_eq!(counts(&h), (0, 0));
-    assert!(!h
+    assert!(h
         .app
         .approvals
-        .consume_create("agent-a-id", "fp-Visa", chrono::Utc::now()));
+        .consume_create("agent-a-id", "fp-Visa", chrono::Utc::now())
+        .is_none());
     let denied = h.events_of("approval_denied");
     assert_eq!(denied[0]["ferrowarden"]["details"]["kind"], "card_use");
 }
@@ -2142,8 +2148,16 @@ async fn an_every_use_forward_has_no_duration_and_approving_it_makes_no_grant() 
     assert_eq!(r.location(), "/ui/approvals?m=approved_once");
     assert_eq!(counts(&h), (0, 0), "no grant was made");
     let now = chrono::Utc::now();
-    assert!(h.app.approvals.consume_create("agent-a-id", "fp-ui-1", now));
-    assert!(!h.app.approvals.consume_create("agent-a-id", "fp-ui-1", now));
+    assert!(h
+        .app
+        .approvals
+        .consume_create("agent-a-id", "fp-ui-1", now)
+        .is_some());
+    assert!(h
+        .app
+        .approvals
+        .consume_create("agent-a-id", "fp-ui-1", now)
+        .is_none());
     let notice = b.get(&h, "/ui/approvals?m=approved_once").await;
     assert!(notice.body.contains("that one request only"));
     let e = &h.events_of("approval_granted")[0];
@@ -2838,8 +2852,16 @@ async fn an_approval_for_one_request_has_no_duration_on_the_link_page_either() {
     assert_eq!(counts(&h), (0, 0), "one request, no grant");
     // Exactly one matching request is released, and then no more.
     let now = chrono::Utc::now();
-    assert!(h.app.approvals.consume_create("agent-a-id", "fp-ui-1", now));
-    assert!(!h.app.approvals.consume_create("agent-a-id", "fp-ui-1", now));
+    assert!(h
+        .app
+        .approvals
+        .consume_create("agent-a-id", "fp-ui-1", now)
+        .is_some());
+    assert!(h
+        .app
+        .approvals
+        .consume_create("agent-a-id", "fp-ui-1", now)
+        .is_none());
     let granted = h.events_of("approval_granted");
     assert_eq!(granted[0]["ferrowarden"]["details"]["one_shot"], true);
     assert_eq!(granted[0]["ferrowarden"]["details"]["approver"], "alice");

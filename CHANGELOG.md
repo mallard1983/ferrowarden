@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Added
+
+- **An action that a person approved now names who approved it.** The `forward` event of a request that got through the approval gate (`granted_by_grant`, `approved_while_waiting`, `one_shot` or `card_use`), and the `credential_create` and `credential_rotate_start` events of an approved create or rotation, carry `approval_id`, `approver` and `via`, written as `approval_granted` writes them, and `grant_id` when the decision made a grant. Before, answering "who approved this write" meant matching the event to an `approval_granted` event by key, credential and time. A request through a session whose source credential needs approval names the source's decision. When the credentials of one forward were approved by different decisions, `details.approvals` lists each instead of the four fields. The values come from the decision as it was made, so a grant that was revoked afterwards is still named. The `approval` values are unchanged, and the fields are event details only: no metric label and no notification uses them. See [docs/events.md](docs/events.md#who-approved-an-action).
+
 ### Changed
 
 - **The documentation's diagrams are redrawn as SVG figures** in the Ferrowarden brand colours, with the same components, ports, flows and trust boundaries: the README architecture, the components and trust boundaries, the forwarded request (short form and code order), the approval flow, the life of a session, the MCP bridge, TLS at Pangolin and the CI stages. Each image has alt text that states what the figure shows; the Mermaid text stays under each figure that had it. The sources and how to change a figure are in [docs/diagrams/](docs/diagrams/README.md).

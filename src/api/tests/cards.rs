@@ -314,6 +314,10 @@ async fn an_approved_request_reaches_the_target_with_the_values_and_is_used_up()
     assert_eq!(requested[0]["ferrowarden"]["details"]["path"], "/pay");
     let granted = &events_of(&s.state, "approval_granted")[0];
     assert_eq!(granted["ferrowarden"]["details"]["kind"], "card_use");
+    // The request that used the card names the approval of that one request
+    // (no grant); the one that was denied names none.
+    assert_names_decision(&events[1], granted);
+    assert_names_no_decision(&events[0]);
 }
 
 #[tokio::test]
@@ -548,12 +552,22 @@ async fn no_grant_covers_a_card_even_one_for_the_same_name() {
     };
     s.state
         .approvals
-        .approve(&view.id, "g1".into(), 30, "test", chrono::Utc::now())
+        .approve(
+            &view.id,
+            "g1".into(),
+            30,
+            &crate::approvals::Decider {
+                approver: "test",
+                via: "api",
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     assert!(s
         .state
         .approvals
-        .all_granted(&key_id, &origin, &required, chrono::Utc::now()));
+        .covering_grants(&key_id, &origin, &required, chrono::Utc::now())
+        .is_some());
 
     // The card is still asked about, and nothing is sent.
     let (st, resp) = fwd(&s.app, &token, s.pay()).await;
