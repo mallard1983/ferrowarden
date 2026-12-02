@@ -24,10 +24,7 @@ When a TLS-terminating proxy sits in front of Ferrowarden, the proxy handles the
 
 **Architecture:**
 
-```text
-Agent  ──HTTPS──►  Pangolin (Let's Encrypt cert)  ──HTTP──►  Ferrowarden
-                   (public or LAN interface)         (internal Docker network)
-```
+![The agent connects over HTTPS to Pangolin, which holds a Let's Encrypt certificate on a public or LAN interface. Pangolin forwards plain HTTP to Ferrowarden on the internal Docker network. Both run on the same host, so the HTTP hop never leaves it.](diagrams/tls-pangolin.svg)
 
 **When this is safe without internal TLS.** Pangolin and Ferrowarden must run on the same host (the same Docker Compose stack or the same machine). The HTTP hop between them is then on `localhost` or an internal bridge network, and never crosses a physical network segment. If they are on different hosts, that segment must also be encrypted (use a WireGuard tunnel, which Pangolin can provide).
 

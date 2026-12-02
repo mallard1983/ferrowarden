@@ -67,6 +67,7 @@ Read these in order to decide whether to run it.
 |---|---|
 | [CI/CD](cicd.md) | How are changes tested and releases built, and what do I check before a release? |
 | [Release notes](release-notes/) | What changed in each release and what must I do to upgrade? (One file per release.) |
+| [Diagrams](diagrams/) | Which figure is used where, what its shapes and colours mean, and how do I change one? |
 
 ## Beside the docs
 

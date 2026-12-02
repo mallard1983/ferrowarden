@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 960 228" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mcp-bridge-title mcp-bridge-desc" id="mcp-bridge-root">
+<title id="mcp-bridge-title">Where ferrowarden-mcp sits</title>
+<desc id="mcp-bridge-desc">The agent harness talks MCP over stdio to ferrowarden-mcp, which runs beside it with one agent key and calls Ferrowarden over HTTPS; only Ferrowarden contacts the target API.</desc>
+<defs>
+      <style>#mcp-bridge-root { --color-paper: #F6F8F9;
+      --color-ink: #17212B;
+      --color-muted: #3D5967;
+      --color-accent: #A85A2E;
+      --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace; }
+      #mcp-bridge-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #mcp-bridge-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#mcp-bridge-root .diagram-container { overflow-x: visible; }
+}</style>
+  <marker id="mcp-bridge-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#3D5967"/></marker>
+  <marker id="mcp-bridge-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#A85A2E"/></marker>
+  <marker id="mcp-bridge-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2B5C7E"/></marker>
+  <marker id="mcp-bridge-arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#3D5967" stroke-width="1.2"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#F6F8F9"/>
+<!-- zones -->
+<rect x="24" y="48" width="480" height="128" rx="8" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.02" stroke-opacity="0.14"/>
+<rect x="36" y="42" width="208" height="12" rx="2" fill="#F6F8F9"/>
+<text x="140.0" y="51" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.14em">AGENT HOST · AGENT KEY, NO VALUES</text>
+<!-- connectors -->
+<path d="M 200,104 L 296,104" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#mcp-bridge-arrow)"/>
+<path d="M 296,128 L 200,128" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#mcp-bridge-arrow)"/>
+<path d="M 480,104 L 592,104" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#mcp-bridge-arrow)"/>
+<path d="M 592,128 L 480,128" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#mcp-bridge-arrow)"/>
+<path d="M 752,104 L 824,104" fill="none" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#mcp-bridge-arrow-link)"/>
+<path d="M 824,128 L 752,128" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#mcp-bridge-arrow)"/>
+<!-- connector labels -->
+<rect x="214" y="83" width="68" height="14" rx="2" fill="#F6F8F9"/>
+<text x="248" y="93.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">MCP, STDIO</text>
+<rect x="498" y="83" width="76" height="14" rx="2" fill="#F6F8F9"/>
+<text x="536" y="93.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">HTTPS + KEY</text>
+<text x="40" y="208" fill="#526D7B" font-size="10" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="start">Transport is stdio only. The bridge holds one agent key and never a credential value.</text>
+<!-- nodes -->
+<rect x="40" y="80" width="160" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="40" y="80" width="160" height="72" rx="6" fill="#3d5967" stroke="#526D7B" stroke-width="1" fill-opacity="0.1"/>
+<rect x="48" y="88" width="40" height="13" rx="2" fill="none" stroke="#3d5967" stroke-width="0.8" stroke-opacity="0.4"/>
+<text x="68.0" y="97.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">AGENT</text>
+<text x="120.0" y="120.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Agent harness</text>
+<text x="120.0" y="135.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">MCP client</text>
+<rect x="296" y="80" width="184" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="296" y="80" width="184" height="72" rx="6" fill="#17212b" stroke="#17212b" stroke-width="1" stroke-dasharray="4,3" fill-opacity="0.02" stroke-opacity="0.3"/>
+<rect x="304" y="88" width="44" height="13" rx="2" fill="none" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.22"/>
+<text x="326.0" y="97.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BRIDGE</text>
+<text x="388.0" y="120.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">ferrowarden-mcp</text>
+<text x="388.0" y="135.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">two tools; no vault</text>
+<rect x="592" y="80" width="160" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="592" y="80" width="160" height="72" rx="6" fill="#a85a2e" stroke="#A85A2E" stroke-width="1" fill-opacity="0.08"/>
+<rect x="600" y="88" width="40" height="13" rx="2" fill="none" stroke="#a85a2e" stroke-width="0.8" stroke-opacity="0.5"/>
+<text x="620.0" y="97.5" fill="#A85A2E" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PROXY</text>
+<text x="672.0" y="120.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Ferrowarden</text>
+<text x="672.0" y="135.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">same API, same rules</text>
+<rect x="824" y="80" width="112" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="824" y="80" width="112" height="72" rx="6" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.3"/>
+<rect x="832" y="88" width="44" height="13" rx="2" fill="none" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.22"/>
+<text x="854.0" y="97.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">TARGET</text>
+<text x="880.0" y="120.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Target API</text>
+<text x="880.0" y="135.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">gets the value</text>
+</svg>

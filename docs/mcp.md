@@ -4,9 +4,7 @@
 
 It is a client-side bridge. It runs next to the agent, holds one agent key, and talks to a running Ferrowarden over HTTPS. It has no vault access, reads no vault state and does not start the proxy. The credential values stay where they were: in the vault and, during a request, in Ferrowarden's memory.
 
-```
-agent harness  <-- MCP over stdio -->  ferrowarden-mcp  <-- HTTPS + agent key -->  Ferrowarden  -->  target API
-```
+![The agent harness and ferrowarden-mcp run on the agent host, which holds an agent key and no credential values. The harness talks MCP over stdio to ferrowarden-mcp, which calls Ferrowarden over HTTPS with the agent key; only Ferrowarden sends the value to the target API.](diagrams/mcp-bridge.svg)
 
 Transport is stdio only. Streamable HTTP is not implemented.
 

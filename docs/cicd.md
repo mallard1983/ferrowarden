@@ -8,9 +8,7 @@ This page describes how Ferrowarden is built, tested and released in CI. It is f
 
 ## What the pipeline needs to do
 
-```
-push → build → unit tests → integration tests → (optional) build Docker image
-```
+![Push, then build, then unit tests (Rust toolchain only), then integration tests (Docker Compose stack), then optionally a Docker image.](diagrams/ci-pipeline.svg)
 
 The unit tests (run with `cargo test --bins`) need only a Rust toolchain. CI also runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. The unit job also lints `docs/openapi.yaml` with Redocly CLI (`npx --yes @redocly/cli@2.83.0 lint docs/openapi.yaml`, rules in `redocly.yaml`); run the same command locally after editing the spec.
 
