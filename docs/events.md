@@ -153,7 +153,7 @@ They carry the fields of `approval_granted` under the same names:
 | `approver` | The approver, as `approval_granted` records it |
 | `via` | `api`, `ui` or `link`: the door the decision came through |
 
-The values are those of the decision as it was made, kept with the grant or the approved operation and copied into the event when the action used it. Revoking or ending the grant afterwards does not change events already written. A request through a [session](sessions.md) whose source credential needs approval is held to the source's approval, so it names that decision, grant included.
+The values are those of the decision as it was made, kept with the grant or the approved operation and copied into the event when the action used it. Revoking or ending the grant afterwards does not change events already written. A request through a [session](sessions.md) whose source credential needs approval is held to the source's approval, so it names that decision, with its grant when the decision made one (a source that needs approval for every use makes none).
 
 A forward can need several credentials, and each can be covered by a different grant (one approved earlier, another while the request waited). The request then names every decision: the four fields are not set on the event, and `details.approvals` lists one object per decision with the same fields (`grant_id` left out when there is none). A grant that covers several of the credentials is listed once.
 
