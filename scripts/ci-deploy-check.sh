@@ -92,6 +92,27 @@
 #   DEPLOY_CHECK_OPENBAO_IMAGE  the store's image (default: the test stack's KV_SERVER_IMAGE default)
 
 set -Eeuo pipefail
+
+# The run's ID, in the environment from the first exec on. A dead run's
+# processes are told apart from other processes of its group (a wrapper's
+# other jobs) by FERROWARDEN_DEPLOY_CHECK_RUN in /proc/PID/environ, which
+# shows the environment a process was exec'd with: a subshell forked after an
+# `export` would not show it. So the script re-execs itself once, with the ID
+# exported, before it starts any other process. The re-exec is keyed to this
+# shell's PID (exec keeps it): an ID inherited from another environment (a
+# shell that ran the script, a nested run) is never reused, so two runs never
+# share an ID.
+if [ "${FERROWARDEN_DEPLOY_CHECK_EXEC:-}" != "$$" ] || [ -z "${FERROWARDEN_DEPLOY_CHECK_RUN:-}" ]; then
+    FERROWARDEN_DEPLOY_CHECK_RUN="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+    export FERROWARDEN_DEPLOY_CHECK_RUN
+    export FERROWARDEN_DEPLOY_CHECK_EXEC="$$"
+    exec "$BASH" "$0" "$@"
+fi
+case "$FERROWARDEN_DEPLOY_CHECK_RUN" in
+    ???????????????? ) case "$FERROWARDEN_DEPLOY_CHECK_RUN" in *[!0-9a-f]*) echo "bad run ID" >&2; exit 1 ;; esac ;;
+    *) echo "bad run ID" >&2; exit 1 ;;
+esac
+
 # Names the command that failed (as written, never with its expanded values).
 trap 'printf "[deploy-check] error at line %s: %s
 " "$LINENO" "$BASH_COMMAND" >&2' ERR
@@ -226,11 +247,10 @@ ACTIVE_PROJECTS=()
 LOCK_CONTAINER="ferrowarden-deploy-check-lock"
 LOCK_IMAGE="ferrowarden-deploy-check-lock:local"
 LOCK_DRAIN_WAIT=900
-RUN_ID="$(openssl rand -hex 8)"
+# This run's ID: in the environment since the re-exec at the top, so every
+# process the run starts, forked subshells included, carries it.
+RUN_ID="$FERROWARDEN_DEPLOY_CHECK_RUN"
 LOCK_ID=""
-# Every process this run starts inherits this: a dead run's processes are
-# told apart from other processes of its group (a wrapper's other jobs) by it.
-export FERROWARDEN_DEPLOY_CHECK_RUN="$RUN_ID"
 
 is_windows() { case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 0 ;; *) return 1 ;; esac; }
 
