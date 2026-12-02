@@ -196,14 +196,17 @@ ACTIVE_PROJECTS=()
 #    ID on the lock and keeps it.
 #  - The holder of a lock is dead when it is on this machine, its process is
 #    gone (no such process, or the PID now belongs to a process with another
-#    start time: a reused PID), and so are the processes it started (a killed
+#    start time: a reused PID; a zombie, killed but not reaped, has exited),
+#    and so are the processes it started (a killed
 #    shell's `docker compose` child can still be changing a project): no
 #    process is left in its process group that carries its run ID in
 #    FERROWARDEN_DEPLOY_CHECK_RUN (every process a run starts inherits it), or
 #    whose environment cannot be read, other than the checking run's own
 #    (Linux: /proc; Git Bash: its own process table, `ps -a`, which also lists
 #    the Windows programs it started, such as docker.exe, and their
-#    /proc/PID/environ). While the shell is gone but such processes are left,
+#    /proc/PID/environ; exited (zombie) members are not counted), and, on
+#    Windows, no Docker program is left that docker.exe started and that Git
+#    Bash does not list (native_orphans). While the shell is gone but such processes are left,
 #    the next run waits for them (up to LOCK_DRAIN_WAIT seconds per lock,
 #    then stops). The machine includes, on Linux, the PID namespace. A dead
 #    holder's lock is removed by its container ID (never by name, so a lock
@@ -287,9 +290,19 @@ proc_start() {
             2> /dev/null | tr -d '\r' | tail -n 1)" || out=""
         case "$out" in none | unknown) echo "$out" ;; '' | *[!0-9]*) echo unknown ;; *) echo "win:$out" ;; esac
     elif [ -r /proc/self/stat ]; then
+        # Without the boot ID a start time cannot be told from one of another
+        # boot: nothing is recorded or compared then.
         boot="$(cat /proc/sys/kernel/random/boot_id 2> /dev/null || true)"
-        if out="$(sed 's/.*) //' "/proc/$pid/stat" 2> /dev/null | cut -d' ' -f20)" && [ -n "$out" ]; then
-            echo "${boot:-noboot}:$out"
+        if [ -z "$boot" ]; then echo unknown; return; fi
+        local line rest
+        if read -r line < "/proc/$pid/stat" 2> /dev/null && [ -n "$line" ]; then
+            rest="${line##*) }"
+            set -- $rest
+            # $1 is the state: a zombie (Z) or dead (X) process has exited,
+            # though an unreaped one keeps its /proc entry and start time.
+            # Stopped (T, t) is alive.
+            case "$1" in Z | X) echo none; return ;; esac
+            case "${20:-}" in '' | *[!0-9]*) echo unknown ;; *) echo "$boot:${20}" ;; esac
         else
             case "$(linux_exists "$pid")" in no) echo none ;; *) echo unknown ;; esac
         fi
@@ -298,10 +311,12 @@ proc_start() {
     fi
 }
 
-# The process table as "PID PPID PGID" lines, for the process group check.
-# Linux: /proc/PID/stat (the fields after the command name, which may hold
-# spaces, are taken from the last ")"). Git Bash: its own `ps -a` (MSYS PIDs
-# and groups; it lists the Windows programs it started too).
+# The process table as "PID PPID PGID STATE" lines, for the process group
+# check. Linux: /proc/PID/stat (the fields after the command name, which may
+# hold spaces, are taken from the last ")"); STATE Z or X is a process that
+# has exited (an unreaped zombie keeps its entry). Git Bash: its own `ps -a`
+# (MSYS PIDs and groups; it lists the Windows programs it started too, but
+# not the programs those start: see native_orphans); no STATE there.
 proc_table() {
     local f line rest
     if is_windows; then
@@ -313,7 +328,7 @@ proc_table() {
             read -r line < "$f" 2> /dev/null || continue
             rest="${line##*) }"
             set -- $rest
-            printf '%s %s %s\n' "${f//[!0-9]/}" "$2" "$3"
+            printf '%s %s %s %s\n' "${f//[!0-9]/}" "$2" "$3" "$1"
         done
     fi
 }
@@ -343,7 +358,7 @@ my_group() {
 # sudo child, root's: counted, the safe side). Another job of a wrapper that
 # shares the group does not hold it, and is not waited for. "none"; "unknown"
 # if it cannot be checked from here.
-holder_children() { # recorded group, run ID
+holder_children() { # recorded group, run ID, start token
     local want="$1" run="$2" mine pgid table q
     mine="$(my_group)"
     pgid="${want##*:}"
@@ -354,6 +369,7 @@ holder_children() { # recorded group, run ID
     table="$(proc_table)"
     [ -n "$table" ] || { echo unknown; return; }
     for q in $(printf '%s\n' "$table" | awk -v g="$pgid" -v me="$$" '
+        $4 == "Z" || $4 == "X" { ppid[$1] = $2; next }   # exited: not waited for
         { ppid[$1] = $2; grp[$1] = $3 }
         END {
             p = me; n = 0
@@ -372,7 +388,36 @@ holder_children() { # recorded group, run ID
             return
         fi
     done
-    echo none
+    if is_windows; then native_orphans "$3"; else echo none; fi
+}
+
+# Windows only: Docker programs the dead run's docker.exe started, which Git
+# Bash's process table does not list (docker.exe runs its CLI plugins,
+# docker-compose.exe and docker-buildx.exe, as Windows child processes), and
+# which can outlive a docker.exe that was killed. From Win32_Process: a
+# docker*.exe created after the holder's shell started (UTC ticks), other
+# than this check's own processes, that either names a deploy-check project on
+# its command line (every Compose call of the script passes -p with one), or
+# whose parent is gone or is a later process that reused its parent's PID (an
+# orphan). "alive", "none", or "unknown" if Win32_Process cannot be read. An
+# unrelated Docker command that matches makes the run wait (the safe side).
+native_orphans() { # holder start token (win:TICKS)
+    local ticks="${1#win:}" out
+    case "$ticks" in '' | *[!0-9]*) echo unknown; return ;; esac
+    out="$(powershell.exe -NoProfile -NonInteractive -Command "
+        \$all = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+        \$byId = @{}; foreach (\$p in \$all) { \$byId[[uint32]\$p.ProcessId] = \$p }
+        foreach (\$p in \$all) {
+            if (\$p.ProcessId -eq \$PID -or -not \$p.CreationDate) { continue }
+            if ([string]\$p.Name -notmatch '^docker(-[A-Za-z0-9]+)?\.exe\$') { continue }
+            \$c = \$p.CreationDate.ToUniversalTime().Ticks
+            if (\$c -lt $ticks) { continue }
+            if ([string]\$p.CommandLine -match 'ferrowarden-deploy-check') { 'alive'; exit }
+            \$parent = \$byId[[uint32]\$p.ParentProcessId]
+            if (-not \$parent -or -not \$parent.CreationDate -or \$parent.CreationDate.ToUniversalTime().Ticks -gt \$c) { 'alive'; exit }
+        }
+        'none'" 2> /dev/null | tr -d '\r' | tail -n 1)" || out=""
+    case "$out" in alive | none) echo "$out" ;; *) echo unknown ;; esac
 }
 
 # This run's holder identity, set by take_lock.
@@ -389,7 +434,7 @@ holder_state() { # machine pid start group run
     now="$(proc_start "$2")"
     if [ "$now" = unknown ]; then echo unknown; return; fi
     if [ "$now" = "$3" ]; then echo alive; return; fi
-    case "$(holder_children "$4" "$5")" in
+    case "$(holder_children "$4" "$5" "$3")" in
         none) echo dead ;;
         alive) echo draining ;;
         *) echo unknown ;;
@@ -1026,17 +1071,22 @@ start_stage() { # project tag image ports
 }
 
 # down_project ignores errors (it also runs in the exit trap); this says
-# whether a project's containers, volumes and mock API are really gone. Only
-# containers Compose made count (they have a container number): Compose puts
-# the project label on the images it builds too, so a container someone ran
-# from the check's image by hand has it, and is not the project's.
+# whether a project's containers, volumes, networks and mock API are really
+# gone, and names what is left. Only containers Compose made count (they have
+# a container number): Compose puts the project label on the images it builds
+# too, so a container someone ran from the check's image by hand has it, and
+# is not the project's.
 check_project_removed() { # project
-    local left
-    left="$(docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.container-number" \
-        && docker ps -aq --filter "name=^/?$1-mock-api\$" \
-        && docker volume ls -q --filter "label=com.docker.compose.project=$1")" \
+    local containers mock volumes networks left=""
+    containers="$(docker ps -a --format '{{.Names}}' --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.container-number")" \
+        && mock="$(docker ps -a --format '{{.Names}}' --filter "name=^/?$1-mock-api\$")" \
+        && volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$1")" \
+        && networks="$(docker network ls --format '{{.Name}}' --filter "label=com.docker.compose.project=$1")" \
         || fail "could not list what is left of project $1"
-    [ -z "$left" ] || fail "project $1 was not removed: containers or volumes are left (another run on this Docker daemon?)"
+    [ -z "$containers$mock" ] || left="$left containers: $(echo $containers $mock);"
+    [ -z "$volumes" ] || left="$left volumes: $(echo $volumes);"
+    [ -z "$networks" ] || left="$left networks: $(echo $networks);"
+    [ -z "$left" ] || fail "project $1 was not removed (another run on this Docker daemon?);$left"
 }
 
 finish_stage() {
