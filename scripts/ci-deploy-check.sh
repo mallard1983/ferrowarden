@@ -183,30 +183,64 @@ ACTIVE_PROJECTS=()
 # would tear down the first one's. The lock is a container of this name, made
 # and never started (the daemon reserves a container name atomically: a second
 # create with it fails). Its image is an empty one built here (FROM scratch, no
-# pull). It is released on exit, and only by the run that took it.
+# pull). The container carries this run's random ID and its start time:
+#  - a run whose create succeeded but whose answer was lost finds its own ID
+#    on the lock and keeps it;
+#  - the lock is released by container ID, never by name, so a run can never
+#    remove another run's lock, and each stage checks the lock is still this
+#    run's before it removes anything;
+#  - a lock older than LOCK_MAX_AGE (6 hours, a GitHub job's limit, so no
+#    live run is that old) is a killed run's, and is removed (by its ID).
 LOCK_CONTAINER="ferrowarden-deploy-check-lock"
 LOCK_IMAGE="ferrowarden-deploy-check-lock:local"
-LOCK_HELD=0
+LOCK_MAX_AGE=21600
+RUN_ID="$(openssl rand -hex 8)"
+LOCK_ID=""
 
 take_lock() {
-    printf 'FROM scratch
-LABEL ferrowarden.deploy-check=lock
-' | docker build -q -t "$LOCK_IMAGE" - > /dev/null         || fail "could not build the lock image"
-    if docker container create --name "$LOCK_CONTAINER"         --label "ferrowarden.deploy-check.started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$LOCK_IMAGE" lock > /dev/null 2>&1; then
-        LOCK_HELD=1
-        return 0
-    fi
-    local since
-    since="$(docker container inspect -f '{{index .Config.Labels "ferrowarden.deploy-check.started"}}' "$LOCK_CONTAINER" 2> /dev/null || true)"
-    echo "[deploy-check] another deploy check holds this Docker daemon (since ${since:-unknown}); not starting." >&2
-    echo "[deploy-check] If none is running (a run was killed), remove the lock: docker rm $LOCK_CONTAINER" >&2
-    exit 1
+    local attempt id run started age
+    printf 'FROM scratch\nLABEL ferrowarden.deploy-check=lock\n' | docker build -q -t "$LOCK_IMAGE" - > /dev/null \
+        || fail "could not build the lock image"
+    for attempt in 1 2 3; do
+        if id="$(docker container create --name "$LOCK_CONTAINER" \
+            --label "ferrowarden.deploy-check.run=$RUN_ID" \
+            --label "ferrowarden.deploy-check.started=$(date -u +%s)" "$LOCK_IMAGE" lock 2> /dev/null)" && [ -n "$id" ]; then
+            LOCK_ID="$id"
+            return 0
+        fi
+        # Held: by this run (a lost answer), by a live run, or by a killed one.
+        read -r id run started < <(docker container inspect \
+            -f '{{.Id}} {{index .Config.Labels "ferrowarden.deploy-check.run"}} {{index .Config.Labels "ferrowarden.deploy-check.started"}}' \
+            "$LOCK_CONTAINER" 2> /dev/null) || continue   # gone meanwhile: try again
+        if [ "$run" = "$RUN_ID" ]; then
+            LOCK_ID="$id"
+            return 0
+        fi
+        case "$started" in '' | *[!0-9]*) started=0 ;; esac
+        age=$(( $(date -u +%s) - started ))
+        if [ "$age" -gt "$LOCK_MAX_AGE" ]; then
+            say "removing a lock left by a run that started $((age / 3600)) h ago"
+            docker rm "$id" > /dev/null 2>&1 || true
+            continue
+        fi
+        echo "[deploy-check] another deploy check holds this Docker daemon (started $((age / 60)) min ago); not starting." >&2
+        echo "[deploy-check] If none is running (a run was killed), remove the lock: docker rm $LOCK_CONTAINER" >&2
+        exit 1
+    done
+    fail "could not take the lock $LOCK_CONTAINER"
+}
+
+# Before a stage removes a project: the lock must still be this run's.
+check_lock_held() {
+    local id
+    id="$(docker container inspect -f '{{.Id}}' "$LOCK_CONTAINER" 2> /dev/null || true)"
+    [ -n "$LOCK_ID" ] && [ "$id" = "$LOCK_ID" ] || fail "this run no longer holds the lock $LOCK_CONTAINER: stopping before it removes anything"
 }
 
 release_lock() {
-    if [ "$LOCK_HELD" -eq 1 ]; then
-        docker rm "$LOCK_CONTAINER" > /dev/null 2>&1 || echo "[deploy-check] could not remove the lock container $LOCK_CONTAINER" >&2
-        LOCK_HELD=0
+    if [ -n "$LOCK_ID" ]; then
+        docker rm "$LOCK_ID" > /dev/null 2>&1 || echo "[deploy-check] could not remove this run's lock container $LOCK_CONTAINER" >&2
+        LOCK_ID=""
     fi
 }
 
@@ -721,6 +755,7 @@ start_stage() { # project tag image ports
     AGENT_TOKEN=""
     STACK_DIR="$WORK/$TAG"
     COMPOSE_DIR="$STACK_DIR"
+    check_lock_held
     ACTIVE_PROJECTS+=("$PROJECT")
     # A leftover of an interrupted earlier run (the deploy-check names only).
     # A store volume left behind would make the next init fail, so it must be
