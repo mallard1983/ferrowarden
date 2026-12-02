@@ -1,0 +1,278 @@
+# Agent SSH: design for v0.4.0
+
+**Status: agreed by the owner on 2026-12-02** (the decisions are at the end). It replaces the sketch in #20, which was written before 0.2.0. #20 tracks it, and #17, #18 and #19 are updated to match.
+
+## Goal
+
+An agent can run a lab from top to bottom over SSH, as it does over HTTP today, and still never holds a credential:
+- it runs commands on hosts, and local tools such as `terraform`, `ansible` and `curl`;
+- reading is free;
+- every write waits for a person's yes, and the record shows who said yes.
+
+The acceptance scenario is the owner's homelab: Proxmox nodes, GitLab CI, Ansible, Terraform, Vault, Wazuh and Traefik. These are the flows a homelab agent used on 2026-12-02 with keys on disk and tokens in its shell:
+- `terraform plan` and then `terraform apply` with `VAULT_TOKEN` and the GitLab state token;
+- `ansible-playbook --check`, and then the apply;
+- `docker compose` on a host;
+- SSH as `root` to a Proxmox node.
+
+## What changed since #20
+
+- **Keys can come from both backends.** The native Vaultwarden backend and the KV backend (OpenBao, HashiCorp Vault) both serve keys. Bitwarden's SSH key items (type 5) are **not offered today** (`src/vault/model.rs`), so reading them is new work. On KV, the key is a field of a secret.
+- **Approval is far stronger than #20 assumed:**
+  - approver one-time codes;
+  - grants with a cap;
+  - one-shot approvals;
+  - card approvals, which bind to the exact request;
+  - sessions that inherit approval;
+  - nothing that can bypass approval;
+  - and events that name who approved: the approval, the grant and the approver.
+
+  SSH reuses all of it rather than adding its own.
+- **The read/write split is how operators already work** ([read-write-credentials.md](../read-write-credentials.md)). It becomes the approval line for SSH too (below).
+- **The scrubber is stronger than #20 assumed.** Every value is removed raw, JSON-escaped, URL-encoded and in four base64 forms, and so is a value spread across JSON tokens. `echo $X | base64` is caught. A shifted prefix, hex, reversed or cut-up value is not. Over SSH the agent picks the command, so transforming a value is easy. That keeps the allow-list as the boundary and scrubbing as a second layer.
+
+## The model
+
+### Targets
+
+**A target never logs in as root.** Root can read every file and reach every runtime, so the checks below would mean nothing. `ferrowarden-exec` refuses to run as uid 0. Work that needs root, such as `qm` on a Proxmox node, goes through the write target's user and a sudo rule for exactly that command. A sudo rule that allows a shell, an interpreter, a runtime or `ALL` makes the wrapper refuse every run (see the hard gate). The acceptance scenario's "SSH as root to a Proxmox node" becomes `pve1-ro` and `pve1-rw` with narrow sudo rules.
+
+**Each run user belongs to exactly one target, and logs in only through `ferrowarden-exec`.** Ferrowarden refuses a second target with the same host and user. The run user has no password, and its only key is the one the target holds, with the forced command. The operator guide gives the `authorized_keys` and `sshd_config` (`Match User`, `ForceCommand`) lines.
+
+A target is operator-defined: a name, the host, port and user, the vault item that holds the SSH key, and one or more pinned host keys. A host key that doesn't match fails closed, and keys are never trusted on first use. An agent only ever names a target.
+
+**The SSH key is a credential like any other, so the read/write split applies to it.** One host can have two targets:
+
+| Target | Remote user | Key item | In Ferrowarden |
+|---|---|---|---|
+| `pve1-ro` | `agent-ro`: no sudo, or sudo limited to read commands | `pve1_ssh_ro` | Used freely |
+| `pve1-rw` | `agent-rw`: sudo for the write commands | `pve1_ssh_rw`, with `ferrowarden_approval: required` and `ferrowarden_approval_max_minutes` | Held for approval, like `proxmox_write` today |
+
+Git works the same way, with its own keys: two deploy keys for the git server, kept as vault items. The read key can fetch and is used freely. The write key can push, and its item needs approval. A git rule's profile names its key. `ferrowarden-exec` starts a private `ssh-agent` for that run, with its socket in the run's private directory, loads the key into it from the request frame (never to disk), and sets `SSH_AUTH_SOCK` for `git`. It kills the agent when the program exits. The key never appears in argv, a file or the output. A `git push` rule is a write (below), and so is held for approval. This gives the agent its own identity on the git server, separate from the owner's, and branch protection there stays a second gate.
+
+### Rules and profiles
+
+A target allows nothing until a rule allows it. Each rule is written the way Claude Code's permission rules are, and is compiled to a match on argv, element by element. No regex runs over a joined string, so quoting cannot slip past a rule:
+
+```toml
+[[ssh.targets.hammond-tools.rules]]
+allow   = "terraform -chdir=/srv/iac/sgc plan -out=/srv/iac/sgc/plan.tfplan"
+profile = "tf-sgc-read"
+
+[[ssh.targets.hammond-tools.rules]]
+allow   = "terraform -chdir=/srv/iac/sgc apply /srv/iac/sgc/plan.tfplan"
+profile = "tf-sgc-write"
+bind_file = "/srv/iac/sgc/plan.tfplan"        # see "Approving a plan"
+
+[[ssh.targets.pve1-ro.rules]]
+allow = "qm list"
+[[ssh.targets.pve1-ro.rules]]
+allow = "qm config *"                         # * = one argument; ** = any number of trailing arguments
+```
+
+A **profile** is what a matched rule runs with:
+- `env`: the variables to set, filled from vault items. For example, `VAULT_TOKEN = "{{vault:vault_terraform_ro}}"`.
+- `cwd`.
+- `pin_env`: variables that are always set or always unset, such as `TF_LOG`, `TF_LOG_PATH`, `ANSIBLE_DEBUG` or `CURL_HOME`.
+- `redact`: extra patterns or JSON field names to remove from the output (see "Output").
+
+**Every rule is a write unless the operator marks it `kind = "read"`.** A rule without a `kind`, or with `kind = "write"`, is held for approval, whatever credentials it uses. A read rule runs without approval, but only when everything it uses is a read credential and its target is a read target. A read rule that uses a write credential, or runs on a write target, is held too, as for HTTP. So `docker compose up -d` on a read target is held for approval unless someone has deliberately marked it a read. If a rule is marked wrongly, the mistake is the operator's, visible in the rule and in its change event. It is never a default.
+
+The agent sends argv. Ferrowarden finds the first rule that matches and runs it with that rule's profile, so the agent never picks a profile. A request that matches no rule is refused. It is not held for approval: an unknown command is a policy gap, and the operator closes it by adding a rule.
+
+**A read rule can't run code its own user can change.** `terraform plan` runs `data "external"` programs and providers from its source tree, `ansible-playbook --check` runs modules, and a script reads its own source. If the run user could write any of that, a read run, which needs no approval, could run anything. So a read rule declares what it reads (`reads = ["/srv/iac/sgc"]`, by default its `cwd`). Before every read run, `ferrowarden-exec` checks, as the run user, that nothing under those paths is writable by that user. Files that must be written during a read, such as Terraform's `.terraform` directory and the plan file, go to the run's private directory (`TF_DATA_DIR`, `-out`), never into the source tree. If anything under `reads` is writable, the read rule is held for approval as a write, and the response says why. The source tree is changed through a write: a `git pull` rule run by the write target's user, which owns the tree and is held for approval.
+
+**One run at a time per run user.** Runs of one user never overlap. Every run of that user takes the user's lock exclusively and holds it until the program, and the sweep after it, have ended: `flock` on a file under a root-owned `/run/ferrowarden-exec/`, made at install. Ferrowarden also sends one run at a time to a target. So no run can read another run's environment through `/proc/PID/environ`, change another's files, or be mistaken for another's leftover. A second request waits for the lock up to its own timeout, then gets `target_busy`. Read and write targets have different users, so a long write never blocks reads.
+
+**Protected paths** (#19) still apply on top of the rules. They are every path a file write put a secret in, and every path the operator lists. They are protected at two layers:
+1. **As arguments:** a protected path is refused as an argument to any rule, with `--file=/x/.env`, `..` and symlinks resolved.
+2. **By the file system, on the host.** The argument check can't stop a command that reads a protected file without naming it, such as `grep -r . /srv/app` or `tar c /srv/app`. So:
+   - a protected file is owned by a user that no target's run user is, and can't be read by them (`0600`, or `0640` with a group they aren't in);
+   - `write-file` (#18) creates it that way, through `ferrowarden-exec` and a narrow sudo rule that only installs a file with a set owner and mode;
+   - before every run, `ferrowarden-exec` checks, as the run user, that it can't open any protected path, and refuses the run if it can. A file that has been made readable is caught on the next run, not trusted from the time it was written.
+
+   The test: a permitted recursive search over a directory that holds a protected file returns no part of that file, and the run is refused once the file is made readable.
+
+**A `sudo` rule can't read what the run user can't.** A command under `sudo` runs as root, so the file-system layer doesn't protect it. A rule whose argv starts with `sudo` is therefore held to these limits, in code:
+- its arguments are literals, or typed placeholders that can't hold a `/`: `{id}` (digits), `{name}` (`[A-Za-z0-9_.-]+`). `*` and `**` are refused in a `sudo` rule;
+- no literal path in it may be a protected path or a directory that contains one, checked when the rule is saved and again before every run;
+- the run user's `sudo -n -l` must allow nothing beyond the commands its `sudo` rules name. If it allows more, every run is refused.
+
+So `sudo qm config {id}` is allowed. `sudo grep -r . /srv/app` is refused when `/srv/app` holds a protected file, and `sudo cat *` is never allowed.
+
+**Interpreters and wrappers can't be allowed with code in their arguments.** A rule may not allow any of the following, and this is hard-coded:
+- a shell with `-c`;
+- `python -c`, `perl -e` and the like;
+- `env` or `xargs` running another program;
+- `find -exec`;
+- `sudo` without a fixed command;
+- `nsenter`;
+- a runtime's `exec`.
+
+Such a rule would let a single allowed command run any other. The list is not the boundary, though. A program that is allowed can still start others (Ansible runs modules, and Terraform runs providers), so the hard gate below doesn't rely on argv alone.
+
+### The hard gate: never inside Ferrowarden or the vault
+
+Some commands are refused in code, whatever the rules, profiles, approvals or configuration say. No setting turns this off. Not even an approver's yes or an `allow = "**"` rule gets past it. A person who needs to work inside Ferrowarden or the vault does it directly, or with an agent that doesn't go through Ferrowarden.
+
+**What is refused:** any command that gets inside a protected container or its data:
+- `exec`, `attach`, `cp` (either way), `export`, `commit` and `debug`;
+- `run` or `create` with `--volumes-from` one of them, with one of their volumes mounted, or sharing their PID, IPC or network namespace (`--pid container:…`);
+- `nsenter` into their processes.
+
+This applies to every runtime: the `docker`, `docker compose`, `docker container`, `podman`, `podman-compose` and `nerdctl` forms, whatever the order of their global options (`docker -H … --context … exec`).
+
+**Protected containers:**
+- Ferrowarden itself;
+- the vault it reads: Vaultwarden, OpenBao or HashiCorp Vault;
+- the containers of its own deployment.
+
+**Volumes are protected for their own sake, not only through a live container.** A volume is protected when:
+- it has the label `ferrowarden.protected=true`;
+- it belongs to a protected Compose project (the `com.docker.compose.project` label of a project a protected container is or was in, which the wrapper records when it sees one);
+- its name matches the fixed name patterns.
+
+This stays true after the container is removed. `run` or `create` with such a volume mounted is refused, and a runtime that holds a protected volume counts like one that runs a protected container in the access check below.
+
+**The boundary is the run user's access, not the command line.** A program that is allowed can start any child process: a shell, an Ansible module, a Terraform provider. No check on argv sees those. Anyone who can reach a container runtime's socket controls every container on it, Ferrowarden and the vault included. So `ferrowarden-exec` refuses to run anything when **its run user can reach a runtime that runs a protected container**. Before every run it checks:
+- every runtime socket the user can open: the system Docker and Podman sockets, the user's rootless sockets, and a `DOCKER_HOST` or `CONTAINER_HOST`, which it clears from the program's environment anyway. Over each one, it lists the containers by image and label (below);
+- the user's `sudo -n -l`: a rule that allows a runtime, `nsenter`, a shell or `ALL` counts as access to the runtime.
+
+The result: on the host that runs Ferrowarden or the vault, a target's user must have no runtime access. On every other host, Docker work runs as usual. This is checked on every run, so adding the user to the `docker` group later is caught too. If a check can't be completed, the run is refused.
+
+**A runtime reached over the network is outside what the wrapper can check.** That covers a Docker API on TCP, a Podman service socket forwarded elsewhere, or an SSH-tunnelled `docker` context on another host. An allowed `curl` rule could talk to one, and no check on argv or on local sockets would see it. So the gate also needs this from the deployment, and the docs say so plainly:
+- the runtime that runs Ferrowarden or the vault exposes **no API beyond its root-owned local socket**: no `-H tcp://`, and no socket forwarded to another host;
+- no target's run user has a key or certificate for a remote context.
+
+What Ferrowarden itself refuses:
+- a rule whose argv names a known runtime API port (`2375`, `2376`) or a `docker`/`podman` context or `--host`;
+- for HTTP forwards, the vault's endpoint, which is already an internal target that can never be forwarded to.
+
+The operator guide includes a check to run on the host. Where this can't hold, for example a runtime API that must stay open to other hosts, the host that runs Ferrowarden or the vault must not be reachable at all from targets' run users. That is a firewall rule, and the guide shows it.
+
+On top of that, commands are refused **by their argv**, so an agent gets a clear refusal before anything runs. These are recognised at two layers, and each refuses independently:
+1. **In Ferrowarden, on argv, before anything is sent.** The container argument is checked against:
+   - fixed name patterns (`ferrowarden*`, `vaultwarden*`, `openbao*`, `vault`, `vault-*`, `*-vault`, `*_vault`);
+   - the host name in the configured vault endpoint;
+   - Ferrowarden's own container name and host name.
+
+   A volume argument is checked against the same names.
+2. **In `ferrowarden-exec`, on the host, just before the program runs.** The wrapper resolves the named container with the runtime itself and refuses it when any of the following hold:
+   - its image is one of `ferrowarden`, `vaultwarden/server`, `openbao/openbao` or `hashicorp/vault` (any registry, tag or digest);
+   - it has the label `ferrowarden.protected=true`, which the shipped compose files set on both services and on their volumes;
+   - it belongs to the Compose project of a container that matches either of the above.
+
+   The same is checked for the containers that own a volume or namespace being requested. A container whose name doesn't look like either still can't be entered this way.
+
+**Every target runs `ferrowarden-exec`,** because only the wrapper can check the run user's access and resolve what a container name points to. If the runtime can't answer (the daemon is unreachable, or the name is ambiguous), the command is refused too: the gate fails closed.
+
+The lists live in source code, with no configuration key, and a test fails if either layer loses an entry. A refusal is a `forward`-style failure event with reason `protected_container`, which names the command and the container and is notified in the security category. The prompt for an approval never offers to override it.
+
+### Getting secrets to the far side: `ferrowarden-exec`
+
+A secret never goes in argv, because `ps`, process auditing and Wazuh's command monitoring all see argv. Secrets reach the program by one of two routes:
+
+1. **stdin**: the agent's own stdin, with `{{vault:…}}` placeholders substituted inside Ferrowarden, as #17 planned.
+2. **The profile's environment**, through **`ferrowarden-exec`** (which every target runs), a small static Rust binary from this repository that is installed on the target. It runs as the forced command in `authorized_keys` (`restrict,command="/usr/local/bin/ferrowarden-exec"`), and works like this:
+   - Ferrowarden sends one framed message over the channel's stdin: the argv, the cwd, the environment and the agent's stdin.
+   - `SSH_ORIGINAL_COMMAND` is ignored, so sshd's logs and the process list show only `ferrowarden-exec`.
+   - The wrapper clears its environment, sets the profile's variables, applies `pin_env`, and runs the program with `execve`. There is no shell and no history.
+   - It checks a `bind_file` hash before it runs (see "Approving a plan").
+   - It reports the exit code and output in frames.
+
+A target without the wrapper is not accepted: without it, nothing can show that the run user can't reach a protected container or a protected file (see the hard gate). SSH `SetEnv` is not used either: it needs `AcceptEnv` for each name, and it puts the values in the session's environment before the forced command runs.
+
+### Local tools: SSH back into the same machine
+
+The owner's idea: tools that need credentials in their environment run through SSH back into the agent's own machine, as a separate user. That user is a target like any other (`hammond-tools`, user `agent-exec`, with `ferrowarden-exec` as its forced command). What has to hold:
+- **`agent-exec` is a different user from the agent's,** and the agent's user cannot `sudo` or `su` to it. Only that user (and root) can read `/proc/PID/environ` of its processes.
+- **The tools' state stays with `agent-exec`.** That includes Terraform state, plan files and the Ansible vault password. Terraform state holds secrets, so rules must not allow `terraform show -json`, `state pull` or `output -json`. The docs give an allow-list for each tool.
+- **The agent sees output only after it is scrubbed:** stdout and stderr, every value the profile put in, plus the profile's `redact` patterns.
+
+### Output
+
+**Scrubbing comes before the cap.** `ferrowarden-exec` sends all of stdout and stderr, up to a hard ceiling (16 MiB by default). Ferrowarden scrubs the whole of what it received, and only then cuts it to the cap the agent asked for. A cut can therefore never leave part of a secret that the full-value match would have caught. If a run passes the hard ceiling, its output is withheld whole, with `[WITHHELD: …]`, as a compressed HTTP body is, because a cut there could split a secret. Stdout and stderr are both scrubbed with:
+- every value the run substituted, in every form the HTTP scrubber knows;
+- the general credential patterns;
+- the profile's `redact` rules. For example, `json_fields = ["apiKey", "token"]` for `/initialize.json`, or a regex for a known token shape.
+
+**When a run ends, every process it started ends too.** The program runs in a new session and process group. On a timeout, or when the channel closes, `ferrowarden-exec` sends `SIGTERM` to the group, waits a grace period (10 s by default), then sends `SIGKILL`. It then sweeps the run user, still holding the user's lock (below). Runs of one user never overlap, so every other process of that uid is a leftover, because a run user belongs to one target and logs in only through the wrapper. It is killed, including one that daemonised. The response says how the run ended: `exit_code`, `timed_out` and `ended_cleanly`. `ended_cleanly` is false when processes of the run user were still alive after the sweep. While that is so, the target is marked `unsettled`, and every new run on it is refused with that reason until a check finds no leftover processes. A retried `terraform apply` can't overlap the first one.
+
+This also covers gap 3, secrets that a service hands out and Ferrowarden never knew, for output that goes through a profile. The same `redact` rules can then be offered per credential for HTTP forwards.
+
+## Approvals
+
+The existing flow is reused: the agent's request is held, the notifier sends the link, an approver answers with a code or signs in, and the request runs. Three kinds:
+- **A grant**, for a target, a profile and a credential, for a set number of minutes. It is capped as today.
+- **One-shot**: approved for one run.
+- **Approving a plan**, which is new and binds the approval to exact content. A rule with `bind_file` means the approval covers:
+  - that target, profile and argv;
+  - **the SHA-256 of the file named.** The program is never given the path the agent can write to. Instead, `ferrowarden-exec`:
+    - copies the file into a new directory that only it can reach (made with `mkdtemp`, mode `0700`, owned by the run user, below a root-owned directory the user can't list);
+    - hashes the copy;
+    - passes the copy's path in place of the original;
+    - removes the copy when the program exits.
+
+    While the copy is in use, no other process of the run user may run:
+    - each run user belongs to one target and logs in only through the wrapper (see Targets);
+    - runs of one user never overlap (see "One run at a time per run user").
+
+    **After** it holds the user's lock, and before it copies the file, a `bind_file` run checks that **no process of the run user is alive** apart from its own session. A check made before the lock could be outrun by a run that started in between. Holding the lock, it sweeps any leftover itself (as above: no other run can be live now), checks again, and copies the file only if none is left. If a leftover survives the sweep, the run is refused with `unsettled`. So no other run of that user can start or still be running, a daemonised leftover included, while the copy is hashed and read. So the bytes that were approved are the bytes the program reads.
+
+  If the hash of the copy doesn't match the approved hash, the run is refused. The prompt can show what will change, but only if that output is bound to the same bytes:
+  - a rule that makes the file (`terraform plan -out=…`, marked `makes_bind_file`) runs, like every run, holding the user's lock;
+  - when it ends, `ferrowarden-exec` hashes the file it made and returns that hash with the output;
+  - Ferrowarden keeps the scrubbed output under that hash;
+  - the prompt for the `apply` shows only the output kept under the hash in the approval's fingerprint. When there is none, it says so and shows no output.
+
+  So an approver never sees one plan's output while another plan is approved. The fingerprint is built the way card approvals are today: exact, consumed by its run, and never a grant.
+
+**Time conditions**, for exec and forwards alike:
+- **The approver can choose "not before".** For example, "approve, but only after 02:30". Until that time the agent's retries get `approval_pending` with `runs_after`.
+- **A rule, profile or item can name the windows it may run in.** For example, `windows = ["02:00-05:00"]` in a configured zone. Outside a window, the request is refused with a reason and the time it may run.
+
+## Audit
+
+One `ssh_exec` event is written for each request that got past authentication. It holds:
+- the target, the rule and the profile;
+- the argv (placeholders are refused there, so argv holds no secret);
+- the names of the credentials used;
+- the exit code, the duration and the number of bytes;
+- the approval attribution (`approval_id`, `grant_id`, `approver`, `via`);
+- the hash of the bound file.
+
+It never holds stdin, environment values or output. `ssh_write_file` records the path, mode and size, and the SHA-256 of the template (not of the content). Recordings go to #35, which stays its own milestone item.
+
+## Out of scope for v0.4.0
+
+- interactive shells and PTYs, port forwarding, agent forwarding;
+- password authentication to hosts;
+- Windows targets;
+- output streamed while a run is in progress;
+- Ferrowarden running an approved job later by itself (a scheduler). With "not before", the agent retries after the time instead.
+- **Secrets that live on the host,** such as Plex's `Preferences.xml` or `acme.json`. A later design could have `ferrowarden-exec` read a host file into the environment and scrub it from the output before the output leaves the host. For v0.4.0 such a file is a protected path.
+
+## Decisions (agreed 2026-12-02)
+
+1. **Rule syntax:** strings in Claude Code's style, compiled to argv.
+2. **Where targets, rules and profiles live:** in the store behind the admin API and UI, with an event for each change, like keys and approvers. A TOML file read at start serves whoever deploys from code, such as Ansible.
+3. **`ferrowarden-exec`:** required on every target. The decision of 2026-12-02 allowed plain sshd for rules that use only stdin. The review of this design showed that only the wrapper can check, before each run, that the run user can't reach a protected container's runtime or read a protected file, so plain sshd would leave the hard gate unenforced on those targets.
+4. **Time conditions:** "not before" chosen by the approver, plus configured windows. There is no scheduler.
+5. **Plan approval with `bind_file`:** in v0.4.0.
+6. **Host-side secrets:** later. In v0.4.0 such a file is a protected path.
+7. **The hard gate:** no command gets inside Ferrowarden or the vault. It is hard-coded and not configurable.
+
+## Work items
+
+| Issue | What |
+|---|---|
+| #17, updated | `POST /v1/ssh/exec`: targets, host key pinning, SSH key items from both backends, argv quoting, stdin placeholders, output cap, scrubbing |
+| #19, updated | Rules, profiles, protected paths, approval from credentials, `redact` |
+| #97 | The hard gate on protected containers: the argv check in Ferrowarden, the check on the host in `ferrowarden-exec`, the `ferrowarden.protected` label in the shipped compose files, and tests that pin both lists |
+| #98 | `ferrowarden-exec`: the framed protocol, the forced command, environment from a profile, `pin_env`, the `bind_file` check, and its release builds and attestations |
+| #18, updated | `POST /v1/ssh/write-file`, with the paths it put secrets in recorded |
+| #99 | Plan approval (`bind_file`), and the plan output in the prompt |
+| #100 | Time conditions on approvals: "not before" and windows, for forwards too |
+| #101 | `redact` rules, for HTTP credentials as well |
+| — | The test stack: an `openssh-server` container with `ferrowarden-exec`, two users (ro and rw), and a deploy check |
+| — | Docs: an SSH security model section, an operator guide (targets, rules, profiles, host hardening, allow-lists per tool), and the agent skill |
