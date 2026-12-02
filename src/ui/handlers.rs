@@ -1618,7 +1618,7 @@ async fn kv_login_post(
     // Refused here, as a wrong password: nothing is sent to the store, and
     // the event does not say what was typed (it may be a password).
     if !kv_login::valid_username(&username) {
-        return kv_invalid_credentials(ui, ctx, headers, next.as_deref()).await;
+        return kv_invalid_credentials(ui, ctx, headers, next.as_deref(), None).await;
     }
 
     // One verification at a time, as for the master password: a burst of
@@ -1654,9 +1654,10 @@ async fn kv_login_post(
     }
     let result = kv.login(&username, &password).await;
     drop(password);
-    // The permit is held until this function has recorded the outcome, so that
-    // the next request's second check sees a failure that this one counted.
-    let _verifying = verifying;
+    // The permit is held until the outcome is recorded, so that the next
+    // request's second check sees a failure that this one counted. A wrong
+    // password hands it to `kv_invalid_credentials`, which lets it go before
+    // the failure page is drawn (drawing it may ask the store what it is).
 
     match result {
         Ok(Login::Token(token)) => {
@@ -1738,21 +1739,25 @@ async fn kv_login_post(
             )
         }
         Err(KvError::InvalidCredentials) => {
-            kv_invalid_credentials(ui, ctx, headers, next.as_deref()).await
+            kv_invalid_credentials(ui, ctx, headers, next.as_deref(), Some(verifying)).await
         }
         Err(error) => kv_upstream_failure(ui, ctx, error),
     }
 }
 
 /// A password (or username) that was not accepted: counted, recorded without
-/// the username, and answered with the one message.
+/// the username, and answered with the one message. The sign-in permit, if
+/// the caller holds it, is released once the failure is counted and before
+/// the page is drawn, which may wait on the store.
 async fn kv_invalid_credentials(
     ui: &UiState,
     ctx: &RequestContext,
     headers: &HeaderMap,
     next: Option<&str>,
+    verifying: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Reply {
     lock(&ui.lockouts).record_failure(ctx.client_ip, ui.now());
+    drop(verifying);
     ui.login_event_as(
         ctx,
         Method::KvUserpass,

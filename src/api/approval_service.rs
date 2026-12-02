@@ -412,8 +412,24 @@ pub async fn verify_approver_code(
 /// At start: say, in a warning and one `approver_locked` event for each, which
 /// approvers are locked already, so that a lock is visible even if the event
 /// that made it was lost (a restart, a sink that was down). Returns how many.
+/// If the approver store cannot be read or written (listing it can save a
+/// pruned history), that is logged as an error, not reported as no locks.
 pub fn report_locked_at_startup(state: &AppState) -> usize {
-    let names = state.approvers.locked_names().unwrap_or_default();
+    report_locked(state, state.approvers.locked_names())
+}
+
+/// [`report_locked_at_startup`] for a listing already made.
+pub(crate) fn report_locked(state: &AppState, listed: std::io::Result<Vec<String>>) -> usize {
+    let names = match listed {
+        Ok(names) => names,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "could not list the approvers at start, so locked approvers are not reported; a locked approver still refuses every code"
+            );
+            return 0;
+        }
+    };
     for name in &names {
         tracing::warn!(
             approver = crate::approvers::name_for_event(name),
