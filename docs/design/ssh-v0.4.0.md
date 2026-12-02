@@ -35,6 +35,10 @@ The acceptance scenario is the owner's homelab: Proxmox nodes, GitLab CI, Ansibl
 
 ### Targets
 
+**A target never logs in as root.** Root can read every file and reach every runtime, so the checks below would mean nothing. `ferrowarden-exec` refuses to run as uid 0. Work that needs root, such as `qm` on a Proxmox node, goes through the write target's user and a sudo rule for exactly that command. A sudo rule that allows a shell, an interpreter, a runtime or `ALL` makes the wrapper refuse every run (see the hard gate). The acceptance scenario's "SSH as root to a Proxmox node" becomes `pve1-ro` and `pve1-rw` with narrow sudo rules.
+
+**Each run user belongs to exactly one target, and logs in only through `ferrowarden-exec`.** Ferrowarden refuses a second target with the same host and user. The run user has no password, and its only key is the one the target holds, with the forced command. The operator guide gives the `authorized_keys` and `sshd_config` (`Match User`, `ForceCommand`) lines.
+
 A target is operator-defined: a name, the host, port and user, the vault item that holds the SSH key, and one or more pinned host keys. A host key that doesn't match fails closed, and keys are never trusted on first use. An agent only ever names a target.
 
 **The SSH key is a credential like any other, so the read/write split applies to it.** One host can have two targets:
@@ -72,7 +76,7 @@ A **profile** is what a matched rule runs with:
 - `pin_env`: variables that are always set or always unset, such as `TF_LOG`, `TF_LOG_PATH`, `ANSIBLE_DEBUG` or `CURL_HOME`.
 - `redact`: extra patterns or JSON field names to remove from the output (see "Output").
 
-**Approval comes from the credentials, as for HTTP.** A profile that uses a write credential, or runs on a write target, is held for approval. One that uses only read credentials runs. A rule can also say `approval = "required"` itself, for a write that needs no credential.
+**Every rule is a write unless the operator marks it `kind = "read"`.** A rule without a `kind`, or with `kind = "write"`, is held for approval, whatever credentials it uses. A read rule runs without approval, but only when everything it uses is a read credential and its target is a read target. A read rule that uses a write credential, or runs on a write target, is held too, as for HTTP. So `docker compose up -d` on a read target is held for approval unless someone has deliberately marked it a read. If a rule is marked wrongly, the mistake is the operator's, visible in the rule and in its change event. It is never a default.
 
 The agent sends argv. Ferrowarden finds the first rule that matches and runs it with that rule's profile, so the agent never picks a profile. A request that matches no rule is refused. It is not held for approval: an unknown command is a policy gap, and the operator closes it by adding a rule.
 
@@ -179,7 +183,12 @@ The existing flow is reused: the agent's request is held, the notifier sends the
     - passes the copy's path in place of the original;
     - removes the copy when the program exits.
 
-    Ferrowarden also runs at most one run at a time on a target while a run with a `bind_file` is in progress, so no other allowed command can change the copy while it is in use. So the bytes that were approved are the bytes the program reads.
+    While the copy is in use, no other process of the run user may run:
+    - each run user belongs to one target and logs in only through the wrapper (see Targets);
+    - Ferrowarden runs one run at a time on a target while a `bind_file` run is in progress;
+    - `ferrowarden-exec` takes a host-wide lock for its uid, which every run of that user takes shared and a `bind_file` run takes exclusively, and holds it until the program exits. The lock is `flock` on a file under a root-owned `/run/ferrowarden-exec/`, made at install.
+
+    No other run of that user can start, or still be running, while the copy is hashed and read. So the bytes that were approved are the bytes the program reads.
 
   If the hash of the copy doesn't match the approved hash, the run is refused. The prompt can include the scrubbed output of the run that made the file (the `terraform plan`), so the approver sees what will change. The fingerprint is built the way card approvals are today: exact, consumed by its run, and never a grant.
 
