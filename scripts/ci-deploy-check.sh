@@ -67,15 +67,21 @@
 # `down -v` on success and on failure; no other project is ever named. A stage
 # fails if its project is not gone before it starts or after it ends. The
 # names are fixed, so one deploy check runs at a time per Docker daemon: a run
-# takes a lock (the container ferrowarden-deploy-check-lock, never started) and a
-# second run refuses to start while it is held, rather than remove the first
-# one's projects. Secrets are generated here, kept in shell variables and
+# takes a lock (the container ferrowarden-deploy-check-lock, never started,
+# labelled with the run's machine, PID, the PID's start time and its process
+# group). A second run refuses to start while the holder is alive, rather
+# than remove the first one's projects; a lock whose holder is gone with the
+# processes it started (a killed run, on this machine) is cleared, with the
+# dead run's projects, by the next run, which waits for such processes first.
+# See take_lock.
+# Secrets are generated here, kept in shell variables and
 # files in the temporary directory, and never printed. On failure the logs of
 # the containers are printed, unless one holds a generated secret value.
 #
 # Needs: docker with Compose v2, git, openssl, curl, tar and python3 (or
 # python). On Linux, sudo for the chown 999:999 step the docs prescribe. Works
-# in Git Bash with Docker Desktop (no chown there, as the docs say).
+# in Git Bash with Docker Desktop (no chown there, as the docs say; the lock's
+# process check uses Windows' own powershell.exe and reg).
 #
 # Environment:
 #   DEPLOY_CHECK_UPGRADE_FROM   the tag the upgrade starts from (default below)
@@ -183,48 +189,285 @@ ACTIVE_PROJECTS=()
 # would tear down the first one's. The lock is a container of this name, made
 # and never started (the daemon reserves a container name atomically: a second
 # create with it fails). Its image is an empty one built here (FROM scratch, no
-# pull). The container carries this run's random ID and its start time:
-#  - a run whose create succeeded but whose answer was lost finds its own ID
-#    on the lock and keeps it;
-#  - the lock is released by container ID, never by name, so a run can never
-#    remove another run's lock;
-#  - everything that removes a project's containers or volumes (down_project,
-#    start_mock) first checks the lock is still this run's, and does nothing
-#    if it is not (the exit trap then leaves the projects as they are);
-#  - a lock is never taken over: its age does not prove its run has stopped
-#    (a suspended run can be old), so a run that finds one stops and says how
-#    to remove it once no run is left.
+# pull). The container's labels say which run holds it: the run's random ID,
+# the machine, the PID of the script's top-level shell, that process's start
+# time, and its process group (with the user and the process runtime).
+#  - A run whose create succeeded but whose answer was lost finds its own run
+#    ID on the lock and keeps it.
+#  - The holder of a lock is dead when it is on this machine, its process is
+#    gone (no such process, or the PID now belongs to a process with another
+#    start time: a reused PID), and so are the processes it started (a killed
+#    shell's `docker compose` child can still be changing a project): no
+#    process is left in its process group that carries its run ID in
+#    FERROWARDEN_DEPLOY_CHECK_RUN (every process a run starts inherits it), or
+#    whose environment cannot be read, other than the checking run's own
+#    (Linux: /proc; Git Bash: its own process table, `ps -a`, which also lists
+#    the Windows programs it started, such as docker.exe, and their
+#    /proc/PID/environ). While the shell is gone but such processes are left,
+#    the next run waits for them (up to LOCK_DRAIN_WAIT seconds per lock,
+#    then stops). The machine includes, on Linux, the PID namespace. A dead
+#    holder's lock is removed by its container ID (never by name, so a lock
+#    another run took meanwhile is never removed) and the run takes the lock
+#    with a create of its own (atomic, as above).
+#  - A lock whose holder is alive, cannot be checked (on another machine, or a
+#    process whose state cannot be read), or carries no holder (an older
+#    script): the run stops and says so. A lock's age is never taken as proof
+#    that its run stopped: a suspended run can be old.
+#  - Every run, once it holds the lock, removes any of the four deploy-check
+#    projects that exists: no live run can be using them, so they are a dead
+#    run's leftovers (whichever run gets the lock, even one that never saw the
+#    dead lock).
+#  - The lock is released by container ID. Everything that removes a
+#    project's containers or volumes, and every Compose call, first checks the
+#    lock is still this run's, and does nothing if it is not.
 LOCK_CONTAINER="ferrowarden-deploy-check-lock"
 LOCK_IMAGE="ferrowarden-deploy-check-lock:local"
+LOCK_DRAIN_WAIT=900
 RUN_ID="$(openssl rand -hex 8)"
 LOCK_ID=""
+# Every process this run starts inherits this: a dead run's processes are
+# told apart from other processes of its group (a wrapper's other jobs) by it.
+export FERROWARDEN_DEPLOY_CHECK_RUN="$RUN_ID"
+
+is_windows() { case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 0 ;; *) return 1 ;; esac; }
+
+# The machine the script runs on, as far as its process IDs go. Windows (Git
+# Bash): the MachineGuid of the registry. Linux: /etc/machine-id (or D-Bus's
+# copy), else the host name, and the PID namespace (a container and its host
+# see different PIDs: a run in one cannot check a run in the other). A PID
+# namespace that cannot be read makes the identity this run's own, so no
+# other run's holder is ever judged from here.
+machine_id() {
+    local id="" ns=""
+    if is_windows; then
+        id="$(reg query 'HKLM\SOFTWARE\Microsoft\Cryptography' /v MachineGuid 2> /dev/null \
+            | tr -d '\r' | awk '$1 == "MachineGuid" { print $3 }')"
+        printf 'windows:%s' "${id:-$(hostname)}"
+    else
+        id="$(cat /etc/machine-id 2> /dev/null || cat /var/lib/dbus/machine-id 2> /dev/null || true)"
+        ns="$(readlink "/proc/$$/ns/pid" 2> /dev/null || true)"
+        printf '%s:%s:%s' "$(uname -s | tr 'A-Z' 'a-z')" "${id:-$(hostname)}" "${ns:-unreadable-$RUN_ID}"
+    fi
+}
+
+# The operating system's PID of a shell PID. In Git Bash, $$ and $! are MSYS
+# PIDs, which only that MSYS runtime knows (and `kill -0` only takes those):
+# the Windows PID is in /proc/PID/winpid.
+native_pid() {
+    if [ -r "/proc/$1/winpid" ]; then tr -d '\r\n' < "/proc/$1/winpid"; else printf '%s' "$1"; fi
+}
+
+# Whether a Linux process (or, with a leading "-", process group) exists, by
+# kill -0: "yes", "no" (ESRCH only) or "unknown" (any other error, such as
+# EPERM for another user's process). Not /proc alone: with hidepid, another
+# user's live process has no /proc entry.
+linux_exists() {
+    local out
+    if out="$(export LC_ALL=C; kill -0 -- "$1" 2>&1)"; then
+        echo yes
+    else
+        case "$out" in *"No such process"*) echo no ;; *) echo unknown ;; esac
+    fi
+}
+
+# The start time of the process with that native PID: a token that differs for
+# a different process with the same PID. Prints "none" if there is no such
+# process, "unknown" if it cannot be told (the holder then counts as alive).
+# Linux: the boot ID and the starttime field of /proc/PID/stat (clock ticks
+# since boot; the fields after the command name, which may hold spaces, are
+# taken from the last ")"). Windows: the process's creation time from
+# Get-Process (UTC ticks); a process that exists but whose start time cannot
+# be read (another user's, elevated) is "unknown".
+proc_start() {
+    local pid="$1" out boot
+    case "$pid" in '' | *[!0-9]*) echo unknown; return ;; esac
+    if is_windows; then
+        out="$(powershell.exe -NoProfile -NonInteractive -Command \
+            "\$p = Get-Process -Id $pid -ErrorAction SilentlyContinue; if (-not \$p) { 'none' } else { try { \$p.StartTime.ToUniversalTime().Ticks } catch { 'unknown' } }" \
+            2> /dev/null | tr -d '\r' | tail -n 1)" || out=""
+        case "$out" in none | unknown) echo "$out" ;; '' | *[!0-9]*) echo unknown ;; *) echo "win:$out" ;; esac
+    elif [ -r /proc/self/stat ]; then
+        boot="$(cat /proc/sys/kernel/random/boot_id 2> /dev/null || true)"
+        if out="$(sed 's/.*) //' "/proc/$pid/stat" 2> /dev/null | cut -d' ' -f20)" && [ -n "$out" ]; then
+            echo "${boot:-noboot}:$out"
+        else
+            case "$(linux_exists "$pid")" in no) echo none ;; *) echo unknown ;; esac
+        fi
+    else
+        echo unknown
+    fi
+}
+
+# The process table as "PID PPID PGID" lines, for the process group check.
+# Linux: /proc/PID/stat (the fields after the command name, which may hold
+# spaces, are taken from the last ")"). Git Bash: its own `ps -a` (MSYS PIDs
+# and groups; it lists the Windows programs it started too).
+proc_table() {
+    local f line rest
+    if is_windows; then
+        # A row may start with a status letter (S stopped, I waiting for input,
+        # O owning the console) before the PID.
+        ps -a 2> /dev/null | awk 'NR > 1 { f = ($1 ~ /^[SIO]$/) ? 2 : 1; if ($f ~ /^[0-9]+$/) print $f, $(f + 1), $(f + 2) }'
+    else
+        for f in /proc/[0-9]*/stat; do
+            read -r line < "$f" 2> /dev/null || continue
+            rest="${line##*) }"
+            set -- $rest
+            printf '%s %s %s\n' "${f//[!0-9]/}" "$2" "$3"
+        done
+    fi
+}
+
+# This run's process group, as the lock records it: "<runtime>:<uid>:<pgid>".
+# The runtime is "linux", or "msys:<the Git Bash root>" (another MSYS runtime
+# has another process table); a different user's processes may be hidden
+# (Linux hidepid), so a holder of another user cannot be checked.
+my_group() {
+    local pgid
+    pgid="$(proc_table | awk -v p="$$" '$1 == p { print $3 }')"
+    [ -n "$pgid" ] || return 0
+    if is_windows; then
+        printf 'msys:%s:%s:%s' "$(cygpath -m / 2> /dev/null)" "$(id -u)" "$pgid"
+    else
+        printf 'linux:%s:%s' "$(id -u)" "$pgid"
+    fi
+}
+
+# Whether the processes of a holder whose shell is gone are gone too: "alive"
+# if a process of its group is left that is the dead run's: one that is not
+# this run's own (not one of the processes that started this run, since a
+# rerun from the same shell shares the group, and not one this run started,
+# whose parent chain reaches it; a dead run's orphans were given another
+# parent, init or a subreaper, so theirs does not), and whose environment
+# holds the dead run's FERROWARDEN_DEPLOY_CHECK_RUN, or cannot be read (a
+# sudo child, root's: counted, the safe side). Another job of a wrapper that
+# shares the group does not hold it, and is not waited for. "none"; "unknown"
+# if it cannot be checked from here.
+holder_children() { # recorded group, run ID
+    local want="$1" run="$2" mine pgid table q
+    mine="$(my_group)"
+    pgid="${want##*:}"
+    case "$pgid" in '' | *[!0-9]*) echo unknown; return ;; esac
+    case "$run" in '' | *[!0-9a-f]*) echo unknown; return ;; esac
+    # The same runtime and user as this run, or it cannot be checked here.
+    [ -n "$mine" ] && [ "${want%:*}" = "${mine%:*}" ] || { echo unknown; return; }
+    table="$(proc_table)"
+    [ -n "$table" ] || { echo unknown; return; }
+    for q in $(printf '%s\n' "$table" | awk -v g="$pgid" -v me="$$" '
+        { ppid[$1] = $2; grp[$1] = $3 }
+        END {
+            p = me; n = 0
+            while (p != "" && p != 0 && !(p in anc) && n < 1000) { anc[p] = 1; p = ppid[p]; n++ }
+            for (q in grp) {
+                if (grp[q] != g || (q in anc)) continue
+                r = q; n = 0; own = 0
+                while (r != "" && r != 0 && n < 1000) { if (r == me) { own = 1; break }; r = ppid[r]; n++ }
+                if (!own) print q
+            }
+        }'); do
+        if [ ! -e "/proc/$q" ]; then continue; fi   # ended meanwhile
+        if ! tr '\0' '\n' < "/proc/$q/environ" > /dev/null 2>&1; then echo alive; return; fi
+        if tr '\0' '\n' < "/proc/$q/environ" 2> /dev/null | grep -qx "FERROWARDEN_DEPLOY_CHECK_RUN=$run"; then
+            echo alive
+            return
+        fi
+    done
+    echo none
+}
+
+# This run's holder identity, set by take_lock.
+MY_MACHINE="" MY_PID="" MY_START="" MY_GROUP=""
+
+# The state of a lock's holder: "alive", "draining" (its shell is gone, the
+# processes it started are not), "dead", or "unknown" (it cannot be checked
+# from here).
+holder_state() { # machine pid start group run
+    local now
+    [ -n "$1" ] && [ "$1" = "$MY_MACHINE" ] || { echo unknown; return; }
+    case "$2" in '' | *[!0-9]*) echo unknown; return ;; esac
+    case "$3" in '' | unknown | none) echo unknown; return ;; esac
+    now="$(proc_start "$2")"
+    if [ "$now" = unknown ]; then echo unknown; return; fi
+    if [ "$now" = "$3" ]; then echo alive; return; fi
+    case "$(holder_children "$4" "$5")" in
+        none) echo dead ;;
+        alive) echo draining ;;
+        *) echo unknown ;;
+    esac
+}
 
 take_lock() {
-    local attempt id run started age=""
+    local attempts=0 id run machine pid start group started age="" took_over=0 project state drain_end=0 drain_id=""
+    MY_MACHINE="$(machine_id)"
+    MY_PID="$(native_pid "$$")"
+    MY_START="$(proc_start "$MY_PID")"
+    MY_GROUP="$(my_group)"
     printf 'FROM scratch\nLABEL ferrowarden.deploy-check=lock\n' | docker build -q -t "$LOCK_IMAGE" - > /dev/null \
         || fail "could not build the lock image"
-    for attempt in 1 2 3; do
+    while :; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -le 10 ] || fail "could not take the lock $LOCK_CONTAINER"
         if id="$(docker container create --name "$LOCK_CONTAINER" \
             --label "ferrowarden.deploy-check.run=$RUN_ID" \
+            --label "ferrowarden.deploy-check.machine=$MY_MACHINE" \
+            --label "ferrowarden.deploy-check.pid=$MY_PID" \
+            --label "ferrowarden.deploy-check.pid-start=$MY_START" \
+            --label "ferrowarden.deploy-check.group=$MY_GROUP" \
             --label "ferrowarden.deploy-check.started=$(date -u +%s)" "$LOCK_IMAGE" lock 2> /dev/null)" && [ -n "$id" ]; then
             LOCK_ID="$id"
-            return 0
+            break
         fi
-        # Held: by this run (a lost answer), by another live run, or by a
-        # killed one, which cannot be told from a live one here.
-        read -r id run started < <(docker container inspect \
-            -f '{{.Id}} {{index .Config.Labels "ferrowarden.deploy-check.run"}} {{index .Config.Labels "ferrowarden.deploy-check.started"}}' \
-            "$LOCK_CONTAINER" 2> /dev/null) || continue   # gone meanwhile: try again
+        # Held: by this run (a lost answer), by another run, alive or dead.
+        # Fields separated by "|"; a missing label is an empty field.
+        IFS='|' read -r id run machine pid start group started < <(docker container inspect -f \
+            '{{.Id}}|{{with index .Config.Labels "ferrowarden.deploy-check.run"}}{{.}}{{end}}|{{with index .Config.Labels "ferrowarden.deploy-check.machine"}}{{.}}{{end}}|{{with index .Config.Labels "ferrowarden.deploy-check.pid"}}{{.}}{{end}}|{{with index .Config.Labels "ferrowarden.deploy-check.pid-start"}}{{.}}{{end}}|{{with index .Config.Labels "ferrowarden.deploy-check.group"}}{{.}}{{end}}|{{with index .Config.Labels "ferrowarden.deploy-check.started"}}{{.}}{{end}}' \
+            "$LOCK_CONTAINER" 2> /dev/null | tr -d '\r') || continue   # gone meanwhile: try again
         if [ "$run" = "$RUN_ID" ]; then
             LOCK_ID="$id"
-            return 0
+            break
+        fi
+        state="$(holder_state "$machine" "$pid" "$start" "$group" "$run")"
+        if [ "$state" = dead ]; then
+            say "the lock's run (PID $pid on this machine) is gone, with its processes: removing its lock"
+            docker rm "$id" > /dev/null 2>&1 || true   # by ID: if another run got there first, nothing is removed
+            took_over=1
+            continue
+        fi
+        if [ "$state" = draining ]; then
+            # The wait is per lock: another lock (another dead run) starts its own.
+            if [ "$id" != "$drain_id" ]; then
+                drain_id="$id"
+                drain_end=$((SECONDS + LOCK_DRAIN_WAIT))
+                say "the lock's run (PID $pid on this machine) is gone, but processes it started are still running: waiting for them"
+            fi
+            [ "$SECONDS" -lt "$drain_end" ] \
+                || fail "processes of a killed deploy check (PID $pid) were still running after $LOCK_DRAIN_WAIT s; not starting"
+            attempts=0
+            sleep 5
+            continue
         fi
         case "$started" in '' | *[!0-9]*) ;; *) age="$(( ($(date -u +%s) - started) / 60 )) min ago" ;; esac
-        echo "[deploy-check] another deploy check holds this Docker daemon (started ${age:-at an unknown time}); not starting." >&2
-        echo "[deploy-check] If no deploy check is running on this daemon (a run was killed), remove the lock: docker rm $LOCK_CONTAINER" >&2
+        if [ -z "$machine" ]; then
+            echo "[deploy-check] another deploy check holds this Docker daemon (its lock does not say which process holds it; started ${age:-at an unknown time}); not starting." >&2
+        elif [ "$machine" != "$MY_MACHINE" ]; then
+            echo "[deploy-check] another deploy check holds this Docker daemon (on another machine, $machine, started ${age:-at an unknown time}); its process cannot be checked from here; not starting." >&2
+        elif [ "$state" = alive ]; then
+            echo "[deploy-check] another deploy check (PID $pid on this machine, started ${age:-at an unknown time}) holds this Docker daemon and is running; not starting." >&2
+        else
+            echo "[deploy-check] another deploy check (PID $pid on this machine, started ${age:-at an unknown time}) holds this Docker daemon, and whether it is running cannot be told from here (another user's process?); not starting." >&2
+        fi
         exit 1
     done
-    fail "could not take the lock $LOCK_CONTAINER"
+    # Whoever holds the lock owns the four project names, so any of them that
+    # exists now is a leftover of a run that is gone: removed here, by every
+    # run, whether or not this run was the one that cleared a dead lock (a
+    # third run can take the lock between another's removal of a dead lock
+    # and its create).
+    for project in "$FRESH_PROJECT" "$UPGRADE_PROJECT" "$KV_PROJECT" "$KV_UPGRADE_PROJECT"; do
+        down_project "$project" || fail "could not remove the leftover project $project"
+        check_project_removed "$project"
+    done
+    if [ "$took_over" -eq 1 ]; then ok "the dead run's lock and projects are removed"; fi
 }
 
 # Whether the lock is still this run's (its container, by ID, under the name).
