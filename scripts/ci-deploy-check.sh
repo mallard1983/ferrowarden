@@ -66,8 +66,10 @@
 # (ferrowarden-test) or a real deployment. The projects are removed with
 # `down -v` on success and on failure; no other project is ever named. A stage
 # fails if its project is not gone before it starts or after it ends. The
-# names are fixed, so run one deploy check at a time per Docker daemon: a
-# second run would remove the first one's projects. Secrets are generated here, kept in shell variables and
+# names are fixed, so one deploy check runs at a time per Docker daemon: a run
+# takes a lock (the container ferrowarden-deploy-check-lock, never started) and a
+# second run refuses to start while it is held, rather than remove the first
+# one's projects. Secrets are generated here, kept in shell variables and
 # files in the temporary directory, and never printed. On failure the logs of
 # the containers are printed, unless one holds a generated secret value.
 #
@@ -176,6 +178,38 @@ chmod 600 "$SECRET_VALUES"
 
 ACTIVE_PROJECTS=()
 
+# One deploy check at a time per Docker daemon: the project names are fixed,
+# and a stage removes a project of its name before it starts, so a second run
+# would tear down the first one's. The lock is a container of this name, made
+# and never started (the daemon reserves a container name atomically: a second
+# create with it fails). Its image is an empty one built here (FROM scratch, no
+# pull). It is released on exit, and only by the run that took it.
+LOCK_CONTAINER="ferrowarden-deploy-check-lock"
+LOCK_IMAGE="ferrowarden-deploy-check-lock:local"
+LOCK_HELD=0
+
+take_lock() {
+    printf 'FROM scratch
+LABEL ferrowarden.deploy-check=lock
+' | docker build -q -t "$LOCK_IMAGE" - > /dev/null         || fail "could not build the lock image"
+    if docker container create --name "$LOCK_CONTAINER"         --label "ferrowarden.deploy-check.started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$LOCK_IMAGE" lock > /dev/null 2>&1; then
+        LOCK_HELD=1
+        return 0
+    fi
+    local since
+    since="$(docker container inspect -f '{{index .Config.Labels "ferrowarden.deploy-check.started"}}' "$LOCK_CONTAINER" 2> /dev/null || true)"
+    echo "[deploy-check] another deploy check holds this Docker daemon (since ${since:-unknown}); not starting." >&2
+    echo "[deploy-check] If none is running (a run was killed), remove the lock: docker rm $LOCK_CONTAINER" >&2
+    exit 1
+}
+
+release_lock() {
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        docker rm "$LOCK_CONTAINER" > /dev/null 2>&1 || echo "[deploy-check] could not remove the lock container $LOCK_CONTAINER" >&2
+        LOCK_HELD=0
+    fi
+}
+
 register_secret() {
     [ -n "$1" ] || fail "an empty secret was generated"
     printf '%s\n' "$1" >> "$SECRET_VALUES"
@@ -223,6 +257,7 @@ on_exit() {
         for project in "${ACTIVE_PROJECTS[@]}"; do dump_logs "$project"; done
     fi
     for project in "${ACTIVE_PROJECTS[@]}"; do down_project "$project"; done
+    release_lock
     # Files the docs' chown handed to UID 999 may need root to remove.
     rm -rf "$WORK" 2> /dev/null || as_root rm -rf "$WORK" 2> /dev/null || true
     if [ "$status" -eq 0 ]; then
@@ -1122,6 +1157,7 @@ case "$mode" in
     *) echo "usage: $0 [all|fresh|upgrade|kv|kv-upgrade]" >&2; exit 2 ;;
 esac
 
+take_lock
 build_helper_images
 if [ "$mode" = "all" ] || [ "$mode" = "fresh" ]; then stage_fresh; fi
 if [ "$mode" = "all" ] || [ "$mode" = "upgrade" ]; then stage_upgrade; fi
