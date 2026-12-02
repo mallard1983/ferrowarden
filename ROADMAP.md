@@ -46,14 +46,19 @@ Hardening and quality work in the same release:
 
 ## v0.4.0 — Agent SSH client
 
-Run commands and deploy files on hosts without the agent holding SSH keys or seeing the secrets it deploys. Design-first: see the threat model in [#20](https://github.com/mallard1983/ferrowarden/issues/20).
+Run commands and deploy files on hosts without the agent holding SSH keys or seeing the secrets it deploys. The design was agreed on 2026-12-02: [docs/design/ssh-v0.4.0.md](docs/design/ssh-v0.4.0.md), tracked in [#20](https://github.com/mallard1983/ferrowarden/issues/20). Reading is free, every write waits for a person's yes, and no command ever gets inside Ferrowarden or the vault.
 
 | Issue | Summary |
 |---|---|
-| [#20](https://github.com/mallard1983/ferrowarden/issues/20) | **Design and tracking** — threat model, architecture, open questions |
+| [#20](https://github.com/mallard1983/ferrowarden/issues/20) | **Design and tracking** — the agreed design, the threat model and the work items |
 | [#17](https://github.com/mallard1983/ferrowarden/issues/17) | **`POST /v1/ssh/exec`** — operator-defined targets, pinned host keys, keys stay inside Ferrowarden |
 | [#18](https://github.com/mallard1983/ferrowarden/issues/18) | **`POST /v1/ssh/write-file`** — write `.env`/config files with substituted secrets over SFTP |
-| [#19](https://github.com/mallard1983/ferrowarden/issues/19) | **Default-deny command policy** and protected paths |
+| [#19](https://github.com/mallard1983/ferrowarden/issues/19) | **Rules and profiles** — Claude Code-style allow rules, the environment from the vault, approval from credentials, protected paths |
+| [#97](https://github.com/mallard1983/ferrowarden/issues/97) | **Hard gate** — no command gets inside Ferrowarden or the vault; hard-coded, not configurable |
+| [#98](https://github.com/mallard1983/ferrowarden/issues/98) | **`ferrowarden-exec`** — the forced-command wrapper on the target: secrets by stdin, no shell, checks on the host |
+| [#99](https://github.com/mallard1983/ferrowarden/issues/99) | **Plan approval** — approve `terraform apply` for the SHA-256 of the plan file |
+| [#100](https://github.com/mallard1983/ferrowarden/issues/100) | **Time conditions on approvals** — not before, and windows (HTTP too) |
+| [#101](https://github.com/mallard1983/ferrowarden/issues/101) | **Redaction rules** for secrets Ferrowarden never knew (HTTP too) |
 | [#35](https://github.com/mallard1983/ferrowarden/issues/35) | **Append-only audit store** on S3-compatible storage (age-encrypted, Object Lock) for events and SSH recordings |
 
 ## How the pieces fit
