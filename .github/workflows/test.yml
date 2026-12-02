@@ -105,9 +105,10 @@ jobs:
   # ── Deploy check ──────────────────────────────────────────────────────────────
   # Brings up the user-facing docker-compose.yml, unmodified, the way README.md
   # says (its own Compose project, in a copy of the checkout), checks it, and
-  # checks an in-place upgrade from the previous release tag. The logic is in
+  # checks an in-place upgrade from the previous release tag; then the same for
+  # examples/kv in front of a throwaway OpenBao. The logic is in
   # scripts/ci-deploy-check.sh, which runs locally too; see docs/cicd.md. It
-  # builds the image twice (this checkout and the previous release), so it is
+  # builds the image of this checkout and of the previous release, so it is
   # the slowest job; it runs in parallel with the others.
   deploy-check:
     name: Deploy check
@@ -123,7 +124,7 @@ jobs:
       - name: Verify Docker Compose available
         run: docker compose version
 
-      # Removes both of its projects (down -v) on success and on failure, and
+      # Removes each of its projects (down -v) on success and on failure, and
       # prints the logs of a failing project unless one holds a secret value.
       - name: Run the deploy check
         run: bash scripts/ci-deploy-check.sh
