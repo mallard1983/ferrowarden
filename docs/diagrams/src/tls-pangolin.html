@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TLS at Pangolin, plain HTTP on the same host</title>
+  <!-- Ferrowarden diagram source (diagram-design, profile: ferrowarden). Font source: system. -->
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #F6F8F9;
+      --color-ink: #17212B;
+      --color-muted: #3D5967;
+      --color-accent: #A85A2E;
+      --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink);
+           min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em;
+               text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-sans); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 600;
+         letter-spacing: -0.01em; line-height: 1.15; color: var(--color-ink); margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 880px; display: block; }
+    @media print { .diagram-container { overflow-x: visible; } svg { min-width: 0; } }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · Ferrowarden</p>
+    <h1>TLS at Pangolin, plain HTTP on the same host</h1>
+    <div class="diagram-container">
+<svg viewBox="0 0 880 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="tls-pangolin-title tls-pangolin-desc">
+<title id="tls-pangolin-title">TLS at Pangolin, plain HTTP on the same host</title>
+<desc id="tls-pangolin-desc">The agent reaches Pangolin over HTTPS with a Let&#x27;s Encrypt certificate; Pangolin forwards plain HTTP to Ferrowarden on an internal Docker network, which is safe only when both run on the same host.</desc>
+<defs>
+  <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#3D5967"/></marker>
+  <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#A85A2E"/></marker>
+  <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2B5C7E"/></marker>
+  <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#3D5967" stroke-width="1.2"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#F6F8F9"/>
+<!-- zones -->
+<rect x="296" y="48" width="560" height="128" rx="8" fill="rgba(168,90,46,0.03)" stroke="rgba(168,90,46,0.55)" stroke-width="1" stroke-dasharray="4,4"/>
+<rect x="308" y="42" width="204" height="12" rx="2" fill="#F6F8F9"/>
+<text x="410.0" y="51" fill="#A85A2E" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.14em">SAME HOST · HTTP NEVER LEAVES IT</text>
+<!-- connectors -->
+<path d="M 200,112 L 320,112" fill="none" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+<path d="M 536,112 L 640,112" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<!-- connector labels -->
+<rect x="240" y="91" width="40" height="14" rx="2" fill="#F6F8F9"/>
+<text x="260" y="101.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">HTTPS</text>
+<rect x="572" y="91" width="32" height="14" rx="2" fill="#F6F8F9"/>
+<text x="588" y="101.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">HTTP</text>
+<text x="40" y="204" fill="#526D7B" font-size="10" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="start">On different hosts, encrypt the hop between them too (for example a WireGuard tunnel).</text>
+<!-- nodes -->
+<rect x="40" y="76" width="160" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="40" y="76" width="160" height="72" rx="6" fill="rgba(61,89,103,0.1)" stroke="#526D7B" stroke-width="1"/>
+<rect x="48" y="84" width="40" height="13" rx="2" fill="none" stroke="rgba(61,89,103,0.4)" stroke-width="0.8"/>
+<text x="68.0" y="93.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">AGENT</text>
+<text x="120.0" y="116.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Agent</text>
+<text x="120.0" y="131.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">agent key</text>
+<rect x="320" y="76" width="216" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="320" y="76" width="216" height="72" rx="6" fill="rgba(23,33,43,0.03)" stroke="rgba(23,33,43,0.3)" stroke-width="1"/>
+<rect x="328" y="84" width="40" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.22)" stroke-width="0.8"/>
+<text x="348.0" y="93.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PROXY</text>
+<text x="428.0" y="109.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Pangolin</text>
+<text x="428.0" y="124.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">Let&#x27;s Encrypt certificate</text>
+<text x="428.0" y="138.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">public or LAN interface</text>
+<rect x="640" y="76" width="192" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="640" y="76" width="192" height="72" rx="6" fill="rgba(168,90,46,0.08)" stroke="#A85A2E" stroke-width="1"/>
+<rect x="648" y="84" width="28" height="13" rx="2" fill="none" stroke="rgba(168,90,46,0.5)" stroke-width="0.8"/>
+<text x="662.0" y="93.5" fill="#A85A2E" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">API</text>
+<text x="736.0" y="116.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Ferrowarden</text>
+<text x="736.0" y="131.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">internal Docker network</text>
+</svg>
+    </div>
+  </div>
+</body>
+</html>

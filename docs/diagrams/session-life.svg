@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 960 928" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="session-life-title session-life-desc" id="session-life-root">
+<title id="session-life-title">The life of a captured session</title>
+<desc id="session-life-desc">A login request captures a token into Ferrowarden&#x27;s memory under the agent key and a name; later requests use it through a session placeholder; the agent only ever sees CAPTURED:name, and the session ends on deletion, revocation, policy change, vault lock, credential change, expiry or restart.</desc>
+<defs>
+      <style>#session-life-root { --color-paper: #F6F8F9;
+      --color-ink: #17212B;
+      --color-muted: #3D5967;
+      --color-accent: #A85A2E;
+      --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace; }
+      #session-life-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #session-life-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#session-life-root .diagram-container { overflow-x: visible; }
+}</style>
+  <marker id="session-life-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#3D5967"/></marker>
+  <marker id="session-life-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#A85A2E"/></marker>
+  <marker id="session-life-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2B5C7E"/></marker>
+  <marker id="session-life-arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#3D5967" stroke-width="1.2"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#F6F8F9"/>
+<!-- zones -->
+<line x1="32" y1="116" x2="928" y2="116" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.1"/>
+<rect x="32" y="109" width="56" height="14" rx="2" fill="#F6F8F9"/>
+<text x="38" y="119" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" letter-spacing="0.14em">CAPTURE</text>
+<line x1="32" y1="500" x2="928" y2="500" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.1"/>
+<rect x="32" y="493" width="32" height="14" rx="2" fill="#F6F8F9"/>
+<text x="38" y="503" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" letter-spacing="0.14em">USE</text>
+<line x1="32" y1="832" x2="928" y2="832" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.1"/>
+<rect x="32" y="825" width="32" height="14" rx="2" fill="#F6F8F9"/>
+<text x="38" y="835" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" letter-spacing="0.14em">END</text>
+<!-- connectors -->
+<line x1="856" y1="88" x2="856" y2="808" stroke="#17212b" stroke-width="1" stroke-dasharray="3,3" stroke-opacity="0.22"/>
+<line x1="616" y1="88" x2="616" y2="808" stroke="#17212b" stroke-width="1" stroke-dasharray="3,3" stroke-opacity="0.22"/>
+<line x1="344" y1="88" x2="344" y2="808" stroke="#17212b" stroke-width="1" stroke-dasharray="3,3" stroke-opacity="0.22"/>
+<line x1="96" y1="88" x2="96" y2="808" stroke="#17212b" stroke-width="1" stroke-dasharray="3,3" stroke-opacity="0.22"/>
+<line x1="101" y1="156" x2="339" y2="156" stroke="#3D5967" stroke-width="1.2" marker-end="url(#session-life-arrow)"/>
+<line x1="349" y1="248" x2="851" y2="248" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#session-life-arrow-link)"/>
+<line x1="851" y1="284" x2="349" y2="284" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#session-life-arrow)"/>
+<line x1="349" y1="324" x2="611" y2="324" stroke="#3D5967" stroke-width="1.2" marker-end="url(#session-life-arrow)"/>
+<line x1="339" y1="464" x2="101" y2="464" stroke="#A85A2E" stroke-width="1.4" marker-end="url(#session-life-arrow-accent)"/>
+<line x1="101" y1="540" x2="339" y2="540" stroke="#3D5967" stroke-width="1.2" marker-end="url(#session-life-arrow)"/>
+<line x1="349" y1="580" x2="611" y2="580" stroke="#3D5967" stroke-width="1.2" marker-end="url(#session-life-arrow)"/>
+<line x1="611" y1="620" x2="349" y2="620" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#session-life-arrow)"/>
+<line x1="349" y1="736" x2="851" y2="736" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#session-life-arrow-link)"/>
+<line x1="851" y1="768" x2="349" y2="768" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#session-life-arrow)"/>
+<line x1="339" y1="800" x2="101" y2="800" stroke="#3D5967" stroke-width="1.2" marker-end="url(#session-life-arrow)"/>
+<!-- connector labels -->
+<rect x="152" y="136" width="136" height="14" rx="2" fill="#F6F8F9"/>
+<text x="220" y="147.5" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">login + capture entry</text>
+<rect x="526" y="228" width="148" height="14" rx="2" fill="#F6F8F9"/>
+<text x="600" y="239.5" fill="#2B5C7E" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">login, credential in it</text>
+<rect x="514" y="264" width="172" height="14" rx="2" fill="#F6F8F9"/>
+<text x="600" y="275.5" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">response that holds a token</text>
+<rect x="410" y="304" width="140" height="14" rx="2" fill="#F6F8F9"/>
+<text x="480" y="315.5" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">keep under (key, name)</text>
+<rect x="392" y="336" width="176" height="14" rx="2" fill="#F6F8F9"/>
+<text x="480" y="347.5" fill="#526D7B" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">bound to the origin; lifetime</text>
+<rect x="140" y="444" width="160" height="14" rx="2" fill="#F6F8F9"/>
+<text x="220" y="455.5" fill="#A85A2E" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">scrubbed + capture status</text>
+<rect x="150" y="520" width="140" height="14" rx="2" fill="#F6F8F9"/>
+<text x="220" y="531.5" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">{{session:name}} in it</text>
+<rect x="400" y="560" width="160" height="14" rx="2" fill="#F6F8F9"/>
+<text x="480" y="571.5" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">this key&#x27;s? live? origin?</text>
+<rect x="398" y="600" width="164" height="14" rx="2" fill="#F6F8F9"/>
+<text x="480" y="611.5" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">the value, or the same 422</text>
+<rect x="390" y="632" width="180" height="14" rx="2" fill="#F6F8F9"/>
+<text x="480" y="643.5" fill="#526D7B" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">absent, expired, another key&#x27;s</text>
+<rect x="536" y="716" width="128" height="14" rx="2" fill="#F6F8F9"/>
+<text x="600" y="727.5" fill="#2B5C7E" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">request, token in it</text>
+<rect x="572" y="748" width="56" height="14" rx="2" fill="#F6F8F9"/>
+<text x="600" y="759.5" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">response</text>
+<rect x="164" y="780" width="112" height="14" rx="2" fill="#F6F8F9"/>
+<text x="220" y="791.5" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">scrubbed response</text>
+<!-- nodes -->
+<rect x="20.0" y="32" width="152" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="20.0" y="32" width="152" height="56" rx="6" fill="#3d5967" stroke="#526D7B" stroke-width="1" fill-opacity="0.1"/>
+<text x="96.0" y="56.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Agent</text>
+<text x="96.0" y="71.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">agent key</text>
+<rect x="260.0" y="32" width="168" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="260.0" y="32" width="168" height="56" rx="6" fill="#a85a2e" stroke="#A85A2E" stroke-width="1" fill-opacity="0.08"/>
+<text x="344.0" y="56.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Ferrowarden</text>
+<text x="344.0" y="71.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">proxy</text>
+<rect x="524.0" y="32" width="184" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="524.0" y="32" width="184" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<text x="616.0" y="56.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Session store</text>
+<text x="616.0" y="71.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">memory only</text>
+<rect x="780.0" y="32" width="152" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="780.0" y="32" width="152" height="56" rx="6" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.3"/>
+<text x="856.0" y="63.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Target service</text>
+<rect x="232" y="172" width="224" height="48" rx="4" fill="#F6F8F9"/>
+<rect x="232" y="172" width="224" height="48" rx="4" fill="#ffffff" stroke="#17212B" stroke-width="0.8"/>
+<text x="244" y="190" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">the usual checks; the approval</text>
+<text x="244" y="206" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">gate if a credential needs it</text>
+<rect x="232" y="364" width="224" height="64" rx="4" fill="#F6F8F9"/>
+<rect x="232" y="364" width="224" height="64" rx="4" fill="#ffffff" stroke="#17212B" stroke-width="0.8"/>
+<text x="244" y="382" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">scrub: the token, and every</text>
+<text x="244" y="398" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">other session value of this</text>
+<text x="244" y="414" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">key, becomes [CAPTURED:name]</text>
+<rect x="232" y="660" width="224" height="48" rx="4" fill="#F6F8F9"/>
+<rect x="232" y="660" width="224" height="48" rx="4" fill="#ffffff" stroke="#17212B" stroke-width="0.8"/>
+<text x="244" y="678" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">approval gate again, for the</text>
+<text x="244" y="694" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">credentials it came from</text>
+<rect x="456" y="848" width="480" height="64" rx="4" fill="#F6F8F9"/>
+<rect x="456" y="848" width="480" height="64" rx="4" fill="#17212b" stroke="#17212b" stroke-width="0.8" stroke-dasharray="4,3" fill-opacity="0.02" stroke-opacity="0.3"/>
+<text x="468" y="866" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">A session ends when the agent deletes it, its key is revoked or its</text>
+<text x="468" y="882" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">policy changes, the vault locks, a credential it was captured with</text>
+<text x="468" y="898" fill="#17212B" font-size="11" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">changes, its lifetime runs out, or Ferrowarden restarts.</text>
+</svg>

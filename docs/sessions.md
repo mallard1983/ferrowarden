@@ -32,6 +32,11 @@ This page is for operators and agent authors who call login-then-use APIs. It de
 
 A session is captured by one request, used by later ones, and ends for one of the reasons in the last block. The token is on the Ferrowarden side of the line the whole time: the agent sees `[CAPTURED:name]` and nothing else.
 
+![Sequence of a captured session. Capture: the agent sends a login request with a capture entry; Ferrowarden runs the usual checks and the approval gate if a credential needs it, sends the login with the credential to the target service, receives a response that holds a token, keeps the token in the in-memory session store under the agent key and a name, bound to the login's origin and with its lifetime, scrubs the response so that the token and every other session value of this key becomes CAPTURED:name, and returns the scrubbed response and the capture status. Use: the agent sends a request with a session placeholder; Ferrowarden asks the store whether it is this key's, live and from the target's origin, and gets the value or the same 422 for absent, expired or another key's; runs the approval gate again for the credentials the session came from; sends the request with the token to the target; and returns the scrubbed response. A session ends when the agent deletes it, its key is revoked or its policy changes, the vault locks, a credential it was captured with changes, its lifetime runs out, or Ferrowarden restarts.](diagrams/session-life.svg)
+
+<details>
+<summary>The same diagram as Mermaid text</summary>
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -60,6 +65,8 @@ sequenceDiagram
 
     Note over S: A session ends when<br/>the agent deletes it, its key is revoked or its policy changes,<br/>the vault locks, a credential it was captured with changes,<br/>its lifetime runs out, or Ferrowarden restarts
 ```
+
+</details>
 
 The order of the checks on a request that uses a session is in [Use a session](#use-a-session); every cause that ends a session, with its `session_delete` cause, is in [What ends a session](#what-ends-a-session).
 

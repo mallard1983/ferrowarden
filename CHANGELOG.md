@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Changed
+
+- **The documentation's diagrams are redrawn as SVG figures** in the Ferrowarden brand colours, with the same components, ports, flows and trust boundaries: the README architecture, the components and trust boundaries, the forwarded request (short form and code order), the approval flow, the life of a session, the MCP bridge, TLS at Pangolin and the CI stages. Each image has alt text that states what the figure shows; the Mermaid text stays under each figure that had it. The sources and how to change a figure are in [docs/diagrams/](docs/diagrams/README.md).
+
 ## [0.3.0] — 2026-12-01
 
 > This release puts a person between an agent and a sensitive credential, and lets Ferrowarden read OpenBao and HashiCorp Vault as well as Vaultwarden. A credential can need a human's approval, given with an approver's one-time code; agents can create and rotate credentials without ever seeing the value; a login token can be kept inside Ferrowarden as a captured session; rotation reminders go to your notifiers; and the admin UI can sign in through the KV store or with local accounts. The `bw-serve` backend is removed. The release also closes gaps found by checking every security claim against the code and by a blind review of the tree, and its tags, archives and SBOM can be verified with public tools. Review the upgrade notes and security changes before deployment: approving through the admin API now needs an approver's code, credentials are no longer sent over plain `http` by default, and `vault.backend = "bw-serve"` is a startup error.

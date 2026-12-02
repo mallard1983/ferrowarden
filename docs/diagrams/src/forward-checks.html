@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>The checks of a forwarded request, in code order</title>
+  <!-- Ferrowarden diagram source (diagram-design, profile: ferrowarden). Font source: system. -->
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #F6F8F9;
+      --color-ink: #17212B;
+      --color-muted: #3D5967;
+      --color-accent: #A85A2E;
+      --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink);
+           min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em;
+               text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-sans); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 600;
+         letter-spacing: -0.01em; line-height: 1.15; color: var(--color-ink); margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 960px; display: block; }
+    @media print { .diagram-container { overflow-x: visible; } svg { min-width: 0; } }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Flowchart · Ferrowarden</p>
+    <h1>The checks of a forwarded request, in code order</h1>
+    <div class="diagram-container">
+<svg viewBox="0 0 960 800" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="forward-checks-title forward-checks-desc">
+<title id="forward-checks-title">The checks of a forwarded request, in code order</title>
+<desc id="forward-checks-desc">The checks that need no vault run first, an optional approval gate holds the request, then one value is read, substituted and sent, and the response is captured from and scrubbed before it is returned; any refusal ends the request with an event.</desc>
+<defs>
+  <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#3D5967"/></marker>
+  <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#A85A2E"/></marker>
+  <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2B5C7E"/></marker>
+  <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#3D5967" stroke-width="1.2"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#F6F8F9"/>
+<!-- zones -->
+<rect x="160" y="112" width="328" height="496" rx="8" fill="rgba(23,33,43,0.02)" stroke="rgba(23,33,43,0.14)" stroke-width="1"/>
+<rect x="172" y="106" width="72" height="12" rx="2" fill="#F6F8F9"/>
+<text x="208.0" y="115" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.14em">NAMES ONLY</text>
+<rect x="520" y="204" width="312" height="480" rx="8" fill="rgba(168,90,46,0.03)" stroke="rgba(168,90,46,0.55)" stroke-width="1" stroke-dasharray="4,4"/>
+<rect x="532" y="198" width="104" height="12" rx="2" fill="#F6F8F9"/>
+<text x="584.0" y="207" fill="#A85A2E" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.14em">VALUE IN MEMORY</text>
+<!-- connectors -->
+<path d="M 324.0,80 L 324.0,136" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 324.0,192 L 324.0,216" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 324.0,272 L 324.0,296" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 324.0,352 L 324.0,376" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 324.0,432 L 324.0,456" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 324.0,512 L 324.0,536" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 472,564.0 L 496,564 Q 504,564.0 504,556 L 504,172 Q 504,164.0 512,164 L 536,164.0" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 676.0,192 L 676.0,216" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 676.0,272 L 676.0,296" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 676.0,352 L 676.0,376" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 676.0,432 L 676.0,456" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 676.0,512 L 676.0,536" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 676.0,592 L 676.0,616" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 676.0,672 L 676.0,696" fill="none" stroke="#A85A2E" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+<path d="M 176,164.0 L 140,164.0" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4"/>
+<path d="M 176,244.0 L 140,244.0" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4"/>
+<path d="M 176,324.0 L 140,324.0" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4"/>
+<path d="M 176,404.0 L 140,404.0" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4"/>
+<path d="M 176,484.0 L 140,484.0" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4"/>
+<path d="M 176,564.0 L 140,564.0" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4"/>
+<path d="M 140,164.0 L 140,716 Q 140,724.0 148,724 L 176,724.0" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+<path d="M 816,156 L 848,156" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 848,176 L 816,176" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+<path d="M 816,236 L 848,236" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 848,256 L 816,256" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+<path d="M 816,404.0 L 848,404.0" fill="none" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+<path d="M 900.0,448 L 900,476 Q 900.0,484.0 892,484 L 816,484.0" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+<!-- connector labels -->
+<rect x="328" y="93" width="64" height="14" rx="2" fill="#F6F8F9"/>
+<text x="332" y="103.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="start" letter-spacing="0.06em">AGENT KEY</text>
+<rect x="118" y="621" width="44" height="14" rx="2" fill="#F6F8F9"/>
+<text x="140" y="631.1" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">REFUSE</text>
+<!-- nodes -->
+<rect x="244" y="24" width="160" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="244" y="24" width="160" height="56" rx="6" fill="rgba(61,89,103,0.1)" stroke="#526D7B" stroke-width="1"/>
+<rect x="252" y="32" width="40" height="13" rx="2" fill="none" stroke="rgba(61,89,103,0.4)" stroke-width="0.8"/>
+<text x="272.0" y="41.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">AGENT</text>
+<text x="324.0" y="56.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Agent</text>
+<text x="324.0" y="71.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">POST /v1/forward</text>
+<rect x="176" y="136" width="296" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="176" y="136" width="296" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="184" y="144" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="196.0" y="153.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">01</text>
+<text x="324.0" y="160.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Rate limit, key lookup</text>
+<text x="324.0" y="175.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">per address; key hashed</text>
+<rect x="176" y="216" width="296" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="176" y="216" width="296" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="184" y="224" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="196.0" y="233.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">02</text>
+<text x="324.0" y="240.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Parse the body strictly</text>
+<text x="324.0" y="255.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">no Ferrowarden key in a header</text>
+<rect x="176" y="296" width="296" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="176" y="296" width="296" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="184" y="304" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="196.0" y="313.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">03</text>
+<text x="324.0" y="320.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Key policy</text>
+<text x="324.0" y="335.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">method and credential names</text>
+<rect x="176" y="376" width="296" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="176" y="376" width="296" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="184" y="384" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="196.0" y="393.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">04</text>
+<text x="324.0" y="400.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Vault and target</text>
+<text x="324.0" y="415.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">unlocked? scheme, IP, deny list</text>
+<rect x="176" y="456" width="296" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="176" y="456" width="296" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="184" y="464" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="196.0" y="473.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">05</text>
+<text x="324.0" y="473.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Every name</text>
+<text x="324.0" y="488.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">known, unambiguous, this host,</text>
+<text x="324.0" y="502.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">no re-prompt, https rule</text>
+<rect x="176" y="536" width="296" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="176" y="536" width="296" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="184" y="544" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="196.0" y="553.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">06</text>
+<text x="324.0" y="560.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Session placeholders</text>
+<text x="324.0" y="575.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">this key&#x27;s, live, this origin</text>
+<rect x="176" y="696" width="296" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="176" y="696" width="296" height="56" rx="6" fill="rgba(23,33,43,0.03)" stroke="rgba(23,33,43,0.3)" stroke-width="1"/>
+<rect x="184" y="704" width="28" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.22)" stroke-width="0.8"/>
+<text x="198.0" y="713.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">END</text>
+<text x="324.0" y="720.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Refused</text>
+<text x="324.0" y="735.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">error and event; nothing after runs</text>
+<rect x="536" y="136" width="280" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="536" y="136" width="280" height="56" rx="6" fill="rgba(23,33,43,0.02)" stroke="rgba(23,33,43,0.3)" stroke-width="1" stroke-dasharray="4,3"/>
+<rect x="544" y="144" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.22)" stroke-width="0.8"/>
+<text x="556.0" y="153.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">07</text>
+<text x="676.0" y="153.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Approval gate, if needed</text>
+<text x="676.0" y="168.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">held: no value read, nothing sent;</text>
+<text x="676.0" y="182.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">after a yes, every check again</text>
+<rect x="536" y="216" width="280" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="536" y="216" width="280" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="544" y="224" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="556.0" y="233.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">08</text>
+<text x="676.0" y="240.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Read the one field</text>
+<text x="676.0" y="255.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">that each placeholder names</text>
+<rect x="536" y="296" width="280" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="536" y="296" width="280" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="544" y="304" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="556.0" y="313.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">09</text>
+<text x="676.0" y="313.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Substitute</text>
+<text x="676.0" y="328.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">URL, headers, body; scheme,</text>
+<text x="676.0" y="342.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">host and port unchanged</text>
+<rect x="536" y="376" width="280" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="536" y="376" width="280" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="544" y="384" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="556.0" y="393.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">10</text>
+<text x="676.0" y="393.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Send</text>
+<text x="676.0" y="408.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">each address checked; no</text>
+<text x="676.0" y="422.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">redirects, no proxy; timeout</text>
+<rect x="536" y="456" width="280" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="536" y="456" width="280" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="544" y="464" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="556.0" y="473.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">11</text>
+<text x="676.0" y="480.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Read the response</text>
+<text x="676.0" y="495.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">in chunks, up to the size cap</text>
+<rect x="536" y="536" width="280" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="536" y="536" width="280" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="544" y="544" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="556.0" y="553.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">12</text>
+<text x="676.0" y="553.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Capture, then scrub</text>
+<text x="676.0" y="568.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">sessions from the raw response;</text>
+<text x="676.0" y="582.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">every encoding of every value</text>
+<rect x="536" y="616" width="280" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="536" y="616" width="280" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<rect x="544" y="624" width="24" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.4)" stroke-width="0.8"/>
+<text x="556.0" y="633.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">13</text>
+<text x="676.0" y="640.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Record events</text>
+<text x="676.0" y="655.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">forward, captures, session use</text>
+<rect x="536" y="696" width="280" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="536" y="696" width="280" height="56" rx="6" fill="rgba(168,90,46,0.08)" stroke="#A85A2E" stroke-width="1"/>
+<rect x="544" y="704" width="28" height="13" rx="2" fill="none" stroke="rgba(168,90,46,0.5)" stroke-width="0.8"/>
+<text x="558.0" y="713.5" fill="#A85A2E" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">END</text>
+<text x="676.0" y="720.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Scrubbed response</text>
+<text x="676.0" y="735.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">to the agent; value wiped</text>
+<rect x="848" y="136" width="104" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="848" y="136" width="104" height="56" rx="6" fill="rgba(61,89,103,0.1)" stroke="#526D7B" stroke-width="1"/>
+<rect x="856" y="144" width="44" height="13" rx="2" fill="none" stroke="rgba(61,89,103,0.4)" stroke-width="0.8"/>
+<text x="878.0" y="153.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PERSON</text>
+<text x="900.0" y="168.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Approver</text>
+<text x="900.0" y="183.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">yes or no</text>
+<rect x="848" y="216" width="104" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="848" y="216" width="104" height="56" rx="6" fill="rgba(23,33,43,0.05)" stroke="#3D5967" stroke-width="1"/>
+<rect x="856" y="224" width="40" height="13" rx="2" fill="none" stroke="rgba(61,89,103,0.5)" stroke-width="0.8"/>
+<text x="876.0" y="233.5" fill="#3D5967" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">VAULT</text>
+<text x="900.0" y="248.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Vault</text>
+<text x="900.0" y="263.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">one value</text>
+<rect x="848" y="376" width="104" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="848" y="376" width="104" height="72" rx="6" fill="rgba(23,33,43,0.03)" stroke="rgba(23,33,43,0.3)" stroke-width="1"/>
+<rect x="856" y="384" width="44" height="13" rx="2" fill="none" stroke="rgba(23,33,43,0.22)" stroke-width="0.8"/>
+<text x="878.0" y="393.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">TARGET</text>
+<text x="900.0" y="409.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Target</text>
+<text x="900.0" y="424.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">request,</text>
+<text x="900.0" y="438.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">response</text>
+<line x1="40" y1="760" x2="920" y2="760" stroke="rgba(23,33,43,0.1)" stroke-width="0.8"/>
+<text x="40" y="778" fill="#3D5967" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+<rect x="112" y="769" width="16" height="11" rx="2" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<text x="134" y="778.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Check or step</text>
+<rect x="226" y="769" width="16" height="11" rx="2" fill="rgba(23,33,43,0.02)" stroke="rgba(23,33,43,0.3)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="248" y="778.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Only if needed</text>
+<rect x="344" y="769" width="16" height="11" rx="2" fill="rgba(23,33,43,0.03)" stroke="rgba(23,33,43,0.3)" stroke-width="1"/>
+<text x="366" y="778.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Outside party / end</text>
+<rect x="486" y="769" width="16" height="11" rx="2" fill="rgba(168,90,46,0.03)" stroke="rgba(168,90,46,0.55)" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="508" y="778.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Value in memory</text>
+<line x1="608" y1="775" x2="632" y2="775" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+<text x="638" y="778.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Carries the value</text>
+<line x1="750" y1="775" x2="774" y2="775" stroke="#3D5967" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+<text x="780" y="778.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Answer or refusal</text>
+</svg>
+    </div>
+  </div>
+</body>
+</html>

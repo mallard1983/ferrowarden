@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 880 428" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="overview-title overview-desc" id="overview-root">
+<title id="overview-title">Ferrowarden in the default stack</title>
+<desc id="overview-desc">The agent reaches only Ferrowarden; Ferrowarden syncs the encrypted vault from Vaultwarden on an internal network, sends the credential value only to the target service and returns a scrubbed response.</desc>
+<defs>
+      <style>#overview-root { --color-paper: #F6F8F9;
+      --color-ink: #17212B;
+      --color-muted: #3D5967;
+      --color-accent: #A85A2E;
+      --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace; }
+      #overview-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #overview-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#overview-root .diagram-container { overflow-x: visible; }
+}</style>
+  <marker id="overview-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#3D5967"/></marker>
+  <marker id="overview-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#A85A2E"/></marker>
+  <marker id="overview-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2B5C7E"/></marker>
+  <marker id="overview-arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#3D5967" stroke-width="1.2"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#F6F8F9"/>
+<!-- zones -->
+<rect x="40" y="64" width="560" height="168" rx="8" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.02" stroke-opacity="0.14"/>
+<rect x="52" y="58" width="140" height="12" rx="2" fill="#F6F8F9"/>
+<text x="122.0" y="67" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.14em">HOST · DOCKER COMPOSE</text>
+<!-- connectors -->
+<path d="M 376,132 L 256,132" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#overview-arrow)"/>
+<path d="M 568,128 L 680,128" fill="none" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#overview-arrow-link)"/>
+<path d="M 680,160 L 568,160" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#overview-arrow)"/>
+<path d="M 448,296 L 448,192" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#overview-arrow)"/>
+<path d="M 500,192 L 500,296" fill="none" stroke="#A85A2E" stroke-width="1.4" marker-end="url(#overview-arrow-accent)"/>
+<path d="M 160,296 L 160,192" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#overview-arrow)"/>
+<!-- connector labels -->
+<rect x="276" y="111" width="80" height="14" rx="2" fill="#F6F8F9"/>
+<text x="316" y="121.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">LOGIN + SYNC</text>
+<rect x="282" y="141" width="68" height="14" rx="2" fill="#F6F8F9"/>
+<text x="316" y="151.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CIPHERTEXT</text>
+<rect x="598" y="107" width="52" height="14" rx="2" fill="#F6F8F9"/>
+<text x="624" y="117.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">REQUEST</text>
+<rect x="596" y="167" width="56" height="14" rx="2" fill="#F6F8F9"/>
+<text x="624" y="177.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">RESPONSE</text>
+<rect x="372" y="241" width="76" height="14" rx="2" fill="#F6F8F9"/>
+<text x="444" y="251.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="end" letter-spacing="0.06em">HTTPS :3000</text>
+<rect x="504" y="241" width="56" height="14" rx="2" fill="#F6F8F9"/>
+<text x="508" y="251.2" fill="#A85A2E" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="start" letter-spacing="0.06em">SCRUBBED</text>
+<rect x="164" y="241" width="76" height="14" rx="2" fill="#F6F8F9"/>
+<text x="168" y="251.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="start" letter-spacing="0.06em">HTTPS :8443</text>
+<!-- nodes -->
+<rect x="64" y="104" width="192" height="88" rx="6" fill="#F6F8F9"/>
+<rect x="64" y="104" width="192" height="88" rx="6" fill="#17212b" stroke="#3D5967" stroke-width="1" fill-opacity="0.05"/>
+<rect x="72" y="112" width="40" height="13" rx="2" fill="none" stroke="#3d5967" stroke-width="0.8" stroke-opacity="0.5"/>
+<text x="92.0" y="121.5" fill="#3D5967" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">VAULT</text>
+<text x="160.0" y="145.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Vaultwarden</text>
+<text x="160.0" y="160.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">encrypted vault</text>
+<text x="160.0" y="174.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">default backend</text>
+<rect x="376" y="104" width="192" height="88" rx="6" fill="#F6F8F9"/>
+<rect x="376" y="104" width="192" height="88" rx="6" fill="#a85a2e" stroke="#A85A2E" stroke-width="1" fill-opacity="0.08"/>
+<rect x="384" y="112" width="40" height="13" rx="2" fill="none" stroke="#a85a2e" stroke-width="0.8" stroke-opacity="0.5"/>
+<text x="404.0" y="121.5" fill="#A85A2E" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PROXY</text>
+<text x="472.0" y="145.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Ferrowarden</text>
+<text x="472.0" y="160.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">credential proxy</text>
+<text x="472.0" y="174.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">decrypts one field</text>
+<rect x="680" y="104" width="160" height="88" rx="6" fill="#F6F8F9"/>
+<rect x="680" y="104" width="160" height="88" rx="6" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.3"/>
+<rect x="688" y="112" width="44" height="13" rx="2" fill="none" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.22"/>
+<text x="710.0" y="121.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">TARGET</text>
+<text x="760.0" y="145.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Target service</text>
+<text x="760.0" y="160.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">gets the value</text>
+<text x="760.0" y="174.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">in the request</text>
+<rect x="376" y="296" width="192" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="376" y="296" width="192" height="72" rx="6" fill="#3d5967" stroke="#526D7B" stroke-width="1" fill-opacity="0.1"/>
+<rect x="384" y="304" width="40" height="13" rx="2" fill="none" stroke="#3d5967" stroke-width="0.8" stroke-opacity="0.4"/>
+<text x="404.0" y="313.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">AGENT</text>
+<text x="472.0" y="336.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">AI agent</text>
+<text x="472.0" y="351.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">agent key, {{vault:name}}</text>
+<rect x="64" y="296" width="192" height="72" rx="6" fill="#F6F8F9"/>
+<rect x="64" y="296" width="192" height="72" rx="6" fill="#3d5967" stroke="#526D7B" stroke-width="1" fill-opacity="0.1"/>
+<rect x="72" y="304" width="44" height="13" rx="2" fill="none" stroke="#3d5967" stroke-width="0.8" stroke-opacity="0.4"/>
+<text x="94.0" y="313.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PERSON</text>
+<text x="160.0" y="336.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Operator</text>
+<text x="160.0" y="351.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">web vault or app</text>
+<line x1="40" y1="388" x2="840" y2="388" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.1"/>
+<text x="40" y="406" fill="#3D5967" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+<rect x="112" y="397" width="16" height="11" rx="2" fill="#a85a2e" stroke="#A85A2E" stroke-width="1" fill-opacity="0.08"/>
+<text x="134" y="406.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Ferrowarden</text>
+<rect x="214" y="397" width="16" height="11" rx="2" fill="#17212b" stroke="#3D5967" stroke-width="1" fill-opacity="0.05"/>
+<text x="236" y="406.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Vault</text>
+<rect x="284" y="397" width="16" height="11" rx="2" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.3"/>
+<text x="306" y="406.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Target</text>
+<rect x="358" y="397" width="16" height="11" rx="2" fill="#3d5967" stroke="#526D7B" stroke-width="1" fill-opacity="0.1"/>
+<text x="380" y="406.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Caller</text>
+<line x1="432" y1="403" x2="456" y2="403" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#overview-arrow-link)"/>
+<text x="462" y="406.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Carries the value</text>
+<line x1="574" y1="403" x2="598" y2="403" stroke="#A85A2E" stroke-width="1.2" marker-end="url(#overview-arrow-accent)"/>
+<text x="604" y="406.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Scrubbed answer</text>
+<line x1="704" y1="403" x2="728" y2="403" stroke="#3D5967" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#overview-arrow)"/>
+<text x="734" y="406.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Response</text>
+</svg>

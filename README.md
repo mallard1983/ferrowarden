@@ -56,22 +56,7 @@ Ferrowarden narrows how credentials are exposed; it does not remove every risk. 
 
 ## Architecture
 
-```text
-  ┌─────────────────────────────────────────────────────────────┐
-  │                        Host / Docker                         │
-  │                                                             │
-  │   ┌───────────┐   encrypted vault   ┌─────────────────────┐ │
-  │   │ Vaultwarden│◄───────────────────│    Ferrowarden      │ │
-  │   │ (storage)  │  HTTPS, internal   │ (credential proxy)  │ │
-  │   └───────────┘  network only       └──────────┬──────────┘ │
-  │                                                │            │
-  └────────────────────────────────────────────────┼───────────┘
-                                                   │ :3000
-                                          ┌────────▼────────┐
-                                          │   AI Agent      │
-                                          │ (Claude, etc.)  │
-                                          └─────────────────┘
-```
+![Architecture of the default stack. Inside the Docker Compose host, Ferrowarden logs in to Vaultwarden and syncs ciphertext only. The AI agent reaches Ferrowarden alone, over HTTPS on port 3000 with its agent key and vault placeholders, and gets a scrubbed response. Ferrowarden sends the credential value only in the request to the target service. The operator uses the web vault on port 8443.](docs/diagrams/overview.svg)
 
 The diagram shows the default stack, with Vaultwarden. The agent connects only to Ferrowarden. You manage credentials in Vaultwarden's web vault (published on `:8443`, or behind your reverse proxy), which works with Bitwarden-compatible clients. With the native backend, Ferrowarden holds the vault as ciphertext and decrypts only the one field a request needs, so no decrypted value crosses the network between Vaultwarden and Ferrowarden, and there is no Bitwarden CLI or Node.js in the deployment.
 

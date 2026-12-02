@@ -28,6 +28,11 @@ This page describes what it does, how to turn it on and where it stops. For the 
 
 One forward request that needs a person's yes, from the agent's request to the target's answer. The gate is the last check of `POST /v1/forward` ([What the agent sees](#what-the-agent-sees) lists the answers, [Deciding](#deciding) the three ways to decide).
 
+![Flowchart of the approval flow. A request whose credential needs approval, after every other check has passed: if a live grant covers this key, these items and this origin, the request goes on, the value is read and sent, and the scrubbed response returns to the agent. Otherwise, if a person denied it within approval.pending_ttl_secs, the answer is 403 approval_denied at once with no new prompt. Otherwise, if the key has too many open or recent approvals, the answer is 429 approval_limit_reached. Otherwise Ferrowarden prompts, if no approval is open yet for this key, origin and items; the notifier pushes the key, credential names, method, host, port, path and link to the approver; the request is held for up to approval.wait_secs with nothing read or sent. If approved (in the admin UI, through the admin API with an approver code, or on the link page) a grant is made, every check runs again and the request goes on. If denied, 403 approval_denied. If nobody decides in time, 403 approval_pending with the approval id; the approval stays open for approval.pending_ttl_secs, and once approved the agent sends the request again and a live grant covers it.](diagrams/approval-flow.svg)
+
+<details>
+<summary>The same diagram as Mermaid text</summary>
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -69,6 +74,8 @@ sequenceDiagram
         end
     end
 ```
+
+</details>
 
 A card use, an item whose cap is 0, a create and a rotate are approved for **one request** or operation: the approval is used up by it and no grant is made ([Two kinds of approval](#two-kinds-of-approval), [Cards](#cards-every-use)). Who can decide is described at the top of this page and under [Deciding](#deciding).
 

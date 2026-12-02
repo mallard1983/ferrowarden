@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>What the CI pipeline needs to do</title>
+  <!-- Ferrowarden diagram source (diagram-design, profile: ferrowarden). Font source: system. -->
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #F6F8F9;
+      --color-ink: #17212B;
+      --color-muted: #3D5967;
+      --color-accent: #A85A2E;
+      --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink);
+           min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 3rem 2rem; }
+    .frame { max-width: 1200px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em;
+               text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-sans); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 600;
+         letter-spacing: -0.01em; line-height: 1.15; color: var(--color-ink); margin-bottom: 1.5rem; }
+    svg { width: 100%; min-width: 960px; display: block; }
+    @media print { .diagram-container { overflow-x: visible; } svg { min-width: 0; } }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Steps · Ferrowarden</p>
+    <h1>What the CI pipeline needs to do</h1>
+    <div class="diagram-container">
+<svg viewBox="0 0 960 136" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="ci-pipeline-title ci-pipeline-desc">
+<title id="ci-pipeline-title">What the CI pipeline needs to do</title>
+<desc id="ci-pipeline-desc">A push is built, then the unit tests run, then the integration tests, and optionally a Docker image is built.</desc>
+<defs>
+  <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#3D5967"/></marker>
+  <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#A85A2E"/></marker>
+  <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2B5C7E"/></marker>
+  <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#3D5967" stroke-width="1.2"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#F6F8F9"/>
+<!-- zones -->
+<!-- connectors -->
+<path d="M 176,68 L 216,68" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 352,68 L 392,68" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 528,68 L 568,68" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<path d="M 736,68 L 776,68" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#arrow)"/>
+<!-- connector labels -->
+<!-- nodes -->
+<rect x="40" y="40" width="136" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="40" y="40" width="136" height="56" rx="6" fill="rgba(61,89,103,0.1)" stroke="#526D7B" stroke-width="1"/>
+<text x="108.0" y="71.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Push</text>
+<rect x="216" y="40" width="136" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="216" y="40" width="136" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<text x="284.0" y="71.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Build</text>
+<rect x="392" y="40" width="136" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="392" y="40" width="136" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<text x="460.0" y="64.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Unit tests</text>
+<text x="460.0" y="79.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">Rust toolchain only</text>
+<rect x="568" y="40" width="168" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="568" y="40" width="168" height="56" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<text x="652.0" y="64.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Integration tests</text>
+<text x="652.0" y="79.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">Docker Compose stack</text>
+<rect x="776" y="40" width="144" height="56" rx="6" fill="#F6F8F9"/>
+<rect x="776" y="40" width="144" height="56" rx="6" fill="rgba(23,33,43,0.02)" stroke="rgba(23,33,43,0.3)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="848.0" y="64.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Docker image</text>
+<text x="848.0" y="79.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">optional</text>
+</svg>
+    </div>
+  </div>
+</body>
+</html>
