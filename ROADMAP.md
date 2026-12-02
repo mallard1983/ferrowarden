@@ -68,7 +68,7 @@ A typical "deploy a new service" task, once the roadmap lands, is intended to av
 
 1. **Generate** the service's admin password in the vault (#16), bound to the service's URL and SSH target.
 2. **Write** the compose `.env` on the Docker host with the password substituted (#18); the command policy protects that file from being read back (#19).
-3. **Start** the stack with an allowed `sudo docker compose -f … up -d` (#17); on a host that holds a secret file, the run user has no direct Docker access, because that would let it read the file through a container.
+3. **Start** the stack with an allowed `sudo ferrowarden-compose app up` (#17); on a host that holds a secret file, the run user has no direct Docker access, because that would let it read the file through a container.
 4. **Configure** the service through its API with the password and, after login, a captured session token (#15).
 5. **Ask a human** first if the target is sensitive (#14, in the web UI #24), and **alert** on anything blocked along the way (#12).
 6. **Record** every step as a security event your SIEM can alert on (#22).
