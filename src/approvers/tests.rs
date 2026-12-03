@@ -1054,7 +1054,14 @@ fn a_store_that_is_not_a_readable_file_is_an_error_naming_it_and_never_empty() {
     let dir = tempfile::tempdir().unwrap();
     let e = read_private(dir.path(), "approver file").unwrap_err();
     assert_ne!(e.kind(), io::ErrorKind::NotFound);
-    assert!(e.to_string().contains("cannot read"), "{e}");
+    // On Unix the mode check of the directory refuses it first; elsewhere
+    // reading it fails. Either way the error names the file.
+    let path = dir.path().display().to_string();
+    assert!(
+        e.to_string()
+            .starts_with(&format!("approver file {path}: ")),
+        "{e}"
+    );
     let store = ApproverStore::new(Some(dir.path().join("sub")));
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     assert!(store.list().is_err());
