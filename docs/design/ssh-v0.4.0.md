@@ -65,9 +65,11 @@ profile = "tf-sgc-write"
 bind_file = "/srv/iac/sgc/plan.tfplan"        # see "Approving a plan"
 
 [[ssh.targets.pve1-ro.rules]]
-allow = "qm list"
+allow = "sudo /usr/sbin/qm list"
+kind  = "read"
 [[ssh.targets.pve1-ro.rules]]
-allow = "qm config *"                         # * = one argument; ** = any number of trailing arguments
+allow = "sudo /usr/sbin/qm config {id}"       # {id} = digits; * (one argument) and ** (the rest) aren't allowed under sudo
+kind  = "read"
 ```
 
 A **profile** is what a matched rule runs with:
@@ -98,7 +100,7 @@ The agent sends argv. Ferrowarden finds the first rule that matches and runs it 
 Elsewhere, a `sudo` rule must be a read rule (`kind = "read"`) on a read target. Sudo lets any process of the run user call any of that user's entries, not only the wrapper: a child of a read run, which needed no approval, could call them all. So a run user's sudo entries must all be reads, and a write under `sudo` (`sudo tee`, `sudo qm start`) is later work, also in #106. A rule marked as a read that writes is the operator's mistake, visible in the rule, as for any other read rule. It is held to these limits too, in code, so the run user can't turn it into root for anything else:
 - its arguments are literals, or typed placeholders that can't hold a `/`: `{id}` (digits), `{name}` (`[A-Za-z0-9_][A-Za-z0-9_.-]*`, so it never starts with `-` and can't be read as an option). `*` and `**` are refused in a `sudo` rule;
 - the program it runs is named by absolute path, and it and every directory above it must be impossible for any user but root to change, checked as for `reads`, so the run user can't edit what root runs;
-- its `cwd`, and root's home, which sudo sets as `HOME`, must be impossible for any user but root to change, checked the same way, and sudo resets the rest of the environment. That reset must hold for a direct call too, so the wrapper reads `sudo -n -l` before every run and refuses every run when `env_reset` is off, when any of the run user's entries carries `SETENV`, or when any `env_keep` applies to them. No variable such as `PYTHONPATH` or `LD_PRELOAD` then reaches a root program from the caller. The sudoers entry pins that `cwd` with `CWD=` (sudo 1.9.3 or later), so a direct call from another directory runs in the same place; the wrapper checks the entry in `sudo -n -l` and refuses every run if it isn't pinned. A program such as `git` that reads hooks or settings from its working directory or home then finds only files root controls;
+- its `cwd`, and root's home, which sudo sets as `HOME`, must be impossible for any user but root to change, checked the same way, and sudo resets the rest of the environment. That reset must hold for a direct call too, so the wrapper reads `sudo -n -l` before every run and refuses every run when `env_reset` is off, when any of the run user's entries carries `SETENV`, or when any `env_keep` or `env_check` applies to them (`env_check` keeps variables that pass sudo's own check, such as `GIT_CONFIG_*`). No variable such as `PYTHONPATH` or `LD_PRELOAD` then reaches a root program from the caller. The sudoers entry pins that `cwd` with `CWD=` (sudo 1.9.3 or later), so a direct call from another directory runs in the same place; the wrapper checks the entry in `sudo -n -l` and refuses every run if it isn't pinned. A program such as `git` that reads hooks or settings from its working directory or home then finds only files root controls;
 - every argument that names an existing file or directory, joined to the `cwd` when it is relative (`/srv/repo` in `sudo git -C /srv/repo status`), everything under it, and every directory above it, must be impossible for any user but root to change, checked before every run. Root may run or load what it reads there, such as a Git hook named in `.git/config`, so the run user must not be able to write any of it;
 - the run user's `sudo -n -l` must allow nothing beyond the commands its `sudo` rules name. If it allows more, every run is refused.
 
