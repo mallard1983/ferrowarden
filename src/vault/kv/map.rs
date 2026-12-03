@@ -129,7 +129,7 @@ impl IdKey {
             Ok(bytes) => {
                 let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
                     FerroError::Config(format!(
-                        "{} is not a 32-byte key. Ferrowarden will not replace it, because every                          id in the vault_sync event would change: restore it, or delete it to                          start new ids",
+                        "{} is not a 32-byte key. Ferrowarden will not replace it, because every id in the vault_sync event would change: restore it, or delete it to start new ids",
                         path.display()
                     ))
                 })?;

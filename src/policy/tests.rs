@@ -944,3 +944,63 @@ fn the_policy_json_lists_the_rotate_patterns() {
         json!({"credentials": ["a"], "methods": ["GET"], "approval": [], "create": [], "rotate": ["agent_*"]})
     );
 }
+
+#[test]
+fn every_wrong_kind_of_list_is_refused_naming_the_field() {
+    #[derive(Deserialize, Debug)]
+    struct Required {
+        #[serde(default, deserialize_with = "required_create")]
+        create: Vec<String>,
+    }
+    for (bad, kind) in [
+        (r#"{"create":true}"#, "a boolean"),
+        (r#"{"create":-5}"#, "a number"),
+        (r#"{"create":5}"#, "a number"),
+        (r#"{"create":1.5}"#, "a number"),
+    ] {
+        let e = serde_json::from_str::<Required>(bad)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.contains("policy field `create`") && e.contains(kind),
+            "{bad}: {e}"
+        );
+    }
+    assert_eq!(
+        serde_json::from_str::<Required>(r#"{"create":["a"]}"#)
+            .unwrap()
+            .create,
+        ["a"]
+    );
+    // An object says so.
+    let e = serde_json::from_str::<Required>(r#"{"create":{"a":1}}"#)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("not an object"), "{e}");
+    // A kind of value that JSON never produces gets the generic message,
+    // which says what was expected.
+    use serde::de::{value::BytesDeserializer, value::Error, Deserializer, Visitor};
+    let e = BytesDeserializer::<Error>::new(b"x")
+        .deserialize_any(ListVisitor("create"))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("an array of strings for `create`"), "{e}");
+    // An absent value is a null, and refused like one.
+    let e = ListVisitor("create")
+        .visit_none::<Error>()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("policy field `create`") && e.contains("null"),
+        "{e}"
+    );
+}
+
+#[test]
+fn methods_have_a_limit_on_their_number() {
+    let many: Vec<String> = (0..=MAX_PATTERNS).map(|i| format!("M{i}")).collect();
+    let e = validate_methods(many).unwrap_err().to_string();
+    assert!(e.contains("methods may have at most"), "{e}");
+}

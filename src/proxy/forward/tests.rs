@@ -700,3 +700,206 @@ async fn a_response_that_grows_the_buffer_arrives_whole() {
     .unwrap();
     assert!(up.body.as_slice() == body.as_bytes());
 }
+
+// ── Failures of the forward itself ───────────────────────────────────────────
+
+/// A server that reads the request, writes `reply`, and then either keeps the
+/// connection open (a target that stops answering) or closes it.
+async fn scripted_server(reply: Vec<u8>, hold: bool) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(&reply).await;
+            if hold {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        }
+    });
+    addr
+}
+
+/// Send a bare GET to `url` (allowed as 127.0.0.1) and return the error.
+async fn send_failure(url: &str, headers: ZeroizingHeaders, limits: &ForwardLimits) -> FerroError {
+    match send_request(
+        "GET",
+        &Url::parse(url).unwrap(),
+        headers,
+        None,
+        &policy("127.0.0.1"),
+        limits,
+    )
+    .await
+    {
+        Ok(_) => panic!("the forward must fail"),
+        Err(e) => e,
+    }
+}
+
+fn forward_failed(err: FerroError) -> String {
+    match err {
+        FerroError::ForwardFailed(m) => m,
+        other => panic!("expected ForwardFailed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_target_url_with_no_port_is_refused_before_a_client_is_built() {
+    // `file:` has no default port: refused, whatever the caller checked.
+    let err = send_failure("file:///etc/hostname", HashMap::new(), &limits()).await;
+    assert!(
+        matches!(&err, FerroError::InvalidTargetUrl(m) if m.contains("no port")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_header_name_or_value_the_library_cannot_carry_is_refused_without_naming_it() {
+    let addr = scripted_server(ok_reply().into_bytes(), false).await;
+    let url = format!("http://{addr}/");
+    let marker = crate::test_values::random_secret();
+    for headers in [
+        // A name with a space.
+        vec![("bad name", marker.as_str())],
+        // A value with a line break.
+        vec![("X-Ok", "a\r\nb")],
+    ] {
+        let headers: ZeroizingHeaders = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), Zeroizing::new(format!("{v}{marker}"))))
+            .collect();
+        let m = forward_failed(send_failure(&url, headers, &limits()).await);
+        assert_eq!(m, INVALID_HEADERS);
+        assert!(!m.contains(&marker));
+    }
+}
+
+#[tokio::test]
+async fn a_response_that_declares_more_than_the_limit_is_refused_unread() {
+    // limits() allows 1024 bytes.
+    let addr = body_server(vec![b'a'; 4096]).await;
+    let err = send_failure(&format!("http://{addr}/"), HashMap::new(), &limits()).await;
+    assert!(matches!(err, FerroError::ResponseTooLarge(1024)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_response_that_grows_past_the_limit_without_declaring_it_is_cut_off() {
+    // No Content-Length: only the bytes as they arrive show the size.
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+        "a".repeat(4096)
+    );
+    let addr = scripted_server(reply.into_bytes(), false).await;
+    let err = send_failure(&format!("http://{addr}/"), HashMap::new(), &limits()).await;
+    assert!(matches!(err, FerroError::ResponseTooLarge(1024)), "{err:?}");
+}
+
+#[tokio::test]
+async fn each_kind_of_send_failure_has_its_own_message_and_names_no_url() {
+    let marker = crate::test_values::random_secret();
+
+    // A target that never answers: the timeout.
+    let slow = scripted_server(Vec::new(), true).await;
+    let quick = ForwardLimits {
+        timeout: Duration::from_millis(300),
+        ..limits()
+    };
+    let m = forward_failed(
+        send_failure(
+            &format!("http://{slow}/?k={marker}"),
+            HashMap::new(),
+            &quick,
+        )
+        .await,
+    );
+    assert_eq!(m, "request to target timed out");
+
+    // A body cut short: the connection closes before the declared length.
+    let cut = scripted_server(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789".to_vec(),
+        false,
+    )
+    .await;
+    let m = forward_failed(
+        send_failure(
+            &format!("http://{cut}/?k={marker}"),
+            HashMap::new(),
+            &limits(),
+        )
+        .await,
+    );
+    assert_eq!(m, "failed to read target response");
+
+    // A target that closes the connection without answering.
+    let mute = scripted_server(Vec::new(), false).await;
+    let m = forward_failed(
+        send_failure(
+            &format!("http://{mute}/?k={marker}"),
+            HashMap::new(),
+            &limits(),
+        )
+        .await,
+    );
+    assert_eq!(m, "request to target failed");
+
+    // A scheme the client does not speak: it refuses to build the request.
+    let m = forward_failed(send_failure("ftp://127.0.0.1/?k=1", HashMap::new(), &limits()).await);
+    assert_eq!(m, "invalid request (check header names and values)");
+
+    assert!(!m.contains(&marker));
+}
+
+#[tokio::test]
+async fn the_debug_text_of_a_send_error_is_its_causes_and_never_its_url() {
+    // An error with a cause: the causes, joined.
+    let err = reqwest::Client::new()
+        .get("ftp://127.0.0.1/?k=hidden")
+        .send()
+        .await
+        .unwrap_err();
+    let text = err.without_url_ref();
+    assert!(text.contains("scheme"), "{text}");
+    assert!(
+        !text.contains("hidden") && !text.contains("127.0.0.1"),
+        "{text}"
+    );
+
+    // An error with no cause at all (a status error): a fixed text.
+    let resp = reqwest::Response::from(
+        axum::http::Response::builder()
+            .status(500)
+            .body(String::new())
+            .unwrap(),
+    );
+    let err = resp.error_for_status().unwrap_err();
+    assert_eq!(err.without_url_ref(), "unknown error");
+}
+
+#[test]
+fn a_content_encoding_header_that_is_not_text_counts_as_encoded() {
+    // Unreadable means unknown, and an unknown coding is withheld.
+    let mut up = answer(b"{}", &[]);
+    up.headers.insert(
+        reqwest::header::CONTENT_ENCODING,
+        reqwest::header::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+    );
+    assert!(up.is_content_encoded());
+}
+
+#[test]
+fn a_basic_value_that_is_not_base64_is_checked_as_it_is_and_not_decoded() {
+    let agent = crate::test_values::random_secret();
+    let secrets = [agent.as_str()];
+    // Undecodable: nothing to find inside it, so it passes.
+    assert!(with_headers(&[("Authorization", "Basic !!!not-base64!!!")])
+        .check_no_ferrowarden_credentials(&secrets)
+        .is_ok());
+    // The same undecodable form that carries the secret as it is: refused.
+    let carrying = format!("Basic !!!{agent}!!!");
+    assert!(with_headers(&[("Authorization", carrying.as_str())])
+        .check_no_ferrowarden_credentials(&secrets)
+        .is_err());
+}

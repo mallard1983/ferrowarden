@@ -442,3 +442,56 @@ async fn a_server_with_another_ca_is_refused() {
         "no request got through the handshake"
     );
 }
+
+fn answer(r: &Rig, prefix: &str, status: u16, body: Value) {
+    r.mock.with(|s| {
+        s.overrides.push(crate::vault::kv::tests::mock::Override {
+            prefix: prefix.to_string(),
+            status,
+            body: body.to_string(),
+            location: None,
+        });
+    });
+}
+
+#[tokio::test]
+async fn an_mfa_validation_that_asks_again_or_gives_no_token_is_not_a_sign_in() {
+    let r = rig().await;
+    // The store asks for the second factor again.
+    answer(
+        &r,
+        "sys/mfa/validate",
+        200,
+        json!({"auth": {"client_token": "", "policies": null,
+            "mfa_requirement": {"mfa_request_id": "again",
+                "mfa_constraints": {"e": {"any": [totp("m1")]}}}}}),
+    );
+    assert_eq!(
+        r.kv.validate("id", "m1", "123456").await.err(),
+        Some(KvError::InvalidCredentials)
+    );
+    // A requirement the UI cannot complete.
+    r.mock.with(|s| s.overrides.clear());
+    answer(
+        &r,
+        "sys/mfa/validate",
+        200,
+        json!({"auth": {"client_token": "", "policies": null,
+            "mfa_requirement": {"mfa_request_id": "again",
+                "mfa_constraints": {"e": {"any": [other("duo", "d1")]}}}}}),
+    );
+    assert_eq!(
+        r.kv.validate("id", "m1", "123456").await.err(),
+        Some(KvError::InvalidCredentials)
+    );
+}
+
+#[tokio::test]
+async fn the_sentinel_question_fails_closed_when_the_store_limits_or_is_down() {
+    let r = rig().await;
+    answer(&r, "sys/capabilities-self", 429, json!({}));
+    assert_eq!(r.kv.authorized("a-token").await, Err(KvError::RateLimited));
+    r.mock.with(|s| s.overrides.clear());
+    answer(&r, "sys/capabilities-self", 503, json!({}));
+    assert_eq!(r.kv.authorized("a-token").await, Err(KvError::Upstream));
+}

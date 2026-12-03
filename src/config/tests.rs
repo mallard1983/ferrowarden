@@ -807,6 +807,26 @@ fn notify_validation_covers_urls_categories_limits_and_tokens() {
 }
 
 #[test]
+fn a_url_without_a_host_is_refused_by_name_before_its_scheme() {
+    // A scheme with no host (mailto:, data:) parses; the host check names
+    // the problem before the scheme check would.
+    for raw in ["mailto:ops@example.com", "data:,x"] {
+        let mut cfg = base_config(UnlockMode::Manual);
+        cfg.ui.public_url = raw.to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ui.public_url has no host"), "{raw}: {err}");
+
+        let err = notify_cfg(|n| n.webhook_url = raw.into())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("notify.webhook_url has no host"),
+            "{raw}: {err}"
+        );
+    }
+}
+
+#[test]
 fn notify_endpoints_list_each_notifier_host_and_port() {
     let n = NotifyConfig {
         gotify_url: "https://Gotify.Example.com/".into(),
@@ -2205,4 +2225,31 @@ fn http_urls_always_have_a_host() {
             );
         }
     }
+}
+
+#[test]
+fn zero_limits_are_refused_by_name() {
+    type Tweak = fn(&mut Config);
+    let tweaks: [(&str, Tweak); 5] = [
+        ("max_response_bytes", |c| c.max_response_bytes = 0),
+        ("forward_timeout_secs", |c| c.forward_timeout_secs = 0),
+        ("rate_limit", |c| c.agent_rate_limit_per_minute = 0),
+        ("rate_limit", |c| c.admin_rate_limit_per_minute = 0),
+        ("rate_limit", |c| c.admin_rate_limit_burst = 0),
+    ];
+    for (name, tweak) in tweaks {
+        let mut cfg = base_config(UnlockMode::Manual);
+        tweak(&mut cfg);
+        let message = cfg.validate().unwrap_err().to_string();
+        assert!(message.contains(name), "{name}: {message}");
+    }
+}
+
+#[test]
+fn an_invalid_kv_login_mount_falls_back_to_the_default_mount() {
+    let ui = UiConfig {
+        kv_login_mount: "../escape".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(ui.kv_login_mount(), DEFAULT_KV_LOGIN_MOUNT);
 }

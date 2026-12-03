@@ -1382,3 +1382,22 @@ async fn approving_a_rotation_needs_an_approvers_code() {
     let (st, j) = s.decide(&id, "approve", None).await;
     assert_eq!(st, StatusCode::OK, "{j}");
 }
+
+#[tokio::test]
+async fn a_rotation_someone_else_started_while_the_request_waited_is_a_conflict_and_nothing_is_written(
+) {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let (st, resp) = approved_then_changed(&s, &token, || async {
+        // A person (or another request) put a pending value on the item.
+        let someone_elses = crate::test_values::random_secret();
+        fake(&s.state).set_next(&s.item, &someone_elses);
+    })
+    .await;
+    assert_eq!(
+        (st, resp["code"].as_str()),
+        (StatusCode::CONFLICT, Some("rotation_in_progress")),
+        "{resp}"
+    );
+    assert_eq!(fake(&s.state).rotate_calls(), Vec::<String>::new());
+}

@@ -1295,3 +1295,93 @@ async fn an_answer_without_metadata_is_paired_with_the_version_read_first() {
     assert!(!matches!(err, FerroError::VaultWriteUnknown), "{err:?}");
     assert_eq!(version_at(&r, PATH), 2);
 }
+
+// ── A pending rotation that someone has changed ───────────────────────────────
+
+/// Start a rotation on `managed/svc`; the rotation id, the id of the secret
+/// and the data as the start left it.
+async fn started_with_data(r: &Rig) -> (String, String, Json) {
+    let id = r.id("managed/svc").await;
+    let rotation = r
+        .vault
+        .rotate_start(&id, "managed/svc", random_secret().into())
+        .await
+        .unwrap();
+    (rotation, id, data_of(r, PATH))
+}
+
+#[tokio::test]
+async fn a_pending_value_that_is_spelt_twice_is_not_text_or_is_blank_is_a_conflict_for_a_person() {
+    for tamper in ["twice", "number", "blank"] {
+        let r = managed_rig_with(json!({"password": random_secret()})).await;
+        let (rotation, id, mut data) = started_with_data(&r).await;
+        match tamper {
+            "twice" => data["Ferrowarden_Next"] = json!(random_secret()),
+            "number" => data["ferrowarden_next"] = json!(5),
+            _ => data["ferrowarden_next"] = json!("   "),
+        }
+        r.mock.bump(PATH, data);
+        let err = r
+            .vault
+            .rotate_commit(&id, "managed/svc", &rotation)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FerroError::VaultConflict),
+            "{tamper}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_record_that_is_not_the_one_the_start_wrote_is_a_conflict_for_a_person() {
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
+    let (_, id, mut data) = started_with_data(&r).await;
+    // Another record naming the version the start made: the secret at that
+    // version has the first record, not this one.
+    let other = map::RotationRecord::new(version_at(&r, PATH)).unwrap();
+    data["ferrowarden_rotation"] = json!(other.to_text().unwrap());
+    r.mock.bump(PATH, data);
+    let err = r
+        .vault
+        .rotate_commit(&id, "managed/svc", &other.id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FerroError::VaultConflict), "{err:?}");
+}
+
+// ── A long creator name ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_long_creator_name_is_cut_on_a_character_boundary() {
+    let r = managed_rig().await.synced().await;
+    let mut new = new_login("long", &random_secret());
+    // 3-byte characters: 512 is not a boundary.
+    new.created_by = "\u{20ac}".repeat(300);
+    r.vault.create_login(new).await.unwrap();
+    let custom = custom_of(&r, "agents/managed/long");
+    let by = custom["ferrowarden_created_by"].as_str().unwrap();
+    assert_eq!(
+        by,
+        "\u{20ac}".repeat(170),
+        "510 bytes: the whole characters that fit"
+    );
+}
+
+// ── What a write says in the log (a subscriber is installed) ─────────────────
+
+fn listening() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish(),
+    )
+}
+
+#[test]
+fn the_half_made_create_and_the_unknown_outcome_are_said_in_the_log() {
+    let _log = listening();
+    a_binding_that_cannot_be_written_leaves_the_data_and_says_so();
+    a_create_whose_data_write_has_an_unknown_outcome_is_unfinished();
+}

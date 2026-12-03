@@ -1118,7 +1118,7 @@ pub async fn key_draft(
     )
 }
 
-const POLICY_CHANGED_TEXT: &str = "This key's policy was changed by someone else while you were     editing. Review the current policy and save again.";
+const POLICY_CHANGED_TEXT: &str = "This key's policy was changed by someone else while you were editing. Review the current policy and save again.";
 
 /// The edit page after a save that was bound to a policy no longer stored:
 /// nothing was saved, the current policy is shown, and the draft is still in

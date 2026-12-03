@@ -515,3 +515,22 @@ fn rotate_roundtrips_and_a_changed_policy_writes_it() {
     key.set_policy(&wider);
     assert_eq!(key.rotate, Some(vec![]));
 }
+
+#[test]
+fn a_path_without_a_file_name_is_refused_and_touches_nothing() {
+    // `..` names no file.
+    let err = write_atomic(Path::new(".."), b"data").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn a_bare_file_name_is_written_in_the_current_directory() {
+    // No parent to create: the temporary file goes next to it, in ".". A name
+    // of this test's own, removed afterwards.
+    let name = format!("fw-test-write-atomic-{}", uuid::Uuid::new_v4().simple());
+    let wrote = write_atomic(Path::new(&name), b"data");
+    let read = std::fs::read(&name);
+    let _ = std::fs::remove_file(&name);
+    wrote.unwrap();
+    assert_eq!(read.unwrap(), b"data");
+}

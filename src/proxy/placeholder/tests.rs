@@ -371,3 +371,31 @@ fn a_brace_pair_before_a_placeholder_does_not_hide_it() {
     assert_eq!(occ.len(), 1);
     assert_eq!(&s[occ[0].start..occ[0].end], "{{vault:a}}");
 }
+
+#[test]
+fn every_selector_has_its_own_text_and_it_parses_back() {
+    for (selector, text) in [
+        (Selector::Username, "username"),
+        (Selector::Totp, "totp"),
+        (Selector::Notes, "notes"),
+        (Selector::Next, "next"),
+    ] {
+        assert_eq!(selector.text().as_deref(), Some(text));
+        assert_eq!(one(&format!("{{{{vault:x:{text}}}}}")), ph("x", selector));
+    }
+}
+
+#[test]
+fn a_quoted_name_that_ends_on_a_backslash_is_malformed() {
+    for bad in [
+        r"{{vault:'abc\",
+        r"{{vault:x:field:'abc\",
+        r"{{vault:'abc\}}",
+    ] {
+        let err = scan(bad).unwrap_err();
+        assert!(
+            matches!(err, FerroError::MalformedPlaceholder(_)),
+            "{bad} -> {err:?}"
+        );
+    }
+}

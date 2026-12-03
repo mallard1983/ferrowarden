@@ -2194,7 +2194,9 @@ fn the_provider_enum_matches_the_documented_event_names() {
 
 mod admin;
 mod approvals;
+mod auth;
 mod brand;
+mod gaps;
 mod kv;
 mod local;
 mod notify;

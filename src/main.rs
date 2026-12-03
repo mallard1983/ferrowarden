@@ -376,7 +376,7 @@ async fn main() -> anyhow::Result<()> {
     }
     if state.approvers.count().unwrap_or(0) == 0 {
         tracing::info!(
-            "No approver is enrolled: approvals through the admin API and notification links need one              (ferrowarden approver add NAME, or the admin UI); the admin UI approves without"
+            "No approver is enrolled: approvals through the admin API and notification links need one (ferrowarden approver add NAME, or the admin UI); the admin UI approves without"
         );
     }
 
@@ -503,7 +503,7 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             tracing::warn!(
-                "ui.local_accounts = true: the admin UI accepts sign-in with a local account                  (a name, a password and an authenticator code kept in Ferrowarden's own file).                  This is less secure than signing in through the vault and is not the                  recommended setup"
+                "ui.local_accounts = true: the admin UI accepts sign-in with a local account (a name, a password and an authenticator code kept in Ferrowarden's own file). This is less secure than signing in through the vault and is not the recommended setup"
             );
         }
         if config.ui.insecure_http {

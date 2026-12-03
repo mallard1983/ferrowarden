@@ -2938,6 +2938,7 @@ mod approvals;
 mod cards;
 mod create;
 mod excluded;
+mod forward_gaps;
 mod reminders;
 mod rotate;
 mod session_approvals;
@@ -3022,4 +3023,123 @@ async fn startup_event_reports_the_vault_ca_bundle() {
     let d = details(&config, later);
     assert_eq!(d["vault_ca_renewal_due"], true);
     assert_eq!(d["vault_ca_certs"], 2);
+}
+
+// ── POST /v1/unlock in manual mode ──
+
+fn fake_of(state: &AppState) -> &crate::vault::fake::FakeVault {
+    match &*state.vault {
+        crate::vault::ActiveVault::Fake(f) => f,
+        _ => unreachable!("the test state uses the fake vault"),
+    }
+}
+
+#[tokio::test]
+async fn manual_unlock_opens_the_vault_and_records_it() {
+    let (app, state) = app_with_state("");
+    let password = serde_json::json!({ "password": crate::test_values::random_secret() });
+    let (s, _, j) = call(
+        &app,
+        "POST",
+        "/v1/unlock",
+        &[("x-admin-key", ADMIN_KEY)],
+        Some(&password.to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j["status"], "unlocked");
+    let e = &events_of(&state, "vault_unlock")[0];
+    assert_eq!(e["event"]["outcome"], "success");
+    assert_eq!(e["ferrowarden"]["details"]["mode"], "manual");
+}
+
+#[tokio::test]
+async fn manual_unlock_that_the_vault_refuses_is_a_recorded_failure() {
+    let (app, state) = app_with_state("");
+    fake_of(&state).fail_unlock(true);
+    let password = serde_json::json!({ "password": crate::test_values::random_secret() });
+    let (s, _, _) = call(
+        &app,
+        "POST",
+        "/v1/unlock",
+        &[("x-admin-key", ADMIN_KEY)],
+        Some(&password.to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let e = &events_of(&state, "vault_unlock")[0];
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert_eq!(e["event"]["reason"], "unlock_failed");
+}
+
+#[test]
+#[should_panic(expected = "unsupported method")]
+fn a_route_table_entry_with_an_unknown_method_stops_the_build() {
+    let _ = filter("PUT");
+}
+
+#[tokio::test]
+async fn the_router_builds_with_trusted_proxies_and_answers() {
+    let (app, _) = build_configured("", 1000, None, |cfg| {
+        cfg.trusted_proxies = "10.0.0.0/8, 192.168.1.0/24".to_string();
+    });
+    let (s, _, _) = call(&app, "GET", "/health", &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+// ── a key file that cannot be read when a key changes ──
+
+#[tokio::test]
+async fn a_key_file_that_cannot_be_read_stops_every_key_change_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    let (app, state) = build_with("", 1000, Some(path.clone()));
+    let admin_h = [("x-admin-key", ADMIN_KEY)];
+    let (id, token) = make_agent(&app, "kept").await;
+    state.set_unlocked().await;
+    let before = state.agent_keys.read().await.len();
+
+    // The file is damaged behind the proxy's back.
+    std::fs::write(&path, "not json").unwrap();
+
+    let (s, _, _) = call(
+        &app,
+        "POST",
+        "/v1/admin/keys",
+        &admin_h,
+        Some(r#"{"name":"new","credentials":["*"],"methods":["*"]}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    let (s, _, _) = call(
+        &app,
+        "DELETE",
+        &format!("/v1/admin/keys/{id}"),
+        &admin_h,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    let (s, _, _) = call(
+        &app,
+        "PATCH",
+        &format!("/v1/admin/keys/{id}"),
+        &admin_h,
+        Some(r#"{"methods":["GET"]}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Nothing was created, revoked or narrowed in memory, and the key still
+    // works as before.
+    assert_eq!(state.agent_keys.read().await.len(), before);
+    let (s, _, _) = call(
+        &app,
+        "GET",
+        "/v1/credentials",
+        &[("x-agent-key", &token)],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
 }

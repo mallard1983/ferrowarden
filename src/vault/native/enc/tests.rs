@@ -364,3 +364,23 @@ fn generated_keys_are_64_bytes_and_differ() {
     assert_eq!(&again.to_bytes()[..], &a.to_bytes()[..]);
     assert_eq!(EncError::Random.code(), "random_failure");
 }
+
+#[test]
+fn padding_and_rsa_failures_share_one_label_and_the_display_is_the_label() {
+    assert_eq!(EncError::BadPadding.code(), "decrypt_failure");
+    assert_eq!(EncError::RsaFailure.code(), "decrypt_failure");
+    assert_eq!(EncError::MacFailure.to_string(), "mac_failure");
+    assert_eq!(EncError::RsaFailure.to_string(), "decrypt_failure");
+}
+
+#[test]
+fn debug_of_an_rsa_encstring_names_the_type_only() {
+    assert_eq!(
+        format!("{:?}", EncString::RsaOaepSha256(vec![7; 4])),
+        "EncString(type 3)"
+    );
+    assert_eq!(
+        format!("{:?}", EncString::RsaOaepSha1(vec![7; 4])),
+        "EncString(type 4)"
+    );
+}

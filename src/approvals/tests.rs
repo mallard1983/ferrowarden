@@ -1647,3 +1647,167 @@ fn the_event_names_none_one_or_several_decisions() {
     assert_eq!(two["approvals"].as_array().unwrap().len(), 2);
     assert!(two.get("approval_id").is_none());
 }
+
+// ── The ordering of what is cleared and swept, grants that overlap ───────────
+
+#[test]
+fn what_is_cleared_or_swept_comes_out_in_a_stable_order() {
+    let s = store();
+    let a = Ask::new("k1", "https://pve.example.com:8006/x");
+    // Two grants and two open approvals, created at different times.
+    let (g1, _, _w1) = pending_id(a.check(&s, &["a"], &cfg(), t0()));
+    approve(&s, &g1, 1, t0());
+    let (g2, _, _w2) = pending_id(a.check(&s, &["b"], &cfg(), t0() + secs(1)));
+    approve(&s, &g2, 1, t0() + secs(1));
+    let (_p1, _, _w3) = pending_id(a.check(&s, &["c"], &cfg(), t0() + secs(2)));
+    let (_p2, _, _w4) = pending_id(a.check(&s, &["d"], &cfg(), t0() + secs(3)));
+
+    let swept = s.sweep(t0() + secs(cfg().pending_ttl_secs as i64 + 100));
+    assert_eq!(swept.grants.len(), 2);
+    assert_eq!(swept.expired.len(), 2);
+    assert!(swept.grants[0].id < swept.grants[1].id);
+    assert!(swept.expired[0].created < swept.expired[1].created);
+
+    // The same for clearing one key.
+    let (g1, _, _w5) = pending_id(a.check(&s, &["a"], &cfg(), t0()));
+    approve(&s, &g1, 30, t0());
+    let (g2, _, _w6) = pending_id(a.check(&s, &["b"], &cfg(), t0() + secs(1)));
+    approve(&s, &g2, 30, t0() + secs(1));
+    let (_p1, _, _w7) = pending_id(a.check(&s, &["c"], &cfg(), t0() + secs(2)));
+    let (_p2, _, _w8) = pending_id(a.check(&s, &["d"], &cfg(), t0() + secs(3)));
+    let cleared = s.clear_key("k1");
+    assert_eq!((cleared.grants.len(), cleared.pending.len()), (2, 2));
+    assert!(cleared.grants[0].id < cleared.grants[1].id);
+    assert!(cleared.pending[0].created < cleared.pending[1].created);
+}
+
+#[test]
+fn of_two_grants_that_cover_an_item_the_one_that_lasts_longer_is_named() {
+    let s = store();
+    let a = Ask::new("k1", "https://pve.example.com:8006/x");
+    // Both approvals are open before either is decided, so that both name `a`.
+    let (one, _, _w1) = pending_id(a.check(&s, &["a", "b"], &cfg(), t0()));
+    let (two, _, _w2) = pending_id(a.check(&s, &["a", "c"], &cfg(), t0()));
+    let short = s
+        .approve(&one, "g-short".into(), 5, &dec("alice"), t0())
+        .unwrap()
+        .1;
+    let long = s
+        .approve(&two, "g-long".into(), 50, &dec("bob"), t0())
+        .unwrap()
+        .1;
+    assert!(long.expires > short.expires);
+    match a.check(&s, &["a"], &cfg(), t0() + secs(10)) {
+        Check::Granted(by) => assert_eq!(by[0].grant_id.as_deref(), Some("g-long")),
+        _ => panic!("not granted"),
+    }
+}
+
+#[test]
+fn a_reused_approval_collects_the_sessions_its_requests_came_in_through_once_each() {
+    let s = store();
+    let via = |session: &str| SessionVia {
+        session: session.into(),
+        item: "pve".into(),
+    };
+    let first = Limits {
+        caps: BTreeMap::new(),
+        via: vec![via("one")],
+    };
+    let (id, _, _g1) = pending_id(check_capped(&s, &["pve"], &first, &cfg(), t0()));
+    let second = Limits {
+        caps: BTreeMap::new(),
+        via: vec![via("one"), via("two")],
+    };
+    let (again, created, _g2) = pending_id(check_capped(&s, &["pve"], &second, &cfg(), t0()));
+    assert_eq!((again.as_str(), created), (id.as_str(), false));
+    assert_eq!(s.get(&id, t0()).unwrap().via, [via("one"), via("two")]);
+}
+
+#[test]
+fn a_source_item_that_is_also_used_directly_keeps_the_smaller_cap_and_both_reasons() {
+    use crate::sessions::sources::{Inherited, InheritedItem};
+    use crate::vault::model::CredentialEntry;
+    let policy =
+        KeyPolicy::from_raw(vec!["*".into()], vec!["*".into()], vec![], vec![], vec![]).unwrap();
+    let inherit = |id: &str, reasons: Reasons, cap: u32| InheritedItem {
+        id: id.into(),
+        reasons,
+        cap,
+    };
+    let inherited = Inherited {
+        items: [
+            (
+                "shared".to_string(),
+                inherit(
+                    "id-shared",
+                    Reasons {
+                        key_policy: true,
+                        ..Reasons::default()
+                    },
+                    5,
+                ),
+            ),
+            (
+                "only_session".to_string(),
+                inherit(
+                    "id-only",
+                    Reasons {
+                        vault_field: true,
+                        ..Reasons::default()
+                    },
+                    20,
+                ),
+            ),
+        ]
+        .into(),
+        via: vec![],
+    };
+    // The request itself names `shared`, without a reason of its own.
+    let placeholders: std::collections::BTreeSet<_> = [crate::proxy::placeholder::Placeholder {
+        item: "shared".into(),
+        selector: crate::proxy::placeholder::Selector::Password,
+    }]
+    .into();
+    let credentials: crate::vault::model::CredentialMap = [(
+        "shared".to_string(),
+        vec![CredentialEntry::login(
+            "vault-shared",
+            &["https://pve.example.com"],
+        )],
+    )]
+    .into();
+    let plan = crate::proxy::check_credentials(
+        &placeholders,
+        &credentials,
+        &Url::parse("https://pve.example.com/").unwrap(),
+        crate::proxy::HostRules {
+            enforce_hosts: false,
+            allow_http: false,
+        },
+    )
+    .unwrap();
+    let (required, limits) = requirements(&policy, &plan, &inherited, 60);
+    assert_eq!(limits.cap_of("shared", 60), 5, "the smaller cap wins");
+    assert_eq!(limits.cap_of("only_session", 60), 20);
+    assert!(required["shared"].key_policy && required["only_session"].vault_field);
+
+    // The id of an item the request names comes from the request; the id of
+    // one only the session names comes from the session.
+    let item_ids: BTreeMap<String, String> =
+        [("shared".to_string(), "vault-shared".to_string())].into();
+    let sources = session_sources(&required, &limits, &item_ids, &inherited, 60);
+    let ids: Vec<_> = sources
+        .iter()
+        .map(|s| (s.item.as_str(), s.item_id.as_str()))
+        .collect();
+    assert_eq!(
+        ids,
+        [("only_session", "id-only"), ("shared", "vault-shared")]
+    );
+    // An item with an id nowhere is left out.
+    let none = Inherited::default();
+    let sources = session_sources(&required, &limits, &item_ids, &none, 60);
+    let ids: Vec<_> = sources.iter().map(|s| s.item.as_str()).collect();
+    assert_eq!(ids, ["shared"]);
+}

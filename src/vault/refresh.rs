@@ -247,7 +247,7 @@ pub fn check_managed_at_startup(managed: &ManagedState) -> Result<(), String> {
     match managed {
         ManagedState::Off | ManagedState::Usable(_) => Ok(()),
         ManagedState::Unavailable { problem, .. } => Err(format!(
-            "vault.managed.collection is set, but {}. Fix the collection or the account's access              to it in Vaultwarden, or unset vault.managed.collection to switch creating off",
+            "vault.managed.collection is set, but {}. Fix the collection or the account's access to it in Vaultwarden, or unset vault.managed.collection to switch creating off",
             problem.describe()
         )),
     }

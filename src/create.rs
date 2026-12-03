@@ -172,9 +172,8 @@ impl CreatePayload {
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(invalid(format!("uris[{i}] must be an http or https URL")));
             }
-            if url.host_str().is_none() {
-                return Err(invalid(format!("uris[{i}] has no host")));
-            }
+            // An http or https URL always has a host (the url crate refuses
+            // one without): see config::tests::http_urls_always_have_a_host.
             if !url.username().is_empty() || url.password().is_some() {
                 return Err(invalid(format!(
                     "uris[{i}] may not contain a username or password"

@@ -100,3 +100,18 @@ async fn xff_is_read_across_every_field_in_order() {
         "10.0.0.7"
     );
 }
+
+#[tokio::test]
+async fn a_handler_without_the_layer_gets_a_loopback_context() {
+    // The extractor falls back to a detached context rather than failing.
+    let app = Router::new().route(
+        "/ip",
+        get(|ctx: RequestContext| async move { format!("{} {}", ctx.client_ip, ctx.peer_ip) }),
+    );
+    let resp = app
+        .oneshot(HttpRequest::get("/ip").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"127.0.0.1 127.0.0.1");
+}

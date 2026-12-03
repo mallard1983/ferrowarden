@@ -104,3 +104,150 @@ async fn a_public_certificate_is_refused_when_a_ca_file_is_set() {
     let client = Api::new("https://localhost", "").unwrap().client;
     assert!(client.get("https://example.com/").send().await.is_ok());
 }
+
+#[test]
+fn a_raw_collection_debug_prints_the_id_and_not_the_name() {
+    let c: RawCollection = serde_json::from_str(
+        r#"{"id":"col1","organizationId":"o","name":"2.secretname|x|y","readOnly":false}"#,
+    )
+    .unwrap();
+    let shown = format!("{c:?}");
+    assert!(shown.contains("col1"), "{shown}");
+    assert!(!shown.contains("secretname"), "{shown}");
+}
+
+#[test]
+fn a_ca_file_that_is_not_pem_or_holds_no_certificate_is_refused() {
+    for body in ["not a certificate at all", ""] {
+        let f = ca_file_with(body);
+        let err = Api::new("https://vaultwarden", f.path().to_str().unwrap())
+            .err()
+            .unwrap();
+        assert!(err.contains("vault.ca_file"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn an_item_id_that_is_not_an_id_never_reaches_the_network() {
+    // The base is not listening: the answer must come before any request.
+    let api = Api::new("https://127.0.0.1:1", "").unwrap();
+    for bad in ["", "../x", "a/b", "a?b", "a b"] {
+        assert_eq!(
+            api.get_cipher("t", bad).await.err(),
+            Some(ApiError::BadResponse)
+        );
+        assert_eq!(
+            api.put_cipher("t", bad, &serde_json::json!({})).await.err(),
+            Some(ApiError::Refused)
+        );
+    }
+}
+
+// ── Answers a real server would not send, and one that cannot be reached ─────
+
+/// A server that answers every request with `reply`, bytes as they are.
+async fn raw_server(reply: Vec<u8>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let (mut buf, mut got) = (vec![0u8; 4096], Vec::new());
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let _ = socket.write_all(&reply).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n").into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+#[tokio::test]
+async fn a_revision_that_is_not_a_number_or_is_too_big_is_a_bad_response() {
+    let not_a_number = raw_server(http("200 OK", "Content-Length: 3\r\n", b"abc")).await;
+    let api = Api::new(&not_a_number, "").unwrap();
+    assert_eq!(api.revision_date("t").await, Err(ApiError::BadResponse));
+
+    // Longer than the limit, and said so up front.
+    let long = raw_server(http("200 OK", "Content-Length: 2000\r\n", &[b'1'; 2000])).await;
+    let api = Api::new(&long, "").unwrap();
+    assert_eq!(api.revision_date("t").await, Err(ApiError::BadResponse));
+
+    // Longer than the limit without saying so: sent in pieces.
+    let mut chunked = Vec::new();
+    for _ in 0..2 {
+        chunked.extend_from_slice(b"258\r\n");
+        chunked.extend_from_slice(&[b'1'; 600]);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+    let pieces = raw_server(http("200 OK", "Transfer-Encoding: chunked\r\n", &chunked)).await;
+    let api = Api::new(&pieces, "").unwrap();
+    assert_eq!(api.revision_date("t").await, Err(ApiError::BadResponse));
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_read_that_is_not_about_a_missing_item_is_unavailable() {
+    let other = raw_server(http(
+        "400 Bad Request",
+        "Content-Type: application/json\r\nContent-Length: 28\r\n",
+        br#"{"message":"something else"}"#,
+    ))
+    .await;
+    let api = Api::new(&other, "").unwrap();
+    assert_eq!(
+        api.get_cipher("t", "c1").await.err(),
+        Some(ApiError::Unavailable)
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_be_reached_is_unavailable_for_every_call() {
+    // Nothing listens on port 1.
+    let api = Api::new("http://127.0.0.1:1", "").unwrap();
+    assert_eq!(
+        api.login("user.x", "secret-not-used").await.err(),
+        Some(ApiError::Unavailable)
+    );
+    assert_eq!(api.revision_date("t").await, Err(ApiError::Unavailable));
+    assert_eq!(
+        api.get_cipher("t", "c1").await.err(),
+        Some(ApiError::Unavailable)
+    );
+    assert_eq!(
+        api.put_cipher("t", "c1", &serde_json::json!({}))
+            .await
+            .err(),
+        Some(ApiError::Unavailable)
+    );
+    assert_eq!(
+        api.create_cipher("t", &serde_json::json!({})).await.err(),
+        Some(ApiError::Unavailable)
+    );
+}
+
+#[test]
+fn a_pem_block_that_does_not_decode_is_not_a_certificate_bundle() {
+    let f =
+        ca_file_with("-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n");
+    let err = Api::new("https://vaultwarden", f.path().to_str().unwrap())
+        .err()
+        .unwrap();
+    assert!(err.contains("vault.ca_file"), "{err}");
+}

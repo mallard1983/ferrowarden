@@ -284,11 +284,8 @@ impl KvConfig {
                 return err(format!(
                     "vault.kv.managed_prefix must be under vault.kv.prefix ({}), so that what \
                      Ferrowarden may write is always something it can read",
-                    if prefix.is_empty() {
-                        "the whole mount"
-                    } else {
-                        &prefix
-                    }
+                    // Never empty here: every path is under an empty prefix.
+                    prefix
                 ));
             }
             if managed == prefix {

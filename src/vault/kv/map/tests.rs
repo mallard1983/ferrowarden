@@ -799,3 +799,102 @@ fn a_snapshot_is_written_back_as_it_was_read() {
     let snap = parse_snapshot(br#"{"data":{"data":{"a":"1"}}}"#).unwrap();
     assert_eq!(snap.version, None);
 }
+
+// ── What the value readers do with every JSON type ────────────────────────────
+
+fn envelope(inner: &str) -> Vec<u8> {
+    format!(r#"{{"data":{{"data":{inner},"metadata":{{"version":1}}}}}}"#).into_bytes()
+}
+
+#[test]
+fn every_json_type_is_read_as_not_text_by_all_three_readers() {
+    // A negative number, a fraction and an object take paths that a text, a
+    // boolean, a positive integer and a list do not.
+    let body = envelope(r#"{"neg":-5,"frac":1.5,"obj":{"a":{"b":[1,2]}},"t":"x"}"#);
+    let shape = parse_shape(&body).unwrap();
+    assert_eq!(shape["neg"], Shape::Other);
+    assert_eq!(shape["frac"], Shape::Other);
+    assert_eq!(shape["obj"], Shape::Other);
+    assert!(matches!(shape["t"], Shape::Text { .. }));
+    let values = parse_values(&body).unwrap();
+    assert_eq!(values["neg"].shape(), Shape::Other);
+    assert_eq!(values["frac"].shape(), Shape::Other);
+    assert_eq!(values["obj"].shape(), Shape::Other);
+    let held = parse_snapshot(&body).unwrap().data;
+    assert_eq!(held["neg"].shape(), Shape::Other);
+    assert_eq!(serde_json::to_value(&held["neg"]).unwrap(), json!(-5));
+    assert_eq!(serde_json::to_value(&held["frac"]).unwrap(), json!(1.5));
+    assert_eq!(held["t"].text(), Some("x"));
+}
+
+#[test]
+fn an_owned_string_is_read_like_a_borrowed_one() {
+    // `from_value` hands the visitors an owned `String` (a request body is
+    // read from a slice and never does).
+    let text = crate::test_values::random_secret();
+    let v = serde_json::Value::String(text.clone());
+    assert_eq!(
+        serde_json::from_value::<Shape>(v.clone()).unwrap(),
+        Shape::Text {
+            empty: false,
+            blank: false
+        }
+    );
+    match serde_json::from_value::<Value>(v.clone()).unwrap() {
+        Value::Text(t) => assert_eq!(t.as_str(), text),
+        Value::Other => panic!("a string is text"),
+    }
+    assert_eq!(
+        serde_json::from_value::<Held>(v).unwrap().text(),
+        Some(text.as_str())
+    );
+}
+
+#[test]
+fn a_value_of_a_kind_the_readers_do_not_accept_is_an_error_naming_the_expectation() {
+    use serde::de::value::{BytesDeserializer, Error as ValueError};
+    use serde::Deserialize;
+    let bytes = BytesDeserializer::<ValueError>::new(b"x");
+    assert!(Shape::deserialize(bytes)
+        .unwrap_err()
+        .to_string()
+        .contains("a JSON value"));
+    let bytes = BytesDeserializer::<ValueError>::new(b"x");
+    assert!(Value::deserialize(bytes)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("a JSON value"));
+    let bytes = BytesDeserializer::<ValueError>::new(b"x");
+    assert!(Held::deserialize(bytes)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("a JSON value"));
+}
+
+#[test]
+fn the_probe_refuses_a_repeated_key_and_too_many_keys() {
+    assert!(matches!(
+        parse_probe(br#"{"data":{"data":{"a":"1","a":"2"},"metadata":{"version":1}}}"#),
+        Err(DataError::Malformed)
+    ));
+    let many: serde_json::Map<String, serde_json::Value> = (0..=MAX_DATA_KEYS)
+        .map(|i| (format!("k{i}"), json!("v")))
+        .collect();
+    assert!(matches!(
+        parse_probe(&data_body(serde_json::Value::Object(many))),
+        Err(DataError::Malformed)
+    ));
+}
+
+#[test]
+fn a_key_for_this_process_alone_is_said_in_the_log() {
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish(),
+    );
+    without_a_keys_file_the_key_is_for_this_process_and_nothing_is_written();
+}

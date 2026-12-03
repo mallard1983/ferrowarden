@@ -196,3 +196,26 @@ fn the_secret_comparison_matches_only_the_same_value() {
     let empty = String::new();
     assert!(!constant_time_eq(&secret, &empty));
 }
+
+#[test]
+fn a_forward_ca_file_that_is_not_pem_stops_the_start_without_showing_it() {
+    let dir = std::env::temp_dir().join(format!("ferrowarden-ca-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = crate::test_values::random_secret();
+    let bad = dir.join("bad.pem");
+    // A certificate block whose body is not base64.
+    std::fs::write(
+        &bad,
+        format!("-----BEGIN CERTIFICATE-----\n{marker}!!!\n-----END CERTIFICATE-----\n"),
+    )
+    .unwrap();
+    let mut c = test_config();
+    c.forward_ca_file = bad.to_string_lossy().into_owned();
+    match forward_roots(&c) {
+        Err(FerroError::Config(m)) => {
+            assert!(m.contains("not a PEM certificate bundle"), "{m}");
+            assert!(!m.contains(&marker));
+        }
+        other => panic!("{other:?}"),
+    }
+}

@@ -2026,6 +2026,7 @@ async fn the_sync_reads_collections_and_collection_ids_of_the_real_shape() {
 }
 
 mod cards;
+mod gaps;
 mod rotation;
 
 /// Vaultwarden's stale-write predicate (1.35 to 1.37): a write naming

@@ -768,11 +768,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         config.approvers_file.as_deref(),
         config.keys_file.as_deref(),
     );
-    if let (Some(keys), Some(p)) = (config.keys_file.as_deref(), path.as_deref()) {
-        if same_file(keys, p) {
-            eprintln!("ferrowarden approver: the approver store resolves to the key file: set approvers_file to another path");
-            return 1;
-        }
+    if let Err(e) = config.check_store_paths() {
+        eprintln!("ferrowarden approver: {e}");
+        return 1;
     }
     run_cli_at(args, path, &mut std::io::stdout(), &mut std::io::stderr())
 }

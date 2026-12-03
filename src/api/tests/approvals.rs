@@ -1827,3 +1827,103 @@ async fn a_store_that_cannot_be_read_at_startup_is_not_reported_as_no_locks() {
     );
     assert!(events_of(&s.state, "approver_locked").is_empty());
 }
+
+#[tokio::test]
+async fn a_new_approval_over_the_held_limit_is_announced_and_answers_pending_at_once() {
+    let s = setup(|c| {
+        c.approval.wait_secs = 20;
+        c.approval.max_waiters_per_key = 1;
+    })
+    .await;
+    let (_, token) = s.key("agent-a", r#"["policy_*"]"#).await;
+    let held = spawn_forward(&s, &token, s.payload("sensitive"));
+    let open = s.wait_for_pending(1).await;
+    // A different item opens its own approval, but the key already holds its
+    // one request: this one is not held, and the approval is announced all the same.
+    let started = std::time::Instant::now();
+    let (st, r) = fwd(&s.app, &token, s.payload("policy_item")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(r["code"], "approval_pending");
+    assert_ne!(r["approval_id"], open[0].id.as_str());
+    assert!(started.elapsed() < HELD_FOR_20, "not held");
+    assert_eq!(s.pending().len(), 2);
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 2);
+    held.abort();
+}
+
+// ── The decisions the service refuses ─────────────────────────────────────────
+
+fn api_caller(
+    ctx: &crate::middleware::request_context::RequestContext,
+) -> crate::api::key_service::Caller<'_> {
+    crate::api::key_service::Caller {
+        ctx,
+        via: crate::api::key_service::Via::Api,
+    }
+}
+
+#[tokio::test]
+async fn an_id_that_cannot_be_one_is_not_pending_to_approve_deny_or_revoke() {
+    use crate::api::approval_service as svc;
+    let s = setup(|_| {}).await;
+    let ctx = crate::middleware::request_context::RequestContext::new([127, 0, 0, 1].into());
+    for bad in ["", "has space", "../x", &"a".repeat(65)] {
+        assert!(matches!(
+            svc::approve_create(&s.state, api_caller(&ctx), bad, "tester"),
+            Err(crate::error::FerroError::ApprovalNotPending)
+        ));
+        assert!(matches!(
+            svc::deny(&s.state, api_caller(&ctx), bad, "tester"),
+            Err(crate::error::FerroError::ApprovalNotPending)
+        ));
+        assert!(matches!(
+            svc::revoke_grant(&s.state, api_caller(&ctx), bad, "tester"),
+            Err(crate::error::FerroError::GrantNotFound)
+        ));
+    }
+    // Each refusal is an event, none is a success.
+    let granted = events_of(&s.state, "approval_granted");
+    assert_eq!(granted.len(), 4);
+    assert!(granted.iter().all(|e| e["event"]["outcome"] == "failure"));
+}
+
+#[tokio::test]
+async fn a_well_formed_id_that_is_not_pending_is_a_recorded_refusal_to_approve() {
+    use crate::api::approval_service as svc;
+    let s = setup(|_| {}).await;
+    let ctx = crate::middleware::request_context::RequestContext::new([127, 0, 0, 1].into());
+    // An approval that is not there, decided with a well-formed id: the
+    // failure is recorded as an approval_granted event naming the approver.
+    let by = "tester";
+    let id = "a".repeat(22);
+    let r = svc::approve(&s.state, api_caller(&ctx), &id, 5, by);
+    assert!(matches!(
+        r,
+        Err(crate::error::FerroError::ApprovalNotPending)
+    ));
+    let ev = &events_of(&s.state, "approval_granted")[0];
+    assert_eq!(ev["event"]["outcome"], "failure");
+    assert_eq!(ev["ferrowarden"]["details"]["approver"], by);
+}
+
+#[tokio::test]
+async fn an_approver_store_that_cannot_be_read_refuses_the_decision_and_counts_no_wrong_code() {
+    use crate::api::approval_service as svc;
+    let dir = tempfile::tempdir().unwrap();
+    // A directory where the store's file should be.
+    let broken = dir.path().join("approvers.json");
+    std::fs::create_dir(&broken).unwrap();
+    let s = setup(|c| c.approvers_file = Some(broken.clone())).await;
+    let ctx = crate::middleware::request_context::RequestContext::new([127, 0, 0, 1].into());
+    let held = held_forward(&s, "agent-a").await;
+    let r = svc::verify_approver_code(&s.state, api_caller(&ctx), &held, "alice", "000000").await;
+    assert!(
+        matches!(r, Err(crate::error::FerroError::Internal(_))),
+        "{r:?}"
+    );
+    // The failure names the approval; nothing was approved.
+    let ev = &events_of(&s.state, "approval_granted")[0];
+    assert_eq!(ev["event"]["outcome"], "failure");
+    assert_eq!(ev["ferrowarden"]["details"]["approval_id"], held.as_str());
+    assert_eq!(s.pending().len(), 1);
+}

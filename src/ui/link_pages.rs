@@ -509,4 +509,14 @@ mod token_tests {
             assert!(!form_token_ok(&key, "abc", bad, 1_000), "{bad}");
         }
     }
+
+    #[test]
+    fn a_tag_that_splits_a_multibyte_character_is_refused_not_a_panic() {
+        let key = random_key();
+        // 64 bytes: 'a', a two-byte character, then 61 more: the second pair
+        // of hex digits would start inside the character.
+        let tag = format!("a\u{e9}{}", "a".repeat(61));
+        assert_eq!(tag.len(), 64);
+        assert!(!form_token_ok(&key, "abc", &format!("2000.{tag}"), 1_000));
+    }
 }

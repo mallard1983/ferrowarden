@@ -346,3 +346,37 @@ fn failed_flush_keeps_lines_for_a_retry() {
 "
     );
 }
+
+#[test]
+fn every_named_syslog_facility_has_its_rfc_5424_code() {
+    let table = [
+        ("kern", 0),
+        ("user", 1),
+        ("mail", 2),
+        ("daemon", 3),
+        ("auth", 4),
+        ("security", 4),
+        ("syslog", 5),
+        ("lpr", 6),
+        ("news", 7),
+        ("uucp", 8),
+        ("cron", 9),
+        ("authpriv", 10),
+        ("ftp", 11),
+        ("local0", 16),
+        ("local1", 17),
+        ("local2", 18),
+        ("local3", 19),
+        ("local4", 20),
+        ("local5", 21),
+        ("local6", 22),
+        ("local7", 23),
+    ];
+    for (name, code) in table {
+        assert_eq!(parse_facility(name).unwrap(), code, "{name}");
+        assert_eq!(
+            parse_facility(&format!(" {} ", name.to_uppercase())).unwrap(),
+            code
+        );
+    }
+}

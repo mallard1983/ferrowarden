@@ -166,3 +166,46 @@ async fn middleware_emits_one_aggregated_event_for_a_burst_of_429s() {
     assert_eq!(v["ferrowarden"]["details"]["limiter"], "agent");
     assert_eq!(v["ferrowarden"]["details"]["suppressed"], 0);
 }
+
+#[test]
+fn a_limiter_can_be_made_without_a_runtime() {
+    // No Tokio runtime here: the sweeper is simply not started.
+    let limiter = new_limiter(60, 2);
+    let ip = ip(1);
+    assert!(limiter.check_key(&ip).is_ok());
+    assert!(limiter.check_key(&ip).is_ok());
+    assert!(limiter.check_key(&ip).is_err());
+}
+
+#[tokio::test]
+async fn the_event_carries_the_429s_of_addresses_that_could_not_be_tracked() {
+    use axum::{body::Body, http::Request as HttpRequest, middleware, routing::get, Router};
+    use tower::ServiceExt;
+
+    let events = Arc::new(EventLog::buffer_only(100));
+    let state = LimitState::new("agent", 1, 1, events.clone());
+    // A full table of old reports, and two more addresses that found no room.
+    let old = Instant::now()
+        .checked_sub(REPORT_WINDOW + Duration::from_secs(1))
+        .expect("the clock has run for longer than a report window");
+    for i in 0..REPORT_TABLE_HARD_CAP as u32 {
+        assert_eq!(state.reports.note(nth_ip(i), old), Some(0));
+    }
+    assert_eq!(state.reports.note(nth_ip(u32::MAX), old), None);
+    assert_eq!(state.reports.note(nth_ip(u32::MAX - 1), old), None);
+
+    let app = Router::new()
+        .route("/", get(|| async { "ok" }))
+        .layer(middleware::from_fn(rate_limit))
+        .layer(Extension(state));
+    for _ in 0..2 {
+        app.clone()
+            .oneshot(HttpRequest::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+    }
+    let recent = events.recent(10);
+    assert_eq!(recent.len(), 1);
+    let v = serde_json::to_value(&*recent[0]).unwrap();
+    assert_eq!(v["ferrowarden"]["details"]["suppressed_other_clients"], 2);
+}

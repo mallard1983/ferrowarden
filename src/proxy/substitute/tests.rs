@@ -776,3 +776,81 @@ fn a_substituted_string_is_built_without_growing() {
     assert!(out.as_str() == format!("Bearer {long}!"));
     assert_eq!(out.capacity(), out.len());
 }
+
+#[test]
+fn a_linked_field_on_an_item_that_is_not_a_login_is_unknown() {
+    // A linked field reads the login's own username or password: with no
+    // login there is nothing for it to link to.
+    let mut n = CredentialEntry::login("7", &["https://n.example"]);
+    n.kind = ItemKind::SecureNote;
+    n.has_password = false;
+    n.fields = vec![
+        FieldInfo {
+            name: "lu".into(),
+            kind: FieldKind::LinkedUsername,
+        },
+        FieldInfo {
+            name: "lp".into(),
+            kind: FieldKind::LinkedPassword,
+        },
+    ];
+    for name in ["lu", "lp"] {
+        assert!(
+            matches!(
+                plan(&ph("n", Selector::Field(name.into())), &n),
+                Err(FerroError::UnknownPlaceholder(_))
+            ),
+            "{name}"
+        );
+    }
+    // On a login the same fields are fine.
+    let mut login = CredentialEntry::login("9", &["https://a.example"]);
+    login.fields = n.fields.clone();
+    for name in ["lu", "lp"] {
+        assert!(plan(&ph("n", Selector::Field(name.into())), &login).is_ok());
+    }
+}
+
+#[test]
+fn an_item_name_with_no_entries_is_unknown() {
+    // A map that names the item but holds nothing for it (a sync that
+    // dropped the last entry): the same answer as no such item.
+    let credentials = CredentialMap::from([("gone".to_string(), Vec::new())]);
+    let placeholders = BTreeSet::from([ph("gone", Selector::Password)]);
+    let err = check_credentials(
+        &placeholders,
+        &credentials,
+        &url("https://a.example/"),
+        rules(true),
+    )
+    .expect_err("an item with no entry must be refused");
+    assert!(matches!(err, FerroError::UnknownPlaceholder(_)), "{err:?}");
+}
+
+#[test]
+fn placeholders_are_substituted_inside_arrays_at_any_depth() {
+    let v = values(&[(ph("pw", Selector::Password), r#"pa"ss\word"#)]);
+    let mut out = substitute_json(
+        &json!({"list": ["{{vault:pw}}", ["x-{{vault:pw}}", 3], {"k": "{{vault:pw}}"}], "n": null}),
+        &v,
+        &SessionValues::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({"list": [r#"pa"ss\word"#, [r#"x-pa"ss\word"#, 3], {"k": r#"pa"ss\word"#}], "n": null})
+    );
+    zeroize_json(&mut out);
+}
+
+#[test]
+fn a_name_clash_inside_an_array_is_still_refused() {
+    let v = values(&[(ph("n", Selector::Username), "same")]);
+    let err = substitute_json(
+        &json!([{"same": 1, "{{vault:n:username}}": 2}]),
+        &v,
+        &SessionValues::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, FerroError::InvalidRequest(_)), "{err:?}");
+}

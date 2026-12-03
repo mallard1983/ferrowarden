@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroizing;
 
-use crate::approvers::{base32_encode, matching_step, same_file, valid_code_shape};
+use crate::approvers::{base32_encode, matching_step, valid_code_shape};
 use crate::ui::kv_login::valid_username;
 
 /// Argon2id memory in KiB (64 MiB), iterations and lanes.
@@ -562,20 +562,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         config.approvers_file.as_deref(),
         config.keys_file.as_deref(),
     );
-    if let Some(p) = path.as_deref() {
-        let approvers = crate::approvers::store_path(
-            config.approvers_file.as_deref(),
-            config.keys_file.as_deref(),
-        );
-        let clash = config
-            .keys_file
-            .as_deref()
-            .is_some_and(|keys| same_file(keys, p))
-            || approvers.as_deref().is_some_and(|a| same_file(a, p));
-        if clash {
-            eprintln!("ferrowarden ui-account: the account store resolves to the key file or the approver store: set ui.local_accounts_file to another path");
-            return 1;
-        }
+    if let Err(e) = config.check_store_paths() {
+        eprintln!("ferrowarden ui-account: {e}");
+        return 1;
     }
     run_cli_at(
         args,

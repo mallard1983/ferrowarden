@@ -441,3 +441,58 @@ fn a_header_name_is_matched_whatever_its_case() {
     assert!(name_holds_secret(&lowered, &[Secret::redacted(&secret)]));
     assert!(!name_holds_secret("x-other", &[Secret::redacted(&secret)]));
 }
+
+#[test]
+fn a_negative_number_that_is_a_secret_is_removed() {
+    // A negative JSON number is read as a signed integer, a different walk
+    // from the unsigned one.
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(12))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let secret = format!("-{digits}");
+    let body = format!(r#"{{"pin": {secret}, "n": -7, "ok": true}}"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
+    assert!(
+        !out.contains(&digits),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
+    let v = parses(&out);
+    assert!(
+        v["pin"] == REDACTED,
+        "not redacted (the value is not printed)"
+    );
+    assert_eq!(v["n"], -7);
+    // With nothing to remove, a negative number leaves the body as it is.
+    let calm = r#"{"n": -7}"#;
+    assert_eq!(scrub_json_body(calm, &[Secret::redacted(&digits)]), calm);
+}
+
+#[test]
+fn a_secret_across_tokens_next_to_a_credential_member_is_replaced_in_a_body_that_stays_json() {
+    // The first replacement leaves a credential member to remove, so the body
+    // is scrubbed by structure; written again, the value is still there
+    // across two tokens, and replacing it leaves valid JSON.
+    let secret = r#"ab","cd"#;
+    let body = r#"["ab","cd", {"password": "a-long-enough-credential"}]"#;
+    let out = scrub_json_body(body, &[Secret::redacted(secret)]);
+    assert!(
+        !out.contains(secret) && !out.contains("a-long-enough-credential"),
+        "the scrubbed output is wrong (not printed: it may hold the secret)"
+    );
+    let v = parses(&out);
+    assert_eq!(v[1]["password"], REDACTED);
+    assert_eq!(v[0], REDACTED);
+    assert_ne!(v, serde_json::Value::String(JSON_WITHHELD.into()));
+}
+
+#[test]
+fn the_json_walker_names_what_it_expects() {
+    // The text serde builds an error from.
+    let walker = NeedsScrub {
+        needles: &[],
+        no_duplicates: false,
+        under_credential: false,
+    };
+    let expected: &dyn serde::de::Expected = &walker;
+    assert_eq!(expected.to_string(), "JSON");
+}

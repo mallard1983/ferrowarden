@@ -770,3 +770,6 @@ impl std::fmt::Debug for NewLogin {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -364,3 +364,181 @@ async fn a_public_certificate_is_refused_when_a_ca_file_is_set() {
     let client = vw_client("");
     assert!(client.get("https://example.com/").send().await.is_ok());
 }
+
+// ── building the client and reaching the server ──
+
+fn config_with_ca(path: &str) -> UiConfig {
+    UiConfig {
+        vaultwarden_url: "https://localhost".to_string(),
+        vaultwarden_ca_file: path.to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_ca_file_that_cannot_be_used_stops_the_client_from_being_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("none.pem");
+    let err = VwClient::new(&config_with_ca(missing.to_str().unwrap()))
+        .err()
+        .unwrap();
+    assert!(err.starts_with("cannot read vault.ca_file"), "{err}");
+
+    // Text that is not a certificate, and a file with no certificate in it.
+    for contents in ["not a certificate", ""] {
+        let file = ca_file_with(contents);
+        let err = VwClient::new(&config_with_ca(file.path().to_str().unwrap()))
+            .err()
+            .unwrap();
+        assert!(err.starts_with("vault.ca_file"), "{err}");
+    }
+}
+
+/// The address of a port nothing listens on.
+async fn dead_server() -> VwClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let cfg = UiConfig {
+        vaultwarden_url: base,
+        ..UiConfig::default()
+    };
+    VwClient::new(&cfg).unwrap()
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_be_reached_is_upstream_in_every_call() {
+    let c = dead_server().await;
+    assert!(matches!(
+        c.prelogin("a@example.test").await,
+        Err(VwError::Upstream)
+    ));
+    assert!(matches!(token_via(&c).await, Err(VwError::Upstream)));
+    assert!(matches!(
+        c.send_email_login("a@example.test", &crate::test_values::random_secret())
+            .await,
+        Err(VwError::Upstream)
+    ));
+}
+
+fn answer(status_line: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+#[tokio::test]
+async fn a_prelogin_that_is_not_a_200_is_upstream_without_reading_the_body() {
+    for line in ["404 Not Found", "500 Internal Server Error"] {
+        let c = raw_server(answer(line, br#"{"kdf":0,"kdfIterations":600000}"#)).await;
+        assert!(
+            matches!(c.prelogin("a@example.test").await, Err(VwError::Upstream)),
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_email_code_request_is_classified_by_status() {
+    let hash = crate::test_values::random_secret();
+    for line in ["200 OK", "204 No Content"] {
+        let c = raw_server(answer(line, b"")).await;
+        assert!(
+            c.send_email_login("a@example.test", &hash).await.is_ok(),
+            "{line}"
+        );
+    }
+    let c = raw_server(answer("429 Too Many Requests", b"")).await;
+    assert!(matches!(
+        c.send_email_login("a@example.test", &hash).await,
+        Err(VwError::RateLimited)
+    ));
+    // A 400 with a message, with another body, with a body that stops short:
+    // all the same refusal.
+    for body in [
+        br#"{"message":"Email is not enabled"}"#.to_vec(),
+        b"not json".to_vec(),
+    ] {
+        let c = raw_server(answer("400 Bad Request", &body)).await;
+        assert!(matches!(
+            c.send_email_login("a@example.test", &hash).await,
+            Err(VwError::Upstream)
+        ));
+    }
+    let c = raw_server(answer_400(100, b"{")).await;
+    assert!(matches!(
+        c.send_email_login("a@example.test", &hash).await,
+        Err(VwError::Upstream)
+    ));
+    let c = raw_server(answer("500 Internal Server Error", b"")).await;
+    assert!(matches!(
+        c.send_email_login("a@example.test", &hash).await,
+        Err(VwError::Upstream)
+    ));
+}
+
+// ── what Vaultwarden said is logged at debug level, cut short ─────────────────
+
+/// A log sink the test can read.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+fn capture_debug_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
+    let sink = Captured::default();
+    let writer = sink.clone();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    (sink, guard)
+}
+
+#[tokio::test]
+async fn a_refusal_message_reaches_the_debug_log_and_is_cut_to_its_limit() {
+    let (sink, _guard) = capture_debug_logs();
+    let long = "x".repeat(MAX_LOGGED_MESSAGE + 50);
+    let body = format!(r#"{{"message":"{long}"}}"#);
+    assert!(matches!(
+        classify_token_response(400, body.as_bytes()),
+        Ok(LoginOutcome::InvalidCredentials)
+    ));
+    let logged = sink.text();
+    assert!(logged.contains("Vaultwarden rejected the sign-in request (400)"));
+    assert!(logged.contains(&"x".repeat(MAX_LOGGED_MESSAGE)));
+    assert!(!logged.contains(&"x".repeat(MAX_LOGGED_MESSAGE + 1)));
+
+    let c = raw_server(answer(
+        "400 Bad Request",
+        br#"{"message":"Email is not enabled"}"#,
+    ))
+    .await;
+    let hash = crate::test_values::random_secret();
+    assert!(c.send_email_login("a@example.test", &hash).await.is_err());
+    let logged = sink.text();
+    assert!(logged.contains("Vaultwarden refused to send the email code (400)"));
+    assert!(logged.contains("Email is not enabled"));
+    assert!(!logged.contains(&hash), "the hash is never logged");
+}

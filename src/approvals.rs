@@ -64,6 +64,7 @@
 
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde_json::{json, Value};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1453,27 +1454,27 @@ impl ApprovalStore {
         let mut inner = self.lock();
         // Only a forward approval with a grant gives one: a create, a card
         // use or a forward for every use is approved with `approve_create`.
-        let Some(max) = inner
-            .pending
-            .get(id)
-            .filter(|p| {
-                p.view.expires > now
-                    && p.view.kind == ApprovalKind::Forward
-                    && p.origin.is_some()
-                    && p.fingerprint.is_none()
-            })
-            .map(|p| p.view.max_minutes)
-        else {
+        let Entry::Occupied(slot) = inner.pending.entry(id.to_string()) else {
             return Err(ApproveError::NotPending);
+        };
+        let open = slot.get();
+        let origin = match &open.origin {
+            Some(origin)
+                if open.view.expires > now
+                    && open.view.kind == ApprovalKind::Forward
+                    && open.fingerprint.is_none() =>
+            {
+                origin.clone()
+            }
+            _ => return Err(ApproveError::NotPending),
         };
         // The length is the approver's choice, up to the most the items allow:
         // never silently cut, and refused while the approval stays open.
+        let max = open.view.max_minutes;
         if minutes > max {
             return Err(ApproveError::TooLong { max });
         }
-        let Some(pending) = inner.pending.remove(id) else {
-            return Err(ApproveError::NotPending);
-        };
+        let pending = slot.remove();
         let view = &pending.view;
         let grant = GrantView {
             id: grant_id,
@@ -1497,7 +1498,7 @@ impl ApprovalStore {
             grant.id.clone(),
             Grant {
                 view: grant.clone(),
-                origin: pending.origin.clone().ok_or(ApproveError::NotPending)?,
+                origin,
                 via: by.via.to_string(),
             },
         );
@@ -1517,23 +1518,26 @@ impl ApprovalStore {
         now: DateTime<Utc>,
     ) -> Result<PendingView, NotPending> {
         let mut inner = self.lock();
-        if !inner.pending.get(id).is_some_and(|p| {
-            p.view.expires > now
-                && matches!(
-                    p.view.kind,
-                    ApprovalKind::Create
-                        | ApprovalKind::Rotate
-                        | ApprovalKind::CardUse
-                        | ApprovalKind::Forward
-                )
-                && p.fingerprint.is_some()
-        }) {
-            return Err(NotPending);
-        }
-        let Some(pending) = inner.pending.remove(id) else {
+        let Entry::Occupied(slot) = inner.pending.entry(id.to_string()) else {
             return Err(NotPending);
         };
-        let fingerprint = pending.fingerprint.clone().ok_or(NotPending)?;
+        let open = slot.get();
+        let fingerprint = match &open.fingerprint {
+            Some(fingerprint)
+                if open.view.expires > now
+                    && matches!(
+                        open.view.kind,
+                        ApprovalKind::Create
+                            | ApprovalKind::Rotate
+                            | ApprovalKind::CardUse
+                            | ApprovalKind::Forward
+                    ) =>
+            {
+                fingerprint.clone()
+            }
+            _ => return Err(NotPending),
+        };
+        let pending = slot.remove();
         let denial_item = create_denial_item(&fingerprint);
         inner
             .denials
@@ -1562,12 +1566,13 @@ impl ApprovalStore {
         now: DateTime<Utc>,
     ) -> Result<PendingView, NotPending> {
         let mut inner = self.lock();
-        if !inner.pending.get(id).is_some_and(|p| p.view.expires > now) {
-            return Err(NotPending);
-        }
-        let Some(pending) = inner.pending.remove(id) else {
+        let Entry::Occupied(slot) = inner.pending.entry(id.to_string()) else {
             return Err(NotPending);
         };
+        if slot.get().view.expires <= now {
+            return Err(NotPending);
+        }
+        let pending = slot.remove();
         let until = now + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::zero());
         match &pending.fingerprint {
             // A create: the one operation is refused for a while.

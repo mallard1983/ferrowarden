@@ -745,3 +745,25 @@ async fn an_unknown_code_or_a_hostile_approval_id_is_not_echoed() {
     );
     assert!(!text.contains("go_ahead"), "{text}");
 }
+
+#[test]
+fn every_unreachable_kind_has_its_own_plain_description() {
+    use super::client::Unreachable;
+    let kinds = [
+        Unreachable::Timeout,
+        Unreachable::Connect,
+        Unreachable::Tls,
+        Unreachable::TooLarge,
+        Unreachable::Other,
+    ];
+    let texts: std::collections::BTreeSet<&str> = kinds.iter().map(|k| k.describe()).collect();
+    assert_eq!(texts.len(), kinds.len());
+    assert!(Unreachable::Tls.describe().contains("TLS"));
+    assert!(Unreachable::TooLarge.describe().contains("larger"));
+}
+
+#[test]
+fn a_config_error_displays_exactly_its_message() {
+    use super::config::ConfigError;
+    assert_eq!(ConfigError("a message".into()).to_string(), "a message");
+}

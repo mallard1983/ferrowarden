@@ -403,3 +403,36 @@ fn the_startup_event_says_whether_local_accounts_are_on() {
         true
     );
 }
+
+#[test]
+fn errors_keep_their_http_status_and_stable_codes() {
+    use crate::error::FerroError;
+    use axum::http::StatusCode;
+
+    let statuses = [
+        (
+            FerroError::UnlockFailed("x".into()),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (FerroError::ResponseTooLarge(1), StatusCode::BAD_GATEWAY),
+        (FerroError::UnlockEndpointDisabled, StatusCode::NOT_FOUND),
+        (FerroError::VaultLocked, StatusCode::SERVICE_UNAVAILABLE),
+        (
+            FerroError::Config("x".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (FerroError::PolicyChanged, StatusCode::CONFLICT),
+    ];
+    for (error, status) in statuses {
+        assert_eq!(error.status_code(), status, "{error}");
+    }
+    assert_eq!(
+        FerroError::CredentialCreateUnfinished("c".into()).create_code(),
+        Some("credential_create_unfinished")
+    );
+    assert_eq!(
+        FerroError::CredentialRotateOutOfScope("c".into()).create_code(),
+        Some("credential_rotate_out_of_scope")
+    );
+    assert_eq!(FerroError::VaultLocked.create_code(), None);
+}

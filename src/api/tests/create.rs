@@ -962,3 +962,104 @@ async fn approving_a_create_needs_an_approvers_code() {
     let (st, j) = s.decide(&id, "approve", None).await;
     assert_eq!(st, StatusCode::OK, "{j}");
 }
+
+#[tokio::test]
+async fn a_create_over_the_held_limit_is_announced_and_answers_pending_at_once() {
+    let s = setup(|c| {
+        c.approval.wait_secs = 20;
+        c.approval.max_waiters_per_key = 1;
+    })
+    .await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_create(&token, body_for(NAME));
+    let open = s.wait_for_pending(1).await;
+    let (st, resp) = s.create(&token, body_for("agent_other")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approval_pending");
+    assert_ne!(resp["approval_id"], open[0].id.as_str());
+    assert_eq!(s.pending().len(), 2);
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 2);
+    held.abort();
+}
+
+#[tokio::test]
+async fn uris_that_share_a_scheme_host_and_port_are_checked_once_and_the_create_goes_on() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let mut body = body_for(NAME);
+    body["uris"] = json!(["http://127.0.0.1:9/a", "http://127.0.0.1:9/b"]);
+    let held = s.spawn_create(&token, body);
+    let open = s.wait_for_pending(1).await;
+    assert_eq!(
+        open[0].create.as_ref().unwrap().uris,
+        ["http://127.0.0.1:9/a", "http://127.0.0.1:9/b"]
+    );
+    let (st, _) = s.decide(&open[0].id, "approve", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::CREATED, "{resp}");
+}
+
+#[tokio::test]
+async fn a_vault_that_cannot_be_synced_refuses_before_any_prompt() {
+    let s = setup(|_| {}).await;
+    let token = s.key("agent-a").await;
+    fake(&s.state).fail_sync(true);
+    let (st, resp) = s.create(&token, body_for(NAME)).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    s.assert_untouched();
+}
+
+#[tokio::test]
+async fn a_collection_turned_off_while_the_create_waited_writes_nothing() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let (st, r) = approved_then_changed(&s, &token, || async {
+        fake(&s.state).set_managed(ManagedState::Off);
+    })
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{r}");
+    assert_eq!(r["code"], "credential_create_disabled");
+    assert_eq!(fake(&s.state).create_calls(), 0, "nothing was written");
+}
+
+#[tokio::test]
+async fn a_collection_that_became_unusable_while_the_create_waited_writes_nothing() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let (st, r) = approved_then_changed(&s, &token, || async {
+        fake(&s.state).set_managed(ManagedState::Unavailable {
+            setting: "Ferrowarden managed".into(),
+            problem: ManagedProblem::ReadOnly,
+        });
+    })
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{r}");
+    assert_eq!(r["code"], "managed_collection_unavailable");
+    assert_eq!(r["reason"], "read_only");
+    assert_eq!(fake(&s.state).create_calls(), 0, "nothing was written");
+}
+
+#[tokio::test]
+async fn a_vault_that_locked_while_the_create_waited_writes_nothing() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let (st, r) = approved_then_changed(&s, &token, || async {
+        fake(&s.state).set_locked(true);
+    })
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{r}");
+    assert_eq!(fake(&s.state).create_calls(), 0, "nothing was written");
+}
+
+#[tokio::test]
+async fn a_vault_that_cannot_be_read_while_the_create_waited_writes_nothing() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let (st, r) = approved_then_changed(&s, &token, || async {
+        fake(&s.state).fail_sync(true);
+    })
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{r}");
+    assert_eq!(fake(&s.state).create_calls(), 0, "nothing was written");
+}

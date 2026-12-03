@@ -2226,3 +2226,37 @@ fn a_new_current_ca_does_not_take_the_name_of_a_next_ca_that_exists() {
         "every name in the bundle differs"
     );
 }
+
+#[test]
+fn every_verify_failure_has_its_own_plain_message() {
+    let messages: Vec<String> = [
+        VerifyFailure::CaExpired,
+        VerifyFailure::NotYetValid,
+        VerifyFailure::Expiry,
+        VerifyFailure::Chain("x".into()),
+        VerifyFailure::Names("n".into()),
+        VerifyFailure::Other("why".into()),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    let distinct: BTreeSet<&String> = messages.iter().collect();
+    assert_eq!(distinct.len(), messages.len(), "{messages:?}");
+    assert!(messages[0].contains("CA has expired"));
+    assert!(messages[1].contains("not valid yet"));
+    assert!(messages[4].contains("n is not covered"));
+    assert!(messages[5].contains("why"));
+}
+
+#[test]
+fn a_timestamp_out_of_range_is_named_as_an_unknown_date() {
+    assert_eq!(date(i64::MAX), "an unknown date");
+    assert_eq!(date(0), "1970-01-01");
+}
+
+#[test]
+fn a_clock_before_1970_is_refused_with_a_message() {
+    let before = UNIX_EPOCH - Duration::from_secs(10);
+    let message = unix_time(before).err().unwrap().to_string();
+    assert!(message.contains("before 1970"), "{message}");
+}
