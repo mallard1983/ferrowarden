@@ -2099,6 +2099,40 @@ fn the_local_accounts_store_may_not_be_the_key_file_or_the_approver_store() {
 }
 
 #[test]
+fn each_store_command_checks_only_the_pairs_that_hold_its_own_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.approvers_file = Some(at("approvers.json"));
+    c.ui.local_accounts_file = Some(at("accounts.json"));
+    for only in [None, Some(Store::Approvers), Some(Store::LocalAccounts)] {
+        assert!(c.check_store_paths(only).is_ok(), "{only:?}");
+    }
+
+    // The local accounts on the key file: the approver command can still
+    // manage its own, separate store.
+    c.ui.local_accounts_file = c.keys_file.clone();
+    assert!(c.check_store_paths(None).is_err());
+    assert!(c.check_store_paths(Some(Store::LocalAccounts)).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_ok());
+
+    // The approvers on the key file: the account command still works.
+    c.ui.local_accounts_file = Some(at("accounts.json"));
+    c.approvers_file = c.keys_file.clone();
+    assert!(c.check_store_paths(None).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+    assert!(c.check_store_paths(Some(Store::LocalAccounts)).is_ok());
+
+    // The local accounts on the approver store: neither command writes it.
+    c.approvers_file = Some(at("approvers.json"));
+    c.ui.local_accounts_file = c.approvers_file.clone();
+    for only in [None, Some(Store::Approvers), Some(Store::LocalAccounts)] {
+        assert!(c.check_store_paths(only).is_err(), "{only:?}");
+    }
+}
+
+#[test]
 fn debug_of_the_whole_config_shows_no_secret() {
     let admin = crate::test_values::random_secret();
     let metrics = crate::test_values::random_secret();

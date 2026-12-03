@@ -860,10 +860,7 @@ pub(super) async fn status_page(
     };
     let vault_locked = ui.app.is_locked().await;
     let credential_count = ui.app.credentials.read().await.len();
-    let (key_count, keys_without_policy) = {
-        let keys = ui.app.agent_keys.read().await;
-        (keys.len(), keys.values().filter(|k| !k.policy_set).count())
-    };
+    let key_count = ui.app.agent_keys.read().await.len();
     let last_sync = ui
         .app
         .vault
@@ -921,7 +918,6 @@ pub(super) async fn status_page(
             https: transport.secure,
             api_tls: ui.app.config.tls_enabled,
             key_count,
-            keys_without_policy,
             events_dropped: ui.app.events.dropped_total(),
             session_expires: &expires,
             csrf: &view.csrf,

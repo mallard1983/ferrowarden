@@ -15,7 +15,6 @@ fn agent() -> AgentKey {
         name: "monitoring-agent".into(),
         created_at: Utc::now(),
         policy: Default::default(),
-        policy_set: true,
     }
 }
 
@@ -480,7 +479,6 @@ fn truncation_applies_to_agent_supplied_strings() {
             name: long.clone(),
             created_at: Utc::now(),
             policy: Default::default(),
-            policy_set: true,
         })
         .credentials([long.clone()])
         .detail_str("k", &long);

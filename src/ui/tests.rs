@@ -790,10 +790,9 @@ form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 #[tokio::test]
 async fn password_sign_in_succeeds_and_shows_the_status_page() {
     let h = harness(Opts::default()).await;
-    // One key without a policy, one with.
     {
         let mut keys = h.app.agent_keys.write().await;
-        for (hash, id, policy_set) in [("h1", "k1", false), ("h2", "k2", true)] {
+        for (hash, id) in [("h1", "k1"), ("h2", "k2")] {
             keys.insert(
                 hash.to_string(),
                 AgentKey {
@@ -801,7 +800,6 @@ async fn password_sign_in_succeeds_and_shows_the_status_page() {
                     name: id.to_string(),
                     created_at: chrono::Utc::now(),
                     policy: Default::default(),
-                    policy_set,
                 },
             );
         }
@@ -830,7 +828,7 @@ async fn password_sign_in_succeeds_and_shows_the_status_page() {
         "last sync"
     );
     assert!(status.body.contains(env!("CARGO_PKG_VERSION")));
-    assert!(status.body.contains("deny-all until a policy is set"));
+    assert!(!status.body.contains("deny-all"));
     assert!(status.body.contains("Sign out"));
     assert_security_headers(&status);
 

@@ -958,7 +958,7 @@ paths:
       tags: [admin]
       summary: List agent keys
       description: |
-        Lists every active agent key with its policy. Token values are not included. A key created with 0.1.0 and without a policy shows `policy_set: false` and is deny-all until a policy is set. The query string is ignored.
+        Lists every active agent key with its policy. Token values are not included. The query string is ignored.
       security:
         - adminKey: []
         - adminBearer: []
@@ -985,7 +985,6 @@ paths:
                       methods:
                         - GET
                         - HEAD
-                      policy_set: true
         "401":
           $ref: "#/components/responses/Unauthorized"
         "429":
@@ -1039,7 +1038,6 @@ paths:
                     methods:
                       - GET
                       - HEAD
-                    policy_set: true
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -1058,7 +1056,7 @@ paths:
       description: |
         Replaces the policy fields present in the body. A field that is left out is unchanged, a field that is present replaces the old value, and `null` is rejected. `{}` is rejected (nothing to change). To lift a restriction send `["*"]`.
 
-        The change applies to the next request made with that key, and the token stays the same. It is written to the key file, when persistence is configured, before it takes effect. On a key without a policy (`policy_set: false`) a field you leave out stays deny-all, so send both fields to make it usable.
+        The change applies to the next request made with that key, and the token stays the same. It is written to the key file, when persistence is configured, before it takes effect.
 
         `base` (optional) is the key's `policy_version` as you read it. When it is given and the stored policy no longer has that version, nothing is saved and the answer is `409` `policy_changed`. Without it there is no check.
       security:
@@ -1182,7 +1180,6 @@ paths:
                     key:
                       id: 3f2b8c1e-7a4d-4e5f-9b0a-1c2d3e4f5a6b
                       name: homelab-agent
-                      policy_set: true
                     saved_policy:
                       credentials:
                         - "*"
@@ -2359,7 +2356,7 @@ components:
     KeyPolicy:
       type: object
       description: |
-        What an agent key may do. A policy has no default: a key must be given both lists, and a key without a policy (created with 0.1.0) is deny-all until one is set. `["*"]` means everything and `[]` means nothing in both lists. `null` is never accepted.
+        What an agent key may do. A policy has no default: a key must be given both lists. `["*"]` means everything and `[]` means nothing in both lists. `null` is never accepted.
       required: [credentials, methods, approval, create, rotate]
       properties:
         credentials:
@@ -2395,7 +2392,7 @@ components:
           $ref: "#/components/schemas/RotatePatterns"
     CreateKeyResponse:
       type: object
-      required: [id, name, token, created_at, credentials, methods, approval, create, rotate, policy_set]
+      required: [id, name, token, created_at, credentials, methods, approval, create, rotate]
       description: The new key. `token` appears here and nowhere else.
       properties:
         id:
@@ -2419,12 +2416,9 @@ components:
           $ref: "#/components/schemas/CreatePatterns"
         rotate:
           $ref: "#/components/schemas/RotatePatterns"
-        policy_set:
-          type: boolean
-          description: Always `true` for a key created through the API.
     KeySummary:
       type: object
-      required: [id, name, created_at, credentials, methods, approval, create, rotate, policy_set, policy_version]
+      required: [id, name, created_at, credentials, methods, approval, create, rotate, policy_version]
       description: An agent key without its token.
       properties:
         id:
@@ -2444,9 +2438,6 @@ components:
           $ref: "#/components/schemas/CreatePatterns"
         rotate:
           $ref: "#/components/schemas/RotatePatterns"
-        policy_set:
-          type: boolean
-          description: "`false` for a key created with 0.1.0 that has no policy yet. It is deny-all (`[]` and `[]`) until a policy is set with `updateKeyPolicy`."
         policy_version:
           type: string
           description: A fingerprint of the saved policy. It changes with every policy change. Send it as `base` in `updateKeyPolicy` to refuse the change if the policy moved on.
@@ -2512,14 +2503,12 @@ components:
       properties:
         key:
           type: object
-          required: [id, name, policy_set]
+          required: [id, name]
           properties:
             id:
               type: string
             name:
               type: string
-            policy_set:
-              type: boolean
         saved_policy:
           $ref: "#/components/schemas/KeyPolicy"
         draft_policy:

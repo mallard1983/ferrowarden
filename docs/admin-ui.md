@@ -326,7 +326,7 @@ All pages need a session. Every POST needs the per-session CSRF token and the sa
 
 | Page | What it does |
 |---|---|
-| `/ui/keys` | Table of keys sorted by name: name, short id, created, methods, credential patterns (first three, with a count) and links to view/edit and revoke. A key with no policy (created with 0.1.0, `policy_set = false`) carries a **"No policy: deny-all"** badge. |
+| `/ui/keys` | Table of keys sorted by name: name, short id, created, methods, credential patterns (first three, with a count) and links to view/edit and revoke. |
 | `/ui/keys/new` | **Create** (needs a recent sign-in). Name (1 to 128), credential patterns (one per line, blank lines ignored, each trimmed), optional patterns of credentials that need [approval](approvals.md), optional patterns of credentials the key may **create** and of credentials it may **rotate** ([managed-credentials.md](managed-credentials.md)) and one checkbox per method (`m_GET` to `m_OPTIONS`) plus **All methods** (`*`). Validation errors (the same messages as the API) appear next to the form with your input kept. The form is single use, see below. |
 | `/ui/keys/new/draft/{draft_id}`, `/ui/keys/{id}/draft/{draft_id}` | An **unsaved form restored after a sign-in**, see [Unsaved changes survive a sign-in](#unsaved-changes-survive-a-sign-in). |
 | `/ui/keys/{id}` | The key and its saved policy, and the editor (below). |

@@ -12,17 +12,13 @@
 <dt>Created</dt>
 <dd>{{ key.created }}</dd>
 <dt>Saved policy</dt>
-<dd>{% if key.policy_set %}
-Credentials: {% if key.credentials.is_empty() %}none{% else %}{% for p in key.credentials %}<code>{{ p }}</code> {% endfor %}{% endif %}<br>
+<dd>Credentials: {% if key.credentials.is_empty() %}none{% else %}{% for p in key.credentials %}<code>{{ p }}</code> {% endfor %}{% endif %}<br>
 Methods: {{ key.methods }}<br>
 Needs approval: {% if key.approval.is_empty() %}<span class="muted">no patterns (vault items can still ask)</span>{% else %}{% for p in key.approval %}<code>{{ p }}</code> {% endfor %}{% endif %}<br>
 May create: {% if key.create.is_empty() %}<span class="muted">nothing</span>{% else %}{% for p in key.create %}<code>{{ p }}</code> {% endfor %}{% endif %}<br>
 May rotate: {% if key.rotate.is_empty() %}<span class="muted">nothing</span>{% else %}{% for p in key.rotate %}<code>{{ p }}</code> {% endfor %}{% endif %}
-{% else %}<span class="badge bad">No policy &mdash; deny-all</span>{% endif %}</dd>
+</dd>
 </dl>
-{% if !key.policy_set %}
-<p class="alert warn" role="note">This key was created before per-key policies existed. It can do nothing until a policy is saved, and a policy needs <strong>both</strong> the credential patterns and the methods to be set (an empty list means none). Fill in the form below, check it, and save.</p>
-{% endif %}
 <p class="actions"><a class="button secondary" href="/ui/keys">Back to keys</a><a class="button secondary" href="/ui/keys/{{ key.id }}/revoke">Revoke this key</a></p>
 
 {% if confirm %}

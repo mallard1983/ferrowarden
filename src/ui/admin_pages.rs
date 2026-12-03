@@ -358,19 +358,15 @@ impl Draft {
         })
     }
 
-    /// The draft for a key's saved policy (empty for a key without one).
+    /// The draft for a key's saved policy.
     fn from_key(key: &KeySummary) -> Self {
-        let (patterns, methods, approval, create, rotate) = if key.policy_set {
-            (
-                key.credentials.clone(),
-                key.methods.clone(),
-                key.approval.clone(),
-                key.create.clone(),
-                key.rotate.clone(),
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        };
+        let (patterns, methods, approval, create, rotate) = (
+            key.credentials.clone(),
+            key.methods.clone(),
+            key.approval.clone(),
+            key.create.clone(),
+            key.rotate.clone(),
+        );
         let all = methods.iter().any(|m| m == "*");
         let checked = METHODS
             .iter()
@@ -614,7 +610,6 @@ pub async fn keys_list(
             short_id: k.id.chars().take(8).collect(),
             name: k.name.clone(),
             created: fmt_time(k.created_at),
-            policy_set: k.policy_set,
             method_chips: method_chips(&k.methods),
             shown: k.credentials.iter().take(PATTERNS_SHOWN).cloned().collect(),
             more: k.credentials.len().saturating_sub(PATTERNS_SHOWN),
@@ -930,7 +925,6 @@ fn key_page(
                 id: key.id.clone(),
                 name: key.name.clone(),
                 created: fmt_time(key.created_at),
-                policy_set: key.policy_set,
                 credentials: key.credentials.clone(),
                 methods: methods_label(&key.methods),
                 approval: key.approval.clone(),

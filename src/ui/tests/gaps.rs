@@ -112,13 +112,42 @@ async fn logout_with_an_expired_session_sends_the_browser_to_sign_in_again() {
 
 #[tokio::test]
 async fn logout_also_ends_the_pending_sign_in_of_the_same_browser() {
-    let h = harness(Opts::default()).await;
-    let mut b = signed_in(&h).await;
+    let h = harness(Opts {
+        two_fa: Some(TwoFa::totp()),
+        ..Opts::default()
+    })
+    .await;
+    let mut b = Browser::new();
+    start_two_factor(&h, &mut b).await;
+    let r = b.second_factor(&h, "0", "verify", totp()).await;
+    assert_eq!(r.location(), "/ui/");
     let csrf = b.get(&h, "/ui/").await.csrf();
-    b.set_cookie_value("__Host-fw_pending", "an-unknown-pending-id");
+
+    // A sign-in that stopped at its second factor, whose cookie the signed-in
+    // browser also holds (a second tab that started over, say). A signed-in
+    // browser is sent away from the login page, so another one starts it.
+    let mut other = Browser::new();
+    start_two_factor(&h, &mut other).await;
+    let pending = other.cookie("__Host-fw_pending").unwrap().to_string();
+    b.set_cookie_value("__Host-fw_pending", &pending);
+    assert!(!h.ui.pending.lock().unwrap().is_empty());
+
     let r = b.post(&h, "/ui/logout", &[("csrf", &csrf)]).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.location(), "/ui/login?m=logged_out");
+    assert!(
+        h.ui.pending.lock().unwrap().is_empty(),
+        "the pending sign-in is gone"
+    );
+    // Nothing is left to complete: the second-factor page sends it back to
+    // the start.
+    let page = other.get(&h, "/ui/login/2fa").await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    assert!(
+        page.location().starts_with("/ui/login"),
+        "{}",
+        page.location()
+    );
 }
 
 #[tokio::test]

@@ -21,11 +21,12 @@
 //! ]
 //! ```
 //!
-//! `credentials` and `methods` are the key's policy (see [`crate::policy`]);
-//! entries written by this version always contain both. An entry without them
-//! was written by 0.1.0 and loads as **deny-all**: the operator has to set a
-//! policy with `PATCH /v1/admin/keys/{id}`. `null` is rejected, so startup
-//! fails rather than guessing what was meant.
+//! `credentials` and `methods` are the key's policy (see [`crate::policy`])
+//! and are required in every entry. An entry without them was written by
+//! release 0.1.0, which is no longer supported: loading the key file fails,
+//! naming the entry, so the operator revokes it (removes the entry) and
+//! creates a new key. `null` is rejected too, so startup fails rather than
+//! guessing what was meant.
 //!
 //! `approval` (credential patterns that need a human's approval for this key,
 //! docs/approvals.md) is the one optional list: entries written before
@@ -47,28 +48,17 @@ use std::path::Path;
 use crate::policy::{self, KeyPolicy};
 
 /// One entry in the on-disk key file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
 pub struct StoredKey {
     pub id: String,
     pub name: String,
     /// Hex-encoded SHA-256 of the plaintext token.
     pub token_hash: String,
     pub created_at: DateTime<Utc>,
-    /// Credential name patterns. Absent only in entries written by 0.1.0.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "policy::stored_credentials"
-    )]
-    pub credentials: Option<Vec<String>>,
-    /// Allowed HTTP methods. Absent only in entries written by 0.1.0.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "policy::stored_methods"
-    )]
-    pub methods: Option<Vec<String>>,
+    /// Credential name patterns.
+    pub credentials: Vec<String>,
+    /// Allowed HTTP methods.
+    pub methods: Vec<String>,
     /// Credential patterns that need approval for this key. Absent in
     /// entries written before approvals existed: `[]`.
     #[serde(
@@ -95,6 +85,54 @@ pub struct StoredKey {
     pub rotate: Option<Vec<String>>,
 }
 
+/// An entry as read from the key file. `credentials` and `methods` are
+/// optional here only so that a missing one (an entry written by release
+/// 0.1.0) can be reported with the entry's name instead of a bare "missing
+/// field"; [`load`] turns every entry into a [`StoredKey`] or fails.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKey {
+    id: String,
+    name: String,
+    token_hash: String,
+    created_at: DateTime<Utc>,
+    #[serde(default, deserialize_with = "policy::stored_credentials")]
+    credentials: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "policy::stored_methods")]
+    methods: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "policy::stored_approval")]
+    approval: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "policy::stored_create")]
+    create: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "policy::stored_rotate")]
+    rotate: Option<Vec<String>>,
+}
+
+impl RawKey {
+    fn into_stored(self) -> io::Result<StoredKey> {
+        let (Some(credentials), Some(methods)) = (self.credentials, self.methods) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "key file: key {:?} ({:?}) has no policy (`credentials` and `methods`): keys written by release 0.1.0 are no longer supported; revoke it (remove the entry from the key file) and create a new key",
+                    self.id, self.name
+                ),
+            ));
+        };
+        Ok(StoredKey {
+            id: self.id,
+            name: self.name,
+            token_hash: self.token_hash,
+            created_at: self.created_at,
+            credentials,
+            methods,
+            approval: self.approval,
+            create: self.create,
+            rotate: self.rotate,
+        })
+    }
+}
+
 impl StoredKey {
     /// An entry with an explicit policy.
     pub fn new(
@@ -109,36 +147,30 @@ impl StoredKey {
             name,
             token_hash,
             created_at,
-            credentials: Some(policy.credentials.clone()),
-            methods: Some(policy.methods.clone()),
+            credentials: policy.credentials.clone(),
+            methods: policy.methods.clone(),
             approval: Some(policy.approval.clone()),
             create: Some(policy.create.clone()),
             rotate: Some(policy.rotate.clone()),
         }
     }
 
-    /// Whether the entry carries a policy (both fields present). A legacy
-    /// entry does not.
-    pub fn policy_set(&self) -> bool {
-        self.credentials.is_some() && self.methods.is_some()
-    }
-
-    /// The policy in effect: the stored one, with any missing field (a legacy
-    /// entry) denying everything.
+    /// The policy in effect: the stored one, with an absent `approval`,
+    /// `create` or `rotate` (entries written before those existed) as `[]`.
     pub fn policy(&self) -> KeyPolicy {
         KeyPolicy {
-            credentials: self.credentials.clone().unwrap_or_default(),
-            methods: self.methods.clone().unwrap_or_default(),
+            credentials: self.credentials.clone(),
+            methods: self.methods.clone(),
             approval: self.approval.clone().unwrap_or_default(),
             create: self.create.clone().unwrap_or_default(),
             rotate: self.rotate.clone().unwrap_or_default(),
         }
     }
 
-    /// Store `policy` explicitly (both fields).
+    /// Store `policy` explicitly (all five lists).
     pub fn set_policy(&mut self, policy: &KeyPolicy) {
-        self.credentials = Some(policy.credentials.clone());
-        self.methods = Some(policy.methods.clone());
+        self.credentials = policy.credentials.clone();
+        self.methods = policy.methods.clone();
         self.approval = Some(policy.approval.clone());
         self.create = Some(policy.create.clone());
         self.rotate = Some(policy.rotate.clone());
@@ -181,8 +213,12 @@ pub fn load(path: &Path) -> io::Result<Vec<StoredKey>> {
     };
     // Same strictness as request bodies: duplicate keys and unknown fields make
     // the file ambiguous, so startup fails closed instead of guessing.
-    let mut keys: Vec<StoredKey> = crate::api::strict_json::parse_strict(&raw)
+    let raw_keys: Vec<RawKey> = crate::api::strict_json::parse_strict(&raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("key file: {e}")))?;
+    let mut keys = raw_keys
+        .into_iter()
+        .map(RawKey::into_stored)
+        .collect::<io::Result<Vec<StoredKey>>>()?;
     // Policies are validated (and normalised) like API input; an invalid one
     // fails startup instead of being loaded in some guessed form.
     for key in &mut keys {
@@ -193,12 +229,9 @@ pub fn load(path: &Path) -> io::Result<Vec<StoredKey>> {
                 format!("key file: key {id:?}: {e}"),
             )
         };
-        if let Some(list) = key.credentials.take() {
-            key.credentials = Some(policy::validate_credentials(list).map_err(bad)?);
-        }
-        if let Some(list) = key.methods.take() {
-            key.methods = Some(policy::validate_methods(list).map_err(bad)?);
-        }
+        key.credentials =
+            policy::validate_credentials(std::mem::take(&mut key.credentials)).map_err(bad)?;
+        key.methods = policy::validate_methods(std::mem::take(&mut key.methods)).map_err(bad)?;
         if let Some(list) = key.approval.take() {
             key.approval = Some(policy::validate_approval(list).map_err(bad)?);
         }

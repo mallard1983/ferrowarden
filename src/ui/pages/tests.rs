@@ -28,7 +28,6 @@ fn interpolated_values_are_escaped() {
         https: true,
         api_tls: false,
         key_count: 0,
-        keys_without_policy: 0,
         events_dropped: 0,
         session_expires: "soon",
         csrf: "tok",

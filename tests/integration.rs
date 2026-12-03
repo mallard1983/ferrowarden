@@ -2558,7 +2558,6 @@ async fn test_patch_changes_policy_immediately_and_is_strict() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["credentials"], json!(["test_*"]));
     assert_eq!(body["methods"], json!(["GET"]), "absent field unchanged");
-    assert_eq!(body["policy_set"], true);
     assert!(env.names_for(&token).await.len() > 1);
 
     let e = env.event_for(&rid, "key_policy_change").await;
@@ -5027,16 +5026,7 @@ async fn test_metrics_show_the_traffic_and_the_state() {
 {}",
         after.text
     );
-    let without = keys.iter().filter(|k| k["policy_set"] == false).count() as f64;
-    let with = keys.len() as f64 - without;
-    assert_eq!(
-        after.sum("ferrowarden_agent_keys", &[("policy_set", "false")]),
-        without
-    );
-    assert_eq!(
-        after.sum("ferrowarden_agent_keys", &[("policy_set", "true")]),
-        with
-    );
+    assert_eq!(after.sum("ferrowarden_agent_keys", &[]), keys.len() as f64);
 
     // The build and the backend the instance runs.
     let backend = status["vault_backend"].as_str().unwrap();

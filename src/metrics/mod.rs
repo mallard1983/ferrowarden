@@ -117,11 +117,6 @@ struct KindLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct PolicyLabels {
-    policy_set: &'static str,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct NotifyLabels {
     sender: &'static str,
     result: &'static str,
@@ -220,7 +215,7 @@ pub struct Metrics {
     vault_credentials: Gauge,
     vault_excluded: Gauge,
     vault_last_sync: Gauge,
-    agent_keys: Family<PolicyLabels, Gauge>,
+    agent_keys: Gauge,
     events_dropped: Counter,
     metrics_dropped: Counter,
     notifications: Family<NotifyLabels, Counter>,
@@ -274,7 +269,7 @@ impl Metrics {
             vault_credentials: Gauge::default(),
             vault_excluded: Gauge::default(),
             vault_last_sync: Gauge::default(),
-            agent_keys: Family::default(),
+            agent_keys: Gauge::default(),
             events_dropped: Counter::default(),
             metrics_dropped: Counter::default(),
             notifications: Family::default(),
@@ -347,11 +342,7 @@ impl Metrics {
             Unit::Seconds,
             m.vault_last_sync.clone(),
         );
-        registry.register(
-            "agent_keys",
-            "Agent keys, by whether they have a policy (false means deny-all)",
-            m.agent_keys.clone(),
-        );
+        registry.register("agent_keys", "Agent keys", m.agent_keys.clone());
         registry.register(
             "events_dropped",
             "Security events dropped because the sink queue was full",
@@ -449,9 +440,6 @@ impl Metrics {
                 result,
             });
         }
-        for policy_set in ["true", "false"] {
-            let _ = m.agent_keys.get_or_create(&PolicyLabels { policy_set });
-        }
         for status in CaptureStatus::ALL {
             let _ = m.session_captures.get_or_create(&OutcomeLabels {
                 outcome: status.as_str(),
@@ -506,14 +494,8 @@ impl Metrics {
         self.vault_excluded
             .set(i64::try_from(s.excluded).unwrap_or(i64::MAX));
         self.vault_last_sync.set(s.last_sync);
-        for (policy_set, n) in [
-            ("true", s.keys_with_policy),
-            ("false", s.keys_without_policy),
-        ] {
-            self.agent_keys
-                .get_or_create(&PolicyLabels { policy_set })
-                .set(i64::try_from(n).unwrap_or(i64::MAX));
-        }
+        self.agent_keys
+            .set(i64::try_from(s.agent_keys).unwrap_or(i64::MAX));
         self.ui_sessions
             .set(i64::try_from(s.ui_sessions).unwrap_or(i64::MAX));
         self.sessions_active
@@ -563,8 +545,7 @@ pub struct Snapshot {
     pub credentials: usize,
     pub excluded: u64,
     pub last_sync: i64,
-    pub keys_with_policy: usize,
-    pub keys_without_policy: usize,
+    pub agent_keys: usize,
     pub events_dropped: u64,
     pub notify: crate::notify::Snapshot,
     pub ui_sessions: usize,
@@ -583,11 +564,7 @@ impl Snapshot {
     /// Read the state. `ui` is the admin UI's session count, `None` when the
     /// UI is off.
     pub async fn gather(state: &AppState, ui_sessions: Option<usize>) -> Self {
-        let (with, without) = {
-            let keys = state.agent_keys.read().await;
-            let with = keys.values().filter(|k| k.policy_set).count();
-            (with, keys.len() - with)
-        };
+        let agent_keys = state.agent_keys.read().await.len();
         let (approvals_pending, approval_grants) = state.approvals.counts(chrono::Utc::now());
         let (credentials, rotation) = {
             let cache = state.credentials.read().await;
@@ -601,8 +578,7 @@ impl Snapshot {
             credentials,
             excluded: state.sync_stats.excluded(),
             last_sync: state.sync_stats.last_sync_unix(),
-            keys_with_policy: with,
-            keys_without_policy: without,
+            agent_keys,
             events_dropped: state.events.dropped_total(),
             notify: state.notify.snapshot(),
             ui_sessions: ui_sessions.unwrap_or(0),

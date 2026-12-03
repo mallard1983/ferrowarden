@@ -26,8 +26,6 @@
 <dd>{% if cards_enabled %}<span class="badge bad">On</span> Agents can use cards (<code>vault.allow_cards</code>). Every single use needs a human's approval of that exact request.{% else %}<span class="muted">Off (the default): cards are never offered to agents and no card value is read.</span>{% endif %}</dd>
 <dt>Rotation reminders</dt>
 <dd>{% if rotation.due > 0 || rotation.overdue > 0 || rotation.pending > 0 %}{% if rotation.overdue > 0 %}<span class="badge bad">{{ rotation.overdue }} overdue</span> {% endif %}{% if rotation.due > 0 %}{{ rotation.due }} due within 7 days {% endif %}{% if rotation.pending > 0 %}{{ rotation.pending }} rotation{% if rotation.pending != 1 %}s{% endif %} pending for over a day{% endif %}{% else %}<span class="muted">Nothing is due, overdue or pending.</span>{% endif %}{% if rotation.enabled %} <span class="muted">(daily check at {{ rotation.check_at }} UTC)</span>{% else %} <span class="muted">(the daily check is off: <code>reminders.enabled</code>)</span>{% endif %}</dd>
-<dt>Keys without a policy</dt>
-<dd>{% if keys_without_policy > 0 %}<span class="badge bad">{{ keys_without_policy }}</span> These keys are deny-all until a policy is set.{% else %}0{% endif %}</dd>
 {% if let Some(ends) = ca_renewal_due %}
 <dt>Internal CA</dt>
 <dd><span class="badge bad">Ends {{ ends }}</span> The newest CA in <code>vault.ca_file</code> ends within a year and has not been renewed. If the CA is the generated one, check that <code>internal-certs</code> runs; if it is your own, renew it and update the configured bundle (<code>docs/tls.md</code>).</dd>

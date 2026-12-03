@@ -14,13 +14,18 @@ All notable changes to this project are documented here. The format is based on 
 
 - **Failures that cannot happen now fail closed instead of falling back to an empty value.** If the fingerprint of a create or rotate request could not be computed, it was an empty string, so one approval could have matched another request; it is now an error. A rotation record that could not be written was stored empty; it is now refused. Neither is known to have happened.
 - **The card scrubber removes card data from every JSON member value before it renames a member whose name holds a card number.** Before, each value was scrubbed after a lookup that cannot miss; now none can be skipped.
-- **The `approver` and `ui-account` commands refuse the same store paths the startup refuses**: the key file, the approver store and the local accounts must be three different files. They share one check now.
+- **The `approver` and `ui-account` commands share the startup's check that the key file, the approver store and the local accounts are three different files.** Each command checks the pairs that hold the store it writes, so a mistake in two other paths does not stop it.
 - **Error and warning messages no longer contain runs of spaces** left by joined source lines.
 - **The documentation's diagrams are redrawn as SVG figures** in the Ferrowarden brand colours, with the same components, ports, flows and trust boundaries: the README architecture, the components and trust boundaries, the forwarded request (short form and code order), the approval flow, the life of a session, the MCP bridge, TLS at Pangolin and the CI stages. Each image has alt text that states what the figure shows; the Mermaid text stays under each figure that had it. The sources and how to change a figure are in [docs/diagrams/](docs/diagrams/README.md).
 
 ### Removed
 
+- **Key files written by 0.1.0.** Their entries have no policy; they used to load as deny-all with `policy_set: false`. Such an entry now stops the start with an error that names it. With it go `policy_set` in the key API and the admin UI, the `policy_set` label of `ferrowarden_agent_keys`, and `keys_without_policy` in the `startup` event. A key's `policy_version` changes value once, because the flag is no longer part of it.
 - `FerroError::VaultClient`, which nothing produced, and checks that cannot fail; see the audit.
+
+### Upgrading
+
+- **A key created with 0.1.0 and never given a policy must be replaced** before upgrading: revoke it and create a new key with a policy. A 0.1.0 key that was given a policy with `PATCH` was saved with both lists and loads as before.
 
 ## [0.3.0] — 2026-12-01
 

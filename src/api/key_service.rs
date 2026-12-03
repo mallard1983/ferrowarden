@@ -87,7 +87,6 @@ pub struct CreateKeyResponse {
     pub create: Vec<String>,
     /// Credential name patterns the key may rotate in the managed collection.
     pub rotate: Vec<String>,
-    pub policy_set: bool,
 }
 
 #[derive(Serialize)]
@@ -108,9 +107,6 @@ pub struct KeySummary {
     /// Credential name patterns the key may rotate in the managed collection
     /// (`["*"]` = any name, `[]` = none).
     pub rotate: Vec<String>,
-    /// False for a key created with 0.1.0 that has no policy yet: it is
-    /// deny-all until one is set with PATCH.
-    pub policy_set: bool,
     /// Fingerprint of the policy as saved ([`KeyPolicy::fingerprint`]). Send it
     /// back as `base` in a PATCH to make the save fail with `409
     /// policy_changed` when the policy was changed in the meantime.
@@ -128,8 +124,7 @@ impl KeySummary {
             approval: k.policy.approval.clone(),
             create: k.policy.create.clone(),
             rotate: k.policy.rotate.clone(),
-            policy_set: k.policy_set,
-            policy_version: k.policy.fingerprint(k.policy_set),
+            policy_version: k.policy.fingerprint(),
         }
     }
 }
@@ -192,7 +187,7 @@ impl Preview {
     /// The JSON body of `POST /v1/admin/keys/{id}/preview`.
     pub fn to_json(&self) -> Value {
         let mut body = json!({
-            "key": { "id": self.key.id, "name": self.key.name, "policy_set": self.key.policy_set },
+            "key": { "id": self.key.id, "name": self.key.name },
             "saved_policy": self.saved.to_json(),
             "draft_policy": self.draft.to_json(),
             "credentials": self.credentials,
@@ -327,7 +322,6 @@ async fn create_key_inner(
             name: name.clone(),
             created_at: now,
             policy: policy.clone(),
-            policy_set: true,
         },
     );
 
@@ -344,7 +338,6 @@ async fn create_key_inner(
         approval: policy.approval,
         create: policy.create,
         rotate: policy.rotate,
-        policy_set: true,
     })
 }
 
@@ -521,23 +514,23 @@ async fn patch_key_inner(
 
     let _guard = state.keys_file_lock.lock().await;
 
-    let (name, before, before_set) = state
+    let (name, before) = state
         .agent_keys
         .read()
         .await
         .values()
         .find(|k| k.id == id)
-        .map(|k| (k.name.clone(), k.policy.clone(), k.policy_set))
+        .map(|k| (k.name.clone(), k.policy.clone()))
         .ok_or(FerroError::AgentKeyNotFound)?;
     // Bound to what the operator reviewed: the stored policy must be exactly
     // the base, so a confirmation cannot be replayed onto another policy and
     // a concurrent change is never overwritten without notice.
     if let SaveBase::Reviewed { version, .. } = base {
-        if version != before.fingerprint(before_set) {
+        if version != before.fingerprint() {
             return Err(FerroError::PolicyChanged);
         }
     }
-    // Absent fields keep the current value; on a legacy key that is deny-all.
+    // Absent fields keep the current value.
     let after = before.patched(credentials, methods, approval, create, rotate)?;
     // The widening test again, against the stored policy under the lock: an
     // unconfirmed save never gives the key more access.
@@ -551,8 +544,7 @@ async fn patch_key_inner(
     }
 
     // Persist first, so a failed write leaves memory and disk consistent. The
-    // entry is saved with both fields explicit, which also marks a legacy key
-    // as having a policy.
+    // entry is saved with all five lists explicit.
     if let Some(ref path) = state.config.keys_file {
         let mut stored = load(path)
             .map_err(|e| FerroError::Internal(format!("Failed to read key file: {e}")))?;
@@ -574,7 +566,6 @@ async fn patch_key_inner(
     let mut summary = None;
     for key in keys.values_mut().filter(|k| k.id == id) {
         key.policy = after.clone();
-        key.policy_set = true;
         summary.get_or_insert_with(|| KeySummary::new(key));
     }
     drop(keys);

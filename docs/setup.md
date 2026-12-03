@@ -231,8 +231,7 @@ Response:
   "token": "AbCdEf1234567890AbCdEf1234567890AbCdEf1234567890",
   "created_at": "2026-11-20T12:00:00Z",
   "credentials": ["*"],
-  "methods": ["*"],
-  "policy_set": true
+  "methods": ["*"]
 }
 ```
 

@@ -562,7 +562,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         config.approvers_file.as_deref(),
         config.keys_file.as_deref(),
     );
-    if let Err(e) = config.check_store_paths() {
+    if let Err(e) = config.check_store_paths(Some(crate::config::Store::LocalAccounts)) {
         eprintln!("ferrowarden ui-account: {e}");
         return 1;
     }

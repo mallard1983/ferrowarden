@@ -68,9 +68,10 @@ async function main() {
   // the directory, not to the file.
   for (const [name, value] of [['bw_client_id', clientId], ['bw_client_secret', clientSecret]]) {
     const file = path.join(secretsDir, name);
-    const tmp = `${file}.tmp`;
-    fs.rmSync(tmp, { force: true });
-    fs.writeFileSync(tmp, value);
+    // A name of this process's own, created new: two setups at once never
+    // share or remove each other's staging file.
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, value, { flag: 'wx' });
     fs.renameSync(tmp, file);
   }
   console.log('[apikey] API key created');

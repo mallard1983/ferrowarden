@@ -41,7 +41,6 @@ fn agent(name: &str, id: &str) -> AgentKey {
         name: name.into(),
         created_at: chrono::Utc::now(),
         policy: Default::default(),
-        policy_set: true,
     }
 }
 

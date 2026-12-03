@@ -1564,6 +1564,13 @@ pub fn split_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// A store of secrets that a command writes: see [`Config::check_store_paths`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    Approvers,
+    LocalAccounts,
+}
+
 impl Config {
     /// The settings from `ferrowarden.toml` and `FERROWARDEN_*` variables,
     /// without secrets and without validation.
@@ -1726,12 +1733,15 @@ impl Config {
     }
 
     /// The key store, the approver store and the local accounts are three
-    /// different files. Checked at startup and by the `approver` and
-    /// `ui-account` commands before they touch a store.
-    pub fn check_store_paths(&self) -> FerroResult<()> {
+    /// different files. Startup checks every pair (`None`); the `approver`
+    /// and `ui-account` commands check the pairs that hold the store they
+    /// write, so a mistake in two other paths does not stop them.
+    pub fn check_store_paths(&self, only: Option<Store>) -> FerroResult<()> {
+        let checks = |store: Store| only.is_none_or(|o| o == store);
         // The approver store holds TOTP secrets and the key store holds token
         // hashes: one file must never be both.
-        if let (Some(keys), Some(approvers)) = (
+        if let (true, Some(keys), Some(approvers)) = (
+            checks(Store::Approvers),
             self.keys_file.as_deref(),
             crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref()),
         ) {
@@ -1754,10 +1764,11 @@ impl Config {
                 self.approvers_file.as_deref(),
                 self.keys_file.as_deref(),
             );
-            if self
-                .keys_file
-                .as_deref()
-                .is_some_and(|keys| crate::approvers::same_file(keys, &accounts))
+            if checks(Store::LocalAccounts)
+                && self
+                    .keys_file
+                    .as_deref()
+                    .is_some_and(|keys| crate::approvers::same_file(keys, &accounts))
             {
                 return Err(FerroError::Config(
                     "ui.local_accounts_file resolves to the same file as keys_file: set ui.local_accounts_file to a different path"
@@ -1796,7 +1807,7 @@ impl Config {
             ));
         }
 
-        self.check_store_paths()?;
+        self.check_store_paths(None)?;
 
         if self.admin_key.len() < 32 {
             return Err(FerroError::Config(

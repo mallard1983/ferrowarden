@@ -113,7 +113,6 @@ async fn authenticate_finds_inserted_key() {
         name: "test-agent".to_string(),
         created_at: chrono::Utc::now(),
         policy: KeyPolicy::default(),
-        policy_set: true,
     };
     // Insert keyed by hash — matches how the admin create_key handler works
     state
@@ -135,7 +134,6 @@ async fn authenticate_rejects_wrong_token() {
         name: "test-agent".to_string(),
         created_at: chrono::Utc::now(),
         policy: KeyPolicy::default(),
-        policy_set: true,
     };
     state
         .agent_keys

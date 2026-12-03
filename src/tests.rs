@@ -283,7 +283,7 @@ fn kv_config(extra: serde_json::Value) -> Config {
 #[test]
 fn the_startup_event_names_the_kv_backend_and_nothing_secret_about_it() {
     let config = kv_config(serde_json::json!({}));
-    let event = startup_event(&config, 0, 0);
+    let event = startup_event(&config, 0);
     let v = serde_json::to_value(&event).unwrap();
     let d = &v["ferrowarden"]["details"];
     assert_eq!(d["vault_backend"], "kv");
@@ -315,7 +315,7 @@ fn the_startup_event_names_the_kv_backend_and_nothing_secret_about_it() {
 #[test]
 fn the_kv_flavour_is_added_when_the_server_has_said_it() {
     let config = kv_config(serde_json::json!({"auth": "approle", "namespace": ""}));
-    let base = || startup_event(&config, 0, 0);
+    let base = || startup_event(&config, 0);
     for flavour in ["openbao", "vault", "unknown"] {
         let v = serde_json::to_value(with_kv_flavour(base(), Some(flavour))).unwrap();
         assert_eq!(v["ferrowarden"]["details"]["kv_flavour"], flavour);
@@ -335,7 +335,7 @@ fn the_native_startup_event_has_no_kv_details_and_keeps_its_unlock_mode() {
         "unlock_mode": "manual", "admin_key": "a".repeat(32)
     }))
     .unwrap();
-    let v = serde_json::to_value(startup_event(&config, 0, 0)).unwrap();
+    let v = serde_json::to_value(startup_event(&config, 0)).unwrap();
     let d = v["ferrowarden"]["details"].as_object().unwrap();
     assert_eq!(d["vault_backend"], "native");
     assert_eq!(d["unlock_mode"], "manual");
@@ -349,12 +349,12 @@ fn the_ca_of_the_startup_event_is_the_one_in_use() {
     let ca = dir.path().join("ca.crt");
     std::fs::write(&ca, include_str!("testdata/tls-test-ca.crt")).unwrap();
     let config = kv_config(serde_json::json!({"ca_file": ca.to_str().unwrap()}));
-    let v = serde_json::to_value(startup_event(&config, 0, 0)).unwrap();
+    let v = serde_json::to_value(startup_event(&config, 0)).unwrap();
     assert_eq!(v["ferrowarden"]["details"]["vault_ca_certs"], 1);
     // `vault.ca_file` is the Vaultwarden one: ignored with KV.
     let mut config = kv_config(serde_json::json!({"ca_file": ""}));
     config.vault.ca_file = ca.to_str().unwrap().to_string();
-    let v = serde_json::to_value(startup_event(&config, 0, 0)).unwrap();
+    let v = serde_json::to_value(startup_event(&config, 0)).unwrap();
     assert_eq!(v["ferrowarden"]["details"]["vault_ca_certs"], 0);
 }
 
@@ -387,7 +387,7 @@ fn the_startup_event_says_whether_local_accounts_are_on() {
         .unwrap()
     };
     let detail = |config: &Config| {
-        let v = serde_json::to_value(startup_event(config, 0, 0)).unwrap();
+        let v = serde_json::to_value(startup_event(config, 0)).unwrap();
         v["ferrowarden"]["details"]["ui_local_accounts"].clone()
     };
     assert_eq!(detail(&build(serde_json::json!({}))), false);

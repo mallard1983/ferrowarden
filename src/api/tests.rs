@@ -820,12 +820,10 @@ async fn create_and_list_report_the_normalised_policy() {
     assert_eq!(s, StatusCode::CREATED);
     assert_eq!(j["credentials"], json!(["uptime_*"]));
     assert_eq!(j["methods"], json!(["GET", "HEAD"]));
-    assert_eq!(j["policy_set"], true);
 
     let (_, list) = admin(&app, "GET", "/v1/admin/keys", None).await;
     assert_eq!(list[0]["credentials"], json!(["uptime_*"]));
     assert_eq!(list[0]["methods"], json!(["GET", "HEAD"]));
-    assert_eq!(list[0]["policy_set"], true);
     assert!(!list.to_string().contains("null"));
 }
 
@@ -1266,85 +1264,61 @@ async fn preview_and_patch_require_admin_before_parsing() {
 }
 
 #[tokio::test]
-async fn legacy_key_file_entries_load_deny_all_until_patched() {
+async fn a_key_file_entry_without_a_policy_fails_the_load() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.json");
-    let legacy_token_value = crate::test_values::random_secret();
-    let legacy_token = legacy_token_value.as_str();
+    let token_value = crate::test_values::random_secret();
     let file = json!([
-        {"id": "legacy-id", "name": "old", "token_hash": crate::keys::hash_token(legacy_token),
+        {"id": "old-id", "name": "old", "token_hash": crate::keys::hash_token(token_value.as_str()),
          "created_at": "2024-01-01T00:00:00Z"},
-        {"id": "new-id", "name": "new", "token_hash": crate::keys::hash_token("new-token"),
+    ]);
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let (_app, state) = build_with("", 1000, Some(path.clone()));
+    let e = state.load_keys(&path).await.unwrap_err();
+    let msg = e.to_string();
+    assert!(
+        msg.contains("\"old-id\"") && msg.contains("\"old\""),
+        "{msg}"
+    );
+    assert!(msg.contains("no longer supported"), "{msg}");
+    assert!(!msg.contains(token_value.as_str()), "{msg}");
+    assert!(state.agent_keys.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_partial_patch_keeps_the_other_field_and_the_file_stays_explicit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    let token_value = crate::test_values::random_secret();
+    let token = token_value.as_str();
+    let file = json!([
+        {"id": "key-id", "name": "agent", "token_hash": crate::keys::hash_token(token),
          "created_at": "2024-01-01T00:00:00Z", "credentials": ["*"], "methods": ["*"]},
     ]);
     std::fs::write(&path, file.to_string()).unwrap();
 
     let (app, state) = build_with("", 1000, Some(path.clone()));
-    let n = state.load_keys(&path).await.unwrap();
-    assert_eq!(n, 1, "one key without a policy");
+    state.load_keys(&path).await.unwrap();
     seed(&state).await;
 
-    let (_, list) = admin(&app, "GET", "/v1/admin/keys", None).await;
-    let by_name = |n: &str| {
-        list.as_array()
-            .unwrap()
-            .iter()
-            .find(|k| k["name"] == n)
-            .unwrap()
-            .clone()
-    };
-    assert_eq!(by_name("old")["policy_set"], false);
-    assert_eq!(by_name("old")["credentials"], json!([]));
-    assert_eq!(by_name("old")["methods"], json!([]));
-    assert_eq!(by_name("new")["policy_set"], true);
-
-    // Deny-all: lists nothing, forwards nothing.
-    let agent = [("x-agent-key", legacy_token)];
-    let (s, _, listed) = call(&app, "GET", "/v1/credentials", &agent, None).await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(listed, json!([]));
-    let (s, _) = forward_as(&app, legacy_token, "GET", "http://a.example/").await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = forward_as(
-        &app,
-        legacy_token,
-        "GET",
-        "http://a.example/?k={{vault:lab_nas}}",
-    )
-    .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-
-    // A partial PATCH leaves the other field deny-all, but marks it set.
     let (s, j) = admin(
         &app,
         "PATCH",
-        "/v1/admin/keys/legacy-id",
+        "/v1/admin/keys/key-id",
         Some(r#"{"credentials":["lab_*"]}"#),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(j["policy_set"], true);
-    assert_eq!(j["methods"], json!([]));
-    let (s, _) = forward_as(&app, legacy_token, "GET", "http://a.example/").await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "no methods yet");
+    assert_eq!(j["credentials"], json!(["lab_*"]));
+    assert_eq!(j["methods"], json!(["*"]), "the field not sent is kept");
 
-    // Both fields: usable. The file now has explicit fields.
-    let (s, _) = admin(
-        &app,
-        "PATCH",
-        "/v1/admin/keys/legacy-id",
-        Some(r#"{"methods":["GET"]}"#),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
+    let agent = [("x-agent-key", token)];
     let (_, _, listed) = call(&app, "GET", "/v1/credentials", &agent, None).await;
     assert_eq!(listed, json!(["lab_nas", "lab_router"]));
     let stored = crate::keys::load(&path).unwrap();
-    assert!(stored.iter().all(|k| k.policy_set()));
-
-    // A fresh load sees no legacy keys any more.
-    let (_app2, state2) = build_with("", 1000, Some(path.clone()));
-    assert_eq!(state2.load_keys(&path).await.unwrap(), 0);
+    assert_eq!(stored[0].credentials, ["lab_*"]);
+    assert_eq!(stored[0].methods, ["*"]);
 }
 
 #[tokio::test]
@@ -1362,10 +1336,9 @@ async fn null_in_the_key_file_fails_the_load() {
 }
 
 #[tokio::test]
-async fn startup_event_reports_keys_without_policy() {
+async fn startup_event_reports_the_agent_key_count() {
     let (_app, state) = app_with_state("");
-    let e = serde_json::to_value(crate::startup_event(&state.config, 3, 2)).unwrap();
-    assert_eq!(e["ferrowarden"]["details"]["keys_without_policy"], 2);
+    let e = serde_json::to_value(crate::startup_event(&state.config, 3)).unwrap();
     assert_eq!(e["ferrowarden"]["details"]["agent_key_count"], 3);
 }
 
@@ -1374,7 +1347,7 @@ async fn startup_event_reports_the_metrics_settings() {
     use crate::config::{MetricsConfig, MetricsToken};
     let (_app, state) = app_with_state("");
     let details = |config: &Config| {
-        let e = serde_json::to_value(crate::startup_event(config, 0, 0)).unwrap();
+        let e = serde_json::to_value(crate::startup_event(config, 0)).unwrap();
         e["ferrowarden"]["details"].clone()
     };
     // Off (the default).
@@ -1394,7 +1367,7 @@ async fn startup_event_reports_the_metrics_settings() {
     assert_eq!(d["metrics_auth"], "token");
     assert_eq!(d["metrics_tls"], false);
     // The token itself is nowhere in it.
-    let all = serde_json::to_string(&crate::startup_event(&config, 0, 0)).unwrap();
+    let all = serde_json::to_string(&crate::startup_event(&config, 0)).unwrap();
     assert!(!all.contains("0123456789abcdef0123"));
 
     config.tls_enabled = true;
@@ -1411,7 +1384,7 @@ async fn startup_event_reports_the_metrics_settings() {
 async fn startup_event_reports_the_reminder_settings() {
     let (_app, state) = app_with_state("");
     let details = |config: &Config| {
-        let e = serde_json::to_value(crate::startup_event(config, 0, 0)).unwrap();
+        let e = serde_json::to_value(crate::startup_event(config, 0)).unwrap();
         e["ferrowarden"]["details"].clone()
     };
     let d = details(&state.config);
@@ -1428,14 +1401,14 @@ async fn startup_event_reports_the_reminder_settings() {
 #[tokio::test]
 async fn startup_event_reports_whether_hidden_passwords_are_allowed() {
     let (_app, state) = app_with_state("");
-    let e = serde_json::to_value(crate::startup_event(&state.config, 0, 0)).unwrap();
+    let e = serde_json::to_value(crate::startup_event(&state.config, 0)).unwrap();
     assert_eq!(
         e["ferrowarden"]["details"]["vault_allow_hidden_passwords"],
         false
     );
     let mut config = state.config.clone();
     config.vault.allow_hidden_passwords = true;
-    let e = serde_json::to_value(crate::startup_event(&config, 0, 0)).unwrap();
+    let e = serde_json::to_value(crate::startup_event(&config, 0)).unwrap();
     assert_eq!(
         e["ferrowarden"]["details"]["vault_allow_hidden_passwords"],
         true
@@ -1445,7 +1418,7 @@ async fn startup_event_reports_whether_hidden_passwords_are_allowed() {
 #[tokio::test]
 async fn startup_event_and_admin_status_name_the_vault_backend() {
     let (_app, state) = app_with_state("");
-    let e = serde_json::to_value(crate::startup_event(&state.config, 0, 0)).unwrap();
+    let e = serde_json::to_value(crate::startup_event(&state.config, 0)).unwrap();
     // Always `native` now; the field stays so dashboards and SIEM rules keep working.
     assert_eq!(e["ferrowarden"]["details"]["vault_backend"], "native");
 
@@ -2988,7 +2961,7 @@ async fn startup_event_reports_the_vault_ca_bundle() {
     use std::time::{Duration, UNIX_EPOCH};
     let (_app, state) = app_with_state("");
     let details = |config: &Config, now| {
-        let e = serde_json::to_value(crate::startup_event_at(config, 0, 0, now)).unwrap();
+        let e = serde_json::to_value(crate::startup_event_at(config, 0, now)).unwrap();
         e["ferrowarden"]["details"].clone()
     };
     let now = std::time::SystemTime::now();
