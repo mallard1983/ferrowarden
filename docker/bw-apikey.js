@@ -20,6 +20,7 @@
  * the client id (a user UUID), never the secret.
  */
 
+const crypto = require('crypto');
 const fs   = require('fs');
 const path = require('path');
 const lib  = require('./bw-lib.js');
@@ -68,11 +69,17 @@ async function main() {
   // the directory, not to the file.
   for (const [name, value] of [['bw_client_id', clientId], ['bw_client_secret', clientSecret]]) {
     const file = path.join(secretsDir, name);
-    // A name of this process's own, created new: two setups at once never
-    // share or remove each other's staging file.
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, value, { flag: 'wx' });
-    fs.renameSync(tmp, file);
+    // A random name, created new: two setups at once never share a staging
+    // file, and one left by a failed run cannot block a later one. It is
+    // removed again if anything fails before the rename.
+    const tmp = `${file}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmp, value, { flag: 'wx' });
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      fs.rmSync(tmp, { force: true });
+      throw e;
+    }
   }
   console.log('[apikey] API key created');
   console.log('[apikey] Wrote bw_client_id and bw_client_secret to the secrets directory');

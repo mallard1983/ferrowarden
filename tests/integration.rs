@@ -3119,7 +3119,6 @@ async fn test_ui_sign_in_shows_the_status_page() {
         "<dt>Credentials</dt>\n<dd>{}</dd>",
         api["credential_count"]
     )));
-    assert!(status.body.contains("Keys without a policy"));
     assert!(!status.body.contains(&pw), "the password is never rendered");
 
     // The sign-in is an event with the request id of the POST.
@@ -4880,7 +4879,7 @@ async fn test_metrics_listener_needs_the_bearer_token_and_serves_nothing_else() 
 
 /// Correctness: after real traffic, a scrape shows it. Outcomes and reasons of
 /// forwards, durations, response sizes, the vault gauges against what the API
-/// reports, and the keys without a policy against the key list.
+/// reports, and the agent keys against the key list.
 #[tokio::test]
 async fn test_metrics_show_the_traffic_and_the_state() {
     let Some(env) = TestEnv::load() else { return };

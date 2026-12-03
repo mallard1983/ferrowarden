@@ -158,7 +158,7 @@ A field you leave out is unchanged; a field you send replaces the old value (`nu
 
 ### Keys created with 0.1.0
 
-Keys written by 0.1.0 have no policy and are no longer supported. A key file with such an entry fails to load at startup, with an error that names the entry (its id and name) and says to revoke it. Remove the entry from the key file, restart, and create a new key with a policy.
+A key written by 0.1.0 that was never given a policy has no `credentials` and `methods` in the key file, and is no longer supported. A key file with such an entry fails to load at startup, with an error that names the entry (its id and name) and says to revoke it. Remove the entry from the key file, restart, and create a new key with a policy. A 0.1.0 key that was given a policy with `PATCH` was saved with both lists and loads as any other.
 
 ### Staged rollout with scoped keys
 

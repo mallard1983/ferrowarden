@@ -167,7 +167,7 @@ ferrowarden_forward_credential_uses_total{credential="grafana_service_account"} 
 - request rate by outcome, and blocked requests by reason
 - forward latency (p50 and p95) and response size
 - authentication failures and rate limiting
-- vault state, credential count and time since the last sync, and agent keys without a policy
+- vault state, credential count and time since the last sync, and the number of agent keys
 - notifications and dropped events
 
 It uses a Prometheus **datasource variable** (no fixed UID), so it imports into any Grafana. See [`examples/grafana/README.md`](../examples/grafana/README.md) to import it, including provisioning. The dashboard and its queries are tested against real instances (every panel query returns data) in the way described there.

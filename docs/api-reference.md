@@ -429,7 +429,7 @@ Every agent key carries a policy, set when the key is created and changed with `
 
 **What a policy does not restrict.** `credentials: []` stops every placeholder, but a `/v1/forward` request with **no placeholders** is still allowed if its method is (it uses no credential). Use `methods: []` as well if the key should not forward at all.
 
-**Keys created with 0.1.0** are not supported: they have no policy in their key file, and a key file with such an entry fails to load at startup, naming the entry. Remove the entry (revoke it) and create a new key.
+**Keys created with 0.1.0 and never given a policy** are not supported: their key-file entry has no `credentials` and `methods`, and a key file with such an entry fails to load at startup, naming the entry. Remove the entry (revoke it) and create a new key. A 0.1.0 key that was given a policy with `PATCH` was saved with both lists and loads as any other.
 
 ---
 
