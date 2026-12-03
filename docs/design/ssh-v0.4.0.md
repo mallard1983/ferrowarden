@@ -103,6 +103,15 @@ The agent sends argv. Ferrowarden finds the first rule that matches and runs it 
 
 So `sudo qm config {id}` is allowed. `sudo grep -r . /srv/app` is refused when `/srv/app` holds a protected file, and `sudo cat *` is never allowed.
 
+**A `sudo` rule runs where protected files aren't there to read.** A check on argv can't see a path a root program reads from stdin, from a list file or from its own configuration (`tar -cf - -T -`). So the argv checks above are an early refusal, not the boundary. The boundary is **`ferrowarden-sudo`**, a root-owned launcher installed with `ferrowarden-exec`. Every `sudo` rule's sudoers entry runs the launcher with that rule's fixed argv, never the program directly. The launcher:
+- starts a new mount namespace and mounts an empty, root-only file or directory over every protected path;
+- starts a new PID namespace with its own `/proc`, so no other process's environment or memory is visible;
+- replaces `/dev` with a minimal one with no block devices, so the disk can't be read raw;
+- drops `CAP_SYS_ADMIN`, `CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`, `CAP_SYS_RAWIO` and `CAP_SYS_MODULE` from its bounding set and sets `no_new_privs`, so the program can't undo the mounts or reach a file by handle;
+- gives the program an empty stdin, then runs it.
+
+However the program learns a protected file's name, the file isn't there for it. The test: `sudo tar -cf - -T -` with a protected path on stdin, and `sudo tar -cf - /srv` over a directory that holds one, return none of it. The runtime-access check above treats a `ferrowarden-sudo` entry like the program it runs.
+
 **Interpreters and wrappers can't be allowed with code in their arguments.** A rule may not allow any of the following, and this is hard-coded:
 - a shell with `-c`;
 - `python -c`, `perl -e` and the like;
@@ -299,7 +308,7 @@ It never holds stdin, environment values or output. `ssh_write_file` records the
 | #17, updated | `POST /v1/ssh/exec`: targets, host key pinning, SSH key items from both backends, argv quoting, stdin placeholders, output cap, scrubbing |
 | #19, updated | Rules, profiles, protected paths, approval from credentials, `redact` |
 | #97 | The hard gate on protected containers: the argv check in Ferrowarden, the check on the host in `ferrowarden-exec`, the `ferrowarden.protected` label in the shipped compose files, and tests that pin both lists |
-| #98 | `ferrowarden-exec`: the framed protocol, the forced command, environment from a profile, `pin_env`, the `bind_file` check, `ferrowarden-compose`, and their release builds and attestations |
+| #98 | `ferrowarden-exec`: the framed protocol, the forced command, environment from a profile, `pin_env`, the `bind_file` check, `ferrowarden-compose`, `ferrowarden-sudo`, and their release builds and attestations |
 | #18, updated | `POST /v1/ssh/write-file`, with the paths it put secrets in recorded |
 | #99 | Plan approval (`bind_file`), and the plan output in the prompt |
 | #100 | Time conditions on approvals: "not before" and windows, for forwards too |
