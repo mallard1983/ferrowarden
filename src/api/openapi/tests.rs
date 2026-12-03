@@ -144,3 +144,33 @@ fn health_stays_unprefixed_in_every_document() {
         assert_eq!(v["paths"]["/health"]["get"]["servers"][0]["url"], "/");
     }
 }
+
+/// The `code` enum of the `Error` schema is every code a response can carry:
+/// the literals of `FerroError::approval_code` and `FerroError::create_code`,
+/// read from the source so a new code cannot be added on one side only.
+#[test]
+fn the_error_code_enum_is_every_code_the_service_emits() {
+    let source = include_str!("../../error.rs");
+    let start = source
+        .find("pub fn approval_code")
+        .expect("approval_code is in error.rs");
+    let end = source[start..]
+        .find("fn status_and_message")
+        .map(|i| start + i)
+        .expect("status_and_message follows the code functions");
+    let literal = regex::Regex::new(r#"Some\("([a-z_]+)"\)"#).unwrap();
+    let emitted: std::collections::BTreeSet<String> = literal
+        .captures_iter(&source[start..end])
+        .map(|c| c[1].to_string())
+        .collect();
+    assert!(emitted.len() > 20, "the scan found the codes: {emitted:?}");
+    let spec = parse_spec().unwrap();
+    let documented: std::collections::BTreeSet<String> = spec["components"]["schemas"]["Error"]
+        ["properties"]["code"]["enum"]
+        .as_array()
+        .expect("Error.code has an enum")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(emitted, documented);
+}

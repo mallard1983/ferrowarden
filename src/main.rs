@@ -202,8 +202,9 @@ enum Cli {
     Unknown(String),
 }
 
-/// Parse the arguments after the program name. The first argument decides;
-/// the subcommands take no arguments of their own.
+/// Parse the arguments after the program name. The first argument decides.
+/// `healthcheck` and `internal-certs` take no arguments of their own;
+/// `approver` and `ui-account` pass the rest to their own parsers.
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
     let mut args = args.into_iter();
     match args.next().as_deref() {

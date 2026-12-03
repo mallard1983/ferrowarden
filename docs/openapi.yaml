@@ -1913,6 +1913,7 @@ components:
             - approver_code_required
             - approver_code_invalid
             - approver_locked
+            - forbidden_header
             - credential_create_disabled
             - credential_create_out_of_scope
             - credential_exists

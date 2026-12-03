@@ -10,6 +10,23 @@ fn rules(enforce_hosts: bool) -> HostRules {
 use crate::vault::model::FieldInfo;
 use serde_json::json;
 
+/// Check then fetch, as the forward path does: fails before fetching any
+/// value if any check fails.
+async fn resolve_credentials<V: Vault + ?Sized>(
+    placeholders: &BTreeSet<Placeholder>,
+    credentials: &CredentialMap,
+    target: &Url,
+    enforce_hosts: bool,
+    vault: &V,
+) -> FerroResult<ResolvedValues> {
+    let rules = HostRules {
+        enforce_hosts,
+        allow_http: false,
+    };
+    let plan = check_credentials(placeholders, credentials, target, rules)?;
+    fetch_credentials(&plan, vault).await
+}
+
 fn ph(item: &str, selector: Selector) -> Placeholder {
     Placeholder {
         item: item.to_string(),

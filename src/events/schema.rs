@@ -714,7 +714,6 @@ impl From<&FerroError> for Reason {
             FerroError::VaultLocked => Reason::VaultLocked,
             FerroError::UnlockFailed(_) => Reason::UnlockFailed,
             FerroError::CredentialNotFound(_) => Reason::UnknownCredential,
-            FerroError::VaultClient(_) => Reason::UpstreamError,
             FerroError::VaultUnavailable => Reason::UpstreamError,
             FerroError::AmbiguousCredential(_) => Reason::AmbiguousCredential,
             FerroError::CredentialHostNotAllowed { .. } => Reason::CredentialHostNotAllowed,

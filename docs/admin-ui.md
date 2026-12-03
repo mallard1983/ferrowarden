@@ -328,7 +328,7 @@ All pages need a session. Every POST needs the per-session CSRF token and the sa
 |---|---|
 | `/ui/keys` | Table of keys sorted by name: name, short id, created, methods, credential patterns (first three, with a count) and links to view/edit and revoke. A key with no policy (created with 0.1.0, `policy_set = false`) carries a **"No policy: deny-all"** badge. |
 | `/ui/keys/new` | **Create** (needs a recent sign-in). Name (1 to 128), credential patterns (one per line, blank lines ignored, each trimmed), optional patterns of credentials that need [approval](approvals.md), optional patterns of credentials the key may **create** and of credentials it may **rotate** ([managed-credentials.md](managed-credentials.md)) and one checkbox per method (`m_GET` to `m_OPTIONS`) plus **All methods** (`*`). Validation errors (the same messages as the API) appear next to the form with your input kept. The form is single use, see below. |
-| `/ui/keys/new/draft/{id}`, `/ui/keys/{id}/draft/{draft}` | An **unsaved form restored after a sign-in**, see [Unsaved changes survive a sign-in](#unsaved-changes-survive-a-sign-in). |
+| `/ui/keys/new/draft/{draft_id}`, `/ui/keys/{id}/draft/{draft_id}` | An **unsaved form restored after a sign-in**, see [Unsaved changes survive a sign-in](#unsaved-changes-survive-a-sign-in). |
 | `/ui/keys/{id}` | The key and its saved policy, and the editor (below). |
 | `/ui/keys/{id}/revoke` | **Revoke** (needs a recent sign-in): a confirmation page naming the key, then a POST. |
 
@@ -422,6 +422,43 @@ Every UI action is a [security event](events.md) with a request ID and the clien
 Events never contain the password, the hash, a code, a token, a cookie or anything Vaultwarden said. The [SIEM examples](../examples/siem/README.md) have Wazuh rules and a LogQL query for them.
 
 ---
+
+## Routes
+
+Every path the UI serves, on `ui.bind`. The sections above describe what each page does; a unit test keeps this table and the router in step. Every `POST` needs a session, the per-session CSRF token and the same-origin proof, except the sign-in forms (which have their own login token) and the notification-link page (its own form token).
+
+| Path | Methods | What |
+|---|---|---|
+| `/` and `/ui` | `GET` | Redirect to `/ui/` |
+| `/ui/` | `GET` | The status page (vault, notifications, rotations), or the sign-in when there is no session |
+| `/ui/login` | `GET`, `POST` | [Signing in](#signing-in) |
+| `/ui/login/2fa` | `GET`, `POST` | [Two-step login](#two-step-login) |
+| `/ui/login/local` | `GET`, `POST` | [Local accounts](#local-accounts) sign-in; only when they are on, a `404` otherwise |
+| `/ui/logout` | `POST` | Sign out: ends the session |
+| `/ui/keys` | `GET` | [Managing keys](#managing-keys) |
+| `/ui/keys/new` | `GET`, `POST` | Create a key |
+| `/ui/keys/new/draft/{draft_id}` | `GET` | An unsaved create form restored after a sign-in |
+| `/ui/keys/{id}` | `GET`, `POST` | A key and its policy editor |
+| `/ui/keys/{id}/draft/{draft_id}` | `GET` | An unsaved policy edit restored after a sign-in |
+| `/ui/keys/{id}/revoke` | `GET`, `POST` | Revoke a key |
+| `/ui/approvals` | `GET` | [Approvals](#approvals): pending approvals, active grants, rotations |
+| `/ui/approvals/{id}` | `GET` | One approval |
+| `/ui/approvals/{id}/approve` | `POST` | Approve it |
+| `/ui/approvals/{id}/deny` | `POST` | Deny it |
+| `/ui/grants/{id}/revoke` | `POST` | Revoke an active grant |
+| `/ui/rotations/abort` | `POST` | Abort a pending rotation |
+| `/ui/approvers` | `GET`, `POST` | [Approvers](#approvers): list and enrol |
+| `/ui/approvers/{name}/remove` | `POST` | Remove an approver |
+| `/ui/approvers/{name}/unlock` | `POST` | Reset an approver's lock |
+| `/ui/approve/{id}` | `GET` | The page behind a notification link (no sign-in; needs `?k=<token>`) |
+| `/ui/approve/{id}/approve` | `POST` | Approve from that page, with an approver's code |
+| `/ui/approve/{id}/deny` | `POST` | Deny from that page |
+| `/approvals` | `GET` | Redirect to `/ui/approvals` (the link form in approval prompts) |
+| `/approvals/{id}` | `GET` | Redirect to `/ui/approvals/{id}` |
+| `/ui/audit` | `GET` | [Audit view](#audit-view) |
+| `/ui/notify/test` | `POST` | Send a test notification (the status page's button) |
+| `/ui/static/{file}` | `GET` | The UI's stylesheet and images |
+| `/favicon.ico` | `GET` | The icon |
 
 ## Limits
 

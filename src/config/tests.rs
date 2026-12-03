@@ -2179,3 +2179,30 @@ fn a_listener_on_port_zero_is_refused() {
         );
     }
 }
+
+/// The Vaultwarden and KV address checks rely on this: under the WHATWG URL
+/// rules that `url` follows, an `http` or `https` URL without a host does not
+/// parse, so a parsed one always has a host and needs no separate check.
+#[test]
+fn http_urls_always_have_a_host() {
+    for raw in [
+        "https://",
+        "https:///",
+        "https:///path",
+        "https://:443",
+        "https://?q",
+        "https://#f",
+        "https://user@",
+        "http://",
+        "http:///x",
+        "https:/x",
+        "https:x",
+    ] {
+        if let Ok(url) = reqwest::Url::parse(raw) {
+            assert!(
+                url.host_str().is_some_and(|h| !h.is_empty()),
+                "{raw:?} parsed without a host"
+            );
+        }
+    }
+}

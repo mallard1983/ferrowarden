@@ -31,6 +31,9 @@ impl std::ops::Deref for RedactedSecret {
     }
 }
 
+// Tests build secrets from plain strings; the service builds them from
+// `Zeroizing<String>` only, so a value is never held unzeroized.
+#[cfg(test)]
 impl From<String> for RedactedSecret {
     fn from(value: String) -> Self {
         Self(Zeroizing::new(value))
@@ -887,7 +890,7 @@ pub enum VaultBackend {
 
 /// Startup error for `vault.backend = "bw-serve"` (deprecated in 0.2.0,
 /// removed in 0.3.0).
-pub const BW_SERVE_REMOVED: &str = "vault.backend = \"bw-serve\" was removed in 0.3.0: the native backend is the only one. See docs/native-vault.md#upgrading-from-bw-serve";
+pub const BW_SERVE_REMOVED: &str = "vault.backend = \"bw-serve\" was removed in 0.3.0: use \"native\" (Vaultwarden) or \"kv\" (OpenBao or HashiCorp Vault). See docs/native-vault.md#upgrading-from-bw-serve";
 
 impl<'de> Deserialize<'de> for VaultBackend {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -1070,7 +1073,9 @@ fn validate_vaultwarden_url(name: &str, value: &str) -> FerroResult<()> {
             )))
         }
     }
-    if url.host_str().is_none() || url.query().is_some() || url.fragment().is_some() {
+    // An http(s) URL always has a host once it parses (WHATWG URL rules,
+    // pinned by `http_urls_always_have_a_host` in the tests).
+    if url.query().is_some() || url.fragment().is_some() {
         return Err(FerroError::Config(format!(
             "{name} must be a plain base URL (no query or fragment)"
         )));
@@ -1203,7 +1208,7 @@ impl VaultConfig {
         }
         if bw_serve_url_set {
             warnings.push(
-                "bw_serve_url (FERROWARDEN_BW_SERVE_URL) is ignored: the bw-serve backend was                  removed in 0.3.0; delete the setting"
+                "bw_serve_url (FERROWARDEN_BW_SERVE_URL) is ignored: the bw-serve backend was removed in 0.3.0; delete the setting"
                     .to_string(),
             );
         }

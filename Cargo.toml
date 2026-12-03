@@ -12,6 +12,11 @@ categories = ["web-programming::http-server", "authentication"]
 # Two binaries: the proxy and the MCP bridge for agent harnesses (docs/mcp.md).
 # The bridge is a thin HTTP client of a running Ferrowarden; it never starts
 # the proxy or reads vault state.
+# cargo-machete matches `use` lines against package names, and rustls-webpki
+# is imported as `webpki` (src/pki/mod.rs), so it reads it as unused.
+[package.metadata.cargo-machete]
+ignored = ["rustls-webpki"]
+
 [[bin]]
 name = "ferrowarden"
 path = "src/main.rs"

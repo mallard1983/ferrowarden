@@ -350,7 +350,12 @@ pub fn start(
     let record_field = json!({
         "type": 1,
         "name": encrypt_str(key.key(), ROTATION_FIELD)?,
-        "value": encrypt_str(key.key(), &record.to_text())?,
+        // A record that cannot be written as text is a failure of this side,
+        // reported like a field that cannot be encrypted.
+        "value": encrypt_str(
+            key.key(),
+            &record.to_text().ok_or(RotateError::Crypto(EncError::Malformed))?
+        )?,
         "linkedId": null,
     });
     let field = json!({

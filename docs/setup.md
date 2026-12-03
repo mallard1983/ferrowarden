@@ -369,6 +369,9 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `approval.max_waiters_per_key` | `FERROWARDEN_APPROVAL__MAX_WAITERS_PER_KEY` | `8` — requests one agent key may have held at once, 1 to 100 |
 | `reminders.enabled` | `FERROWARDEN_REMINDERS__ENABLED` | `true` — run the daily [rotation reminder](managed-credentials.md#rotation-reminders) check; `false` leaves the listing and the gauges, with no check, no events and no digest |
 | `reminders.check_at` | `FERROWARDEN_REMINDERS__CHECK_AT` | `09:00` — the time of day of the check, **UTC**, `HH:MM`; anything else stops Ferrowarden at startup. The date of the last completed check is kept in `reminders_state.json` next to the agent key file |
+| `events.*` | `FERROWARDEN_EVENTS__*` | The security event sinks (stdout, file, syslog): see [events.md](events.md) |
+| `notify.*` | `FERROWARDEN_NOTIFY__*` | Notifications (Gotify, ntfy, webhook): see [notifications.md](notifications.md) |
+| `metrics.*` | `FERROWARDEN_METRICS__*` | The Prometheus metrics listener: see [metrics.md](metrics.md) |
 | *(env only)* | `FERROWARDEN_LOG_LEVEL` | `info` — requires restart to change |
 
 ---

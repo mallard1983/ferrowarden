@@ -20,9 +20,6 @@ pub enum FerroError {
     #[error("Credential not found: {0}")]
     CredentialNotFound(String),
 
-    #[error("Vault client error: {0}")]
-    VaultClient(#[from] reqwest::Error),
-
     #[error("Vault backend is unreachable")]
     VaultUnavailable,
 
@@ -291,10 +288,6 @@ impl FerroError {
             FerroError::VaultLocked => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::UnlockFailed(_) => (StatusCode::UNAUTHORIZED, self.to_string()),
             FerroError::CredentialNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
-            FerroError::VaultClient(_) => (
-                StatusCode::BAD_GATEWAY,
-                "Failed to communicate with vault".to_string(),
-            ),
             FerroError::VaultUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::AmbiguousCredential(_) => (StatusCode::CONFLICT, self.to_string()),
             FerroError::CredentialHostNotAllowed { .. } => {

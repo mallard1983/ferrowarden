@@ -447,17 +447,16 @@ fn unknown_fields_and_duplicate_keys_are_still_rejected() {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct Create {
-    #[allow(dead_code)]
     #[serde(deserialize_with = "required_credentials")]
     credentials: Vec<String>,
-    #[allow(dead_code)]
     #[serde(deserialize_with = "required_methods")]
     methods: Vec<String>,
 }
 
 #[test]
 fn required_fields_must_be_present_and_not_null() {
-    assert!(parse_strict::<Create>(br#"{"credentials":["*"],"methods":["*"]}"#).is_ok());
+    let ok = parse_strict::<Create>(br#"{"credentials":["a"],"methods":["GET"]}"#).unwrap();
+    assert_eq!((ok.credentials, ok.methods), (s(&["a"]), s(&["GET"])));
     let e = parse_strict::<Create>(br#"{"methods":["*"]}"#).unwrap_err();
     assert!(e.contains("missing field `credentials`"), "{e}");
     let e = parse_strict::<Create>(br#"{"credentials":[]}"#).unwrap_err();
@@ -477,17 +476,19 @@ struct Nested {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct Inner {
-    #[allow(dead_code)]
     a: u8,
 }
 
 #[test]
 fn optional_object_rejects_null() {
     assert!(parse_strict::<Nested>(b"{}").unwrap().request.is_none());
-    assert!(parse_strict::<Nested>(br#"{"request":{"a":1}}"#)
-        .unwrap()
-        .request
-        .is_some());
+    assert_eq!(
+        parse_strict::<Nested>(br#"{"request":{"a":1}}"#)
+            .unwrap()
+            .request
+            .map(|r| r.a),
+        Some(1)
+    );
     assert!(parse_strict::<Nested>(br#"{"request":null}"#).is_err());
 }
 
@@ -738,7 +739,6 @@ fn create_follows_the_patch_rules_and_never_accepts_null() {
     }
     #[derive(Deserialize, Debug)]
     struct Required {
-        #[allow(dead_code)]
         #[serde(default, deserialize_with = "required_create")]
         create: Vec<String>,
     }
@@ -762,6 +762,12 @@ fn create_follows_the_patch_rules_and_never_accepts_null() {
         .unwrap()
         .to_string();
     assert!(e.contains("`create`") && e.contains("null"), "{e}");
+    assert_eq!(
+        serde_json::from_str::<Required>(r#"{"create":["a"]}"#)
+            .unwrap()
+            .create,
+        ["a"]
+    );
     for bad in [
         r#"{"create":"*"}"#,
         r#"{"create":5}"#,
@@ -884,7 +890,6 @@ fn rotate_follows_the_patch_rules_and_never_accepts_null() {
     }
     #[derive(Deserialize, Debug)]
     struct Required {
-        #[allow(dead_code)]
         #[serde(default, deserialize_with = "required_rotate")]
         rotate: Vec<String>,
     }
@@ -910,7 +915,12 @@ fn rotate_follows_the_patch_rules_and_never_accepts_null() {
         .unwrap()
         .to_string();
     assert!(e.contains("`rotate`") && e.contains("null"), "{e}");
-    assert!(serde_json::from_str::<Required>(r#"{"rotate":["a"]}"#).is_ok());
+    assert_eq!(
+        serde_json::from_str::<Required>(r#"{"rotate":["a"]}"#)
+            .unwrap()
+            .rotate,
+        ["a"]
+    );
     assert!(serde_json::from_str::<Required>(r#"{"rotate":"a"}"#).is_err());
 }
 

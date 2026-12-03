@@ -131,7 +131,7 @@ impl CreatePayload {
         // Name.
         let name = self.name;
         let chars = name.chars().count();
-        if chars == 0 || chars > MAX_NAME_CHARS || name.trim().is_empty() {
+        if chars > MAX_NAME_CHARS || name.trim().is_empty() {
             return Err(invalid(format!(
                 "`name` must be 1-{MAX_NAME_CHARS} characters"
             )));
@@ -245,7 +245,7 @@ impl CreateRequest {
     /// options and the approval flag. The same request from the same key has
     /// the same fingerprint (the URIs in any order); change any field, or ask
     /// from another key, and it differs.
-    pub fn fingerprint(&self, agent_id: &str, collection_id: &str) -> String {
+    pub fn fingerprint(&self, agent_id: &str, collection_id: &str) -> FerroResult<String> {
         let uris = self.sorted_uris();
         let canonical = Canonical {
             agent: agent_id,
@@ -257,15 +257,19 @@ impl CreateRequest {
             length: self.length,
             approval_required: self.approval_required,
         };
-        // A struct of strings, numbers and booleans always serializes.
-        let text = serde_json::to_string(&canonical).unwrap_or_default();
-        Sha256::digest(text.as_bytes())
+        // A struct of strings, numbers and booleans serializes; if it ever
+        // did not, the request is refused rather than given a fingerprint
+        // that other requests could share.
+        let text = serde_json::to_string(&canonical).map_err(|_| {
+            FerroError::Internal("a create request could not be identified".to_string())
+        })?;
+        Ok(Sha256::digest(text.as_bytes())
             .iter()
             .fold(String::with_capacity(64), |mut out, b| {
                 use std::fmt::Write;
                 let _ = write!(out, "{b:02x}");
                 out
-            })
+            }))
     }
 
     /// What the approval shows the human, with the collection it will go to.
@@ -391,7 +395,7 @@ async fn run_inner(
             state,
             agent,
             ctx,
-            &req.fingerprint(&agent.id, &collection.id),
+            &req.fingerprint(&agent.id, &collection.id)?,
             &req.detail(&collection.name),
         )
         .await?,

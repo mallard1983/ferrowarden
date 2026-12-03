@@ -131,7 +131,7 @@ impl RotateRequest {
     /// same request from the same key for the same item has the same
     /// fingerprint; change any of them, or ask from another key, or for
     /// another item that happens to have the name, and it differs.
-    pub fn fingerprint(&self, agent_id: &str, item_id: &str, name: &str) -> String {
+    pub fn fingerprint(&self, agent_id: &str, item_id: &str, name: &str) -> FerroResult<String> {
         let canonical = Canonical {
             kind: "rotate",
             agent: agent_id,
@@ -140,15 +140,19 @@ impl RotateRequest {
             charset: self.charset.as_str(),
             length: self.length,
         };
-        // A struct of strings and numbers always serializes.
-        let text = serde_json::to_string(&canonical).unwrap_or_default();
-        Sha256::digest(text.as_bytes())
+        // A struct of strings and numbers serializes; if it ever did not, the
+        // request is refused rather than given a fingerprint that other
+        // requests could share.
+        let text = serde_json::to_string(&canonical).map_err(|_| {
+            FerroError::Internal("a rotate request could not be identified".to_string())
+        })?;
+        Ok(Sha256::digest(text.as_bytes())
             .iter()
             .fold(String::with_capacity(64), |mut out, b| {
                 use std::fmt::Write;
                 let _ = write!(out, "{b:02x}");
                 out
-            })
+            }))
     }
 
     /// What the approval shows the human, with the collection the item is in.
@@ -445,7 +449,7 @@ async fn start_inner(
             state,
             agent,
             ctx,
-            &req.fingerprint(&agent.id, &entry.id, name),
+            &req.fingerprint(&agent.id, &entry.id, name)?,
             &req.detail(name, &collection.name),
         )
         .await?,

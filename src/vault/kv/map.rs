@@ -774,8 +774,10 @@ impl RotationRecord {
         })
     }
 
-    pub fn to_text(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    /// A record of strings and numbers serializes; if it ever did not, the
+    /// write is refused rather than storing an empty record.
+    pub fn to_text(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
     }
 
     /// Read a record strictly: a JSON object with exactly these two members,

@@ -79,7 +79,7 @@ fn store() -> Arc<ApprovalStore> {
     Arc::new(ApprovalStore::default())
 }
 
-fn pending_id(c: Check) -> (String, bool, Option<WaiterGuard>) {
+fn pending_id<G>(c: Check<G>) -> (String, bool, Option<WaiterGuard>) {
     match c {
         Check::Wait {
             view,
@@ -644,7 +644,7 @@ fn check_create(
     fp: &str,
     cfg: &ApprovalConfig,
     now: DateTime<Utc>,
-) -> Check {
+) -> Check<ApprovedBy> {
     let d = detail("agent_keycloak_admin");
     let ask = CreateAsk {
         key_id: key,
@@ -900,7 +900,7 @@ fn the_views_say_what_a_create_asks_for_and_never_a_value() {
 
 // ── The link token ────────────────────────────────────────────────────────────
 
-fn link_of(c: Check) -> (String, Option<LinkToken>) {
+fn link_of<G>(c: Check<G>) -> (String, Option<LinkToken>) {
     match c {
         Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => (view.id, link),
         _ => panic!("not opened"),
@@ -991,7 +991,7 @@ fn check_rotate(
     fp: &str,
     cfg: &ApprovalConfig,
     now: DateTime<Utc>,
-) -> Check {
+) -> Check<ApprovedBy> {
     let d = rotate_detail("agent_keycloak_svc");
     let ask = RotateAsk {
         key_id: key,
@@ -1105,7 +1105,7 @@ fn check_card(
     fp: &str,
     cfg: &ApprovalConfig,
     now: DateTime<Utc>,
-) -> Check {
+) -> Check<ApprovedBy> {
     let d = card_detail();
     let o = origin("https://shop.example.com/pay");
     let ask = CardAsk {

@@ -92,7 +92,6 @@ fn rejects_syntax_errors() {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pw {
-    #[allow(dead_code)]
     password: String,
 }
 
@@ -194,7 +193,8 @@ async fn extractor_end_to_end() {
     use axum::Router;
     use tower::ServiceExt;
 
-    async fn h(StrictJson(_p): StrictJson<Pw>) -> &'static str {
+    async fn h(StrictJson(p): StrictJson<Pw>) -> &'static str {
+        assert_eq!(p.password, "x", "the handler sees the parsed value");
         "ok"
     }
     let app = Router::new()
@@ -269,10 +269,9 @@ fn a_request_body_must_be_a_json_object() {
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct One {
-        #[allow(dead_code)]
         n: u32,
     }
-    assert!(parse_request::<One>(br#" {"n":1} "#).is_ok());
+    assert_eq!(parse_request::<One>(br#" {"n":1} "#).unwrap().n, 1);
     // serde reads a struct from an array; a request body may not be one.
     assert!(parse_strict::<One>(br#"[1]"#).is_ok());
     for bad in [&br#"[1]"#[..], br#"1"#, br#""n""#, br#"null"#, br#"true"#] {

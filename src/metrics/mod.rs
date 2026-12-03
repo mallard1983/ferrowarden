@@ -544,6 +544,7 @@ impl Metrics {
         for sender in &s.notify.senders {
             set_notifications(sender.kind, "sent", sender.sent);
             set_notifications(sender.kind, "failed", sender.failed);
+            set_notifications(sender.kind, "skipped", sender.skipped);
         }
         set_notifications(ALL_SENDERS, "suppressed", s.notify.suppressed);
         set_notifications(ALL_SENDERS, "dropped", s.notify.dropped);

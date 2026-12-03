@@ -94,19 +94,6 @@ pub enum Token {
     Session(String),
 }
 
-impl Token {
-    /// The audit label: [`Placeholder::label`] for a vault placeholder (so
-    /// existing labels are unchanged), `session:NAME` for a session. Events
-    /// list session names plainly; this is the single-label form.
-    #[allow(dead_code)]
-    pub fn label(&self) -> String {
-        match self {
-            Token::Vault(p) => p.label(),
-            Token::Session(name) => format!("session:{name}"),
-        }
-    }
-}
-
 /// A token found in a string, with its byte range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Occurrence {

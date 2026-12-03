@@ -528,6 +528,10 @@ The change is written to the key file (when persistence is configured) before it
 
 ---
 
+### Approvals: `GET /v1/admin/approvals`, `POST /v1/admin/approvals/{id}/approve` and `.../deny`, `DELETE /v1/admin/grants/{id}`
+
+List the pending approvals and live grants, approve or deny an approval, and end a grant early. Approving needs an approver's name and one-time code in the body; the others need the admin key only. The bodies, answers and error codes (`approver_code_required`, `approver_code_invalid`, `approver_locked`, `grant_too_long`) are described in [approvals.md](approvals.md#deciding), and the schemas in [openapi.yaml](openapi.yaml).
+
 ### `POST /v1/admin/credentials/{name}/rotate/abort`
 
 Clear a **stuck rotation**: remove the pending new password of a credential in the managed collection (see [a rotation that is stuck](managed-credentials.md#a-rotation-that-is-stuck)). `{name}` is URL-encoded as above. The body is required: `{ "rotation_id": "..." }` (from the detailed listing). The current password is unchanged and the discarded value is kept in the item's password history. **Check which password the service accepts before you abort.**

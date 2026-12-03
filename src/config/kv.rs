@@ -224,9 +224,8 @@ impl KvConfig {
                     .to_string(),
             );
         }
-        if url.host_str().is_none() {
-            return err("vault.kv.address has no host".to_string());
-        }
+        // An https URL always has a host once it parses (WHATWG URL rules,
+        // pinned by `http_urls_always_have_a_host` in the config tests).
         if !url.username().is_empty() || url.password().is_some() {
             return err("vault.kv.address must not contain a user name or password".to_string());
         }

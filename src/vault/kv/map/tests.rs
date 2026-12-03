@@ -662,7 +662,10 @@ fn a_rotation_record_is_read_strictly() {
     assert_eq!(r.version, 7);
     assert_eq!(r.id.len(), 22, "16 random bytes, base64url, no padding");
     assert_ne!(r.id, RotationRecord::new(7).unwrap().id);
-    assert_eq!(RotationRecord::parse(&r.to_text()), Some(r.clone()));
+    assert_eq!(
+        RotationRecord::parse(&r.to_text().unwrap()),
+        Some(r.clone())
+    );
     for bad in [
         "",
         "{}",
@@ -688,10 +691,13 @@ fn the_probe_keeps_the_shape_and_only_the_record_text() {
     let p = probe_of(json!({
         "password": random_secret(),
         "ferrowarden_next": random_secret(),
-        "ferrowarden_rotation": record.to_text(),
+        "ferrowarden_rotation": record.to_text().unwrap(),
         "port": 5432,
     }));
-    assert_eq!(p.record.as_deref(), Some(record.to_text().as_str()));
+    assert_eq!(
+        p.record.as_deref(),
+        Some(record.to_text().unwrap().as_str())
+    );
     assert_eq!(p.shape.len(), 4);
     assert!(matches!(p.shape["port"], Shape::Other));
     let m = mapping_of_probe(&p);
@@ -709,7 +715,7 @@ fn the_probe_keeps_the_shape_and_only_the_record_text() {
 
 #[test]
 fn a_rotation_that_cannot_be_finished_has_no_id() {
-    let record = RotationRecord::new(3).unwrap().to_text();
+    let record = RotationRecord::new(3).unwrap().to_text().unwrap();
     for (case, data) in [
         (
             "no record",

@@ -47,6 +47,7 @@ fn snapshot() -> Snapshot {
                 host: "notify.example".into(),
                 sent: 5,
                 failed: 2,
+                skipped: 3,
             }],
             categories: vec![],
             suppressed: 6,
@@ -297,6 +298,7 @@ fn scrape_time_values_come_from_the_snapshot() {
     for (series, want) in [
         ("sender=\"webhook\",result=\"sent\"", 5.0),
         ("sender=\"webhook\",result=\"failed\"", 2.0),
+        ("sender=\"webhook\",result=\"skipped\"", 3.0),
         ("sender=\"all\",result=\"suppressed\"", 6.0),
         ("sender=\"all\",result=\"dropped\"", 1.0),
     ] {
