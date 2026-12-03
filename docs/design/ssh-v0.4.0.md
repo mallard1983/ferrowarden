@@ -103,6 +103,7 @@ Landlock sets `no_new_privs`, so nothing in a read run can gain privileges throu
 **Interpreters and wrappers can't be allowed with code in their arguments.** A rule may not allow any of the following, and this is hard-coded:
 - a shell with `-c`;
 - `python -c`, `perl -e` and the like;
+- a shell or interpreter with no script file, or with `-`, which reads its program from stdin (`python`, `bash -s`, `node -`). Agent input reaches a program's stdin only when its rule declares `stdin = true`, and such a rule can't name a shell or interpreter at all;
 - `env` or `xargs` running another program;
 - `find -exec`;
 - `sudo` without a fixed command;
