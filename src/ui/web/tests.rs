@@ -121,6 +121,9 @@ fn cookie_values_are_found_and_validated() {
     // A cookie of another name that merely ends the same way is not it.
     let headers = h(&[("cookie", "x__Host-fw_session=zzz")]);
     assert_eq!(cookie_value(&headers, SESSION_COOKIE), None);
+    // A pair without an equals sign is skipped, the ones after it are read.
+    let headers = h(&[("cookie", "junk; __Host-fw_session=abc")]);
+    assert_eq!(cookie_value(&headers, SESSION_COOKIE), Some("abc"));
     // Several Cookie headers (HTTP/2) are all searched.
     let headers = h(&[("cookie", "a=1"), ("cookie", "__Host-fw_login=tok")]);
     assert_eq!(cookie_value(&headers, LOGIN_COOKIE), Some("tok"));
@@ -419,4 +422,14 @@ fn a_handlers_own_cache_control_is_kept() {
     let mut headers = h(&[("cache-control", "public, max-age=86400")]);
     apply_security_headers(&mut headers, true);
     assert_eq!(headers["cache-control"], "public, max-age=86400");
+}
+
+#[tokio::test]
+async fn body_reader_skips_trailers_and_keeps_the_data() {
+    // A trailers frame comes after the data frames and carries no body bytes.
+    let data = http_body_util::Full::new(axum::body::Bytes::from("abcd"));
+    let body = Body::new(
+        data.with_trailers(async { Some(Ok::<_, std::convert::Infallible>(HeaderMap::new())) }),
+    );
+    assert_eq!(&read_body(body, 100).await.unwrap()[..], b"abcd");
 }

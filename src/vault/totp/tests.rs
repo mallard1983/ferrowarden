@@ -168,3 +168,10 @@ fn steam_codes_are_five_characters_of_the_steam_alphabet() {
         code("steam://JBSWY3DPEHPK3PXP", 1_699_999_980 + 30).unwrap()
     );
 }
+
+#[test]
+fn a_query_part_without_an_equals_sign_is_skipped() {
+    let s = b32(SEED1);
+    let uri = format!("otpauth://totp/x?flag&secret={s}&&other");
+    assert_eq!(code(&uri, 59).unwrap().as_str(), "287082");
+}

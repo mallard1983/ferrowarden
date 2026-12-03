@@ -48,8 +48,6 @@ pub struct Config {
     /// Extra root certificates, added to the built-in webpki roots.
     pub extra_roots: Vec<reqwest::Certificate>,
     pub timeout: Duration,
-    /// `http://` to a non-loopback host was explicitly allowed.
-    pub insecure_http_allowed: bool,
 }
 
 // `Zeroizing<String>` prints its contents under `{:?}`, and the base URL path
@@ -61,7 +59,7 @@ impl fmt::Debug for Config {
             .field("agent_key", &"<redacted>")
             .field("extra_roots", &self.extra_roots.len())
             .field("timeout", &self.timeout)
-            .field("insecure_http_allowed", &self.insecure_http_allowed)
+            .field("insecure_http", &self.uses_insecure_http())
             .finish()
     }
 }
@@ -145,7 +143,6 @@ impl Config {
             agent_key,
             extra_roots,
             timeout,
-            insecure_http_allowed: allow_http,
         })
     }
 }

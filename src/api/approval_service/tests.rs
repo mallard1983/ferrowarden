@@ -58,3 +58,17 @@ fn the_approve_body_is_strict() {
         assert!(minutes(bad).is_err(), "{}", String::from_utf8_lossy(bad));
     }
 }
+
+#[test]
+fn the_stores_refusals_are_the_errors_the_caller_sees() {
+    assert!(matches!(
+        approve_error(approvals::ApproveError::NotPending),
+        FerroError::ApprovalNotPending
+    ));
+    // A length the approval no longer allows (its cap came down while the
+    // approver was deciding) says what is allowed now.
+    assert!(matches!(
+        approve_error(approvals::ApproveError::TooLong { max: 7 }),
+        FerroError::GrantTooLong { max: 7 }
+    ));
+}

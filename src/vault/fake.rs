@@ -46,6 +46,8 @@ pub struct FakeVault {
     created: Mutex<Vec<CreatedItem>>,
     /// The next writes fail.
     fail_writes: AtomicBool,
+    /// Unlocking is refused (a wrong master password).
+    fail_unlock: AtomicBool,
     /// Every sync fails (the server cannot be reached); the listing still
     /// works, from the copy the fake holds.
     fail_sync: AtomicBool,
@@ -292,6 +294,11 @@ impl FakeVault {
         self.fail_sync.store(fail, Ordering::SeqCst);
     }
 
+    /// Make unlocking fail (or work again).
+    pub fn fail_unlock(&self, fail: bool) {
+        self.fail_unlock.store(fail, Ordering::SeqCst);
+    }
+
     /// Make the next writes fail (or work again).
     pub fn fail_writes(&self, fail: bool) {
         self.fail_writes.store(fail, Ordering::SeqCst);
@@ -363,6 +370,11 @@ impl Vault for FakeVault {
     }
 
     async fn unlock(&self, _password: Zeroizing<String>) -> FerroResult<()> {
+        if self.fail_unlock.load(Ordering::SeqCst) {
+            return Err(FerroError::UnlockFailed(
+                "wrong master password".to_string(),
+            ));
+        }
         self.locked.store(false, Ordering::SeqCst);
         Ok(())
     }

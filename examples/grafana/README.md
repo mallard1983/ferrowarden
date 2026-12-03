@@ -18,7 +18,7 @@ examples/
 | Row | Panels |
 |---|---|
 | Traffic | Forward requests by outcome; blocked and failed requests by reason; forward latency (p50, p95); upstream response size (p50, p95); requests by agent key |
-| Security | Authentication failures by kind (agent, admin, ui, metrics); rate-limited requests by limiter; agent keys without a policy (red above 0) |
+| Security | Authentication failures by kind (agent, admin, ui, metrics); rate-limited requests by limiter; the number of agent keys |
 | Vault | Locked or unlocked; credentials in the cache; time since the last sync; items the native backend left out |
 | Notifications and events | Notifications by sender and result; dropped events (event sinks, and metrics) |
 

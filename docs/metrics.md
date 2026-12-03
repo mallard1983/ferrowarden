@@ -115,10 +115,10 @@ Every name starts with `ferrowarden_`. Types are as exposed (the counter `events
 | `ferrowarden_vault_credentials` | gauge | none | Credentials in the cache (names only, never values) |
 | `ferrowarden_vault_excluded_items` | gauge | none | Items the vault backend ([native](native-vault.md) or [KV](kv-backend.md#secrets-that-are-left-out)) left out at its last rebuild, because they could not be read safely or because their collection hides passwords from the account (`vault.allow_hidden_passwords` off) |
 | `ferrowarden_vault_last_sync_timestamp_seconds` | gauge | none | Unix time of the last successful sync (the sync and the listing both worked); 0 before the first. Seconds since: `time() - ferrowarden_vault_last_sync_timestamp_seconds` |
-| `ferrowarden_agent_keys` | gauge | `policy_set` | Agent keys. `policy_set="false"` are keys from 0.1.0 that run **deny-all** until you set a policy |
+| `ferrowarden_agent_keys` | gauge | none | Agent keys |
 | `ferrowarden_events_dropped_total` | counter | none | Security events dropped because the sink queue was full |
 | `ferrowarden_metrics_events_dropped_total` | counter | none | Events not counted in these metrics because the metrics queue was full (see [How the numbers are made](#how-the-numbers-are-made)) |
-| `ferrowarden_notifications_total` | counter | `sender`, `result` | Push notifications: `sender` is `gotify`, `ntfy` or `webhook` with `result` `sent` or `failed`; `sender="all"` carries `suppressed` and `dropped`, which the notifier keeps for all senders together |
+| `ferrowarden_notifications_total` | counter | `sender`, `result` | Push notifications: `sender` is `gotify`, `ntfy` or `webhook` with `result` `sent`, `failed` or `skipped` (an approval prompt not sent because its approval had expired first); `sender="all"` carries `suppressed` and `dropped`, which the notifier keeps for all senders together |
 | `ferrowarden_ui_sessions` | gauge | none | Admin UI sessions signed in now (0 when the UI is off) |
 | `ferrowarden_session_captures_total` | counter | `outcome` | `capture` entries of forward requests, by the capture status: `captured`, `not_found`, `not_a_string`, `ambiguous`, `too_short`, `too_long`, `expired`, `limit_reached`, `card_number`, `vault_locked` ([captured sessions](sessions.md#statuses-and-limits)). All ten series exist from the start |
 | `ferrowarden_session_uses_total` | counter | `outcome` | Forward requests that used a `{{session:NAME}}`: `success`, `unknown_session` or `session_host_not_allowed` |
@@ -139,7 +139,7 @@ Not exported: process metrics (CPU, memory, file descriptors). `prometheus-clien
 
 Label values come from two places only:
 
-1. **Fixed sets in the code:** `action`, `outcome`, `reason` (and the capture and session-use outcomes), `limiter`, `kind`, `policy_set`, `state` (the rotation reminder states), notification `sender` and `result`, the version and the vault backend. A value from a request that is not in the set (for example an unknown limiter name) becomes `other`.
+1. **Fixed sets in the code:** `action`, `outcome`, `reason` (and the capture and session-use outcomes), `limiter`, `kind`, `state` (the rotation reminder states), notification `sender` and `result`, the version and the vault backend. A value from a request that is not in the set (for example an unknown limiter name) becomes `other`.
 2. **Names an administrator chose:** the agent key name in `key` (set when the key was created) and, if you opt in, vault item names.
 
 Never a label, and never anywhere in the output: URLs, paths, query strings, hosts, IP addresses, header names or values, placeholders (`{{vault:...}}`), request or response bodies, credential values, tokens, the `api_prefix`. The code has no field to hold them: the label types are built from `&'static str` enums plus the two names above, and the consumer ignores the free-form parts of an event. Tests feed it hostile events with every one of those and check that none reaches a scrape; the integration suite makes real requests with recognisable paths, queries, headers and secrets and checks a scrape of both instances, and the [secret gate](cicd.md) scans a scrape after every CI run.
@@ -167,7 +167,7 @@ ferrowarden_forward_credential_uses_total{credential="grafana_service_account"} 
 - request rate by outcome, and blocked requests by reason
 - forward latency (p50 and p95) and response size
 - authentication failures and rate limiting
-- vault state, credential count and time since the last sync, and agent keys without a policy
+- vault state, credential count and time since the last sync, and the number of agent keys
 - notifications and dropped events
 
 It uses a Prometheus **datasource variable** (no fixed UID), so it imports into any Grafana. See [`examples/grafana/README.md`](../examples/grafana/README.md) to import it, including provisioning. The dashboard and its queries are tested against real instances (every panel query returns data) in the way described there.
@@ -189,9 +189,6 @@ time() - ferrowarden_vault_last_sync_timestamp_seconds > 600
 
 # The vault is locked (alert)
 ferrowarden_vault_unlocked == 0
-
-# Keys that deny everything because no policy was ever set (alert)
-ferrowarden_agent_keys{policy_set="false"} > 0
 ```
 
 Metrics complement the [event sinks](events.md#sinks-and-configuration) and [push notifications](notifications.md); they are counts and trends, not an audit trail. An event that did not fit in a queue is counted as dropped in the sinks and in the metrics, not recovered.

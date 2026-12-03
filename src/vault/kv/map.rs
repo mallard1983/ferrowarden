@@ -129,7 +129,7 @@ impl IdKey {
             Ok(bytes) => {
                 let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
                     FerroError::Config(format!(
-                        "{} is not a 32-byte key. Ferrowarden will not replace it, because every                          id in the vault_sync event would change: restore it, or delete it to                          start new ids",
+                        "{} is not a 32-byte key. Ferrowarden will not replace it, because every id in the vault_sync event would change: restore it, or delete it to start new ids",
                         path.display()
                     ))
                 })?;
@@ -774,8 +774,10 @@ impl RotationRecord {
         })
     }
 
-    pub fn to_text(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    /// A record of strings and numbers serializes; if it ever did not, the
+    /// write is refused rather than storing an empty record.
+    pub fn to_text(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
     }
 
     /// Read a record strictly: a JSON object with exactly these two members,

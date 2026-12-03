@@ -447,17 +447,16 @@ fn unknown_fields_and_duplicate_keys_are_still_rejected() {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct Create {
-    #[allow(dead_code)]
     #[serde(deserialize_with = "required_credentials")]
     credentials: Vec<String>,
-    #[allow(dead_code)]
     #[serde(deserialize_with = "required_methods")]
     methods: Vec<String>,
 }
 
 #[test]
 fn required_fields_must_be_present_and_not_null() {
-    assert!(parse_strict::<Create>(br#"{"credentials":["*"],"methods":["*"]}"#).is_ok());
+    let ok = parse_strict::<Create>(br#"{"credentials":["a"],"methods":["GET"]}"#).unwrap();
+    assert_eq!((ok.credentials, ok.methods), (s(&["a"]), s(&["GET"])));
     let e = parse_strict::<Create>(br#"{"methods":["*"]}"#).unwrap_err();
     assert!(e.contains("missing field `credentials`"), "{e}");
     let e = parse_strict::<Create>(br#"{"credentials":[]}"#).unwrap_err();
@@ -477,17 +476,19 @@ struct Nested {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct Inner {
-    #[allow(dead_code)]
     a: u8,
 }
 
 #[test]
 fn optional_object_rejects_null() {
     assert!(parse_strict::<Nested>(b"{}").unwrap().request.is_none());
-    assert!(parse_strict::<Nested>(br#"{"request":{"a":1}}"#)
-        .unwrap()
-        .request
-        .is_some());
+    assert_eq!(
+        parse_strict::<Nested>(br#"{"request":{"a":1}}"#)
+            .unwrap()
+            .request
+            .map(|r| r.a),
+        Some(1)
+    );
     assert!(parse_strict::<Nested>(br#"{"request":null}"#).is_err());
 }
 
@@ -738,7 +739,6 @@ fn create_follows_the_patch_rules_and_never_accepts_null() {
     }
     #[derive(Deserialize, Debug)]
     struct Required {
-        #[allow(dead_code)]
         #[serde(default, deserialize_with = "required_create")]
         create: Vec<String>,
     }
@@ -762,6 +762,12 @@ fn create_follows_the_patch_rules_and_never_accepts_null() {
         .unwrap()
         .to_string();
     assert!(e.contains("`create`") && e.contains("null"), "{e}");
+    assert_eq!(
+        serde_json::from_str::<Required>(r#"{"create":["a"]}"#)
+            .unwrap()
+            .create,
+        ["a"]
+    );
     for bad in [
         r#"{"create":"*"}"#,
         r#"{"create":5}"#,
@@ -884,7 +890,6 @@ fn rotate_follows_the_patch_rules_and_never_accepts_null() {
     }
     #[derive(Deserialize, Debug)]
     struct Required {
-        #[allow(dead_code)]
         #[serde(default, deserialize_with = "required_rotate")]
         rotate: Vec<String>,
     }
@@ -910,7 +915,12 @@ fn rotate_follows_the_patch_rules_and_never_accepts_null() {
         .unwrap()
         .to_string();
     assert!(e.contains("`rotate`") && e.contains("null"), "{e}");
-    assert!(serde_json::from_str::<Required>(r#"{"rotate":["a"]}"#).is_ok());
+    assert_eq!(
+        serde_json::from_str::<Required>(r#"{"rotate":["a"]}"#)
+            .unwrap()
+            .rotate,
+        ["a"]
+    );
     assert!(serde_json::from_str::<Required>(r#"{"rotate":"a"}"#).is_err());
 }
 
@@ -933,4 +943,64 @@ fn the_policy_json_lists_the_rotate_patterns() {
         p.to_json(),
         json!({"credentials": ["a"], "methods": ["GET"], "approval": [], "create": [], "rotate": ["agent_*"]})
     );
+}
+
+#[test]
+fn every_wrong_kind_of_list_is_refused_naming_the_field() {
+    #[derive(Deserialize, Debug)]
+    struct Required {
+        #[serde(default, deserialize_with = "required_create")]
+        create: Vec<String>,
+    }
+    for (bad, kind) in [
+        (r#"{"create":true}"#, "a boolean"),
+        (r#"{"create":-5}"#, "a number"),
+        (r#"{"create":5}"#, "a number"),
+        (r#"{"create":1.5}"#, "a number"),
+    ] {
+        let e = serde_json::from_str::<Required>(bad)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.contains("policy field `create`") && e.contains(kind),
+            "{bad}: {e}"
+        );
+    }
+    assert_eq!(
+        serde_json::from_str::<Required>(r#"{"create":["a"]}"#)
+            .unwrap()
+            .create,
+        ["a"]
+    );
+    // An object says so.
+    let e = serde_json::from_str::<Required>(r#"{"create":{"a":1}}"#)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("not an object"), "{e}");
+    // A kind of value that JSON never produces gets the generic message,
+    // which says what was expected.
+    use serde::de::{value::BytesDeserializer, value::Error, Deserializer, Visitor};
+    let e = BytesDeserializer::<Error>::new(b"x")
+        .deserialize_any(ListVisitor("create"))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("an array of strings for `create`"), "{e}");
+    // An absent value is a null, and refused like one.
+    let e = ListVisitor("create")
+        .visit_none::<Error>()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("policy field `create`") && e.contains("null"),
+        "{e}"
+    );
+}
+
+#[test]
+fn methods_have_a_limit_on_their_number() {
+    let many: Vec<String> = (0..=MAX_PATTERNS).map(|i| format!("M{i}")).collect();
+    let e = validate_methods(many).unwrap_err().to_string();
+    assert!(e.contains("methods may have at most"), "{e}");
 }

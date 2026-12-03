@@ -23,11 +23,8 @@ pub struct AgentKey {
     pub id: String,
     pub name: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
-    /// What this key may do. A legacy key without a policy is deny-all.
+    /// What this key may do.
     pub policy: KeyPolicy,
-    /// False for a key loaded from a 0.1.0 key file that has no policy yet
-    /// (it runs deny-all until a policy is set with PATCH).
-    pub policy_set: bool,
 }
 
 /// Lock state of the vault.
@@ -198,21 +195,15 @@ impl AppState {
         self
     }
 
-    /// Load the persisted agent keys from `path` into the key ring. Returns
-    /// how many of them have no policy (written by 0.1.0): those load as
-    /// deny-all and are marked `policy_set: false`, so the operator can find
-    /// them. A key file that is malformed, or has `null` or invalid policy
+    /// Load the persisted agent keys from `path` into the key ring. A key
+    /// file that is malformed, has an entry without a policy (written by
+    /// release 0.1.0, no longer supported), or has `null` or invalid policy
     /// values, is an error (startup fails closed).
-    pub async fn load_keys(&self, path: &std::path::Path) -> std::io::Result<usize> {
+    pub async fn load_keys(&self, path: &std::path::Path) -> std::io::Result<()> {
         let stored = crate::keys::load(path)?;
-        let mut without_policy = 0;
         let mut map = self.agent_keys.write().await;
         for k in stored {
             let policy = k.policy();
-            let policy_set = k.policy_set();
-            if !policy_set {
-                without_policy += 1;
-            }
             map.insert(
                 k.token_hash,
                 AgentKey {
@@ -220,12 +211,11 @@ impl AppState {
                     name: k.name,
                     created_at: k.created_at,
                     policy,
-                    policy_set,
                 },
             );
         }
         tracing::info!("Loaded {} agent key(s) from {:?}", map.len(), path);
-        Ok(without_policy)
+        Ok(())
     }
 
     pub async fn is_locked(&self) -> bool {

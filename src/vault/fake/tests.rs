@@ -114,3 +114,83 @@ async fn one_lock_flag_serves_lock_unlock_status_and_sync() {
     v.lock().await;
     assert_eq!(v.status().await.unwrap().status, "unauthenticated");
 }
+
+#[tokio::test]
+async fn every_built_in_value_is_served_under_its_own_key() {
+    let v = FakeVault::default();
+    let id = v.add_item_with("svc", |_| {});
+    let (totp, notes, number) = (random_secret(), random_secret(), random_secret());
+    v.set_value(&id, "totp", &totp);
+    v.set_value(&id, "notes", &notes);
+    v.set_value(
+        &id,
+        crate::vault::model::CardValue::Number.as_str(),
+        &number,
+    );
+    let read = |which| v.get_value(which, &id, "svc");
+    assert_eq!(read(Builtin::Totp).await.unwrap().as_str(), totp);
+    assert_eq!(read(Builtin::Notes).await.unwrap().as_str(), notes);
+    assert_eq!(
+        read(Builtin::Card(crate::vault::model::CardValue::Number))
+            .await
+            .unwrap()
+            .as_str(),
+        number
+    );
+    // Something nobody arranged is not there.
+    assert!(read(Builtin::Username).await.is_err());
+}
+
+#[tokio::test]
+async fn writes_are_refused_when_locked_unusable_or_for_the_wrong_rotation() {
+    let v = FakeVault::default();
+    v.set_managed(managed());
+    let id = v.add_managed_item("svc", &[], &random_secret());
+    let next = || Zeroizing::new(random_secret());
+    // An abort that names another rotation, and one with nothing pending.
+    assert!(matches!(
+        v.rotate_abort(&id, "svc", "no-such").await,
+        Err(FerroError::NoRotationPending(_))
+    ));
+    let rotation = v.rotate_start(&id, "svc", next()).await.unwrap();
+    assert!(matches!(
+        v.rotate_abort(&id, "svc", "not-it").await,
+        Err(FerroError::RotationMismatch(_))
+    ));
+    v.rotate_abort(&id, "svc", &rotation).await.unwrap();
+    // A collection that cannot be written to refuses a rotation.
+    v.set_managed(ManagedState::Unavailable {
+        setting: "x".to_string(),
+        problem: crate::vault::model::ManagedProblem::ReadOnly,
+    });
+    assert!(matches!(
+        v.rotate_start(&id, "svc", next()).await,
+        Err(FerroError::ManagedCollectionUnavailable(_))
+    ));
+    // Locked: no create either.
+    v.set_locked(true);
+    let new = crate::vault::model::NewLogin {
+        name: "n".to_string(),
+        username: None,
+        uris: Vec::new(),
+        password: next(),
+        created_by: "k".to_string(),
+        approval_required: true,
+        collection_id: "coll-1".to_string(),
+    };
+    assert!(matches!(
+        v.create_login(new).await,
+        Err(FerroError::VaultLocked)
+    ));
+}
+
+#[tokio::test]
+async fn a_backend_that_unlocks_with_the_master_password_does_not_sign_itself_in() {
+    let v = FakeVault::default();
+    assert_eq!(v.self_unlock_mode(), None);
+    let err = v.self_unlock().await.unwrap_err();
+    assert!(
+        matches!(&err, FerroError::UnlockFailed(m) if m.contains("master password")),
+        "{err:?}"
+    );
+}

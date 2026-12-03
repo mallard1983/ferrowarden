@@ -47,3 +47,11 @@ fn a_shared_body_is_the_buffer_it_was_made_from() {
     assert!(shared.as_ref() == expected.as_slice());
     assert!(shared.as_ptr() == at);
 }
+
+#[test]
+fn flushing_a_wiping_buffer_changes_nothing() {
+    let mut buf = WipingBuf::with_capacity(4);
+    buf.write_all(b"abc").unwrap();
+    buf.flush().unwrap();
+    assert!(buf.into_inner().as_slice() == b"abc");
+}

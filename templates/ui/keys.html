@@ -20,12 +20,8 @@
 <th scope="row"><a href="/ui/keys/{{ row.id }}">{{ row.name }}</a></th>
 <td data-label="Id" class="mono"><code title="{{ row.id }}">{{ row.short_id }}</code></td>
 <td data-label="Created">{{ row.created }}</td>
-{% if row.policy_set %}
 <td data-label="Methods"><ul class="chips">{% for m in row.method_chips %}<li class="chip">{{ m }}</li>{% endfor %}</ul></td>
 <td data-label="Patterns">{% for p in row.shown %}<code>{{ p }}</code> {% endfor %}{% if row.more > 0 %}<span class="muted">and {{ row.more }} more</span> {% endif %}<span class="muted">({{ row.count }} in total)</span></td>
-{% else %}
-<td colspan="2" data-label="Policy"><span class="badge bad">No policy &mdash; deny-all</span></td>
-{% endif %}
 <td data-label="Actions"><span class="links"><a href="/ui/keys/{{ row.id }}">View / edit</a> <a href="/ui/keys/{{ row.id }}/revoke">Revoke</a></span></td>
 </tr>
 {% endfor %}

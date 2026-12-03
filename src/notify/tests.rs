@@ -41,7 +41,6 @@ fn agent(name: &str, id: &str) -> AgentKey {
         name: name.into(),
         created_at: chrono::Utc::now(),
         policy: Default::default(),
-        policy_set: true,
     }
 }
 
@@ -2809,4 +2808,20 @@ fn without_a_cap_the_prompt_gives_the_global_maximum() {
     let m = prompt_of(pending_view("https://pve.example.com:8006/x")).message;
     assert!(m.contains("approve for at most 480 minutes."), "{m}");
     assert!(!m.contains("session "), "{m}");
+}
+
+#[test]
+fn a_send_error_names_its_cause_without_a_url_path_or_token() {
+    let errors = [
+        (SendError::Timeout, "timed out"),
+        (SendError::Connect, "could not connect"),
+        (SendError::Status(503), "the notifier answered HTTP 503"),
+        (SendError::Other, "the request failed"),
+        (SendError::Expired, "the approval had expired"),
+    ];
+    for (error, text) in errors {
+        assert_eq!(error.to_string(), text);
+    }
+    assert_eq!(SendError::Status(404).status(), Some(404));
+    assert_eq!(SendError::Timeout.status(), None);
 }

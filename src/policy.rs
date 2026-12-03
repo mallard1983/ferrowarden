@@ -198,17 +198,14 @@ impl KeyPolicy {
     }
 
     /// A stable fingerprint of this policy as saved: a SHA-256 over the five
-    /// lists in a fixed order, plus whether the key has a policy at all (a
-    /// legacy key's deny-all is not the same state as an explicit empty
-    /// policy). It names "the policy the operator reviewed": a save that
+    /// lists in a fixed order. It names "the policy the operator reviewed": a save that
     /// carries it is refused when the stored policy no longer has it. It
     /// contains no secret and is safe to put in a form or an API body.
-    pub fn fingerprint(&self, policy_set: bool) -> String {
+    pub fn fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
         use std::fmt::Write;
         let canonical = json!({
             "purpose": "ferrowarden.key-policy.v1",
-            "policy_set": policy_set,
             "policy": self.to_json(),
         });
         let digest = Sha256::digest(canonical.to_string().as_bytes());
@@ -472,8 +469,8 @@ fn list<'de, D: Deserializer<'de>>(d: D, field: &'static str) -> Result<Vec<Stri
 /// `patch_*` is for PATCH/preview bodies (`#[serde(default)]`: absent =
 /// [`Patch::Absent`]); `required_*` is for create bodies (no default, so a
 /// missing field is a "missing field" error); `stored_*` is for the key file
-/// (`Option`: absent = a legacy entry written before policies existed). All
-/// reject `null`.
+/// (`Option`: absent = `None`, so the loader can report a missing field by
+/// entry). All reject `null`.
 macro_rules! list_fields {
     ($patch:ident, $required:ident, $stored:ident, $field:literal) => {
         pub fn $patch<'de, D: Deserializer<'de>>(d: D) -> Result<Patch<Vec<String>>, D::Error> {

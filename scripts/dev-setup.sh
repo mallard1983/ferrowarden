@@ -581,8 +581,7 @@ if [ ! -f ./certs/server.crt ] || [ ! -f ./certs/server.key ]; then
         chmod 644 ./certs/server.key
         echo "  Generated: certs/server.crt + certs/server.key (self-signed, 1 year)"
         echo "  NOTE: This is a dev-only certificate. Import certs/server.crt into"
-        echo "        your test HTTP client to skip certificate verification, or use"
-        echo "        FERROWARDEN_TLS_ACCEPT_INVALID_CERTS=1 in test environments."
+        echo "        your test HTTP client so that it trusts this certificate."
     else
         echo "  WARNING: openssl not found — skipping TLS cert generation."
         echo "  To use TLS, generate certs/server.crt and certs/server.key manually."
@@ -647,7 +646,11 @@ $COMPOSE run --rm vault-seeder
 
 echo ""
 echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api)..."
-$COMPOSE up -d mock-api ferrowarden ferrowarden-cards ferrowarden-hidden
+# The secret files were written again above, some by rename (a new inode): a
+# running container keeps its mount on the old file, so recreate the three
+# Ferrowarden services to give them the files as they are now.
+$COMPOSE up -d mock-api
+$COMPOSE up -d --force-recreate ferrowarden ferrowarden-cards ferrowarden-hidden
 
 echo "  Waiting for ferrowarden to unlock and start accepting requests..."
 wait_ready ferrowarden "$FERROWARDEN_URL"

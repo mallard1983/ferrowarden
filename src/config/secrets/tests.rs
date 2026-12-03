@@ -145,3 +145,21 @@ fn loading_from_the_real_environment_never_sets_a_variable() {
     assert!(std::env::var(name).is_err());
     std::env::remove_var(format!("{name}_FILE"));
 }
+
+#[test]
+fn any_other_read_failure_names_the_variable_and_the_kind_only() {
+    let env: HashMap<String, String> =
+        HashMap::from([(FILE.to_string(), "/run/secrets/odd".to_string())]);
+    let err = load_secret(
+        NAME,
+        Both::DirectWins,
+        |n| env.get(n).cloned(),
+        |_| Err(io::Error::from(io::ErrorKind::InvalidData)),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains(FILE), "{err}");
+    assert!(err.contains("InvalidData"), "{err}");
+    // The path is not in this message: only the variable and the kind.
+    assert!(!err.contains("/run/secrets/odd"), "{err}");
+}

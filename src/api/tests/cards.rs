@@ -932,11 +932,11 @@ async fn the_admin_status_says_whether_cards_are_on() {
 #[tokio::test]
 async fn the_startup_event_records_whether_cards_are_on() {
     let (_app, state) = app_with_state("");
-    let e = serde_json::to_value(crate::startup_event(&state.config, 0, 0)).unwrap();
+    let e = serde_json::to_value(crate::startup_event(&state.config, 0)).unwrap();
     assert_eq!(e["ferrowarden"]["details"]["cards_enabled"], false);
     let mut config = state.config.clone();
     config.vault.allow_cards = true;
-    let e = serde_json::to_value(crate::startup_event(&config, 0, 0)).unwrap();
+    let e = serde_json::to_value(crate::startup_event(&config, 0)).unwrap();
     assert_eq!(e["ferrowarden"]["details"]["cards_enabled"], true);
 }
 

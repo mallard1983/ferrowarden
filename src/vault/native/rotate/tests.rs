@@ -127,7 +127,7 @@ fn record_of(item: &Value) -> RotationRecord {
 fn set_record(item: &mut Value, record: &RotationRecord) {
     let k = field_key(item);
     let i = record_index(item);
-    item["fields"][i]["value"] = json!(encrypt_str(&k, &record.to_text()).unwrap());
+    item["fields"][i]["value"] = json!(encrypt_str(&k, &record.to_text().unwrap()).unwrap());
 }
 
 /// Put `text` (any text) in the item in place of its record's value.
@@ -373,7 +373,7 @@ fn the_field_name_is_matched_trimmed_and_in_any_case() {
     };
     before["fields"].as_array_mut().unwrap().push(json!({
         "name": encrypt_str(&k, " FERROWARDEN_Rotation").unwrap(),
-        "value": encrypt_str(&k, &record.to_text()).unwrap(),
+        "value": encrypt_str(&k, &record.to_text().unwrap()).unwrap(),
         "type": 1, "linkedId": null,
     }));
     let aborted = abort(&before, &org_key(), REVISION, NOW, "an-id").unwrap();

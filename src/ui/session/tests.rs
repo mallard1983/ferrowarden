@@ -566,3 +566,92 @@ fn clearing_takes_only_the_login_of_the_cookie_presented() {
     slot.clear_if(&old);
     assert!(slot.peek(&newer, ip(1), t0).is_ok());
 }
+
+// ── paths that refuse or do nothing ──
+
+#[test]
+fn form_ids_of_a_session_that_is_gone_are_refused_and_not_restored() {
+    let mut s = store();
+    let t0 = Instant::now();
+    let (id, _) = s.create(t0).unwrap();
+    let Lookup::Valid(view) = s.lookup(&id, t0) else {
+        panic!("valid")
+    };
+    let form = s.issue_form_id(&view).unwrap();
+    assert!(s.destroy(&id));
+    assert!(!s.consume_form_id(&view, &form));
+    assert!(!s.form_id_valid(&view, &form));
+    // Nothing to restore it into: no session appears.
+    s.restore_form_id(&view, &form);
+    assert_eq!(s.len(), 0);
+}
+
+#[test]
+fn restoring_a_form_id_at_the_cap_drops_the_oldest() {
+    let mut s = store();
+    let t0 = Instant::now();
+    let (id, _) = s.create(t0).unwrap();
+    let Lookup::Valid(view) = s.lookup(&id, t0) else {
+        panic!("valid")
+    };
+    let first = s.issue_form_id(&view).unwrap();
+    assert!(s.consume_form_id(&view, &first));
+    let mut issued = Vec::new();
+    for _ in 0..MAX_FORM_IDS {
+        issued.push(s.issue_form_id(&view).unwrap());
+    }
+    // The set is full; putting the used one back evicts the oldest.
+    s.restore_form_id(&view, &first);
+    assert!(s.form_id_valid(&view, &first));
+    assert!(!s.form_id_valid(&view, &issued[0]));
+    assert!(s.form_id_valid(&view, &issued[1]));
+    // Restoring one that is already outstanding changes nothing.
+    s.restore_form_id(&view, &first);
+    assert!(s.form_id_valid(&view, &issued[1]));
+}
+
+#[test]
+fn a_kv_pending_login_has_no_email_hint() {
+    let t0 = Instant::now();
+    assert_eq!(kv_pending(t0).email_hint(), None);
+}
+
+#[test]
+fn code_and_email_steps_refuse_an_unknown_or_foreign_login() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let id = slot.set(kv_pending(t0)).unwrap();
+    assert!(matches!(
+        slot.begin_kv_code_attempt("not-the-cookie", ip(1), t0),
+        Err(PendingCheck::Missing)
+    ));
+    assert!(matches!(
+        slot.begin_kv_code_attempt(&id, ip(2), t0),
+        Err(PendingCheck::WrongIp)
+    ));
+    assert!(matches!(
+        slot.begin_email_send("not-the-cookie", ip(1), t0),
+        Err(PendingCheck::Missing)
+    ));
+    assert!(matches!(
+        slot.begin_email_send(&id, ip(2), t0),
+        Err(PendingCheck::WrongIp)
+    ));
+    // Neither refusal counted an attempt.
+    assert_eq!(slot.peek(&id, ip(1), t0).unwrap().attempts(), 0);
+}
+
+#[test]
+fn giving_back_an_attempt_of_another_login_changes_nothing() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let id = slot.set(kv_pending(t0)).unwrap();
+    slot.begin_kv_code_attempt(&id, ip(1), t0).unwrap();
+    slot.refund_code_attempt("not-the-cookie");
+    assert_eq!(slot.peek(&id, ip(1), t0).unwrap().attempts(), 1);
+    // The check is still marked running.
+    assert!(matches!(
+        slot.begin_kv_code_attempt(&id, ip(1), t0),
+        Err(PendingCheck::Busy)
+    ));
+}

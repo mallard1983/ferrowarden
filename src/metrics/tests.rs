@@ -17,7 +17,6 @@ fn key(name: &str) -> AgentKey {
         name: name.into(),
         created_at: chrono::Utc::now(),
         policy: Default::default(),
-        policy_set: true,
     }
 }
 
@@ -31,8 +30,7 @@ fn snapshot() -> Snapshot {
         credentials: 7,
         excluded: 2,
         last_sync: 1_700_000_000,
-        keys_with_policy: 3,
-        keys_without_policy: 1,
+        agent_keys: 4,
         events_dropped: 4,
         approvals_pending: 2,
         approval_grants: 1,
@@ -47,6 +45,7 @@ fn snapshot() -> Snapshot {
                 host: "notify.example".into(),
                 sent: 5,
                 failed: 2,
+                skipped: 3,
             }],
             categories: vec![],
             suppressed: 6,
@@ -226,7 +225,7 @@ fn series_carry_exactly_the_documented_labels() {
     assert_eq!(labels("ferrowarden_forward_response_bytes_bucket"), ["le"]);
     assert_eq!(labels("ferrowarden_rate_limited_total"), ["limiter"]);
     assert_eq!(labels("ferrowarden_auth_failures_total"), ["kind"]);
-    assert_eq!(labels("ferrowarden_agent_keys"), ["policy_set"]);
+    assert!(labels("ferrowarden_agent_keys").is_empty());
     assert_eq!(
         labels("ferrowarden_notifications_total"),
         ["result", "sender"]
@@ -284,19 +283,13 @@ fn scrape_time_values_come_from_the_snapshot() {
         value(&text, "ferrowarden_vault_last_sync_timestamp_seconds"),
         Some(1_700_000_000.0)
     );
-    assert_eq!(
-        value(&text, "ferrowarden_agent_keys{policy_set=\"true\"}"),
-        Some(3.0)
-    );
-    assert_eq!(
-        value(&text, "ferrowarden_agent_keys{policy_set=\"false\"}"),
-        Some(1.0)
-    );
+    assert_eq!(value(&text, "ferrowarden_agent_keys"), Some(4.0));
     assert_eq!(value(&text, "ferrowarden_events_dropped_total"), Some(4.0));
     assert_eq!(value(&text, "ferrowarden_ui_sessions"), Some(2.0));
     for (series, want) in [
         ("sender=\"webhook\",result=\"sent\"", 5.0),
         ("sender=\"webhook\",result=\"failed\"", 2.0),
+        ("sender=\"webhook\",result=\"skipped\"", 3.0),
         ("sender=\"all\",result=\"suppressed\"", 6.0),
         ("sender=\"all\",result=\"dropped\"", 1.0),
     ] {
@@ -314,13 +307,10 @@ fn scrape_time_values_come_from_the_snapshot() {
     // A locked vault and a later scrape: gauges follow, counters never go back.
     let mut locked = snapshot();
     locked.unlocked = false;
-    locked.keys_without_policy = 0;
+    locked.agent_keys = 0;
     let text = m.render(&locked).unwrap();
     assert_eq!(value(&text, "ferrowarden_vault_unlocked"), Some(0.0));
-    assert_eq!(
-        value(&text, "ferrowarden_agent_keys{policy_set=\"false\"}"),
-        Some(0.0)
-    );
+    assert_eq!(value(&text, "ferrowarden_agent_keys"), Some(0.0));
 }
 
 #[test]
@@ -774,8 +764,7 @@ fn revoked_key_series_stay() {
     c.process(&forward_ok("gone-agent"));
     // Nothing removes a series: the key store shrinking changes no counter.
     let mut after = snapshot();
-    after.keys_with_policy = 0;
-    after.keys_without_policy = 0;
+    after.agent_keys = 0;
     let text = m.render(&after).unwrap();
     assert_eq!(
         value(

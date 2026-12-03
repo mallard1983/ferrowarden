@@ -726,3 +726,91 @@ async fn an_own_port_is_refused_when_the_locality_probe_fails() {
         .await
         .is_ok());
 }
+
+// ── Corners of the policy ────────────────────────────────────────────────────
+
+#[test]
+fn a_prefix_of_zero_matches_every_address_of_its_family_and_no_other() {
+    let any4 = Cidr::parse("0.0.0.0/0").unwrap();
+    assert!(any4.contains(&"8.8.8.8".parse().unwrap()));
+    assert!(any4.contains(&"10.1.2.3".parse().unwrap()));
+    assert!(!any4.contains(&"::1".parse().unwrap()));
+    let any6 = Cidr::parse("::/0").unwrap();
+    assert!(any6.contains(&"2606:4700::1".parse().unwrap()));
+    assert!(any6.contains(&"fd00::1".parse().unwrap()));
+    assert!(!any6.contains(&"8.8.8.8".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn multicast_and_unspecified_addresses_are_never_a_target_whatever_is_allowed() {
+    // Not even `allow_private_targets` or an allowed range opens them.
+    let p = TargetPolicy::from_config(&cfg("0.0.0.0/0, ::/0", true));
+    for url in [
+        "http://224.0.0.1/",
+        "http://255.255.255.255/",
+        "http://[ff02::1]/",
+        "http://[::]:9/",
+    ] {
+        let m = blocked_with(p.check_url(&Url::parse(url).unwrap()).await);
+        assert!(m.contains("not routable"), "{url}: {m}");
+    }
+}
+
+#[test]
+fn a_blocked_target_displays_as_its_reason_alone() {
+    assert_eq!(BlockedTarget("no way".to_string()).to_string(), "no way");
+}
+
+#[tokio::test]
+async fn the_resolver_says_why_when_it_refuses_a_name() {
+    let p = Arc::new(TargetPolicy::from_config(&cfg("", false)));
+    let err = match p.resolver(80).resolve("localhost".parse().unwrap()).await {
+        Ok(_) => panic!("localhost must be blocked"),
+        Err(e) => e,
+    };
+    // reqwest shows the error's own text, so it is the reason, not a summary.
+    assert!(err.to_string().contains("private or internal"), "{err}");
+}
+
+#[tokio::test]
+async fn a_name_that_does_not_resolve_is_an_error_not_an_allowance() {
+    // `.invalid` never resolves (RFC 2606).
+    let p = Arc::new(TargetPolicy::from_config(&cfg("", true)));
+    let err = match p
+        .resolver(80)
+        .resolve("no-such-host.invalid".parse().unwrap())
+        .await
+    {
+        Ok(_) => panic!("an unresolvable name must not resolve"),
+        Err(e) => e,
+    };
+    assert!(err.downcast_ref::<BlockedTarget>().is_none(), "{err}");
+}
+
+#[tokio::test]
+async fn a_protected_name_that_resolves_is_remembered_for_when_a_lookup_fails() {
+    let mut c = cfg("", true);
+    c.vault.url = "http://localhost:8087".to_string();
+    let p = TargetPolicy::from_config(&c);
+    let addrs = p.vault_addrs().await.unwrap();
+    assert!(addrs.iter().any(|a| a.is_loopback()), "{addrs:?}");
+    let known = p.last_resolved.lock().unwrap();
+    assert_eq!(
+        known.get(&("localhost".to_string(), 8087)),
+        Some(&addrs),
+        "{known:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_no_vault_address_configured_nothing_extra_is_denied_for_it() {
+    let mut c = cfg("", true);
+    c.vault.url = String::new();
+    let p = TargetPolicy::from_config(&c);
+    assert!(p.vault_addrs().await.unwrap().is_empty());
+    // Any address on any port is then judged by the ordinary rules alone.
+    assert!(p
+        .check_url(&Url::parse("http://127.0.0.1:8087/").unwrap())
+        .await
+        .is_ok());
+}

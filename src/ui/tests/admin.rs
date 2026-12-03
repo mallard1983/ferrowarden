@@ -92,18 +92,17 @@ fn via(e: &Value) -> &str {
 // -- keys list -------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_keys_list_is_sorted_and_marks_keys_without_a_policy() {
+async fn the_keys_list_is_sorted() {
     let h = harness(full_opts()).await;
     api_key(&h, "zeta", &["a", "b", "c", "d", "e"], &["GET"]).await;
     api_key(&h, "Alpha", &["*"], &["*"]).await;
     h.app.agent_keys.write().await.insert(
-        "legacyhash".into(),
+        "middlehash".into(),
         AgentKey {
-            id: "legacy-0000-1111".into(),
-            name: "legacy".into(),
+            id: "middle-0000-1111".into(),
+            name: "middle".into(),
             created_at: chrono::Utc::now(),
             policy: Default::default(),
-            policy_set: false,
         },
     );
     let mut b = signed_in(&h).await;
@@ -112,15 +111,11 @@ async fn the_keys_list_is_sorted_and_marks_keys_without_a_policy() {
     assert_security_headers(&r);
     let (a, l, z) = (
         r.body.find(">Alpha<").unwrap(),
-        r.body.find(">legacy<").unwrap(),
+        r.body.find(">middle<").unwrap(),
         r.body.find(">zeta<").unwrap(),
     );
     assert!(a < l && l < z, "sorted by name");
-    assert!(
-        r.body.contains("No policy &#38;mdash; deny-all")
-            || r.body.contains("No policy &mdash; deny-all")
-    );
-    assert_eq!(r.body.matches("deny-all").count(), 1);
+    assert!(!r.body.contains("deny-all"));
     assert!(r.body.contains("and 2 more"));
     assert!(r.body.contains("(5 in total)"));
     assert!(r.body.contains("href=\"/ui/keys/new\""));
@@ -676,10 +671,7 @@ async fn widening_saves_need_confirmation_and_narrowing_ones_do_not() {
     assert_eq!(p.credentials, vec!["lab_*", "prod_*"]);
     assert_eq!(p.methods, vec!["GET", "POST"]);
     let stored = load(h.keys_path.as_ref().unwrap()).unwrap();
-    assert_eq!(
-        stored[0].credentials,
-        Some(vec!["lab_*".into(), "prod_*".into()])
-    );
+    assert_eq!(stored[0].credentials, ["lab_*", "prod_*"]);
     let e = &h.events_of("key_policy_change")[0];
     assert_eq!(via(e), "ui");
     assert_eq!(
@@ -738,41 +730,6 @@ async fn widening_saves_need_confirmation_and_narrowing_ones_do_not() {
         edit(&mut b, &h, &id, &[]).await.status,
         StatusCode::BAD_REQUEST
     );
-}
-
-#[tokio::test]
-async fn a_key_without_a_policy_is_explained_and_can_be_given_one() {
-    let h = harness(full_opts()).await;
-    h.app.agent_keys.write().await.insert(
-        "legacyhash".into(),
-        AgentKey {
-            id: "legacy-id".into(),
-            name: "old".into(),
-            created_at: chrono::Utc::now(),
-            policy: Default::default(),
-            policy_set: false,
-        },
-    );
-    let mut b = signed_in(&h).await;
-    let r = b.get(&h, "/ui/keys/legacy-id").await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body.contains("deny-all"));
-    assert!(r.body.contains("<strong>both</strong>"));
-    // It lacks the key file entry, so the save fails loudly, not silently.
-    let r = edit(
-        &mut b,
-        &h,
-        "legacy-id",
-        &[
-            ("op", "save"),
-            ("confirm", "1"),
-            ("credentials", "a"),
-            ("m_GET", "1"),
-        ],
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(!r.body.contains("key file"), "no internals shown");
 }
 
 #[tokio::test]
@@ -959,7 +916,6 @@ async fn the_audit_page_filters_and_is_strict() {
                 name: "audited".into(),
                 created_at: chrono::Utc::now(),
                 policy: Default::default(),
-                policy_set: true,
             })
             .method("GET")
             .url("https://nas.lab/x")

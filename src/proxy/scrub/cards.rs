@@ -390,38 +390,46 @@ fn scrub_value(value: &mut Value) -> bool {
         Value::Object(map) => {
             let card = has_number_member(map);
             let mut changed = false;
-            let names: Vec<String> = map.keys().cloned().collect();
-            for name in names {
-                let key = normalized(&name);
+            // Every member's value first, in place: none can be skipped.
+            for (name, v) in map.iter_mut() {
+                let key = normalized(name);
                 let is_code = CODE_MEMBERS.contains(&key.as_str())
                     || EXPIRY_MEMBERS.contains(&key.as_str())
                     || (card && key == "code");
-                if let Some(v) = map.get_mut(&name) {
-                    if is_code {
-                        if *v != Value::String(REDACTED.to_string()) {
-                            *v = Value::String(REDACTED.to_string());
-                            changed = true;
-                        }
-                    } else {
-                        changed |= scrub_value(v);
-                    }
-                }
-                // A key that holds a card number.
-                if let Some(scrubbed) = scrub_text_changed(&name) {
-                    if let Some(v) = map.remove(&name) {
-                        // Never over another member with that name.
-                        let free = if map.contains_key(&scrubbed) {
-                            (2..)
-                                .map(|n| format!("{scrubbed} ({n})"))
-                                .find(|c| !map.contains_key(c))
-                                .unwrap_or(scrubbed)
-                        } else {
-                            scrubbed
-                        };
-                        map.insert(free, v);
+                if is_code {
+                    if *v != Value::String(REDACTED.to_string()) {
+                        *v = Value::String(REDACTED.to_string());
                         changed = true;
                     }
+                } else {
+                    changed |= scrub_value(v);
                 }
+            }
+            // Then a key that holds a card number is renamed, never over
+            // another member with that name: the members that keep their name
+            // go back first, the renamed ones after.
+            if map.keys().any(|name| scrub_text_changed(name).is_some()) {
+                let mut moved = Vec::new();
+                for (name, v) in std::mem::take(map) {
+                    match scrub_text_changed(&name) {
+                        Some(scrubbed) => moved.push((scrubbed, v)),
+                        None => {
+                            map.insert(name, v);
+                        }
+                    }
+                }
+                for (scrubbed, v) in moved {
+                    let free = if map.contains_key(&scrubbed) {
+                        (2..)
+                            .map(|n| format!("{scrubbed} ({n})"))
+                            .find(|c| !map.contains_key(c))
+                            .unwrap_or(scrubbed)
+                    } else {
+                        scrubbed
+                    };
+                    map.insert(free, v);
+                }
+                changed = true;
             }
             changed
         }

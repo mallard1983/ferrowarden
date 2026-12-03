@@ -234,24 +234,40 @@ fn the_options_are_checked_like_a_creates() {
 #[test]
 fn the_fingerprint_identifies_one_operation() {
     let r = payload("{}").unwrap();
-    let base = r.fingerprint("key-1", "item-1", "svc");
+    let base = r.fingerprint("key-1", "item-1", "svc").unwrap();
     assert_eq!(base.len(), 64);
     assert!(base.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(base, r.fingerprint("key-1", "item-1", "svc"), "stable");
+    assert_eq!(
+        base,
+        r.fingerprint("key-1", "item-1", "svc").unwrap(),
+        "stable"
+    );
     // Every part of the operation changes it.
-    assert_ne!(base, r.fingerprint("key-2", "item-1", "svc"), "the key");
-    assert_ne!(base, r.fingerprint("key-1", "item-2", "svc"), "the item");
-    assert_ne!(base, r.fingerprint("key-1", "item-1", "svc2"), "the name");
+    assert_ne!(
+        base,
+        r.fingerprint("key-2", "item-1", "svc").unwrap(),
+        "the key"
+    );
+    assert_ne!(
+        base,
+        r.fingerprint("key-1", "item-2", "svc").unwrap(),
+        "the item"
+    );
+    assert_ne!(
+        base,
+        r.fingerprint("key-1", "item-1", "svc2").unwrap(),
+        "the name"
+    );
     let longer = payload(r#"{"generate":{"length":33}}"#).unwrap();
     assert_ne!(
         base,
-        longer.fingerprint("key-1", "item-1", "svc"),
+        longer.fingerprint("key-1", "item-1", "svc").unwrap(),
         "the length"
     );
     let hex = payload(r#"{"generate":{"charset":"hex"}}"#).unwrap();
     assert_ne!(
         base,
-        hex.fingerprint("key-1", "item-1", "svc"),
+        hex.fingerprint("key-1", "item-1", "svc").unwrap(),
         "the charset"
     );
 }
@@ -261,7 +277,7 @@ fn a_rotation_is_never_the_approval_of_a_create() {
     // A create's fingerprint over the same fields can never equal a rotation's:
     // they hash different canonical forms (the rotation's carries its kind).
     let r = payload("{}").unwrap();
-    let rotate = r.fingerprint("key-1", "item-1", "svc");
+    let rotate = r.fingerprint("key-1", "item-1", "svc").unwrap();
     let create = crate::create::CreateRequest {
         name: "svc".into(),
         username: None,
@@ -270,7 +286,8 @@ fn a_rotation_is_never_the_approval_of_a_create() {
         length: r.length,
         approval_required: false,
     }
-    .fingerprint("key-1", "coll-1");
+    .fingerprint("key-1", "coll-1")
+    .unwrap();
     assert_ne!(rotate, create);
 }
 

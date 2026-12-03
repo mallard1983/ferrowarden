@@ -234,3 +234,41 @@ fn an_ambiguous_name_shows_no_due_date() {
     assert!(d.unavailable.is_some());
     assert_eq!(d.due_date, None);
 }
+
+#[test]
+fn a_card_lists_only_the_values_it_holds() {
+    let mut c = CredentialEntry::login("4", &["https://pay.example"]);
+    c.kind = ItemKind::Card;
+    c.has_password = false;
+    c.card = crate::vault::model::CardParts {
+        number: true,
+        brand: true,
+        ..Default::default()
+    };
+    let d = detail("Visa", &[c], today());
+    assert_eq!(d.approval, Some("every_use"));
+    let listed: Vec<&str> = d.card.keys().copied().collect();
+    assert_eq!(listed, ["brand", "number"]);
+    assert_eq!(d.card["number"], "{{vault:Visa:number}}");
+    assert!(d.placeholder.is_none());
+}
+
+#[test]
+fn a_linked_field_on_an_item_that_is_not_a_login_is_not_offered() {
+    let mut n = CredentialEntry::login("3", &["https://n.example"]);
+    n.kind = ItemKind::SecureNote;
+    n.has_password = false;
+    n.fields = vec![
+        field("as user", FieldKind::LinkedUsername),
+        field("as password", FieldKind::LinkedPassword),
+        field("plain", FieldKind::Text),
+    ];
+    let d = detail("note", &[n], today());
+    assert_eq!(d.fields.keys().collect::<Vec<_>>(), ["plain"]);
+    for name in ["as user", "as password"] {
+        assert_eq!(
+            d.unavailable_fields[name], "linked field on a non-login item",
+            "{name}"
+        );
+    }
+}

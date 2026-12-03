@@ -403,23 +403,6 @@ pub async fn fetch_credentials<V: Vault + ?Sized>(
     Ok(values)
 }
 
-/// Check then fetch. Fails before fetching any value if any check fails.
-#[cfg(test)]
-pub async fn resolve_credentials<V: Vault + ?Sized>(
-    placeholders: &BTreeSet<Placeholder>,
-    credentials: &CredentialMap,
-    target: &Url,
-    enforce_hosts: bool,
-    vault: &V,
-) -> FerroResult<ResolvedValues> {
-    let rules = HostRules {
-        enforce_hosts,
-        allow_http: false,
-    };
-    let plan = check_credentials(placeholders, credentials, target, rules)?;
-    fetch_credentials(&plan, vault).await
-}
-
 /// The values of the captured sessions a request uses, by session name. Every
 /// value is Zeroizing and wiped when the map is dropped.
 pub type SessionValues = BTreeMap<String, Zeroizing<String>>;

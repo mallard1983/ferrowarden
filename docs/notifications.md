@@ -27,7 +27,7 @@ handler -> EventLog::emit -> ring buffer, event writer -> stdout / file / syslog
 
 | Category | Notifies about | Priority |
 |---|---|---|
-| `blocked` | A forward refused with reason `credential_host_not_allowed`, `target_blocked`, `credential_out_of_scope`, `method_not_allowed` or `reprompt_required` | high |
+| `blocked` | A forward refused with reason `credential_host_not_allowed`, `session_host_not_allowed`, `target_blocked`, `credential_out_of_scope`, `method_not_allowed` or `reprompt_required` | high |
 | `auth_failure` | **Repeated** failed `agent_auth`, `admin_auth` or admin UI sign-ins from one source IP: at least `auth_failure_threshold` (default 5) within `auth_failure_window_secs` (default 300). Also immediately when the admin UI locks sign-ins out (`login_locked_out`) | high |
 | `vault` | The vault locked; an unlock or a sync failed; and a recovery notice when the vault unlocks again after a lock was notified | high, recovery normal |
 | `admin` | A key was created, revoked or had its policy changed; a successful admin UI sign-in; an agent **created a credential**, or a rotation was **committed or aborted** ([managed-credentials.md](managed-credentials.md): the name and the key, never a password) | normal |
@@ -104,7 +104,7 @@ Everything is validated at startup, and a mistake stops Ferrowarden with a messa
 All senders share these rules:
 
 - **`https://` is required**, except for `localhost` and loopback addresses. `allow_http = true` lifts that for other hosts (for example a notifier on a private Docker network). It is logged as a warning at startup and recorded in the `startup` event (`notify_allow_http`).
-- Redirects are never followed. Requests time out after 10 seconds. A network error or a `5xx` answer is retried up to twice with backoff; a `4xx` is not retried. An approval prompt is never sent after its approval has expired: the expiry is checked before every attempt, so a prompt that waited behind other notifications, or through retries, is skipped (logged, and counted as skipped, not as sent or failed).
+- Redirects are never followed. Requests time out after 10 seconds. A network error or a `5xx` answer is retried up to twice with backoff; a `4xx` is not retried. An approval prompt is never sent after its approval has expired: the expiry is checked before every attempt, so a prompt that waited behind other notifications, or through retries, is skipped (logged, and counted as `skipped` in `ferrowarden_notifications_total`, not as sent or failed; see [metrics.md](metrics.md)).
 - `ca_file` adds a root certificate for a notifier with a private CA, on top of the public roots. It never turns certificate verification off.
 - The notifier connection ignores proxy environment variables.
 
@@ -148,7 +148,7 @@ Ferrowarden sends `POST {gotify_url}/message` with the header `X-Gotify-Key: <to
       FERROWARDEN_NOTIFY_NTFY_TOKEN_FILE: "/run/secrets/ntfy_token"
 ```
 
-Ferrowarden sends `POST` to the topic URL with the message as the body and the headers `Title`, `Priority` (`high` or `default`) and `Tags` (`warning`, `lock`, `key`, `white_check_mark`), plus `Authorization: Bearer <token>` when a token is set. On the public `ntfy.sh` a topic name is the only protection: use a long random one and treat the URL as a secret, which is one more reason to run your own server.
+Ferrowarden sends `POST` to the topic URL with the message as the body and the headers `Title`, `Priority` (`high` or `default`) and `Tags` (ntfy emoji short codes: `warning` for blocked requests, dropped events and notifications, and a paused notifier; `lock,warning` for repeated authentication failures and a lockout; `lock` for vault lock, unlock and sync failures; `white_check_mark` for the vault unlocked and the test notification; `key` for key, sign-in, create and rotation events; `key,hourglass_flowing_sand` for an approval request; `calendar` for the rotation digest, `rotating_light,calendar` when a rotation is overdue), plus `Authorization: Bearer <token>` when a token is set. On the public `ntfy.sh` a topic name is the only protection: use a long random one and treat the URL as a secret, which is one more reason to run your own server.
 
 ### Generic webhook
 
@@ -203,7 +203,7 @@ The `approval` category is on by default, because an approval nobody hears about
 | target host **and port** | Shown with `:port` when the port is not the default |
 | **path** | As the agent sent it, **without the query string or fragment**, cut to 200 characters, printable ASCII only. It may contain placeholders such as `{{vault:name:username}}`, which are names, never values |
 | approval id, when it closes | |
-| link | `<ui.public_url>/approvals/<id>?k=<token>` when `ui.public_url` is set (it leads to a page that needs no sign-in: it approves with an approver's one-time code, and the prompt says so). The token in it is the approval's own secret and is **in the notification only**: treat the message as the key to that one approval's page, and use a notifier you trust (the webhook, ntfy, Pushover and the others carry it to the approver's device); otherwise the text says to open the Approvals page of the admin UI |
+| link | `<ui.public_url>/approvals/<id>?k=<token>` when `ui.public_url` is set (it leads to a page that needs no sign-in: it approves with an approver's one-time code, and the prompt says so). The token in it is the approval's own secret and is **in the notification only**: treat the message as the key to that one approval's page, and use a notifier you trust (Gotify, ntfy or the webhook carries it to the approver's device); otherwise the text says to open the Approvals page of the admin UI |
 
 Still never in it: credential values (none has been read yet), the query string, headers, the body, tokens or anything the vault backend said. The path is chosen by the agent: treat it as text from the agent. If a notifier crossing a network you do not control is a concern, use an `https://` notifier, or leave `approval` out of `events` and watch the Approvals page of the admin UI instead.
 

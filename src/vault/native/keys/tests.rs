@@ -207,3 +207,16 @@ fn debug_of_keys_shows_nothing() {
         "RsaKey(<redacted>)"
     );
 }
+
+#[test]
+fn unlock_errors_read_as_plain_sentences_without_detail_of_the_key() {
+    assert!(UnlockError::BadPasswordOrKey
+        .to_string()
+        .contains("master password is wrong"));
+    let unsupported = UnlockError::Unsupported(EncError::UnsupportedType(0)).to_string();
+    assert!(unsupported.contains("not supported"), "{unsupported}");
+    assert!(
+        unsupported.contains("unsupported EncString type 0"),
+        "{unsupported}"
+    );
+}

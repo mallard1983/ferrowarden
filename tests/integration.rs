@@ -2558,7 +2558,6 @@ async fn test_patch_changes_policy_immediately_and_is_strict() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["credentials"], json!(["test_*"]));
     assert_eq!(body["methods"], json!(["GET"]), "absent field unchanged");
-    assert_eq!(body["policy_set"], true);
     assert!(env.names_for(&token).await.len() > 1);
 
     let e = env.event_for(&rid, "key_policy_change").await;
@@ -3120,7 +3119,6 @@ async fn test_ui_sign_in_shows_the_status_page() {
         "<dt>Credentials</dt>\n<dd>{}</dd>",
         api["credential_count"]
     )));
-    assert!(status.body.contains("Keys without a policy"));
     assert!(!status.body.contains(&pw), "the password is never rendered");
 
     // The sign-in is an event with the request id of the POST.
@@ -4881,7 +4879,7 @@ async fn test_metrics_listener_needs_the_bearer_token_and_serves_nothing_else() 
 
 /// Correctness: after real traffic, a scrape shows it. Outcomes and reasons of
 /// forwards, durations, response sizes, the vault gauges against what the API
-/// reports, and the keys without a policy against the key list.
+/// reports, and the agent keys against the key list.
 #[tokio::test]
 async fn test_metrics_show_the_traffic_and_the_state() {
     let Some(env) = TestEnv::load() else { return };
@@ -5027,16 +5025,7 @@ async fn test_metrics_show_the_traffic_and_the_state() {
 {}",
         after.text
     );
-    let without = keys.iter().filter(|k| k["policy_set"] == false).count() as f64;
-    let with = keys.len() as f64 - without;
-    assert_eq!(
-        after.sum("ferrowarden_agent_keys", &[("policy_set", "false")]),
-        without
-    );
-    assert_eq!(
-        after.sum("ferrowarden_agent_keys", &[("policy_set", "true")]),
-        with
-    );
+    assert_eq!(after.sum("ferrowarden_agent_keys", &[]), keys.len() as f64);
 
     // The build and the backend the instance runs.
     let backend = status["vault_backend"].as_str().unwrap();

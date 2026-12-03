@@ -429,7 +429,7 @@ Every agent key carries a policy, set when the key is created and changed with `
 
 **What a policy does not restrict.** `credentials: []` stops every placeholder, but a `/v1/forward` request with **no placeholders** is still allowed if its method is (it uses no credential). Use `methods: []` as well if the key should not forward at all.
 
-**Keys created with 0.1.0** have no policy in their key file. They load as **deny-all** (`credentials: []`, `methods: []`) and are shown with `"policy_set": false`, in the startup event (`keys_without_policy`) and in a startup warning. They are usable again once both fields are set with `PATCH`; to restore the old behaviour send `{"credentials": ["*"], "methods": ["*"]}`.
+**Keys created with 0.1.0 and never given a policy** are not supported: their key-file entry has no `credentials` and `methods`, and a key file with such an entry fails to load at startup, naming the entry. Remove the entry (revoke it) and create a new key. A 0.1.0 key that was given a policy with `PATCH` was saved with both lists and loads as any other.
 
 ---
 
@@ -463,8 +463,7 @@ Create a new agent API key with an explicit policy.
   "token": "AbCdEf1234567890AbCdEf1234567890AbCdEf1234567890",
   "created_at": "2026-11-20T12:00:00Z",
   "credentials": ["uptime_kuma_*", "grafana_token"],
-  "methods": ["GET", "HEAD"],
-  "policy_set": true
+  "methods": ["GET", "HEAD"]
 }
 ```
 
@@ -489,13 +488,12 @@ List all active agent keys with their policies. Token values are never included.
     "name": "homelab-agent",
     "created_at": "2026-11-20T12:00:00Z",
     "credentials": ["uptime_kuma_*", "grafana_token"],
-    "methods": ["GET", "HEAD"],
-    "policy_set": true
+    "methods": ["GET", "HEAD"]
   }
 ]
 ```
 
-`policy_set` is `false` for a key created with 0.1.0 that has no policy yet (it is deny-all, `[]` / `[]`, until patched). `policy_version` (shown in the listing and in the `PATCH` answer) fingerprints the saved policy; send it back as `base` to make a `PATCH` fail with `409` `policy_changed` when the policy was changed in the meantime.
+`policy_version` (shown in the listing and in the `PATCH` answer) fingerprints the saved policy; send it back as `base` to make a `PATCH` fail with `409` `policy_changed` when the policy was changed in the meantime.
 
 ---
 
@@ -512,7 +510,6 @@ Change a key's policy. The new policy applies to the very next request made with
 - `null` is rejected with `400`, naming the field.
 - An empty object `{}` is rejected with `400` (`nothing to change`).
 - To lift a restriction, send `["*"]`.
-- On a key without a policy (`policy_set: false`), a field you leave out stays deny-all (`[]`). Send both fields to make it usable.
 - **`base`** (optional, a string): the `policy_version` of the key as you read it (listing, creation or a previous `PATCH`). Under the key-file lock the stored policy must still have that version, or nothing is saved and the answer is `409` `policy_changed`: read the key again, review it and send the change again. Without `base` there is no check and the body replaces what is stored, as before (`"base": null` is a `400`, not "no check"; `base` alone, with no policy field, is a `400` too); send it when more than one operator or script edits policies. It is a fingerprint of the saved policy (not a secret) and changes with every policy change.
 
 **Response `200 OK`**: the updated key, as in the listing, with its new `policy_version`.
@@ -527,6 +524,10 @@ Change a key's policy. The new policy applies to the very next request made with
 The change is written to the key file (when persistence is configured) before it takes effect, and recorded as a `key_policy_change` event with the policy before and after. It ends the key's captured sessions, open approvals and grants.
 
 ---
+
+### Approvals: `GET /v1/admin/approvals`, `POST /v1/admin/approvals/{id}/approve` and `.../deny`, `DELETE /v1/admin/grants/{id}`
+
+List the pending approvals and live grants, approve or deny an approval, and end a grant early. Approving needs an approver's name and one-time code in the body; the others need the admin key only. The bodies, answers and error codes (`approver_code_required`, `approver_code_invalid`, `approver_locked`, `grant_too_long`) are described in [approvals.md](approvals.md#deciding), and the schemas in [openapi.yaml](openapi.yaml).
 
 ### `POST /v1/admin/credentials/{name}/rotate/abort`
 
@@ -570,7 +571,7 @@ Show what a draft policy would allow for an existing key, **without saving anyth
 **Response `200 OK`**
 ```json
 {
-  "key": { "id": "550e8400-...", "name": "homelab-agent", "policy_set": true },
+  "key": { "id": "550e8400-...", "name": "homelab-agent" },
   "saved_policy": { "credentials": ["*"], "methods": ["*"], "approval": [], "create": [], "rotate": [] },
   "draft_policy": { "credentials": ["uptime_kuma_*"], "methods": ["GET"], "approval": [], "create": [], "rotate": [] },
   "credentials": [ { "name": "uptime_kuma_api", "type": "login", "placeholder": "{{vault:uptime_kuma_api}}", "bound_to": ["https://uptime.lan"] } ],

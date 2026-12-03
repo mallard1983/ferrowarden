@@ -208,6 +208,8 @@ pub struct SenderInfo {
     pub host: String,
     pub sent: u64,
     pub failed: u64,
+    /// Approval prompts not sent because the approval had expired first.
+    pub skipped: u64,
 }
 
 /// What the status page shows.
@@ -272,6 +274,7 @@ impl NotifyHandle {
                     host: s.host().to_string(),
                     sent: s.sent.load(Ordering::Relaxed),
                     failed: s.failed.load(Ordering::Relaxed),
+                    skipped: s.skipped.load(Ordering::Relaxed),
                 })
                 .collect(),
             categories: self.categories.names(),

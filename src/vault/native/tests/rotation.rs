@@ -682,7 +682,7 @@ async fn an_empty_or_blank_pending_value_is_refused_by_the_commit_and_the_placeh
                 RotationRecord::parse(&open(&h.acct.org, &c["fields"][2]["value"])).unwrap();
             record.next = new_value.as_str().unwrap().to_string();
             c["fields"][1]["value"] = new_value;
-            c["fields"][2]["value"] = enc(&h.acct.org, &record.to_text());
+            c["fields"][2]["value"] = enc(&h.acct.org, &record.to_text().unwrap());
         }
         h.vault.sync().await.unwrap();
         // The placeholder: as if the item had no pending value.

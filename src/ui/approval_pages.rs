@@ -551,16 +551,15 @@ pub async fn approve_post(
     // use a credential that needs approval for every use has no duration: it
     // allows exactly one operation, once. Approve or deny, nothing else.
     let open = ui.app.approvals.get(&id, Utc::now());
-    let one_shot = open.as_ref().filter(|v| v.is_one_shot()).map(|v| v.kind);
-    if let Some(kind) = one_shot {
+    if let Some(one_shot) = open.as_ref().filter(|v| v.is_one_shot()) {
+        let kind = one_shot.kind;
         if form.take("preset").is_some() || form.take("minutes").is_some() {
             let email = ui.session_account(&view).await;
-            return match &open {
-                Some(v) => detail_page(
+            return detail_page(
                     &ui,
                     &view,
                     &email,
-                    v,
+                    one_shot,
                     StatusCode::BAD_REQUEST,
                     Some(match kind {
                         approvals::ApprovalKind::CardUse => {
@@ -573,9 +572,7 @@ pub async fn approve_post(
                             "An approval to create a credential has no duration: it covers that one credential."
                         }
                     }),
-                ),
-                None => no_longer_pending(&ui, &view).await,
-            };
+                );
         }
         return match approval_service::approve_create(
             &ui.app,

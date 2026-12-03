@@ -1,7 +1,7 @@
 #!/bin/sh
 # setup-entrypoint.sh
 #
-# One-shot setup container. Runs inside a bitwarden/cli container.
+# One-shot setup container. Runs inside the Node.js image of docker/setup.Dockerfile.
 # Performs full automated Vaultwarden account creation without any
 # manual steps. Writes client_id and client_secret to /secrets/.
 #

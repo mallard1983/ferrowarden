@@ -3173,3 +3173,270 @@ async fn the_link_page_is_rate_limited_per_client_for_get_and_post() {
         .check_key(&std::net::IpAddr::from([10, 0, 0, 9]))
         .is_ok());
 }
+
+// ── What the pages say when something is wrong (issue #102) ──────────────────
+
+/// Make the approver store unreadable: a directory where its file should be.
+fn break_the_approver_store(h: &Harness) {
+    let path = h.app.approvers.path().unwrap().to_path_buf();
+    let _ = std::fs::remove_file(&path);
+    std::fs::create_dir(&path).unwrap();
+}
+
+#[tokio::test]
+async fn the_revoked_notice_is_fixed_text_and_an_unknown_code_is_not_echoed() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, "/ui/approvals?m=revoked").await;
+    assert!(r.body.contains("Grant revoked."), "{}", r.body);
+    let r = b.get(&h, "/ui/approvals?m=zzz-not-a-code").await;
+    assert!(!r.body.contains("zzz-not-a-code"));
+    let r = b.get(&h, "/ui/approvers?m=zzz-not-a-code").await;
+    assert!(!r.body.contains("zzz-not-a-code"));
+}
+
+#[tokio::test]
+async fn deciding_on_an_id_that_cannot_be_one_or_a_grant_that_is_not_there_changes_nothing() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let mut b = signed_in(&h).await;
+    let csrf = detail_csrf(&mut b, &h, &id).await;
+    let r = b
+        .post(
+            &h,
+            "/ui/approvals/x.y/approve",
+            &[("csrf", &csrf), ("preset", "5")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert!(r.body.contains("no longer pending"));
+    let r = b
+        .post(&h, "/ui/grants/x.y/revoke", &[("csrf", &csrf)])
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert!(r.body.contains("not live any more"));
+    // A well-formed id that is not there, with a length that passes the
+    // check against the smallest maximum: the store refuses it.
+    let r = b
+        .post(
+            &h,
+            &format!("/ui/approvals/{}/approve", "a".repeat(22)),
+            &[("csrf", &csrf), ("minutes", "1")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(counts(&h), (1, 0), "the open approval was not touched");
+}
+
+#[tokio::test]
+async fn aborting_a_rotation_without_a_name_or_when_the_abort_fails_says_so() {
+    let h = harness(full_opts()).await;
+    let (item, rotation_id) = pending_rotation_with_id(&h, "agent_stuck").await;
+    let mut b = signed_in(&h).await;
+    let csrf = b.get(&h, "/ui/approvals").await.csrf();
+    // No name at all.
+    let r = b.post(&h, "/ui/rotations/abort", &[("csrf", &csrf)]).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert!(r.body.contains("No rotation pending"));
+    // A vault that refuses the abort for a reason the page has no words for.
+    fake_vault(&h.app).set_locked(true);
+    let r = b
+        .post(
+            &h,
+            "/ui/rotations/abort",
+            &[
+                ("csrf", &csrf),
+                ("name", "agent_stuck"),
+                ("rotation_id", &rotation_id),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    assert!(r.body.contains("Something went wrong"));
+    fake_vault(&h.app).set_locked(false);
+    assert!(
+        fake_vault(&h.app).next_of(&item).is_some(),
+        "nothing changed"
+    );
+}
+
+#[tokio::test]
+async fn the_approvers_page_says_when_the_store_cannot_be_read_or_written() {
+    let h = harness(full_opts()).await;
+    let _ = enrol_approver(&h, "alice");
+    let mut b = signed_in(&h).await;
+    let csrf = b.get(&h, "/ui/approvers").await.csrf();
+    break_the_approver_store(&h);
+
+    let r = b.get(&h, "/ui/approvers").await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    assert!(r.body.contains("The approver store is not available"));
+
+    let r = b
+        .post(&h, "/ui/approvers", &[("csrf", &csrf), ("name", "bob")])
+        .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    assert!(r.body.contains("Could not enrol"));
+
+    let r = b
+        .post(&h, "/ui/approvers/alice/remove", &[("csrf", &csrf)])
+        .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    assert!(r.body.contains("Could not remove"));
+
+    let r = b
+        .post(&h, "/ui/approvers/alice/unlock", &[("csrf", &csrf)])
+        .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    assert!(r.body.contains("Could not unlock"));
+    assert!(h.events_of("approver_remove").is_empty());
+    assert!(h.events_of("approver_unlocked").is_empty());
+}
+
+#[tokio::test]
+async fn a_full_store_refuses_another_approver_and_removing_needs_the_sudo_window() {
+    let h = harness(full_opts()).await;
+    for i in 0..crate::approvers::MAX_APPROVERS {
+        enrol_approver(&h, &format!("approver{i}"));
+    }
+    let mut b = signed_in(&h).await;
+    let csrf = b.get(&h, "/ui/approvers").await.csrf();
+    let r = b
+        .post(
+            &h,
+            "/ui/approvers",
+            &[("csrf", &csrf), ("name", "one-more")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("as many approvers as can be enrolled"));
+    assert_eq!(
+        h.app.approvers.count().unwrap(),
+        crate::approvers::MAX_APPROVERS
+    );
+    // Past the sudo window, a remove goes to the sign-in and removes nothing.
+    h.ui.advance(Duration::from_secs(10 * 60 + 1));
+    let r = b
+        .post(&h, "/ui/approvers/approver0/remove", &[("csrf", &csrf)])
+        .await;
+    assert_eq!(r.location(), "/ui/login?m=sudo&next=/ui/approvers");
+    assert_eq!(
+        h.app.approvers.count().unwrap(),
+        crate::approvers::MAX_APPROVERS
+    );
+}
+
+// The page behind a link.
+
+/// A link page POST that is not what the page sends: its own content type,
+/// or a body past the limit. Neither is looked at.
+#[tokio::test]
+async fn the_link_page_refuses_a_post_that_is_not_a_small_form() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let mut anon = Browser::new();
+    let _ = link_page(&h, &mut anon, &id).await;
+    let path = format!("/ui/approve/{id}/deny");
+    let r = anon
+        .send(
+            &h,
+            Method::POST,
+            &path,
+            &[
+                ("sec-fetch-site", "same-origin"),
+                ("content-type", "text/plain"),
+            ],
+            Some("token=x".to_string()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = anon
+        .send(
+            &h,
+            Method::POST,
+            &path,
+            &[
+                ("sec-fetch-site", "same-origin"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            Some(format!("token={}", "x".repeat(70_000))),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(counts(&h), (1, 0), "nothing was decided");
+}
+
+#[tokio::test]
+async fn the_link_page_for_an_id_that_cannot_be_one_is_the_neutral_page() {
+    let h = harness(full_opts()).await;
+    let mut anon = Browser::new();
+    let r = anon.get(&h, "/ui/approve/x.y?k=abc").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_link_code_check_that_cannot_run_is_a_server_error_that_approves_nothing() {
+    let h = harness(full_opts()).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let secret = enrol_approver(&h, "alice");
+    let mut anon = Browser::new();
+    let token = link_token(&link_page(&h, &mut anon, &id).await);
+    break_the_approver_store(&h);
+    let r = anon
+        .post(
+            &h,
+            &format!("/ui/approve/{id}/approve"),
+            &[
+                ("token", &token),
+                ("approver", "alice"),
+                ("code", &code_now(&secret)),
+                ("preset", "15"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    assert!(r.body.contains("could not check the code"));
+    assert_eq!(counts(&h), (1, 0));
+}
+
+#[tokio::test]
+async fn each_kind_of_approval_says_what_was_approved_on_the_link_page() {
+    let h = harness(full_opts()).await;
+    let secret_for = |name: &str| enrol_approver(&h, name);
+    let ids = [
+        open_create(&h, "agent-a", "agent_made"),
+        open_rotate(&h, "agent-b", "agent_turned"),
+        open_card(&h, "agent-c", "card_visa"),
+    ];
+    let mut anon = Browser::new();
+    for (i, id) in ids.iter().enumerate() {
+        let name = format!("approver{i}");
+        let secret = secret_for(&name);
+        let token = link_token(&link_page(&h, &mut anon, id).await);
+        let r = anon
+            .post(
+                &h,
+                &format!("/ui/approve/{id}/approve"),
+                &[
+                    ("token", &token),
+                    ("approver", &name),
+                    ("code", &code_now(&secret)),
+                ],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert!(r.body.contains("Approved"), "{}", r.body);
+    }
+    let said: Vec<_> = h
+        .events_of("approval_granted")
+        .iter()
+        .map(|e| {
+            e["ferrowarden"]["details"]["kind"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(said, ["card_use", "rotate", "create"]);
+    assert_eq!(counts(&h), (0, 0), "no grant for any of them");
+}

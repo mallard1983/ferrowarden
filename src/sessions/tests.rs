@@ -1511,3 +1511,46 @@ fn nothing_is_captured_from_an_encoded_body() {
         assert_eq!(out.result.status, CaptureStatus::Captured, "{source}");
     }
 }
+
+// ── Corners ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_set_cookie_header_with_no_pair_is_skipped_and_the_others_still_read() {
+    let r = up(
+        b"",
+        &[
+            ("Set-Cookie", "no-equals-sign; Path=/"),
+            ("Set-Cookie", "sid=cookie-value-2; Path=/"),
+        ],
+    );
+    let got = extract(&Source::Cookie("sid".into()), &r, now()).unwrap();
+    assert_eq!(got.value.as_str(), "cookie-value-2");
+    // Only such headers: nothing to find.
+    let r = up(b"", &[("Set-Cookie", "no-equals-sign")]);
+    assert_eq!(
+        extract(&Source::Cookie("sid".into()), &r, now())
+            .err()
+            .map(|(status, _)| status),
+        Some(CaptureStatus::NotFound)
+    );
+}
+
+#[test]
+fn a_host_label_shows_the_port_of_a_scheme_with_no_default_here() {
+    assert_eq!(origin("ftp://example.com/").host_label(), "example.com:21");
+}
+
+#[test]
+fn a_capture_with_no_expiry_still_has_an_event_that_names_no_expiry() {
+    let event = serde_json::to_value(capture_event(
+        &CaptureResult {
+            name: "portainer".into(),
+            status: CaptureStatus::Captured,
+            expires_at: None,
+        },
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(event["event"]["outcome"], "success");
+    assert!(event["ferrowarden"]["details"].get("expires_at").is_none());
+}

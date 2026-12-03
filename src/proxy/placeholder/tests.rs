@@ -179,8 +179,16 @@ fn a_session_placeholder_parses_to_its_name() {
 fn session_and_vault_placeholders_are_found_in_position_order() {
     let s = "u={{vault:a:username}} t={{session:tok}} p={{vault:'b c'}}{{session:two}}";
     let occ = scan(s).unwrap();
-    let kinds: Vec<String> = occ.iter().map(|o| o.token.label()).collect();
-    assert_eq!(kinds, ["a:username", "session:tok", "'b c'", "session:two"]);
+    let tokens: Vec<Token> = occ.iter().map(|o| o.token.clone()).collect();
+    assert_eq!(
+        tokens,
+        [
+            Token::Vault(ph("a", Selector::Username)),
+            Token::Session("tok".into()),
+            Token::Vault(ph("b c", Selector::Password)),
+            Token::Session("two".into()),
+        ]
+    );
     assert_eq!(&s[occ[1].start..occ[1].end], "{{session:tok}}");
     assert_eq!(&s[occ[3].start..occ[3].end], "{{session:two}}");
     assert!(occ.windows(2).all(|w| w[0].end <= w[1].start));
@@ -223,19 +231,6 @@ fn near_misses_are_not_placeholders() {
         scan("{{Session:x}} {{ session:x}} {session:x} {{sessions:x}}")
             .unwrap()
             .is_empty()
-    );
-}
-
-#[test]
-fn labels_keep_the_vault_form_and_prefix_sessions() {
-    assert_eq!(
-        Token::Vault(ph("Proxmox (prod)", Selector::Username)).label(),
-        "'Proxmox (prod)':username"
-    );
-    assert_eq!(Token::Vault(ph("tok", Selector::Password)).label(), "tok");
-    assert_eq!(
-        Token::Session("portainer".into()).label(),
-        "session:portainer"
     );
 }
 
@@ -375,4 +370,32 @@ fn a_brace_pair_before_a_placeholder_does_not_hide_it() {
     let occ = scan(s).unwrap();
     assert_eq!(occ.len(), 1);
     assert_eq!(&s[occ[0].start..occ[0].end], "{{vault:a}}");
+}
+
+#[test]
+fn every_selector_has_its_own_text_and_it_parses_back() {
+    for (selector, text) in [
+        (Selector::Username, "username"),
+        (Selector::Totp, "totp"),
+        (Selector::Notes, "notes"),
+        (Selector::Next, "next"),
+    ] {
+        assert_eq!(selector.text().as_deref(), Some(text));
+        assert_eq!(one(&format!("{{{{vault:x:{text}}}}}")), ph("x", selector));
+    }
+}
+
+#[test]
+fn a_quoted_name_that_ends_on_a_backslash_is_malformed() {
+    for bad in [
+        r"{{vault:'abc\",
+        r"{{vault:x:field:'abc\",
+        r"{{vault:'abc\}}",
+    ] {
+        let err = scan(bad).unwrap_err();
+        assert!(
+            matches!(err, FerroError::MalformedPlaceholder(_)),
+            "{bad} -> {err:?}"
+        );
+    }
 }

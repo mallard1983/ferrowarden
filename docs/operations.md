@@ -43,7 +43,7 @@ curl -X POST https://<ferrowarden-host>:3000/v1/unlock \
 `vault.backend` is `native` (the default, [native-vault.md](native-vault.md)) or `kv` ([kv-backend.md](kv-backend.md)). The `bw-serve` backend was removed in 0.3.0, and a configuration that still names it fails at startup with a pointer to the [upgrade note](native-vault.md#upgrading-from-bw-serve). Ferrowarden keeps no copy of the vault between runs.
 
 1. **After an upgrade or a change.** `GET /v1/admin/status` reports the backend as `vault_backend`: `native` (Vaultwarden) or `kv`. So do the startup event, the `ferrowarden_build_info` metric and the admin UI's status page. With `kv`, the status also shows the mount and how long the token has left. A `vault_sync` event with an `excluded` count means some items were left out: see its `excluded_reasons`. Most reasons mean an item could not be read safely; `hidden_password` means its collection hides passwords from this account (`vault.allow_hidden_passwords` is off, [native-vault.md](native-vault.md#hidden-passwords-collections-that-hide-them)).
-2. **From a 0.1.0 deployment.** Follow the [0.2.0 release notes](release-notes/v0.2.0.md#upgrading) first: it gives the ferrowarden service the `bw_client_id` / `bw_client_secret` secrets and sets `FERROWARDEN_VAULT_CLIENT_ID_FILE`, `FERROWARDEN_VAULT_CLIENT_SECRET_FILE`, `FERROWARDEN_VAULT__URL` and `FERROWARDEN_VAULT__CA_FILE` (`ui.vaultwarden_*` still work as deprecated aliases). Outside Compose, set those yourself. Then upgrade.
+2. **From a 0.1.0 deployment.** Follow the [0.2.0 release notes](release-notes/v0.2.0.md#upgrading) first: it gives the ferrowarden service the `bw_client_id` / `bw_client_secret` secrets and sets `FERROWARDEN_VAULT_CLIENT_ID_FILE`, `FERROWARDEN_VAULT_CLIENT_SECRET_FILE`, `FERROWARDEN_VAULT__URL` and `FERROWARDEN_VAULT__CA_FILE` (`ui.vaultwarden_*` still work as deprecated aliases). Outside Compose, set those yourself. Keys written by 0.1.0 are not supported: the key file fails to load at startup, naming the entry, until you remove it from the file and create a new key (see [Keys created with 0.1.0](#keys-created-with-010)). Then upgrade.
 
 A leftover `bw_serve_url` is ignored, with a warning at startup. With the native backend, a change of the account's password or keys locks the vault (`vault_lock`, cause `vault_key_changed` or `security_stamp_changed`): in file mode, update the password file, then restart.
 
@@ -138,7 +138,7 @@ curl https://<ferrowarden-host>:3000/v1/admin/keys \
   --cacert certs/server.crt
 ```
 
-Token values are never returned: only the ID, name, creation time and policy (`credentials`, `methods`, and `policy_set`).
+Token values are never returned: only the ID, name, creation time and policy (`credentials`, `methods`, `approval`, `create` and `rotate`).
 
 ### Using the admin UI instead
 
@@ -158,15 +158,7 @@ A field you leave out is unchanged; a field you send replaces the old value (`nu
 
 ### Keys created with 0.1.0
 
-Keys written by 0.1.0 have no policy. They keep working as keys (the token is valid) but are **deny-all**: they list no credentials and cannot forward any placeholder or method, until you set one. They show `"policy_set": false` in the key listing, the startup event carries `keys_without_policy`, and a warning is logged at startup. To restore the previous behaviour for a key:
-
-```sh
-curl -X PATCH "https://<ferrowarden-host>:3000/v1/admin/keys/$KEY_ID" \
-  -H "X-Admin-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
-  -d '{"credentials": ["*"], "methods": ["*"]}' --cacert certs/server.crt
-```
-
-Better: narrow it. Set **both** fields: on a key without a policy, a field you do not send stays deny-all. Once patched the key is saved with an explicit policy and `policy_set` becomes `true`.
+A key written by 0.1.0 that was never given a policy has no `credentials` and `methods` in the key file, and is no longer supported. A key file with such an entry fails to load at startup, with an error that names the entry (its id and name) and says to revoke it. Remove the entry from the key file, restart, and create a new key with a policy. A 0.1.0 key that was given a policy with `PATCH` was saved with both lists and loads as any other.
 
 ### Staged rollout with scoped keys
 
@@ -460,7 +452,7 @@ Ferrowarden can expose request counts, outcomes, latency, rate limiting, authent
 curl -H "Authorization: Bearer $(cat secrets/metrics_token)" http://<ferrowarden-host>:9095/metrics
 ```
 
-Useful alerts: `ferrowarden_vault_unlocked == 0` (every proxy request is failing), `time() - ferrowarden_vault_last_sync_timestamp_seconds > 600` (the vault copy is stale), `ferrowarden_agent_keys{policy_set="false"} > 0` (keys that deny everything), and a rising `ferrowarden_auth_failures_total`. To rotate the metrics token, write the new secret file, restart Ferrowarden and update the file Prometheus reads (`credentials_file`). Setup, every metric, TLS and the privacy rules are in [metrics.md](metrics.md); the dashboard is in [`examples/grafana`](../examples/grafana/README.md).
+Useful alerts: `ferrowarden_vault_unlocked == 0` (every proxy request is failing), `time() - ferrowarden_vault_last_sync_timestamp_seconds > 600` (the vault copy is stale), and a rising `ferrowarden_auth_failures_total`. To rotate the metrics token, write the new secret file, restart Ferrowarden and update the file Prometheus reads (`credentials_file`). Setup, every metric, TLS and the privacy rules are in [metrics.md](metrics.md); the dashboard is in [`examples/grafana`](../examples/grafana/README.md).
 
 ### Push notifications
 

@@ -2,6 +2,7 @@
 //! checks, sync, values, the token's life and what must never leak. No test
 //! needs a network beyond the loopback.
 
+mod gaps;
 pub(crate) mod mock;
 mod review;
 mod service;

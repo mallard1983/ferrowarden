@@ -88,7 +88,6 @@ pub struct StatusPage<'a> {
     pub https: bool,
     pub api_tls: bool,
     pub key_count: usize,
-    pub keys_without_policy: usize,
     pub events_dropped: u64,
     pub session_expires: &'a str,
     pub csrf: &'a str,
@@ -190,7 +189,6 @@ pub struct KeyRow {
     pub short_id: String,
     pub name: String,
     pub created: String,
-    pub policy_set: bool,
     /// The methods as chips: `none`, `all (*)` or one per method.
     pub method_chips: Vec<String>,
     /// The first few credential patterns, and how many more there are.
@@ -325,7 +323,6 @@ pub struct KeyFacts {
     pub id: String,
     pub name: String,
     pub created: String,
-    pub policy_set: bool,
     pub credentials: Vec<String>,
     pub methods: String,
     pub approval: Vec<String>,

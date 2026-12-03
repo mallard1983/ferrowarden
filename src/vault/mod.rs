@@ -69,9 +69,7 @@ pub trait Vault: Send + Sync {
     /// What the last sync left out, with the reason and, where the backend
     /// knows it, the name (at most [`model::ExclusionReport::MAX_IDS`]).
     /// `Err(VaultLocked)` when the vault is locked.
-    async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>> {
-        Ok(Vec::new())
-    }
+    async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>>;
 
     /// Which server a KV backend talks to: `openbao`, `vault` or `unknown`.
     /// `None` for a backend that has no such thing. Needs no token.

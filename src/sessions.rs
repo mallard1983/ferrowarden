@@ -147,10 +147,8 @@ fn valid_cookie_name(s: &str) -> bool {
         })
 }
 
+/// `from` has already been checked for placeholders (`parse_captures`).
 fn parse_source(index: usize, from: &str) -> FerroResult<Source> {
-    if from.contains("{{") {
-        return Err(invalid(index, "`from` may not contain a placeholder"));
-    }
     if let Some(pointer) = from.strip_prefix("json:") {
         valid_pointer(pointer).map_err(|m| invalid(index, m))?;
         return Ok(Source::Json(pointer.to_string()));

@@ -203,6 +203,8 @@ fn settled(revision: &str, read_at: Option<DateTime<Utc>>) -> bool {
 impl NativeVault {
     pub fn new(config: &Config) -> FerroResult<Self> {
         let creds = &config.vault.credentials;
+        // `VaultConfig::validate` already requires both for the native
+        // backend; this error covers a config that skipped validation.
         let (Some(id), Some(secret)) = (&creds.client_id, &creds.client_secret) else {
             return Err(FerroError::Config(
                 "the native vault backend needs FERROWARDEN_VAULT_CLIENT_ID and \

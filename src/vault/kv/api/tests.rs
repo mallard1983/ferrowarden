@@ -797,3 +797,27 @@ async fn metadata_is_merge_patched_and_old_versions_are_read() {
         ApiError::Forbidden
     );
 }
+
+#[test]
+fn a_pem_block_that_does_not_decode_is_not_a_certificate_bundle() {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        f.path(),
+        "-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let err = Api::new("https://localhost:8200", f.path().to_str().unwrap(), None)
+        .err()
+        .unwrap();
+    assert!(err.contains("vault.kv.ca_file"), "{err}");
+}
+
+#[tokio::test]
+async fn a_token_that_is_not_a_header_value_goes_as_no_token_and_is_refused() {
+    let mock = Mock::start().await;
+    let a = api(&mock).await;
+    assert_eq!(
+        a.lookup_self("not\na\nheader").await.unwrap_err(),
+        ApiError::Forbidden
+    );
+}

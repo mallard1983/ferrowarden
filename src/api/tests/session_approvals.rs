@@ -771,3 +771,69 @@ async fn a_session_made_through_another_ends_with_the_credential_of_the_first() 
         }
     }
 }
+
+// ── Corners ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_session_whose_key_is_gone_is_dropped_at_the_sync() {
+    // Revoking a key clears its sessions; this is the one that a key that
+    // vanished some other way would leave behind.
+    let s = setup(|_| {}).await;
+    s.approved(s.login("write_login"), 30).await;
+    assert_eq!(s.sessions().await, ["pve_ticket"]);
+    s.state.agent_keys.write().await.clear();
+    crate::sessions::sources::prune(&s.state).await;
+    assert!(s.state.sessions.snapshot_sources().is_empty());
+    let deleted = events_of(&s.state, "session_delete");
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(
+        deleted[0]["ferrowarden"]["details"]["cause"],
+        "source_changed"
+    );
+}
+
+#[tokio::test]
+async fn a_session_replaced_while_the_request_waited_for_approval_is_not_sent() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    // A session made through an approved login, then the grant is revoked, so
+    // that using it is held.
+    s.approved(s.login("write_login"), 15).await;
+    let grant = s.grants().remove(0);
+    let (st, _) = admin(
+        &s.app,
+        "DELETE",
+        &format!("/v1/admin/grants/{}", grant.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hits_before = s.up.hits();
+    let (app, token, payload) = (s.app.clone(), s.token.clone(), s.use_session());
+    let held = tokio::spawn(async move { fwd(&app, &token, payload).await });
+    for _ in 0..200 {
+        if !s.pending().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let view = s.pending().remove(0);
+    // While it waits, the session is made again from a login that needs no
+    // approval: the same name, another source.
+    let (st, body) = s.send(s.login("plain")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(
+        s.approve(&view.id, Some(r#"{"minutes":10}"#)).await.0,
+        StatusCode::OK
+    );
+    let (st, body) = held.await.unwrap();
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("a session changed while the request waited"),
+        "{body}"
+    );
+    // The login of `plain` was the only request that reached the upstream.
+    assert_eq!(s.up.hits(), hits_before + 1);
+}

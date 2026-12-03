@@ -379,7 +379,9 @@ impl Inner {
         snap.data.insert(NEXT_FIELD.to_string(), Held::Text(next));
         snap.data.insert(
             ROTATION_FIELD.to_string(),
-            Held::Text(Zeroizing::new(record.to_text())),
+            Held::Text(Zeroizing::new(record.to_text().ok_or_else(|| {
+                FerroError::Internal("a rotation record could not be written".to_string())
+            })?)),
         );
         let written = self.put_data(&path, version, &snap.data, room).await?;
         if written != version + 1 {

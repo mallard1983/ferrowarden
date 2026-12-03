@@ -42,25 +42,14 @@ use vault::refresh::{spawn_refresher, unlock_from_file};
 use vault::Vault;
 
 /// The one `startup` event: security-relevant settings, never secrets.
-/// `keys_without_policy` counts 0.1.0 key entries that run deny-all.
-fn startup_event(
-    config: &Config,
-    agent_key_count: usize,
-    keys_without_policy: usize,
-) -> SecurityEvent {
-    startup_event_at(
-        config,
-        agent_key_count,
-        keys_without_policy,
-        std::time::SystemTime::now(),
-    )
+fn startup_event(config: &Config, agent_key_count: usize) -> SecurityEvent {
+    startup_event_at(config, agent_key_count, std::time::SystemTime::now())
 }
 
 /// [`startup_event`] with the clock given (the CA renewal check reads it).
 fn startup_event_at(
     config: &Config,
     agent_key_count: usize,
-    keys_without_policy: usize,
     now: std::time::SystemTime,
 ) -> SecurityEvent {
     let ca = pki::ca_file_status(config.vault.ca_file_in_use(), now);
@@ -83,7 +72,6 @@ fn startup_event_at(
                 (_, UnlockMode::Manual) => "manual",
             },
         )
-        .detail("keys_without_policy", keys_without_policy)
         .detail("enforce_credential_hosts", config.enforce_credential_hosts)
         .detail("allow_http_credentials", config.allow_http_credentials)
         .detail("allow_private_targets", config.allow_private_targets)
@@ -202,8 +190,9 @@ enum Cli {
     Unknown(String),
 }
 
-/// Parse the arguments after the program name. The first argument decides;
-/// the subcommands take no arguments of their own.
+/// Parse the arguments after the program name. The first argument decides.
+/// `healthcheck` and `internal-certs` take no arguments of their own;
+/// `approver` and `ui-account` pass the rest to their own parsers.
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
     let mut args = args.into_iter();
     match args.next().as_deref() {
@@ -375,7 +364,7 @@ async fn main() -> anyhow::Result<()> {
     }
     if state.approvers.count().unwrap_or(0) == 0 {
         tracing::info!(
-            "No approver is enrolled: approvals through the admin API and notification links need one              (ferrowarden approver add NAME, or the admin UI); the admin UI approves without"
+            "No approver is enrolled: approvals through the admin API and notification links need one (ferrowarden approver add NAME, or the admin UI); the admin UI approves without"
         );
     }
 
@@ -383,20 +372,11 @@ async fn main() -> anyhow::Result<()> {
     // a lock is visible even if the event that made it was lost.
     api::approval_service::report_locked_at_startup(&state);
 
-    // Load persisted agent keys if a key file is configured. Keys written by
-    // 0.1.0 carry no policy and load as deny-all; they are counted so the
-    // operator can see them (startup event, warning, `policy_set: false`).
-    let mut keys_without_policy: usize = 0;
+    // Load persisted agent keys if a key file is configured. An entry
+    // written by release 0.1.0 (no policy) makes this fail: startup fails
+    // closed and the error names the entry.
     if let Some(ref path) = config.keys_file {
-        keys_without_policy = state.load_keys(path).await?;
-    }
-    if keys_without_policy > 0 {
-        tracing::warn!(
-            keys_without_policy,
-            "agent keys without a policy are deny-all: they can neither list nor use credentials. \
-             Set a policy with PATCH /v1/admin/keys/{{id}} and a body of \
-             {{\"credentials\": [...], \"methods\": [...]}} (use [\"*\"] to allow everything)."
-        );
+        state.load_keys(path).await?;
     }
 
     let ca_status =
@@ -412,11 +392,7 @@ async fn main() -> anyhow::Result<()> {
     // the API prefix is reported only as set / not set).
     let kv_flavour = state.vault.server_flavour().await;
     events.emit(with_kv_flavour(
-        startup_event(
-            &config,
-            state.agent_keys.read().await.len(),
-            keys_without_policy,
-        ),
+        startup_event(&config, state.agent_keys.read().await.len()),
         kv_flavour,
     ));
 
@@ -502,7 +478,7 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             tracing::warn!(
-                "ui.local_accounts = true: the admin UI accepts sign-in with a local account                  (a name, a password and an authenticator code kept in Ferrowarden's own file).                  This is less secure than signing in through the vault and is not the                  recommended setup"
+                "ui.local_accounts = true: the admin UI accepts sign-in with a local account (a name, a password and an authenticator code kept in Ferrowarden's own file). This is less secure than signing in through the vault and is not the recommended setup"
             );
         }
         if config.ui.insecure_http {

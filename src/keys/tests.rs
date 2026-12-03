@@ -51,8 +51,8 @@ fn save_and_load_roundtrip() {
             name: "agent-one".to_string(),
             token_hash: hash_token("secret-token-one"),
             created_at: Utc::now(),
-            credentials: None,
-            methods: None,
+            credentials: vec![],
+            methods: vec![],
             approval: None,
             create: None,
             rotate: None,
@@ -62,8 +62,8 @@ fn save_and_load_roundtrip() {
             name: "agent-two".to_string(),
             token_hash: hash_token("secret-token-two"),
             created_at: Utc::now(),
-            credentials: None,
-            methods: None,
+            credentials: vec![],
+            methods: vec![],
             approval: None,
             create: None,
             rotate: None,
@@ -140,8 +140,8 @@ fn save_overwrites_existing_file() {
         name: "old".to_string(),
         token_hash: "hash1".to_string(),
         created_at: Utc::now(),
-        credentials: None,
-        methods: None,
+        credentials: vec![],
+        methods: vec![],
         approval: None,
         create: None,
         rotate: None,
@@ -163,11 +163,19 @@ fn write_raw(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
+/// A valid entry: the policy fields every entry needs.
+const WITH_POLICY: &str = r#"{"id":"i","name":"n","token_hash":"h","created_at":"2024-01-01T00:00:00Z","credentials":["a_*"],"methods":["GET"]}"#;
+
+/// An entry without a policy, as release 0.1.0 wrote it. Tests add the
+/// policy fields they need (`ONE.replace('}', ...)`).
 const ONE: &str = r#"{"id":"i","name":"n","token_hash":"h","created_at":"2024-01-01T00:00:00Z"}"#;
 
 #[test]
 fn load_accepts_valid_key_file() {
-    let (_d, p) = write_raw(&format!("[{ONE}]"));
+    let (_d, p) = write_raw(&format!(
+        "[{}]",
+        ONE.replace('}', r#","credentials":[],"methods":[]}"#)
+    ));
     let keys = load(&p).unwrap();
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].id, "i");
@@ -194,18 +202,39 @@ fn load_rejects_unknown_fields() {
 fn load_rejects_malformed_and_trailing_data() {
     let (_d, p) = write_raw("[");
     assert!(load(&p).is_err());
-    let (_d, p) = write_raw(&format!("[{ONE}] []"));
+    let (_d, p) = write_raw(&format!(
+        "[{}] []",
+        ONE.replace('}', r#","credentials":[],"methods":[]}"#)
+    ));
     assert!(load(&p).is_err());
 }
 
 // ── policy fields ─────────────────────────────────────────────────────────
 
 #[test]
-fn legacy_entry_without_policy_loads_deny_all_and_is_marked() {
+fn an_entry_without_a_policy_fails_the_load_and_names_the_entry() {
+    // What release 0.1.0 wrote: no `credentials`, no `methods`.
     let (_d, p) = write_raw(&format!("[{ONE}]"));
-    let keys = load(&p).unwrap();
-    assert!(!keys[0].policy_set());
-    assert_eq!(keys[0].policy(), KeyPolicy::default());
+    let e = load(&p).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    let msg = e.to_string();
+    assert!(msg.contains("no policy"), "{msg}");
+    assert!(msg.contains("0.1.0 are no longer supported"), "{msg}");
+    assert!(msg.contains("revoke it"), "{msg}");
+    assert!(msg.contains(r#"key "i" ("n")"#), "{msg}");
+    assert!(!msg.contains("token_hash"), "{msg}");
+}
+
+#[test]
+fn an_entry_with_only_one_policy_field_fails_the_load() {
+    for field in [r#","credentials":["*"]}"#, r#","methods":["GET"]}"#] {
+        let (_d, p) = write_raw(&format!("[{}]", ONE.replace('}', field)));
+        let e = load(&p).unwrap_err();
+        assert!(
+            e.to_string().contains("no longer supported"),
+            "{field}: {e}"
+        );
+    }
 }
 
 #[test]
@@ -215,7 +244,6 @@ fn entry_with_both_fields_has_a_policy() {
         ONE.replace('}', r#","credentials":["a_*","a_*"],"methods":["get"]}"#)
     ));
     let keys = load(&p).unwrap();
-    assert!(keys[0].policy_set());
     let policy = keys[0].policy();
     assert_eq!(policy.credentials, vec!["a_*".to_string()]);
     assert_eq!(policy.methods, vec!["GET".to_string()]);
@@ -228,20 +256,7 @@ fn explicit_empty_lists_are_a_set_deny_all_policy() {
         ONE.replace('}', r#","credentials":[],"methods":[]}"#)
     ));
     let keys = load(&p).unwrap();
-    assert!(keys[0].policy_set());
     assert!(keys[0].policy().credentials.is_empty());
-}
-
-#[test]
-fn a_single_field_leaves_the_other_denied_and_the_policy_unset() {
-    let (_d, p) = write_raw(&format!(
-        "[{}]",
-        ONE.replace('}', r#","credentials":["*"]}"#)
-    ));
-    let keys = load(&p).unwrap();
-    assert!(!keys[0].policy_set());
-    assert_eq!(keys[0].policy().credentials, vec!["*".to_string()]);
-    assert!(keys[0].policy().methods.is_empty());
 }
 
 #[test]
@@ -267,8 +282,21 @@ b"]"#,
         r#","methods":["TRACE"]"#,
         r#","methods":["*","GET"]"#,
     ] {
-        let (_d, p) = write_raw(&format!("[{}]", ONE.replace('}', &format!("{extra}}}"))));
-        assert!(load(&p).is_err(), "{extra}");
+        // The other policy field is present, so the value is what fails.
+        let other = if extra.contains("credentials") {
+            r#","methods":["GET"]"#
+        } else {
+            r#","credentials":["a_*"]"#
+        };
+        let (_d, p) = write_raw(&format!(
+            "[{}]",
+            ONE.replace('}', &format!("{extra}{other}}}"))
+        ));
+        let e = load(&p).unwrap_err();
+        assert!(
+            !e.to_string().contains("no longer supported"),
+            "{extra}: {e}"
+        );
     }
 }
 
@@ -298,7 +326,6 @@ fn policy_roundtrips_and_is_always_written_explicitly() {
         "{raw}"
     );
     let loaded = load(&path).unwrap();
-    assert!(loaded[0].policy_set());
     assert_eq!(loaded[0].policy(), policy);
 }
 
@@ -312,15 +339,8 @@ fn an_entry_without_approval_loads_with_none_and_still_has_a_policy() {
         ONE.replace('}', r#","credentials":["a_*"],"methods":["GET"]}"#)
     ));
     let keys = load(&p).unwrap();
-    assert!(
-        keys[0].policy_set(),
-        "absence of approval is not a legacy key"
-    );
     assert_eq!(keys[0].approval, None);
     assert!(keys[0].policy().approval.is_empty());
-    // A 0.1.0 entry has none either.
-    let (_d, p) = write_raw(&format!("[{ONE}]"));
-    assert!(load(&p).unwrap()[0].policy().approval.is_empty());
 }
 
 #[test]
@@ -334,7 +354,10 @@ fn approval_is_read_validated_and_never_null() {
     ));
     assert_eq!(load(&p).unwrap()[0].policy().approval, ["p_*", "q"]);
 
-    let (_d, p) = write_raw(&format!("[{}]", ONE.replace('}', r#","approval":null}"#)));
+    let (_d, p) = write_raw(&format!(
+        "[{}]",
+        WITH_POLICY.replace('}', r#","approval":null}"#)
+    ));
     let e = load(&p).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     assert!(e.to_string().contains("`approval`"), "{e}");
@@ -343,8 +366,15 @@ fn approval_is_read_validated_and_never_null() {
         r#","approval":"*""#,
         r#","approval":[1]"#,
     ] {
-        let (_d, p) = write_raw(&format!("[{}]", ONE.replace('}', &format!("{extra}}}"))));
-        assert!(load(&p).is_err(), "{extra}");
+        let (_d, p) = write_raw(&format!(
+            "[{}]",
+            WITH_POLICY.replace('}', &format!("{extra}}}"))
+        ));
+        let e = load(&p).unwrap_err();
+        assert!(
+            !e.to_string().contains("no longer supported"),
+            "{extra}: {e}"
+        );
     }
 }
 
@@ -388,16 +418,9 @@ fn an_entry_without_create_loads_with_none_and_creates_nothing() {
         )
     ));
     let keys = load(&p).unwrap();
-    assert!(
-        keys[0].policy_set(),
-        "absence of create is not a legacy key"
-    );
     assert_eq!(keys[0].create, None);
     assert!(keys[0].policy().create.is_empty());
     assert!(!keys[0].policy().allows_create("anything"));
-    // A 0.1.0 entry has none either.
-    let (_d, p) = write_raw(&format!("[{ONE}]"));
-    assert!(load(&p).unwrap()[0].policy().create.is_empty());
 }
 
 #[test]
@@ -411,13 +434,23 @@ fn create_is_read_validated_and_never_null() {
     ));
     assert_eq!(load(&p).unwrap()[0].policy().create, ["agent_*", "q"]);
 
-    let (_d, p) = write_raw(&format!("[{}]", ONE.replace('}', r#","create":null}"#)));
+    let (_d, p) = write_raw(&format!(
+        "[{}]",
+        WITH_POLICY.replace('}', r#","create":null}"#)
+    ));
     let e = load(&p).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     assert!(e.to_string().contains("`create`"), "{e}");
     for extra in [r#","create":[""]"#, r#","create":"*""#, r#","create":[1]"#] {
-        let (_d, p) = write_raw(&format!("[{}]", ONE.replace('}', &format!("{extra}}}"))));
-        assert!(load(&p).is_err(), "{extra}");
+        let (_d, p) = write_raw(&format!(
+            "[{}]",
+            WITH_POLICY.replace('}', &format!("{extra}}}"))
+        ));
+        let e = load(&p).unwrap_err();
+        assert!(
+            !e.to_string().contains("no longer supported"),
+            "{extra}: {e}"
+        );
     }
 }
 
@@ -459,10 +492,6 @@ fn an_entry_without_rotate_loads_with_none_and_rotates_nothing() {
         )
     ));
     let keys = load(&p).unwrap();
-    assert!(
-        keys[0].policy_set(),
-        "absence of rotate is not a legacy key"
-    );
     assert_eq!(keys[0].rotate, None);
     assert!(keys[0].policy().rotate.is_empty());
     assert!(!keys[0].policy().allows_rotate("agent_x"));
@@ -480,13 +509,23 @@ fn rotate_is_read_validated_and_never_null() {
     ));
     assert_eq!(load(&p).unwrap()[0].policy().rotate, ["agent_*", "q"]);
 
-    let (_d, p) = write_raw(&format!("[{}]", ONE.replace('}', r#","rotate":null}"#)));
+    let (_d, p) = write_raw(&format!(
+        "[{}]",
+        WITH_POLICY.replace('}', r#","rotate":null}"#)
+    ));
     let e = load(&p).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     assert!(e.to_string().contains("`rotate`"), "{e}");
     for extra in [r#","rotate":[""]"#, r#","rotate":"*""#, r#","rotate":[1]"#] {
-        let (_d, p) = write_raw(&format!("[{}]", ONE.replace('}', &format!("{extra}}}"))));
-        assert!(load(&p).is_err(), "{extra}");
+        let (_d, p) = write_raw(&format!(
+            "[{}]",
+            WITH_POLICY.replace('}', &format!("{extra}}}"))
+        ));
+        let e = load(&p).unwrap_err();
+        assert!(
+            !e.to_string().contains("no longer supported"),
+            "{extra}: {e}"
+        );
     }
 }
 
@@ -514,4 +553,23 @@ fn rotate_roundtrips_and_a_changed_policy_writes_it() {
         KeyPolicy::from_raw(vec!["*".into()], vec!["GET".into()], vec![], vec![], vec![]).unwrap();
     key.set_policy(&wider);
     assert_eq!(key.rotate, Some(vec![]));
+}
+
+#[test]
+fn a_path_without_a_file_name_is_refused_and_touches_nothing() {
+    // `..` names no file.
+    let err = write_atomic(Path::new(".."), b"data").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn a_bare_file_name_is_written_in_the_current_directory() {
+    // No parent to create: the temporary file goes next to it, in ".". A name
+    // of this test's own, removed afterwards.
+    let name = format!("fw-test-write-atomic-{}", uuid::Uuid::new_v4().simple());
+    let wrote = write_atomic(Path::new(&name), b"data");
+    let read = std::fs::read(&name);
+    let _ = std::fs::remove_file(&name);
+    wrote.unwrap();
+    assert_eq!(read.unwrap(), b"data");
 }

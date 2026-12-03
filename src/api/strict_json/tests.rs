@@ -92,7 +92,6 @@ fn rejects_syntax_errors() {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pw {
-    #[allow(dead_code)]
     password: String,
 }
 
@@ -194,7 +193,8 @@ async fn extractor_end_to_end() {
     use axum::Router;
     use tower::ServiceExt;
 
-    async fn h(StrictJson(_p): StrictJson<Pw>) -> &'static str {
+    async fn h(StrictJson(p): StrictJson<Pw>) -> &'static str {
+        assert_eq!(p.password, "x", "the handler sees the parsed value");
         "ok"
     }
     let app = Router::new()
@@ -269,10 +269,9 @@ fn a_request_body_must_be_a_json_object() {
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct One {
-        #[allow(dead_code)]
         n: u32,
     }
-    assert!(parse_request::<One>(br#" {"n":1} "#).is_ok());
+    assert_eq!(parse_request::<One>(br#" {"n":1} "#).unwrap().n, 1);
     // serde reads a struct from an array; a request body may not be one.
     assert!(parse_strict::<One>(br#"[1]"#).is_ok());
     for bad in [&br#"[1]"#[..], br#"1"#, br#""n""#, br#"null"#, br#"true"#] {
@@ -337,4 +336,62 @@ async fn an_optional_body_may_be_left_out_and_is_otherwise_strict() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(send(json, "{").await, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn an_optional_body_over_the_limit_is_refused_not_taken_for_a_missing_one() {
+    use axum::body::Body;
+    use axum::extract::DefaultBodyLimit;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NoBody {}
+
+    async fn none(OptionalStrictJson(_b): OptionalStrictJson<NoBody>) -> &'static str {
+        "ok"
+    }
+    let app = Router::new()
+        .route("/", post(none))
+        .layer(DefaultBodyLimit::max(16));
+    let send = |body: String| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::post("/")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    assert_eq!(send("{}".into()).await, StatusCode::OK);
+    // Spaces only, but more than the limit: not "no body".
+    assert_eq!(send(" ".repeat(64)).await, StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn a_read_error_is_described_without_its_cause() {
+    struct Failing;
+    impl std::io::Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the cause is not shown"))
+        }
+    }
+    let e = serde_json::from_reader::<_, Value>(Failing).unwrap_err();
+    assert_eq!(e.classify(), serde_json::error::Category::Io);
+    assert_eq!(describe(&e), "request body could not be read");
+}
+
+#[test]
+fn the_walker_names_what_it_expects() {
+    let doc = Doc { depth: 1 };
+    let expected: &dyn serde::de::Expected = &doc;
+    assert_eq!(expected.to_string(), "any JSON value");
 }

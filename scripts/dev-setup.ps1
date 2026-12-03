@@ -570,7 +570,11 @@ Remove-Item env:TEST_CARD_NUMBER, env:TEST_CARD_CODE -ErrorAction SilentlyContin
 # ── Start the full test stack ────────────────────────────────────────────────
 
 Write-Step '[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api)...'
-Invoke-Compose up -d mock-api ferrowarden ferrowarden-cards ferrowarden-hidden
+# The secret files were written again above, some by rename (a new inode): a
+# running container keeps its mount on the old file, so recreate the three
+# Ferrowarden services to give them the files as they are now.
+Invoke-Compose up -d mock-api
+Invoke-Compose up -d --force-recreate ferrowarden ferrowarden-cards ferrowarden-hidden
 
 $adminKey = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($adminKeyFile))
 Write-Sub 'Waiting for ferrowarden to unlock and start accepting requests...'

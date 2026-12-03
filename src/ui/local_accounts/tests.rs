@@ -521,3 +521,168 @@ fn a_file_that_others_can_read_is_refused_with_the_fix() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(store.list().unwrap().len(), 1);
 }
+
+// ── Paths and messages not met above ──────────────────────────────────────────
+
+#[test]
+fn a_store_next_to_a_bare_approver_file_name_lands_in_the_current_directory() {
+    assert_eq!(
+        store_path(None, Some(Path::new("approvers.json")), None),
+        Some(Path::new(".").join(DEFAULT_FILE_NAME))
+    );
+}
+
+#[test]
+fn every_add_error_has_its_own_message() {
+    let all = [
+        AddError::InvalidName,
+        AddError::BadPassword,
+        AddError::Exists,
+        AddError::Full,
+        AddError::Unavailable,
+    ];
+    let mut seen: Vec<&str> = all.iter().map(AddError::message).collect();
+    assert!(seen.iter().all(|m| !m.is_empty()));
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), all.len());
+}
+
+#[test]
+fn a_hash_that_is_not_a_hash_matches_nothing_and_is_not_ours() {
+    assert!(!password_matches(&random_password(), "not a hash"));
+    assert!(!hash_is_ours("not a hash"));
+}
+
+#[test]
+fn a_store_path_without_a_file_name_is_unavailable_and_nothing_is_accepted() {
+    // `..` has no file name to lock beside.
+    let store = LocalAccounts::new(Some(PathBuf::from("..")));
+    assert_eq!(
+        store.add("alice", &random_password(), Utc::now()).err(),
+        Some(AddError::Unavailable)
+    );
+    assert!(store.check_password("alice", &random_password()).is_err());
+    assert_eq!(
+        store.verify_code("alice", "123456", mid_step()).err(),
+        Some(CodeError::Unavailable)
+    );
+}
+
+#[test]
+fn a_store_file_in_the_current_directory_works_without_a_parent() {
+    // A bare file name has an empty parent: no directory is created. A name
+    // of this test's own, removed afterwards with its lock file.
+    let name = format!("fw-test-accounts-{}.json", random_password());
+    let store = LocalAccounts::new(Some(PathBuf::from(&name)));
+    let added = store.add("alice", &random_password(), Utc::now());
+    let listed = store.list();
+    let _ = std::fs::remove_file(&name);
+    let _ = std::fs::remove_file(format!("{name}.lock"));
+    assert!(added.is_ok());
+    assert_eq!(listed.unwrap().len(), 1);
+}
+
+#[test]
+fn a_file_with_too_many_accounts_or_a_bad_secret_is_an_error() {
+    let (store, _dir, path) = file_store();
+    store.add("alice", &random_password(), Utc::now()).unwrap();
+    let good = std::fs::read_to_string(&path).unwrap();
+    let one: Vec<serde_json::Value> = serde_json::from_str(&good).unwrap();
+
+    let many: Vec<serde_json::Value> = (0..=MAX_ACCOUNTS)
+        .map(|i| {
+            let mut e = one[0].clone();
+            e["name"] = format!("user{i}").into();
+            e
+        })
+        .collect();
+    write_private(&path, serde_json::to_string(&many).unwrap());
+    let err = LocalAccounts::new(Some(path.clone())).check().unwrap_err();
+    assert!(err.to_string().contains("more accounts"), "{err}");
+
+    let mut bad = one[0].clone();
+    bad["secret"] = "!!!".into();
+    write_private(&path, serde_json::to_string(&[bad]).unwrap());
+    let err = LocalAccounts::new(Some(path)).check().unwrap_err();
+    assert!(err.to_string().contains("invalid secret"), "{err}");
+}
+
+// ── The command line when its streams or the store fail ───────────────────────
+
+/// A writer that refuses everything.
+struct Refusing;
+
+impl io::Write for Refusing {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("refused"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::other("refused"))
+    }
+}
+
+#[test]
+fn the_cli_reports_a_password_that_is_not_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui_accounts.json");
+    let args = vec!["add".to_string(), "alice".to_string()];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut input = std::io::Cursor::new(vec![0xff, 0xfe, b'\n']);
+    let code = run_cli_at(
+        &args,
+        Some(path.clone()),
+        true,
+        &mut input,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 1);
+    assert!(String::from_utf8(err)
+        .unwrap()
+        .contains("cannot read the password from standard input"));
+    assert!(!path.exists(), "nothing was stored");
+}
+
+#[test]
+fn the_cli_says_when_the_link_could_not_be_shown_and_the_account_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui_accounts.json");
+    let args = vec!["add".to_string(), "alice".to_string()];
+    let mut err = Vec::new();
+    let mut input = std::io::Cursor::new(format!("{}\n", random_password()).into_bytes());
+    let code = run_cli_at(
+        &args,
+        Some(path.clone()),
+        true,
+        &mut input,
+        &mut Refusing,
+        &mut err,
+    );
+    assert_eq!(code, 1);
+    let text = String::from_utf8(err).unwrap();
+    assert!(
+        text.contains("was added but its link could not be written"),
+        "{text}"
+    );
+    assert!(text.contains("ui-account remove alice"), "{text}");
+    // The account is there, as the message says.
+    assert_eq!(LocalAccounts::new(Some(path)).list().unwrap().len(), 1);
+}
+
+#[test]
+fn the_cli_reports_a_store_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui_accounts.json");
+    write_private(&path, "not json");
+    let list = run(&["list"], Some(path.clone()), true, "");
+    assert_eq!(list.code, 1);
+    assert!(list.err.contains("cannot read the store"), "{}", list.err);
+    let remove = run(&["remove", "alice"], Some(path), true, "");
+    assert_eq!(remove.code, 1);
+    assert!(
+        remove.err.contains("cannot update the store"),
+        "{}",
+        remove.err
+    );
+}

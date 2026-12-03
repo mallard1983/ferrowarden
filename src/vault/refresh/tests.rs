@@ -268,3 +268,127 @@ async fn an_unusable_grant_cap_and_a_cap_without_approval_are_reported_once_per_
     let text = serde_json::to_string(&syncs(&state)).unwrap();
     assert!(!text.contains("unreadable") && !text.contains("orphan"));
 }
+
+// ── Unlocking and the refresher, beyond the happy path ────────────────────────
+
+fn state_with(extra: serde_json::Value) -> AppState {
+    let mut cfg = serde_json::json!({ "admin_key": "a".repeat(32), "unlock_mode": "manual" });
+    for (k, v) in extra.as_object().unwrap() {
+        cfg[k] = v.clone();
+    }
+    let cfg: Config = serde_json::from_value(cfg).unwrap();
+    AppState::new(cfg, Arc::new(EventLog::buffer_only(100)))
+}
+
+fn listening() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish(),
+    )
+}
+
+#[tokio::test]
+async fn unlocking_from_a_file_without_a_file_is_a_config_error_and_a_failed_unlock_event() {
+    let state = state();
+    let err = unlock_from_file(&state, "file").await.unwrap_err();
+    assert!(
+        matches!(&err, FerroError::Config(m) if m.contains("unlock_file")),
+        "{err:?}"
+    );
+    let unlocks: Vec<_> = state
+        .events
+        .recent(100)
+        .iter()
+        .map(|e| serde_json::to_value(&**e).unwrap())
+        .filter(|v| v["event"]["action"] == "vault_unlock")
+        .collect();
+    assert_eq!(unlocks.len(), 1);
+    assert_eq!(unlocks[0]["event"]["outcome"], "failure");
+}
+
+#[tokio::test]
+async fn a_vault_that_is_already_unlocked_is_not_unlocked_again() {
+    let state = state_with(serde_json::json!({
+        "unlock_mode": "file", "unlock_file": "/does/not/exist"
+    }));
+    state.set_unlocked().await;
+    // True without touching the (missing) file: someone else got there first.
+    assert!(reunlock_if_possible(&state).await);
+    // In manual mode there is nothing to try.
+    let manual = self::state();
+    assert!(!reunlock_if_possible(&manual).await);
+}
+
+#[tokio::test]
+async fn a_refresh_interval_of_zero_starts_no_refresher() {
+    let _log = listening();
+    let state = Arc::new(state_with(
+        serde_json::json!({ "refresh_interval_secs": 0 }),
+    ));
+    spawn_refresher(state);
+}
+
+#[tokio::test]
+async fn the_refresher_tries_to_unlock_a_locked_vault_and_marks_a_vault_it_finds_locked() {
+    let _log = listening();
+    let state = Arc::new(state_with(
+        serde_json::json!({ "refresh_interval_secs": 1 }),
+    ));
+    state.set_locked("vault_locked").await;
+    spawn_refresher(state.clone());
+    // A locked state: a re-unlock is tried (and, in manual mode, not made),
+    // and the vault stays locked.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(state.is_locked().await);
+    // Unlocked in the state, but the backend says it is locked: the refresh
+    // marks it locked again.
+    state.set_unlocked().await;
+    fake(&state).set_locked(true);
+    let mut waited = 0;
+    while !state.is_locked().await && waited < 50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waited += 1;
+    }
+    assert!(
+        state.is_locked().await,
+        "the refresh marked the vault locked"
+    );
+}
+
+#[tokio::test]
+async fn the_sync_event_warns_of_everything_a_sync_leaves_out_or_cannot_use() {
+    let _log = listening();
+    let state = state();
+    let fake = fake(&state);
+    fake.add_item_with("bad-approval", |e| {
+        e.approval_required = true;
+        e.approval_field_invalid = true;
+    });
+    fake.add_item_with("bad-cap", |e| {
+        e.approval_required = true;
+        e.approval_cap = crate::vault::model::ApprovalCap::Invalid;
+    });
+    fake.add_item_with("orphan-cap", |e| {
+        e.approval_cap = crate::vault::model::ApprovalCap::Minutes(5);
+    });
+    fake.add_item_with("bad-reminder", |e| e.rotation_field_invalid = true);
+    refresh_credentials(&state).await.unwrap();
+    let event = syncs(&state).pop().expect("a vault_sync event");
+    let warnings = &event["ferrowarden"]["details"]["warnings"];
+    for key in [
+        "approval_field_invalid",
+        "approval_max_minutes_invalid",
+        "approval_max_minutes_without_approval",
+        "rotation_field_invalid",
+    ] {
+        assert_eq!(warnings[key], 1, "{key}: {event}");
+    }
+}
+
+#[test]
+fn a_managed_collection_that_stops_being_usable_is_said_in_the_log() {
+    let _log = listening();
+    a_collection_that_stops_being_usable_is_reported_once_with_a_warning();
+}

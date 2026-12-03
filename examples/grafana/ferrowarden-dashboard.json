@@ -526,8 +526,8 @@
     },
     {
       "type": "stat",
-      "title": "Agent keys without a policy",
-      "description": "Keys from 0.1.0 that run deny-all until a policy is set. Anything above 0 deserves a look.",
+      "title": "Agent keys",
+      "description": "Active agent keys. A change you did not make deserves a look in the key_create and key_revoke events.",
       "id": 10,
       "datasource": {
         "type": "prometheus",
@@ -546,12 +546,8 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "blue",
                 "value": null
-              },
-              {
-                "color": "red",
-                "value": 1
               }
             ]
           },
@@ -583,7 +579,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(ferrowarden_agent_keys{instance=~\"$instance\", policy_set=\"false\"})",
+          "expr": "sum(ferrowarden_agent_keys{instance=~\"$instance\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,

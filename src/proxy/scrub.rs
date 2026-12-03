@@ -77,7 +77,11 @@ pub(crate) fn variants(secret: &str) -> Vec<Zeroizing<String>> {
     if secret.chars().count() < MIN_SCRUB_LEN {
         return Vec::new();
     }
-    let json = serde_json::to_string(secret).unwrap_or_default();
+    // Display of a JSON string cannot fail: the escaped form, in quotes. Both
+    // copies of the secret are wiped when they are dropped.
+    let mut as_json = serde_json::Value::String(secret.to_string());
+    let json = Zeroizing::new(as_json.to_string());
+    crate::proxy::substitute::zeroize_json(&mut as_json);
     let json_inner = json
         .get(1..json.len().saturating_sub(1))
         .unwrap_or_default()
@@ -415,7 +419,7 @@ pub fn scrub_json_body(body: &str, secrets: &[Secret<'_>]) -> String {
                 safe
             } else {
                 drop(Zeroizing::new(safe));
-                serde_json::to_string(JSON_WITHHELD).unwrap_or_default()
+                serde_json::Value::String(JSON_WITHHELD.to_string()).to_string()
             }
         }
     }

@@ -405,3 +405,14 @@ async fn installing_or_clearing_a_session_wakes_the_timer() {
     vault.maintain().await;
     until(|| vault.timer_ticks() > before).await;
 }
+
+#[test]
+fn a_changed_binding_is_said_in_the_log() {
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish(),
+    );
+    a_binding_narrowed_after_the_sync_refuses_the_request_before_a_value_leaves();
+}

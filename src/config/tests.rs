@@ -807,6 +807,26 @@ fn notify_validation_covers_urls_categories_limits_and_tokens() {
 }
 
 #[test]
+fn a_url_without_a_host_is_refused_by_name_before_its_scheme() {
+    // A scheme with no host (mailto:, data:) parses; the host check names
+    // the problem before the scheme check would.
+    for raw in ["mailto:ops@example.com", "data:,x"] {
+        let mut cfg = base_config(UnlockMode::Manual);
+        cfg.ui.public_url = raw.to_string();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ui.public_url has no host"), "{raw}: {err}");
+
+        let err = notify_cfg(|n| n.webhook_url = raw.into())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("notify.webhook_url has no host"),
+            "{raw}: {err}"
+        );
+    }
+}
+
+#[test]
 fn notify_endpoints_list_each_notifier_host_and_port() {
     let n = NotifyConfig {
         gotify_url: "https://Gotify.Example.com/".into(),
@@ -2079,6 +2099,40 @@ fn the_local_accounts_store_may_not_be_the_key_file_or_the_approver_store() {
 }
 
 #[test]
+fn each_store_command_checks_only_the_pairs_that_hold_its_own_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.approvers_file = Some(at("approvers.json"));
+    c.ui.local_accounts_file = Some(at("accounts.json"));
+    for only in [None, Some(Store::Approvers), Some(Store::LocalAccounts)] {
+        assert!(c.check_store_paths(only).is_ok(), "{only:?}");
+    }
+
+    // The local accounts on the key file: the approver command can still
+    // manage its own, separate store.
+    c.ui.local_accounts_file = c.keys_file.clone();
+    assert!(c.check_store_paths(None).is_err());
+    assert!(c.check_store_paths(Some(Store::LocalAccounts)).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_ok());
+
+    // The approvers on the key file: the account command still works.
+    c.ui.local_accounts_file = Some(at("accounts.json"));
+    c.approvers_file = c.keys_file.clone();
+    assert!(c.check_store_paths(None).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+    assert!(c.check_store_paths(Some(Store::LocalAccounts)).is_ok());
+
+    // The local accounts on the approver store: neither command writes it.
+    c.approvers_file = Some(at("approvers.json"));
+    c.ui.local_accounts_file = c.approvers_file.clone();
+    for only in [None, Some(Store::Approvers), Some(Store::LocalAccounts)] {
+        assert!(c.check_store_paths(only).is_err(), "{only:?}");
+    }
+}
+
+#[test]
 fn debug_of_the_whole_config_shows_no_secret() {
     let admin = crate::test_values::random_secret();
     let metrics = crate::test_values::random_secret();
@@ -2178,4 +2232,58 @@ fn a_listener_on_port_zero_is_refused() {
             "{field}: {err}"
         );
     }
+}
+
+/// The Vaultwarden and KV address checks rely on this: under the WHATWG URL
+/// rules that `url` follows, an `http` or `https` URL without a host does not
+/// parse, so a parsed one always has a host and needs no separate check.
+#[test]
+fn http_urls_always_have_a_host() {
+    for raw in [
+        "https://",
+        "https:///",
+        "https:///path",
+        "https://:443",
+        "https://?q",
+        "https://#f",
+        "https://user@",
+        "http://",
+        "http:///x",
+        "https:/x",
+        "https:x",
+    ] {
+        if let Ok(url) = reqwest::Url::parse(raw) {
+            assert!(
+                url.host_str().is_some_and(|h| !h.is_empty()),
+                "{raw:?} parsed without a host"
+            );
+        }
+    }
+}
+
+#[test]
+fn zero_limits_are_refused_by_name() {
+    type Tweak = fn(&mut Config);
+    let tweaks: [(&str, Tweak); 5] = [
+        ("max_response_bytes", |c| c.max_response_bytes = 0),
+        ("forward_timeout_secs", |c| c.forward_timeout_secs = 0),
+        ("rate_limit", |c| c.agent_rate_limit_per_minute = 0),
+        ("rate_limit", |c| c.admin_rate_limit_per_minute = 0),
+        ("rate_limit", |c| c.admin_rate_limit_burst = 0),
+    ];
+    for (name, tweak) in tweaks {
+        let mut cfg = base_config(UnlockMode::Manual);
+        tweak(&mut cfg);
+        let message = cfg.validate().unwrap_err().to_string();
+        assert!(message.contains(name), "{name}: {message}");
+    }
+}
+
+#[test]
+fn an_invalid_kv_login_mount_falls_back_to_the_default_mount() {
+    let ui = UiConfig {
+        kv_login_mount: "../escape".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(ui.kv_login_mount(), DEFAULT_KV_LOGIN_MOUNT);
 }

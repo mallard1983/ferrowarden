@@ -64,6 +64,7 @@
 
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde_json::{json, Value};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -935,12 +936,16 @@ impl Drop for WaiterGuard {
     }
 }
 
-/// What the gate has to do for one request.
-pub enum Check {
+/// What the gate has to do for one request. `G` is what a grant carries:
+/// for a forward, the decisions behind every required item's grant
+/// (`Vec<ApprovedBy>`); for one operation (create, rotate, card use, a
+/// one-shot forward), the one decision that approved it, so an approved
+/// operation without its decision cannot be represented.
+pub enum Check<G = Vec<ApprovedBy>> {
     /// Every required item has a live grant (or, for one operation, the
     /// operation was approved already and is used up now): the decisions
     /// that gave them.
-    Granted(Vec<ApprovedBy>),
+    Granted(G),
     /// A required item was denied recently.
     Denied,
     /// Too many open approvals, or too many prompts this hour.
@@ -1144,7 +1149,7 @@ impl ApprovalStore {
         ask: &CreateAsk<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
-    ) -> FerroResult<Check> {
+    ) -> FerroResult<Check<ApprovedBy>> {
         let one = OneShot {
             key_id: ask.key_id,
             key_name: ask.key_name,
@@ -1172,7 +1177,7 @@ impl ApprovalStore {
         ask: &RotateAsk<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
-    ) -> FerroResult<Check> {
+    ) -> FerroResult<Check<ApprovedBy>> {
         let one = OneShot {
             key_id: ask.key_id,
             key_name: ask.key_name,
@@ -1202,7 +1207,7 @@ impl ApprovalStore {
         ask: &CardAsk<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
-    ) -> FerroResult<Check> {
+    ) -> FerroResult<Check<ApprovedBy>> {
         let one = OneShot {
             key_id: ask.key_id,
             key_name: ask.key_name,
@@ -1240,7 +1245,7 @@ impl ApprovalStore {
         ask: &OnceAsk<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
-    ) -> FerroResult<Check> {
+    ) -> FerroResult<Check<ApprovedBy>> {
         let (_, max_item) = ask
             .limits
             .effective(ask.required.keys().map(String::as_str), ask.global_max);
@@ -1266,13 +1271,13 @@ impl ApprovalStore {
         ask: &OneShot<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
-    ) -> FerroResult<Check> {
+    ) -> FerroResult<Check<ApprovedBy>> {
         let mut guard = self.lock();
         let inner: &mut Inner = &mut guard;
 
         // 1. Approved already, and not used yet: used now.
         if let Some(by) = inner.consume_create(ask.key_id, ask.fingerprint, now) {
-            return Ok(Check::Granted(vec![by]));
+            return Ok(Check::Granted(by));
         }
         // 2. A recent denial of this operation stands.
         let denial_item = create_denial_item(ask.fingerprint);
@@ -1359,7 +1364,7 @@ impl ApprovalStore {
     }
 
     /// Hold the request, unless the key already has too many held.
-    fn hold(
+    fn hold<G>(
         self: &Arc<Self>,
         inner: &mut Inner,
         key_id: &str,
@@ -1367,7 +1372,7 @@ impl ApprovalStore {
         rx: watch::Receiver<Decision>,
         link: Option<LinkToken>,
         cfg: &ApprovalConfig,
-    ) -> Check {
+    ) -> Check<G> {
         let created = link.is_some();
         let held = inner.waiters.get(key_id).copied().unwrap_or(0);
         if held >= cfg.max_waiters_per_key {
@@ -1449,27 +1454,27 @@ impl ApprovalStore {
         let mut inner = self.lock();
         // Only a forward approval with a grant gives one: a create, a card
         // use or a forward for every use is approved with `approve_create`.
-        let Some(max) = inner
-            .pending
-            .get(id)
-            .filter(|p| {
-                p.view.expires > now
-                    && p.view.kind == ApprovalKind::Forward
-                    && p.origin.is_some()
-                    && p.fingerprint.is_none()
-            })
-            .map(|p| p.view.max_minutes)
-        else {
+        let Entry::Occupied(slot) = inner.pending.entry(id.to_string()) else {
             return Err(ApproveError::NotPending);
+        };
+        let open = slot.get();
+        let origin = match &open.origin {
+            Some(origin)
+                if open.view.expires > now
+                    && open.view.kind == ApprovalKind::Forward
+                    && open.fingerprint.is_none() =>
+            {
+                origin.clone()
+            }
+            _ => return Err(ApproveError::NotPending),
         };
         // The length is the approver's choice, up to the most the items allow:
         // never silently cut, and refused while the approval stays open.
+        let max = open.view.max_minutes;
         if minutes > max {
             return Err(ApproveError::TooLong { max });
         }
-        let Some(pending) = inner.pending.remove(id) else {
-            return Err(ApproveError::NotPending);
-        };
+        let pending = slot.remove();
         let view = &pending.view;
         let grant = GrantView {
             id: grant_id,
@@ -1493,7 +1498,7 @@ impl ApprovalStore {
             grant.id.clone(),
             Grant {
                 view: grant.clone(),
-                origin: pending.origin.clone().ok_or(ApproveError::NotPending)?,
+                origin,
                 via: by.via.to_string(),
             },
         );
@@ -1513,23 +1518,26 @@ impl ApprovalStore {
         now: DateTime<Utc>,
     ) -> Result<PendingView, NotPending> {
         let mut inner = self.lock();
-        if !inner.pending.get(id).is_some_and(|p| {
-            p.view.expires > now
-                && matches!(
-                    p.view.kind,
-                    ApprovalKind::Create
-                        | ApprovalKind::Rotate
-                        | ApprovalKind::CardUse
-                        | ApprovalKind::Forward
-                )
-                && p.fingerprint.is_some()
-        }) {
-            return Err(NotPending);
-        }
-        let Some(pending) = inner.pending.remove(id) else {
+        let Entry::Occupied(slot) = inner.pending.entry(id.to_string()) else {
             return Err(NotPending);
         };
-        let fingerprint = pending.fingerprint.clone().ok_or(NotPending)?;
+        let open = slot.get();
+        let fingerprint = match &open.fingerprint {
+            Some(fingerprint)
+                if open.view.expires > now
+                    && matches!(
+                        open.view.kind,
+                        ApprovalKind::Create
+                            | ApprovalKind::Rotate
+                            | ApprovalKind::CardUse
+                            | ApprovalKind::Forward
+                    ) =>
+            {
+                fingerprint.clone()
+            }
+            _ => return Err(NotPending),
+        };
+        let pending = slot.remove();
         let denial_item = create_denial_item(&fingerprint);
         inner
             .denials
@@ -1558,12 +1566,13 @@ impl ApprovalStore {
         now: DateTime<Utc>,
     ) -> Result<PendingView, NotPending> {
         let mut inner = self.lock();
-        if !inner.pending.get(id).is_some_and(|p| p.view.expires > now) {
-            return Err(NotPending);
-        }
-        let Some(pending) = inner.pending.remove(id) else {
+        let Entry::Occupied(slot) = inner.pending.entry(id.to_string()) else {
             return Err(NotPending);
         };
+        if slot.get().view.expires <= now {
+            return Err(NotPending);
+        }
+        let pending = slot.remove();
         let until = now + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::zero());
         match &pending.fingerprint {
             // A create: the one operation is refused for a while.
@@ -2143,14 +2152,12 @@ async fn gate_one_shot(
     agent: &AgentKey,
     ctx: &RequestContext,
     fingerprint: &str,
-    check: Check,
+    check: Check<ApprovedBy>,
 ) -> FerroResult<ApprovedBy> {
     let cfg = &state.config.approval;
     let store = &state.approvals;
     match check {
-        Check::Granted(by) => by.into_iter().next().ok_or_else(|| {
-            FerroError::Internal("an approved operation without its decision".into())
-        }),
+        Check::Granted(by) => Ok(by),
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
         Check::Pending {

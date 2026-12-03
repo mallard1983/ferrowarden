@@ -20,6 +20,7 @@
  * the client id (a user UUID), never the secret.
  */
 
+const crypto = require('crypto');
 const fs   = require('fs');
 const path = require('path');
 const lib  = require('./bw-lib.js');
@@ -62,8 +63,24 @@ async function main() {
   fs.mkdirSync(secretsDir, { recursive: true });
   // Default file mode (umask): scripts/dev-setup.* make the files readable to
   // the other test containers (ferrowarden), which run as other UIDs.
-  fs.writeFileSync(path.join(secretsDir, 'bw_client_id'), clientId);
-  fs.writeFileSync(path.join(secretsDir, 'bw_client_secret'), clientSecret);
+  // Write a new file and rename it over the old one: a file left by an earlier
+  // setup can belong to another UID (Docker Desktop keeps the owner a
+  // bind-mounted file was given), and replacing it needs only write access to
+  // the directory, not to the file.
+  for (const [name, value] of [['bw_client_id', clientId], ['bw_client_secret', clientSecret]]) {
+    const file = path.join(secretsDir, name);
+    // A random name, created new: two setups at once never share a staging
+    // file, and one left by a failed run cannot block a later one. It is
+    // removed again if anything fails before the rename.
+    const tmp = `${file}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmp, value, { flag: 'wx' });
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      fs.rmSync(tmp, { force: true });
+      throw e;
+    }
+  }
   console.log('[apikey] API key created');
   console.log('[apikey] Wrote bw_client_id and bw_client_secret to the secrets directory');
   return 0;

@@ -432,6 +432,29 @@ fn a_redacted_card_number_key_never_overwrites_another_member() {
 }
 
 #[test]
+fn every_renamed_card_number_key_keeps_its_member_and_has_its_value_scrubbed() {
+    let (one, two, inside) = (
+        random_card_number(),
+        random_card_number(),
+        random_card_number(),
+    );
+    let out = scrub_json(json!({
+        one.clone(): format!("paid with {inside}"),
+        two.clone(): {"cvv": random_digits(3)},
+        "[REDACTED]": "kept",
+    }));
+    let map = out.as_object().unwrap();
+    assert_eq!(map.len(), 3, "a member was lost or overwritten");
+    assert_eq!(map["[REDACTED]"], "kept");
+    let text = out.to_string();
+    for pan in [&one, &two, &inside] {
+        assert!(!text.contains(pan.as_str()), "a card number was left");
+    }
+    assert!(text.contains("paid with [REDACTED]"));
+    assert!(text.contains(r#"{"cvv":"[REDACTED]"}"#));
+}
+
+#[test]
 fn expiry_members_are_removed_from_a_card_response() {
     let body =
         r#"{"card": {"exp_month": "11", "expYear": 2031, "Expiry": "11/31"}, "month": "11"}"#;
@@ -441,4 +464,34 @@ fn expiry_members_are_removed_from_a_card_response() {
     }
     // An unrelated member is left alone.
     assert_eq!(v["month"], "11");
+}
+
+#[test]
+fn a_chain_of_groups_is_followed_no_further_than_a_card_number_can_be_long() {
+    // Single digits, one space apart: far more groups than any card number.
+    let text = "7 ".repeat(40);
+    let groups = chain(text.as_bytes(), 0);
+    assert_eq!(groups.len(), MAX_GROUPS);
+    // Such a run is not a card number written in groups, whatever its length.
+    assert!(redact_pans(text.as_bytes()).is_none());
+}
+
+#[test]
+fn a_number_member_that_is_not_text_or_a_number_does_not_make_a_card() {
+    // `number` counts only when its value has the digits of a card number.
+    for value in [json!(null), json!(true), json!([1, 2]), json!({"a": 1})] {
+        let body = json!({ "number": value, "code": "4321" });
+        let text = body.to_string();
+        assert_eq!(scrub_body(&text), text, "unchanged: {text}");
+    }
+}
+
+#[test]
+fn a_code_that_is_already_redacted_is_left_as_it_is() {
+    // The exact-value scrub runs first and may have replaced the code.
+    let pan = random_card_number();
+    let out = scrub_json(json!({ "card_number": pan, "code": REDACTED, "cvv": REDACTED }));
+    assert_eq!(out["code"], REDACTED);
+    assert_eq!(out["cvv"], REDACTED);
+    assert_eq!(out["card_number"], REDACTED);
 }

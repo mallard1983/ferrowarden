@@ -1001,3 +1001,102 @@ fn an_approver_that_does_not_exist_leaves_no_trace() {
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }
+
+// ── Failures the store reports rather than hides ─────────────────────────────
+
+/// A writer that refuses everything, like a closed pipe.
+struct Refusing;
+
+impl io::Write for Refusing {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("closed"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::other("closed"))
+    }
+}
+
+#[test]
+fn every_enrolment_refusal_has_its_own_message() {
+    let all = [
+        EnrolError::InvalidName,
+        EnrolError::Exists,
+        EnrolError::Full,
+        EnrolError::Unavailable,
+    ];
+    let messages: std::collections::BTreeSet<_> = all.iter().map(EnrolError::message).collect();
+    assert_eq!(messages.len(), all.len());
+    assert!(EnrolError::Full.message().contains("as many approvers"));
+    assert!(EnrolError::Unavailable.message().contains("approvers_file"));
+}
+
+#[test]
+fn a_code_is_never_matched_against_a_secret_that_makes_no_codes() {
+    // A stored secret is checked when the store is read, so this cannot be
+    // reached through the store; the check must still refuse, not accept.
+    assert_eq!(
+        matching_step("not base32 !!", "123456", 1_700_000_000),
+        None
+    );
+}
+
+#[test]
+fn a_store_path_that_names_no_file_is_refused() {
+    let store = ApproverStore::new(Some(PathBuf::from("..")));
+    let e = store.list().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn a_store_that_is_not_a_readable_file_is_an_error_naming_it_and_never_empty() {
+    // A directory where the file should be: opening or reading it fails, and
+    // the failure is not taken for "no approvers".
+    let dir = tempfile::tempdir().unwrap();
+    let e = read_private(dir.path(), "approver file").unwrap_err();
+    assert_ne!(e.kind(), io::ErrorKind::NotFound);
+    // On Unix the mode check of the directory refuses it first; elsewhere
+    // reading it fails. Either way the error names the file.
+    let path = dir.path().display().to_string();
+    assert!(
+        e.to_string()
+            .starts_with(&format!("approver file {path}: ")),
+        "{e}"
+    );
+    let store = ApproverStore::new(Some(dir.path().join("sub")));
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    assert!(store.list().is_err());
+    assert!(store.enrol("alice", Utc::now()).is_err());
+}
+
+#[test]
+fn the_cli_says_so_when_the_link_cannot_be_written_and_when_the_store_cannot_be_updated() {
+    let (store, dir, path) = file_store();
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    // The link goes nowhere: the approver exists, and the operator is told how to start again.
+    let mut err = Vec::new();
+    let code = run_cli_at(
+        &args(&["add", "alice"]),
+        Some(path.clone()),
+        &mut Refusing,
+        &mut err,
+    );
+    assert_eq!(code, 1);
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        err.contains("was enrolled but its link could not be written"),
+        "{err}"
+    );
+    assert!(!err.contains("secret="), "{err}");
+    assert_eq!(store.count().unwrap(), 1);
+
+    // A store that cannot be read: remove and unlock say so and change nothing.
+    let broken = dir.path().join("broken.json");
+    std::fs::create_dir(&broken).unwrap();
+    for verb in ["remove", "unlock"] {
+        let (code, out, err) = cli(&[verb, "alice"], Some(broken.clone()));
+        assert_eq!(code, 1, "{verb}");
+        assert!(out.is_empty());
+        assert!(err.contains("cannot update the store"), "{verb}: {err}");
+    }
+}

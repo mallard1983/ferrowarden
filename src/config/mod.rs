@@ -31,6 +31,9 @@ impl std::ops::Deref for RedactedSecret {
     }
 }
 
+// Tests build secrets from plain strings; the service builds them from
+// `Zeroizing<String>` only, so a value is never held unzeroized.
+#[cfg(test)]
 impl From<String> for RedactedSecret {
     fn from(value: String) -> Self {
         Self(Zeroizing::new(value))
@@ -887,7 +890,7 @@ pub enum VaultBackend {
 
 /// Startup error for `vault.backend = "bw-serve"` (deprecated in 0.2.0,
 /// removed in 0.3.0).
-pub const BW_SERVE_REMOVED: &str = "vault.backend = \"bw-serve\" was removed in 0.3.0: the native backend is the only one. See docs/native-vault.md#upgrading-from-bw-serve";
+pub const BW_SERVE_REMOVED: &str = "vault.backend = \"bw-serve\" was removed in 0.3.0: use \"native\" (Vaultwarden) or \"kv\" (OpenBao or HashiCorp Vault). See docs/native-vault.md#upgrading-from-bw-serve";
 
 impl<'de> Deserialize<'de> for VaultBackend {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -1070,7 +1073,9 @@ fn validate_vaultwarden_url(name: &str, value: &str) -> FerroResult<()> {
             )))
         }
     }
-    if url.host_str().is_none() || url.query().is_some() || url.fragment().is_some() {
+    // An http(s) URL always has a host once it parses (WHATWG URL rules,
+    // pinned by `http_urls_always_have_a_host` in the tests).
+    if url.query().is_some() || url.fragment().is_some() {
         return Err(FerroError::Config(format!(
             "{name} must be a plain base URL (no query or fragment)"
         )));
@@ -1164,7 +1169,7 @@ impl VaultConfig {
                 if self.credentials.client_id.is_none() || self.credentials.client_secret.is_none()
                 {
                     return Err(FerroError::Config(format!(
-                        "the native vault backend requires the Vaultwarden API key: set                          {ENV_VAULT_CLIENT_ID} (or {ENV_VAULT_CLIENT_ID}_FILE) and                          {ENV_VAULT_CLIENT_SECRET} (or {ENV_VAULT_CLIENT_SECRET}_FILE), and                          vault.url (FERROWARDEN_VAULT__URL) if Vaultwarden is not at                          {DEFAULT_VAULT_URL}. See docs/native-vault.md"
+                        "the native vault backend requires the Vaultwarden API key: set {ENV_VAULT_CLIENT_ID} (or {ENV_VAULT_CLIENT_ID}_FILE) and {ENV_VAULT_CLIENT_SECRET} (or {ENV_VAULT_CLIENT_SECRET}_FILE), and vault.url (FERROWARDEN_VAULT__URL) if Vaultwarden is not at {DEFAULT_VAULT_URL}. See docs/native-vault.md"
                     )));
                 }
             }
@@ -1176,26 +1181,26 @@ impl VaultConfig {
                 // who moved from Vaultwarden would believe cards work.
                 if self.allow_cards {
                     return Err(FerroError::Config(
-                        "vault.allow_cards cannot be used with vault.backend = \"kv\": KV has no                          card items. Remove the setting (FERROWARDEN_VAULT__ALLOW_CARDS)"
+                        "vault.allow_cards cannot be used with vault.backend = \"kv\": KV has no card items. Remove the setting (FERROWARDEN_VAULT__ALLOW_CARDS)"
                             .to_string(),
                     ));
                 }
                 if self.allow_hidden_passwords {
                     return Err(FerroError::Config(
-                        "vault.allow_hidden_passwords cannot be used with vault.backend = \"kv\": it                          belongs to Vaultwarden collections. Remove the setting                          (FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS)"
+                        "vault.allow_hidden_passwords cannot be used with vault.backend = \"kv\": it belongs to Vaultwarden collections. Remove the setting (FERROWARDEN_VAULT__ALLOW_HIDDEN_PASSWORDS)"
                             .to_string(),
                     ));
                 }
                 warnings.extend(self.kv.validate()?);
                 if self.managed.setting().is_some() {
                     warnings.push(
-                        "vault.managed.collection is ignored with vault.backend = \"kv\" (it names                          a Vaultwarden collection)"
+                        "vault.managed.collection is ignored with vault.backend = \"kv\" (it names a Vaultwarden collection)"
                             .to_string(),
                     );
                 }
                 if self.url != DEFAULT_VAULT_URL || !self.ca_file.is_empty() {
                     warnings.push(
-                        "vault.url and vault.ca_file are ignored with vault.backend = \"kv\"                          (use vault.kv.address and vault.kv.ca_file)"
+                        "vault.url and vault.ca_file are ignored with vault.backend = \"kv\" (use vault.kv.address and vault.kv.ca_file)"
                             .to_string(),
                     );
                 }
@@ -1203,7 +1208,7 @@ impl VaultConfig {
         }
         if bw_serve_url_set {
             warnings.push(
-                "bw_serve_url (FERROWARDEN_BW_SERVE_URL) is ignored: the bw-serve backend was                  removed in 0.3.0; delete the setting"
+                "bw_serve_url (FERROWARDEN_BW_SERVE_URL) is ignored: the bw-serve backend was removed in 0.3.0; delete the setting"
                     .to_string(),
             );
         }
@@ -1559,6 +1564,13 @@ pub fn split_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// A store of secrets that a command writes: see [`Config::check_store_paths`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    Approvers,
+    LocalAccounts,
+}
+
 impl Config {
     /// The settings from `ferrowarden.toml` and `FERROWARDEN_*` variables,
     /// without secrets and without validation.
@@ -1720,28 +1732,16 @@ impl Config {
         out
     }
 
-    fn validate(&self) -> FerroResult<()> {
-        if self.vault.backend == VaultBackend::Kv {
-            if self.unlock_mode == UnlockMode::Manual {
-                return Err(FerroError::Config(
-                    "unlock_mode = manual cannot be used with vault.backend = \"kv\": there is no                      master password to POST. Ferrowarden signs in with the AppRole or token files                      of vault.kv. Remove unlock_mode, or set it to file"
-                        .to_string(),
-                ));
-            }
-            if self.unlock_file.is_some() {
-                tracing::warn!(
-                    "unlock_file is ignored with vault.backend = \"kv\": there is no master password"
-                );
-            }
-        } else if self.unlock_mode == UnlockMode::File && self.unlock_file.is_none() {
-            return Err(FerroError::Config(
-                "unlock_mode = file requires unlock_file to be set".to_string(),
-            ));
-        }
-
+    /// The key store, the approver store and the local accounts are three
+    /// different files. Startup checks every pair (`None`); the `approver`
+    /// and `ui-account` commands check the pairs that hold the store they
+    /// write, so a mistake in two other paths does not stop them.
+    pub fn check_store_paths(&self, only: Option<Store>) -> FerroResult<()> {
+        let checks = |store: Store| only.is_none_or(|o| o == store);
         // The approver store holds TOTP secrets and the key store holds token
         // hashes: one file must never be both.
-        if let (Some(keys), Some(approvers)) = (
+        if let (true, Some(keys), Some(approvers)) = (
+            checks(Store::Approvers),
             self.keys_file.as_deref(),
             crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref()),
         ) {
@@ -1764,10 +1764,11 @@ impl Config {
                 self.approvers_file.as_deref(),
                 self.keys_file.as_deref(),
             );
-            if self
-                .keys_file
-                .as_deref()
-                .is_some_and(|keys| crate::approvers::same_file(keys, &accounts))
+            if checks(Store::LocalAccounts)
+                && self
+                    .keys_file
+                    .as_deref()
+                    .is_some_and(|keys| crate::approvers::same_file(keys, &accounts))
             {
                 return Err(FerroError::Config(
                     "ui.local_accounts_file resolves to the same file as keys_file: set ui.local_accounts_file to a different path"
@@ -1784,6 +1785,29 @@ impl Config {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> FerroResult<()> {
+        if self.vault.backend == VaultBackend::Kv {
+            if self.unlock_mode == UnlockMode::Manual {
+                return Err(FerroError::Config(
+                    "unlock_mode = manual cannot be used with vault.backend = \"kv\": there is no master password to POST. Ferrowarden signs in with the AppRole or token files of vault.kv. Remove unlock_mode, or set it to file"
+                        .to_string(),
+                ));
+            }
+            if self.unlock_file.is_some() {
+                tracing::warn!(
+                    "unlock_file is ignored with vault.backend = \"kv\": there is no master password"
+                );
+            }
+        } else if self.unlock_mode == UnlockMode::File && self.unlock_file.is_none() {
+            return Err(FerroError::Config(
+                "unlock_mode = file requires unlock_file to be set".to_string(),
+            ));
+        }
+
+        self.check_store_paths(None)?;
 
         if self.admin_key.len() < 32 {
             return Err(FerroError::Config(
