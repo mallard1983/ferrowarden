@@ -93,26 +93,15 @@ The agent sends argv. Ferrowarden finds the first rule that matches and runs it 
 
    The test: a permitted recursive search over a directory that holds a protected file returns no part of that file, and the run is refused once the file is made readable.
 
-**A `sudo` rule can't read what the run user can't.** A command under `sudo` runs as root, so the file-system layer doesn't protect it. A rule whose argv starts with `sudo` is therefore held to these limits, in code:
+**`sudo` rules run only where there is nothing protected to read.** A command under `sudo` runs as root, so the file-system layer doesn't protect it. A root program can also learn a path in ways no check on argv sees: from stdin, a list file, its own configuration or a hook (`tar -cf - -T -`). So for v0.4.0 a rule whose argv starts with `sudo` is refused on a target whose host runs Ferrowarden or the vault, or holds a protected path. Ferrowarden checks this when the rule is saved and before every run, from its record of protected paths, and `ferrowarden-exec` checks it again on the host before every run. The only `sudo` entry allowed on such a host is `ferrowarden-compose` (below). Making specialized `sudo` rules safe on those hosts is later work, in #106.
+
+Elsewhere, a `sudo` rule is held to these limits, in code, so the run user can't turn it into root for anything else:
 - its arguments are literals, or typed placeholders that can't hold a `/`: `{id}` (digits), `{name}` (`[A-Za-z0-9_][A-Za-z0-9_.-]*`, so it never starts with `-` and can't be read as an option). `*` and `**` are refused in a `sudo` rule;
-- no path in it may be a protected path or a directory that contains one. Literal paths are checked when the rule is saved and again before every run. A placeholder's value is checked at run time as a path too, joined to the rule's `cwd`, because `{name}` can hold no `/` but can still name a directory there. Relative literals are joined to the `cwd` the same way. So with `cwd = "/srv"`, `sudo tar -cf - {name}` refuses `app` when `/srv/app` holds a protected file. The one exception is the project of `ferrowarden-compose` (below), which is a registered name the helper looks up, never a path;
-- the program the rule runs is named by absolute path, and it and every directory above it must be impossible for any user but root to change, checked as for `reads`, so the run user can't edit what root runs;
-- a directory the rule names, by literal or placeholder, must be impossible for any user but root to change, checked as for a read rule's `reads`, and no symlink under it may resolve to a protected path or a directory that holds one. A command such as `tar -h` follows links, so a link already there is caught before the run. The run user's own runs are serialized, but a write target's run is not, so the directory is held to root alone: no run of any user can swap a link between the check and the command;
-- a bind-mount source in a runtime command (`-v SRC:…`, `--mount source=SRC`) is a path like any other, and is refused on the same terms;
+- the program it runs is named by absolute path, and it and every directory above it must be impossible for any user but root to change, checked as for `reads`, so the run user can't edit what root runs;
+- its `cwd`, and root's home, which sudo sets as `HOME`, must be impossible for any user but root to change, checked the same way, and sudo resets the rest of the environment. A program such as `git` that reads hooks or settings from its working directory or home then finds only files root controls;
 - the run user's `sudo -n -l` must allow nothing beyond the commands its `sudo` rules name. If it allows more, every run is refused.
 
-So `sudo qm config {id}` is allowed. `sudo grep -r . /srv/app` is refused when `/srv/app` holds a protected file, and `sudo cat *` is never allowed.
-
-**A `sudo` rule runs where protected files aren't there to read.** A check on argv can't see a path a root program reads from stdin, from a list file or from its own configuration (`tar -cf - -T -`). So the argv checks above are an early refusal, not the boundary. The boundary is **`ferrowarden-sudo`**, a root-owned launcher installed with `ferrowarden-exec`. Every `sudo` rule's sudoers entry runs the launcher with that rule's fixed argv, never the program directly. The one exception is `ferrowarden-compose` (below), which has its own entry because it reads its ticket on stdin and does its own checks. The launcher:
-- starts a new mount namespace and mounts an empty, root-only file or directory over every protected path, and over every other place its mount table shows that file, such as a bind mount of its directory elsewhere (found by device and inode, not by name), and over the Unix socket of every container runtime and build daemon on the host (Docker, containerd, Podman, CRI-O, BuildKit), so a root `curl` can't ask a daemon to mount the file outside the namespace. It then runs the runtime-access check above from inside its own view and refuses the run if any runtime is still reachable;
-- starts a new PID namespace with its own `/proc`, so no other process's environment or memory is visible;
-- replaces `/dev` with a minimal one with no block devices, so the disk can't be read raw;
-- drops `CAP_SYS_ADMIN`, `CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`, `CAP_SYS_RAWIO` and `CAP_SYS_MODULE` from its bounding set and sets `no_new_privs`, so the program can't undo the mounts or reach a file by handle;
-- gives the program an empty stdin, then runs it.
-
-However the program learns a protected file's name, the file isn't there for it. A hard link would give the same file a second name that no mount covers, so before every run the launcher also checks that each protected file has a link count of 1 and that `fs.protected_hardlinks` is on, which stops any user but the file's owner, who is no target's run user, from linking it later. If either check fails, or an alias can't be masked, the run is refused.
-
-The launcher also keeps the program from loading code or configuration the run user wrote. The rule's `cwd`, and every directory above it, must be impossible for any user but root to change, like a directory the rule names. `HOME` is root's own home, which is checked the same way, and the rest of the environment is reset by sudo. A program such as `git` that reads hooks or settings from its working directory or home then finds only files root controls. The test: `sudo tar -cf - -T -` with a protected path on stdin, and `sudo tar -cf - /srv` over a directory that holds one, return none of it. The runtime-access check above treats a `ferrowarden-sudo` entry like the program it runs.
+So `sudo qm config {id}` is allowed on a Proxmox node that holds no protected path, and `sudo cat *` is never allowed.
 
 **Interpreters and wrappers can't be allowed with code in their arguments.** A rule may not allow any of the following, and this is hard-coded:
 - a shell with `-c`;
@@ -291,6 +280,7 @@ It never holds stdin, environment values or output. `ssh_write_file` records the
 - Windows targets;
 - output streamed while a run is in progress;
 - Ferrowarden running an approved job later by itself (a scheduler). With "not before", the agent retries after the time instead.
+- **`sudo` rules on a host that runs Ferrowarden or the vault or holds a protected path,** other than `ferrowarden-compose`: #106.
 - **Secrets that live on the host,** such as Plex's `Preferences.xml` or `acme.json`. A later design could have `ferrowarden-exec` read a host file into the environment and scrub it from the output before the output leaves the host. For v0.4.0 such a file is a protected path.
 
 ## Decisions (agreed 2026-12-02)
@@ -310,7 +300,7 @@ It never holds stdin, environment values or output. `ssh_write_file` records the
 | #17, updated | `POST /v1/ssh/exec`: targets, host key pinning, SSH key items from both backends, argv quoting, stdin placeholders, output cap, scrubbing |
 | #19, updated | Rules, profiles, protected paths, approval from credentials, `redact` |
 | #97 | The hard gate on protected containers: the argv check in Ferrowarden, the check on the host in `ferrowarden-exec`, the `ferrowarden.protected` label in the shipped compose files, and tests that pin both lists |
-| #98 | `ferrowarden-exec`: the framed protocol, the forced command, environment from a profile, `pin_env`, the `bind_file` check, `ferrowarden-compose`, `ferrowarden-sudo`, and their release builds and attestations |
+| #98 | `ferrowarden-exec`: the framed protocol, the forced command, environment from a profile, `pin_env`, the `bind_file` check, `ferrowarden-compose`, and their release builds and attestations |
 | #18, updated | `POST /v1/ssh/write-file`, with the paths it put secrets in recorded |
 | #99 | Plan approval (`bind_file`), and the plan output in the prompt |
 | #100 | Time conditions on approvals: "not before" and windows, for forwards too |
