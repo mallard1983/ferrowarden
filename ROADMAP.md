@@ -53,7 +53,7 @@ Run commands and deploy files on hosts without the agent holding SSH keys or see
 | [#102](https://github.com/mallard1983/ferrowarden/issues/102) | **First: a full code audit** for dead and unreachable code, before the SSH work starts |
 | [#20](https://github.com/mallard1983/ferrowarden/issues/20) | **Design and tracking** — the agreed design, the threat model and the work items |
 | [#17](https://github.com/mallard1983/ferrowarden/issues/17) | **`POST /v1/ssh/exec`** — operator-defined targets, pinned host keys, keys stay inside Ferrowarden |
-| [#18](https://github.com/mallard1983/ferrowarden/issues/18) | **`POST /v1/ssh/write-file`** — write `.env`/config files with substituted secrets over SFTP |
+| [#18](https://github.com/mallard1983/ferrowarden/issues/18) | **`POST /v1/ssh/write-file`** — write `.env`/config files with substituted secrets through `ferrowarden-exec`, owned by a user no run user is |
 | [#19](https://github.com/mallard1983/ferrowarden/issues/19) | **Rules and profiles** — Claude Code-style allow rules, the environment from the vault, approval from credentials, protected paths |
 | [#97](https://github.com/mallard1983/ferrowarden/issues/97) | **Hard gate** — no command gets inside Ferrowarden or the vault; hard-coded, not configurable |
 | [#98](https://github.com/mallard1983/ferrowarden/issues/98) | **`ferrowarden-exec`** — the forced-command wrapper on the target: secrets by stdin, no shell, checks on the host |
@@ -68,7 +68,7 @@ A typical "deploy a new service" task, once the roadmap lands, is intended to av
 
 1. **Generate** the service's admin password in the vault (#16), bound to the service's URL and SSH target.
 2. **Write** the compose `.env` on the Docker host with the password substituted (#18); the command policy protects that file from being read back (#19).
-3. **Start** the stack with an allowed `docker compose up -d` (#17).
+3. **Start** the stack with an allowed `sudo ferrowarden-compose app up` (#17); on a host that holds a secret file, the run user has no direct Docker access, because that would let it read the file through a container.
 4. **Configure** the service through its API with the password and, after login, a captured session token (#15).
 5. **Ask a human** first if the target is sensitive (#14, in the web UI #24), and **alert** on anything blocked along the way (#12).
 6. **Record** every step as a security event your SIEM can alert on (#22).
