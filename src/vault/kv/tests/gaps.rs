@@ -14,7 +14,7 @@ fn answer(prefix: &str, status: u16, body: &str) -> Override {
     }
 }
 
-async fn rig_with_secrets(names: &[&str]) -> Rig {
+async fn rig_holding_items(names: &[&str]) -> Rig {
     let r = rig().await;
     for n in names {
         r.mock.put(
@@ -28,7 +28,7 @@ async fn rig_with_secrets(names: &[&str]) -> Rig {
 
 #[tokio::test]
 async fn a_data_answer_that_is_empty_garbled_or_missing_is_left_out_of_the_sync_with_its_reason() {
-    let r = rig_with_secrets(&["gone", "garbled", "empty", "good"]).await;
+    let r = rig_holding_items(&["gone", "garbled", "empty", "good"]).await;
     r.mock.with(|s| {
         s.overrides
             .push(answer("secret/data/agents/gone", 404, r#"{"errors":[]}"#));
@@ -50,7 +50,7 @@ async fn a_data_answer_that_is_empty_garbled_or_missing_is_left_out_of_the_sync_
 
 #[tokio::test]
 async fn a_metadata_answer_that_is_garbled_is_left_out_and_one_that_fails_stops_the_sync() {
-    let r = rig_with_secrets(&["garbled", "good"]).await;
+    let r = rig_holding_items(&["garbled", "good"]).await;
     r.mock.with(|s| {
         s.overrides
             .push(answer("secret/metadata/agents/garbled", 200, "not json"));
@@ -91,7 +91,7 @@ async fn a_metadata_answer_that_is_garbled_is_left_out_and_one_that_fails_stops_
 
 #[tokio::test]
 async fn a_value_read_that_gets_nothing_usable_is_refused_without_a_value() {
-    let r = rig_with_secrets(&["a"]).await;
+    let r = rig_holding_items(&["a"]).await;
     let r = r.synced().await;
     // `data: null`: nothing there.
     r.mock.with(|s| {
@@ -120,7 +120,7 @@ async fn a_value_read_that_gets_nothing_usable_is_refused_without_a_value() {
 
 #[tokio::test]
 async fn when_the_data_answer_has_no_metadata_the_metadata_decides_each_failure() {
-    let r = rig_with_secrets(&["a"]).await;
+    let r = rig_holding_items(&["a"]).await;
     let r = r.synced().await;
     r.mock.with(|s| s.omit_data_metadata = true);
     // Gone since the data was read.
@@ -361,7 +361,7 @@ async fn a_token_that_may_do_more_is_allowed_and_said_once_when_the_setting_says
 
 #[tokio::test]
 async fn a_name_made_of_good_parts_that_is_too_long_as_a_whole_is_left_out() {
-    let r = rig_with_secrets(&["good"]).await;
+    let r = rig_holding_items(&["good"]).await;
     let part = "a".repeat(250);
     r.mock.put(
         &format!("agents/{part}/{part}/{part}/{part}/{part}"),
@@ -377,7 +377,7 @@ async fn a_name_made_of_good_parts_that_is_too_long_as_a_whole_is_left_out() {
 
 #[tokio::test]
 async fn a_look_up_that_fails_after_a_refusal_is_a_server_problem_not_a_lock() {
-    let r = rig_with_secrets(&["a"]).await.synced().await;
+    let r = rig_holding_items(&["a"]).await.synced().await;
     r.mock.with(|s| {
         s.secrets.get_mut("agents/a").unwrap().deny_data = true;
         s.overrides.push(answer("auth/token/lookup-self", 500, ""));
