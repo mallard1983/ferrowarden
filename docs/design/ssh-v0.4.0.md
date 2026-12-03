@@ -103,14 +103,14 @@ The agent sends argv. Ferrowarden finds the first rule that matches and runs it 
 
 So `sudo qm config {id}` is allowed. `sudo grep -r . /srv/app` is refused when `/srv/app` holds a protected file, and `sudo cat *` is never allowed.
 
-**A `sudo` rule runs where protected files aren't there to read.** A check on argv can't see a path a root program reads from stdin, from a list file or from its own configuration (`tar -cf - -T -`). So the argv checks above are an early refusal, not the boundary. The boundary is **`ferrowarden-sudo`**, a root-owned launcher installed with `ferrowarden-exec`. Every `sudo` rule's sudoers entry runs the launcher with that rule's fixed argv, never the program directly. The launcher:
-- starts a new mount namespace and mounts an empty, root-only file or directory over every protected path;
+**A `sudo` rule runs where protected files aren't there to read.** A check on argv can't see a path a root program reads from stdin, from a list file or from its own configuration (`tar -cf - -T -`). So the argv checks above are an early refusal, not the boundary. The boundary is **`ferrowarden-sudo`**, a root-owned launcher installed with `ferrowarden-exec`. Every `sudo` rule's sudoers entry runs the launcher with that rule's fixed argv, never the program directly. The one exception is `ferrowarden-compose` (below), which has its own entry because it reads its ticket on stdin and does its own checks. The launcher:
+- starts a new mount namespace and mounts an empty, root-only file or directory over every protected path, and over the Unix socket of every container runtime and build daemon on the host (Docker, containerd, Podman, CRI-O, BuildKit), so a root `curl` can't ask a daemon to mount the file outside the namespace. It then runs the runtime-access check above from inside its own view and refuses the run if any runtime is still reachable;
 - starts a new PID namespace with its own `/proc`, so no other process's environment or memory is visible;
 - replaces `/dev` with a minimal one with no block devices, so the disk can't be read raw;
 - drops `CAP_SYS_ADMIN`, `CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`, `CAP_SYS_RAWIO` and `CAP_SYS_MODULE` from its bounding set and sets `no_new_privs`, so the program can't undo the mounts or reach a file by handle;
 - gives the program an empty stdin, then runs it.
 
-However the program learns a protected file's name, the file isn't there for it. The test: `sudo tar -cf - -T -` with a protected path on stdin, and `sudo tar -cf - /srv` over a directory that holds one, return none of it. The runtime-access check above treats a `ferrowarden-sudo` entry like the program it runs.
+However the program learns a protected file's name, the file isn't there for it. A hard link would give the same file a second name that no mount covers, so before every run the launcher also checks that each protected file has a link count of 1 and that `fs.protected_hardlinks` is on, which stops any user but the file's owner, who is no target's run user, from linking it later. If either check fails, the run is refused. The test: `sudo tar -cf - -T -` with a protected path on stdin, and `sudo tar -cf - /srv` over a directory that holds one, return none of it. The runtime-access check above treats a `ferrowarden-sudo` entry like the program it runs.
 
 **Interpreters and wrappers can't be allowed with code in their arguments.** A rule may not allow any of the following, and this is hard-coded:
 - a shell with `-c`;
