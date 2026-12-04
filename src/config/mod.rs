@@ -91,7 +91,10 @@ pub struct Config {
 
     /// Path to the agent key store file.
     /// When set, agent keys survive container restarts. The file stores only
-    /// SHA-256 hashes — plaintext tokens are never written to disk.
+    /// hashes of the tokens, tagged with their algorithm: `sha384:` for keys
+    /// made by 0.4.0 or later, `sha256:` for keys made before (a bare hex
+    /// hash in a 0.3.x file). Plaintext tokens are never written to disk.
+    /// The server locks `<keys_file>.lock` while it runs.
     /// Omit to use in-memory-only storage (keys lost on restart).
     pub keys_file: Option<PathBuf>,
 
@@ -833,6 +836,22 @@ impl MetricsConfig {
             )),
             _ => Ok(()),
         }
+    }
+}
+
+/// The device and inode of an existing file, so two names of one file (a
+/// hard link) are seen as one. `None` where it does not exist, and on
+/// systems without inodes, where the resolved path is the only comparison.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -1844,7 +1863,9 @@ impl Config {
         }
         if !self.events.file.is_empty() {
             let file = PathBuf::from(&self.events.file);
-            for n in 1..=self.events.file_keep {
+            // A file_keep above the limit stops the server at startup, so no
+            // running server writes a copy past it.
+            for n in 1..=self.events.file_keep.min(MAX_FILE_KEEP) {
                 let mut rotated = file.clone().into_os_string();
                 rotated.push(format!(".{n}"));
                 files.push((None, format!("events.file's copy .{n}"), rotated.into()));
@@ -1862,8 +1883,12 @@ impl Config {
     /// `ui-account` and `keys` commands check the pairs that hold the store
     /// they write, so a mistake in two other paths does not stop them.
     pub fn check_store_paths(&self, only: Option<Store>) -> FerroResult<()> {
-        // Bounds the list of written files below.
-        self.events.check_file_keep()?;
+        // A server cannot start with more copies; a store command, which
+        // does not rotate the event file, still runs (the list below stops at
+        // the limit either way).
+        if only.is_none() {
+            self.events.check_file_keep()?;
+        }
         let checks = |store: Store| only.is_none_or(|o| o == store);
         // The approver store holds TOTP secrets and the key store holds token
         // hashes: one file must never be both.
@@ -1920,25 +1945,52 @@ impl Config {
         // file (which rotation renames), at another's lock would replace the
         // file that lock is held on, and two processes could then hold "the"
         // lock at once.
-        // Each path is resolved once and the duplicates found by a map, so
-        // the cost grows with the number of files (events.file_keep can be
-        // large), not with the number of pairs.
+        // Two files collide when they resolve to the same path, are the same
+        // file under two names (a hard link: same device and inode), or one
+        // would be inside the other (`a.lock/x.json` needs `a.lock` to be a
+        // directory). Each path is resolved once and the collisions found by
+        // maps, so the cost grows with the number of files, not of pairs.
         let files = self.written_files();
-        let mut seen: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        let mut by_identity: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+        let mut below: HashMap<PathBuf, Vec<usize>> = HashMap::new();
         for (i, (store_b, name_b, b)) in files.iter().enumerate() {
             let key = crate::approvers::resolved(b).unwrap_or_else(|| b.clone());
-            let earlier = seen.entry(key).or_default();
-            for &j in earlier.iter() {
+            let identity = file_identity(b);
+            let same = by_path
+                .get(&key)
+                .into_iter()
+                .chain(identity.and_then(|id| by_identity.get(&id)))
+                .flatten()
+                .map(|&j| (j, "is the same file as"));
+            let outer = key
+                .ancestors()
+                .skip(1)
+                .filter_map(|dir| by_path.get(dir))
+                .flatten()
+                .map(|&j| (j, "would be a directory holding"));
+            let inner = below
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(|&j| (j, "would be inside"));
+            for (j, relation) in same.chain(outer).chain(inner) {
                 let (store_a, name_a, a) = &files[j];
                 if only.is_none() || store_a.is_some_and(&checks) || store_b.is_some_and(&checks) {
                     return Err(FerroError::Config(format!(
-                        "{name_a} ({}) and {name_b} ({}) resolve to the same file: give each its own path",
+                        "{name_a} ({}) {relation} {name_b} ({}): give each file its own path",
                         a.display(),
                         b.display()
                     )));
                 }
             }
-            earlier.push(i);
+            by_path.entry(key.clone()).or_default().push(i);
+            if let Some(id) = identity {
+                by_identity.entry(id).or_default().push(i);
+            }
+            for dir in key.ancestors().skip(1) {
+                below.entry(dir.to_path_buf()).or_default().push(i);
+            }
         }
         Ok(())
     }

@@ -19,7 +19,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Changed
 
-- **The server locks its key file while it runs** (`agent_keys.json.lock` beside it, an empty file, as the approver store's lock). A second Ferrowarden started on the same key file stops at start with a message that says so, instead of the two overwriting each other's key changes; `keys untag-sha256` refuses to run while it is held. Startup also refuses a configuration in which two files the server writes are the same file (the three stores, their `.lock` files, the reminder state, the KV id key, `events.file` and its rotated copies), however the paths are spelled: a save or a rotation there would replace the file a lock is held on. **`events.file_keep` is now at most 1000**; a larger value stops Ferrowarden at startup with an error that says so.
+- **The server locks its key file while it runs** (`agent_keys.json.lock` beside it, an empty file, as the approver store's lock). A second Ferrowarden started on the same key file stops at start with a message that says so, instead of the two overwriting each other's key changes; `keys untag-sha256` refuses to run while it is held. Startup also refuses a configuration in which two files the server writes are the same file (the three stores, their `.lock` files, the reminder state, the KV id key, `events.file` and its rotated copies), however the paths are spelled or through a hard link, or in which one would be inside another: a save or a rotation there would replace the file a lock is held on. **`events.file_keep` is now at most 1000**; a larger value stops Ferrowarden at startup with an error that says so (the `keys`, `approver` and `ui-account` commands still run).
 - **Failures that cannot happen now fail closed instead of falling back to an empty value.** If the fingerprint of a create or rotate request could not be computed, it was an empty string, so one approval could have matched another request; it is now an error. A rotation record that could not be written was stored empty; it is now refused. Neither is known to have happened.
 - **The card scrubber removes card data from every JSON member value before it renames a member whose name holds a card number.** Before, each value was scrubbed after a lookup that cannot miss; now none can be skipped.
 - **The `approver` and `ui-account` commands share the startup's check that the key file, the approver store and the local accounts are three different files.** Each command checks the pairs that hold the store it writes, so a mistake in two other paths does not stop it.
@@ -459,6 +459,7 @@ First public release. Ferrowarden is a credential proxy for AI agents: credentia
 - **`/v1/unlock`** now accepts `X-Admin-Key` (as documented) and shares the admin rate limit; `Authorization: Bearer` still works.
 - **Forward responses** include a new `body_encoding` field (`"utf8"` or `"base64"`).
 
-[Unreleased]: https://github.com/mallard1983/ferrowarden/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/mallard1983/ferrowarden/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/mallard1983/ferrowarden/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/mallard1983/ferrowarden/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mallard1983/ferrowarden/releases/tag/v0.1.0

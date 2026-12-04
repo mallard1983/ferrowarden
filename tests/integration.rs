@@ -4718,57 +4718,13 @@ fn metrics_forbidden(env: &TestEnv, m: &MetricsEnv) -> Vec<(String, String)> {
     out
 }
 
-/// Does `text` hold `value`? A value of digits only (a 6-digit TOTP code)
-/// counts only as a number of its own: a scrape is full of numbers (byte
-/// counts, sums, timestamps), and `123456` inside `0.71234567` is chance, not
-/// the code.
-fn contains_value(text: &str, value: &str) -> bool {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return text.contains(value);
-    }
-    let part_of_a_number = |b: u8| b.is_ascii_digit() || b == b'.';
-    let bytes = text.as_bytes();
-    text.match_indices(value).any(|(at, _)| {
-        let end = at + value.len();
-        !(at > 0 && part_of_a_number(bytes[at - 1]))
-            && !(end < bytes.len() && part_of_a_number(bytes[end]))
-    })
-}
-
-#[test]
-fn a_code_is_found_only_as_a_number_of_its_own() {
-    assert!(contains_value("code=\"123456\"", "123456"));
-    assert!(contains_value(
-        "x 123456
-",
-        "123456"
-    ));
-    assert!(!contains_value(
-        "x_sum 0.71234567
-",
-        "123456"
-    ));
-    assert!(!contains_value(
-        "x_bytes 9123456
-",
-        "123456"
-    ));
-    assert!(!contains_value(
-        "x 1234567.5
-",
-        "123456"
-    ));
-    // Anything else is found anywhere.
-    assert!(contains_value("prefix-tokenvalue-suffix", "tokenvalue"));
-}
-
 /// What a scrape must not contain, whatever the traffic was: the values and
 /// tokens above; the hosts the stack forwards to, fetches the vault from and
 /// notifies; and any IP address.
 fn assert_scrape_is_clean(env: &TestEnv, m: &MetricsEnv, scrape: &Scrape) {
     for (what, value) in metrics_forbidden(env, m) {
         assert!(
-            !contains_value(&scrape.text, &value),
+            !scrape.text.contains(&value),
             "a scrape contains {what} ({} chars)",
             value.len()
         );
@@ -13952,9 +13908,10 @@ async fn ui_next_code(name: &str, link: &str, monotonic: bool) -> String {
             &[step, step - 1, step + 1]
         };
         if let Some(s) = ui_claim_step(name, steps, monotonic) {
-            let code = seed_totp_code(link, s * TOTP_STEP).expect("a code for the account");
-            record_secret_for_gate(&code);
-            return code;
+            // Not recorded for the secret gate: a six-digit code matches
+            // ordinary numbers in a log by chance (scripts/check-no-secrets.sh
+            // says why codes are not searched for), and is dead in 90 seconds.
+            return seed_totp_code(link, s * TOTP_STEP).expect("a code for the account");
         }
         let left = (step + 1) * TOTP_STEP - now;
         tokio::time::sleep(std::time::Duration::from_millis(left * 1000 + 500)).await;

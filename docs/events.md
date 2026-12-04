@@ -316,7 +316,7 @@ syslog_ca_file = ""         # extra CA bundle for tls://
 | `syslog_facility` | `FERROWARDEN_EVENTS__SYSLOG_FACILITY` |
 | `syslog_ca_file` | `FERROWARDEN_EVENTS__SYSLOG_CA_FILE` |
 
-Invalid settings (an unknown URL scheme, `file_keep = 0` or above 1000, an unknown facility) stop Ferrowarden at startup with an error. The file settings are checked only when `events.file` is set, and the facility only when `events.syslog` is set: a bad value of a sink that is not in use is not an error.
+Invalid settings (an unknown URL scheme, `file_keep = 0` or above 1000, an unknown facility) stop Ferrowarden at startup with an error; the offline commands (`keys`, `approver`, `ui-account`) do not rotate the file and still run. The file settings are checked only when `events.file` is set, and the facility only when `events.syslog` is set: a bad value of a sink that is not in use is not an error.
 
 ### stdout
 

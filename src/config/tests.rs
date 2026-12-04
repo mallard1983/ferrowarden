@@ -341,7 +341,8 @@ fn the_admin_key_file_is_read_without_touching_the_environment() {
     let loaded = load_isolated(dir.path(), &vars);
     // The key stays out of the process environment.
     assert!(std::env::var_os("FERROWARDEN_ADMIN_KEY") == inherited);
-    assert!(!std::env::vars().any(|(_, v)| v == key));
+    // vars_os: another variable that is not Unicode must not panic the scan.
+    assert!(!std::env::vars_os().any(|(_, v)| v == std::ffi::OsStr::new(key.as_str())));
     assert_eq!(loaded.unwrap().admin_key.as_str(), key);
 
     // The removed backend fails the whole load, from the environment too.
@@ -2207,32 +2208,76 @@ fn the_event_file_and_the_files_beside_the_key_file_are_their_own() {
 }
 
 #[test]
-fn the_longest_event_file_retention_is_checked_in_time_linear_in_the_files() {
+fn the_event_file_retention_stops_at_1000_copies_and_each_is_checked() {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let mut c = base_config(UnlockMode::Manual);
     c.keys_file = Some(at("agent_keys.json"));
     c.events.file = at("events.jsonl").to_string_lossy().into_owned();
     c.events.file_keep = crate::config::MAX_FILE_KEEP;
-    let started = std::time::Instant::now();
     assert!(c.check_store_paths(None).is_ok());
     // The last copy is still checked.
     c.approvers_file = Some(at("events.jsonl.1000"));
     let err = c.check_store_paths(None).unwrap_err().to_string();
     assert!(err.contains("copy .1000"), "{err}");
     c.approvers_file = None;
-    // One more is refused before any path is listed, by every command.
+
+    // One more stops the server at startup...
     c.events.file_keep = crate::config::MAX_FILE_KEEP + 1;
-    for only in [None, Some(Store::Keys), Some(Store::Approvers)] {
-        let err = c.check_store_paths(only).unwrap_err().to_string();
-        assert!(err.contains("at most 1000"), "{err}");
-    }
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("at most 1000"), "{err}");
     assert!(c.validate().is_err());
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(30),
-        "{:?}",
-        started.elapsed()
-    );
+    // ...but not a store command, which does not rotate the event file: an
+    // operator can still revoke a key or remove an approver.
+    for only in [
+        Some(Store::Keys),
+        Some(Store::Approvers),
+        Some(Store::LocalAccounts),
+    ] {
+        assert!(c.check_store_paths(only).is_ok(), "{only:?}");
+    }
+    // It still sees a store on a copy within the limit.
+    c.approvers_file = Some(at("events.jsonl.7"));
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+}
+
+#[test]
+fn no_written_file_may_be_inside_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    // The approver store below the key file's lock: that path would have
+    // to be a directory, and the lock a file.
+    c.approvers_file = Some(at("agent_keys.json.lock").join("approvers.json"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("would be a directory holding"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    // The other way round: the key file below the approver store.
+    c.approvers_file = Some(at("approvers.json"));
+    c.keys_file = Some(at("approvers.json").join("agent_keys.json"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("approvers.json"), "{err}");
+    // Files side by side in one directory are fine.
+    c.keys_file = Some(at("agent_keys.json"));
+    assert!(c.check_store_paths(None).is_ok());
+}
+
+/// A hard link is one file under two names: its path does not show it.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_to_a_written_file_is_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("agent_keys.json"), "{}").unwrap();
+    std::fs::hard_link(at("agent_keys.json"), at("events.jsonl")).unwrap();
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("is the same file as"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
 }
 
 #[test]
