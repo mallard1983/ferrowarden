@@ -4718,13 +4718,57 @@ fn metrics_forbidden(env: &TestEnv, m: &MetricsEnv) -> Vec<(String, String)> {
     out
 }
 
+/// Does `text` hold `value`? A value of digits only (a 6-digit TOTP code)
+/// counts only as a number of its own: a scrape is full of numbers (byte
+/// counts, sums, timestamps), and `123456` inside `0.71234567` is chance, not
+/// the code.
+fn contains_value(text: &str, value: &str) -> bool {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return text.contains(value);
+    }
+    let part_of_a_number = |b: u8| b.is_ascii_digit() || b == b'.';
+    let bytes = text.as_bytes();
+    text.match_indices(value).any(|(at, _)| {
+        let end = at + value.len();
+        !(at > 0 && part_of_a_number(bytes[at - 1]))
+            && !(end < bytes.len() && part_of_a_number(bytes[end]))
+    })
+}
+
+#[test]
+fn a_code_is_found_only_as_a_number_of_its_own() {
+    assert!(contains_value("code=\"123456\"", "123456"));
+    assert!(contains_value(
+        "x 123456
+",
+        "123456"
+    ));
+    assert!(!contains_value(
+        "x_sum 0.71234567
+",
+        "123456"
+    ));
+    assert!(!contains_value(
+        "x_bytes 9123456
+",
+        "123456"
+    ));
+    assert!(!contains_value(
+        "x 1234567.5
+",
+        "123456"
+    ));
+    // Anything else is found anywhere.
+    assert!(contains_value("prefix-tokenvalue-suffix", "tokenvalue"));
+}
+
 /// What a scrape must not contain, whatever the traffic was: the values and
 /// tokens above; the hosts the stack forwards to, fetches the vault from and
 /// notifies; and any IP address.
 fn assert_scrape_is_clean(env: &TestEnv, m: &MetricsEnv, scrape: &Scrape) {
     for (what, value) in metrics_forbidden(env, m) {
         assert!(
-            !scrape.text.contains(&value),
+            !contains_value(&scrape.text, &value),
             "a scrape contains {what} ({} chars)",
             value.len()
         );

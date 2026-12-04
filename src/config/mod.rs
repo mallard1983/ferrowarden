@@ -836,6 +836,9 @@ impl MetricsConfig {
     }
 }
 
+/// The most rotated copies of `events.file` that are kept.
+pub const MAX_FILE_KEEP: u32 = 1000;
+
 /// Settings of the security event stream (see docs/events.md).
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(default)]
@@ -896,6 +899,19 @@ impl EventsConfig {
         sinks
     }
 
+    /// `events.file_keep` is at most [`MAX_FILE_KEEP`]. Startup checks that
+    /// each rotated copy is its own file before anything else, so the bound
+    /// also bounds that check.
+    fn check_file_keep(&self) -> FerroResult<()> {
+        if !self.file.is_empty() && self.file_keep > MAX_FILE_KEEP {
+            return Err(FerroError::Config(format!(
+                "events.file_keep is {}: at most {MAX_FILE_KEEP} rotated copies are kept",
+                self.file_keep
+            )));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> FerroResult<()> {
         if self.buffer_size == 0 || self.queue_size == 0 {
             return Err(FerroError::Config(
@@ -907,6 +923,7 @@ impl EventsConfig {
                 "events.file_max_bytes and events.file_keep must be greater than 0".to_string(),
             ));
         }
+        self.check_file_keep()?;
         if !self.syslog.is_empty() {
             crate::events::sinks::parse_syslog_url(&self.syslog).map_err(FerroError::Config)?;
             crate::events::sinks::parse_facility(&self.syslog_facility)
@@ -1845,6 +1862,8 @@ impl Config {
     /// `ui-account` and `keys` commands check the pairs that hold the store
     /// they write, so a mistake in two other paths does not stop them.
     pub fn check_store_paths(&self, only: Option<Store>) -> FerroResult<()> {
+        // Bounds the list of written files below.
+        self.events.check_file_keep()?;
         let checks = |store: Store| only.is_none_or(|o| o == store);
         // The approver store holds TOTP secrets and the key store holds token
         // hashes: one file must never be both.

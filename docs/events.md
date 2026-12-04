@@ -298,7 +298,7 @@ buffer_size = 1000          # events kept in memory for GET /v1/admin/audit
 queue_size = 10000          # events that may wait for the sink writer
 file = ""                   # path of a JSON-lines file; empty = off
 file_max_bytes = 52428800   # rotate at 50 MiB
-file_keep = 10              # events.jsonl.1 ... events.jsonl.10
+file_keep = 10              # events.jsonl.1 ... events.jsonl.10 (at most 1000)
 syslog = ""                 # udp://, tcp:// or tls://host:port; empty = off
 syslog_facility = "auth"
 syslog_ca_file = ""         # extra CA bundle for tls://
@@ -316,7 +316,7 @@ syslog_ca_file = ""         # extra CA bundle for tls://
 | `syslog_facility` | `FERROWARDEN_EVENTS__SYSLOG_FACILITY` |
 | `syslog_ca_file` | `FERROWARDEN_EVENTS__SYSLOG_CA_FILE` |
 
-Invalid settings (an unknown URL scheme, `file_keep = 0`, an unknown facility) stop Ferrowarden at startup with an error. The file settings are checked only when `events.file` is set, and the facility only when `events.syslog` is set: a bad value of a sink that is not in use is not an error.
+Invalid settings (an unknown URL scheme, `file_keep = 0` or above 1000, an unknown facility) stop Ferrowarden at startup with an error. The file settings are checked only when `events.file` is set, and the facility only when `events.syslog` is set: a bad value of a sink that is not in use is not an error.
 
 ### stdout
 

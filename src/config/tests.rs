@@ -2207,20 +2207,27 @@ fn the_event_file_and_the_files_beside_the_key_file_are_their_own() {
 }
 
 #[test]
-fn a_long_event_file_retention_is_checked_in_time_linear_in_the_files() {
+fn the_longest_event_file_retention_is_checked_in_time_linear_in_the_files() {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let mut c = base_config(UnlockMode::Manual);
     c.keys_file = Some(at("agent_keys.json"));
     c.events.file = at("events.jsonl").to_string_lossy().into_owned();
-    c.events.file_keep = 5_000;
-    // Pairwise, this would be 12 million comparisons, each resolving two paths.
+    c.events.file_keep = crate::config::MAX_FILE_KEEP;
     let started = std::time::Instant::now();
     assert!(c.check_store_paths(None).is_ok());
     // The last copy is still checked.
-    c.approvers_file = Some(at("events.jsonl.5000"));
+    c.approvers_file = Some(at("events.jsonl.1000"));
     let err = c.check_store_paths(None).unwrap_err().to_string();
-    assert!(err.contains("copy .5000"), "{err}");
+    assert!(err.contains("copy .1000"), "{err}");
+    c.approvers_file = None;
+    // One more is refused before any path is listed, by every command.
+    c.events.file_keep = crate::config::MAX_FILE_KEEP + 1;
+    for only in [None, Some(Store::Keys), Some(Store::Approvers)] {
+        let err = c.check_store_paths(only).unwrap_err().to_string();
+        assert!(err.contains("at most 1000"), "{err}");
+    }
+    assert!(c.validate().is_err());
     assert!(
         started.elapsed() < std::time::Duration::from_secs(30),
         "{:?}",
