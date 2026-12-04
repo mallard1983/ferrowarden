@@ -167,11 +167,16 @@ Release 0.3.x stored a token's SHA-256 as bare hex. This release reads such an e
 0.3.x reads `token_hash` as plain text, so once the file has been saved by this release, 0.3.x starts but none of its keys authenticate. Restoring a backup from before the upgrade loses every key change made since. To go back without losing them, take the tag off the old keys, with the stack stopped (`ferrowarden_ferrowarden-keys` is the volume for Compose project `ferrowarden`; use yours):
 
 ```sh
-docker compose stop ferrowarden
-docker run --rm -v ferrowarden_ferrowarden-keys:/data alpine sh -c 'set -e; f=/data/agent_keys.json; cp -p "$f" "$f.untagged"; sed "s/\"token_hash\": \"sha256:/\"token_hash\": \"/" "$f" > "$f.untagged"; [ "$(grep -c "\"token_hash\"" "$f")" = "$(grep -c "\"token_hash\"" "$f.untagged")" ]; sync; mv "$f.untagged" "$f"'
+docker compose stop ferrowarden && docker run --rm -v ferrowarden_ferrowarden-keys:/data alpine sh -c '
+set -e; f=/data/agent_keys.json; t="$f.untagged"; k="\"token_hash\"[[:space:]]*:[[:space:]]*\""
+cp -p "$f" "$t"
+sed "s/${k}sha256:/\"token_hash\": \"/g" "$f" > "$t"
+[ "$(grep -o "$k" "$f" | wc -l)" = "$(grep -o "$k" "$t" | wc -l)" ]
+if grep -q "${k}sha256:" "$t"; then echo "tags left; nothing changed" >&2; exit 1; fi
+sync; mv "$t" "$f"'
 ```
 
-The new file is written beside the old one, with its owner and mode, checked to hold as many entries, and then renamed over it in one step, so an interrupted or failed run leaves the key file as it was (and at most an `agent_keys.json.untagged` to delete). The keys made by 0.3.x then work in 0.3.x, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
+The conversion runs only if Ferrowarden stopped, so nothing writes the file meanwhile. The new file is written beside the old one, with its owner and mode, checked to hold as many entries and no `sha256:` tag (whatever the file's layout), and then renamed over it in one step, so an interrupted or failed run leaves the key file as it was (and at most an `agent_keys.json.untagged` to delete). The keys made by 0.3.x then work in 0.3.x, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
 
 ### Staged rollout with scoped keys
 
