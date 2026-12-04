@@ -1,6 +1,6 @@
 # Roadmap
 
-Ferrowarden's goal: an AI agent can do real infrastructure work — call APIs, deploy services, run commands on hosts — **without being handed credential values**. 0.1.0 covers HTTP APIs. The milestones below extend that to more credential types, human control over sensitive actions, the full credential lifecycle, and SSH.
+Ferrowarden's goal: an AI agent can do real infrastructure work — call APIs, deploy services, run commands on hosts — **without being handed credential values**. 0.1.0 covers HTTP APIs. The milestones below extend that to more credential types, human control over sensitive actions, the full credential lifecycle, post-quantum cryptography, and SSH.
 
 Each item is a GitHub issue with the motivation, a design sketch, security considerations and acceptance criteria. Discussion and feedback are welcome on the issues — especially on anything labelled [`security`](https://github.com/mallard1983/ferrowarden/labels/security). Plans can change; the [milestones](https://github.com/mallard1983/ferrowarden/milestones) are the source of truth.
 
@@ -44,13 +44,25 @@ Hardening and quality work in the same release:
 | [#51](https://github.com/mallard1983/ferrowarden/issues/51) | **`actionlint`** on the workflow files in CI |
 | [#52](https://github.com/mallard1983/ferrowarden/issues/52) | **Integration test** for `vault.allow_hidden_passwords = true` |
 
-## v0.4.0 — Agent SSH client
+## v0.4.0 — Post-quantum readiness and crypto agility
 
-Run commands and deploy files on hosts without the agent holding SSH keys or seeing the secrets it deploys. The design was agreed on 2026-12-02: [docs/design/ssh-v0.4.0.md](docs/design/ssh-v0.4.0.md), tracked in [#20](https://github.com/mallard1983/ferrowarden/issues/20). Reading is free, every write waits for a person's yes, and no command ever gets inside Ferrowarden or the vault.
+Move the cryptography Ferrowarden controls toward post-quantum, and make it swappable by setting rather than by rewrite, before the SSH client is built on it. The reference is NSA's advisory [Immediate Actions to Push Toward Post-Quantum](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (December 2026), with CNSA 2.0 as the target. Tracked in [#113](https://github.com/mallard1983/ferrowarden/issues/113). Formats Ferrowarden does not own (Bitwarden's vault format, TOTP, release signing) go in a written mitigation plan.
 
 | Issue | Summary |
 |---|---|
-| [#102](https://github.com/mallard1983/ferrowarden/issues/102) | **First: a full code audit** for dead and unreachable code, before the SSH work starts |
+| [#102](https://github.com/mallard1983/ferrowarden/issues/102) | **First: a full code audit** for dead and unreachable code (done: [docs/audits/v0.4.0-dead-code.md](docs/audits/v0.4.0-dead-code.md)) |
+| [#108](https://github.com/mallard1983/ferrowarden/issues/108) | **Post-quantum TLS** — the `aws-lc-rs` backend, one place that builds every TLS config, and crypto profiles (`compatible`, `cnsa1`, `cnsa2`) per connection class |
+| [#109](https://github.com/mallard1983/ferrowarden/issues/109) | **Internal CA** to P-384, with ML-DSA-87 ready for when Vaultwarden's TLS can use it |
+| [#110](https://github.com/mallard1983/ferrowarden/issues/110) | **Hashes** — stored hashes say which algorithm made them; SHA-384 in Ferrowarden's own constructions |
+| [#111](https://github.com/mallard1983/ferrowarden/issues/111) | **Cryptography inventory** — CNSA status for every use, and the mitigation plan |
+| [#112](https://github.com/mallard1983/ferrowarden/issues/112) | **Report the negotiated TLS version and key exchange** of each connection, in metrics and events |
+
+## v0.5.0 — Agent SSH client
+
+Run commands and deploy files on hosts without the agent holding SSH keys or seeing the secrets it deploys. The design was agreed on 2026-12-02: [docs/design/ssh-v0.5.0.md](docs/design/ssh-v0.5.0.md), tracked in [#20](https://github.com/mallard1983/ferrowarden/issues/20). Reading is free, every write waits for a person's yes, and no command ever gets inside Ferrowarden or the vault.
+
+| Issue | Summary |
+|---|---|
 | [#20](https://github.com/mallard1983/ferrowarden/issues/20) | **Design and tracking** — the agreed design, the threat model and the work items |
 | [#17](https://github.com/mallard1983/ferrowarden/issues/17) | **`POST /v1/ssh/exec`** — operator-defined targets, pinned host keys, keys stay inside Ferrowarden |
 | [#18](https://github.com/mallard1983/ferrowarden/issues/18) | **`POST /v1/ssh/write-file`** — write `.env`/config files with substituted secrets through `ferrowarden-exec`, owned by a user no run user is |

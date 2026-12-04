@@ -1,4 +1,4 @@
-# Agent SSH: design for v0.4.0
+# Agent SSH: design for v0.5.0
 
 **Status: agreed by the owner on 2026-12-02** (the decisions are at the end). It replaces the sketch in #20, which was written before 0.2.0. #20 tracks it, and #17, #18 and #19 are updated to match.
 
@@ -35,7 +35,7 @@ The acceptance scenario is the owner's homelab: Proxmox nodes, GitLab CI, Ansibl
 
 ### Targets
 
-**A target never logs in as root.** Root can read every file and reach every runtime, so the checks below would mean nothing. `ferrowarden-exec` refuses to run as uid 0. Work that needs root, such as `qm` on a Proxmox node, isn't done over SSH in v0.4.0 (see "No `sudo` rules"); it goes through the service's API over HTTP. A sudo rule that allows a shell, an interpreter, a runtime or `ALL` makes the wrapper refuse every run (see the hard gate). The acceptance scenario's "SSH as root to a Proxmox node" goes through the Proxmox API over HTTP until #106.
+**A target never logs in as root.** Root can read every file and reach every runtime, so the checks below would mean nothing. `ferrowarden-exec` refuses to run as uid 0. Work that needs root, such as `qm` on a Proxmox node, isn't done over SSH in v0.5.0 (see "No `sudo` rules"); it goes through the service's API over HTTP. A sudo rule that allows a shell, an interpreter, a runtime or `ALL` makes the wrapper refuse every run (see the hard gate). The acceptance scenario's "SSH as root to a Proxmox node" goes through the Proxmox API over HTTP until #106.
 
 **Each run user belongs to exactly one target, and logs in only through `ferrowarden-exec`.** Ferrowarden refuses a second target with the same host and user. The run user has no password, and its only key is the one the target holds, with the forced command. The operator guide gives the `authorized_keys` and `sshd_config` (`Match User`, `ForceCommand`) lines.
 
@@ -99,7 +99,7 @@ Landlock sets `no_new_privs`, so nothing in a read run can gain privileges throu
 
    The test: a permitted recursive search over a directory that holds a protected file returns no part of that file, and the run is refused once the file is made readable.
 
-**No `sudo` rules in v0.4.0.** A command under `sudo` runs as root, and a root program can be pointed at a file in ways no check on argv sees: stdin, a list file, its own configuration, or a hook that configuration names, such as Git's `core.fsmonitor`. Making that safe is its own design, #106. So a rule whose argv starts with `sudo` is refused, when it is saved and before every run. A rule calls a helper by name instead, such as `allow = "ferrowarden-compose app up"`: `ferrowarden-exec` runs it as `sudo ferrowarden-compose app up` and passes the approval's ticket on its stdin. `write-file` calls `ferrowarden-install` the same way, and no rule names it. The only sudo entries a run user has are the two helpers that check a signed ticket themselves, `ferrowarden-install` (above) and `ferrowarden-compose` (below), and neither on the host that runs Ferrowarden or the vault. The wrapper reads `sudo -n -l` before every run and refuses every run if it allows anything else, if `env_reset` is off, or if any of the entries carries `SETENV`, `env_keep` or `env_check`. Work that needs root, such as Proxmox, goes through the service's API over HTTP, which Ferrowarden already handles, or a person does it directly.
+**No `sudo` rules in v0.5.0.** A command under `sudo` runs as root, and a root program can be pointed at a file in ways no check on argv sees: stdin, a list file, its own configuration, or a hook that configuration names, such as Git's `core.fsmonitor`. Making that safe is its own design, #106. So a rule whose argv starts with `sudo` is refused, when it is saved and before every run. A rule calls a helper by name instead, such as `allow = "ferrowarden-compose app up"`: `ferrowarden-exec` runs it as `sudo ferrowarden-compose app up` and passes the approval's ticket on its stdin. `write-file` calls `ferrowarden-install` the same way, and no rule names it. The only sudo entries a run user has are the two helpers that check a signed ticket themselves, `ferrowarden-install` (above) and `ferrowarden-compose` (below), and neither on the host that runs Ferrowarden or the vault. The wrapper reads `sudo -n -l` before every run and refuses every run if it allows anything else, if `env_reset` is off, or if any of the entries carries `SETENV`, `env_keep` or `env_check`. Work that needs root, such as Proxmox, goes through the service's API over HTTP, which Ferrowarden already handles, or a person does it directly.
 
 **Interpreters and wrappers can't be allowed with code in their arguments.** A rule may not allow any of the following, and this is hard-coded:
 - a shell with `-c`;
@@ -273,7 +273,7 @@ One `ssh_exec` event is written for each request that got past authentication. I
 
 It never holds stdin, environment values or output. `ssh_write_file` records the path, mode and size, and the SHA-256 of the template (not of the content). Recordings go to #35, which stays its own milestone item.
 
-## Out of scope for v0.4.0
+## Out of scope for v0.5.0
 
 - interactive shells and PTYs, port forwarding, agent forwarding;
 - password authentication to hosts;
@@ -281,7 +281,7 @@ It never holds stdin, environment values or output. `ssh_write_file` records the
 - output streamed while a run is in progress;
 - Ferrowarden running an approved job later by itself (a scheduler). With "not before", the agent retries after the time instead.
 - **`sudo` rules** of any kind, read or write, on any host (#106), apart from rules that name `ferrowarden-compose`, which `ferrowarden-exec` runs through sudo itself. Root work, such as Proxmox, goes through the service's HTTP API.
-- **Secrets that live on the host,** such as Plex's `Preferences.xml` or `acme.json`. A later design could have `ferrowarden-exec` read a host file into the environment and scrub it from the output before the output leaves the host. For v0.4.0 such a file is a protected path.
+- **Secrets that live on the host,** such as Plex's `Preferences.xml` or `acme.json`. A later design could have `ferrowarden-exec` read a host file into the environment and scrub it from the output before the output leaves the host. For v0.5.0 such a file is a protected path.
 
 ## Decisions (agreed 2026-12-02)
 
@@ -289,8 +289,8 @@ It never holds stdin, environment values or output. `ssh_write_file` records the
 2. **Where targets, rules and profiles live:** in the store behind the admin API and UI, with an event for each change, like keys and approvers. A TOML file read at start serves whoever deploys from code, such as Ansible.
 3. **`ferrowarden-exec`:** required on every target. The decision of 2026-12-02 allowed plain sshd for rules that use only stdin. The review of this design showed that only the wrapper can check, before each run, that the run user can't reach a protected container's runtime or read a protected file, so plain sshd would leave the hard gate unenforced on those targets.
 4. **Time conditions:** "not before" chosen by the approver, plus configured windows. There is no scheduler.
-5. **Plan approval with `bind_file`:** in v0.4.0.
-6. **Host-side secrets:** later. In v0.4.0 such a file is a protected path.
+5. **Plan approval with `bind_file`:** in v0.5.0.
+6. **Host-side secrets:** later. In v0.5.0 such a file is a protected path.
 7. **The hard gate:** no command gets inside Ferrowarden or the vault. It is hard-coded and not configurable.
 
 ## Work items
