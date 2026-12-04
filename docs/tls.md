@@ -100,24 +100,25 @@ docker compose restart vaultwarden
 
 The internal CA and the web vault's certificate are made by `ferrowarden internal-certs`, a subcommand of the same static binary that runs the proxy. The `internal-certs` service in `docker-compose.yml` runs it once on every `docker compose up`, from the Ferrowarden image. The default deployment therefore contains no Node.js, no shell and no openssl for this job, and the code that handles the CA key is the code you already run.
 
-It is configured with these variables (set them in the service's `environment:`, or `VAULTWARDEN_CERT_SANS` in `.env`):
+It is configured with these variables (set them in the service's `environment:`, or `VAULTWARDEN_CERT_SANS` and `PKI_ALGORITHM` in `.env`):
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `PKI_DIR` | `/pki` | The `internal-pki` volume: CA, certificate, keys. |
 | `CA_PUBLIC_DIR` | `/ca-public` | The `internal-ca-public` volume: `ca.crt`, a PEM **bundle** of CA certificates (see [Renewing the CA](#renewing-the-ca)), nothing else and never a key. Ferrowarden mounts this one. |
 | `VW_HOSTNAME` | `vaultwarden` | The certificate's subject and first name. |
+| `PKI_ALGORITHM` | `ecdsa-p384` | The key algorithm of new CAs and of the Vaultwarden certificate: `ecdsa-p384` (ECDSA P-384 with SHA-384, CNSA 1.0) or `ml-dsa-87` (ML-DSA-87, FIPS 204, CNSA 2.0). Unset or empty is the default; anything else is an error and nothing is written. P-256 is not offered. **`ml-dsa-87` makes Vaultwarden fail to start**: it cannot serve that key. See [Why ML-DSA-87 is not the default](cryptography.md#why-ml-dsa-87-is-not-the-default). A change of the setting rolls the CA over: see [Changing the algorithm](#changing-the-algorithm). |
 | `VW_EXTRA_SANS` | empty | Comma-separated extra names and IP addresses. An entry with `:` is an IPv6 address, an entry of only digits and dots is an IPv4 address, anything else is a DNS name. Spaces are ignored and empty entries skipped. An entry that does not parse is an error that names it, and nothing is written. |
 
 Files in `PKI_DIR`:
 
 | File | Mode | What it is |
 |---|---|---|
-| `ca.crt` | 0644 | The current CA certificate: ECDSA P-256, `CN=ferrowarden-internal-ca-YYYY` (the year it was made; a CA from an earlier release is named `ferrowarden-internal-ca` and is kept as it is), valid 10 years, `CA:TRUE, pathlen:0`. |
+| `ca.crt` | 0644 | The current CA certificate: the configured algorithm (a CA made by an earlier release is ECDSA P-256 and is replaced, see [Changing the algorithm](#changing-the-algorithm)), `CN=ferrowarden-internal-ca-YYYY` (the year it was made; a CA from an earlier release is named `ferrowarden-internal-ca` and is kept as it is), valid 10 years, `CA:TRUE, pathlen:0`. |
 | `ca.key` | 0600 | The current CA private key (PKCS#8). It never leaves this volume. |
-| `ca-next.crt`, `ca-next.key` | 0644, 0600 | The next CA, present only during the year before the current one ends. |
+| `ca-next.crt`, `ca-next.key` | 0644, 0600 | The next CA, present only during the year before the current one ends, or while a change of algorithm is waiting to take effect. |
 | `ca-previous.crt` | 0644 | The certificate (never the key) of the CA that was replaced, kept until it expires. |
-| `vaultwarden.crt` | 0644 | The server certificate: ECDSA P-256, valid 825 days, `serverAuth` only, the names above as SANs. |
+| `vaultwarden.crt` | 0644 | The server certificate: the configured algorithm, valid 825 days, `serverAuth` only, the names above as SANs. |
 | `vaultwarden.key` | 0600 | The server private key (PKCS#8). |
 | `vaultwarden.sans` | 0644 | The SAN list the certificate was issued for, for example `DNS:vaultwarden,DNS:localhost,IP:127.0.0.1`. |
 
@@ -128,7 +129,8 @@ Every file is written to a temporary file in the same directory, synced and rena
 - `vaultwarden.crt` or `vaultwarden.key` is missing;
 - it is not valid now (for example its start date is in the future because the clock was ahead when it was issued), or would not verify against the current `ca.crt` 30 days from now: it is expiring, expired, or was signed by another CA (checked with rustls-webpki, for server authentication and for every configured name; a wildcard such as `*.example.test` is checked as an entry the certificate must contain, and needs at least two labels after `*.`: `*.test` is refused, because no client matches it);
 - `vaultwarden.key` is unreadable or is not the key of `vaultwarden.crt`;
-- `vaultwarden.sans` differs from the configured names; or
+- `vaultwarden.sans` differs from the configured names;
+- its key algorithm is not the configured one (`Vaultwarden certificate uses ECDSA P-256 with SHA-256; the configured algorithm is ECDSA P-384 with SHA-384`); or
 - the CA was just created.
 
 Each run says which: `[certs] Internal CA exists`, `[certs] Vaultwarden certificate is valid`, or the reason followed by `[certs] Issuing Vaultwarden certificate for ...`. Vaultwarden loads its certificate at start, so restart it after a renewal (`docker compose restart vaultwarden`).
@@ -185,6 +187,22 @@ docker compose restart vaultwarden ferrowarden
 ```
 
 A client that imported the bundle during the overlap keeps working across the switch and does not need to do anything again. A client that did not import it fails with a certificate error once Vaultwarden serves the new certificate.
+
+### Changing the algorithm
+
+A CA whose key algorithm is not `PKI_ALGORITHM` is replaced through the same two phases, without waiting for its expiry. Every install made before this release has a P-256 CA, so each one takes this path once after the upgrade. The same happens when you change `PKI_ALGORITHM`, and when the CA is one an operator supplied with another algorithm (RSA, for example). The wait exists so that clients can import the bundle before the old CA stops signing.
+
+| Run | What `internal-certs` does |
+|---|---|
+| The first | **Prepare.** It makes a next CA with the configured algorithm and publishes `ca.crt` as a bundle of the current CA, then the next one. The log says: `The internal CA ... uses ECDSA P-256 with SHA-256, but the configured algorithm (PKI_ALGORITHM) is ecdsa-p384 (ECDSA P-384 with SHA-384). Created the next CA (...) with that algorithm and added it to the published ca.crt bundle. ... the switch to the new CA happens on the first run on or after <date>`. The Vaultwarden certificate is issued again at once with the configured algorithm, signed by the **current** CA. During the overlap a P-384 leaf is therefore signed by the P-256 CA, and both CAs are in the published bundle, so clients that trust the bundle accept it. |
+| Each later run, before the date | Nothing changes. The log says `Not switching to the next CA ... yet`, with the date. |
+| The first on or after the date | **Switch.** The date is 30 days after the next CA was created, or the day the current CA reaches its 90-day switch window if that is earlier. The switch happens only if the next CA is in the published bundle. The next CA becomes `ca.crt`, the old certificate becomes `ca-previous.crt` (its key is deleted) and stays in the bundle until it expires, exactly as at the expiry switch. The Vaultwarden certificate is issued again under the new CA. |
+
+Both phases need a run, and `internal-certs` runs only when the stack starts ([above](#renewing-the-ca)). The 30 days are counted from the run that made the next CA, but the switch waits for the first run after them. Restart Ferrowarden after the first run, as in [What to do when the prepare line appears](#renewing-the-ca), and restart Vaultwarden after each run that issues its certificate.
+
+A next CA (`ca-next.*`) with the wrong algorithm has signed nothing, because it only ever sits beside the current CA. An older release makes one during the renewal window, and a change of `PKI_ALGORITHM` can leave one. It is replaced in the same run, and the log says so. A client that imported the bundle with that CA in it must import the bundle again.
+
+**Upgrading from 0.3.0.** Ferrowarden and Vaultwarden need nothing: both trust the published bundle, and the stack restarts them at `docker compose up`. **Anywhere else you imported `ca.crt`** (a browser, an operating system trust store, the Bitwarden apps, another service), import the published bundle (the file you get from `docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt`, see [Importing a bundle of two CAs](#importing-a-bundle-of-two-cas)) **within 30 days of the upgrade**. If you do not, the web vault's certificate stops being trusted there after the switch. Importing it once, after the first run, covers both the old and the new CA.
 
 ### Importing a bundle of two CAs
 
@@ -481,7 +499,7 @@ syslog    = "compatible"  # syslog over TLS
 
 In the environment: `FERROWARDEN_CRYPTO__PROFILE`, `FERROWARDEN_CRYPTO__LISTENERS`, `FERROWARDEN_CRYPTO__VAULT`, `FERROWARDEN_CRYPTO__FORWARD`, `FERROWARDEN_CRYPTO__NOTIFY` and `FERROWARDEN_CRYPTO__SYSLOG`. An unknown key in `[crypto]` or an unknown profile name stops the start with an error.
 
-A strict profile on one class refuses what that class talks to. `cnsa1` on `forward` refuses a target that offers no P-384 or no AES-256-GCM with SHA-384; `cnsa2` on `forward` or `vault` refuses any server that does not offer TLS 1.3 with ML-KEM-1024. Start with the classes you control (`listeners`), and raise the others one at a time. A class you leave unset follows `profile`, so raising `profile` raises every class you have not set.
+A strict profile on one class refuses what that class talks to. `cnsa1` on `forward` refuses a target that offers no P-384 or no AES-256-GCM with SHA-384; `cnsa2` on `forward` or `vault` refuses any server that does not offer TLS 1.3 with ML-KEM-1024. **Vaultwarden offers no ML-KEM** (1.37.5; its TLS runs on `ring`): under `compatible` the connection to it uses classical X25519, and `cnsa2` on `vault` cannot reach it. Keep `vault` at `compatible` or `cnsa1` with the Vaultwarden backend ([cryptography.md](cryptography.md#why-ml-dsa-87-is-not-the-default)). Start with the classes you control (`listeners`), and raise the others one at a time. A class you leave unset follows `profile`, so raising `profile` raises every class you have not set.
 
 **Check the syslog collector before raising its profile.** The other classes fail where you see it: a refused forward answers the agent with an error, a refused vault connection stops the unlock, and a refused notifier is counted as failed on the admin UI's status page. A syslog collector that cannot meet the profile fails more quietly: Ferrowarden keeps running and its health check stays green, but the security events for that collector are lost from then on. Two things show it: `ferrowarden_event_sink_failures_total{sink="syslog"}` rises with every event the sink fails to send ([metrics.md](metrics.md)), and the sink's warning in the log (at most once a minute) names the profile (`TLS handshake with the syslog server failed under crypto profile cnsa2`). Between connection attempts the sink waits (1 second, doubling up to a minute), and writes in that wait fail without trying. Their error repeats the last attempt's (`reconnect backoff in progress; the last attempt failed: TLS handshake ... cnsa2`), so whichever failure the warning shows, it names the profile. While the handshakes fail, each attempt is slow. The syslog sink has its own queue, and if events arrive faster than they fail, that queue fills. Events dropped there never reach the sink, so they are not in the sink's failure count. They are counted in `ferrowarden_events_dropped_total`, and the log warns that a remote sink fell behind. Watch both counters. Lowering the profile again resumes delivery; the events in between are not sent again. So before you raise `profile` or set `syslog`, check that the collector supports both the group and the cipher suite. For `cnsa2`, run `openssl s_client -connect collector:6514 -tls1_3 -groups MLKEM1024 -ciphersuites TLS_AES_256_GCM_SHA384`. This needs OpenSSL 3.5 or later on the machine you run it from. Older versions do not know `MLKEM1024`, and the command fails whatever the collector supports (`openssl version` shows yours). For `cnsa1`, which also allows TLS 1.2, the collector passes if either of these connects: `openssl s_client -connect collector:6514 -tls1_3 -groups secp384r1 -ciphersuites TLS_AES_256_GCM_SHA384` or `openssl s_client -connect collector:6514 -tls1_2 -groups secp384r1 -cipher ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384`. Then, after the change, check that new events arrive at the collector. If they cannot, set `syslog` to a profile the collector supports.
 

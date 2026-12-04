@@ -155,6 +155,11 @@ prometheus-client = "0.26"
 # tree through rustls; it decides whether an existing certificate is still good.
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
+# aws-lc-rs (ISC AND Apache-2.0, the backend rcgen and rustls already build)
+# directly, for one thing: rcgen can generate an ML-DSA-87 key but cannot load
+# one back from disk, so src/pki loads those through aws-lc-rs's PqdsaKeyPair.
+# Only the features the tree already builds; nothing new is compiled.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # Calendar arithmetic for certificate validity (already in the tree through rcgen).
 time = { version = "0.3", default-features = false }
 

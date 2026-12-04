@@ -62,6 +62,10 @@ services:
       # directly (e.g. "vault.lan,192.168.1.20"). Not needed behind a reverse
       # proxy that has its own certificate (e.g. Pangolin + Let's Encrypt).
       VW_EXTRA_SANS: "${VAULTWARDEN_CERT_SANS:-localhost,127.0.0.1}"
+      # Key algorithm of the CA and the certificate: ecdsa-p384 (the default
+      # when empty) or ml-dsa-87. ml-dsa-87 makes Vaultwarden fail to start, as
+      # it cannot serve that key (docs/cryptography.md).
+      PKI_ALGORITHM: "${PKI_ALGORITHM:-}"
     restart: "no"
 
   # ── Vaultwarden ─────────────────────────────────────────────────────────────

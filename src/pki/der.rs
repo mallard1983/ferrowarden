@@ -121,6 +121,9 @@ pub struct CertParts {
     pub ski: Option<Vec<u8>>,
     /// The subject public key (the BIT STRING's bytes), as `KeyPair::public_key_raw` gives it.
     pub public_key: Vec<u8>,
+    /// The subject public key's AlgorithmIdentifier, exactly as encoded (the
+    /// content of its SEQUENCE: the algorithm OID and its parameters).
+    pub key_algorithm: Vec<u8>,
     /// The dNSName entries of the subjectAltName extension.
     pub dns_sans: Vec<String>,
     /// `notBefore`, in seconds since the Unix epoch.
@@ -329,6 +332,12 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
     };
 
     let spki_parts = children(spki.content).ok_or_else(bad)?;
+    let key_algorithm = spki_parts
+        .first()
+        .filter(|t| t.tag == SEQUENCE)
+        .ok_or_else(bad)?
+        .content
+        .to_vec();
     let key_bits = spki_parts
         .get(1)
         .filter(|t| t.tag == BIT_STRING)
@@ -375,6 +384,7 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
         subject: subject_entries(&subject)?,
         ski,
         public_key,
+        key_algorithm,
         dns_sans,
         not_before,
         not_after,

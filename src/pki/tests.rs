@@ -51,6 +51,24 @@ fn config(d: &Dirs, extra: &str) -> PkiConfig {
     .unwrap()
 }
 
+/// [`config`] with `PKI_ALGORITHM` set.
+fn config_algo(d: &Dirs, extra: &str, algorithm: &str) -> PkiConfig {
+    let (pki, public, extra, algorithm) = (
+        d.pki.clone(),
+        d.public.clone(),
+        extra.to_string(),
+        algorithm.to_string(),
+    );
+    PkiConfig::from_lookup(|key| match key {
+        "PKI_DIR" => Some(pki.display().to_string()),
+        "CA_PUBLIC_DIR" => Some(public.display().to_string()),
+        "VW_EXTRA_SANS" => Some(extra.clone()),
+        "PKI_ALGORITHM" => Some(algorithm.clone()),
+        _ => None,
+    })
+    .unwrap()
+}
+
 /// Run and return what it logged.
 fn run_logged(config: &PkiConfig, now: SystemTime) -> Result<String> {
     let mut log = Vec::new();
@@ -71,6 +89,81 @@ fn parse<'a>(der: &'a CertificateDer<'a>) -> X509Certificate<'a> {
 }
 
 const LOCAL: &str = "localhost,127.0.0.1";
+
+// What a certificate says about its algorithms, read with x509-parser from
+// the OIDs, not through the code under test.
+
+const OID_ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
+const OID_ECDSA_SHA384: &str = "1.2.840.10045.4.3.3";
+const OID_ML_DSA_87: &str = "2.16.840.1.101.3.4.3.19";
+const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+const OID_P256: &str = "1.2.840.10045.3.1.7";
+const OID_P384: &str = "1.3.132.0.34";
+
+/// The algorithm of the certificate's own public key.
+fn cert_key_algorithm(pem: &[u8]) -> KeyAlgorithm {
+    let der = der_of(pem);
+    let cert = parse(&der);
+    let spki = &cert.public_key().algorithm;
+    let oid = spki.algorithm.to_id_string();
+    let curve = spki
+        .parameters
+        .as_ref()
+        .and_then(|p| p.as_oid().ok())
+        .map(|o| o.to_id_string());
+    match (oid.as_str(), curve.as_deref()) {
+        (OID_EC_PUBLIC_KEY, Some(OID_P256)) => KeyAlgorithm::EcdsaP256,
+        (OID_EC_PUBLIC_KEY, Some(OID_P384)) => KeyAlgorithm::EcdsaP384,
+        (OID_ML_DSA_87, None) => KeyAlgorithm::MlDsa87,
+        _ => KeyAlgorithm::Other,
+    }
+}
+
+/// The algorithm of the key that signed the certificate, from its signature algorithm.
+fn cert_signature_algorithm(pem: &[u8]) -> KeyAlgorithm {
+    let der = der_of(pem);
+    let cert = parse(&der);
+    match cert.signature_algorithm.algorithm.to_id_string().as_str() {
+        OID_ECDSA_SHA256 => KeyAlgorithm::EcdsaP256,
+        OID_ECDSA_SHA384 => KeyAlgorithm::EcdsaP384,
+        OID_ML_DSA_87 => KeyAlgorithm::MlDsa87,
+        _ => KeyAlgorithm::Other,
+    }
+}
+
+/// `<stem>.crt` and `<stem>.key` in the PKI directory: the certificate holds a
+/// key of `key` and was signed with `signed_with`; the key file holds that
+/// same key and loads back.
+fn assert_pair(d: &Dirs, stem: &str, key: KeyAlgorithm, signed_with: KeyAlgorithm) {
+    let crt = read(d, &format!("{stem}.crt"));
+    assert_eq!(cert_key_algorithm(&crt), key, "{stem}.crt key algorithm");
+    assert_eq!(
+        cert_signature_algorithm(&crt),
+        signed_with,
+        "{stem}.crt signature algorithm"
+    );
+    let pem = fs::read_to_string(d.pki.join(format!("{stem}.key"))).unwrap();
+    let loaded = PkiKey::from_pem(&pem).unwrap();
+    assert_eq!(loaded.algorithm(), key, "{stem}.key algorithm");
+    assert_eq!(
+        loaded.public_key_raw(),
+        der::parse_cert(&der_of(&crt))
+            .unwrap()
+            .public_key
+            .as_slice(),
+        "{stem}.key is the certificate's key"
+    );
+}
+
+/// Whether `bundle` verifies the PEM leaf for `vaultwarden` at `at`.
+fn leaf_ok(d: &Dirs, leaf: &[u8], at: SystemTime) -> bool {
+    verifies_with_bundle(
+        &fs::read(d.public.join("ca.crt")).unwrap(),
+        leaf,
+        at,
+        "vaultwarden",
+    )
+}
 
 // ── SAN parsing and configuration ────────────────────────────────────────────
 
@@ -448,10 +541,17 @@ fn the_issued_certificates_carry_the_documented_extensions() {
         .get_extension_unique(&x509_parser::oid_registry::OID_X509_EXT_SUBJECT_KEY_IDENTIFIER)
         .unwrap()
         .is_some());
-    // The CA key is ECDSA P-256 and so is the server key.
+    // The CA key is ECDSA P-384 and so is the server key.
     assert!(
         crt.public_key().algorithm.algorithm
             == x509_parser::oid_registry::OID_KEY_TYPE_EC_PUBLIC_KEY
+    );
+    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP384,
     );
 }
 
@@ -664,7 +764,7 @@ fn a_certificate_signed_by_another_ca_is_reissued() {
     let old_crt = read(&d, "vaultwarden.crt");
 
     // Replace the CA by another one (someone restored a different ca.crt/ca.key).
-    let (other_crt, other_key) = create_ca(base()).unwrap();
+    let (other_crt, other_key) = create_ca(base(), CertAlgorithm::EcdsaP384).unwrap();
     fs::write(d.pki.join("ca.crt"), &other_crt).unwrap();
     fs::write(d.pki.join("ca.key"), &other_key).unwrap();
 
@@ -839,32 +939,45 @@ fn an_openssl_made_volume_is_reused_as_it_is() {
     .collect();
     let log = run_logged(&config(&d, LOCAL), fixture_now()).unwrap();
     assert!(log.contains("[certs] Internal CA exists"), "{log}");
+    assert!(!log.contains("Creating internal CA"), "{log}");
+    // The fixture is ECDSA P-256 and the default is P-384: the CA is kept and
+    // a P-384 next CA is prepared beside it, and the certificate is issued
+    // again (under the old CA) with a P-384 key.
     assert!(
-        log.contains("[certs] Vaultwarden certificate is valid"),
+        log.contains("uses ECDSA P-256 with SHA-256, but the configured algorithm (PKI_ALGORITHM) is ecdsa-p384"),
         "{log}"
     );
     assert!(
-        !log.contains("Creating") && !log.contains("Issuing"),
+        log.contains("Vaultwarden certificate uses ECDSA P-256 with SHA-256; the configured algorithm is ECDSA P-384 with SHA-384"),
         "{log}"
     );
-    let after: Vec<Vec<u8>> = [
-        "ca.crt",
-        "ca.key",
-        "vaultwarden.crt",
-        "vaultwarden.key",
-        "vaultwarden.sans",
-    ]
-    .iter()
-    .map(|f| read(&d, f))
-    .collect();
+    let after: Vec<Vec<u8>> = ["ca.crt", "ca.key"].iter().map(|f| read(&d, f)).collect();
     assert_eq!(
-        before, after,
-        "ca.crt/ca.key/vaultwarden.* are byte-identical"
+        before[..2],
+        after[..],
+        "ca.crt and ca.key are byte-identical"
     );
+    assert_ne!(read(&d, "vaultwarden.crt"), before[2]);
+    assert_pair(
+        &d,
+        "ca-next",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP384,
+    );
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP256,
+    );
+    let bundle = published(&d);
+    assert_eq!(bundle.len(), 2);
     assert_eq!(
-        fs::read(d.public.join("ca.crt")).unwrap(),
-        fs::read(fixture_dir().join("ca.crt")).unwrap()
+        bundle[0].as_ref(),
+        der_of(&fs::read(fixture_dir().join("ca.crt")).unwrap()).as_ref()
     );
+    assert_eq!(bundle[1].as_ref(), next_ca(&d).der.as_ref());
+    assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), fixture_now()));
 }
 
 #[test]
@@ -1028,16 +1141,20 @@ fn handshake(
         while client.wants_write() {
             client.write_tls(&mut buf).unwrap();
         }
-        if !buf.is_empty() {
-            server.read_tls(&mut buf.as_slice()).unwrap();
+        // One `read_tls` takes only what its buffer holds, and an ML-DSA
+        // certificate and signature are several kilobytes: read until it is all in.
+        let mut input = buf.as_slice();
+        while !input.is_empty() {
+            server.read_tls(&mut input).unwrap();
             server.process_new_packets()?;
         }
         let mut buf = Vec::new();
         while server.wants_write() {
             server.write_tls(&mut buf).unwrap();
         }
-        if !buf.is_empty() {
-            client.read_tls(&mut buf.as_slice()).unwrap();
+        let mut input = buf.as_slice();
+        while !input.is_empty() {
+            client.read_tls(&mut input).unwrap();
             client.process_new_packets()?;
         }
         if !client.is_handshaking() && !server.is_handshaking() {
@@ -1615,7 +1732,7 @@ fn a_broken_next_pair_is_an_error_and_changes_nothing() {
         (
             "key of another CA",
             |d| {
-                let (_, other_key) = create_ca(base()).unwrap();
+                let (_, other_key) = create_ca(base(), CertAlgorithm::EcdsaP384).unwrap();
                 fs::write(d.pki.join("ca-next.key"), other_key).unwrap();
             },
             "is not the key of",
@@ -1773,11 +1890,9 @@ fn a_new_ca_is_named_for_its_year_and_an_old_name_is_still_used() {
     let c = config(&old, LOCAL);
     run_logged(&c, fixture_now()).unwrap();
     assert_eq!(ca_name(&current_ca(&old).parts), "ferrowarden-internal-ca");
-    // It renews too: its next CA has a year in its name, and the leaf's
-    // issuer name encodes byte for byte like the subject of whichever CA signed it.
-    let old_end = u64::try_from(current_ca(&old).parts.not_after).unwrap();
-    let at = |before: u64| UNIX_EPOCH + Duration::from_secs(old_end) - days(before);
-    run_logged(&c, at(300)).unwrap();
+    // It renews too (here because its algorithm is not the configured one):
+    // its next CA has a year in its name, and the leaf's issuer name encodes
+    // byte for byte like the subject of whichever CA signed it.
     let before_switch = current_ca(&old);
     let leaf = der::parse_cert(&der_of(&read(&old, "vaultwarden.crt"))).unwrap();
     assert_eq!(leaf.issuer_raw, before_switch.parts.subject_raw);
@@ -1786,7 +1901,7 @@ fn a_new_ca_is_named_for_its_year_and_an_old_name_is_still_used() {
         next.parts.subject_raw, before_switch.parts.subject_raw,
         "two CAs in a bundle never share a subject"
     );
-    run_logged(&c, at(60)).unwrap();
+    run_logged(&c, fixture_now() + ALGORITHM_SWITCH_AFTER).unwrap();
     let after = current_ca(&old);
     assert_eq!(after.der.as_ref(), next.der.as_ref());
     let leaf = der::parse_cert(&der_of(&read(&old, "vaultwarden.crt"))).unwrap();
@@ -2097,7 +2212,7 @@ fn a_next_ca_that_is_not_valid_yet_is_not_switched_to() {
     let (d, c) = after_prepare();
     let old = read(&d, "ca.crt");
     // A next CA that starts 50 days from the switch run.
-    let (crt, key) = create_ca(before_end(10)).unwrap();
+    let (crt, key) = create_ca(before_end(10), CertAlgorithm::EcdsaP384).unwrap();
     fs::write(d.pki.join("ca-next.crt"), crt).unwrap();
     fs::write(d.pki.join("ca-next.key"), key).unwrap();
     let log = run_logged(&c, before_end(60)).unwrap();
@@ -2259,4 +2374,481 @@ fn a_clock_before_1970_is_refused_with_a_message() {
     let before = UNIX_EPOCH - Duration::from_secs(10);
     let message = unix_time(before).err().unwrap().to_string();
     assert!(message.contains("before 1970"), "{message}");
+}
+
+// ── The key algorithm (PKI_ALGORITHM) ────────────────────────────────────────
+
+#[test]
+fn the_algorithm_setting_defaults_to_p384_and_takes_two_values() {
+    let get = |value: Option<&str>| {
+        let value = value.map(str::to_string);
+        PkiConfig::from_lookup(|k| {
+            if k == "PKI_ALGORITHM" {
+                value.clone()
+            } else {
+                None
+            }
+        })
+    };
+    assert_eq!(get(None).unwrap().algorithm, CertAlgorithm::EcdsaP384);
+    // An empty variable takes the default, like the others.
+    assert_eq!(get(Some("")).unwrap().algorithm, CertAlgorithm::EcdsaP384);
+    assert_eq!(
+        get(Some("ecdsa-p384")).unwrap().algorithm,
+        CertAlgorithm::EcdsaP384
+    );
+    assert_eq!(
+        get(Some("ml-dsa-87")).unwrap().algorithm,
+        CertAlgorithm::MlDsa87
+    );
+    for bad in ["ecdsa-p256", "ML-DSA-87", "rsa", " ml-dsa-87"] {
+        let err = get(Some(bad)).unwrap_err().to_string();
+        assert!(
+            err.contains("PKI_ALGORITHM")
+                && err.contains(bad)
+                && err.contains("ecdsa-p384")
+                && err.contains("ml-dsa-87"),
+            "{bad}: {err}"
+        );
+    }
+    assert_eq!(CertAlgorithm::EcdsaP384.name(), "ecdsa-p384");
+    assert_eq!(CertAlgorithm::MlDsa87.name(), "ml-dsa-87");
+    assert_eq!(CertAlgorithm::EcdsaP384.label(), "ECDSA P-384 with SHA-384");
+    assert_eq!(CertAlgorithm::MlDsa87.label(), "ML-DSA-87");
+}
+
+#[test]
+fn a_fresh_run_makes_a_p384_ca_and_a_p384_certificate() {
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP384,
+    );
+    assert!(!exists(&d, "ca-next.crt"), "nothing to replace");
+    assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), base()));
+}
+
+#[test]
+fn a_p256_install_is_moved_to_p384_through_the_rollover() {
+    // The openssl fixture is what a release before P-384 made: a P-256 CA and leaf.
+    let d = openssl_volume();
+    let old_ca = fs::read(fixture_dir().join("ca.crt")).unwrap();
+    let c = config(&d, LOCAL);
+    let t0 = fixture_now();
+
+    // Day 0: the CA is kept, a P-384 next CA is published beside it, and the
+    // leaf is issued again with a P-384 key under the old (P-256) CA.
+    let log = run_logged(&c, t0).unwrap();
+    assert!(log.contains("Created the next CA"), "{log}");
+    assert!(
+        log.contains("(PKI_ALGORITHM) is ecdsa-p384")
+            && log.contains("must import the published bundle now"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&date(secs(t0 + ALGORITHM_SWITCH_AFTER))),
+        "{log}"
+    );
+    assert_eq!(read(&d, "ca.crt"), old_ca);
+    assert_pair(
+        &d,
+        "ca-next",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP384,
+    );
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP256,
+    );
+    let next_der = next_ca(&d).der;
+    let bundle: Vec<_> = published(&d);
+    assert_eq!(bundle.len(), 2);
+    assert_eq!(bundle[0].as_ref(), der_of(&old_ca).as_ref());
+    assert_eq!(bundle[1].as_ref(), next_der.as_ref());
+    let overlap_leaf = read(&d, "vaultwarden.crt");
+    assert!(leaf_ok(&d, &overlap_leaf, t0));
+
+    // Day 29: nothing changes; the log says when the switch happens.
+    let settled = snapshot(&d);
+    let log = run_logged(&c, t0 + days(29)).unwrap();
+    assert!(
+        log.contains("Not switching to the next CA") && log.contains(&date(secs(t0 + days(30)))),
+        "{log}"
+    );
+    assert_eq!(snapshot(&d), settled);
+
+    // Day 30: the switch.
+    let log = run_logged(&c, t0 + days(30)).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
+    assert_eq!(der_of(&read(&d, "ca.crt")).as_ref(), next_der.as_ref());
+    assert_eq!(read(&d, "ca-previous.crt"), old_ca);
+    assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP384,
+    );
+    let new_leaf = read(&d, "vaultwarden.crt");
+    assert_ne!(new_leaf, overlap_leaf);
+    // Both leaves verify against the published bundle, the old one because the
+    // old CA stays in it.
+    assert_eq!(published(&d).len(), 2);
+    assert!(leaf_ok(&d, &overlap_leaf, t0 + days(30)));
+    assert!(leaf_ok(&d, &new_leaf, t0 + days(30)));
+    // The new leaf verifies against the new CA alone.
+    assert!(verifies_with_bundle(
+        der_to_pem(&next_der).as_bytes(),
+        &new_leaf,
+        t0 + days(30),
+        "vaultwarden"
+    ));
+
+    // And it is stable from here.
+    let settled = snapshot(&d);
+    let log = run_logged(&c, t0 + days(31)).unwrap();
+    assert!(!log.contains("PKI_ALGORITHM"), "{log}");
+    assert_eq!(snapshot(&d), settled);
+}
+
+#[test]
+fn the_switch_waits_for_the_next_ca_to_have_been_published() {
+    // A next CA that was not in the published bundle (the bundle was lost, or
+    // the directory is new) is published first, even when it is old enough.
+    let d = openssl_volume();
+    let c = config(&d, LOCAL);
+    let t0 = fixture_now();
+    run_logged(&c, t0).unwrap();
+    fs::remove_file(d.public.join("ca.crt")).unwrap();
+    let log = run_logged(&c, t0 + days(40)).unwrap();
+    assert!(log.contains("was not in the published ca.crt"), "{log}");
+    assert!(exists(&d, "ca-next.crt"));
+    assert_eq!(published(&d).len(), 2);
+    let log = run_logged(&c, t0 + days(41)).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
+}
+
+#[test]
+fn a_next_ca_that_is_not_valid_yet_is_not_switched_to_for_the_algorithm() {
+    // The clock was ahead when the next CA was made: the guard of the expiry
+    // switch applies to this one too.
+    let d = openssl_volume();
+    let c = config(&d, LOCAL);
+    let t0 = fixture_now();
+    run_logged(&c, t0 + days(60)).unwrap();
+    let log = run_logged(&c, t0).unwrap();
+    assert!(log.contains("is not valid until"), "{log}");
+    assert!(exists(&d, "ca-next.crt"));
+    assert_eq!(
+        der_of(&read(&d, "ca.crt")).as_ref(),
+        der_of(&fs::read(fixture_dir().join("ca.crt")).unwrap()).as_ref()
+    );
+}
+
+/// A P-256 next CA, as a release before P-384 made one in the renewal window:
+/// the fixture's CA pair, in the next CA's files.
+fn put_p256_next_ca(d: &Dirs) {
+    for (from, to) in [("ca.crt", "ca-next.crt"), ("ca.key", "ca-next.key")] {
+        fs::copy(fixture_dir().join(from), d.pki.join(to)).unwrap();
+    }
+}
+
+#[test]
+fn a_p256_next_ca_left_by_an_older_release_is_replaced_by_a_p384_one() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    put_p256_next_ca(&d);
+    let old_next = der_of(&read(&d, "ca-next.crt"));
+    // Published by the older release, as it would have been.
+    publish_ca(&d.public, &[current_ca(&d).der, old_next.clone()]).unwrap();
+
+    let log = run_logged(&c, base() + days(10)).unwrap();
+    assert!(
+        log.contains("The next CA ferrowarden-internal-ca uses ECDSA P-256 with SHA-256, but the configured algorithm (PKI_ALGORITHM) is ecdsa-p384"),
+        "{log}"
+    );
+    assert!(log.contains("must import the bundle again"), "{log}");
+    assert_pair(
+        &d,
+        "ca-next",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP384,
+    );
+    assert_ne!(der_of(&read(&d, "ca-next.crt")).as_ref(), old_next.as_ref());
+    // The bundle holds the current CA and the new next CA, not the old next CA.
+    let bundle = published(&d);
+    assert_eq!(bundle.len(), 2);
+    assert_eq!(bundle[0].as_ref(), current_ca(&d).der.as_ref());
+    assert_eq!(bundle[1].as_ref(), next_ca(&d).der.as_ref());
+    // The current CA is P-384, so nothing else is due: it is not switched out.
+    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    let settled = snapshot(&d);
+    run_logged(&c, base() + days(11)).unwrap();
+    assert_eq!(snapshot(&d), settled);
+}
+
+#[test]
+fn a_run_that_dies_while_replacing_a_wrong_algorithm_next_ca_is_finished_by_the_next_one() {
+    let mut crash_points = 0;
+    for stop_after in 0..10 {
+        let d = dirs();
+        let c = config(&d, LOCAL);
+        run_logged(&c, base()).unwrap();
+        put_p256_next_ca(&d);
+        let now = base() + days(10);
+        STOP_AFTER.with(|s| s.set(Some(stop_after)));
+        let crashed = run_logged(&c, now);
+        STOP_AFTER.with(|s| s.set(None));
+        if crashed.is_ok() {
+            break;
+        }
+        crash_points += 1;
+        // The key goes first: the certificate may be left without its key,
+        // never a key without a way to tell it is not wanted.
+        run_logged(&c, now).unwrap_or_else(|e| panic!("stop after {stop_after}: {e:#}"));
+        // A run that died after both removals leaves a settled install with
+        // no next CA (the current one is not due for renewal); the other
+        // point ends with the new P-384 next CA, as an uninterrupted run does.
+        // The old P-256 one is gone from the files and the bundle either way.
+        let old_next = der_of(&fs::read(fixture_dir().join("ca.crt")).unwrap());
+        assert!(
+            published(&d)
+                .iter()
+                .all(|c| c.as_ref() != old_next.as_ref()),
+            "stop after {stop_after}"
+        );
+        if exists(&d, "ca-next.crt") {
+            assert_pair(
+                &d,
+                "ca-next",
+                KeyAlgorithm::EcdsaP384,
+                KeyAlgorithm::EcdsaP384,
+            );
+            assert_eq!(published(&d).len(), 2, "stop after {stop_after}");
+        } else {
+            assert!(!exists(&d, "ca-next.key"), "stop after {stop_after}");
+            assert_eq!(published(&d).len(), 1, "stop after {stop_after}");
+        }
+    }
+    assert!(crash_points >= 2, "{crash_points}");
+}
+
+#[test]
+fn a_lone_next_certificate_of_the_configured_algorithm_is_still_an_error() {
+    // Only a wrong-algorithm certificate is cleared as a leftover of the
+    // replacement; anything else is a broken pair a person may need.
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let (other_crt, _) = create_ca(base(), CertAlgorithm::EcdsaP384).unwrap();
+    fs::write(d.pki.join("ca-next.crt"), other_crt).unwrap();
+    let before = snapshot(&d);
+    let err = run_logged(&c, base() + days(1)).unwrap_err().to_string();
+    assert!(err.contains("ca-next.key is missing"), "{err}");
+    assert_eq!(snapshot(&d), before);
+}
+
+#[test]
+fn a_run_that_dies_anywhere_in_an_algorithm_switch_is_finished_by_the_next_one() {
+    let t0 = fixture_now();
+    let switch_at = t0 + ALGORITHM_SWITCH_AFTER;
+    let mut crash_points = 0;
+    for stop_after in 0..40 {
+        let d = openssl_volume();
+        let c = config(&d, LOCAL);
+        run_logged(&c, t0).unwrap();
+        let old_ca = der_of(&read(&d, "ca.crt"));
+        let next = next_ca(&d);
+
+        STOP_AFTER.with(|s| s.set(Some(stop_after)));
+        let crashed = run_logged(&c, switch_at);
+        STOP_AFTER.with(|s| s.set(None));
+        if crashed.is_ok() {
+            break;
+        }
+        crash_points += 1;
+
+        run_logged(&c, switch_at).unwrap_or_else(|e| panic!("stop after {stop_after}: {e:#}"));
+        let ca = current_ca(&d);
+        assert_eq!(
+            ca.der.as_ref(),
+            next.der.as_ref(),
+            "stop after {stop_after}"
+        );
+        assert!(
+            !exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"),
+            "stop after {stop_after}"
+        );
+        assert_eq!(
+            der_of(&read(&d, "ca-previous.crt")).as_ref(),
+            old_ca.as_ref(),
+            "stop after {stop_after}"
+        );
+        assert_pair(
+            &d,
+            "vaultwarden",
+            KeyAlgorithm::EcdsaP384,
+            KeyAlgorithm::EcdsaP384,
+        );
+        let leaf = read(&d, "vaultwarden.crt");
+        verify_server_cert(&ca, &der_of(&leaf), &c.sans, switch_at)
+            .unwrap_or_else(|e| panic!("stop after {stop_after}: {e}"));
+        assert!(leaf_ok(&d, &leaf, switch_at), "stop after {stop_after}");
+        let settled = snapshot(&d);
+        run_logged(&c, switch_at).unwrap();
+        assert_eq!(snapshot(&d), settled, "stop after {stop_after}");
+    }
+    assert!(crash_points >= 9, "{crash_points}");
+}
+
+// ── ML-DSA-87 ────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_ml_dsa_87_install_verifies_and_its_keys_load_back() {
+    let d = dirs();
+    let c = config_algo(&d, LOCAL, "ml-dsa-87");
+    let log = run_logged(&c, base()).unwrap();
+    assert!(log.contains("Creating internal CA"), "{log}");
+    assert_pair(&d, "ca", KeyAlgorithm::MlDsa87, KeyAlgorithm::MlDsa87);
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::MlDsa87,
+        KeyAlgorithm::MlDsa87,
+    );
+    assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), base()));
+    for name in ["vaultwarden", "localhost"] {
+        assert!(verifies_with_bundle(
+            &fs::read(d.public.join("ca.crt")).unwrap(),
+            &read(&d, "vaultwarden.crt"),
+            base(),
+            name
+        ));
+    }
+
+    // A second run reads the ML-DSA CA and leaf keys back from disk (rcgen
+    // cannot) and finds everything in order: nothing changes.
+    let settled = snapshot(&d);
+    let log = run_logged(&c, base() + days(1)).unwrap();
+    assert!(log.contains("Internal CA exists"), "{log}");
+    assert!(log.contains("Vaultwarden certificate is valid"), "{log}");
+    assert_eq!(snapshot(&d), settled);
+
+    // The rollover works with an ML-DSA CA: the next CA is prepared and
+    // switched to, and the new leaf is signed with the key read back.
+    run_logged(&c, before_end(300)).unwrap();
+    assert_pair(&d, "ca-next", KeyAlgorithm::MlDsa87, KeyAlgorithm::MlDsa87);
+    run_logged(&c, before_end(60)).unwrap();
+    assert!(!exists(&d, "ca-next.crt"));
+    assert_pair(&d, "ca", KeyAlgorithm::MlDsa87, KeyAlgorithm::MlDsa87);
+    assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), before_end(60)));
+}
+
+#[test]
+fn changing_the_setting_moves_an_install_to_the_new_algorithm() {
+    // P-384 to ML-DSA-87: the leaf is ML-DSA-87 signed by the P-384 CA during
+    // the overlap, then everything is ML-DSA-87.
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    let p384_leaf = read(&d, "vaultwarden.crt");
+    let c = config_algo(&d, LOCAL, "ml-dsa-87");
+
+    let log = run_logged(&c, base() + days(1)).unwrap();
+    assert!(
+        log.contains("uses ECDSA P-384 with SHA-384, but the configured algorithm (PKI_ALGORITHM) is ml-dsa-87 (ML-DSA-87)"),
+        "{log}"
+    );
+    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    assert_pair(&d, "ca-next", KeyAlgorithm::MlDsa87, KeyAlgorithm::MlDsa87);
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::MlDsa87,
+        KeyAlgorithm::EcdsaP384,
+    );
+    let overlap_leaf = read(&d, "vaultwarden.crt");
+    assert!(leaf_ok(&d, &overlap_leaf, base() + days(1)));
+    assert!(leaf_ok(&d, &p384_leaf, base() + days(1)));
+
+    let next_der = next_ca(&d).der;
+    // 30 days after the next CA's start (its notBefore is the day it was made).
+    run_logged(&c, base() + days(31)).unwrap();
+    assert_eq!(der_of(&read(&d, "ca.crt")).as_ref(), next_der.as_ref());
+    assert_pair(&d, "ca", KeyAlgorithm::MlDsa87, KeyAlgorithm::MlDsa87);
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::MlDsa87,
+        KeyAlgorithm::MlDsa87,
+    );
+    assert!(leaf_ok(&d, &overlap_leaf, base() + days(31)));
+    assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), base() + days(31)));
+
+    // And back to P-384 the same way.
+    let back = config(&d, LOCAL);
+    run_logged(&back, base() + days(40)).unwrap();
+    assert_pair(
+        &d,
+        "ca-next",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP384,
+    );
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::MlDsa87,
+    );
+    assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), base() + days(40)));
+    run_logged(&back, base() + days(70)).unwrap();
+    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    assert_pair(
+        &d,
+        "vaultwarden",
+        KeyAlgorithm::EcdsaP384,
+        KeyAlgorithm::EcdsaP384,
+    );
+}
+
+#[test]
+fn a_rustls_handshake_works_with_an_ml_dsa_87_certificate() {
+    let d = dirs();
+    let c = config_algo(&d, "localhost,127.0.0.1", "ml-dsa-87");
+    // The real clock: rustls checks validity against it.
+    run_logged(&c, SystemTime::now()).unwrap();
+    let key = PrivateKeyDer::from_pem_slice(&read(&d, "vaultwarden.key")).unwrap();
+    let server_config = Arc::new(
+        ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der_of(&read(&d, "vaultwarden.crt"))], key)
+            .unwrap(),
+    );
+    let client_config = Arc::new(
+        ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots_from(&read_public(&d)))
+            .with_no_client_auth(),
+    );
+    for name in ["vaultwarden", "localhost"] {
+        let mut client =
+            ClientConnection::new(client_config.clone(), ServerName::try_from(name).unwrap())
+                .unwrap();
+        let mut server = ServerConnection::new(server_config.clone()).unwrap();
+        handshake(&mut client, &mut server).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+fn read_public(d: &Dirs) -> Vec<u8> {
+    fs::read(d.public.join("ca.crt")).unwrap()
 }

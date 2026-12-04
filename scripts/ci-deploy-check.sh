@@ -1060,6 +1060,21 @@ check_vault_certificate() {
     ok "the vault certificate verifies against the published ca.crt"
 }
 
+# The default algorithm is ECDSA P-384 (docs/tls.md, "Changing the algorithm").
+# A fresh stack has a P-384 CA and certificate. An upgraded one keeps its old
+# P-256 CA (check_ca_kept) and, from the first run, has a P-384 next CA in the
+# published bundle beside it and a P-384 certificate.
+check_p384() {
+    local ca="$WORK/ca-p384-$TAG.crt" crt="$WORK/vaultwarden-p384-$TAG.crt" n
+    fetch_ca_and_cert "$ca" "$crt"
+    openssl x509 -in "$(hostpath "$crt")" -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
+        || fail "the vault certificate is not ECDSA P-384"
+    n="$(openssl crl2pkcs7 -nocrl -certfile "$(hostpath "$ca")" 2>/dev/null \
+        | openssl pkcs7 -print_certs -text -noout 2>/dev/null | grep -c "ASN1 OID: secp384r1")"
+    [ "${n:-0}" -ge 1 ] || fail "the published ca.crt holds no ECDSA P-384 CA"
+    ok "the vault certificate and a CA in the published ca.crt are ECDSA P-384"
+}
+
 check_ca_kept() { # file holding the ca.crt from before the upgrade
     local now="$WORK/ca-after-$TAG.crt" crt="$WORK/vaultwarden-after-$TAG.crt"
     fetch_ca_and_cert "$now" "$crt"
@@ -1144,6 +1159,7 @@ stage_fresh() {
     check_environments
     check_hardening ferrowarden,internal-certs,vaultwarden
     check_vault_certificate
+    check_p384
     finish_stage
     say "fresh deploy: passed in $((SECONDS - began)) s"
 }
@@ -1194,6 +1210,7 @@ stage_upgrade() {
     check_forward
     check_ca_kept "$old_ca"
     check_vault_certificate
+    check_p384
     check_environments
     check_hardening ferrowarden,internal-certs,vaultwarden
     finish_stage

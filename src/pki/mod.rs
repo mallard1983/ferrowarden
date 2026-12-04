@@ -15,8 +15,10 @@
 //!   else, so Ferrowarden can trust Vaultwarden without ever seeing a CA
 //!   private key.
 //!
-//! The CA (ECDSA P-256, 10 years) is created once and reused, **including a CA
-//! an older release made with openssl**: existing installs keep their CA.
+//! The CA (10 years) is created once and reused, **including a CA an older
+//! release made with openssl**: existing installs keep their CA. Its key
+//! algorithm is `PKI_ALGORITHM`: ECDSA P-384 with SHA-384 (the default) or
+//! ML-DSA-87 (post-quantum). The server certificate uses the same algorithm.
 //!
 //! The CA is renewed in two phases, with an overlap (docs/tls.md):
 //!
@@ -29,14 +31,25 @@
 //!    key is deleted) so leaves signed before the switch still verify, and the
 //!    Vaultwarden certificate is issued again under the new CA.
 //!
+//! A CA whose key algorithm is not the configured one (an install from before
+//! P-384, or a changed `PKI_ALGORITHM`) is replaced through the same two
+//! phases, without waiting for its expiry: a next CA with the configured
+//! algorithm is prepared and published at once, and the switch happens once it
+//! has been in the published bundle for 30 days, so clients have had time to
+//! import it. A next CA with the wrong algorithm has signed nothing, so it is
+//! discarded and made again. The server certificate is issued again with the
+//! configured algorithm at once, under the current CA; the old and the new CA
+//! are both in the bundle, so clients accept it either way.
+//!
 //! A CA that has already expired is replaced in one run (nothing trusts an
 //! expired CA anyway). A certificate is never signed under an expired CA, and
 //! a leaf never outlives the CA that signed it.
-//! The server certificate (ECDSA P-256, 825 days) is issued again when it is
+//! The server certificate (825 days) is issued again when it is
 //! missing, when it is not valid now or would not verify against the CA 30 days
 //! from now (not yet valid, expiring, expired, or signed by another CA; a leaf
 //! whose CA ends sooner is judged at its CA's end), when
-//! its key file is not the certificate's key, or when the requested names
+//! its key file is not the certificate's key, when its key algorithm is not the
+//! configured one, or when the requested names
 //! changed. A CA with only one of its two files, or whose key is not the
 //! certificate's key, is an error with recovery instructions: it is never
 //! replaced silently.
@@ -58,11 +71,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use rcgen::string::{Ia5String, PrintableString};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, DnValue,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, SanType,
-    SerialNumber, PKCS_ECDSA_P256_SHA256,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, PublicKeyData,
+    SanType, SerialNumber, SignatureAlgorithm, SigningKey, PKCS_ECDSA_P256_SHA256,
+    PKCS_ECDSA_P384_SHA384, PKCS_ML_DSA_87,
 };
 use rustls::pki_types::{
-    pem::PemObject, CertificateDer, IpAddr as PkiIpAddr, ServerName, UnixTime,
+    pem::PemObject, CertificateDer, IpAddr as PkiIpAddr, PrivatePkcs8KeyDer, ServerName, UnixTime,
 };
 use time::OffsetDateTime;
 use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
@@ -81,6 +95,10 @@ const RENEW_WITHIN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub(crate) const CA_RENEW_WITHIN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// The next CA replaces the current one when it has this much time left or less.
 const CA_SWITCH_WITHIN: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// A next CA made because the configured algorithm changed replaces the
+/// current one once it has been published this long: time for clients to
+/// import the bundle that holds it.
+const ALGORITHM_SWITCH_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// A CA made by this code is named `ferrowarden-internal-ca-YYYY` (its
 /// creation year), so two CAs in one bundle never share a subject (path
@@ -132,6 +150,178 @@ pub struct PkiConfig {
     pub hostname: String,
     /// The primary name first, then `VW_EXTRA_SANS` in order.
     pub sans: Vec<SanEntry>,
+    /// The key algorithm of new CAs and certificates (`PKI_ALGORITHM`).
+    pub algorithm: CertAlgorithm,
+}
+
+/// The key algorithm `PKI_ALGORITHM` selects. P-256 is not offered: a CA made
+/// with it by an older release is still loaded, and is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertAlgorithm {
+    /// ECDSA over P-384 with SHA-384 (the default).
+    EcdsaP384,
+    /// ML-DSA-87 (FIPS 204, post-quantum).
+    MlDsa87,
+}
+
+impl CertAlgorithm {
+    /// The value `PKI_ALGORITHM` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::EcdsaP384 => "ecdsa-p384",
+            Self::MlDsa87 => "ml-dsa-87",
+        }
+    }
+
+    /// The algorithm as a message names it.
+    pub fn label(self) -> &'static str {
+        self.key_algorithm().label()
+    }
+
+    fn from_name(value: &str) -> Result<Self> {
+        match value {
+            "ecdsa-p384" => Ok(Self::EcdsaP384),
+            "ml-dsa-87" => Ok(Self::MlDsa87),
+            other => bail!("PKI_ALGORITHM: {other:?} is not a supported algorithm; use ecdsa-p384 or ml-dsa-87"),
+        }
+    }
+
+    fn rcgen(self) -> &'static SignatureAlgorithm {
+        match self {
+            Self::EcdsaP384 => &PKCS_ECDSA_P384_SHA384,
+            Self::MlDsa87 => &PKCS_ML_DSA_87,
+        }
+    }
+
+    fn key_algorithm(self) -> KeyAlgorithm {
+        match self {
+            Self::EcdsaP384 => KeyAlgorithm::EcdsaP384,
+            Self::MlDsa87 => KeyAlgorithm::MlDsa87,
+        }
+    }
+}
+
+/// The algorithm of a key found on disk: the configured ones, P-256 (what
+/// older releases made), or something else (a CA the operator brought).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyAlgorithm {
+    EcdsaP256,
+    EcdsaP384,
+    MlDsa87,
+    Other,
+}
+
+/// AlgorithmIdentifier contents (the OID, then its parameters) of the public
+/// keys this tool knows: id-ecPublicKey with the curve, and ML-DSA-87.
+const SPKI_ECDSA_P256: &[u8] = &[
+    0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D,
+    0x03, 0x01, 0x07,
+];
+const SPKI_ECDSA_P384: &[u8] = &[
+    0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22,
+];
+const SPKI_ML_DSA_87: &[u8] = &[
+    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+];
+
+impl KeyAlgorithm {
+    /// The algorithm of a certificate's public key.
+    fn of_certificate(parts: &CertParts) -> Self {
+        match parts.key_algorithm.as_slice() {
+            SPKI_ECDSA_P256 => Self::EcdsaP256,
+            SPKI_ECDSA_P384 => Self::EcdsaP384,
+            SPKI_ML_DSA_87 => Self::MlDsa87,
+            _ => Self::Other,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::EcdsaP256 => "ECDSA P-256 with SHA-256",
+            Self::EcdsaP384 => "ECDSA P-384 with SHA-384",
+            Self::MlDsa87 => "ML-DSA-87",
+            Self::Other => "an algorithm this tool does not issue",
+        }
+    }
+}
+
+/// A private key read back from disk. rcgen loads and signs with the ECDSA
+/// keys itself but cannot load an ML-DSA key (`KeyPair::from_pem` does not
+/// recognise one), so those are loaded through aws-lc-rs and given to rcgen
+/// through its signing traits.
+enum PkiKey {
+    Rcgen(KeyPair),
+    MlDsa(aws_lc_rs::signature::PqdsaKeyPair),
+}
+
+impl PkiKey {
+    /// Load a PKCS#8 PEM private key of any algorithm this tool knows.
+    fn from_pem(pem: &str) -> Result<Self> {
+        match KeyPair::from_pem(pem) {
+            Ok(key) => Ok(Self::Rcgen(key)),
+            Err(rcgen_error) => {
+                let der = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
+                    .map_err(|_| anyhow!("{rcgen_error}"))?;
+                aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(
+                    &aws_lc_rs::signature::ML_DSA_87_SIGNING,
+                    der.secret_pkcs8_der(),
+                )
+                .map(Self::MlDsa)
+                .map_err(|_| anyhow!("{rcgen_error}"))
+            }
+        }
+    }
+
+    /// The public key as it sits in the certificate's SubjectPublicKeyInfo.
+    fn public_key_raw(&self) -> &[u8] {
+        self.der_bytes()
+    }
+
+    fn algorithm(&self) -> KeyAlgorithm {
+        match self {
+            Self::MlDsa(_) => KeyAlgorithm::MlDsa87,
+            Self::Rcgen(key) => {
+                let alg = key.algorithm();
+                if alg == &PKCS_ECDSA_P256_SHA256 {
+                    KeyAlgorithm::EcdsaP256
+                } else if alg == &PKCS_ECDSA_P384_SHA384 {
+                    KeyAlgorithm::EcdsaP384
+                } else {
+                    KeyAlgorithm::Other
+                }
+            }
+        }
+    }
+}
+
+impl PublicKeyData for PkiKey {
+    fn der_bytes(&self) -> &[u8] {
+        match self {
+            Self::Rcgen(key) => key.der_bytes(),
+            Self::MlDsa(key) => aws_lc_rs::signature::KeyPair::public_key(key).as_ref(),
+        }
+    }
+
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        match self {
+            Self::Rcgen(key) => PublicKeyData::algorithm(key),
+            Self::MlDsa(_) => &PKCS_ML_DSA_87,
+        }
+    }
+}
+
+impl SigningKey for PkiKey {
+    fn sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, rcgen::Error> {
+        match self {
+            Self::Rcgen(key) => key.sign(msg),
+            Self::MlDsa(key) => {
+                let mut signature = vec![0; key.algorithm().signature_len()];
+                key.sign(msg, &mut signature)
+                    .map_err(|_| rcgen::Error::RingUnspecified)?;
+                Ok(signature)
+            }
+        }
+    }
 }
 
 /// Whether `name` is a DNS name a certificate can carry: dot-separated labels
@@ -220,11 +410,13 @@ impl PkiConfig {
             text: hostname.clone(),
         }];
         sans.extend(parse_extra_sans(&get("VW_EXTRA_SANS", ""))?);
+        let algorithm = CertAlgorithm::from_name(&get("PKI_ALGORITHM", "ecdsa-p384"))?;
         Ok(Self {
             pki_dir: PathBuf::from(get("PKI_DIR", "/pki")),
             ca_public_dir: PathBuf::from(get("CA_PUBLIC_DIR", "/ca-public")),
             hostname,
             sans,
+            algorithm,
         })
     }
 
@@ -334,7 +526,8 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     match (crt_present, key_present) {
         (false, false) => {
             say(log, "[certs] Creating internal CA")?;
-            let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
+            let (cert_pem, key_pem) =
+                create_ca_avoiding(now, &bundle_ca_names(&paths), config.algorithm)?;
             // data-inventory: pki-ca
             write_ca_pair(&paths.ca_key, &paths.ca_crt, &cert_pem, &key_pem)?;
             new_ca = true;
@@ -357,15 +550,45 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     }
 
     let mut ca = load_ca(&paths.ca_crt, &paths.ca_key)?;
-    discard_interrupted_prepare(&paths, log)?;
+    let mut next_replaced = discard_interrupted_prepare(&paths, config.algorithm, log)?;
     let mut next = load_next_ca(&paths, now_s)?;
 
-    // Phase 1, prepare: the CA ends within a year and no next CA exists.
+    // A next CA with another algorithm than the configured one (an older
+    // release made it, or the setting changed) has signed nothing: it is
+    // replaced by one with the configured algorithm, in this same run.
+    if let Some(n) = next.take_if(|n| n.key.algorithm() != config.algorithm.key_algorithm()) {
+        next_replaced = true;
+        say(
+            log,
+            &format!(
+                "[certs] The next CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({}). It has not signed anything, so it is replaced with a new next CA. The old one was in the published ca.crt bundle: clients that imported it must import the bundle again",
+                ca_name(&n.parts),
+                n.key.algorithm().label(),
+                config.algorithm.name(),
+                config.algorithm.label()
+            ),
+        )?;
+        // Key first, like the switch: a run that dies between the two leaves a
+        // certificate without a key, which `discard_interrupted_prepare` clears.
+        // data-inventory: pki-ca-next
+        remove_if_exists(&paths.next_key)?;
+        checkpoint()?;
+        // data-inventory: pki-ca-next
+        remove_if_exists(&paths.next_crt)?;
+        checkpoint()?;
+    }
+
+    // Phase 1, prepare: the CA ends within a year, or its key algorithm is not
+    // the configured one, and no next CA exists.
     let remaining = ca.parts.not_after - now_s;
     let expired = remaining <= 0;
+    let algorithm_differs = ca.key.algorithm() != config.algorithm.key_algorithm();
     let mut next_created_now = false;
-    if next.is_none() && remaining <= secs_i64(CA_RENEW_WITHIN) {
-        let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
+    if next.is_none()
+        && (remaining <= secs_i64(CA_RENEW_WITHIN) || algorithm_differs || next_replaced)
+    {
+        let (cert_pem, key_pem) =
+            create_ca_avoiding(now, &bundle_ca_names(&paths), config.algorithm)?;
         // data-inventory: pki-ca-next
         write_ca_pair(&paths.next_key, &paths.next_crt, &cert_pem, &key_pem)?;
         let created = load_ca_with(&paths.next_crt, &paths.next_key, NEXT_CA_RESTART)?;
@@ -377,6 +600,23 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
                     ca_name(&ca.parts),
                     date(ca.parts.not_after),
                     ca_name(&created.parts)
+                ),
+            )?;
+        } else if algorithm_differs {
+            // The switch is due 30 days after this run, or when the current CA
+            // has 90 days left if that comes first.
+            let switch_at = (now_s + secs_i64(ALGORITHM_SWITCH_AFTER))
+                .min(ca.parts.not_after - secs_i64(CA_SWITCH_WITHIN));
+            say(
+                log,
+                &format!(
+                    "[certs] The internal CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({}). Created the next CA ({}) with that algorithm and added it to the published ca.crt bundle. Anyone who imported ca.crt (a browser, an operating system trust store, another service) must import the published bundle now; the switch to the new CA happens on the first run on or after {}, so clients have time to take the bundle",
+                    ca_name(&ca.parts),
+                    ca.key.algorithm().label(),
+                    config.algorithm.name(),
+                    config.algorithm.label(),
+                    ca_name(&created.parts),
+                    date(switch_at)
                 ),
             )?;
         } else {
@@ -401,8 +641,17 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     // the current CA has already expired; otherwise clients get one run (the
     // next start) to pick up the bundle first.
     let mut renewed = false;
-    let switch_due = remaining <= secs_i64(CA_SWITCH_WITHIN) && (expired || !next_created_now);
-    if switch_due {
+    //
+    // Besides that, a CA whose algorithm is not the configured one is switched
+    // out once the next CA (with the configured algorithm) has been published
+    // for `ALGORITHM_SWITCH_AFTER`.
+    let expiry_due = remaining <= secs_i64(CA_SWITCH_WITHIN) && (expired || !next_created_now);
+    let algorithm_due = algorithm_differs
+        && !next_created_now
+        && next
+            .as_ref()
+            .is_some_and(|n| n.key.algorithm() == config.algorithm.key_algorithm());
+    if expiry_due || algorithm_due {
         if let Some(n) = next.take() {
             if n.parts.not_before > now_s {
                 // A CA that is not valid yet cannot sign anything now.
@@ -423,6 +672,20 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
                     &format!(
                         "[certs] Not switching yet: the next CA {} was not in the published ca.crt. Publishing the bundle now; the switch happens on a later run, so clients can take the bundle first",
                         ca_name(&n.parts)
+                    ),
+                )?;
+                next = Some(n);
+            } else if !expiry_due && n.parts.not_before + secs_i64(ALGORITHM_SWITCH_AFTER) > now_s {
+                say(
+                    log,
+                    &format!(
+                        "[certs] Not switching to the next CA {} yet: the internal CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({}). The switch happens on the first run on or after {}, 30 days after the next CA was published",
+                        ca_name(&n.parts),
+                        ca_name(&ca.parts),
+                        ca.key.algorithm().label(),
+                        config.algorithm.name(),
+                        config.algorithm.label(),
+                        date(n.parts.not_before + secs_i64(ALGORITHM_SWITCH_AFTER))
                     ),
                 )?;
                 next = Some(n);
@@ -558,7 +821,18 @@ const NEXT_CA_RESTART: &str = "to make a new next CA, remove ca-next.crt and ca-
 /// switch removes `ca-next.key` before `ca-next.crt`. That key never signed
 /// anything and its certificate was never published, so it is removed and the
 /// preparation is done again.
-fn discard_interrupted_prepare(paths: &Paths, log: &mut dyn Write) -> Result<()> {
+///
+/// A next CA with the wrong algorithm is replaced by removing its key first, so
+/// a run that died between the two removals leaves a lone `ca-next.crt`. That
+/// is cleared here too, but only when its algorithm is not the configured one:
+/// any other lone certificate is a broken pair a person may need. Returns
+/// whether it cleared such a certificate: the replacement is then finished by
+/// making the new next CA, as the run that died would have.
+fn discard_interrupted_prepare(
+    paths: &Paths,
+    algorithm: CertAlgorithm,
+    log: &mut dyn Write,
+) -> Result<bool> {
     let key_present = paths
         .next_key
         .try_exists()
@@ -575,7 +849,23 @@ fn discard_interrupted_prepare(paths: &Paths, log: &mut dyn Write) -> Result<()>
             "[certs] Removed ca-next.key left without its certificate by an interrupted preparation; the next CA is made again",
         )?;
     }
-    Ok(())
+    if crt_present && !key_present {
+        let wrong_algorithm = fs::read(&paths.next_crt)
+            .ok()
+            .and_then(|pem| pem_to_der(&pem, CA_NEXT_CRT).ok())
+            .and_then(|der| der::parse_cert(&der).ok())
+            .is_some_and(|parts| KeyAlgorithm::of_certificate(&parts) != algorithm.key_algorithm());
+        if wrong_algorithm {
+            // data-inventory: pki-ca-next
+            remove_if_exists(&paths.next_crt)?;
+            say(
+                log,
+                "[certs] Removed ca-next.crt left without its key by an interrupted replacement of a next CA with the wrong algorithm; the next CA is made again",
+            )?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The next CA, if there is one. One file of the pair missing, a key that is
@@ -749,7 +1039,7 @@ fn finish_interrupted_switch(paths: &Paths, log: &mut dyn Write) -> Result<()> {
     let Ok(key_pem) = fs::read_to_string(&paths.ca_key) else {
         return Ok(());
     };
-    let Ok(ca_key) = KeyPair::from_pem(&key_pem) else {
+    let Ok(ca_key) = PkiKey::from_pem(&key_pem) else {
         return Ok(());
     };
     let Ok(next_der) = pem_to_der(&next_pem, CA_NEXT_CRT) else {
@@ -774,7 +1064,7 @@ fn finish_interrupted_switch(paths: &Paths, log: &mut dyn Write) -> Result<()> {
 struct Ca {
     der: CertificateDer<'static>,
     parts: CertParts,
-    key: KeyPair,
+    key: PkiKey,
 }
 
 fn offset_time(t: SystemTime) -> Result<OffsetDateTime> {
@@ -848,8 +1138,8 @@ fn random_serial() -> Result<SerialNumber> {
 
 /// Create the CA: returns the certificate PEM and the key PEM (PKCS#8).
 #[cfg(test)]
-fn create_ca(now: SystemTime) -> Result<(String, String)> {
-    create_ca_avoiding(now, &[])
+fn create_ca(now: SystemTime, algorithm: CertAlgorithm) -> Result<(String, String)> {
+    create_ca_avoiding(now, &[], algorithm)
 }
 
 /// The name for a new CA: `ferrowarden-internal-ca-YYYY`, with `-2`, `-3`, ...
@@ -867,8 +1157,12 @@ fn unique_ca_name(year: i32, taken: &[String]) -> String {
 }
 
 /// [`create_ca`] with a name that differs from every name in `taken`.
-fn create_ca_avoiding(now: SystemTime, taken: &[String]) -> Result<(String, String)> {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generating the CA key")?;
+fn create_ca_avoiding(
+    now: SystemTime,
+    taken: &[String],
+    algorithm: CertAlgorithm,
+) -> Result<(String, String)> {
+    let key = KeyPair::generate_for(algorithm.rcgen()).context("generating the CA key")?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(
@@ -908,9 +1202,9 @@ fn load_ca_with(crt_path: &Path, key_path: &Path, restart: &str) -> Result<Ca> {
         fs::read_to_string(key_path).with_context(|| format!("reading {}", key_path.display()))?;
     let der = pem_to_der(&crt, &crt_path.display().to_string())?;
     let parts = der::parse_cert(&der).map_err(|e| anyhow!("{}: {e}", crt_path.display()))?;
-    let key = KeyPair::from_pem(&key_pem).map_err(|e| {
+    let key = PkiKey::from_pem(&key_pem).map_err(|e| {
         anyhow!(
-            "{} is not a usable PKCS#8 ECDSA private key ({e}); {restart}",
+            "{} is not a usable PKCS#8 private key ({e}); {restart}",
             key_path.display()
         )
     })?;
@@ -927,7 +1221,7 @@ fn load_ca_with(crt_path: &Path, key_path: &Path, restart: &str) -> Result<Ca> {
 /// The signing identity of an existing CA: its key, a subject name that
 /// encodes byte for byte like the certificate's subject, and its subject key
 /// identifier (which becomes the authority key identifier of what it signs).
-fn ca_issuer(ca: &Ca) -> Result<Issuer<'_, &KeyPair>> {
+fn ca_issuer(ca: &Ca) -> Result<Issuer<'_, &PkiKey>> {
     let mut dn = DistinguishedName::new();
     for entry in &ca.parts.subject {
         let value = match entry.kind {
@@ -1086,9 +1380,17 @@ fn server_cert_problem(
     }
     match fs::read_to_string(key_path)
         .map_err(|e| e.to_string())
-        .and_then(|pem| KeyPair::from_pem(&pem).map_err(|e| e.to_string()))
+        .and_then(|pem| PkiKey::from_pem(&pem).map_err(|e| e.to_string()))
     {
-        Ok(key) if key.public_key_raw() == leaf.public_key.as_slice() => {}
+        Ok(key) if key.public_key_raw() == leaf.public_key.as_slice() => {
+            if key.algorithm() != config.algorithm.key_algorithm() {
+                return Some(format!(
+                    "Vaultwarden certificate uses {}; the configured algorithm is {}",
+                    key.algorithm().label(),
+                    config.algorithm.label()
+                ));
+            }
+        }
         Ok(_) => return Some("Vaultwarden key does not match its certificate".into()),
         Err(_) => return Some("Vaultwarden key cannot be read".into()),
     }
@@ -1116,8 +1418,8 @@ fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(St
             date(ca.parts.not_before)
         );
     }
-    let key =
-        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generating the Vaultwarden key")?;
+    let key = KeyPair::generate_for(config.algorithm.rcgen())
+        .context("generating the Vaultwarden key")?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, config.hostname.as_str());
