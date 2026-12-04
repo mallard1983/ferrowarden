@@ -841,3 +841,52 @@ fn the_keys_command_runs_only_untag_sha256_on_a_configured_file() {
     assert_eq!(code, 0);
     assert!(out.contains("already has no sha256: tag"), "{out}");
 }
+
+/// Every spelling of one key file takes the same lock: `..` here, and a
+/// directory symlink below.
+#[test]
+fn two_spellings_of_one_key_file_share_one_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    let _held = lock(&path).unwrap();
+    let other = dir.path().join("sub").join("..").join("keys.json");
+    assert_eq!(lock(&other).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_file_reached_through_a_directory_symlink_shares_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let _held = lock(&real.join("keys.json")).unwrap();
+    assert_eq!(
+        lock(&link.join("keys.json")).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+/// A save replaces the file by a rename: a symlinked or hard-linked key file
+/// would split into two files with two locks, so it is refused.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_or_hard_linked_key_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("keys.json");
+    std::fs::write(&real, "[]").unwrap();
+    let sym = dir.path().join("sym.json");
+    std::os::unix::fs::symlink(&real, &sym).unwrap();
+    let err = lock(&sym).unwrap_err().to_string();
+    assert!(err.contains("is a symlink"), "{err}");
+
+    let hard = dir.path().join("hard.json");
+    std::fs::hard_link(&real, &hard).unwrap();
+    for name in [&real, &hard] {
+        let err = lock(name).unwrap_err().to_string();
+        assert!(err.contains("2 names (hard links)"), "{err}");
+    }
+    std::fs::remove_file(&hard).unwrap();
+    assert!(lock(&real).is_ok());
+}

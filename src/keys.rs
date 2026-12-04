@@ -361,18 +361,62 @@ pub struct KeyFileLock {
     _file: std::fs::File,
 }
 
-/// The sidecar lock of the store at `path`: the same path with `.lock`
-/// added (`agent_keys.json.lock`). A store is replaced by a rename, so it
-/// cannot itself be what is locked. The key file, the approver store and the
-/// local accounts all lock this way, and startup refuses a configuration in
-/// which any of these files is another one ([`crate::config::Config::check_store_paths`]).
+/// The sidecar lock of the store at `path`: `.lock` added to its name
+/// (`agent_keys.json.lock`), in its directory as resolved (symlinks, `..`,
+/// a relative path), so every spelling of one file has the same lock. A
+/// store is replaced by a rename, so it cannot itself be what is locked. The
+/// key file, the approver store and the local accounts all lock this way;
+/// [`refuse_aliases`] refuses the names a lock path cannot cover, and startup
+/// refuses a configuration in which any of these files is another one
+/// ([`crate::config::Config::check_store_paths`]).
 pub fn lock_path(path: &Path) -> io::Result<std::path::PathBuf> {
     let mut lock_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?
         .to_os_string();
     lock_name.push(".lock");
-    Ok(path.with_file_name(lock_name))
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = crate::approvers::resolved(dir).unwrap_or_else(|| dir.to_path_buf());
+    Ok(dir.join(lock_name))
+}
+
+/// Refuse a store at `path` that is a symlink, or (Unix) a file with more
+/// than one name (a hard link). A save replaces the file by a rename, which
+/// would turn the link into a file of its own and leave two copies that
+/// drift apart, each with its own lock. Nothing there yet is fine.
+pub fn refuse_aliases(path: &Path) -> io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a symlink: a save would replace the link with a file of its own. Set the path to the file it points to",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} has {} names (hard links): a save would split them into two files. Remove the other names",
+                    path.display(),
+                    meta.nlink()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Take the [`KeyFileLock`] of the key file at `path`, without waiting: if
@@ -381,6 +425,7 @@ pub fn lock_path(path: &Path) -> io::Result<std::path::PathBuf> {
 /// removed: it holds nothing, and removing it would let two processes lock
 /// two different files.
 pub fn lock(path: &Path) -> io::Result<KeyFileLock> {
+    refuse_aliases(path)?;
     let lock_path = lock_path(path)?;
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         // data-inventory: agent-keys-lock

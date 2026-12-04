@@ -290,6 +290,7 @@ impl LocalAccounts {
         };
         // The sidecar lock file: the store itself is replaced by a rename, so
         // it cannot be the thing that is locked.
+        crate::keys::refuse_aliases(path)?;
         let lock_path = crate::keys::lock_path(path)?;
         if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             // data-inventory: ui-accounts-file
