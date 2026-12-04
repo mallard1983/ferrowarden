@@ -1782,9 +1782,66 @@ impl Config {
         out
     }
 
+    /// The files the server writes at a configured place, each with the
+    /// store it belongs to (`None`: the server's own) and a name for messages:
+    /// the three stores and their locks, the reminder state and the KV id key
+    /// beside the key file, and the event file with its rotated copies
+    /// (docs/data-inventory.md).
+    fn written_files(&self) -> Vec<(Option<Store>, String, PathBuf)> {
+        let approvers =
+            crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref());
+        let accounts = crate::ui::local_accounts::store_path(
+            self.ui.local_accounts_file.as_deref(),
+            self.approvers_file.as_deref(),
+            self.keys_file.as_deref(),
+        );
+        let mut files = Vec::new();
+        for (store, name, path) in [
+            (Store::Keys, "keys_file", self.keys_file.clone()),
+            (Store::Approvers, "the approver store", approvers),
+            (Store::LocalAccounts, "ui.local_accounts_file", accounts),
+        ] {
+            let Some(path) = path else { continue };
+            if let Ok(lock) = crate::keys::lock_path(&path) {
+                files.push((Some(store), format!("the lock of {name}"), lock));
+            }
+            files.push((Some(store), name.to_string(), path));
+        }
+        if let Some(keys) = self.keys_file.as_deref() {
+            let dir = keys
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            files.push((
+                None,
+                "the reminder state".to_string(),
+                dir.join(crate::reminders::STATE_FILE_NAME),
+            ));
+            if self.vault.backend == VaultBackend::Kv {
+                files.push((
+                    None,
+                    "the KV id key".to_string(),
+                    dir.join(crate::vault::kv::map::ID_KEY_FILE),
+                ));
+            }
+        }
+        if !self.events.file.is_empty() {
+            let file = PathBuf::from(&self.events.file);
+            for n in 1..=self.events.file_keep {
+                let mut rotated = file.clone().into_os_string();
+                rotated.push(format!(".{n}"));
+                files.push((None, format!("events.file's copy .{n}"), rotated.into()));
+            }
+            files.push((None, "events.file".to_string(), file));
+        }
+        files
+    }
+
     /// The key store, the approver store and the local accounts are three
-    /// different files, and none of them is another's sidecar lock
-    /// (`<file>.lock`). Startup checks every pair (`None`); the `approver`,
+    /// different files, and every file the server writes at a configured
+    /// place ([`Self::written_files`]: these, their sidecar locks
+    /// `<file>.lock`, the reminder state, the KV id key, the event file and
+    /// its rotated copies) is its own. Startup checks every pair (`None`); the `approver`,
     /// `ui-account` and `keys` commands check the pairs that hold the store
     /// they write, so a mistake in two other paths does not stop them.
     pub fn check_store_paths(&self, only: Option<Store>) -> FerroResult<()> {
@@ -1837,34 +1894,21 @@ impl Config {
             }
         }
 
-        // Each store is replaced by a rename under its own sidecar lock
-        // (`<file>.lock`, [`crate::keys::lock_path`]): a store at another's lock
-        // would replace the file that lock is held on, and two processes could
-        // then hold "the" lock at once. Every one of these files must be its own.
-        let approvers =
-            crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref());
-        let accounts = crate::ui::local_accounts::store_path(
-            self.ui.local_accounts_file.as_deref(),
-            self.approvers_file.as_deref(),
-            self.keys_file.as_deref(),
-        );
-        let mut files: Vec<(Store, String, PathBuf)> = Vec::new();
-        for (store, name, path) in [
-            (Store::Keys, "keys_file", self.keys_file.clone()),
-            (Store::Approvers, "the approver store", approvers),
-            (Store::LocalAccounts, "ui.local_accounts_file", accounts),
-        ] {
-            let Some(path) = path else { continue };
-            if let Ok(lock) = crate::keys::lock_path(&path) {
-                files.push((store, format!("the lock of {name}"), lock));
-            }
-            files.push((store, name.to_string(), path));
-        }
+        // Every file the server writes at a configured place must be its own.
+        // Each store is replaced by a rename under its sidecar lock
+        // (`<file>.lock`, [`crate::keys::lock_path`]): a store, or the event
+        // file (which rotation renames), at another's lock would replace the
+        // file that lock is held on, and two processes could then hold "the"
+        // lock at once.
+        let files = self.written_files();
         for (i, (store_a, name_a, a)) in files.iter().enumerate() {
             for (store_b, name_b, b) in &files[i + 1..] {
-                if (checks(*store_a) || checks(*store_b)) && crate::approvers::same_file(a, b) {
+                let involved = only.is_none()
+                    || store_a.is_some_and(&checks)
+                    || store_b.is_some_and(&checks);
+                if involved && crate::approvers::same_file(a, b) {
                     return Err(FerroError::Config(format!(
-                        "{name_a} ({}) and {name_b} ({}) resolve to the same file: give each store its own path",
+                        "{name_a} ({}) and {name_b} ({}) resolve to the same file: give each its own path",
                         a.display(),
                         b.display()
                     )));

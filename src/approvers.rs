@@ -311,19 +311,46 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
-        // One does not exist yet: compare the canonical directory and name.
-        _ => {
-            let norm = |p: &Path| {
-                let name = p.file_name()?.to_os_string();
-                let dir = p
-                    .parent()
-                    .filter(|d| !d.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                Some(std::fs::canonicalize(dir).ok()?.join(name))
-            };
-            matches!((norm(a), norm(b)), (Some(x), Some(y)) if x == y)
+        // One does not exist yet: compare where each would be.
+        _ => matches!((resolved(a), resolved(b)), (Some(x), Some(y)) if x == y),
+    }
+}
+
+/// Where `path` is or would be: its nearest existing ancestor canonicalized
+/// (symlinks resolved), with the rest of the path appended. A relative path
+/// is taken from the current directory, so `data/x` and its absolute form
+/// resolve alike even when `data` does not exist yet. `.` and `..` are
+/// applied to the path as written first.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut clean = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
         }
     }
+    let mut existing = clean.as_path();
+    let mut rest = Vec::new();
+    let mut base = loop {
+        if let Ok(found) = std::fs::canonicalize(existing) {
+            break found;
+        }
+        rest.push(existing.file_name()?.to_os_string());
+        existing = existing.parent()?;
+    };
+    for part in rest.iter().rev() {
+        base.push(part);
+    }
+    Some(base)
 }
 
 fn lock_of(c: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {

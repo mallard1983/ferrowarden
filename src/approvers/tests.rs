@@ -646,6 +646,26 @@ fn the_store_is_never_the_key_file() {
     assert!(!same_file(&keys, &dir.path().join("other.json")));
 }
 
+#[test]
+fn same_file_sees_aliases_below_a_directory_that_does_not_exist_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let x = missing.join("x.json");
+    assert!(same_file(&x, &missing.join(".").join("x.json")));
+    assert!(same_file(
+        &x,
+        &missing.join("sub").join("..").join("x.json")
+    ));
+    assert!(!same_file(&x, &missing.join("y.json")));
+    // A relative path and its absolute form, with nothing on disk.
+    let relative = Path::new("target")
+        .join(format!("fw-missing-{}", uuid::Uuid::new_v4().simple()))
+        .join("x.json");
+    let absolute = std::env::current_dir().unwrap().join(&relative);
+    assert!(same_file(&relative, &absolute));
+    assert!(!relative.parent().unwrap().exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_file_that_others_can_read_is_refused_with_the_fix() {

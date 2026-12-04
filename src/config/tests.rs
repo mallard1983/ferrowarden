@@ -2175,6 +2175,36 @@ fn no_store_may_be_another_stores_lock() {
 }
 
 #[test]
+fn the_event_file_and_the_files_beside_the_key_file_are_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+    assert!(c.check_store_paths(None).is_ok());
+
+    // The event file at the key file's lock: a rotation would rename the
+    // file the server holds its lock on.
+    c.events.file = at("agent_keys.json.lock").to_string_lossy().into_owned();
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("the lock of keys_file"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    assert!(c.validate().is_err());
+
+    // A rotated copy of the event file on the approver store.
+    c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+    c.approvers_file = Some(at("events.jsonl.3"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("copy .3"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+    c.approvers_file = None;
+
+    // The approver store on the reminder state beside the key file.
+    c.approvers_file = Some(at("reminders_state.json"));
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+}
+
+#[test]
 fn debug_of_the_whole_config_shows_no_secret() {
     let admin = crate::test_values::random_secret();
     let metrics = crate::test_values::random_secret();
