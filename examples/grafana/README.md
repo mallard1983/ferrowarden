@@ -20,7 +20,7 @@ examples/
 | Traffic | Forward requests by outcome; blocked and failed requests by reason; forward latency (p50, p95); upstream response size (p50, p95); requests by agent key |
 | Security | Authentication failures by kind (agent, admin, ui, metrics); rate-limited requests by limiter; the number of agent keys |
 | Vault | Locked or unlocked; credentials in the cache; time since the last sync; items the native backend left out |
-| Notifications and events | Notifications by sender and result; dropped events (event sinks, and metrics) |
+| Notifications and events | Notifications by sender and result; dropped events (event sinks, and metrics); failed writes of each event sink (stdout, file, syslog) |
 
 It has two variables: **Data source** (any Prometheus data source; no UID is built in, so the dashboard imports anywhere) and **Instance** (one or more Ferrowarden instances, or all). The per-credential counter of [`metrics.credential_labels`](../../docs/metrics.md#credential-names-as-labels-opt-in) has no panel: it is off by default and the names it uses reveal what the vault holds.
 
@@ -65,5 +65,6 @@ The dashboard and the Compose example were run against the Ferrowarden test stac
 - Every panel query of the dashboard, with `$instance` and `$__rate_interval` filled in, returned data from Prometheus's HTTP API (`/api/v1/query`).
 - Grafana 13.2.7 started with the provisioning files in this folder, loaded the dashboard without errors, and the same queries answered through Grafana's own data source API (`/api/ds/query`).
 - The dashboard was also imported through the HTTP API (`POST /api/dashboards/db`) into a Grafana with a provisioned data source.
+- The "Event sink failures" panel, added in 0.4.0, was checked the same way against the 0.4.0 development test stack: Prometheus 3.15.1 returned one series per configured sink (`file` and `stdout`, both at zero), and Grafana 13.2.7 loaded the dashboard and answered the panel's query through `/api/ds/query`.
 
 The dashboard JSON was not exported from a Grafana session, so it holds no data source UID or panel ID from anyone's installation.
