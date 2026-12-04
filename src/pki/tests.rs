@@ -2477,12 +2477,7 @@ fn a_p256_install_is_moved_to_p384_through_the_rollover() {
     // The 30 days count from this run, which saw the next CA in the bundle.
     assert_eq!(
         String::from_utf8(read(&d, "ca-next.published")).unwrap(),
-        format!(
-            "{} {}
-",
-            secs(t0),
-            cert_digest(&next_der)
-        )
+        format!("{} {}\n", secs(t0), cert_digest(&next_der))
     );
 
     // Day 29: nothing changes; the log says when the switch happens.
@@ -3434,4 +3429,36 @@ fn a_second_run_waits_for_the_first_to_finish() {
         "the clock was read before the lock was held"
     );
     assert!(log.contains("[certs] Done"), "{log}");
+}
+
+#[test]
+fn the_publication_time_is_read_after_the_bundle_is_written() {
+    // Time the run spends before it writes the bundle gives clients nothing:
+    // the record holds the time read once the bundle is written.
+    let t0 = fixture_now();
+    let d = openssl_volume();
+    let c = config(&d, LOCAL);
+    let reads = std::cell::Cell::new(0);
+    let clock = || {
+        reads.set(reads.get() + 1);
+        // The first read is the run's start; any later one comes after a stall.
+        if reads.get() == 1 {
+            t0
+        } else {
+            t0 + days(5)
+        }
+    };
+    let mut log = Vec::new();
+    run(&c, &clock, &mut log).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert_eq!(
+        String::from_utf8(read(&d, "ca-next.published")).unwrap(),
+        format!("{} {}\n", secs(t0 + days(5)), cert_digest(&next_ca(&d).der))
+    );
+    assert!(log.contains(&date(secs(t0 + days(35)))), "{log}");
+    // 30 days after the run started is too early.
+    let log = run_logged(&c, t0 + days(31)).unwrap();
+    assert!(log.contains("Not switching to the next CA"), "{log}");
+    let log = run_logged(&c, t0 + days(35)).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
 }

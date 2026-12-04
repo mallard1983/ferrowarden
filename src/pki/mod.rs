@@ -870,9 +870,20 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     // data-inventory: pki-ca-public
     publish_ca(&config.ca_public_dir, &bundle)?;
     checkpoint()?;
-    if let (Some(at), Some(n)) = (first_published, next.as_ref()) {
-        write_next_published(&paths, at, n, false)?;
-    }
+    // Confirmed with the time the bundle was written, read now: time this run
+    // spent before publishing gave clients nothing. A pending record of an
+    // earlier run that died after publishing keeps that run's time.
+    let first_published = match (first_published, next.as_ref()) {
+        (Some(staged), Some(n)) => {
+            let at = match staged {
+                Staged::Recovered(at) => at,
+                Staged::New(at) => unix_secs(clock())?.max(at),
+            };
+            write_next_published(&paths, at, n, false)?;
+            Some(at)
+        }
+        _ => None,
+    };
     say(
         log,
         &format!(
@@ -1197,6 +1208,16 @@ fn algorithm_switch_at(published_at: i64, ca: &Ca) -> i64 {
         .min(ca.parts.not_after - secs_i64(CA_SWITCH_WITHIN))
 }
 
+/// A first publication that `stage_next_published` marked pending.
+#[derive(Debug, Clone, Copy)]
+enum Staged {
+    /// This run publishes the next CA first; `run` confirms the record with
+    /// the time the bundle was written, read again then.
+    New(i64),
+    /// An earlier run published it and died before confirming: its time.
+    Recovered(i64),
+}
+
 /// Just before the bundle is published: the time this run records as the first
 /// publication of the next CA, marked pending in `ca-next.published` (`run`
 /// confirms it once the bundle is written), or `None` when the record stands.
@@ -1217,7 +1238,7 @@ fn stage_next_published(
     public_dir: &Path,
     next: Option<&Ca>,
     now_s: i64,
-) -> Result<Option<i64>> {
+) -> Result<Option<Staged>> {
     let Some(n) = next else {
         let present = paths
             .next_published
@@ -1230,22 +1251,22 @@ fn stage_next_published(
         }
         return Ok(None);
     };
-    let at = match read_next_published(paths, &n.der) {
-        None => now_s,
-        Some(r) if r.pending && is_published(public_dir, &n.der) => r.at,
-        Some(r) if r.pending => now_s,
+    let staged = match read_next_published(paths, &n.der) {
+        None => Staged::New(now_s),
+        Some(r) if r.pending && is_published(public_dir, &n.der) => Staged::Recovered(r.at),
+        Some(r) if r.pending => Staged::New(now_s),
         Some(_) => return Ok(None),
     };
+    let (Staged::New(at) | Staged::Recovered(at)) = staged;
     write_next_published(paths, at, n, true)?;
-    Ok(Some(at))
+    Ok(Some(staged))
 }
 
 /// Write `ca-next.published` for `next`: `at`, the certificate's digest, and
 /// `pending` until the bundle holding it is written.
 fn write_next_published(paths: &Paths, at: i64, next: &Ca, pending: bool) -> Result<()> {
     let line = format!(
-        "{at} {}{}
-",
+        "{at} {}{}\n",
         cert_digest(&next.der),
         if pending { " pending" } else { "" }
     );
