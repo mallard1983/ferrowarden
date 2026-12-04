@@ -167,16 +167,29 @@ Release 0.3.x stored a token's SHA-256 as bare hex. This release reads such an e
 0.3.x reads `token_hash` as plain text, so once the file has been saved by this release, 0.3.x starts but none of its keys authenticate. Restoring a backup from before the upgrade loses every key change made since. To go back without losing them, take the tag off the old keys, with the stack stopped (`ferrowarden_ferrowarden-keys` is the volume for Compose project `ferrowarden`; use yours):
 
 ```sh
-docker compose stop ferrowarden && docker run --rm -v ferrowarden_ferrowarden-keys:/data alpine sh -c '
-set -e; f=/data/agent_keys.json; t="$f.untagged"; k="\"token_hash\"[[:space:]]*:[[:space:]]*\""
-cp -p "$f" "$t"
-sed "s/${k}sha256:/\"token_hash\": \"/g" "$f" > "$t"
-[ "$(grep -o "$k" "$f" | wc -l)" = "$(grep -o "$k" "$t" | wc -l)" ]
-if grep -q "${k}sha256:" "$t"; then echo "tags left; nothing changed" >&2; exit 1; fi
-sync; mv "$t" "$f"'
+docker compose stop ferrowarden && docker run --rm -i -v ferrowarden_ferrowarden-keys:/data python:3.13-alpine python3 - <<'EOF'
+import json, os
+f = "/data/agent_keys.json"
+t = f + ".untagged"
+with open(f) as src:
+    keys = json.load(src)
+for key in keys:
+    if key["token_hash"].startswith("sha256:"):
+        key["token_hash"] = key["token_hash"][len("sha256:"):]
+assert not any(k["token_hash"].startswith("sha256:") for k in keys)
+st = os.stat(f)
+with open(t, "w") as out:
+    json.dump(keys, out, indent=2)
+    out.flush()
+    os.fsync(out.fileno())
+os.chown(t, st.st_uid, st.st_gid)
+os.chmod(t, st.st_mode & 0o7777)
+os.replace(t, f)
+print(f"{len(keys)} key(s); the sha256: tag is off")
+EOF
 ```
 
-The conversion runs only if Ferrowarden stopped, so nothing writes the file meanwhile. The new file is written beside the old one, with its owner and mode, checked to hold as many entries and no `sha256:` tag (whatever the file's layout), and then renamed over it in one step, so an interrupted or failed run leaves the key file as it was (and at most an `agent_keys.json.untagged` to delete). The keys made by 0.3.x then work in 0.3.x, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
+The conversion runs only if Ferrowarden stopped, so nothing writes the file meanwhile. It parses the file as JSON, so the layout does not matter, and changes nothing but the `token_hash` values: every other field stays as it was, in its order. The new file is written beside the old one, given its owner and mode, and renamed over it in one step only once no `sha256:` tag is left, so an interrupted or failed run leaves the key file as it was (and at most an `agent_keys.json.untagged` to delete). The keys made by 0.3.x then work in 0.3.x, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
 
 ### Staged rollout with scoped keys
 
