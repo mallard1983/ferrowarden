@@ -724,10 +724,11 @@ docker compose up -d
 docker compose down
 
 # Restore the volumes (the archives carry the original owners and modes).
-# The PKI archive is optional: without it internal-certs makes a new CA on the next up.
+# The PKI archive is optional: without it the internal-pki volume is left as it is, and
+# internal-certs makes a new CA on the next up if the volume holds none (a new host).
 for vol in vaultwarden-data ferrowarden-keys internal-pki; do
   if [ "$vol" = internal-pki ] && [ ! -e "/backup/${vol}.tar.gz" ]; then
-    echo "No /backup/${vol}.tar.gz: skipping it; a new internal CA will be made"
+    echo "No /backup/${vol}.tar.gz: skipping it"
     continue
   fi
   docker volume create "ferrowarden_${vol}"
