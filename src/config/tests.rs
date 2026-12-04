@@ -2131,6 +2131,8 @@ fn each_store_command_checks_only_the_pairs_that_hold_its_own_store() {
     for only in [None, Some(Store::Approvers), Some(Store::LocalAccounts)] {
         assert!(c.check_store_paths(only).is_err(), "{only:?}");
     }
+    // The keys command writes neither of them, so it still runs.
+    assert!(c.check_store_paths(Some(Store::Keys)).is_ok());
 }
 
 #[test]
@@ -2202,6 +2204,28 @@ fn the_event_file_and_the_files_beside_the_key_file_are_their_own() {
     // The approver store on the reminder state beside the key file.
     c.approvers_file = Some(at("reminders_state.json"));
     assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+}
+
+#[test]
+fn a_long_event_file_retention_is_checked_in_time_linear_in_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+    c.events.file_keep = 5_000;
+    // Pairwise, this would be 12 million comparisons, each resolving two paths.
+    let started = std::time::Instant::now();
+    assert!(c.check_store_paths(None).is_ok());
+    // The last copy is still checked.
+    c.approvers_file = Some(at("events.jsonl.5000"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("copy .5000"), "{err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

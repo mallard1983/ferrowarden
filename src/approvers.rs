@@ -303,52 +303,48 @@ pub async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&store)).await.ok()
 }
 
-/// Do two paths name the same file? Compared as written and, when both
-/// exist, by their canonical form (so a link or `..` does not hide it).
+/// Do two paths name the same file? Compared as written and by where each
+/// [`resolved`]s to (so a link or `..` does not hide it, even below a
+/// directory that does not exist yet).
 pub fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        // One does not exist yet: compare where each would be.
-        _ => matches!((resolved(a), resolved(b)), (Some(x), Some(y)) if x == y),
-    }
+    // For paths that exist this compares their canonical paths; for one
+    // that does not exist yet, where it would be.
+    matches!((resolved(a), resolved(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// Where `path` is or would be: its nearest existing ancestor canonicalized
-/// (symlinks resolved), with the rest of the path appended. A relative path
-/// is taken from the current directory, so `data/x` and its absolute form
-/// resolve alike even when `data` does not exist yet. `.` and `..` are
-/// applied to the path as written first.
-fn resolved(path: &Path) -> Option<PathBuf> {
+/// Where `path` is or would be. A relative path is taken from the current
+/// directory, so `data/x` and its absolute form resolve alike even when
+/// `data` does not exist yet. The path is walked one component at a time:
+/// each prefix that exists is canonicalized (symlinks resolved) before the
+/// next component is applied, so `..` after a symlink goes to the parent of
+/// the symlink's target, as the filesystem does. Below the last existing
+/// directory nothing can be a symlink, and the rest is applied as written.
+/// For a path that exists, this is its canonical path.
+pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(path)
     };
-    let mut clean = PathBuf::new();
+    let mut base = PathBuf::new();
     for part in absolute.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                clean.pop();
+                base.pop();
             }
-            other => clean.push(other),
+            Component::Normal(name) => {
+                base.push(name);
+                if let Ok(found) = std::fs::canonicalize(&base) {
+                    base = found;
+                }
+            }
+            root => base.push(root),
         }
-    }
-    let mut existing = clean.as_path();
-    let mut rest = Vec::new();
-    let mut base = loop {
-        if let Ok(found) = std::fs::canonicalize(existing) {
-            break found;
-        }
-        rest.push(existing.file_name()?.to_os_string());
-        existing = existing.parent()?;
-    };
-    for part in rest.iter().rev() {
-        base.push(part);
     }
     Some(base)
 }

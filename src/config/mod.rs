@@ -1883,9 +1883,10 @@ impl Config {
                         .to_string(),
                 ));
             }
-            if approvers
-                .as_deref()
-                .is_some_and(|a| crate::approvers::same_file(a, &accounts))
+            if (checks(Store::Approvers) || checks(Store::LocalAccounts))
+                && approvers
+                    .as_deref()
+                    .is_some_and(|a| crate::approvers::same_file(a, &accounts))
             {
                 return Err(FerroError::Config(
                     "ui.local_accounts_file resolves to the same file as the approver store: set ui.local_accounts_file to a different path"
@@ -1900,13 +1901,17 @@ impl Config {
         // file (which rotation renames), at another's lock would replace the
         // file that lock is held on, and two processes could then hold "the"
         // lock at once.
+        // Each path is resolved once and the duplicates found by a map, so
+        // the cost grows with the number of files (events.file_keep can be
+        // large), not with the number of pairs.
         let files = self.written_files();
-        for (i, (store_a, name_a, a)) in files.iter().enumerate() {
-            for (store_b, name_b, b) in &files[i + 1..] {
-                let involved = only.is_none()
-                    || store_a.is_some_and(&checks)
-                    || store_b.is_some_and(&checks);
-                if involved && crate::approvers::same_file(a, b) {
+        let mut seen: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        for (i, (store_b, name_b, b)) in files.iter().enumerate() {
+            let key = crate::approvers::resolved(b).unwrap_or_else(|| b.clone());
+            let earlier = seen.entry(key).or_default();
+            for &j in earlier.iter() {
+                let (store_a, name_a, a) = &files[j];
+                if only.is_none() || store_a.is_some_and(&checks) || store_b.is_some_and(&checks) {
                     return Err(FerroError::Config(format!(
                         "{name_a} ({}) and {name_b} ({}) resolve to the same file: give each its own path",
                         a.display(),
@@ -1914,6 +1919,7 @@ impl Config {
                     )));
                 }
             }
+            earlier.push(i);
         }
         Ok(())
     }
