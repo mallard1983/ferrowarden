@@ -1,5 +1,5 @@
 # docker/traefik/dynamic.yml: the routes and certificates of the TLS
-# terminator in front of Vaultwarden (docker/traefik/traefik.yml explains why
+# terminator in front of Vaultwarden (docker/traefik/static-env explains why
 # it is there; docs/tls.md, "The terminator in front of Vaultwarden").
 
 http:

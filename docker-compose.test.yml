@@ -121,8 +121,11 @@ services:
       - "no-new-privileges:true"
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "0"
+    # Static configuration, as in production (docker/traefik/static-env). No
+    # trusted proxies: nothing is in front of it here.
+    env_file:
+      - ./docker/traefik/static-env
     volumes:
-      - ./docker/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
       - ./docker/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
       - internal-pki:/pki:ro
       # No web vault in the test stack: the internal certificate for both.
@@ -131,7 +134,7 @@ services:
       internal-certs:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      test: ["CMD", "traefik", "healthcheck"]
       interval: 3s
       timeout: 5s
       retries: 20

@@ -103,8 +103,18 @@ services:
       - "no-new-privileges:true"
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "0"
+    # Static configuration: entry points, ping, the file provider
+    # (docker/traefik/static-env says why it is the environment).
+    env_file:
+      - ./docker/traefik/static-env
+    environment:
+      # Proxies in front of the web vault whose X-Real-IP and X-Forwarded-For
+      # are kept, so Vaultwarden sees the client's address (its sign-in limits
+      # and logs key on it): comma-separated IPs or CIDRs, as traefik sees
+      # them. Empty (the default): no proxy is trusted, and traefik sets these
+      # headers to the address that connected. See docs/tls.md.
+      TRAEFIK_ENTRYPOINTS_WEBSECURE_FORWARDEDHEADERS_TRUSTEDIPS: "${VAULTWARDEN_TRUSTED_PROXIES:-}"
     volumes:
-      - ./docker/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
       - ./docker/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
       # The internal certificate and its key (the CA's key is in the volume
       # too; traefik reads only vaultwarden.crt and vaultwarden.key).
@@ -118,7 +128,9 @@ services:
       internal-certs:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      # No flags: they would make traefik ignore the environment, where the
+      # ping entry point is (docker/traefik/static-env).
+      test: ["CMD", "traefik", "healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 5
