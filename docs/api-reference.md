@@ -510,7 +510,7 @@ Change a key's policy. The new policy applies to the very next request made with
 - `null` is rejected with `400`, naming the field.
 - An empty object `{}` is rejected with `400` (`nothing to change`).
 - To lift a restriction, send `["*"]`.
-- **`base`** (optional, a string): the `policy_version` of the key as you read it (listing, creation or a previous `PATCH`). Under the key-file lock the stored policy must still have that version, or nothing is saved and the answer is `409` `policy_changed`: read the key again, review it and send the change again. Without `base` there is no check and the body replaces what is stored, as before (`"base": null` is a `400`, not "no check"; `base` alone, with no policy field, is a `400` too); send it when more than one operator or script edits policies. It is a fingerprint of the saved policy (not a secret) and changes with every policy change.
+- **`base`** (optional, a string): the `policy_version` of the key as you read it (listing, creation or a previous `PATCH`). Under the key-file lock the stored policy must still have that version, or nothing is saved and the answer is `409` `policy_changed`: read the key again, review it and send the change again. Without `base` there is no check and the body replaces what is stored, as before (`"base": null` is a `400`, not "no check"; `base` alone, with no policy field, is a `400` too); send it when more than one operator or script edits policies. It is a fingerprint of the saved policy (not a secret, `sha384:` and 96 hex digits) and changes with every policy change. A `base` read from release 0.3.x (64 hex digits, a SHA-256) is still accepted for the same policy.
 
 **Response `200 OK`**: the updated key, as in the listing, with its new `policy_version`.
 

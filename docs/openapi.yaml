@@ -2440,7 +2440,7 @@ components:
           $ref: "#/components/schemas/RotatePatterns"
         policy_version:
           type: string
-          description: A fingerprint of the saved policy. It changes with every policy change. Send it as `base` in `updateKeyPolicy` to refuse the change if the policy moved on.
+          description: A fingerprint of the saved policy, `sha384:` and 96 lowercase hex digits. It changes with every policy change. Send it as `base` in `updateKeyPolicy` to refuse the change if the policy moved on.
     PatchKeyRequest:
       type: object
       additionalProperties: false

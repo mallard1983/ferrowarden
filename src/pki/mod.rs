@@ -105,7 +105,7 @@ use rustls::pki_types::{
 use time::OffsetDateTime;
 use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
 
-use crate::digest::Tagged;
+use crate::digest::{Algorithm, Tagged};
 use der::{CertParts, StringKind};
 
 /// The CA lives 10 years.
@@ -1195,7 +1195,8 @@ fn read_next_published(paths: &Paths, next_der: &CertificateDer<'_>) -> Option<N
     let text = fs::read_to_string(&paths.next_published).ok()?;
     let mut fields = text.split_whitespace();
     let at = fields.next()?.parse().ok()?;
-    let recorded = Tagged::parse(fields.next()?, None)?;
+    // A bare hex digest is the SHA-256 the record had before it was tagged.
+    let recorded = Tagged::parse(fields.next()?, Some(Algorithm::Sha256))?;
     if recorded != Tagged::of(recorded.algorithm(), next_der.as_ref()) {
         return None;
     }
@@ -1218,7 +1219,8 @@ fn next_published_at(paths: &Paths, next_der: &CertificateDer<'_>) -> Option<i64
 }
 
 /// The hash `ca-next.published` records of a certificate: `sha384:<hex>` of
-/// its DER. A record is compared under the algorithm it names.
+/// its DER. A record is compared under the algorithm it names; an untagged
+/// one, written before records were tagged, is SHA-256.
 fn cert_digest(der: &CertificateDer<'_>) -> Tagged {
     Tagged::new(der.as_ref())
 }

@@ -3111,7 +3111,16 @@ fn the_publication_record_names_one_certificate_and_a_stale_one_is_overwritten()
         String::from_utf8(read(&d, "ca-next.published")).unwrap(),
         sha256_record
     );
-    // A record of another certificate (or garbage, or a digest of the right
+    // So does an untagged one, the bare SHA-256 written before records were
+    // tagged: a rollover already under way keeps its publication time.
+    let bare_record = sha256_record.replacen("sha256:", "", 1);
+    fs::write(d.pki.join("ca-next.published"), &bare_record).unwrap();
+    run_logged(&c, t0 + days(2)).unwrap();
+    assert_eq!(
+        String::from_utf8(read(&d, "ca-next.published")).unwrap(),
+        bare_record
+    );
+    // A record of another certificate (or garbage, or a SHA-384 of the right
     // one without its algorithm) says nothing about this one: it is written
     // again, from this run.
     for stale in [

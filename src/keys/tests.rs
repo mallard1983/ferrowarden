@@ -58,7 +58,14 @@ fn a_key_file_written_by_release_0_3_loads_and_is_saved_tagged() {
     // The next save writes it tagged, and it loads the same again.
     save(&path, &keys).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains(&format!("\"sha256:{bare}\"")), "{text}");
+    // This exact text is what docs/operations.md's way back to 0.3.x edits.
+    let tagged_line = format!("\"token_hash\": \"sha256:{bare}\"");
+    assert!(text.contains(&tagged_line), "{text}");
+    assert_eq!(load(&path).unwrap()[0].token_hash, keys[0].token_hash);
+    // With the tag taken off, the entry is exactly what 0.3.x wrote, and this
+    // release reads it as the same key.
+    let untagged = text.replace(&tagged_line, &format!("\"token_hash\": \"{bare}\""));
+    std::fs::write(&path, untagged).unwrap();
     assert_eq!(load(&path).unwrap()[0].token_hash, keys[0].token_hash);
 }
 

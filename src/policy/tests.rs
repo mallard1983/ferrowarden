@@ -1004,3 +1004,42 @@ fn methods_have_a_limit_on_their_number() {
     let e = validate_methods(many).unwrap_err().to_string();
     assert!(e.contains("methods may have at most"), "{e}");
 }
+
+#[test]
+fn the_policy_fingerprint_names_sha384_and_accepts_the_bare_sha256_of_0_3() {
+    use sha2::{Digest, Sha256};
+    let p = pol(&["a_*"], &["GET"]);
+    let v = p.fingerprint();
+    assert!(
+        v.starts_with("sha384:") && v.len() == "sha384:".len() + 96,
+        "{v}"
+    );
+    assert!(p.has_fingerprint(&v));
+    // What release 0.3.x gave out: the bare SHA-256 hex of the same text.
+    let canonical = serde_json::json!({
+        "purpose": "ferrowarden.key-policy.v1",
+        "policy": p.to_json(),
+    })
+    .to_string();
+    let legacy: String = Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(p.has_fingerprint(&legacy));
+    assert!(p.has_fingerprint(&format!("sha256:{legacy}")));
+    // Another policy's version, a changed digit, other shapes: no.
+    let other = pol(&["b_*"], &["GET"]);
+    assert!(!other.has_fingerprint(&v));
+    assert!(!other.has_fingerprint(&legacy));
+    let last = if v.ends_with('0') { '1' } else { '0' };
+    let flipped = format!("{}{last}", &v[..v.len() - 1]);
+    for bad in [
+        "",
+        "sha384:",
+        flipped.as_str(),
+        &v.to_uppercase(),
+        &v["sha384:".len()..],
+    ] {
+        assert!(!p.has_fingerprint(bad), "{bad:?}");
+    }
+}

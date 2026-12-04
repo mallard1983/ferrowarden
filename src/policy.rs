@@ -201,12 +201,30 @@ impl KeyPolicy {
     /// lists in a fixed order. It names "the policy the operator reviewed": a save that
     /// carries it is refused when the stored policy no longer has it. It
     /// contains no secret and is safe to put in a form or an API body.
+    ///
+    /// It names its algorithm (`sha384:<hex>`), because a client may hold it
+    /// across an upgrade: [`Self::has_fingerprint`] still accepts the bare
+    /// SHA-256 hex that release 0.3.x gave out.
     pub fn fingerprint(&self) -> String {
-        let canonical = json!({
+        crate::digest::Tagged::new(&self.canonical()).to_string()
+    }
+
+    /// Whether `version` is this policy's fingerprint, under the algorithm it
+    /// names (a bare hex value is the SHA-256 of release 0.3.x). Anything
+    /// else, malformed values included, is not.
+    pub fn has_fingerprint(&self, version: &str) -> bool {
+        use crate::digest::{Algorithm, Tagged};
+        Tagged::parse(version, Some(Algorithm::Sha256))
+            .is_some_and(|given| given == Tagged::of(given.algorithm(), &self.canonical()))
+    }
+
+    fn canonical(&self) -> Vec<u8> {
+        json!({
             "purpose": "ferrowarden.key-policy.v1",
             "policy": self.to_json(),
-        });
-        crate::digest::sha384_hex(canonical.to_string().as_bytes())
+        })
+        .to_string()
+        .into_bytes()
     }
 
     /// `{ "credentials": [...], "methods": [...], "approval": [...], "create": [...] }`, as
