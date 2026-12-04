@@ -27,6 +27,7 @@ mod state;
 mod test_tls;
 #[cfg(test)]
 mod test_values;
+mod tls;
 mod ui;
 mod vault;
 
@@ -313,14 +314,23 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let config = Config::load()?;
+    tracing::info!(
+        profile = config.crypto.profile.name(),
+        listeners = config.crypto.listeners().name(),
+        vault = config.crypto.vault().name(),
+        forward = config.crypto.forward().name(),
+        notify = config.crypto.notify().name(),
+        syslog = config.crypto.syslog().name(),
+        "TLS crypto profiles"
+    );
 
     // Security events: ring buffer for /v1/admin/audit plus the configured
     // sinks (stdout by default). Application logs stay on tracing.
-    let events = EventLog::start(&config.events)?;
+    let events = EventLog::start(&config.events, config.crypto.syslog())?;
 
     // Push notifications: another consumer of the event stream, with its own
     // queue and workers. Nothing starts unless a sender URL is configured.
-    let notify = notify::start(&config.notify, &events)?;
+    let notify = notify::start(&config.notify, &events, config.crypto.notify())?;
     if config.notify.enabled() && config.notify.allow_http {
         tracing::warn!(
             "notify.allow_http = true: notifications to http:// URLs cross the network in clear text"
@@ -562,7 +572,11 @@ async fn main() -> anyhow::Result<()> {
             .tls_key_file
             .as_ref()
             .expect("tls_key_file required when tls_enabled");
-        Some(axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?)
+        let server = tls::server_config_from_files(config.crypto.listeners(), cert, key)
+            .map_err(anyhow::Error::msg)?;
+        Some(axum_server::tls_rustls::RustlsConfig::from_config(
+            Arc::new(server),
+        ))
     } else {
         // TLS is disabled. This is only safe when the agent and ferrowarden
         // run on the same host (e.g. same Docker network, same machine).

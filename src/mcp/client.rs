@@ -128,7 +128,15 @@ impl FerroClient {
         headers.insert(HeaderName::from_static("x-agent-key"), key_header);
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
-        let mut builder = reqwest::Client::builder()
+        let mut roots = crate::tls::public_roots();
+        crate::tls::add_roots(&mut roots, &config.extra_roots).map_err(|_| {
+            format!(
+                "{} holds a certificate that cannot be a CA",
+                super::config::ENV_CA_FILE
+            )
+        })?;
+        let tls = crate::tls::client_config(config.profile, roots)?;
+        let http = crate::tls::http_client(&tls)
             .default_headers(headers)
             .user_agent(concat!("ferrowarden-mcp/", env!("CARGO_PKG_VERSION")))
             .timeout(config.timeout)
@@ -139,11 +147,7 @@ impl FerroClient {
             // not apply: a proxy would receive the agent key (in cleartext
             // for an http:// loopback URL). Ferrowarden is always reached
             // directly.
-            .no_proxy();
-        for cert in &config.extra_roots {
-            builder = builder.add_root_certificate(cert.clone());
-        }
-        let http = builder
+            .no_proxy()
             .build()
             .map_err(|_| "could not set up the HTTP client".to_string())?;
 

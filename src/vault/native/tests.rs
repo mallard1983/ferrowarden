@@ -600,6 +600,7 @@ fn test_config() -> Config {
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        crypto: Default::default(),
     }
 }
 

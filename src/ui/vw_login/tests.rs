@@ -235,7 +235,7 @@ async fn raw_server(response: Vec<u8>) -> VwClient {
         vaultwarden_url: base,
         ..UiConfig::default()
     };
-    VwClient::new(&cfg).unwrap()
+    VwClient::new(&cfg, crate::tls::Profile::Compatible).unwrap()
 }
 
 fn answer_400(declared_length: usize, body: &[u8]) -> Vec<u8> {
@@ -326,7 +326,9 @@ fn vw_client(ca_file: &str) -> Client {
         vaultwarden_ca_file: ca_file.to_string(),
         ..Default::default()
     };
-    VwClient::new(&cfg).unwrap().client
+    VwClient::new(&cfg, crate::tls::Profile::Compatible)
+        .unwrap()
+        .client
 }
 
 // ── The connection trusts only the configured CA ─────────────────────────────
@@ -379,17 +381,23 @@ fn config_with_ca(path: &str) -> UiConfig {
 fn a_ca_file_that_cannot_be_used_stops_the_client_from_being_built() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("none.pem");
-    let err = VwClient::new(&config_with_ca(missing.to_str().unwrap()))
-        .err()
-        .unwrap();
+    let err = VwClient::new(
+        &config_with_ca(missing.to_str().unwrap()),
+        crate::tls::Profile::Compatible,
+    )
+    .err()
+    .unwrap();
     assert!(err.starts_with("cannot read vault.ca_file"), "{err}");
 
     // Text that is not a certificate, and a file with no certificate in it.
     for contents in ["not a certificate", ""] {
         let file = ca_file_with(contents);
-        let err = VwClient::new(&config_with_ca(file.path().to_str().unwrap()))
-            .err()
-            .unwrap();
+        let err = VwClient::new(
+            &config_with_ca(file.path().to_str().unwrap()),
+            crate::tls::Profile::Compatible,
+        )
+        .err()
+        .unwrap();
         assert!(err.starts_with("vault.ca_file"), "{err}");
     }
 }
@@ -403,7 +411,7 @@ async fn dead_server() -> VwClient {
         vaultwarden_url: base,
         ..UiConfig::default()
     };
-    VwClient::new(&cfg).unwrap()
+    VwClient::new(&cfg, crate::tls::Profile::Compatible).unwrap()
 }
 
 #[tokio::test]

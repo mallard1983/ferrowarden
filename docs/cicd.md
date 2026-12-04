@@ -345,7 +345,7 @@ If running on a Windows GitHub Actions runner, use the MSVC toolchain:
 ```yaml
 - run: rustup default stable-x86_64-pc-windows-msvc
 ```
-The GNU toolchain requires MinGW and will fail to build `ring`.
+MSVC is the supported Windows toolchain. The TLS backend (`aws-lc-sys`) compiles C and, on x86-64 Windows, assembly. NASM is not needed: when it is not on the `PATH`, the build uses the assembled objects `aws-lc-sys` ships, which the `prebuilt-nasm` feature allows (`rustls-webpki`'s `aws-lc-rs` feature turns it on; `cargo tree -e features -i aws-lc-sys` shows it). The GNU toolchain would also need MinGW and is not tested here.
 
 **Docker volume ownership.**
 The first run creates named volumes. If a previous run left behind a root-owned volume (from a failed setup), the next run's `ferrowarden` container fails to write to it. Add `docker compose down -v` at the start of the integration test job to start from a clean state.

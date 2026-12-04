@@ -42,6 +42,24 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::env;
 
+// The project's TLS setup (the aws-lc-rs backend; `reqwest` has no provider of
+// its own), so a client here is built like the service's own.
+#[allow(dead_code)]
+#[path = "../src/tls.rs"]
+mod tls;
+
+/// A client builder that trusts the public roots.
+fn client_builder() -> reqwest::ClientBuilder {
+    let config = tls::client_config(tls::Profile::Compatible, tls::public_roots())
+        .expect("the TLS client configuration");
+    tls::http_client(&config)
+}
+
+/// A client that trusts the public roots.
+fn client() -> reqwest::Client {
+    client_builder().build().expect("the HTTP client")
+}
+
 /// Describe a captured value for an assertion message without printing it.
 /// Captured headers and bodies can contain real (test) credential values,
 /// and test output must never include credential values.
@@ -136,7 +154,7 @@ impl TestEnv {
             agent_key,
             mock_url,
             sink_url,
-            client: Client::new(),
+            client: client(),
             approvers_var: match backend {
                 Backend::Native => "FERROWARDEN_TEST_APPROVERS_FILE",
                 Backend::Kv => "FERROWARDEN_TEST_KV_APPROVERS_FILE",
@@ -2970,7 +2988,7 @@ impl TestEnv {
 
     fn ui_browser(&self) -> UiBrowser {
         UiBrowser {
-            client: Client::builder()
+            client: client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
@@ -8782,7 +8800,7 @@ impl TestEnv {
                 .output()
                 .expect("could not run docker compose");
             if String::from_utf8_lossy(&out.stdout).contains("(healthy)") {
-                self.client = Client::new();
+                self.client = client();
                 return;
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -10761,7 +10779,7 @@ impl TestEnv {
             mock_url: env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".into()),
             sink_url: env::var("NOTIFY_SINK_URL")
                 .unwrap_or_else(|_| "http://localhost:7778".into()),
-            client: Client::new(),
+            client: client(),
             approvers_var: "FERROWARDEN_TEST_CARDS_APPROVERS_FILE",
         })
     }
@@ -11572,7 +11590,7 @@ impl TestEnv {
             mock_url: env::var("MOCK_API_URL").unwrap_or_else(|_| "http://localhost:7777".into()),
             sink_url: env::var("NOTIFY_SINK_URL")
                 .unwrap_or_else(|_| "http://localhost:7778".into()),
-            client: Client::new(),
+            client: client(),
             approvers_var: "FERROWARDEN_TEST_HIDDEN_APPROVERS_FILE",
         })
     }
@@ -11890,14 +11908,15 @@ impl KvServer {
             .unwrap_or_else(|_| "127.0.0.1:8200".to_string())
             .parse()
             .expect("FERROWARDEN_TEST_KV_SERVER_ADDR is not an address");
-        let ca = reqwest::Certificate::from_pem(
-            &std::fs::read(&ca_file).expect("secrets-test/kv_ca.crt must exist (run dev-setup)"),
+        let ca = tls::load_pem_certs(std::path::Path::new(&ca_file), "kv_ca.crt")
+            .expect("secrets-test/kv_ca.crt must exist (run dev-setup) and be a certificate");
+        // Only the test CA is trusted, not the public roots.
+        let kv_tls = tls::client_config(
+            tls::Profile::Compatible,
+            tls::roots_of(&ca).expect("kv_ca.crt is not a usable CA certificate"),
         )
-        .expect("kv_ca.crt is not a certificate");
-        let client = Client::builder()
-            // Only the test CA is trusted, not the built-in roots.
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(ca)
+        .expect("the KV TLS client configuration");
+        let client = tls::http_client(&kv_tls)
             .resolve("kv-server", addr)
             .timeout(std::time::Duration::from_secs(20))
             .build()
@@ -14390,7 +14409,7 @@ impl LocalUiAccount {
 /// A browser on the admin UI of the instance with local accounts on.
 fn local_ui_browser() -> UiBrowser {
     UiBrowser {
-        client: Client::builder()
+        client: client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),

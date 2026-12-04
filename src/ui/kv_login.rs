@@ -196,8 +196,8 @@ impl KvLogin {
     /// Build the client from the configuration of a KV backend. The same TLS
     /// client as the backend's (`Api::new`): its CA is the only trust anchor,
     /// no proxy, no redirects, certificate verification never off.
-    pub fn new(kv: &KvConfig, ui: &UiConfig) -> Result<Self, String> {
-        let api = Api::new(kv.address(), &kv.ca_file, kv.namespace())?;
+    pub fn new(kv: &KvConfig, ui: &UiConfig, profile: crate::tls::Profile) -> Result<Self, String> {
+        let api = Api::new(kv.address(), &kv.ca_file, kv.namespace(), profile)?;
         Ok(Self {
             api,
             mount: ui.kv_login_mount(),

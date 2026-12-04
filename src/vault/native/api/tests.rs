@@ -48,9 +48,13 @@ fn classify_maps_statuses() {
 
 #[test]
 fn a_missing_ca_file_is_a_clear_error() {
-    let err = Api::new("https://vaultwarden", "/nonexistent/ca.crt")
-        .err()
-        .unwrap();
+    let err = Api::new(
+        "https://vaultwarden",
+        "/nonexistent/ca.crt",
+        crate::tls::Profile::Compatible,
+    )
+    .err()
+    .unwrap();
     assert!(err.contains("vault.ca_file"), "{err}");
 }
 
@@ -76,17 +80,25 @@ fn ca_file_with(pem: &str) -> tempfile::NamedTempFile {
 async fn only_the_configured_ca_is_trusted() {
     let server = crate::test_tls::serve().await;
     let own = ca_file_with(&server.ca_pem);
-    let client = Api::new("https://localhost", own.path().to_str().unwrap())
-        .unwrap()
-        .client;
+    let client = Api::new(
+        "https://localhost",
+        own.path().to_str().unwrap(),
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap()
+    .client;
     let resp = client.get(server.url()).send().await.unwrap();
     assert_eq!(resp.status(), 200);
 
     // A certificate that does not chain to the configured CA is refused.
     let other = ca_file_with(&crate::test_tls::unrelated_ca_pem());
-    let client = Api::new("https://localhost", other.path().to_str().unwrap())
-        .unwrap()
-        .client;
+    let client = Api::new(
+        "https://localhost",
+        other.path().to_str().unwrap(),
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap()
+    .client;
     assert!(client.get(server.url()).send().await.is_err());
 }
 
@@ -97,11 +109,17 @@ async fn only_the_configured_ca_is_trusted() {
 #[ignore]
 async fn a_public_certificate_is_refused_when_a_ca_file_is_set() {
     let other = ca_file_with(&crate::test_tls::unrelated_ca_pem());
-    let client = Api::new("https://localhost", other.path().to_str().unwrap())
+    let client = Api::new(
+        "https://localhost",
+        other.path().to_str().unwrap(),
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap()
+    .client;
+    assert!(client.get("https://example.com/").send().await.is_err());
+    let client = Api::new("https://localhost", "", crate::tls::Profile::Compatible)
         .unwrap()
         .client;
-    assert!(client.get("https://example.com/").send().await.is_err());
-    let client = Api::new("https://localhost", "").unwrap().client;
     assert!(client.get("https://example.com/").send().await.is_ok());
 }
 
@@ -120,9 +138,13 @@ fn a_raw_collection_debug_prints_the_id_and_not_the_name() {
 fn a_ca_file_that_is_not_pem_or_holds_no_certificate_is_refused() {
     for body in ["not a certificate at all", ""] {
         let f = ca_file_with(body);
-        let err = Api::new("https://vaultwarden", f.path().to_str().unwrap())
-            .err()
-            .unwrap();
+        let err = Api::new(
+            "https://vaultwarden",
+            f.path().to_str().unwrap(),
+            crate::tls::Profile::Compatible,
+        )
+        .err()
+        .unwrap();
         assert!(err.contains("vault.ca_file"), "{err}");
     }
 }
@@ -130,7 +152,7 @@ fn a_ca_file_that_is_not_pem_or_holds_no_certificate_is_refused() {
 #[tokio::test]
 async fn an_item_id_that_is_not_an_id_never_reaches_the_network() {
     // The base is not listening: the answer must come before any request.
-    let api = Api::new("https://127.0.0.1:1", "").unwrap();
+    let api = Api::new("https://127.0.0.1:1", "", crate::tls::Profile::Compatible).unwrap();
     for bad in ["", "../x", "a/b", "a?b", "a b"] {
         assert_eq!(
             api.get_cipher("t", bad).await.err(),
@@ -181,12 +203,12 @@ fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn a_revision_that_is_not_a_number_or_is_too_big_is_a_bad_response() {
     let not_a_number = raw_server(http("200 OK", "Content-Length: 3\r\n", b"abc")).await;
-    let api = Api::new(&not_a_number, "").unwrap();
+    let api = Api::new(&not_a_number, "", crate::tls::Profile::Compatible).unwrap();
     assert_eq!(api.revision_date("t").await, Err(ApiError::BadResponse));
 
     // Longer than the limit, and said so up front.
     let long = raw_server(http("200 OK", "Content-Length: 2000\r\n", &[b'1'; 2000])).await;
-    let api = Api::new(&long, "").unwrap();
+    let api = Api::new(&long, "", crate::tls::Profile::Compatible).unwrap();
     assert_eq!(api.revision_date("t").await, Err(ApiError::BadResponse));
 
     // Longer than the limit without saying so: sent in pieces.
@@ -198,7 +220,7 @@ async fn a_revision_that_is_not_a_number_or_is_too_big_is_a_bad_response() {
     }
     chunked.extend_from_slice(b"0\r\n\r\n");
     let pieces = raw_server(http("200 OK", "Transfer-Encoding: chunked\r\n", &chunked)).await;
-    let api = Api::new(&pieces, "").unwrap();
+    let api = Api::new(&pieces, "", crate::tls::Profile::Compatible).unwrap();
     assert_eq!(api.revision_date("t").await, Err(ApiError::BadResponse));
 }
 
@@ -210,7 +232,7 @@ async fn a_refusal_of_a_read_that_is_not_about_a_missing_item_is_unavailable() {
         br#"{"message":"something else"}"#,
     ))
     .await;
-    let api = Api::new(&other, "").unwrap();
+    let api = Api::new(&other, "", crate::tls::Profile::Compatible).unwrap();
     assert_eq!(
         api.get_cipher("t", "c1").await.err(),
         Some(ApiError::Unavailable)
@@ -220,7 +242,7 @@ async fn a_refusal_of_a_read_that_is_not_about_a_missing_item_is_unavailable() {
 #[tokio::test]
 async fn a_server_that_cannot_be_reached_is_unavailable_for_every_call() {
     // Nothing listens on port 1.
-    let api = Api::new("http://127.0.0.1:1", "").unwrap();
+    let api = Api::new("http://127.0.0.1:1", "", crate::tls::Profile::Compatible).unwrap();
     assert_eq!(
         api.login("user.x", "secret-not-used").await.err(),
         Some(ApiError::Unavailable)
@@ -246,8 +268,12 @@ async fn a_server_that_cannot_be_reached_is_unavailable_for_every_call() {
 fn a_pem_block_that_does_not_decode_is_not_a_certificate_bundle() {
     let f =
         ca_file_with("-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n");
-    let err = Api::new("https://vaultwarden", f.path().to_str().unwrap())
-        .err()
-        .unwrap();
+    let err = Api::new(
+        "https://vaultwarden",
+        f.path().to_str().unwrap(),
+        crate::tls::Profile::Compatible,
+    )
+    .err()
+    .unwrap();
     assert!(err.contains("vault.ca_file"), "{err}");
 }

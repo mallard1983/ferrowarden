@@ -1273,6 +1273,7 @@ async fn a_stalled_sender_delays_nothing_but_itself() {
         SendOptions {
             timeout: Duration::from_secs(60),
             retry_delays: vec![],
+            ..SendOptions::default()
         },
     )
     .unwrap();
@@ -1412,6 +1413,7 @@ fn fast() -> SendOptions {
     SendOptions {
         timeout: Duration::from_secs(2),
         retry_delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
+        ..SendOptions::default()
     }
 }
 
@@ -1653,6 +1655,7 @@ async fn a_slow_notifier_times_out() {
     let opts = SendOptions {
         timeout: Duration::from_millis(200),
         retry_delays: vec![],
+        ..SendOptions::default()
     };
     let senders = senders::build(&cfg, &opts).unwrap();
     let started = Instant::now();
@@ -1785,7 +1788,7 @@ async fn failed_deliveries_are_counted_not_retried_forever() {
 #[tokio::test]
 async fn nothing_starts_without_a_configured_sender() {
     let log = Arc::new(EventLog::buffer_only(10));
-    let handle = start(&NotifyConfig::default(), &log).unwrap();
+    let handle = start(&NotifyConfig::default(), &log, Default::default()).unwrap();
     assert!(!handle.enabled());
     log.emit(blocked(Reason::TargetBlocked));
     assert!(handle.snapshot().senders.is_empty());

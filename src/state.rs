@@ -69,9 +69,10 @@ pub struct AppState {
     /// Outbound target policy (SSRF protection), built once from config.
     pub target_policy: Arc<TargetPolicy>,
 
-    /// The extra CA certificates forwarded requests trust (`forward_ca_file`),
-    /// read once at startup.
-    pub forward_roots: Arc<Vec<reqwest::Certificate>>,
+    /// The TLS client configuration of forwarded requests: the public roots
+    /// plus `forward_ca_file`, with the `forward` crypto profile. Built once at
+    /// startup.
+    pub forward_tls: Arc<rustls::ClientConfig>,
 
     /// Security event stream (ring buffer + sinks) — the one emitter, also
     /// read by the admin audit endpoint.
@@ -111,24 +112,22 @@ pub struct AppState {
     pub reminders: Arc<crate::reminders::Runner>,
 }
 
-/// The certificates of `forward_ca_file`, or none when it is not set. The
-/// error never holds file content.
-fn forward_roots(config: &Config) -> FerroResult<Vec<reqwest::Certificate>> {
+/// The TLS client configuration of forwarded requests: the public roots plus
+/// the certificates of `forward_ca_file` (when set), with the `forward` crypto
+/// profile. The error never holds file content.
+fn forward_tls(config: &Config) -> FerroResult<Arc<rustls::ClientConfig>> {
+    let mut roots = crate::tls::public_roots();
     let path = config.forward_ca_file.trim();
-    if path.is_empty() {
-        return Ok(Vec::new());
+    if !path.is_empty() {
+        let certs = crate::tls::load_pem_certs(std::path::Path::new(path), "forward_ca_file")
+            .map_err(FerroError::Config)?;
+        crate::tls::add_roots(&mut roots, &certs).map_err(|_| {
+            FerroError::Config("forward_ca_file holds a certificate that cannot be a CA".into())
+        })?;
     }
-    let pem = std::fs::read(path)
-        .map_err(|e| FerroError::Config(format!("cannot read forward_ca_file ({:?})", e.kind())))?;
-    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| {
-        FerroError::Config("forward_ca_file is not a PEM certificate bundle".to_string())
-    })?;
-    if certs.is_empty() {
-        return Err(FerroError::Config(
-            "forward_ca_file contains no certificate".to_string(),
-        ));
-    }
-    Ok(certs)
+    let tls =
+        crate::tls::client_config(config.crypto.forward(), roots).map_err(FerroError::Config)?;
+    Ok(Arc::new(tls))
 }
 
 impl AppState {
@@ -139,23 +138,23 @@ impl AppState {
     #[cfg(test)]
     pub fn new(config: Config, events: Arc<EventLog>) -> Self {
         let vault = ActiveVault::Fake(Default::default());
-        let roots = forward_roots(&config).expect("the test's forward_ca_file is usable");
-        Self::with_vault(config, events, vault, roots)
+        let tls = forward_tls(&config).expect("the test's forward_ca_file is usable");
+        Self::with_vault(config, events, vault, tls)
     }
 
     /// Build the state, including the configured vault backend. Fails when the
     /// native backend's settings are unusable (unreadable CA file, no API key).
     pub fn try_new(config: Config, events: Arc<EventLog>) -> FerroResult<Self> {
         let vault = ActiveVault::from_config(&config)?;
-        let roots = forward_roots(&config)?;
-        Ok(Self::with_vault(config, events, vault, roots))
+        let tls = forward_tls(&config)?;
+        Ok(Self::with_vault(config, events, vault, tls))
     }
 
     fn with_vault(
         config: Config,
         events: Arc<EventLog>,
         vault: ActiveVault,
-        forward_roots: Vec<reqwest::Certificate>,
+        forward_tls: Arc<rustls::ClientConfig>,
     ) -> Self {
         let vault = Arc::new(vault);
         // Start locked regardless of unlock mode — unlock happens during
@@ -176,7 +175,7 @@ impl AppState {
             keys_file_lock: Arc::new(tokio::sync::Mutex::new(())),
             unlock_lock: Arc::new(tokio::sync::Mutex::new(())),
             target_policy,
-            forward_roots: Arc::new(forward_roots),
+            forward_tls,
             events,
             notify,
             sync_stats: Arc::new(SyncStats::default()),

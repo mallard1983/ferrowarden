@@ -35,6 +35,7 @@ fn test_config() -> Config {
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        crypto: Default::default(),
     }
 }
 
@@ -147,14 +148,14 @@ async fn authenticate_rejects_wrong_token() {
 #[test]
 fn forward_ca_file_is_read_at_start_and_a_bad_one_stops_it() {
     // Not set: the public roots only.
-    assert!(forward_roots(&test_config()).unwrap().is_empty());
+    assert!(forward_tls(&test_config()).is_ok());
 
     let dir = std::env::temp_dir().join(format!("ferrowarden-ca-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let with = |path: &std::path::Path| {
         let mut c = test_config();
         c.forward_ca_file = path.to_string_lossy().into_owned();
-        forward_roots(&c)
+        forward_tls(&c)
     };
 
     let key = rcgen::KeyPair::generate().unwrap();
@@ -162,7 +163,7 @@ fn forward_ca_file_is_read_at_start_and_a_bad_one_stops_it() {
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let good = dir.join("ca.crt");
     std::fs::write(&good, params.self_signed(&key).unwrap().pem()).unwrap();
-    assert_eq!(with(&good).unwrap().len(), 1);
+    assert!(with(&good).is_ok());
 
     let empty = dir.join("empty.pem");
     std::fs::write(&empty, "").unwrap();
@@ -209,7 +210,7 @@ fn a_forward_ca_file_that_is_not_pem_stops_the_start_without_showing_it() {
     .unwrap();
     let mut c = test_config();
     c.forward_ca_file = bad.to_string_lossy().into_owned();
-    match forward_roots(&c) {
+    match forward_tls(&c) {
         Err(FerroError::Config(m)) => {
             assert!(m.contains("not a PEM certificate bundle"), "{m}");
             assert!(!m.contains(&marker));

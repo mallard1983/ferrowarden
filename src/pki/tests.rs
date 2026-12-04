@@ -1048,7 +1048,7 @@ fn handshake(
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::tls::provider(crate::tls::Profile::Compatible)
 }
 
 #[test]

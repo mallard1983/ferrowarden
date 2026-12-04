@@ -141,9 +141,11 @@ struct InsecureThrottle {
 impl UiState {
     pub fn new(app: Arc<AppState>) -> Result<Arc<Self>, String> {
         let ui = &app.config.ui;
-        let vw = VwClient::new(ui)?;
+        let vw = VwClient::new(ui, app.config.crypto.vault())?;
         let kv = (app.config.vault.backend == crate::config::VaultBackend::Kv)
-            .then(|| KvLogin::new(&app.config.vault.kv, ui).map(Arc::new))
+            .then(|| {
+                KvLogin::new(&app.config.vault.kv, ui, app.config.crypto.vault()).map(Arc::new)
+            })
             .transpose()?;
         let local = ui
             .local_accounts

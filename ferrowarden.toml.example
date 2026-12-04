@@ -393,6 +393,27 @@ tls_key_file = "/run/certs/server.key"
 # local_accounts_file = "/data/ui_accounts.json"  # default: ui_accounts.json next to the approver store
 
 
+# ── Crypto profiles ──────────────────────────────────────────────────────────
+#
+# What every TLS connection allows (docs/tls.md#crypto-profiles). All optional.
+#   compatible - TLS 1.3 and 1.2; post-quantum hybrid key exchange
+#                (X25519MLKEM768) preferred, classical groups accepted. Default.
+#   cnsa1      - TLS 1.3 and 1.2; P-384 and AES-256-GCM with SHA-384 only.
+#   cnsa2      - TLS 1.3 only; ML-KEM-1024 only.
+# Ferrowarden's own listeners speak TLS 1.3 only, whatever the profile. A peer
+# that does not meet the profile fails the handshake. The profile does not
+# change which certificates are trusted. Unknown keys and names are errors.
+# Environment: FERROWARDEN_CRYPTO__PROFILE, FERROWARDEN_CRYPTO__LISTENERS, ...
+#
+# [crypto]
+# profile   = "compatible"  # every class not set below
+# listeners = "compatible"  # API, UI and metrics listeners, container health check
+# vault     = "compatible"  # Vaultwarden, the KV store, the admin UI's sign-in
+# forward   = "compatible"  # forward targets
+# notify    = "compatible"  # Gotify, ntfy, webhook
+# syslog    = "compatible"  # syslog over TLS
+
+
 # ── Logging ──────────────────────────────────────────────────────────────────
 #
 # Log level is set via environment variable only — not in this file.

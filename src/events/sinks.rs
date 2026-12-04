@@ -8,11 +8,12 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
-use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -57,6 +58,10 @@ pub struct Sink {
     /// a failed line in its buffer, so its next flush says whether it was
     /// lost.
     lost: bool,
+    /// Failed writes and flushes since start (never reset), read by the
+    /// metrics as `ferrowarden_event_sink_failures_total{sink}`. Unlike the
+    /// rate-limited warning, every failure counts.
+    failures: Arc<AtomicU64>,
 }
 
 impl Sink {
@@ -66,12 +71,18 @@ impl Sink {
             kind,
             last_warn: None,
             lost: false,
+            failures: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The sink's name and its failure counter, for the event log to read.
+    pub fn failure_counter(&self) -> (&'static str, Arc<AtomicU64>) {
+        (self.name, self.failures.clone())
     }
 
     /// Build the sinks enabled in `cfg`. File and syslog setup errors are
     /// startup errors.
-    pub fn from_config(cfg: &EventsConfig) -> FerroResult<Vec<Sink>> {
+    pub fn from_config(cfg: &EventsConfig, profile: crate::tls::Profile) -> FerroResult<Vec<Sink>> {
         let mut sinks = Vec::new();
         if cfg.stdout {
             sinks.push(Sink::new("stdout", SinkKind::Stdout));
@@ -84,7 +95,7 @@ impl Sink {
             sinks.push(Sink::new("file", SinkKind::File(file)));
         }
         if !cfg.syslog.is_empty() {
-            let syslog = SyslogSink::from_config(cfg)?;
+            let syslog = SyslogSink::from_config(cfg, profile)?;
             sinks.push(Sink::new("syslog", SinkKind::Syslog(Box::new(syslog))));
         }
         Ok(sinks)
@@ -155,6 +166,7 @@ impl Sink {
     }
 
     fn report(&mut self, error: &io::Error) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         if self
             .last_warn
@@ -496,22 +508,34 @@ pub struct SyslogSink {
     facility: u8,
     hostname: String,
     tls: Option<TlsConnector>,
+    /// The `syslog` crypto profile, named in a failed handshake's error.
+    profile: crate::tls::Profile,
     conn: Option<Conn>,
     next_attempt: Instant,
     backoff: Duration,
+    /// Why the last attempt failed. A write during the backoff that follows
+    /// fails without trying, and repeats this in its error: the sink's
+    /// warning is rate limited, so whichever error it shows must carry the
+    /// cause (a handshake refused under the crypto profile, say).
+    last_failure: Option<String>,
 }
 
 impl SyslogSink {
-    pub fn from_config(cfg: &EventsConfig) -> FerroResult<Self> {
+    pub fn from_config(cfg: &EventsConfig, profile: crate::tls::Profile) -> FerroResult<Self> {
         let target = parse_syslog_url(&cfg.syslog).map_err(FerroError::Config)?;
         let facility = parse_facility(&cfg.syslog_facility).map_err(FerroError::Config)?;
         let ca_file = (!cfg.syslog_ca_file.is_empty()).then(|| Path::new(&cfg.syslog_ca_file));
-        Self::new(target, facility, ca_file)
+        Self::new(target, facility, ca_file, profile)
     }
 
-    pub fn new(target: SyslogTarget, facility: u8, ca_file: Option<&Path>) -> FerroResult<Self> {
+    pub fn new(
+        target: SyslogTarget,
+        facility: u8,
+        ca_file: Option<&Path>,
+        profile: crate::tls::Profile,
+    ) -> FerroResult<Self> {
         let tls = match target.transport {
-            SyslogTransport::Tls => Some(tls_connector(ca_file)?),
+            SyslogTransport::Tls => Some(tls_connector(ca_file, profile)?),
             _ => None,
         };
         Ok(Self {
@@ -519,9 +543,11 @@ impl SyslogSink {
             facility,
             hostname: syslog_hostname(),
             tls,
+            profile,
             conn: None,
             next_attempt: Instant::now(),
             backoff: BACKOFF_MIN,
+            last_failure: None,
         })
     }
 
@@ -550,7 +576,7 @@ impl SyslogSink {
                     if had_conn && attempt == 0 {
                         continue; // stale connection: retry on a fresh one
                     }
-                    self.fail();
+                    self.fail(&e);
                     return Err(e);
                 }
             }
@@ -558,28 +584,36 @@ impl SyslogSink {
         unreachable!("loop returns on both attempts")
     }
 
-    fn fail(&mut self) {
+    fn fail(&mut self, e: &io::Error) {
+        self.last_failure = Some(e.to_string());
         self.next_attempt = Instant::now() + self.backoff;
         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
     }
 
     async fn connect(&mut self) -> io::Result<()> {
         if Instant::now() < self.next_attempt {
-            return Err(io::Error::other("reconnect backoff in progress"));
+            return Err(io::Error::other(match &self.last_failure {
+                Some(last) => {
+                    format!("reconnect backoff in progress; the last attempt failed: {last}")
+                }
+                None => "reconnect backoff in progress".to_string(),
+            }));
         }
         match timeout(NET_TIMEOUT, self.open_conn()).await {
             Ok(Ok(conn)) => {
                 self.conn = Some(conn);
                 self.backoff = BACKOFF_MIN;
+                self.last_failure = None;
                 Ok(())
             }
             Ok(Err(e)) => {
-                self.fail();
+                self.fail(&e);
                 Err(e)
             }
             Err(_) => {
-                self.fail();
-                Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))
+                let e = io::Error::new(io::ErrorKind::TimedOut, "connect timed out");
+                self.fail(&e);
+                Err(e)
             }
         }
     }
@@ -608,7 +642,19 @@ impl SyslogSink {
                 let name = ServerName::try_from(host.to_string())
                     .map_err(|_| io::Error::other("syslog host is not a valid TLS server name"))?;
                 let connector = self.tls.as_ref().expect("built for tls transport");
-                Ok(Conn::Tls(Box::new(connector.connect(name, stream).await?)))
+                // A collector that does not meet the profile fails here, and
+                // only the sink's warning says so: name the profile, so the
+                // cause is plain (docs/tls.md, "Crypto profiles").
+                let tls = connector.connect(name, stream).await.map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "TLS handshake with the syslog server failed under crypto profile {}: {e}",
+                            self.profile.name()
+                        ),
+                    )
+                })?;
+                Ok(Conn::Tls(Box::new(tls)))
             }
         }
     }
@@ -629,40 +675,25 @@ impl SyslogSink {
     }
 }
 
-/// TLS client config: webpki roots plus an optional operator CA bundle (PEM).
-/// Hostname verification is always on.
-fn tls_connector(ca_file: Option<&Path>) -> FerroResult<TlsConnector> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+/// TLS client config: webpki roots plus an optional operator CA bundle (PEM),
+/// with the `syslog` crypto profile. Hostname verification is always on.
+fn tls_connector(
+    ca_file: Option<&Path>,
+    profile: crate::tls::Profile,
+) -> FerroResult<TlsConnector> {
+    let mut roots = crate::tls::public_roots();
     if let Some(path) = ca_file {
-        let mut added = 0;
-        for cert in CertificateDer::pem_file_iter(path)
-            .map_err(|e| FerroError::Config(format!("cannot read syslog_ca_file {path:?}: {e}")))?
-        {
-            let cert = cert.map_err(|e| {
-                FerroError::Config(format!(
-                    "invalid certificate in syslog_ca_file {path:?}: {e}"
-                ))
-            })?;
-            roots.add(cert).map_err(|e| {
-                FerroError::Config(format!(
-                    "invalid certificate in syslog_ca_file {path:?}: {e}"
-                ))
-            })?;
-            added += 1;
-        }
-        if added == 0 {
-            return Err(FerroError::Config(format!(
-                "syslog_ca_file {path:?} contains no certificates"
-            )));
-        }
+        let certs = crate::tls::load_pem_certs(path, &format!("syslog_ca_file {path:?}"))
+            .map_err(FerroError::Config)?;
+        crate::tls::add_roots(&mut roots, &certs).map_err(|e| {
+            FerroError::Config(format!(
+                "invalid certificate in syslog_ca_file {path:?}: {e}"
+            ))
+        })?;
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| FerroError::Internal(format!("TLS setup failed: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config = crate::tls::client_config(profile, roots).map_err(FerroError::Internal)?;
+    // Syslog is not HTTP: no ALPN protocol is offered.
+    config.alpn_protocols.clear();
     Ok(TlsConnector::from(Arc::new(config)))
 }
 

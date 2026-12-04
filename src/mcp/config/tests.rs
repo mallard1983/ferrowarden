@@ -27,6 +27,30 @@ fn minimal_https_config_defaults() {
     assert_eq!(c.agent_key.as_str(), FAKE_KEY);
     assert!(!c.uses_insecure_http());
     assert!(c.extra_roots.is_empty());
+    assert_eq!(c.profile, crate::tls::Profile::Compatible);
+}
+
+#[test]
+fn the_tls_profile_is_read_by_its_exact_name() {
+    let with = |value: &str| {
+        load(&[
+            (ENV_URL, "https://ferro.example.com"),
+            (ENV_KEY, FAKE_KEY),
+            (ENV_TLS_PROFILE, value),
+        ])
+    };
+    // Empty is unset: compatible.
+    assert_eq!(with("").unwrap().profile, crate::tls::Profile::Compatible);
+    assert_eq!(with("cnsa1").unwrap().profile, crate::tls::Profile::Cnsa1);
+    assert_eq!(with(" cnsa2 ").unwrap().profile, crate::tls::Profile::Cnsa2);
+    for bad in ["CNSA2", "cnsa3", "fips"] {
+        let m = msg(with(bad));
+        assert!(m.contains(ENV_TLS_PROFILE), "{m}");
+        assert!(
+            m.contains("compatible") && m.contains("cnsa1") && m.contains("cnsa2"),
+            "{m}"
+        );
+    }
 }
 
 #[test]

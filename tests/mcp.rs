@@ -23,6 +23,24 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+// The project's TLS setup (the aws-lc-rs backend; `reqwest` has no provider of
+// its own), so a client here is built like the service's own.
+#[allow(dead_code)]
+#[path = "../src/tls.rs"]
+mod tls;
+
+/// A client builder that trusts the public roots.
+fn client_builder() -> reqwest::ClientBuilder {
+    let config = tls::client_config(tls::Profile::Compatible, tls::public_roots())
+        .expect("the TLS client configuration");
+    tls::http_client(&config)
+}
+
+/// A client that trusts the public roots.
+fn client() -> reqwest::Client {
+    client_builder().build().expect("the HTTP client")
+}
+
 const BIN: &str = env!("CARGO_BIN_EXE_ferrowarden-mcp");
 
 /// The value of the seeded `test_api_token` (see integration.rs). Test data;
@@ -57,6 +75,7 @@ fn command() -> Command {
         "FERROWARDEN_AGENT_KEY",
         "FERROWARDEN_AGENT_KEY_FILE",
         "FERROWARDEN_CA_FILE",
+        "FERROWARDEN_TLS_PROFILE",
         "FERROWARDEN_MCP_TIMEOUT_SECS",
         "FERROWARDEN_MCP_ALLOW_HTTP",
         "FERROWARDEN_MCP_LOG",
@@ -431,7 +450,9 @@ impl Stack {
     }
 
     async fn mock_get(&self, path: &str) -> Value {
-        reqwest::get(format!("{}{path}", self.mock_url))
+        client()
+            .get(format!("{}{path}", self.mock_url))
+            .send()
             .await
             .expect("mock API reachable")
             .json()
@@ -440,7 +461,7 @@ impl Stack {
     }
 
     async fn reset_mock(&self) {
-        reqwest::Client::new()
+        client()
             .post(format!("{}/__reset__", self.mock_url))
             .send()
             .await

@@ -8,7 +8,6 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
 };
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio_rustls::rustls::ServerConfig;
 
 /// A server for `localhost` whose certificate was issued by a CA made for this
 /// one server. It answers every request `200 {}`.
@@ -22,6 +21,15 @@ impl TlsServer {
     pub fn url(&self) -> String {
         format!("https://localhost:{}/", self.addr.port())
     }
+}
+
+/// A client that trusts the public roots only, for tests that need a client
+/// and no particular trust (`reqwest` has no TLS provider of its own).
+pub fn public_client() -> reqwest::Client {
+    let config =
+        crate::tls::client_config(crate::tls::Profile::Compatible, crate::tls::public_roots())
+            .unwrap();
+    crate::tls::http_client(&config).build().unwrap()
 }
 
 /// A CA, as PEM, that issued nothing a test server uses.
@@ -41,6 +49,11 @@ fn make_ca() -> (rcgen::Certificate, KeyPair, CertificateParams) {
 }
 
 pub async fn serve() -> TlsServer {
+    serve_with_profile(crate::tls::Profile::Compatible).await
+}
+
+/// Like [`serve`], with the listeners' configuration under `profile`.
+pub async fn serve_with_profile(profile: crate::tls::Profile) -> TlsServer {
     let (ca, ca_key, ca_params) = make_ca();
     let issuer = Issuer::new(ca_params, ca_key);
     let leaf_key = KeyPair::generate().unwrap();
@@ -49,16 +62,12 @@ pub async fn serve() -> TlsServer {
         .signed_by(&leaf_key, &issuer)
         .unwrap();
 
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(leaf.der().to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-        )
-        .unwrap();
+    let config = crate::tls::server_config(
+        profile,
+        vec![CertificateDer::from(leaf.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    )
+    .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

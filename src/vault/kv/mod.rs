@@ -240,6 +240,7 @@ impl KvVault {
             spawn_renewer,
             Limits::default(),
             map::IdKey::random()?,
+            crate::tls::Profile::Compatible,
         )
     }
 
@@ -253,6 +254,7 @@ impl KvVault {
             true,
             Limits::default(),
             key,
+            config.crypto.vault(),
         )
     }
 
@@ -265,7 +267,14 @@ impl KvVault {
         spawn_renewer: bool,
         limits: Limits,
     ) -> FerroResult<Self> {
-        Self::build(kv, clock, spawn_renewer, limits, map::IdKey::random()?)
+        Self::build(
+            kv,
+            clock,
+            spawn_renewer,
+            limits,
+            map::IdKey::random()?,
+            crate::tls::Profile::Compatible,
+        )
     }
 
     /// [`with_limits`](Self::with_limits) with the id key given.
@@ -275,9 +284,10 @@ impl KvVault {
         spawn_renewer: bool,
         limits: Limits,
         id_key: map::IdKey,
+        profile: crate::tls::Profile,
     ) -> FerroResult<Self> {
-        let api =
-            Api::new(kv.address(), &kv.ca_file, kv.namespace()).map_err(FerroError::Config)?;
+        let api = Api::new(kv.address(), &kv.ca_file, kv.namespace(), profile)
+            .map_err(FerroError::Config)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 api,

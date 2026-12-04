@@ -91,8 +91,8 @@ fn the_configured_certificate_is_loaded_as_the_only_trust() {
     assert!(load_server_cert(&empty)
         .unwrap_err()
         .contains("no certificate"));
-    assert!(tls_connector(Path::new(SERVER_CERT)).is_ok());
-    assert!(tls_connector(&empty).is_err());
+    assert!(tls_connector(Path::new(SERVER_CERT), Default::default()).is_ok());
+    assert!(tls_connector(&empty, Default::default()).is_err());
 }
 
 /// A one-shot server answering every connection with `status`.
@@ -116,9 +116,13 @@ async fn plain_server(status: &'static str) -> SocketAddr {
 
 /// A TLS server with `SERVER_KEY` and `cert_file` as its certificate.
 async fn tls_server(cert_file: &str) -> SocketAddr {
-    let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_file, SERVER_KEY)
-        .await
-        .unwrap();
+    let server = crate::tls::server_config_from_files(
+        Default::default(),
+        Path::new(cert_file),
+        Path::new(SERVER_KEY),
+    )
+    .unwrap();
+    let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(server));
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = std_listener.local_addr().unwrap();
     let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
@@ -137,11 +141,13 @@ async fn plain_http_200_is_healthy_and_anything_else_is_not() {
     let ok = Target {
         addr: plain_server("200 OK").await,
         tls_cert_file: None,
+        profile: Default::default(),
     };
     assert!(check(&ok).await.is_ok());
     let sick = Target {
         addr: plain_server("503 Service Unavailable").await,
         tls_cert_file: None,
+        profile: Default::default(),
     };
     let err = check(&sick).await.unwrap_err();
     assert!(err.contains("503"), "{err}");
@@ -155,6 +161,7 @@ async fn a_closed_port_is_unhealthy() {
     let err = check(&Target {
         addr,
         tls_cert_file: None,
+        profile: Default::default(),
     })
     .await
     .unwrap_err();
@@ -174,6 +181,7 @@ async fn a_silent_server_times_out() {
     let err = check(&Target {
         addr,
         tls_cert_file: None,
+        profile: Default::default(),
     })
     .await
     .unwrap_err();
@@ -187,6 +195,7 @@ async fn tls_is_verified_against_the_configured_certificate() {
     let target = Target {
         addr,
         tls_cert_file: Some(SERVER_CERT.into()),
+        profile: Default::default(),
     };
     check(&target)
         .await
@@ -200,6 +209,7 @@ async fn a_different_certificate_is_rejected() {
     let target = Target {
         addr,
         tls_cert_file: Some(OTHER_CERT.into()),
+        profile: Default::default(),
     };
     let err = check(&target).await.unwrap_err();
     assert!(err.contains("TLS handshake failed"), "{err}");
@@ -211,6 +221,7 @@ async fn a_plain_http_port_fails_a_tls_check() {
     let target = Target {
         addr,
         tls_cert_file: Some(SERVER_CERT.into()),
+        profile: Default::default(),
     };
     assert!(check(&target).await.is_err());
 }

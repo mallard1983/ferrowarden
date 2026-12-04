@@ -103,7 +103,7 @@ fn is_ident(b: u8) -> bool {
 
 /// The source with the text of comments and the insides of string and
 /// character literals replaced by spaces. Newlines stay, so line numbers do.
-fn blank(src: &str) -> String {
+pub(super) fn blank(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = b.to_vec();
     let mut i = 0;
@@ -222,7 +222,7 @@ fn raw_string_start(b: &[u8], i: usize) -> Option<(usize, usize)> {
 /// For each line of the blanked source, whether it is inside an item marked
 /// `#[cfg(test)]` or `#[test]`, and the names of `mod x;` declarations among
 /// those items.
-fn test_lines(blanked: &str) -> (Vec<bool>, Vec<String>) {
+pub(super) fn test_lines(blanked: &str) -> (Vec<bool>, Vec<String>) {
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(blanked.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
@@ -487,7 +487,7 @@ fn compare(used: &BTreeMap<String, Vec<String>>, documented: &BTreeSet<String>) 
 
 // ── The sources ──────────────────────────────────────────────────────────────
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(super) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
         .filter_map(Result::ok)
@@ -503,21 +503,23 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Scan every source file, drop those that exist only for tests (a file or a
-/// directory named by a `#[cfg(test)] mod x;`), and return what is left,
-/// by path relative to the repository.
-fn production_scans(root: &Path) -> BTreeMap<String, Scan> {
+/// Every source file that is not only for tests (a file or a directory named
+/// by a `#[cfg(test)] mod x;` is left out), by path relative to the
+/// repository, with its text (line endings as `\n`).
+pub(super) fn production_sources(root: &Path) -> BTreeMap<String, String> {
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
-    let mut scans: BTreeMap<PathBuf, Scan> = BTreeMap::new();
+    let mut texts: BTreeMap<PathBuf, (String, Vec<String>)> = BTreeMap::new();
     for path in files {
         let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-        scans.insert(path, scan(&text));
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+            .replace("\r\n", "\n");
+        let (_, test_mods) = test_lines(&blank(&text));
+        texts.insert(path, (text, test_mods));
     }
     // Files and directories that are test-only.
     let mut test_only: Vec<PathBuf> = Vec::new();
-    for (path, s) in &scans {
+    for (path, (_, test_mods)) in &texts {
         // `a/b.rs` declares `mod x;` in `a/b/x.rs`; `a/mod.rs`, `main.rs` and
         // `lib.rs` declare it in their own directory.
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -527,22 +529,30 @@ fn production_scans(root: &Path) -> BTreeMap<String, Scan> {
         } else {
             dir.join(stem)
         };
-        for name in &s.test_mods {
+        for name in test_mods {
             test_only.push(module_dir.join(format!("{name}.rs")));
             test_only.push(module_dir.join(name));
         }
     }
-    scans
+    texts
         .into_iter()
         .filter(|(path, _)| !test_only.iter().any(|t| path == t || path.starts_with(t)))
-        .map(|(path, s)| {
+        .map(|(path, (text, _))| {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            (rel, s)
+            (rel, text)
         })
+        .collect()
+}
+
+/// Scan every production source file.
+fn production_scans(root: &Path) -> BTreeMap<String, Scan> {
+    production_sources(root)
+        .into_iter()
+        .map(|(rel, text)| (rel, scan(&text)))
         .collect()
 }
 

@@ -960,7 +960,7 @@
     {
       "type": "timeseries",
       "title": "Dropped events",
-      "description": "Security events dropped because the sink queue was full, and events not counted in these metrics because their queue was full.",
+      "description": "Security events dropped because a queue was full (the one in front of all sinks, or the syslog sink's own), and events not counted in these metrics because their queue was full.",
       "id": 18,
       "datasource": {
         "type": "prometheus",
@@ -1025,6 +1025,65 @@
           "range": true,
           "instant": false,
           "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Event sink failures",
+      "description": "Failed writes and flushes of each security event sink (stdout, file, syslog). For stdout and syslog each is an event that sink lost; the file sink retries a failed line. Anything above zero needs a look: a full disk, a collector that is down, or a syslog collector that cannot meet the crypto profile (docs/tls.md).",
+      "id": 19,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (sink) (rate(ferrowarden_event_sink_failures_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{sink}}",
+          "range": true,
+          "instant": false,
+          "refId": "A"
         }
       ]
     }

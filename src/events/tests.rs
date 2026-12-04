@@ -235,6 +235,28 @@ async fn a_flush_after_a_discarded_write_is_not_complete() {
 }
 
 #[tokio::test]
+async fn every_failed_write_is_counted_for_its_sink() {
+    // The warning is rate-limited; the counter is not: each failure counts.
+    let (memory, _lines) = memory_sink();
+    let log = EventLog::with_sinks(10, 10, vec![memory, Sink::new("syslog", SinkKind::Failing)]);
+    for n in 0..3 {
+        log.emit(ev(n));
+    }
+    log.flush().await;
+    let failures = log.sink_failures();
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(failures.contains(&("syslog", 3)), "{failures:?}");
+    assert!(
+        failures
+            .iter()
+            .any(|(name, n)| *name != "syslog" && *n == 0),
+        "{failures:?}"
+    );
+    // No sinks, no counters.
+    assert!(EventLog::buffer_only(5).sink_failures().is_empty());
+}
+
+#[tokio::test]
 async fn a_flush_after_events_were_dropped_is_not_complete() {
     let (sink, _lines) = memory_sink();
     let log = EventLog::with_sinks(10, 1, vec![sink]);
