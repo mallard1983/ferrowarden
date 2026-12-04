@@ -42,7 +42,12 @@ async fn seed(h: &Harness) {
 }
 
 /// A key made the way the JSON API makes it.
-async fn api_key(h: &Harness, name: &str, creds: &[&str], methods: &[&str]) -> (String, String) {
+async fn new_agent_key(
+    h: &Harness,
+    name: &str,
+    creds: &[&str],
+    methods: &[&str],
+) -> (String, String) {
     let ctx = RequestContext::new("10.0.0.1".parse().unwrap());
     let c = key_service::create_key(
         &h.app,
@@ -94,8 +99,8 @@ fn via(e: &Value) -> &str {
 #[tokio::test]
 async fn the_keys_list_is_sorted() {
     let h = harness(full_opts()).await;
-    api_key(&h, "zeta", &["a", "b", "c", "d", "e"], &["GET"]).await;
-    api_key(&h, "Alpha", &["*"], &["*"]).await;
+    new_agent_key(&h, "zeta", &["a", "b", "c", "d", "e"], &["GET"]).await;
+    new_agent_key(&h, "Alpha", &["*"], &["*"]).await;
     h.app.agent_keys.write().await.insert(
         "middlehash".into(),
         AgentKey {
@@ -316,7 +321,7 @@ async fn create_errors_keep_the_input_escaped() {
 async fn sensitive_actions_need_a_recent_sign_in_on_get_and_post() {
     let h = harness(full_opts()).await;
     seed(&h).await;
-    let (id, _) = api_key(&h, "victim", &["lab_*"], &["GET"]).await;
+    let (id, _) = new_agent_key(&h, "victim", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     // Forms fetched while fresh.
     let form = b.get(&h, "/ui/keys/new").await;
@@ -556,7 +561,7 @@ async fn the_sudo_window_is_ten_minutes_from_the_sign_in() {
 async fn check_policy_shows_gained_lost_and_placeholders() {
     let h = harness(full_opts()).await;
     seed(&h).await;
-    let (id, _) = api_key(&h, "agent", &["lab_*"], &["GET"]).await;
+    let (id, _) = new_agent_key(&h, "agent", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
 
     let r = edit(
@@ -613,7 +618,7 @@ async fn check_policy_shows_gained_lost_and_placeholders() {
 async fn widening_saves_need_confirmation_and_narrowing_ones_do_not() {
     let h = harness(full_opts()).await;
     seed(&h).await;
-    let (id, token) = api_key(&h, "agent", &["lab_*"], &["GET"]).await;
+    let (id, token) = new_agent_key(&h, "agent", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     let policy_now = |h: &Harness| {
         h.app
@@ -736,7 +741,7 @@ async fn widening_saves_need_confirmation_and_narrowing_ones_do_not() {
 async fn request_check_reports_allowed_and_denied_with_reasons() {
     let h = harness(full_opts()).await;
     seed(&h).await;
-    let (id, _) = api_key(&h, "agent", &["lab_*"], &["GET"]).await;
+    let (id, _) = new_agent_key(&h, "agent", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     let check = |method: &'static str, url: &'static str, headers: &'static str| {
         vec![
@@ -835,8 +840,8 @@ async fn request_check_reports_allowed_and_denied_with_reasons() {
 #[tokio::test]
 async fn revoking_asks_first_and_takes_effect() {
     let h = harness(full_opts()).await;
-    let (id, token) = api_key(&h, "doomed", &["*"], &["*"]).await;
-    api_key(&h, "keeper", &["*"], &["*"]).await;
+    let (id, token) = new_agent_key(&h, "doomed", &["*"], &["*"]).await;
+    new_agent_key(&h, "keeper", &["*"], &["*"]).await;
     let mut b = signed_in(&h).await;
     let page = b.get(&h, &format!("/ui/keys/{id}/revoke")).await;
     assert_eq!(page.status, StatusCode::OK);
@@ -900,8 +905,8 @@ async fn revoking_asks_first_and_takes_effect() {
 #[tokio::test]
 async fn the_audit_page_filters_and_is_strict() {
     let h = harness(full_opts()).await;
-    let (id, _) = api_key(&h, "audited", &["*"], &["*"]).await;
-    api_key(&h, "other", &["*"], &["*"]).await;
+    let (id, _) = new_agent_key(&h, "audited", &["*"], &["*"]).await;
+    new_agent_key(&h, "other", &["*"], &["*"]).await;
     // A failure from another address.
     h.app.events.emit(
         crate::events::SecurityEvent::new(crate::events::Action::AdminAuth)
@@ -1003,7 +1008,7 @@ async fn the_audit_page_filters_and_is_strict() {
 #[tokio::test]
 async fn api_events_carry_via_api() {
     let h = harness(full_opts()).await;
-    let (id, _) = api_key(&h, "k", &["*"], &["*"]).await;
+    let (id, _) = new_agent_key(&h, "k", &["*"], &["*"]).await;
     let ctx = RequestContext::new("10.0.0.1".parse().unwrap());
     let c = Caller {
         ctx: &ctx,
@@ -1033,7 +1038,7 @@ fn with_token<'a>(
 #[tokio::test]
 async fn every_new_post_route_enforces_csrf_origin_and_strict_forms() {
     let h = harness(full_opts()).await;
-    let (id, _) = api_key(&h, "t", &["lab_*"], &["GET"]).await;
+    let (id, _) = new_agent_key(&h, "t", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     let csrf = b.get(&h, "/ui/keys").await.csrf();
     let routes: Vec<(String, Vec<(&str, String)>)> = vec![
@@ -1134,7 +1139,7 @@ async fn every_new_post_route_enforces_csrf_origin_and_strict_forms() {
 #[tokio::test]
 async fn rejected_posts_change_nothing() {
     let h = harness(full_opts()).await;
-    let (id, _) = api_key(&h, "t", &["lab_*"], &["GET"]).await;
+    let (id, _) = new_agent_key(&h, "t", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     for (path, fields) in [
         ("/ui/keys/new".to_string(), vec![("name", "x")]),
@@ -1172,7 +1177,7 @@ fn assert_escaped(page: &str, what: &str) {
 async fn hostile_credential_names_only_appear_escaped() {
     let h = harness(full_opts()).await;
     seed(&h).await;
-    let (id, _) = api_key(&h, "agent", &["lab_*"], &["GET"]).await;
+    let (id, _) = new_agent_key(&h, "agent", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     let r = edit(
         &mut b,
@@ -1218,7 +1223,7 @@ async fn hostile_credential_names_only_appear_escaped() {
 #[tokio::test]
 async fn hostile_key_names_only_appear_escaped_on_every_page() {
     let h = harness(full_opts()).await;
-    let (id, _) = api_key(&h, HOSTILE_KEY, &["*"], &["*"]).await;
+    let (id, _) = new_agent_key(&h, HOSTILE_KEY, &["*"], &["*"]).await;
     let mut b = signed_in(&h).await;
     let mut pages = vec![
         b.get(&h, "/ui/keys").await,
@@ -1329,7 +1334,7 @@ fn stored(h: &Harness, token: &str) -> crate::policy::KeyPolicy {
 #[tokio::test]
 async fn a_narrowing_save_made_from_a_stale_page_is_refused_not_applied() {
     let h = harness(full_opts()).await;
-    let (id, token) = api_key(&h, "agent", &["lab_*"], &["GET", "POST"]).await;
+    let (id, token) = new_agent_key(&h, "agent", &["lab_*"], &["GET", "POST"]).await;
     let mut b = signed_in(&h).await;
     let page = b.get(&h, &format!("/ui/keys/{id}")).await;
     let (csrf, base) = (page.csrf(), page.base());
@@ -1360,7 +1365,7 @@ async fn a_narrowing_save_made_from_a_stale_page_is_refused_not_applied() {
 async fn a_confirmation_cannot_be_replayed_onto_a_policy_changed_after_the_preview() {
     let h = harness(full_opts()).await;
     seed(&h).await;
-    let (id, token) = api_key(&h, "agent", &["lab_nas"], &["GET"]).await;
+    let (id, token) = new_agent_key(&h, "agent", &["lab_nas"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     let page = b.get(&h, &format!("/ui/keys/{id}")).await;
     let csrf = page.csrf();
@@ -1426,7 +1431,7 @@ async fn a_confirmation_cannot_be_replayed_onto_a_policy_changed_after_the_previ
 #[tokio::test]
 async fn the_service_refuses_an_unconfirmed_widening_and_a_stale_base_under_the_lock() {
     let h = harness(full_opts()).await;
-    let (id, token) = api_key(&h, "agent", &["lab_*"], &["GET"]).await;
+    let (id, token) = new_agent_key(&h, "agent", &["lab_*"], &["GET"]).await;
     let ctx = RequestContext::new("10.0.0.3".parse().unwrap());
     let caller = || Caller {
         ctx: &ctx,

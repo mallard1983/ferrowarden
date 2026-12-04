@@ -27,7 +27,7 @@ async fn signed_in_from(h: &Harness, ip: &str) -> Browser {
     b
 }
 
-async fn api_key(h: &Harness, name: &str, creds: &[&str], methods: &[&str]) -> String {
+async fn new_agent_key(h: &Harness, name: &str, creds: &[&str], methods: &[&str]) -> String {
     let ctx = RequestContext::new("10.0.0.1".parse().unwrap());
     key_service::create_key(
         &h.app,
@@ -525,7 +525,7 @@ async fn a_session_has_its_own_form_ids() {
 #[tokio::test]
 async fn a_stale_save_is_parked_and_restored_unsaved() {
     let h = harness(full_opts()).await;
-    let id = api_key(&h, "homelab", &["lab_*"], &["GET"]).await;
+    let id = new_agent_key(&h, "homelab", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     let key_path = format!("/ui/keys/{id}");
     let csrf = b.get(&h, &key_path).await.csrf();
@@ -627,7 +627,7 @@ async fn a_stale_save_is_parked_and_restored_unsaved() {
 #[tokio::test]
 async fn a_confirm_save_after_the_window_is_parked_too() {
     let h = harness(full_opts()).await;
-    let id = api_key(&h, "homelab", &["lab_*"], &["GET"]).await;
+    let id = new_agent_key(&h, "homelab", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     let csrf = b.get(&h, &format!("/ui/keys/{id}")).await.csrf();
     make_sign_in_stale(&h);
@@ -663,8 +663,8 @@ async fn missing_expired_and_foreign_drafts_give_the_saved_policy() {
         ..Opts::default()
     })
     .await;
-    let a = api_key(&h, "alpha", &["lab_*"], &["GET"]).await;
-    let z = api_key(&h, "zeta", &["db_*"], &["HEAD"]).await;
+    let a = new_agent_key(&h, "alpha", &["lab_*"], &["GET"]).await;
+    let z = new_agent_key(&h, "zeta", &["db_*"], &["HEAD"]).await;
     let mut owner = signed_in_from(&h, "198.51.100.10").await;
     let csrf = owner.get(&h, &format!("/ui/keys/{a}")).await.csrf();
     make_sign_in_stale(&h);
@@ -730,7 +730,7 @@ async fn missing_expired_and_foreign_drafts_give_the_saved_policy() {
 #[tokio::test]
 async fn a_draft_expires_after_fifteen_minutes() {
     let h = harness(full_opts()).await;
-    let id = api_key(&h, "homelab", &["lab_*"], &["GET"]).await;
+    let id = new_agent_key(&h, "homelab", &["lab_*"], &["GET"]).await;
     let mut b = signed_in(&h).await;
     let csrf = b.get(&h, &format!("/ui/keys/{id}")).await.csrf();
     make_sign_in_stale(&h);
@@ -849,7 +849,7 @@ async fn a_draft_survives_two_step_sign_in() {
         ..Opts::default()
     })
     .await;
-    let id = api_key(&h, "homelab", &["lab_*"], &["GET"]).await;
+    let id = new_agent_key(&h, "homelab", &["lab_*"], &["GET"]).await;
     let mut b = Browser::new();
     b.sign_in(&h, password()).await;
     assert_eq!(
