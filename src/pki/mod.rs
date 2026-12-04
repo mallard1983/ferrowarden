@@ -475,7 +475,7 @@ impl PkiConfig {
 pub fn run_from_env() -> i32 {
     let outcome = PkiConfig::from_env().and_then(|config| {
         let mut out = std::io::stdout().lock();
-        run(&config, SystemTime::now(), &mut out)
+        run(&config, &SystemTime::now, &mut out)
     });
     match outcome {
         Ok(()) => 0,
@@ -538,8 +538,10 @@ fn checkpoint() -> Result<()> {
 }
 
 /// Create or renew the CA and the Vaultwarden certificate, and publish the CA
-/// certificates. Progress lines go to `log`; key material never does.
-pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<()> {
+/// certificates. Progress lines go to `log`; key material never does. `clock`
+/// is read once, after the lock on `PKI_DIR` is held, so time spent waiting for
+/// another run does not count toward any interval this run records.
+pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Write) -> Result<()> {
     let sans = config.san_string();
     let pki = &config.pki_dir;
     // data-inventory: pki-dir
@@ -551,6 +553,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     // Held until `run` returns; the operating system releases it if the
     // process dies.
     let _lock = lock_pki_dir(pki, log)?;
+    let now = clock();
     let paths = Paths::new(pki);
     let now_s = unix_secs(now)?;
 

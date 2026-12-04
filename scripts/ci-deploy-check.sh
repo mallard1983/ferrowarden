@@ -1234,9 +1234,13 @@ stage_upgrade() {
     switch_tree
     COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
     # CHANGELOG.md, [Unreleased] > Upgrading: pull the new files, rebuild,
-    # restart: `docker compose up -d --build`.
+    # restart: `docker compose up -d --build`, then restart Vaultwarden, which
+    # Compose leaves running when its image and settings did not change and
+    # which loads its certificate only at start.
     say "docker compose up -d --build (the documented upgrade)"
     dc up -d --build
+    say "docker compose restart vaultwarden (the documented step: it loads the new certificate)"
+    dc restart vaultwarden
     load_long_running
     start_mock
     check_services

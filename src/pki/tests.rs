@@ -72,7 +72,7 @@ fn config_algo(d: &Dirs, extra: &str, algorithm: &str) -> PkiConfig {
 /// Run and return what it logged.
 fn run_logged(config: &PkiConfig, now: SystemTime) -> Result<String> {
     let mut log = Vec::new();
-    run(config, now, &mut log)?;
+    run(config, &|| now, &mut log)?;
     Ok(String::from_utf8(log).unwrap())
 }
 
@@ -3355,10 +3355,36 @@ fn read_public(d: &Dirs) -> Vec<u8> {
     fs::read(d.public.join("ca.crt")).unwrap()
 }
 
+/// A log that sends on `tx` once it holds `needle`.
+struct SignallingLog {
+    text: Vec<u8>,
+    needle: &'static str,
+    tx: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl Write for SignallingLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.text.extend_from_slice(buf);
+        if String::from_utf8_lossy(&self.text).contains(self.needle) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn a_second_run_waits_for_the_first_to_finish() {
     // A run by hand and the run at stack start can share the volume: the
-    // second waits on `internal-certs.lock` instead of interleaving its writes.
+    // second waits on `internal-certs.lock` instead of interleaving its
+    // writes, and reads the clock only once it holds the lock, so the wait
+    // does not count toward the 30 days it may record.
+    use std::sync::atomic::{AtomicBool, Ordering};
     let d = dirs();
     let c = config(&d, LOCAL);
     run_logged(&c, base()).unwrap();
@@ -3368,9 +3394,10 @@ fn a_second_run_waits_for_the_first_to_finish() {
         .open(d.pki.join("internal-certs.lock"))
         .unwrap();
     held.lock().unwrap();
+    let released = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
-    let pki = d.pki.clone();
-    let public = d.public.clone();
+    let (pki, public) = (d.pki.clone(), d.public.clone());
+    let released_seen = Arc::clone(&released);
     let waiter = std::thread::spawn(move || {
         let c = PkiConfig::from_lookup(|key| match key {
             "PKI_DIR" => Some(pki.display().to_string()),
@@ -3379,17 +3406,32 @@ fn a_second_run_waits_for_the_first_to_finish() {
             _ => None,
         })
         .unwrap();
-        let mut log = Vec::new();
-        let result = run(&c, base() + days(1), &mut log);
-        tx.send(()).unwrap();
-        result.map(|()| String::from_utf8(log).unwrap())
+        let mut log = SignallingLog {
+            text: Vec::new(),
+            needle: "Another internal-certs run holds",
+            tx: Some(tx),
+        };
+        let clock_after_release = std::cell::Cell::new(None);
+        let clock = || {
+            clock_after_release.set(Some(released_seen.load(Ordering::SeqCst)));
+            base() + days(1)
+        };
+        run(&c, &clock, &mut log).unwrap();
+        (
+            String::from_utf8(log.text).unwrap(),
+            clock_after_release.get(),
+        )
     });
-    assert!(
-        rx.recv_timeout(Duration::from_millis(500)).is_err(),
-        "the second run finished while the lock was held"
-    );
+    // The waiter says it is waiting; only then is the lock released.
+    rx.recv_timeout(Duration::from_secs(60))
+        .expect("the second run did not report that it waits for the lock");
+    released.store(true, Ordering::SeqCst);
     drop(held);
-    let log = waiter.join().unwrap().unwrap();
-    assert!(log.contains("Another internal-certs run holds"), "{log}");
+    let (log, clock_after_release) = waiter.join().unwrap();
+    assert_eq!(
+        clock_after_release,
+        Some(true),
+        "the clock was read before the lock was held"
+    );
     assert!(log.contains("[certs] Done"), "{log}");
 }
