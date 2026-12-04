@@ -685,7 +685,7 @@ sudo cp -a secrets/. /backup-secrets/   # Linux: the files are owned by UID 999
 # contents are copied, so a second backup replaces the first instead of nesting.
 # It holds a key: keep /backup-web-cert with /backup-secrets, apart from /backup.
 web_cert_dir() {
-  docker compose create traefik > /dev/null
+  docker compose create traefik > /dev/null &&
   docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/web") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' \
     "$(docker compose ps -aq traefik)"
 }
@@ -720,7 +720,7 @@ sudo chmod 600 secrets/*
 # With VAULTWARDEN_WEB_CERT_DIR (restore .env first): the web vault's certificate, back
 # into the directory Compose resolves (cp -a keeps root and mode 0600 on Linux).
 web_cert_dir() {
-  docker compose create traefik > /dev/null
+  docker compose create traefik > /dev/null &&
   docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/web") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' \
     "$(docker compose ps -aq traefik)"
 }
