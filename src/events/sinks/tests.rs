@@ -410,6 +410,22 @@ async fn a_failed_tls_handshake_names_the_crypto_profile() {
         error.contains("TLS handshake with the syslog server failed under crypto profile cnsa2"),
         "{error}"
     );
+    // The next write falls in the reconnect backoff and does not try again,
+    // but its error still names the cause: the sink's warning is rate
+    // limited, and may show this one instead of the handshake's.
+    let error = sink
+        .send_event(&e, &line(&e))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("reconnect backoff in progress"),
+        "{error}"
+    );
+    assert!(
+        error.contains("TLS handshake with the syslog server failed under crypto profile cnsa2"),
+        "{error}"
+    );
 
     // The same collector is reached under `compatible`.
     let target = SyslogTarget {

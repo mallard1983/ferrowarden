@@ -513,6 +513,11 @@ pub struct SyslogSink {
     conn: Option<Conn>,
     next_attempt: Instant,
     backoff: Duration,
+    /// Why the last attempt failed. A write during the backoff that follows
+    /// fails without trying, and repeats this in its error: the sink's
+    /// warning is rate limited, so whichever error it shows must carry the
+    /// cause (a handshake refused under the crypto profile, say).
+    last_failure: Option<String>,
 }
 
 impl SyslogSink {
@@ -542,6 +547,7 @@ impl SyslogSink {
             conn: None,
             next_attempt: Instant::now(),
             backoff: BACKOFF_MIN,
+            last_failure: None,
         })
     }
 
@@ -570,7 +576,7 @@ impl SyslogSink {
                     if had_conn && attempt == 0 {
                         continue; // stale connection: retry on a fresh one
                     }
-                    self.fail();
+                    self.fail(&e);
                     return Err(e);
                 }
             }
@@ -578,28 +584,36 @@ impl SyslogSink {
         unreachable!("loop returns on both attempts")
     }
 
-    fn fail(&mut self) {
+    fn fail(&mut self, e: &io::Error) {
+        self.last_failure = Some(e.to_string());
         self.next_attempt = Instant::now() + self.backoff;
         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
     }
 
     async fn connect(&mut self) -> io::Result<()> {
         if Instant::now() < self.next_attempt {
-            return Err(io::Error::other("reconnect backoff in progress"));
+            return Err(io::Error::other(match &self.last_failure {
+                Some(last) => {
+                    format!("reconnect backoff in progress; the last attempt failed: {last}")
+                }
+                None => "reconnect backoff in progress".to_string(),
+            }));
         }
         match timeout(NET_TIMEOUT, self.open_conn()).await {
             Ok(Ok(conn)) => {
                 self.conn = Some(conn);
                 self.backoff = BACKOFF_MIN;
+                self.last_failure = None;
                 Ok(())
             }
             Ok(Err(e)) => {
-                self.fail();
+                self.fail(&e);
                 Err(e)
             }
             Err(_) => {
-                self.fail();
-                Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))
+                let e = io::Error::new(io::ErrorKind::TimedOut, "connect timed out");
+                self.fail(&e);
+                Err(e)
             }
         }
     }
