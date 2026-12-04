@@ -168,9 +168,8 @@ Release 0.3.x stored a token's SHA-256 as bare hex. This release reads such an e
 
 ```sh
 docker compose stop ferrowarden && docker run --rm -i -v ferrowarden_ferrowarden-keys:/data python:3.13-alpine python3 - <<'EOF'
-import json, os
+import json, os, tempfile
 f = "/data/agent_keys.json"
-t = f + ".untagged"
 with open(f) as src:
     keys = json.load(src)
 for key in keys:
@@ -178,18 +177,24 @@ for key in keys:
         key["token_hash"] = key["token_hash"][len("sha256:"):]
 assert not any(k["token_hash"].startswith("sha256:") for k in keys)
 st = os.stat(f)
-with open(t, "w") as out:
-    json.dump(keys, out, indent=2)
-    out.flush()
-    os.fsync(out.fileno())
-os.chown(t, st.st_uid, st.st_gid)
-os.chmod(t, st.st_mode & 0o7777)
-os.replace(t, f)
+# A new file under a random name, created exclusively with mode 0600.
+fd, t = tempfile.mkstemp(dir=os.path.dirname(f), prefix=".agent_keys.json.")
+try:
+    os.fchown(fd, st.st_uid, st.st_gid)
+    with os.fdopen(fd, "w") as out:
+        json.dump(keys, out, indent=2)
+        out.flush()
+        os.fsync(out.fileno())
+    os.chmod(t, st.st_mode & 0o7777)
+    os.replace(t, f)
+except BaseException:
+    os.unlink(t)
+    raise
 print(f"{len(keys)} key(s); the sha256: tag is off")
 EOF
 ```
 
-The conversion runs only if Ferrowarden stopped, so nothing writes the file meanwhile. It parses the file as JSON, so the layout does not matter, and changes nothing but the `token_hash` values: every other field stays as it was, in its order. The new file is written beside the old one, given its owner and mode, and renamed over it in one step only once no `sha256:` tag is left, so an interrupted or failed run leaves the key file as it was (and at most an `agent_keys.json.untagged` to delete). The keys made by 0.3.x then work in 0.3.x, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
+The conversion runs only if Ferrowarden stopped, so nothing writes the file meanwhile. It parses the file as JSON, so the layout does not matter, and changes nothing but the `token_hash` values: every other field stays as it was, in its order. The new file is created beside the old one under a random name, exclusively and with mode 0600 before anything is written to it, given the old file's owner, and renamed over it in one step once no `sha256:` tag is left. A run that fails leaves the key file as it was and removes its new file; only a run killed outright can leave a `.agent_keys.json.*` file (mode 0600) to delete. The keys made by 0.3.x then work in 0.3.x, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
 
 ### Staged rollout with scoped keys
 
