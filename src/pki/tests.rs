@@ -238,12 +238,17 @@ fn configuration_defaults_and_overrides() {
     let c = PkiConfig::from_lookup(|_| None).unwrap();
     assert_eq!(c.pki_dir, PathBuf::from("/pki"));
     assert_eq!(c.ca_public_dir, PathBuf::from("/ca-public"));
+    assert_eq!(c.server_tls_dir, None, "no copy unless asked for");
     assert_eq!(c.hostname, "vaultwarden");
     assert_eq!(c.san_string(), "DNS:vaultwarden");
 
     // An empty variable takes the default, like ${VAR:-default}.
     let c = PkiConfig::from_lookup(|_| Some(String::new())).unwrap();
     assert_eq!(c.pki_dir, PathBuf::from("/pki"));
+    assert_eq!(c.server_tls_dir, None);
+    let c = PkiConfig::from_lookup(|k| (k == "SERVER_TLS_DIR").then(|| "/server-tls".to_string()))
+        .unwrap();
+    assert_eq!(c.server_tls_dir, Some(PathBuf::from("/server-tls")));
     assert_eq!(c.san_string(), "DNS:vaultwarden");
 
     let c = PkiConfig::from_lookup(|k| match k {
@@ -3467,4 +3472,84 @@ fn the_publication_time_is_read_after_the_bundle_is_written() {
     assert!(log.contains("Not switching to the next CA"), "{log}");
     let log = run_logged(&c, t0 + days(35)).unwrap();
     assert!(log.contains("Switching to the next CA"), "{log}");
+}
+
+// ── The copy for the TLS terminator (SERVER_TLS_DIR) ────────────────────────
+
+fn config_with_tls_dir(d: &Dirs, extra: &str, tls: &Path) -> PkiConfig {
+    let mut c = config(d, extra);
+    c.server_tls_dir = Some(tls.to_path_buf());
+    c
+}
+
+fn names_in(dir: &Path) -> BTreeSet<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn the_server_tls_dir_gets_the_certificate_and_its_key_and_nothing_else() {
+    let d = dirs();
+    let tls = d.pki.parent().unwrap().join("server-tls");
+    let log = run_logged(&config_with_tls_dir(&d, LOCAL, &tls), base()).unwrap();
+    assert!(
+        log.contains(&format!(
+            "[certs] Server certificate and key copied to {}",
+            tls.display()
+        )),
+        "{log}"
+    );
+    assert!(log.trim_end().ends_with("[certs] Done"), "{log}");
+    assert_eq!(
+        names_in(&tls),
+        ["vaultwarden.crt", "vaultwarden.key"]
+            .map(String::from)
+            .into_iter()
+            .collect(),
+        "no CA file, no SAN list, no temporary file"
+    );
+    assert_eq!(
+        fs::read(tls.join("vaultwarden.crt")).unwrap(),
+        read(&d, "vaultwarden.crt")
+    );
+    assert_eq!(
+        fs::read(tls.join("vaultwarden.key")).unwrap(),
+        read(&d, "vaultwarden.key")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&tls.join("vaultwarden.key")), 0o600);
+        assert_eq!(mode(&tls.join("vaultwarden.crt")), 0o644);
+        assert_eq!(mode(&tls), 0o700);
+    }
+}
+
+#[test]
+fn the_server_tls_copy_follows_a_new_certificate_and_an_existing_install() {
+    let d = dirs();
+    let tls = d.pki.parent().unwrap().join("server-tls");
+    // An install made without the copy: the first run with it set copies the
+    // certificate that is already there, without issuing a new one.
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    let before = read(&d, "vaultwarden.crt");
+    let log = run_logged(&config_with_tls_dir(&d, LOCAL, &tls), base()).unwrap();
+    assert!(!log.contains("Issuing Vaultwarden certificate"), "{log}");
+    assert_eq!(fs::read(tls.join("vaultwarden.crt")).unwrap(), before);
+
+    // New names issue the certificate again, and the copy follows, key too.
+    let log = run_logged(&config_with_tls_dir(&d, "localhost", &tls), base()).unwrap();
+    assert!(log.contains("Issuing Vaultwarden certificate"), "{log}");
+    assert_ne!(read(&d, "vaultwarden.crt"), before);
+    assert_eq!(
+        fs::read(tls.join("vaultwarden.crt")).unwrap(),
+        read(&d, "vaultwarden.crt")
+    );
+    assert_eq!(
+        fs::read(tls.join("vaultwarden.key")).unwrap(),
+        read(&d, "vaultwarden.key")
+    );
 }

@@ -802,6 +802,10 @@ wait_service_healthy() { # service seconds
 # the items (here: one seeded Login item).
 setup_account() {
     say "starting Vaultwarden with signups enabled, creating the account and its API key ($PROJECT)"
+    # The setup guide's `up -d vaultwarden` on a new machine builds the image,
+    # as none is there. Here the stage's tag is kept between runs, so build it
+    # first: otherwise internal-certs would run a binary from an older checkout.
+    dc build internal-certs
     ( export VAULTWARDEN_SIGNUPS_ALLOWED=true; dc up -d vaultwarden )
     wait_service_healthy vaultwarden 180
     setup_run bw-register.js > /dev/null || fail "creating the Vaultwarden account failed"
@@ -1173,6 +1177,10 @@ if egress not in ([], ["vaultwarden"]):
 aliases = (((svc["traefik"].get("networks") or {}).get("vault-internal")) or {}).get("aliases") or []
 if "vaultwarden" not in aliases:
     bad.append("traefik is not \"vaultwarden\" on vault-internal")
+# No CA key within reach of traefik: it must not mount internal-pki.
+for v in svc["traefik"].get("volumes") or []:
+    if v.get("type") == "volume" and v.get("source") == "internal-pki":
+        bad.append("traefik mounts internal-pki (the CA keys) at %s" % v.get("target"))
 url = (svc["ferrowarden"].get("environment") or {}).get("FERROWARDEN_VAULT__URL", "")
 if not url.startswith("https://"):
     bad.append("the vault URL is not https: %r" % url)
@@ -1191,7 +1199,13 @@ if bad:
     out="$(probe ws X25519MLKEM768)"
     [ "$out" = "X25519MLKEM768 $want_key 101" ] \
         || fail "the websocket upgrade through traefik: expected '... 101', got '$out'"
-    ok "Vaultwarden only behind traefik: X25519MLKEM768 and SecP384r1MLKEM1024 with a $want_key certificate, requests and websockets pass"
+    # What traefik can read of the internal PKI: the certificate and its key,
+    # nothing else (internal-certs copies them; docs/tls.md). One name per
+    # line from ls, joined with spaces; tr drops the CR Docker Desktop adds.
+    out="$(dc exec -T traefik ls -A /pki | tr -d '\r' | sort | tr '\n' ' ')"
+    [ "$out" = "vaultwarden.crt vaultwarden.key " ] \
+        || fail "traefik's /pki holds '$out', not vaultwarden.crt and vaultwarden.key only"
+    ok "Vaultwarden only behind traefik: X25519MLKEM768 and SecP384r1MLKEM1024 with a $want_key certificate, requests and websockets pass; traefik holds no CA key"
 }
 
 # The web vault answers on its published port, with the certificate a browser

@@ -629,15 +629,15 @@ docker compose up -d        # a new CA, a new certificate, and a bundle with the
 docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt
 ```
 
-Then, on every client that imported the old CA (browsers, operating systems, the Bitwarden CLI, other services), **remove the old CA from the trust store** and import `vault-ca.crt`. Check the result: the bundle holds one certificate, and the certificate `traefik` serves for the name `vaultwarden` (the one Ferrowarden gets, whatever the web vault serves) is rejected under the old CA and accepted under the new one (the published vault is at `127.0.0.1:8443` by default; use your `VAULTWARDEN_PUBLISH` and port; an ML-DSA-87 CA needs OpenSSL 3.5 or later):
+Then, on every client that imported the old CA (browsers, operating systems, the Bitwarden CLI, other services), **remove the old CA from the trust store** and import `vault-ca.crt`. Check the result: the bundle holds one certificate, and the certificate `traefik` serves for the name `vaultwarden` (the one Ferrowarden gets, whatever the web vault serves) is rejected under the old CA and accepted under the new one (the published vault is at `127.0.0.1:8443` by default; use your `VAULTWARDEN_PUBLISH` and port; `-no-CAstore` needs OpenSSL 3.0 or later, an ML-DSA-87 CA 3.5 or later):
 
 ```sh
 openssl crl2pkcs7 -nocrl -certfile vault-ca.crt | openssl pkcs7 -print_certs -noout | grep -c subject    # 1
-openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile old-ca.crt -verify_return_error </dev/null    # must fail: unable to get local issuer certificate
-openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile vault-ca.crt -verify_return_error </dev/null  # must succeed: Verification: OK
+openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile old-ca.crt -no-CApath -no-CAstore -verify_return_error </dev/null    # must fail: unable to get local issuer certificate
+openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile vault-ca.crt -no-CApath -no-CAstore -verify_return_error </dev/null  # must succeed: Verification: OK
 ```
 
-**A web vault certificate of your own** (`VAULTWARDEN_WEB_CERT_DIR`, [tls.md](tls.md#the-web-vaults-certificate)) is not touched by any of this. If the compromised CA signed it, replace it as well, then `docker compose restart traefik`, and check it with the name you browse with (`-servername vault.example.com -verify_hostname vault.example.com`) against the CA that issued the new one.
+**A web vault certificate of your own** (`VAULTWARDEN_WEB_CERT_DIR`, [tls.md](tls.md#the-web-vaults-certificate)) is not touched by any of this. If the compromised CA signed it, replace it as well, then `docker compose restart traefik`, and check it with the name you browse with (`-servername vault.example.com -verify_hostname vault.example.com`) against the CA that issued the new one, with `-no-CApath -no-CAstore`.
 
 A certificate signed with the old key still verifies on any machine where the old CA remains trusted, so that removal is not optional.
 
@@ -652,7 +652,8 @@ This section is for the Vaultwarden stack. With the KV backend the credentials a
 1. **Vaultwarden data volume** (`vaultwarden-data`): Contains the encrypted vault. This is the critical data — lose this, lose your credentials.
 2. **Agent-key store** (`ferrowarden-keys` volume, `/data/agent_keys.json` in the container): The hashes and policies of every issued agent key. If it is lost, every agent key stops working (agents get 401), the tokens cannot be recovered, and you must issue new keys and re-create their policies.
 3. **Secret files** (`secrets/`): The master password, client credentials, and admin key. Store these separately from the vault data (a compromised backup should not yield both the encrypted vault and the master password).
-4. **Internal PKI** (`internal-pki` volume) — optional. It only secures the internal Ferrowarden → Vaultwarden hop; if lost, `internal-certs` creates a new CA and certificate on the next `docker compose up`. It holds the CA private key, so treat the backup like the secret files. (`internal-ca-public` is a copy of `ca.crt` that `internal-certs` rebuilds on every start; it needs no backup.)
+4. **Internal PKI** (`internal-pki` volume) — optional. It only secures the internal Ferrowarden → Vaultwarden hop; if lost, `internal-certs` creates a new CA and certificate on the next `docker compose up`. It holds the CA private key, so treat the backup like the secret files. (`internal-ca-public` is a copy of `ca.crt`, and `vaultwarden-tls` a copy of the server certificate and its key, that `internal-certs` rebuilds on every start; they need no backup.)
+5. **The web vault's own certificate**, if you set `VAULTWARDEN_WEB_CERT_DIR` (for example `certs/web/`, [tls.md](tls.md#the-web-vaults-certificate)): `vaultwarden.crt` and its key. Nothing regenerates it: back it up with the secret files (the key is a secret), or be ready to get it issued again, for the same names, from the CA your devices trust.
 
 Compose prefixes volume names with the project name, which defaults to the directory name (`ferrowarden`, so `ferrowarden_vaultwarden-data`). Check yours with `docker volume ls`. The commands below use `ferrowarden_`; substitute your project name if it differs. The archives keep numeric owners and modes (`tar` with `--numeric-owner -p`), which matters because the agent-key store is owned by UID 999 with mode 600.
 
@@ -671,6 +672,8 @@ done
 
 # Keep this copy apart from /backup (other media, or encrypt it)
 sudo cp -a secrets/. /backup-secrets/   # Linux: the files are owned by UID 999
+# With VAULTWARDEN_WEB_CERT_DIR (e.g. certs/web): the web vault's own certificate and key
+[ -d certs/web ] && sudo cp -a certs/web /backup-secrets/web-cert
 docker compose up -d
 ```
 
@@ -692,10 +695,13 @@ sudo cp -a /backup-secrets/. ./secrets/
 sudo chown 999:999 secrets/*   # Linux only: the container runs as UID 999
 sudo chmod 600 secrets/*
 
+# With VAULTWARDEN_WEB_CERT_DIR: the web vault's certificate, the key owned by root, 0600 (Linux)
+[ -d /backup-secrets/web-cert ] && sudo mkdir -p certs && sudo cp -a /backup-secrets/web-cert certs/web
+
 # Start the stack from the same directory (or with the same -p / COMPOSE_PROJECT_NAME)
 docker compose up -d
 ```
 
 Start the stack under the same Compose project name as the backup. A different name creates new, empty `<project>_…` volumes and ignores the ones you just restored. After the restore, check that `agent_keys.json` is owned by 999 (the Ferrowarden image has no shell, so look with a throwaway container): `docker run --rm -v ferrowarden_ferrowarden-keys:/data:ro alpine ls -ln /data`.
 
-Ferrowarden keeps no copy of the vault between runs: it signs in with the API key from the secret files and syncs on every start. Apart from the files listed above, there is nothing else to restore.
+Ferrowarden keeps no copy of the vault between runs: it signs in with the API key from the secret files and syncs on every start. Apart from the files listed above, there is nothing else to restore. With a web vault certificate of your own, put it back in `VAULTWARDEN_WEB_CERT_DIR` (on Linux, the key owned by root with mode 0600, as [tls.md](tls.md#the-web-vaults-certificate) says) before starting the stack, then check that the web vault serves it for the name you browse with: `openssl s_client -connect 127.0.0.1:8443 -servername vault.example.com -verify_hostname vault.example.com -CAfile <its CA> -no-CApath -no-CAstore -verify_return_error </dev/null`.

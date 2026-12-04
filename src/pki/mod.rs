@@ -13,7 +13,10 @@
 //!   and `vaultwarden.sans` (the SAN list the certificate was issued for);
 //! - in `CA_PUBLIC_DIR`: `ca.crt`, a PEM bundle of certificates and nothing
 //!   else, so Ferrowarden can trust Vaultwarden without ever seeing a CA
-//!   private key.
+//!   private key;
+//! - in `SERVER_TLS_DIR`, when it is set: a copy of `vaultwarden.crt` and
+//!   `vaultwarden.key` and nothing else, so the TLS terminator that serves the
+//!   certificate (`traefik`) never sees a CA private key either.
 //!
 //! The CA (10 years) is created once and reused, **including a CA an older
 //! release made with openssl**: existing installs keep their CA. Its key
@@ -174,6 +177,9 @@ impl SanEntry {
 pub struct PkiConfig {
     pub pki_dir: PathBuf,
     pub ca_public_dir: PathBuf,
+    /// Where the server certificate and its key are copied for the process
+    /// that serves them (`SERVER_TLS_DIR`); `None` when unset or empty.
+    pub server_tls_dir: Option<PathBuf>,
     pub hostname: String,
     /// The primary name first, then `VW_EXTRA_SANS` in order.
     pub sans: Vec<SanEntry>,
@@ -392,12 +398,13 @@ pub fn parse_extra_sans(value: &str) -> Result<Vec<SanEntry>> {
 }
 
 /// The variables [`PkiConfig`] reads.
-const ENV_KEYS: [&str; 5] = [
+const ENV_KEYS: [&str; 6] = [
     "VW_HOSTNAME",
     "VW_EXTRA_SANS",
     "PKI_ALGORITHM",
     "PKI_DIR",
     "CA_PUBLIC_DIR",
+    "SERVER_TLS_DIR",
 ];
 
 /// One environment variable as read: unset is `None`; a value that is not
@@ -452,6 +459,9 @@ impl PkiConfig {
         Ok(Self {
             pki_dir: PathBuf::from(get("PKI_DIR", "/pki")),
             ca_public_dir: PathBuf::from(get("CA_PUBLIC_DIR", "/ca-public")),
+            server_tls_dir: lookup("SERVER_TLS_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             hostname,
             sans,
             algorithm,
@@ -906,6 +916,17 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
                 ),
             )?;
         }
+    }
+    if let Some(dir) = &config.server_tls_dir {
+        // data-inventory: pki-server-tls
+        publish_server_pair(dir, &paths)?;
+        say(
+            log,
+            &format!(
+                "[certs] Server certificate and key copied to {}",
+                dir.display()
+            ),
+        )?;
     }
     say(log, "[certs] Done")?;
     Ok(())
@@ -1876,6 +1897,35 @@ fn publish_ca(public_dir: &Path, certs: &[CertificateDer<'_>]) -> Result<()> {
         // data-inventory: pki-ca-public
         fs::set_permissions(public_dir, fs::Permissions::from_mode(0o755))
             .with_context(|| format!("setting the mode of {}", public_dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Copy the server certificate and its key, and nothing else of `PKI_DIR`, to
+/// `dir`: the directory the TLS terminator mounts, so the process that serves
+/// the certificate cannot read a CA key. Written on every run, so an install
+/// made before the directory existed gets the copy, and a certificate issued
+/// again replaces it. The key is written first, so a reader that finds the new
+/// certificate finds its key; both atomically, the key with mode 0600.
+fn publish_server_pair(dir: &Path, paths: &Paths) -> Result<()> {
+    // data-inventory: pki-server-tls
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let key = zeroize::Zeroizing::new(
+        fs::read(&paths.server_key)
+            .with_context(|| format!("reading {}", paths.server_key.display()))?,
+    );
+    let crt = fs::read(&paths.server_crt)
+        .with_context(|| format!("reading {}", paths.server_crt.display()))?;
+    // data-inventory: pki-server-tls
+    write_atomic(&dir.join(SERVER_KEY), &key, true)?;
+    // data-inventory: pki-server-tls
+    write_atomic(&dir.join(SERVER_CRT), &crt, false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // data-inventory: pki-server-tls
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting the mode of {}", dir.display()))?;
     }
     Ok(())
 }

@@ -59,6 +59,7 @@ const WRITE_HELPERS: &[&str] = &[
     "write_private",
     "write_ca_pair",
     "publish_ca",
+    "publish_server_pair",
     "remove_if_exists",
     "set_modes",
 ];

@@ -60,6 +60,7 @@ Every file and directory the Ferrowarden binary writes, creates, renames, remove
 | `pki-modes` | The modes of the files above, set again on every run | `ferrowarden internal-certs` | n/a (changes modes only) | n/a | n/a | Certificates 0644, keys 0600 |
 | `pki-lock` | `PKI_DIR/internal-certs.lock` | `ferrowarden internal-certs`, held for the whole run so two runs on the same volume never interleave | Nothing: the lock file | No | n/a | 0600; the user the one-shot runs as |
 | `pki-ca-public` | `CA_PUBLIC_DIR/ca.crt` (default `/ca-public`; the `internal-ca-public` volume) | `ferrowarden internal-certs` | A PEM bundle of certificates and nothing else: the current CA, then the next and the previous one when they exist. Ferrowarden mounts this and trusts it as `vault.ca_file` | No | n/a | 0644; the directory 0755; root |
+| `pki-server-tls` | `SERVER_TLS_DIR/vaultwarden.crt` and `vaultwarden.key`, only when `SERVER_TLS_DIR` is set (the Compose files set `/server-tls`, the `vaultwarden-tls` volume) | `ferrowarden internal-certs` | A copy of the server certificate and its **private key**, and nothing else of `PKI_DIR`: `traefik` mounts this volume, not `internal-pki`, so the process that serves the certificate cannot read a CA key | **`vaultwarden.key` is a secret** | No | The key 0600, the certificate 0644, the directory 0700; root |
 
 The temporary files of a write and the helpers' own writes are in [Write helpers](#write-helpers) and below. `ferrowarden healthcheck` and `ferrowarden-mcp` (the agent-side bridge) write no files; `ferrowarden-mcp` logs to stderr. (Every `ferrowarden approver` and `ui-account` command, `list` included, opens the store and so creates its lock file.)
 
@@ -84,6 +85,7 @@ The temporary files of a write and the helpers' own writes are in [Write helpers
 | `pki-modes` | n/a | On every run | n/a | n/a | n/a |
 | `pki-lock` | At the first run | Never | Never | Created again | Nothing in it |
 | `pki-ca-public` | At every run | Rewritten on every run (the same content when nothing changed) | Never | Written again at the next run | Nothing secret |
+| `pki-server-tls` | At every run, when `SERVER_TLS_DIR` is set | Rewritten on every run from `PKI_DIR` (the key first), so it follows a certificate issued again | Never (a copy left behind when the variable is unset stays, and is stale) | Written again at the next run | As `pki-server-cert`: a copy of its key. Replacing the internal PKI replaces the copy at the next run |
 
 **Temporary files.** A write goes to a temporary file in the same directory and is renamed over the target. The temporary file of `keys.rs` (agent keys, approvers, local accounts, reminders, the KV id key) is named `.<name>.<32 hex digits>.tmp`, is created exclusively and with mode 0600, is synced before the rename and is removed if the write fails. The `internal-certs` temporary file is `.<name>.tmp` in the same directory, removed before the write starts if a killed run left one, created exclusively with its final mode, and the directory is synced after the rename. A power cut can leave one temporary file behind. Ferrowarden does not read it.
 

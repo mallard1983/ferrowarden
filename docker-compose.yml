@@ -62,8 +62,14 @@ services:
       # Receives ca.crt only (never a key), for ferrowarden: a bundle of the
       # current CA and, during a renewal, the next and the previous one.
       - internal-ca-public:/ca-public
+      # Receives vaultwarden.crt and vaultwarden.key only (never a CA key), for
+      # traefik (SERVER_TLS_DIR below).
+      - vaultwarden-tls:/server-tls
     environment:
       VW_HOSTNAME: "vaultwarden"
+      # Copy the server certificate and its key here on every run: traefik
+      # mounts this volume, not internal-pki, so it cannot read a CA key.
+      SERVER_TLS_DIR: /server-tls
       # Extra names/IPs for the certificate, for browsing to the web vault
       # directly (e.g. "vault.lan,192.168.1.20"). Not needed behind a reverse
       # proxy that has its own certificate (e.g. Pangolin + Let's Encrypt), or
@@ -93,7 +99,7 @@ services:
     image: traefik:v3.8.0
     restart: unless-stopped
     # Root, to read the internal certificate's key (root-owned, mode 0600, in
-    # internal-pki). Root with no capabilities: it only reads files it owns, and
+    # vaultwarden-tls). Root with no capabilities: it only reads files it owns, and
     # binds 443 through the network namespace's sysctl below, not a capability.
     user: "0"
     read_only: true
@@ -116,14 +122,14 @@ services:
       TRAEFIK_ENTRYPOINTS_WEBSECURE_FORWARDEDHEADERS_TRUSTEDIPS: "${VAULTWARDEN_TRUSTED_PROXIES:-}"
     volumes:
       - ./docker/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
-      # The internal certificate and its key (the CA's key is in the volume
-      # too; traefik reads only vaultwarden.crt and vaultwarden.key).
-      - internal-pki:/pki:ro
+      # The internal certificate and its key, copied by internal-certs: this
+      # volume holds nothing else, so no CA key is within traefik's reach.
+      - vaultwarden-tls:/pki:ro
       # The web vault's certificate: vaultwarden.crt and vaultwarden.key in this
-      # directory. By default the internal one (the same volume); a directory
+      # directory. By default the internal one (the same volume as /pki); a directory
       # of your own with VAULTWARDEN_WEB_CERT_DIR (e.g. ./certs/web), which
       # PKI_ALGORITHM=ml-dsa-87 needs, as browsers cannot use ML-DSA (docs/tls.md).
-      - ${VAULTWARDEN_WEB_CERT_DIR:-internal-pki}:/web:ro
+      - ${VAULTWARDEN_WEB_CERT_DIR:-vaultwarden-tls}:/web:ro
     depends_on:
       internal-certs:
         condition: service_completed_successfully
@@ -455,6 +461,10 @@ volumes:
   # internal-certs.
   # This is what ferrowarden mounts, so it never sees the CA private key.
   internal-ca-public:
+  # Only the Vaultwarden certificate and its key, copied from internal-pki by
+  # internal-certs. This is what traefik mounts, so it never sees a CA key.
+  # Nothing to back up: it is written again on every run.
+  vaultwarden-tls:
 
 
 # ── Secrets ──────────────────────────────────────────────────────────────────

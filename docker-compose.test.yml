@@ -96,8 +96,11 @@ services:
       - internal-pki:/pki
       # Receives ca.crt only (a CA bundle, never a key), for ferrowarden.
       - internal-ca-public:/ca-public
+      # Receives vaultwarden.crt and .key only, for traefik (as in production).
+      - vaultwarden-tls:/server-tls
     environment:
       VW_HOSTNAME: "vaultwarden"
+      SERVER_TLS_DIR: /server-tls
       # The mock API serves the card tests over TLS with the same certificate
       # (a card is only sent over https), and kv-server serves the KV stack's
       # API with it. Test stack only.
@@ -127,9 +130,10 @@ services:
       - ./docker/traefik/static-env
     volumes:
       - ./docker/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
-      - internal-pki:/pki:ro
+      # The server certificate and its key only, as in production.
+      - vaultwarden-tls:/pki:ro
       # No web vault in the test stack: the internal certificate for both.
-      - internal-pki:/web:ro
+      - vaultwarden-tls:/web:ro
     depends_on:
       internal-certs:
         condition: service_completed_successfully
@@ -892,6 +896,8 @@ volumes:
   internal-pki:
   # Public CA certificate only (see internal-certs); mounted into ferrowarden.
   internal-ca-public:
+  # The Vaultwarden certificate and its key only (see internal-certs), for traefik.
+  vaultwarden-tls:
   ferrowarden-keys:
   ferrowarden-cards-keys:
   ferrowarden-hidden-keys:
