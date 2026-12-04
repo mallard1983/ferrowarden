@@ -621,7 +621,7 @@ docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt   # new CA first,
 )
 ```
 
-*Case 2: the CA key is, or may be, compromised.* The old CA must not stay in the bundle: anything that still trusts it would trust a certificate made with the stolen key. Delete every CA file instead of keeping the old certificate, and make every client forget the old CA. Save the old bundle first so you know exactly what to remove from clients:
+*Case 2: the CA key is, or may be, compromised.* The old CA must not stay in the bundle: anything that still trusts it would trust a certificate made with the stolen key. Delete every CA file instead of keeping the old certificate, and make every client forget the old CA. Save the old bundle first so you know exactly what to remove from clients, then remove it from them at once, without waiting for the new CA (see below):
 
 ```sh
 ( set -e
@@ -634,7 +634,7 @@ docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt
 )
 ```
 
-In both cases `traefik` stays stopped until `internal-certs` has issued the new certificate and copied it to `traefik`'s volume: `docker compose up -d` starts it only after `internal-certs` exits successfully. If `up` reports that `internal-certs` failed, the web vault stays down; fix what its log names and run `docker compose up -d` again. Do not start or restart `traefik` by hand in between, as it would serve whatever its volume still holds, and do not change any client's trust until the checks for your case pass.
+In both cases `traefik` stays stopped until `internal-certs` has issued the new certificate and copied it to `traefik`'s volume: `docker compose up -d` starts it only after `internal-certs` exits successfully. If `up` reports that `internal-certs` failed, the block stops there and the web vault stays down; fix what its log names, run `docker compose up -d` again, and when it succeeds copy the new bundle with `docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt`, the block's last step, which did not run. Do not start or restart `traefik` by hand in between, as it would serve whatever its volume still holds. Do not give any client the new CA until the checks for your case pass.
 
 Each case has its own checks, because the bundles differ: after case 1 it holds the new CA and the old ones, after case 2 the new CA only. The published vault is at `127.0.0.1:8443` by default; use your `VAULTWARDEN_PUBLISH` and port. `-no-CAstore` needs OpenSSL 3.0 or later, an ML-DSA-87 CA 3.5 or later. The certificate checked is the one `traefik` serves for the name `vaultwarden`, the one Ferrowarden gets, whatever the web vault serves.
 
@@ -646,7 +646,7 @@ openssl x509 -in vault-ca.crt -out new-ca.crt    # the first certificate: the ne
 openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile new-ca.crt -no-CApath -no-CAstore -verify_return_error </dev/null  # must succeed: Verification: OK
 ```
 
-Only when both pass, import `vault-ca.crt` wherever you imported the old `ca.crt` ([tls.md](tls.md#importing-a-bundle-of-two-cas)). The old CA stays in the bundle until it expires, so nothing has to be removed from clients. If a check fails, change no client: run `docker compose logs internal-certs`, fix what it names, run `docker compose stop traefik ferrowarden` and then `docker compose up -d`, and repeat the checks.
+Only when both pass, import `vault-ca.crt` wherever you imported the old `ca.crt` ([tls.md](tls.md#importing-a-bundle-of-two-cas)). The old CA stays in the bundle until it expires, so nothing has to be removed from clients. If a check fails, change no client: run `docker compose logs internal-certs`, fix what it names, run `docker compose stop traefik ferrowarden` and then `docker compose up -d`, copy the bundle again with `docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt`, and repeat the checks.
 
 *After case 2:* the bundle holds one certificate, and the served certificate is rejected under the old CA and accepted under the new one:
 
@@ -656,7 +656,7 @@ openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostnam
 openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile vault-ca.crt -no-CApath -no-CAstore -verify_return_error </dev/null  # must succeed: Verification: OK
 ```
 
-Only when all three pass, on every client that imported the old CA (browsers, operating systems, the Bitwarden CLI, other services), **remove the old CA from the trust store** and import `vault-ca.crt`. If a check fails, change no client: run `docker compose logs internal-certs`, fix what it names, run `docker compose stop traefik ferrowarden` and then `docker compose up -d`, and repeat the checks. Do not run the case 2 block again: its first line would overwrite `old-ca.crt` with the new bundle.
+**Remove the old CA from every client's trust store right away** (browsers, operating systems, the Bitwarden CLI, other services: every client that imported it, identified by `old-ca.crt`). Do not wait for the new CA or for these checks: as long as a client trusts the old CA, it accepts any certificate made with the stolen key. Until it has the new CA it cannot reach the vault, which is the safe failure. Only when all three checks pass, import `vault-ca.crt` on those clients. If a check fails, give no client the new CA: run `docker compose logs internal-certs`, fix what it names, run `docker compose stop traefik ferrowarden` and then `docker compose up -d`, copy the bundle again with `docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt`, and repeat the checks. Do not run the case 2 block again: its first line would overwrite `old-ca.crt` with the new bundle.
 
 **A web vault certificate of your own** (`VAULTWARDEN_WEB_CERT_DIR`, [tls.md](tls.md#the-web-vaults-certificate)) is not touched by any of this. If the compromised CA signed it, put its replacement in place before you run the case 2 block, so that `traefik` never serves the old one again, and check it with the name you browse with (`-servername vault.example.com -verify_hostname vault.example.com`) against the CA that issued the new one, with `-no-CApath -no-CAstore`.
 
