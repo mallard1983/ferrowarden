@@ -228,9 +228,15 @@ pub fn load(path: &Path) -> io::Result<Vec<StoredKey>> {
             ));
         }
     };
+    parse(&raw)
+}
+
+/// The keys in `raw`, the key file's contents, checked as [`load`] checks
+/// them.
+fn parse(raw: &[u8]) -> io::Result<Vec<StoredKey>> {
     // Same strictness as request bodies: duplicate keys and unknown fields make
     // the file ambiguous, so startup fails closed instead of guessing.
-    let raw_keys: Vec<RawKey> = crate::api::strict_json::parse_strict(&raw)
+    let raw_keys: Vec<RawKey> = crate::api::strict_json::parse_strict(raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("key file: {e}")))?;
     let mut keys = raw_keys
         .into_iter()
@@ -280,23 +286,27 @@ pub fn save(path: &Path, keys: &[StoredKey]) -> io::Result<()> {
 pub struct Untagged {
     /// Keys in the file.
     pub keys: usize,
-    /// Keys made before 0.4.0 (SHA-256), now written as bare hex.
+    /// Keys made before 0.4.0 (SHA-256).
     pub sha256: usize,
-    /// Whether the file was rewritten: false when it already held exactly
-    /// what would be written.
+    /// Whether the file was rewritten: only when an entry in it was tagged
+    /// `sha256:`.
     pub written: bool,
 }
 
 /// Write the key file at `path` so that release 0.3.x, which compares
 /// `token_hash` with a bare SHA-256 hex, authenticates the keys made before
 /// 0.4.0 again: their `sha256:` tag is taken off (docs/operations.md, going
-/// back to 0.3.x). The file is read like at startup and written by
-/// [`save`]'s private writer: every other field is kept, and the new file is
-/// owner-only and replaces the old one in one step. `sha384:` entries (keys
-/// made by this release) are left as they are: 0.3.x loads them but they
-/// never authenticate there. Nothing is written when the file has no
-/// SHA-256 key or already holds exactly what would be written. A missing key
-/// file is an error, not an empty store.
+/// back to 0.3.x).
+///
+/// It takes the key file's [`lock`] first, so it refuses to run while
+/// Ferrowarden (which holds that lock while it runs) uses the file, and no
+/// save of the server can land between its read and its write. The file is
+/// read once and checked as at startup, and written by [`save`]'s private
+/// writer: every other field is kept, and the new file is owner-only and
+/// replaces the old one in one step. `sha384:` entries (keys made by this
+/// release) are left as they are: 0.3.x loads them but they never
+/// authenticate there. A file with no `sha256:` tag in it is not written,
+/// whatever its layout. A missing key file is an error, not an empty store.
 pub fn untag_sha256(path: &Path) -> io::Result<Untagged> {
     if !path.try_exists()? {
         return Err(io::Error::new(
@@ -304,7 +314,25 @@ pub fn untag_sha256(path: &Path) -> io::Result<Untagged> {
             format!("key file {}: does not exist", path.display()),
         ));
     }
-    let mut keys = load(path)?;
+    let _lock = lock(path)?;
+    let raw = std::fs::read(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("key file {}: cannot read: {e}", path.display()),
+        )
+    })?;
+    let mut keys = parse(&raw)?;
+    // `parse` reads a bare SHA-256 as `sha256:`, so what the file itself
+    // holds is read from the entries as written.
+    let tagged = serde_json::from_slice::<Vec<serde_json::Value>>(&raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("key file: {e}")))?
+        .iter()
+        .filter(|entry| {
+            entry["token_hash"]
+                .as_str()
+                .is_some_and(|hash| hash.starts_with("sha256:"))
+        })
+        .count();
     let mut sha256 = 0;
     for key in &mut keys {
         if let Some(bare) = key.token_hash.strip_prefix("sha256:") {
@@ -312,18 +340,83 @@ pub fn untag_sha256(path: &Path) -> io::Result<Untagged> {
             sha256 += 1;
         }
     }
-    let json = serde_json::to_string_pretty(&keys)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let written = sha256 > 0 && std::fs::read(path)? != json.as_bytes();
+    let written = tagged > 0;
     if written {
-        // data-inventory: agent-keys-file
-        write_atomic(path, json.as_bytes())?;
+        save(path, &keys)?;
     }
     Ok(Untagged {
         keys: keys.len(),
         sha256,
         written,
     })
+}
+
+/// The lock on a key file: an exclusive advisory lock (`flock`) on
+/// `<name>.lock` beside it, as the approver store's lock, released when this is dropped (or the process ends). The
+/// server holds it from before it reads the key file until it exits, so a
+/// second Ferrowarden, or `keys untag-sha256`, cannot use the same file
+/// meanwhile.
+#[derive(Debug)]
+pub struct KeyFileLock {
+    _file: std::fs::File,
+}
+
+/// Take the [`KeyFileLock`] of the key file at `path`, without waiting: if
+/// another process holds it, this fails and says so. The lock file is
+/// created if missing (owner-only, empty; its directory too) and never
+/// removed: it holds nothing, and removing it would let two processes lock
+/// two different files.
+pub fn lock(path: &Path) -> io::Result<KeyFileLock> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            // data-inventory: agent-keys-lock
+            std::fs::create_dir_all(parent)?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?;
+    let mut lock_name = file_name.to_os_string();
+    lock_name.push(".lock");
+    let lock_path = dir.join(lock_name);
+
+    // data-inventory: agent-keys-lock
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A symlink planted at the lock's name is refused, not followed.
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&lock_path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("key file lock {}: cannot open: {e}", lock_path.display()),
+        )
+    })?;
+    match file.try_lock() {
+        Ok(()) => Ok(KeyFileLock { _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "key file {}: another process holds its lock ({}): Ferrowarden is running with this key file; stop it first",
+                path.display(),
+                lock_path.display()
+            ),
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(io::Error::new(
+            e.kind(),
+            format!("key file lock {}: cannot lock: {e}", lock_path.display()),
+        )),
+    }
 }
 
 /// `ferrowarden keys untag-sha256`: [`untag_sha256`] on the configured key

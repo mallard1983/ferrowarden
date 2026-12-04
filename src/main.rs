@@ -400,10 +400,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Load persisted agent keys if a key file is configured. An entry
     // written by release 0.1.0 (no policy) makes this fail: startup fails
-    // closed and the error names the entry.
-    if let Some(ref path) = config.keys_file {
-        state.load_keys(path).await?;
-    }
+    // closed and the error names the entry. The key file's lock is taken
+    // first and held until the process exits, so no other Ferrowarden and no
+    // `keys untag-sha256` uses the same file while this one runs.
+    let _key_file_lock = match config.keys_file {
+        Some(ref path) => {
+            let lock = keys::lock(path)?;
+            state.load_keys(path).await?;
+            Some(lock)
+        }
+        None => None,
+    };
 
     let ca_status =
         pki::ca_file_status(config.vault.ca_file_in_use(), std::time::SystemTime::now());

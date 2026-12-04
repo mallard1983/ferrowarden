@@ -702,8 +702,13 @@ fn untag_sha256_writes_the_old_keys_as_0_3_wrote_them_and_keeps_the_rest() {
     assert_eq!(keys[1].token_hash, hash_token("new-token"));
     assert_eq!(keys[0].policy(), keys[1].policy());
     assert_eq!(keys[0].credentials, vec!["a_*".to_string()]);
-    // No temporary file is left beside it.
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    // No temporary file is left beside it, only the (empty) lock file.
+    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["keys.json", "keys.json.lock"]);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -732,6 +737,64 @@ fn untag_sha256_run_again_or_without_old_keys_writes_nothing() {
     let none = untag_sha256(&path).unwrap();
     assert_eq!((none.keys, none.sha256, none.written), (1, 0, false));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), compact);
+}
+
+#[test]
+fn untag_sha256_leaves_a_file_as_0_3_wrote_it_untouched() {
+    // Compact, bare SHA-256: already what 0.3.x reads, so not rewritten even
+    // though `save` would lay it out differently.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    let bare = legacy_hash_token("old-token")
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_string();
+    let compact = format!(
+        r#"[{{"id":"o","name":"o","token_hash":"{bare}","created_at":"2024-01-01T00:00:00Z","credentials":["a_*"],"methods":["GET"]}}]"#
+    );
+    std::fs::write(&path, &compact).unwrap();
+    let done = untag_sha256(&path).unwrap();
+    assert_eq!((done.keys, done.sha256, done.written), (1, 1, false));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), compact);
+}
+
+#[test]
+fn untag_sha256_refuses_while_another_process_holds_the_key_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    a_key_file_with_an_old_and_a_new_key(&path);
+    let before = std::fs::read(&path).unwrap();
+
+    // What the running server holds.
+    let held = lock(&path).unwrap();
+    let err = untag_sha256(&path).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert!(err.to_string().contains("stop it first"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // A second server on the same file is refused the same way.
+    assert_eq!(lock(&path).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+    drop(held);
+    assert!(untag_sha256(&path).unwrap().written);
+}
+
+#[test]
+fn the_key_file_lock_is_an_owner_only_empty_file_beside_it() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sub").join("keys.json");
+    let held = lock(&path).unwrap();
+    let lock_path = dir.path().join("sub").join("keys.json.lock");
+    assert_eq!(std::fs::metadata(&lock_path).unwrap().len(), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Released on drop; the file stays, so every process locks the same one.
+    drop(held);
+    assert!(lock_path.exists());
+    drop(lock(&path).unwrap());
 }
 
 #[test]
