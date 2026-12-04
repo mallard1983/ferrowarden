@@ -32,6 +32,7 @@ fn snapshot() -> Snapshot {
         last_sync: 1_700_000_000,
         agent_keys: 4,
         events_dropped: 4,
+        sink_failures: vec![("stdout", 0), ("syslog", 3)],
         approvals_pending: 2,
         approval_grants: 1,
         rotation: crate::reminders::Counts {
@@ -163,6 +164,7 @@ fn every_family_is_registered_with_the_right_type() {
         ("ferrowarden_vault_last_sync_timestamp_seconds", "gauge"),
         ("ferrowarden_agent_keys", "gauge"),
         ("ferrowarden_events_dropped", "counter"),
+        ("ferrowarden_event_sink_failures", "counter"),
         ("ferrowarden_metrics_events_dropped", "counter"),
         ("ferrowarden_notifications", "counter"),
         ("ferrowarden_ui_sessions", "gauge"),
@@ -225,6 +227,7 @@ fn series_carry_exactly_the_documented_labels() {
     assert_eq!(labels("ferrowarden_forward_response_bytes_bucket"), ["le"]);
     assert_eq!(labels("ferrowarden_rate_limited_total"), ["limiter"]);
     assert_eq!(labels("ferrowarden_auth_failures_total"), ["kind"]);
+    assert_eq!(labels("ferrowarden_event_sink_failures_total"), ["sink"]);
     assert!(labels("ferrowarden_agent_keys").is_empty());
     assert_eq!(
         labels("ferrowarden_notifications_total"),
@@ -285,6 +288,20 @@ fn scrape_time_values_come_from_the_snapshot() {
     );
     assert_eq!(value(&text, "ferrowarden_agent_keys"), Some(4.0));
     assert_eq!(value(&text, "ferrowarden_events_dropped_total"), Some(4.0));
+    assert_eq!(
+        value(
+            &text,
+            "ferrowarden_event_sink_failures_total{sink=\"syslog\"}"
+        ),
+        Some(3.0)
+    );
+    assert_eq!(
+        value(
+            &text,
+            "ferrowarden_event_sink_failures_total{sink=\"stdout\"}"
+        ),
+        Some(0.0)
+    );
     assert_eq!(value(&text, "ferrowarden_ui_sessions"), Some(2.0));
     for (series, want) in [
         ("sender=\"webhook\",result=\"sent\"", 5.0),

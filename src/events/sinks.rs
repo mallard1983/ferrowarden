@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,10 @@ pub struct Sink {
     /// a failed line in its buffer, so its next flush says whether it was
     /// lost.
     lost: bool,
+    /// Failed writes and flushes since start (never reset), read by the
+    /// metrics as `ferrowarden_event_sink_failures_total{sink}`. Unlike the
+    /// rate-limited warning, every failure counts.
+    failures: Arc<AtomicU64>,
 }
 
 impl Sink {
@@ -66,7 +71,13 @@ impl Sink {
             kind,
             last_warn: None,
             lost: false,
+            failures: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The sink's name and its failure counter, for the event log to read.
+    pub fn failure_counter(&self) -> (&'static str, Arc<AtomicU64>) {
+        (self.name, self.failures.clone())
     }
 
     /// Build the sinks enabled in `cfg`. File and syslog setup errors are
@@ -155,6 +166,7 @@ impl Sink {
     }
 
     fn report(&mut self, error: &io::Error) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         if self
             .last_warn

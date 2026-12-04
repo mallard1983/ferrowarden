@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format is based on 
 - **`ferrowarden_notifications_total{result="skipped"}`**: a prompt that was not sent because its approval had already ended. The docs described it, but it was never exported.
 - **Crypto profiles for every TLS connection** (#108, part of the post-quantum work in #113). A new `[crypto]` section (`FERROWARDEN_CRYPTO__*` in the environment) sets `profile` and, optionally, a profile for each class of connection: `listeners`, `vault`, `forward`, `notify` and `syslog`. `compatible` (the default) allows TLS 1.3 and 1.2; `cnsa1` allows P-384 and AES-256-GCM with SHA-384; `cnsa2` allows TLS 1.3 with ML-KEM-1024 only. A peer that does not meet a profile fails the handshake. The profile does not change which certificates are trusted. Unknown keys and profile names stop the start, and a `TLS crypto profiles` line at start logs what is in force. `ferrowarden-mcp` takes `FERROWARDEN_TLS_PROFILE`. See [docs/tls.md](docs/tls.md#crypto-profiles).
 - **Post-quantum hybrid key exchange by default.** Under `compatible`, Ferrowarden prefers X25519MLKEM768 and falls back to classical groups for a peer that does not offer it.
+- **`ferrowarden_event_sink_failures_total{sink}`**: failed writes and flushes of each event sink (`stdout`, `file`, `syslog`). Before, a sink that failed was only a log warning at most once a minute, so a syslog collector that stopped taking events could go unnoticed; now every failure counts and can be alerted on ([docs/metrics.md](docs/metrics.md)).
 - **A test that every TLS client and server is built in `src/tls.rs`.** It fails if another production file builds a `reqwest` client, a rustls client or server configuration, a crypto provider or a listener configuration from PEM files.
 
 ### Changed
@@ -31,7 +32,7 @@ All notable changes to this project are documented here. The format is based on 
 ### Upgrading
 
 - **A client that speaks only TLS 1.2 can no longer connect to the listeners.** To check one, run `openssl s_client -connect host:port -tls1_3` or `curl --tlsv1.3` from the client's machine; if that fails, update the client or terminate TLS in a proxy in front of Ferrowarden. Connections Ferrowarden makes still allow TLS 1.2 under `compatible`.
-- **Before raising a profile, check the syslog collector.** A collector that cannot meet the profile loses events with only a log warning (it names the profile); the other connections fail visibly. [docs/tls.md](docs/tls.md#crypto-profiles) says how to check.
+- **Before raising a profile, check the syslog collector.** A collector that cannot meet the profile loses events while Ferrowarden keeps running; `ferrowarden_event_sink_failures_total{sink="syslog"}` rises and the log warning names the profile. [docs/tls.md](docs/tls.md#crypto-profiles) says how to check.
 - **Builds need a C compiler**, as they did for `ring`. On x86-64 Windows (MSVC) NASM is not needed: without it, the build uses the assembly objects `aws-lc-sys` ships ([docs/setup.md](docs/setup.md#windows-development)).
 - **A key created with 0.1.0 and never given a policy must be replaced** before upgrading: revoke it and create a new key with a policy. A 0.1.0 key that was given a policy with `PATCH` was saved with both lists and loads as before.
 

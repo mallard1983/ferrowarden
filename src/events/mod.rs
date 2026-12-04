@@ -91,6 +91,9 @@ struct Shared {
     remote_dropped: AtomicU64,
     /// Remote-sink drops since start (never reset).
     remote_dropped_total: AtomicU64,
+    /// Each sink's name and failure counter (failed writes and flushes since
+    /// start), set once when the sinks start.
+    sink_failures: OnceLock<Vec<(&'static str, Arc<AtomicU64>)>>,
     /// `dropped_total` when the last flush finished: a flush after which it
     /// moved is not complete (an event never reached a sink).
     dropped_at_flush: AtomicU64,
@@ -136,6 +139,7 @@ impl EventLog {
                 remote_dropped: AtomicU64::new(0),
                 remote_dropped_total: AtomicU64::new(0),
                 dropped_at_flush: AtomicU64::new(0),
+                sink_failures: OnceLock::new(),
                 notify: OnceLock::new(),
                 metrics: OnceLock::new(),
             }),
@@ -156,6 +160,10 @@ impl EventLog {
 
     pub fn with_sinks(buffer_size: usize, queue_size: usize, sinks: Vec<Sink>) -> Self {
         let mut log = Self::buffer_only(buffer_size);
+        let _ = log
+            .shared
+            .sink_failures
+            .set(sinks.iter().map(Sink::failure_counter).collect());
         let (tx, rx) = mpsc::channel(queue_size.max(1));
         tokio::spawn(run_writer(rx, sinks, log.shared.clone(), queue_size));
         log.tx = Some(tx);
@@ -267,6 +275,20 @@ impl EventLog {
     /// Events that could not be queued for the sinks since start.
     pub fn dropped_total(&self) -> u64 {
         self.shared.dropped_total.load(Ordering::Relaxed)
+    }
+
+    /// Failed writes and flushes since start, per configured sink (by name:
+    /// `stdout`, `file`, `syslog`). Empty when no sink runs.
+    pub fn sink_failures(&self) -> Vec<(&'static str, u64)> {
+        self.shared
+            .sink_failures
+            .get()
+            .map(|all| {
+                all.iter()
+                    .map(|(name, n)| (*name, n.load(Ordering::Relaxed)))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Events a remote sink (syslog) could not take since start.

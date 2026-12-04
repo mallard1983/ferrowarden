@@ -117,6 +117,12 @@ struct KindLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct SinkLabels {
+    /// `stdout`, `file` or `syslog`: the configured sinks, a fixed set.
+    sink: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct NotifyLabels {
     sender: &'static str,
     result: &'static str,
@@ -217,6 +223,7 @@ pub struct Metrics {
     vault_last_sync: Gauge,
     agent_keys: Gauge,
     events_dropped: Counter,
+    event_sink_failures: Family<SinkLabels, Counter>,
     metrics_dropped: Counter,
     notifications: Family<NotifyLabels, Counter>,
     ui_sessions: Gauge,
@@ -271,6 +278,7 @@ impl Metrics {
             vault_last_sync: Gauge::default(),
             agent_keys: Gauge::default(),
             events_dropped: Counter::default(),
+            event_sink_failures: Family::default(),
             metrics_dropped: Counter::default(),
             notifications: Family::default(),
             ui_sessions: Gauge::default(),
@@ -347,6 +355,11 @@ impl Metrics {
             "events_dropped",
             "Security events dropped because the sink queue was full",
             m.events_dropped.clone(),
+        );
+        registry.register(
+            "event_sink_failures",
+            "Failed writes and flushes of a security event sink, by sink (stdout, file or syslog): events that may not have reached it",
+            m.event_sink_failures.clone(),
         );
         registry.register(
             "metrics_events_dropped",
@@ -517,6 +530,12 @@ impl Metrics {
         self.events_dropped
             .inner()
             .store(s.events_dropped, Ordering::Relaxed);
+        for (sink, n) in &s.sink_failures {
+            self.event_sink_failures
+                .get_or_create(&SinkLabels { sink })
+                .inner()
+                .store(*n, Ordering::Relaxed);
+        }
         let set_notifications = |sender: &'static str, result: &'static str, value: u64| {
             self.notifications
                 .get_or_create(&NotifyLabels { sender, result })
@@ -547,6 +566,8 @@ pub struct Snapshot {
     pub last_sync: i64,
     pub agent_keys: usize,
     pub events_dropped: u64,
+    /// Failed writes and flushes per configured sink, since start.
+    pub sink_failures: Vec<(&'static str, u64)>,
     pub notify: crate::notify::Snapshot,
     pub ui_sessions: usize,
     /// Live captured sessions, all keys together.
@@ -580,6 +601,7 @@ impl Snapshot {
             last_sync: state.sync_stats.last_sync_unix(),
             agent_keys,
             events_dropped: state.events.dropped_total(),
+            sink_failures: state.events.sink_failures(),
             notify: state.notify.snapshot(),
             ui_sessions: ui_sessions.unwrap_or(0),
             sessions_active: state.sessions.active(chrono::Utc::now()),
