@@ -960,7 +960,7 @@
     {
       "type": "timeseries",
       "title": "Dropped events",
-      "description": "Security events dropped because the sink queue was full, and events not counted in these metrics because their queue was full.",
+      "description": "Security events dropped because a queue was full (the one in front of all sinks, or the syslog sink's own), and events not counted in these metrics because their queue was full.",
       "id": 18,
       "datasource": {
         "type": "prometheus",
