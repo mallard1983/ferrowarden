@@ -31,13 +31,16 @@ tls:
   #    certificate, so with PKI_ALGORITHM=ml-dsa-87 give the web vault its own
   #    (docs/tls.md, "The web vault's certificate").
   certificates:
-    - certFile: /pki/vaultwarden.crt
-      keyFile: /pki/vaultwarden.key
+    # One file, the certificate then its key, given as both: Go reads the
+    # certificate blocks from one and the key block from the other, so the pair
+    # is replaced at once and never mismatched.
+    - certFile: /pki/vaultwarden.pem
+      keyFile: /pki/vaultwarden.pem
   stores:
     default:
       defaultCertificate:
-        certFile: /web/vaultwarden.crt
-        keyFile: /web/vaultwarden.key
+        certFile: /web/vaultwarden.pem
+        keyFile: /web/vaultwarden.pem
   options:
     default:
       # TLS 1.2 stays for the Bitwarden apps and browsers, as Vaultwarden

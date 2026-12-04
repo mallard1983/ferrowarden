@@ -62,8 +62,8 @@ services:
       # Receives ca.crt only (never a key), for ferrowarden: a bundle of the
       # current CA and, during a renewal, the next and the previous one.
       - internal-ca-public:/ca-public
-      # Receives vaultwarden.crt and vaultwarden.key only (never a CA key), for
-      # traefik (SERVER_TLS_DIR below).
+      # Receives vaultwarden.pem only (the certificate and its key, never a CA
+      # key), for traefik (SERVER_TLS_DIR below).
       - vaultwarden-tls:/server-tls
     environment:
       VW_HOSTNAME: "vaultwarden"
@@ -125,8 +125,8 @@ services:
       # The internal certificate and its key, copied by internal-certs: this
       # volume holds nothing else, so no CA key is within traefik's reach.
       - vaultwarden-tls:/pki:ro
-      # The web vault's certificate: vaultwarden.crt and vaultwarden.key in this
-      # directory. By default the internal one (the same volume as /pki); a directory
+      # The web vault's certificate: vaultwarden.pem (the certificate chain,
+      # then its key) in this directory. By default the internal one (the same volume as /pki); a directory
       # of your own with VAULTWARDEN_WEB_CERT_DIR (e.g. ./certs/web), which
       # PKI_ALGORITHM=ml-dsa-87 needs, as browsers cannot use ML-DSA (docs/tls.md).
       - ${VAULTWARDEN_WEB_CERT_DIR:-vaultwarden-tls}:/web:ro

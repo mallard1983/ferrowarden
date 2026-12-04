@@ -3489,41 +3489,53 @@ fn names_in(dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// What `vaultwarden.pem` must hold: the certificate of `PKI_DIR`, then its key.
+fn expected_pem(d: &Dirs) -> Vec<u8> {
+    let mut pem = read(d, "vaultwarden.crt");
+    if !pem.ends_with(b"\n") {
+        pem.push(b'\n');
+    }
+    pem.extend_from_slice(&read(d, "vaultwarden.key"));
+    pem
+}
+
 #[test]
-fn the_server_tls_dir_gets_the_certificate_and_its_key_and_nothing_else() {
+fn the_server_tls_dir_gets_one_file_with_the_certificate_and_its_key() {
     let d = dirs();
     let tls = d.pki.parent().unwrap().join("server-tls");
     let log = run_logged(&config_with_tls_dir(&d, LOCAL, &tls), base()).unwrap();
     assert!(
         log.contains(&format!(
             "[certs] Server certificate and key copied to {}",
-            tls.display()
+            tls.join("vaultwarden.pem").display()
         )),
         "{log}"
     );
     assert!(log.trim_end().ends_with("[certs] Done"), "{log}");
     assert_eq!(
         names_in(&tls),
-        ["vaultwarden.crt", "vaultwarden.key"]
-            .map(String::from)
-            .into_iter()
-            .collect(),
+        BTreeSet::from(["vaultwarden.pem".to_string()]),
         "no CA file, no SAN list, no temporary file"
     );
-    assert_eq!(
-        fs::read(tls.join("vaultwarden.crt")).unwrap(),
-        read(&d, "vaultwarden.crt")
-    );
-    assert_eq!(
-        fs::read(tls.join("vaultwarden.key")).unwrap(),
-        read(&d, "vaultwarden.key")
-    );
+    let pem = fs::read(tls.join("vaultwarden.pem")).unwrap();
+    assert_eq!(pem, expected_pem(&d));
+    // One certificate, then one key: what Go's tls.X509KeyPair (Traefik) takes
+    // from a file given as both certFile and keyFile.
+    let text = String::from_utf8(pem).unwrap();
+    let labels: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("-----BEGIN "))
+        .collect();
+    assert_eq!(labels, ["CERTIFICATE-----", "PRIVATE KEY-----"], "{text}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&tls.join("vaultwarden.key")), 0o600);
-        assert_eq!(mode(&tls.join("vaultwarden.crt")), 0o644);
+        assert_eq!(
+            mode(&tls.join("vaultwarden.pem")),
+            0o600,
+            "it holds the key"
+        );
         assert_eq!(mode(&tls), 0o700);
     }
 }
@@ -3538,18 +3550,31 @@ fn the_server_tls_copy_follows_a_new_certificate_and_an_existing_install() {
     let before = read(&d, "vaultwarden.crt");
     let log = run_logged(&config_with_tls_dir(&d, LOCAL, &tls), base()).unwrap();
     assert!(!log.contains("Issuing Vaultwarden certificate"), "{log}");
-    assert_eq!(fs::read(tls.join("vaultwarden.crt")).unwrap(), before);
+    assert_eq!(read(&d, "vaultwarden.crt"), before);
+    assert_eq!(
+        fs::read(tls.join("vaultwarden.pem")).unwrap(),
+        expected_pem(&d)
+    );
 
     // New names issue the certificate again, and the copy follows, key too.
     let log = run_logged(&config_with_tls_dir(&d, "localhost", &tls), base()).unwrap();
     assert!(log.contains("Issuing Vaultwarden certificate"), "{log}");
     assert_ne!(read(&d, "vaultwarden.crt"), before);
     assert_eq!(
-        fs::read(tls.join("vaultwarden.crt")).unwrap(),
-        read(&d, "vaultwarden.crt")
+        fs::read(tls.join("vaultwarden.pem")).unwrap(),
+        expected_pem(&d)
     );
+}
+
+#[test]
+fn the_server_tls_copy_of_an_ml_dsa_87_certificate_is_one_file_too() {
+    let d = dirs();
+    let tls = d.pki.parent().unwrap().join("server-tls");
+    let mut c = config_algo(&d, LOCAL, "ml-dsa-87");
+    c.server_tls_dir = Some(tls.clone());
+    run_logged(&c, base()).unwrap();
     assert_eq!(
-        fs::read(tls.join("vaultwarden.key")).unwrap(),
-        read(&d, "vaultwarden.key")
+        fs::read(tls.join("vaultwarden.pem")).unwrap(),
+        expected_pem(&d)
     );
 }

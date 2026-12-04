@@ -96,7 +96,7 @@ services:
       - internal-pki:/pki
       # Receives ca.crt only (a CA bundle, never a key), for ferrowarden.
       - internal-ca-public:/ca-public
-      # Receives vaultwarden.crt and .key only, for traefik (as in production).
+      # Receives vaultwarden.pem only (certificate and key), for traefik, as in production.
       - vaultwarden-tls:/server-tls
     environment:
       VW_HOSTNAME: "vaultwarden"

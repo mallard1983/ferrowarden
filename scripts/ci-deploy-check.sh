@@ -1071,8 +1071,21 @@ fetch_ca_and_cert() { # ca-file cert-file
     svc="$(pki_service)"
     docker cp "$(dc ps -q ferrowarden | head -n 1):/ca-public/ca.crt" "$(hostpath "$1")" > /dev/null \
         || fail "could not read /ca-public/ca.crt from ferrowarden"
-    docker cp "$(dc ps -q "$svc" | head -n 1):/pki/vaultwarden.crt" "$(hostpath "$2")" > /dev/null \
-        || fail "could not read /pki/vaultwarden.crt from $svc"
+    if [ "$svc" = traefik ]; then
+        # traefik holds vaultwarden.pem, the certificate then its key: keep
+        # the certificate only, and remove the copy of the key at once.
+        local pem="$WORK/served-$TAG.pem"
+        docker cp "$(dc ps -q traefik | head -n 1):/pki/vaultwarden.pem" "$(hostpath "$pem")" > /dev/null \
+            || fail "could not read /pki/vaultwarden.pem from traefik"
+        if ! openssl x509 -in "$(hostpath "$pem")" -out "$(hostpath "$2")" 2> /dev/null; then
+            rm -f "$pem"
+            fail "/pki/vaultwarden.pem in traefik does not start with a certificate"
+        fi
+        rm -f "$pem"
+    else
+        docker cp "$(dc ps -q "$svc" | head -n 1):/pki/vaultwarden.crt" "$(hostpath "$2")" > /dev/null \
+            || fail "could not read /pki/vaultwarden.crt from $svc"
+    fi
 }
 
 check_vault_certificate() {
@@ -1199,12 +1212,13 @@ if bad:
     out="$(probe ws X25519MLKEM768)"
     [ "$out" = "X25519MLKEM768 $want_key 101" ] \
         || fail "the websocket upgrade through traefik: expected '... 101', got '$out'"
-    # What traefik can read of the internal PKI: the certificate and its key,
-    # nothing else (internal-certs copies them; docs/tls.md). One name per
-    # line from ls, joined with spaces; tr drops the CR Docker Desktop adds.
+    # What traefik can read of the internal PKI: vaultwarden.pem (the
+    # certificate and its key), nothing else (internal-certs copies it;
+    # docs/tls.md). One name per line from ls, joined with spaces; tr drops
+    # the CR Docker Desktop adds.
     out="$(dc exec -T traefik ls -A /pki | tr -d '\r' | sort | tr '\n' ' ')"
-    [ "$out" = "vaultwarden.crt vaultwarden.key " ] \
-        || fail "traefik's /pki holds '$out', not vaultwarden.crt and vaultwarden.key only"
+    [ "$out" = "vaultwarden.pem " ] \
+        || fail "traefik's /pki holds '$out', not vaultwarden.pem only"
     ok "Vaultwarden only behind traefik: X25519MLKEM768 and SecP384r1MLKEM1024 with a $want_key certificate, requests and websockets pass; traefik holds no CA key"
 }
 
@@ -1333,15 +1347,19 @@ stage_mldsa() {
     COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
     prepare_files
     web="$STACK_DIR/certs/web"
+    local web_crt="$WORK/web-$TAG.crt" web_key="$WORK/web-$TAG.key"
     mkdir -p "$web"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -days 2 \
-        -keyout "$(hostpath "$web/vaultwarden.key")" -out "$(hostpath "$web/vaultwarden.crt")" \
+        -keyout "$(hostpath "$web_key")" -out "$(hostpath "$web_crt")" \
         -subj "/CN=vaultwarden-web" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
         > /dev/null 2>&1 || fail "generating the web vault's certificate failed"
+    # docs/tls.md: one file, the certificate then its key.
+    cat "$web_crt" "$web_key" > "$web/vaultwarden.pem"
+    rm -f "$web_key"
     if is_linux; then
         # docs/tls.md: traefik reads it as root with no capabilities.
-        as_root chown 0:0 "$web/vaultwarden.key" "$web/vaultwarden.crt"
-        as_root chmod 600 "$web/vaultwarden.key"
+        as_root chown 0:0 "$web/vaultwarden.pem"
+        as_root chmod 600 "$web/vaultwarden.pem"
     fi
     sed -i 's/^VAULTWARDEN_CERT_SANS=.*/VAULTWARDEN_CERT_SANS=mock-api/' "$STACK_DIR/.env"
     cat >> "$STACK_DIR/.env" <<EOF
@@ -1363,7 +1381,7 @@ EOF
     check_environments
     check_hardening ferrowarden,internal-certs,traefik,vaultwarden
     check_vault_path ml-dsa-87
-    check_web_vault "$web/vaultwarden.crt"
+    check_web_vault "$web_crt"
     finish_stage
     say "ml-dsa-87 deploy: passed in $((SECONDS - began)) s"
 }
