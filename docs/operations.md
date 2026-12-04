@@ -608,37 +608,43 @@ With the stack stopped, read the volume instead: `docker run --rm -v ferrowarden
 
 **What Ferrowarden itself shows.** The `startup` event has `vault_ca_certs`, `vault_ca_not_after` and `vault_ca_renewal_due` ([events.md](events.md)). `vault_ca_renewal_due: true` means the newest CA in `vault.ca_file` ends within a year and has not been renewed, so `internal-certs` is not running or the CA is your own. Ferrowarden then logs a warning at startup and the admin UI status page shows an "Internal CA" line. The page shows what Ferrowarden loaded when it started, not the file as it is now: a bundle renewed since is not trusted until Ferrowarden restarts, so the line stays until then. Ferrowarden raises no event when `internal-certs` renews: the CA files are outside its process, and `internal-certs` logs the renewal itself. Restart Ferrowarden after a switch to refresh these values.
 
-**Force a renewal early.** Two different cases; pick the one that matches why you are doing it. `ferrowarden_internal-pki` is the volume name for Compose project `ferrowarden`; use yours (`docker volume ls`).
+**Force a renewal early.** Two different cases; pick the one that matches why you are doing it. `ferrowarden_internal-pki` is the volume name for Compose project `ferrowarden`; use yours (`docker volume ls`). Each block runs in a subshell with `set -e`: pasted into a terminal, it stops at the first command that fails, so `docker compose up -d` never runs after a failed change to the CA files (it would bring the stack back on the old CA), and the terminal stays open.
 
 *Case 1: a planned renewal (the CA key was not exposed).* This is the switch done by hand, with the old CA kept in the bundle until it expires. The old certificate goes in front of those already in `ca-previous.crt` (the CAs of earlier switches that have not expired), as the automatic switch does, so none of them is lost. There is no lead time: clients that imported the old `ca.crt` fail until they import the new bundle, so be ready to import it at once. The Vaultwarden certificate is issued under the new CA.
 
 ```sh
+( set -e
 docker compose stop traefik ferrowarden   # traefik serves the certificate and loads it only at start
 docker run --rm -v ferrowarden_internal-pki:/pki alpine sh -c 'cat /pki/ca.crt $(ls /pki/ca-previous.crt 2>/dev/null) > /pki/ca-previous.new && mv /pki/ca-previous.new /pki/ca-previous.crt && rm /pki/ca.crt /pki/ca.key'
 docker compose up -d        # internal-certs makes the new CA, issues the certificate and publishes the bundle
 docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt   # new CA first, then the old one
+)
 ```
 
 *Case 2: the CA key is, or may be, compromised.* The old CA must not stay in the bundle: anything that still trusts it would trust a certificate made with the stolen key. Delete every CA file instead of keeping the old certificate, and make every client forget the old CA. Save the old bundle first so you know exactly what to remove from clients:
 
 ```sh
+( set -e
 docker compose cp ferrowarden:/ca-public/ca.crt ./old-ca.crt        # to identify what to remove from clients
 docker compose stop traefik ferrowarden   # traefik serves the certificate and loads it only at start
 docker run --rm -v ferrowarden_internal-pki:/pki alpine sh -c 'rm -f /pki/ca.crt /pki/ca.key /pki/ca-next.crt /pki/ca-next.key /pki/ca-next.published /pki/ca-previous.crt'
-# A web vault certificate of your own (VAULTWARDEN_WEB_CERT_DIR) signed by the compromised CA: replace it now, before traefik starts again
+# A web vault certificate of your own (VAULTWARDEN_WEB_CERT_DIR) signed by the compromised CA: replace it before you run this block, so traefik never serves it again
 docker compose up -d        # a new CA, a new certificate, and a bundle with the new CA only
 docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt
+)
 ```
 
-In both cases `traefik` stays stopped until `internal-certs` has issued the new certificate and copied it to `traefik`'s volume: `docker compose up -d` starts it only after `internal-certs` exits successfully. If `up` reports that `internal-certs` failed, the web vault stays down; fix what its log names and run `docker compose up -d` again. Do not start or restart `traefik` by hand in between, as it would serve whatever its volume still holds, and do not change any client's trust until the check below passes.
+In both cases `traefik` stays stopped until `internal-certs` has issued the new certificate and copied it to `traefik`'s volume: `docker compose up -d` starts it only after `internal-certs` exits successfully. If `up` reports that `internal-certs` failed, the web vault stays down; fix what its log names and run `docker compose up -d` again. Do not start or restart `traefik` by hand in between, as it would serve whatever its volume still holds, and do not change any client's trust until the checks below pass.
 
-Then, on every client that imported the old CA (browsers, operating systems, the Bitwarden CLI, other services), **remove the old CA from the trust store** and import `vault-ca.crt`. Check the result: the bundle holds one certificate, and the certificate `traefik` serves for the name `vaultwarden` (the one Ferrowarden gets, whatever the web vault serves) is rejected under the old CA and accepted under the new one (the published vault is at `127.0.0.1:8443` by default; use your `VAULTWARDEN_PUBLISH` and port; `-no-CAstore` needs OpenSSL 3.0 or later, an ML-DSA-87 CA 3.5 or later):
+Check the result first: the bundle holds one certificate, and the certificate `traefik` serves for the name `vaultwarden` (the one Ferrowarden gets, whatever the web vault serves) is rejected under the old CA and accepted under the new one (the published vault is at `127.0.0.1:8443` by default; use your `VAULTWARDEN_PUBLISH` and port; `-no-CAstore` needs OpenSSL 3.0 or later, an ML-DSA-87 CA 3.5 or later):
 
 ```sh
 openssl crl2pkcs7 -nocrl -certfile vault-ca.crt | openssl pkcs7 -print_certs -noout | grep -c subject    # 1
 openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile old-ca.crt -no-CApath -no-CAstore -verify_return_error </dev/null    # must fail: unable to get local issuer certificate
 openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile vault-ca.crt -no-CApath -no-CAstore -verify_return_error </dev/null  # must succeed: Verification: OK
 ```
+
+Only when all three pass, on every client that imported the old CA (browsers, operating systems, the Bitwarden CLI, other services), **remove the old CA from the trust store** and import `vault-ca.crt`. If a check fails, change no client: run `docker compose logs internal-certs`, fix what it names, run `docker compose stop traefik ferrowarden` and then `docker compose up -d`, and repeat the checks. Do not run the block again: its first line would overwrite `old-ca.crt` with the new bundle.
 
 **A web vault certificate of your own** (`VAULTWARDEN_WEB_CERT_DIR`, [tls.md](tls.md#the-web-vaults-certificate)) is not touched by any of this. If the compromised CA signed it, put its replacement in place before `docker compose up -d` above, so that `traefik` never serves the old one again, and check it with the name you browse with (`-servername vault.example.com -verify_hostname vault.example.com`) against the CA that issued the new one, with `-no-CApath -no-CAstore`.
 
