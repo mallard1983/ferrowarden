@@ -3445,6 +3445,12 @@ fn the_publication_time_is_read_after_the_bundle_is_written() {
         if reads.get() == 1 {
             t0
         } else {
+            // Read after the bundle is written: it holds the exact next CA.
+            let next = der_of(&read(&d, "ca-next.crt"));
+            assert!(
+                published(&d).iter().any(|c| c.as_ref() == next.as_ref()),
+                "the clock was read again before the next CA was published"
+            );
             t0 + days(5)
         }
     };
