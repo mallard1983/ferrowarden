@@ -477,7 +477,7 @@ The native vault backend (`vault.backend = "native"`, the default) does not have
 
 ### Ferrowarden exits at startup because Vaultwarden is unreachable
 
-Ferrowarden signs in and unlocks before it serves anything, and exits if it cannot (the restart policy then tries again). In the bundled Compose file it starts as soon as the Vaultwarden container has started, so a few restarts on first boot are normal. If it keeps failing, check `docker compose logs vaultwarden`, that `vault.url` is right, and that `vault.ca_file` (`/ca-public/ca.crt`) exists in the container (run `docker compose up -d` so `internal-certs` populates `internal-ca-public`).
+Ferrowarden signs in and unlocks before it serves anything, and exits if it cannot (the restart policy then tries again). In the bundled Compose file it starts as soon as the Vaultwarden container has started, so a few restarts on first boot are normal. If it keeps failing, check `docker compose logs vaultwarden traefik` (Ferrowarden reaches Vaultwarden through `traefik`, [tls.md](tls.md#the-terminator-in-front-of-vaultwarden)), that `vault.url` is right, and that `vault.ca_file` (`/ca-public/ca.crt`) exists in the container (run `docker compose up -d` so `internal-certs` populates `internal-ca-public`).
 
 ### "FERROWARDEN_ADMIN_KEY must be set"
 
@@ -554,7 +554,7 @@ docker compose logs ferrowarden
 ```
 
 - A rejected API key (`401`/`invalid_client`): `secrets/bw_client_id` and `secrets/bw_client_secret` must be the **personal** API key of the account (web vault, Settings, Security, Keys, View API key), with no trailing newline.
-- TLS errors: Vaultwarden's certificate was not issued by the CA in `internal-pki`. Run `docker compose run --rm internal-certs`, restart `vaultwarden`, then restart `ferrowarden`.
+- TLS errors: the certificate `traefik` serves for Vaultwarden was not issued by the CA in `internal-pki`. Run `docker compose run --rm internal-certs`, restart `traefik`, then restart `ferrowarden`.
 - A wrong master password in `secrets/bw_master_password` is an unlock failure (`vault_unlock`, reason `unlock_failed`), not a login failure.
 - Vaultwarden is not fully started when the login is attempted: check that it is healthy.
 - `bw_client_id` or `bw_client_secret` is wrong: check them against the API key in Vaultwarden's settings.
@@ -576,7 +576,7 @@ Current Bitwarden clients raise an account's PBKDF2 iterations (e.g. 100,000 →
 
 ### Internal certificate renewal
 
-`internal-certs` (`ferrowarden internal-certs`, from the Ferrowarden image) runs on every `docker compose up` and re-issues Vaultwarden's certificate when it is within 30 days of expiry (it is valid for 825 days), when it is missing, when its names no longer match `VAULTWARDEN_CERT_SANS`, or when it was not signed by the current CA, or when its key algorithm is not `PKI_ALGORITHM`. The CA is kept unless its algorithm is not the configured one ([tls.md](tls.md#changing-the-algorithm)). To renew without restarting the stack, run `docker compose up internal-certs` (or `docker compose run --rm internal-certs`). Vaultwarden only loads the certificate at start, so restart it after a renewal: `docker compose restart vaultwarden` (and `ferrowarden` too when the CA itself switched, below). The output says what it did (`Internal CA exists`, `Vaultwarden certificate is valid`, or the reason it issued a new one). See [tls.md](tls.md#the-internal-ca-how-it-is-made).
+`internal-certs` (`ferrowarden internal-certs`, from the Ferrowarden image) runs on every `docker compose up` and re-issues Vaultwarden's certificate when it is within 30 days of expiry (it is valid for 825 days), when it is missing, when its names no longer match `VAULTWARDEN_CERT_SANS`, or when it was not signed by the current CA, or when its key algorithm is not `PKI_ALGORITHM`. The CA is kept unless its algorithm is not the configured one ([tls.md](tls.md#changing-the-algorithm)). To renew without restarting the stack, run `docker compose up internal-certs` (or `docker compose run --rm internal-certs`). `traefik`, which serves it, only loads the certificate at start, so restart it after a renewal: `docker compose restart traefik` (and `ferrowarden` too when the CA itself switched, below). The output says what it did (`Internal CA exists`, `Vaultwarden certificate is valid`, or the reason it issued a new one). See [tls.md](tls.md#the-internal-ca-how-it-is-made).
 
 ### Internal CA renewal
 
@@ -600,7 +600,7 @@ With the stack stopped, read the volume instead: `docker run --rm -v ferrowarden
 | `The internal CA ... expires on DATE (N days left). Created the next CA (...)` | The prepare phase ran. Restart Ferrowarden (`docker compose restart ferrowarden`; it reads the bundle only at start, and `docker compose up -d` does not restart a running container) so it trusts both CAs, and import the published bundle wherever you imported `ca.crt` ([tls.md](tls.md#importing-a-bundle-of-two-cas)). The switch comes when 90 days are left. |
 | `Not switching yet: the next CA ... was not in the published ca.crt` | The bundle was published just now; the switch happens on a later run so clients can take it first. |
 | `Not switching yet: the next CA ... is not valid until ...` | The system clock is behind the next CA's start date. Fix the clock; nothing is switched until the next CA is valid. |
-| `Switching to the next CA ...` | The switch ran: the new CA is `ca.crt`, the Vaultwarden certificate was issued again. Restart both (`docker compose restart vaultwarden ferrowarden`): Vaultwarden loads the new certificate only at start, and Ferrowarden reads the CA bundle only at start, so until it restarts it does not trust the new CA. |
+| `Switching to the next CA ...` | The switch ran: the new CA is `ca.crt`, the Vaultwarden certificate was issued again. Restart both (`docker compose restart traefik ferrowarden`): `traefik` loads the new certificate only at start, and Ferrowarden reads the CA bundle only at start, so until it restarts it does not trust the new CA. |
 | `WARNING: the internal CA ... expired on ...` | The stack was not running through the whole window. A new CA was made and used at once; everything that imported the old `ca.crt` must import the new one. |
 | `Finishing an interrupted switch to the next CA` | An earlier run was cut short; this one completed it. |
 | `The previous CA ... expired on ... and was removed from the bundle` | The overlap is over. |

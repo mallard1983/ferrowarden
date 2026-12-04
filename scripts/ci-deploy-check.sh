@@ -7,7 +7,7 @@
 # front of an external OpenBao) the way docs/deploy-kv.md says, and checks an
 # in-place upgrade of that example from the previous release.
 #
-#   scripts/ci-deploy-check.sh [all|fresh|upgrade|kv|kv-upgrade]      (default: all)
+#   scripts/ci-deploy-check.sh [all|fresh|ml-dsa|upgrade|kv|kv-upgrade]   (default: all)
 #
 # fresh    A copy of this checkout, prepared as README.md and docs/setup.md say:
 #          TLS certificate, secret files, a Vaultwarden account with signups on,
@@ -19,6 +19,14 @@
 #            4. the containers' environments hold *_FILE paths, never a secret
 #            5. read_only, cap_drop, no-new-privileges, user (and the limits)
 #               are applied as `docker compose config` says the file declares
+#            6. Vaultwarden is reachable only through traefik: from
+#               vault-internal its own port is not, https://vaultwarden
+#               negotiates X25519MLKEM768 and SecP384r1MLKEM1024 and passes
+#               GET /alive through, and the web vault answers on its port
+# ml-dsa   The same fresh deploy with PKI_ALGORITHM=ml-dsa-87 and the web vault
+#          on a certificate of its own (VAULTWARDEN_WEB_CERT_DIR), as docs/tls.md
+#          says: the same checks, the vault connection with the ML-DSA-87
+#          certificate, the web vault with its own.
 # upgrade  The previous release (UPGRADE_FROM_TAG below) in a second copy:
 #          prepared per ITS README, built, started, a credential seeded and an
 #          agent key made. Then the directory gets this checkout's files (the
@@ -125,10 +133,12 @@ trap 'printf "[deploy-check] error at line %s: %s
 UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.3.0}"
 
 FRESH_PROJECT="ferrowarden-deploy-check"
+MLDSA_PROJECT="ferrowarden-deploy-check-ml-dsa"
 UPGRADE_PROJECT="ferrowarden-deploy-check-upgrade"
 KV_PROJECT="ferrowarden-deploy-check-kv"
 KV_UPGRADE_PROJECT="ferrowarden-deploy-check-kv-upgrade"
 FRESH_PORTS="${DEPLOY_CHECK_FRESH_PORTS:-3110:8453}"
+MLDSA_PORTS="${DEPLOY_CHECK_MLDSA_PORTS:-3116:8455}"
 UPGRADE_PORTS="${DEPLOY_CHECK_UPGRADE_PORTS:-3111:8454}"
 KV_PORTS="${DEPLOY_CHECK_KV_PORTS:-3112:3113}"
 KV_UPGRADE_PORTS="${DEPLOY_CHECK_KV_UPGRADE_PORTS:-3114:3115}"
@@ -237,7 +247,7 @@ ACTIVE_PROJECTS=()
 #    process whose state cannot be read), or carries no holder (an older
 #    script): the run stops and says so. A lock's age is never taken as proof
 #    that its run stopped: a suspended run can be old.
-#  - Every run, once it holds the lock, removes any of the four deploy-check
+#  - Every run, once it holds the lock, removes any of the five deploy-check
 #    projects that exists: no live run can be using them, so they are a dead
 #    run's leftovers (whichever run gets the lock, even one that never saw the
 #    dead lock).
@@ -523,12 +533,12 @@ take_lock() {
         fi
         exit 1
     done
-    # Whoever holds the lock owns the four project names, so any of them that
+    # Whoever holds the lock owns the five project names, so any of them that
     # exists now is a leftover of a run that is gone: removed here, by every
     # run, whether or not this run was the one that cleared a dead lock (a
     # third run can take the lock between another's removal of a dead lock
     # and its create).
-    for project in "$FRESH_PROJECT" "$UPGRADE_PROJECT" "$KV_PROJECT" "$KV_UPGRADE_PROJECT"; do
+    for project in "$FRESH_PROJECT" "$MLDSA_PROJECT" "$UPGRADE_PROJECT" "$KV_PROJECT" "$KV_UPGRADE_PROJECT"; do
         down_project "$project" || fail "could not remove the leftover project $project"
         check_project_removed "$project"
     done
@@ -567,12 +577,12 @@ register_secret() {
     printf '%s\n' "$1" >> "$SECRET_VALUES"
 }
 
-# Removes one of the four deploy-check projects with its volumes. The only
+# Removes one of the five deploy-check projects with its volumes. The only
 # place `down -v` is run, and it refuses every other project name.
 down_project() {
     local project="$1"
     case "$project" in
-        "$FRESH_PROJECT" | "$UPGRADE_PROJECT" | "$KV_PROJECT" | "$KV_UPGRADE_PROJECT") ;;
+        "$FRESH_PROJECT" | "$MLDSA_PROJECT" | "$UPGRADE_PROJECT" | "$KV_PROJECT" | "$KV_UPGRADE_PROJECT") ;;
         *) echo "refusing to remove project '$project'" >&2; return 1 ;;
     esac
     if ! lock_is_held; then
@@ -999,7 +1009,8 @@ cfg = json.load(open(sys.argv[1]))["services"]
 required = set(sys.argv[2].split(","))
 # What the file must keep declaring (the check follows the file, but a file
 # that dropped its hardening must not pass): service -> (read_only, cap_drop).
-floor = {"ferrowarden": (True, ["ALL"]), "internal-certs": (True, ["ALL"])}
+floor = {"ferrowarden": (True, ["ALL"]), "internal-certs": (True, ["ALL"]),
+         "traefik": (True, ["ALL"]), "vaultwarden": (True, ["ALL"])}
 # The user of a container the file leaves to the image (the image says USER 999:999).
 image_user = {"ferrowarden": "999:999"}
 bad = []
@@ -1015,7 +1026,7 @@ for pair in sys.argv[3:]:
     want_opt = sorted(s.get("security_opt", []))
     if name in floor and (want_ro, want_caps) != (floor[name][0], floor[name][1]):
         bad.append("%s: the compose file no longer declares read_only/cap_drop ALL" % name)
-    if name in ("ferrowarden", "internal-certs", "vaultwarden", "openbao") and "no-new-privileges:true" not in want_opt:
+    if name in ("ferrowarden", "internal-certs", "traefik", "vaultwarden", "openbao") and "no-new-privileges:true" not in want_opt:
         bad.append("%s: the compose file no longer declares no-new-privileges" % name)
     checks = [
         ("read_only", want_ro, bool(hc.get("ReadonlyRootfs"))),
@@ -1044,12 +1055,20 @@ if bad:
     ok "read_only, cap_drop, security_opt, user and limits are applied as the compose files declare"
 }
 
-# The published CA bundle and the web vault's certificate (docs/tls.md).
+# The service that serves the vault certificate, and so mounts /pki: traefik,
+# or Vaultwarden itself in a release from before it (the upgrade's start).
+pki_service() {
+    if dc config --services | grep -qx traefik; then echo traefik; else echo vaultwarden; fi
+}
+
+# The published CA bundle and the vault certificate (docs/tls.md).
 fetch_ca_and_cert() { # ca-file cert-file
+    local svc
+    svc="$(pki_service)"
     docker cp "$(dc ps -q ferrowarden | head -n 1):/ca-public/ca.crt" "$(hostpath "$1")" > /dev/null \
         || fail "could not read /ca-public/ca.crt from ferrowarden"
-    docker cp "$(dc ps -q vaultwarden | head -n 1):/pki/vaultwarden.crt" "$(hostpath "$2")" > /dev/null \
-        || fail "could not read /pki/vaultwarden.crt from vaultwarden"
+    docker cp "$(dc ps -q "$svc" | head -n 1):/pki/vaultwarden.crt" "$(hostpath "$2")" > /dev/null \
+        || fail "could not read /pki/vaultwarden.crt from $svc"
 }
 
 check_vault_certificate() {
@@ -1090,13 +1109,14 @@ check_p384() { # fresh | upgrade
     ok "the vault certificate and a CA in the published ca.crt are ECDSA P-384"
 }
 
-# The certificate Vaultwarden serves, not the file: Vaultwarden loads its
-# certificate at start, so a new file is only served after a restart.
+# The certificate served for Vaultwarden, not the file: the server (traefik,
+# or Vaultwarden itself in a release before it) loads its certificate at
+# start, so a new file is only served after a restart.
 check_served_p384() {
     openssl s_client -connect "127.0.0.1:$VW_PORT" -servername vaultwarden < /dev/null 2>/dev/null \
         | openssl x509 -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
-        || fail "Vaultwarden does not serve an ECDSA P-384 certificate on 127.0.0.1:$VW_PORT"
-    ok "Vaultwarden serves the ECDSA P-384 certificate"
+        || fail "no ECDSA P-384 certificate is served for Vaultwarden on 127.0.0.1:$VW_PORT"
+    ok "the ECDSA P-384 certificate is served for Vaultwarden"
 }
 
 # The rollover keeps the old CA current for 30 days (docs/tls.md, "Changing
@@ -1109,6 +1129,87 @@ check_old_ca_signs() { # file holding the ca.crt from before the upgrade
         "$(hostpath "$crt")" > /dev/null 2>&1 \
         || fail "the vault certificate is not signed by the CA from before the upgrade: the CA switched at once instead of after the overlap"
     ok "the CA from before the upgrade still signs the vault certificate (no switch before the overlap ends)"
+}
+
+# 6. Vaultwarden is reached only through traefik, with post-quantum TLS
+# (docs/tls.md, "The terminator in front of Vaultwarden"). What the file
+# declares: Vaultwarden on vaultwarden-backend (internal, traefik and Vaultwarden
+# only) and its own egress network, nothing published; traefik is `vaultwarden`
+# on vault-internal; the vault URL is https. What a container on vault-internal,
+# where Ferrowarden is, finds (tests/deploy-check/tls-probe.js): Vaultwarden's
+# own port is unreachable, and https://vaultwarden negotiates each
+# post-quantum group alone, with a certificate of the expected key that
+# verifies against the published CA, and passes a request and a websocket
+# through to Vaultwarden. Pure MLKEM1024 is not checked: traefik v3.8.0 cannot
+# offer it (docs/tls.md).
+probe() { # tls-probe.js arguments
+    docker run --rm --user "$(id -u):$(id -g)" --network "${PROJECT}_vault-internal" \
+        -v "${PROJECT}_internal-ca-public:/ca:ro" -e NODE_EXTRA_CA_CERTS= \
+        -v "$(hostpath "$OVERRIDES/tls-probe.js"):/probe/tls-probe.js:ro" \
+        --entrypoint node "$SETUP_IMAGE" /probe/tls-probe.js "$@" | tr -d '\r'
+}
+
+check_vault_path() { # the vault certificate's key: secp384r1 or ml-dsa-87
+    local want_key="$1" json="$WORK/config-$TAG.json" out group host
+    dc config --format json > "$json" || fail "docker compose config failed"
+    py -c 'import json, sys
+c = json.load(open(sys.argv[1]))
+svc, nets = c["services"], c.get("networks", {})
+bad = []
+vw = svc["vaultwarden"]
+extra = set(vw.get("networks") or {}) - {"vaultwarden-backend", "vaultwarden-egress"}
+if extra:
+    bad.append("vaultwarden is also on %s" % sorted(extra))
+if vw.get("ports"):
+    bad.append("vaultwarden publishes a port")
+members = sorted(n for n, s in svc.items() if "vaultwarden-backend" in (s.get("networks") or {}))
+if members != ["traefik", "vaultwarden"]:
+    bad.append("vaultwarden-backend holds %s, not traefik and vaultwarden only" % members)
+if not nets.get("vaultwarden-backend", {}).get("internal"):
+    bad.append("vaultwarden-backend is not internal")
+egress = sorted(n for n, s in svc.items() if "vaultwarden-egress" in (s.get("networks") or {}))
+if egress not in ([], ["vaultwarden"]):
+    bad.append("vaultwarden-egress holds %s" % egress)
+aliases = (((svc["traefik"].get("networks") or {}).get("vault-internal")) or {}).get("aliases") or []
+if "vaultwarden" not in aliases:
+    bad.append("traefik is not \"vaultwarden\" on vault-internal")
+url = (svc["ferrowarden"].get("environment") or {}).get("FERROWARDEN_VAULT__URL", "")
+if not url.startswith("https://"):
+    bad.append("the vault URL is not https: %r" % url)
+if bad:
+    sys.stderr.write("\n".join(bad) + "\n")
+    sys.exit(1)' "$(hostpath "$json")" || fail "the compose file does not keep Vaultwarden behind traefik"
+    for host in vaultwarden vaultwarden-app; do
+        out="$(probe direct "$host")"
+        case "$out" in unreachable*) ;; *) fail "Vaultwarden's own port answers on vault-internal as $host:8080 ($out)" ;; esac
+    done
+    for group in X25519MLKEM768 SecP384r1MLKEM1024; do
+        out="$(probe tls "$group")"
+        [ "$out" = "$group $want_key 200" ] \
+            || fail "https://vaultwarden offering only $group: expected '$group $want_key 200', got '$out'"
+    done
+    out="$(probe ws X25519MLKEM768)"
+    [ "$out" = "X25519MLKEM768 $want_key 101" ] \
+        || fail "the websocket upgrade through traefik: expected '... 101', got '$out'"
+    ok "Vaultwarden only behind traefik: X25519MLKEM768 and SecP384r1MLKEM1024 with a $want_key certificate, requests and websockets pass"
+}
+
+# The web vault answers on its published port, with the certificate a browser
+# would check against the given file. Python's ssl (OpenSSL) verifies the chain
+# and the address, as Ferrowarden does, and checks no revocation: the internal
+# CA publishes none, and Windows curl (Schannel) refuses a chain whose
+# revocation status it cannot learn.
+check_web_vault() { # CA (or certificate) file a browser would trust
+    local result
+    result="$(py -c 'import ssl, sys, urllib.request
+ctx = ssl.create_default_context(cafile=sys.argv[1])
+try:
+    with urllib.request.urlopen(sys.argv[2], context=ctx, timeout=30) as r:
+        sys.stdout.write(str(r.status))
+except Exception as e:
+    sys.stdout.write("error: %s" % e)' "$(hostpath "$1")" "https://127.0.0.1:$VW_PORT/alive")"
+    [ "$result" = "200" ] || fail "the web vault at https://127.0.0.1:$VW_PORT: $result"
+    ok "the web vault answers at https://127.0.0.1:$VW_PORT"
 }
 
 check_ca_kept() { # file holding the ca.crt from before the upgrade
@@ -1193,11 +1294,64 @@ stage_fresh() {
     check_agent_key
     check_forward
     check_environments
-    check_hardening ferrowarden,internal-certs,vaultwarden
+    check_hardening ferrowarden,internal-certs,traefik,vaultwarden
     check_vault_certificate
     check_p384 fresh
+    check_vault_path secp384r1
+    check_web_vault "$WORK/ca-$TAG.crt"
     finish_stage
     say "fresh deploy: passed in $((SECONDS - began)) s"
+}
+
+# The fresh deploy with PKI_ALGORITHM=ml-dsa-87, as docs/tls.md ("ML-DSA-87")
+# says: the web vault gets a certificate of its own (browsers cannot use
+# ML-DSA), and the internal certificate names only what Ferrowarden uses
+# (vaultwarden, and mock-api, which the check's mock API serves with it).
+stage_mldsa() {
+    local began=$SECONDS web
+    say "== fresh deploy with PKI_ALGORITHM=ml-dsa-87 =="
+    start_stage "$MLDSA_PROJECT" ml-dsa "ferrowarden-deploy-check:fresh" "$MLDSA_PORTS"
+    WANT_ENV=(FERROWARDEN_ADMIN_KEY_FILE=/run/secrets/ferrowarden_admin_key
+        FERROWARDEN_UNLOCK_FILE=/run/secrets/bw_master_password
+        FERROWARDEN_VAULT_CLIENT_ID_FILE=/run/secrets/bw_client_id
+        FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret)
+    copy_working_tree "$STACK_DIR"
+    COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
+    prepare_files
+    web="$STACK_DIR/certs/web"
+    mkdir -p "$web"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -days 2 \
+        -keyout "$(hostpath "$web/vaultwarden.key")" -out "$(hostpath "$web/vaultwarden.crt")" \
+        -subj "/CN=vaultwarden-web" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+        > /dev/null 2>&1 || fail "generating the web vault's certificate failed"
+    if is_linux; then
+        # docs/tls.md: traefik reads it as root with no capabilities.
+        as_root chown 0:0 "$web/vaultwarden.key" "$web/vaultwarden.crt"
+        as_root chmod 600 "$web/vaultwarden.key"
+    fi
+    sed -i 's/^VAULTWARDEN_CERT_SANS=.*/VAULTWARDEN_CERT_SANS=mock-api/' "$STACK_DIR/.env"
+    cat >> "$STACK_DIR/.env" <<EOF
+PKI_ALGORITHM=ml-dsa-87
+VAULTWARDEN_WEB_CERT_DIR=./certs/web
+EOF
+    write_headers
+    setup_account
+    say "docker compose up -d --build (builds the image)"
+    dc up -d --build
+    load_long_running
+    start_mock
+    check_services
+    check_internal_certs
+    check_status native
+    create_agent_key
+    check_agent_key
+    check_forward
+    check_environments
+    check_hardening ferrowarden,internal-certs,traefik,vaultwarden
+    check_vault_path ml-dsa-87
+    check_web_vault "$web/vaultwarden.crt"
+    finish_stage
+    say "ml-dsa-87 deploy: passed in $((SECONDS - began)) s"
 }
 
 stage_upgrade() {
@@ -1250,7 +1404,8 @@ stage_upgrade() {
     check_p384 upgrade
     check_served_p384
     check_environments
-    check_hardening ferrowarden,internal-certs,vaultwarden
+    check_hardening ferrowarden,internal-certs,traefik,vaultwarden
+    check_vault_path secp384r1
     finish_stage
     say "upgrade: passed in $((SECONDS - began)) s"
 }
@@ -1574,13 +1729,14 @@ stage_kv_upgrade() {
 
 mode="${1:-all}"
 case "$mode" in
-    all | fresh | upgrade | kv | kv-upgrade) ;;
-    *) echo "usage: $0 [all|fresh|upgrade|kv|kv-upgrade]" >&2; exit 2 ;;
+    all | fresh | ml-dsa | upgrade | kv | kv-upgrade) ;;
+    *) echo "usage: $0 [all|fresh|ml-dsa|upgrade|kv|kv-upgrade]" >&2; exit 2 ;;
 esac
 
 take_lock
 build_helper_images
 if [ "$mode" = "all" ] || [ "$mode" = "fresh" ]; then stage_fresh; fi
+if [ "$mode" = "all" ] || [ "$mode" = "ml-dsa" ]; then stage_mldsa; fi
 if [ "$mode" = "all" ] || [ "$mode" = "upgrade" ]; then stage_upgrade; fi
 if [ "$mode" = "all" ] || [ "$mode" = "kv" ]; then stage_kv; fi
 if [ "$mode" = "all" ] || [ "$mode" = "kv-upgrade" ]; then stage_kv_upgrade; fi

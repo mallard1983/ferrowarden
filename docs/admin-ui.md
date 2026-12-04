@@ -80,7 +80,7 @@ At startup the `startup` event records `ui_enabled`, `ui_tls` and `ui_insecure_h
 
 ### How Ferrowarden trusts Vaultwarden
 
-The sign-in talks to Vaultwarden over HTTPS at `vault.url` (host `vaultwarden` on the `vault-internal` network). That certificate comes from the stack's private CA, so Ferrowarden needs the CA certificate. It must **not** get the CA private key: anyone who holds the key can issue a certificate for `vaultwarden` and capture the master password.
+The sign-in talks to Vaultwarden over HTTPS at `vault.url` (host `vaultwarden` on the `vault-internal` network: the `traefik` terminator in front of Vaultwarden, [tls.md](tls.md#the-terminator-in-front-of-vaultwarden)). That certificate comes from the stack's private CA, so Ferrowarden needs the CA certificate. It must **not** get the CA private key: anyone who holds the key can issue a certificate for `vaultwarden` and capture the master password.
 
 So the `internal-certs` one-shot copies **only `ca.crt`** into a second volume, `internal-ca-public`, and Ferrowarden mounts that read-only at `/ca-public`. The `internal-pki` volume, which holds `ca.key`, is never mounted into Ferrowarden:
 

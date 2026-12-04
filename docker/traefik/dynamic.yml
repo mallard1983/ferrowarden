@@ -1,0 +1,52 @@
+# docker/traefik/dynamic.yml: the routes and certificates of the TLS
+# terminator in front of Vaultwarden (docker/traefik/traefik.yml explains why
+# it is there; docs/tls.md, "The terminator in front of Vaultwarden").
+
+http:
+  routers:
+    vaultwarden:
+      entryPoints: [websecure]
+      rule: "PathPrefix(`/`)"
+      service: vaultwarden
+  services:
+    vaultwarden:
+      loadBalancer:
+        # Plain HTTP on vaultwarden-backend: an internal network with only this
+        # container and Vaultwarden on it (docs/tls.md says why this hop is not
+        # TLS). Websockets (/notifications/hub) pass through as they are.
+        # `vaultwarden-app` is Vaultwarden's name on that network only: plain
+        # `vaultwarden` is this container's own alias on vault-internal, so it
+        # could resolve to traefik itself.
+        servers:
+          - url: "http://vaultwarden-app:8080"
+
+tls:
+  # Certificates are picked by the name the client asks for (SNI).
+  #  - /pki: the internal CA's certificate for `vaultwarden`, from
+  #    internal-certs (ECDSA P-384, or ML-DSA-87 with PKI_ALGORITHM). It is the
+  #    one Ferrowarden gets: it connects to https://vaultwarden.
+  #  - /web: the certificate everyone else gets (the web vault in a browser,
+  #    the Bitwarden apps). By default the same internal certificate
+  #    (VAULTWARDEN_WEB_CERT_DIR unset). Browsers cannot use an ML-DSA-87
+  #    certificate, so with PKI_ALGORITHM=ml-dsa-87 give the web vault its own
+  #    (docs/tls.md, "The web vault's certificate").
+  certificates:
+    - certFile: /pki/vaultwarden.crt
+      keyFile: /pki/vaultwarden.key
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /web/vaultwarden.crt
+        keyFile: /web/vaultwarden.key
+  options:
+    default:
+      # TLS 1.2 stays for the Bitwarden apps and browsers, as Vaultwarden
+      # offered before. Ferrowarden's crypto profile decides what its own
+      # connection uses (TLS 1.3 under every profile).
+      minVersion: VersionTLS12
+      # No curvePreferences: Go's defaults offer the post-quantum hybrids
+      # X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024 and prefer
+      # them, then X25519 and the NIST curves. Pure MLKEM1024 (what the cnsa2
+      # profile offers) needs listing here, and Traefik accepts that name
+      # only once traefik/traefik#14451 is released: until then cnsa2 on the
+      # vault class cannot connect (docs/tls.md).

@@ -77,8 +77,8 @@ services:
 
   # ── Internal PKI (one-shot) ──────────────────────────────────────────────────
   # Creates a private CA and a certificate for "vaultwarden" in the
-  # internal-pki volume. Vaultwarden serves HTTPS on the internal network, and
-  # Ferrowarden and the setup containers trust this CA. Idempotent: re-issues the server cert only when missing or
+  # internal-pki volume. traefik serves HTTPS for Vaultwarden on the internal
+  # network with it, and Ferrowarden and the setup containers trust this CA. Idempotent: re-issues the server cert only when missing or
   # expiring. Runs `ferrowarden internal-certs` from the Ferrowarden image
   # (docker-compose.yml explains the user and hardening).
   internal-certs:
@@ -104,6 +104,44 @@ services:
       VW_EXTRA_SANS: "mock-api,kv-server"
     restart: "no"
 
+  # ── TLS terminator for Vaultwarden ──────────────────────────────────────────
+  # As in production (docker-compose.yml explains it): HTTPS for Vaultwarden
+  # with the internal certificate and post-quantum key exchange, plain HTTP to
+  # it on vaultwarden-backend. Same files, same hardening. Nothing is published:
+  # the tests reach Vaultwarden only through Ferrowarden and the setup
+  # containers, all on vault-internal.
+  traefik:
+    image: traefik:v3.8.0
+    restart: unless-stopped
+    user: "0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    volumes:
+      - ./docker/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./docker/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - internal-pki:/pki:ro
+      # No web vault in the test stack: the internal certificate for both.
+      - internal-pki:/web:ro
+    depends_on:
+      internal-certs:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    networks:
+      vault-internal:
+        aliases:
+          - vaultwarden
+      vaultwarden-backend: {}
+
   # ── Vaultwarden (test override) ──────────────────────────────────────────────
   # Allow signups during the initial setup run. The dev-setup script disables
   # this after account creation.
@@ -114,16 +152,20 @@ services:
     # with an Argon2id account (TEST_KDF=argon2id). See docs/cicd.md.
     image: vaultwarden/server:${VAULTWARDEN_VERSION:-1.37.5}
     restart: unless-stopped
-    # Same as production: the only hardening Vaultwarden gets (it binds 443 as root).
+    # Hardened as in production: plain HTTP on an unprivileged port behind
+    # traefik, so no capabilities and a read-only root filesystem.
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - "no-new-privileges:true"
+    tmpfs:
+      - /tmp
     environment:
       DOMAIN: "https://vaultwarden"
       SIGNUPS_ALLOWED: "${VAULTWARDEN_SIGNUPS_ALLOWED:-false}"
-      # HTTPS on the internal network, using the internal CA's certificate,
-      # as in production (docs/tls.md).
-      ROCKET_TLS: '{certs="/pki/vaultwarden.crt",key="/pki/vaultwarden.key"}'
-      ROCKET_PORT: "443"
+      # Plain HTTP for traefik, as in production (docs/tls.md).
+      ROCKET_PORT: "8080"
       # The independent reader of the credential tests signs in with the master
       # password for every check (docker/bw-read-item.js), and the rotation
       # tests read an item several times each: Vaultwarden's default of ten
@@ -132,12 +174,15 @@ services:
       LOGIN_RATELIMIT_SECONDS: "1"
     volumes:
       - vaultwarden-test-data:/data
-      - internal-pki:/pki:ro
     depends_on:
-      internal-certs:
-        condition: service_completed_successfully
+      # Its HTTPS front: `up -d vaultwarden` starts both.
+      traefik:
+        condition: service_started
     networks:
-      - vault-internal
+      # Only traefik reaches it, as vaultwarden-app (docker-compose.yml).
+      vaultwarden-backend:
+        aliases:
+          - vaultwarden-app
 
   # ── Ferrowarden ─────────────────────────────────────────────────────────────
   # Reads the vault itself (the native backend, docs/native-vault.md), with the
@@ -255,6 +300,8 @@ services:
         condition: service_completed_successfully
       vaultwarden:
         condition: service_started
+      traefik:
+        condition: service_healthy
       notify-sink:
         condition: service_started
     healthcheck:
@@ -338,6 +385,8 @@ services:
         condition: service_completed_successfully
       vaultwarden:
         condition: service_started
+      traefik:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "/app/ferrowarden", "healthcheck"]
       interval: 5s
@@ -420,6 +469,8 @@ services:
         condition: service_completed_successfully
       vaultwarden:
         condition: service_started
+      traefik:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "/app/ferrowarden", "healthcheck"]
       interval: 5s
@@ -824,6 +875,10 @@ services:
 
 networks:
   vault-internal:
+    driver: bridge
+    internal: true
+  # traefik to Vaultwarden, as in production: only those two, no route out.
+  vaultwarden-backend:
     driver: bridge
     internal: true
   test-net:
