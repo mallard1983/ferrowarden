@@ -58,7 +58,7 @@ The metrics listener serves `GET /metrics` and nothing else: every other path is
 **A bearer token is the default.** A scrape sends `Authorization: Bearer <token>`:
 
 - No header, another scheme, or a wrong token gets `401` with `WWW-Authenticate: Bearer`.
-- The token is compared in constant time (the SHA-256 digests of both sides, so even its length is not learned) and is only kept as a digest after start.
+- The token is compared in constant time (the SHA-384 digests of both sides, so even its length is not learned) and is only kept as a digest after start.
 - Each failure is counted in `ferrowarden_auth_failures_total{kind="metrics"}`, and reported as a `metrics_auth` [security event](events.md) at most **once per source address per minute**, with the number of failures suppressed since the last one (`details.suppressed`), the way `rate_limited` is. The event never holds a token, the right one or the one presented.
 
 **Running without a token** is allowed in two cases:

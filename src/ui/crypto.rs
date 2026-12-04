@@ -15,6 +15,8 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::Hmac;
+// SHA-256 here is Bitwarden's, not a choice of Ferrowarden's: the format
+// fixes it, and changing it would break every client (docs/cryptography.md).
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 

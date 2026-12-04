@@ -13,6 +13,8 @@
 //! Every key is a [`SymKey`] or [`RsaKey`]: wiped on drop, never printed.
 
 use hkdf::Hkdf;
+// SHA-256 here is Bitwarden's, not a choice of Ferrowarden's: the format
+// fixes it, and changing it would break every client (docs/cryptography.md).
 use sha2::Sha256;
 use zeroize::Zeroizing;
 

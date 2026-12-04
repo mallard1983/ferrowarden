@@ -46,7 +46,6 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use sha2::{Digest, Sha256};
 
 use crate::config::split_list;
 use crate::events::{Action, Outcome, Reason, SecurityEvent};
@@ -118,7 +117,7 @@ pub struct UiState {
     /// The key of the form tokens of the notification-link page
     /// (`link_pages`): made at start, never stored, so a restart ends every
     /// open form.
-    pub(crate) form_key: zeroize::Zeroizing<[u8; 32]>,
+    pub(crate) form_key: zeroize::Zeroizing<[u8; crate::digest::LEN]>,
     /// Per-client limit on the page behind a notification link, which needs no
     /// sign-in: every GET and POST of it spends a token.
     pub(crate) link_limiter: Arc<crate::middleware::rate_limit::IpRateLimiter>,
@@ -169,11 +168,10 @@ impl UiState {
                 .filter_map(|e| Cidr::parse(e))
                 .collect::<Vec<_>>(),
         );
-        let mut form_key = zeroize::Zeroizing::new([0u8; 32]);
+        let mut form_key = zeroize::Zeroizing::new([0u8; crate::digest::LEN]);
         getrandom::fill(&mut *form_key)
             .map_err(|_| "the operating system gave no random bytes".to_string())?;
-        let digest = Sha256::digest(CSS.as_bytes());
-        let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let hash = crate::digest::hex(&crate::digest::sha384(CSS.as_bytes())[..8]);
         Ok(Arc::new(Self {
             sessions: Mutex::new(SessionStore::new(
                 Duration::from_secs(ui.session_idle_minutes * 60),

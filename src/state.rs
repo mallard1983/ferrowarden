@@ -6,7 +6,7 @@ use crate::approvals::ApprovalStore;
 use crate::config::Config;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{Action, EventLog, SecurityEvent};
-use crate::keys::hash_token;
+use crate::keys::{hash_token, is_legacy_hash, legacy_hash_token};
 use crate::net::TargetPolicy;
 use crate::notify::NotifyHandle;
 use crate::policy::KeyPolicy;
@@ -16,8 +16,9 @@ use crate::vault::{ActiveVault, CredentialMap, Vault};
 
 /// A single agent API key entry.
 /// The token itself is never stored here — only metadata. The HashMap is
-/// keyed by `sha256(token)`, so authentication hashes the incoming token
-/// and does an O(1) lookup.
+/// keyed by the token's stored hash (`sha384:<hex>`, or `sha256:<hex>` for a
+/// key made by release 0.3.x or earlier), so authentication hashes the
+/// incoming token and does an O(1) lookup.
 #[derive(Debug, Clone)]
 pub struct AgentKey {
     pub id: String,
@@ -44,7 +45,8 @@ pub struct AppState {
     /// Current vault lock state. Handlers check this before any vault call.
     pub lock_state: Arc<RwLock<LockState>>,
 
-    /// Active agent API keys, keyed by sha256(token) for O(1) auth lookup.
+    /// Active agent API keys, keyed by the token's stored hash for O(1) auth
+    /// lookup.
     /// Token plaintext is never stored — authentication hashes the incoming
     /// token and looks it up here.
     pub agent_keys: Arc<RwLock<HashMap<String, AgentKey>>>,
@@ -200,6 +202,10 @@ impl AppState {
     /// values, is an error (startup fails closed).
     pub async fn load_keys(&self, path: &std::path::Path) -> std::io::Result<()> {
         let stored = crate::keys::load(path)?;
+        let legacy = stored
+            .iter()
+            .filter(|k| is_legacy_hash(&k.token_hash))
+            .count();
         let mut map = self.agent_keys.write().await;
         for k in stored {
             let policy = k.policy();
@@ -214,6 +220,11 @@ impl AppState {
             );
         }
         tracing::info!("Loaded {} agent key(s) from {:?}", map.len(), path);
+        if legacy > 0 {
+            tracing::warn!(
+                "{legacy} agent key(s) were made by release 0.3.x or earlier and are stored as SHA-256 hashes; they still work, and replacing them (create a new key, then revoke the old one) stores SHA-384 instead"
+            );
+        }
         Ok(())
     }
 
@@ -252,10 +263,13 @@ impl AppState {
 
     /// Validate a bearer token and return the matching key entry if found.
     /// Hashes the token before lookup — never does a plaintext comparison.
+    /// Both hashes are computed every time, so the time does not say whether
+    /// the key is an old SHA-256 one.
     pub async fn authenticate(&self, token: &str) -> Option<AgentKey> {
         let hash = hash_token(token);
+        let legacy = legacy_hash_token(token);
         let keys = self.agent_keys.read().await;
-        keys.get(&hash).cloned()
+        keys.get(&hash).or_else(|| keys.get(&legacy)).cloned()
     }
 
     /// The key `id` as it is **now** (its policy included), or `None` when it
@@ -272,16 +286,15 @@ impl AppState {
     }
 }
 
-/// Constant-time comparison of two secrets: both are hashed with SHA-256 and
+/// Constant-time comparison of two secrets: both are hashed with SHA-384 and
 /// the fixed-size digests compared with `subtle`, so there is no early exit on
 /// a matching prefix or on a length difference. (Hashing itself takes time in
-/// steps of SHA-256's 64-byte block, so the length shows at that grain.)
+/// steps of SHA-384's 128-byte block, so the length shows at that grain.)
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    use sha2::{Digest, Sha256};
     use subtle::ConstantTimeEq;
-    let a = Sha256::digest(a.as_bytes());
-    let b = Sha256::digest(b.as_bytes());
-    bool::from(a.as_slice().ct_eq(b.as_slice()))
+    let a = crate::digest::sha384(a.as_bytes());
+    let b = crate::digest::sha384(b.as_bytes());
+    bool::from(a.ct_eq(&b))
 }
 
 #[cfg(test)]

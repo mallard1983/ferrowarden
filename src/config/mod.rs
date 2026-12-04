@@ -690,7 +690,7 @@ pub const MIN_METRICS_TOKEN_LEN: usize = 16;
 /// back. Never read from a config file (serde skips the field), `[redacted]`
 /// in `Debug` output.
 #[derive(Clone, Default)]
-pub struct MetricsToken(Option<[u8; 32]>);
+pub struct MetricsToken(Option<crate::digest::Digest>);
 
 impl fmt::Debug for MetricsToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -705,8 +705,7 @@ impl fmt::Debug for MetricsToken {
 impl MetricsToken {
     /// The digest of `token`. The caller's copy is the caller's to wipe.
     pub fn from_token(token: &str) -> Self {
-        use sha2::{Digest, Sha256};
-        Self(Some(Sha256::digest(token.as_bytes()).into()))
+        Self(Some(crate::digest::sha384(token.as_bytes())))
     }
 
     /// Whether a token is set (the endpoint then needs it).
@@ -714,8 +713,8 @@ impl MetricsToken {
         self.0.is_some()
     }
 
-    /// The SHA-256 digest of the token, for the comparison of a presented one.
-    pub fn digest(&self) -> Option<[u8; 32]> {
+    /// The SHA-384 digest of the token, for the comparison of a presented one.
+    pub fn digest(&self) -> Option<crate::digest::Digest> {
         self.0
     }
 

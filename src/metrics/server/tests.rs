@@ -4,6 +4,7 @@ use crate::events::EventLog;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
+use sha2::Digest as _;
 use std::time::Duration;
 use tower::ServiceExt;
 
@@ -309,7 +310,7 @@ fn bearer_parsing() {
 
 #[test]
 fn tokens_are_compared_as_digests() {
-    let expected: [u8; 32] = Sha256::digest(TOKEN.as_bytes()).into();
+    let expected: [u8; 48] = sha2::Sha384::digest(TOKEN.as_bytes()).into();
     assert!(token_matches(&expected, TOKEN));
     // Different lengths, a prefix, an extension and a one-character change
     // all compare unequal the same way.
@@ -339,7 +340,10 @@ fn the_token_is_kept_as_a_digest_only() {
     );
     let digest = server.token_digest.expect("a token is configured");
     assert_ne!(&digest[..], TOKEN.as_bytes());
-    assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(TOKEN.as_bytes())));
+    assert_eq!(
+        digest,
+        <[u8; 48]>::from(sha2::Sha384::digest(TOKEN.as_bytes()))
+    );
     // The config prints without it.
     assert!(!format!("{:?}", cfg.metrics).contains(TOKEN));
 }

@@ -128,6 +128,32 @@ async fn authenticate_finds_inserted_key() {
 }
 
 #[tokio::test]
+async fn a_key_file_written_by_release_0_3_still_authenticates() {
+    // A 0.3.x key file stores the bare SHA-256 hex of the token.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    let bare = crate::keys::legacy_hash_token("old_release_token")
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        &path,
+        format!(
+            r#"[{{"id":"old-id","name":"old-agent","token_hash":"{bare}","created_at":"2024-01-01T00:00:00Z","credentials":["a_*"],"methods":["GET"]}},{{"id":"new-id","name":"new-agent","token_hash":"{}","created_at":"2024-01-01T00:00:00Z","credentials":["a_*"],"methods":["GET"]}}]"#,
+            hash_token("new_release_token")
+        ),
+    )
+    .unwrap();
+    let state = test_state();
+    state.load_keys(&path).await.unwrap();
+    let old = state.authenticate("old_release_token").await.unwrap();
+    assert_eq!(old.id, "old-id");
+    let new = state.authenticate("new_release_token").await.unwrap();
+    assert_eq!(new.id, "new-id");
+    assert!(state.authenticate("old_release_token_").await.is_none());
+}
+
+#[tokio::test]
 async fn authenticate_rejects_wrong_token() {
     let state = test_state();
     let key = AgentKey {

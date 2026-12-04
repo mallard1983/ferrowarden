@@ -1328,7 +1328,7 @@ async fn null_in_the_key_file_fails_the_load() {
     let path = dir.path().join("keys.json");
     std::fs::write(
             &path,
-            r#"[{"id":"i","name":"n","token_hash":"h","created_at":"2024-01-01T00:00:00Z","credentials":null,"methods":["*"]}]"#,
+            r#"[{"id":"i","name":"n","token_hash":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","created_at":"2024-01-01T00:00:00Z","credentials":null,"methods":["*"]}]"#,
         )
         .unwrap();
     let (_app, state) = build_with("", 1000, Some(path.clone()));

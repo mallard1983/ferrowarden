@@ -72,7 +72,7 @@ struct Entry {
 
 #[derive(Default)]
 pub struct DraftStore {
-    entries: HashMap<[u8; 32], Entry>,
+    entries: HashMap<crate::digest::Digest, Entry>,
     next_seq: u64,
 }
 

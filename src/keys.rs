@@ -1,7 +1,7 @@
 //! Persistent agent key store.
 //!
-//! Agent tokens are **never** stored in plaintext — only their SHA-256 hashes
-//! are written to disk or held in the runtime HashMap. The plaintext token is
+//! Agent tokens are **never** stored in plaintext — only their hashes are
+//! written to disk or held in the runtime HashMap. The plaintext token is
 //! returned once at creation time and never stored after that.
 //!
 //! # File format
@@ -12,7 +12,7 @@
 //!   {
 //!     "id": "uuid",
 //!     "name": "homelab-claude",
-//!     "token_hash": "hex-encoded-sha256",
+//!     "token_hash": "sha384:<96 lowercase hex digits>",
 //!     "created_at": "2026-11-21T01:00:00Z",
 //!     "credentials": ["uptime_*"],
 //!     "methods": ["GET"],
@@ -33,6 +33,13 @@
 //! approvals existed lack it and load as `[]`, which only means "no extra
 //! requirement". `null` is rejected like every other policy value.
 //!
+//! `token_hash` names its algorithm ([`crate::digest::Tagged`]). New keys get
+//! SHA-384. A bare 64-digit hex value is the SHA-256 that releases up to 0.3.x
+//! wrote: it still authenticates, and is written back as `sha256:<hex>` the
+//! next time the file is saved. It cannot become SHA-384 without the token, so
+//! such a key keeps SHA-256 until it is replaced (startup logs how many there
+//! are). Any other value fails startup, naming the entry.
+//!
 //! # Key rotation
 //!
 //! Done entirely via the admin API — no container access required:
@@ -41,10 +48,10 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::io;
 use std::path::Path;
 
+use crate::digest::{Algorithm, Tagged};
 use crate::policy::{self, KeyPolicy};
 
 /// One entry in the on-disk key file.
@@ -52,7 +59,7 @@ use crate::policy::{self, KeyPolicy};
 pub struct StoredKey {
     pub id: String,
     pub name: String,
-    /// Hex-encoded SHA-256 of the plaintext token.
+    /// The hash of the plaintext token, `<algorithm>:<hex>`.
     pub token_hash: String,
     pub created_at: DateTime<Utc>,
     /// Credential name patterns.
@@ -119,10 +126,19 @@ impl RawKey {
                 ),
             ));
         };
+        let Some(token_hash) = Tagged::parse(&self.token_hash, Some(Algorithm::Sha256)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "key file: key {:?} ({:?}): `token_hash` is not a hash Ferrowarden wrote (`sha384:` or `sha256:` and lowercase hex, or the bare SHA-256 hex of release 0.3.x and earlier); revoke it (remove the entry from the key file) and create a new key",
+                    self.id, self.name
+                ),
+            ));
+        };
         Ok(StoredKey {
             id: self.id,
             name: self.name,
-            token_hash: self.token_hash,
+            token_hash: token_hash.to_string(),
             created_at: self.created_at,
             credentials,
             methods,
@@ -177,22 +193,23 @@ impl StoredKey {
     }
 }
 
-/// Hash a token for storage or lookup.
-/// SHA-256 is sufficient here — tokens are 48 random alphanumeric characters
-/// (~286 bits of entropy), so preimage attacks are infeasible.
+/// The hash a new key stores, and the one a presented token is looked up by
+/// first: `sha384:<hex>`. SHA-384 rather than a password hash because the
+/// token is not a password: 48 random alphanumeric characters (about 286
+/// bits), so guessing one is infeasible whatever the hash costs.
 pub fn hash_token(token: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
-    // Lowercase hex, two digits per byte. This exact format is what key files
-    // store, so it must never change (see hash_matches_known_sha256_vectors).
-    hasher
-        .finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut out, byte| {
-            use std::fmt::Write;
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
+    Tagged::new(token.as_bytes()).to_string()
+}
+
+/// The hash a key made by release 0.3.x or earlier stores for `token`:
+/// `sha256:<hex>`. Looked up only when [`hash_token`] finds nothing.
+pub fn legacy_hash_token(token: &str) -> String {
+    Tagged::of(Algorithm::Sha256, token.as_bytes()).to_string()
+}
+
+/// Whether a stored `token_hash` (as [`load`] returns it) is a SHA-256 one.
+pub fn is_legacy_hash(token_hash: &str) -> bool {
+    token_hash.starts_with("sha256:")
 }
 
 /// Load all stored keys from the key file.

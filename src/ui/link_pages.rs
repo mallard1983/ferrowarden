@@ -50,7 +50,7 @@ use axum::{
 };
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use sha2::Sha384;
 use zeroize::Zeroizing;
 
 use crate::api::approval_service;
@@ -86,9 +86,9 @@ fn caller(ctx: &RequestContext) -> Caller<'_> {
 
 // ── The form token ────────────────────────────────────────────────────────────
 
-fn mac_of(key: &[u8], id: &str, exp: u64) -> Option<Hmac<Sha256>> {
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).ok()?;
-    mac.update(b"ferrowarden approval link form v1\0");
+fn mac_of(key: &[u8], id: &str, exp: u64) -> Option<Hmac<Sha384>> {
+    let mut mac = <Hmac<Sha384> as KeyInit>::new_from_slice(key).ok()?;
+    mac.update(b"ferrowarden approval link form v2\0");
     mac.update(id.as_bytes());
     mac.update(b"\0");
     mac.update(&exp.to_be_bytes());
@@ -116,10 +116,10 @@ pub(super) fn form_token_ok(key: &[u8], id: &str, token: &str, now: u64) -> bool
     let Ok(exp) = exp.parse::<u64>() else {
         return false;
     };
-    if exp < now || tag.len() != 64 {
+    if exp < now || tag.len() != 2 * crate::digest::LEN {
         return false;
     }
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; crate::digest::LEN];
     for (i, chunk) in tag.as_bytes().chunks(2).enumerate() {
         let Ok(pair) = std::str::from_utf8(chunk) else {
             return false;
@@ -459,8 +459,8 @@ mod token_tests {
     use super::*;
 
     /// A fresh random key for each test, so no key is written in the source.
-    fn random_key() -> [u8; 32] {
-        let mut key = [0u8; 32];
+    fn random_key() -> [u8; crate::digest::LEN] {
+        let mut key = [0u8; crate::digest::LEN];
         getrandom::fill(&mut key).expect("random key");
         key
     }

@@ -297,7 +297,7 @@ The global limit means 10 bad guesses can block your own sign-in for 15 minutes;
 
 ## Sessions, CSRF and cookies
 
-- Sessions live **in memory** (lost on restart; sign in again). The id is 32 random bytes from the OS RNG; only its **SHA-256** is stored, so a memory dump holds no usable cookie.
+- Sessions live **in memory** (lost on restart; sign in again). The id is 32 random bytes from the OS RNG; only its **SHA-384** is stored, so a memory dump holds no usable cookie.
 - Idle timeout `session_idle_minutes` (15), absolute limit `session_max_hours` (8), at most **8** concurrent sessions (the oldest is evicted). Signing in always issues a **new** id and ends the session the browser presented.
 - Cookies: `__Host-fw_session`, `__Host-fw_pending`, `__Host-fw_login`: `HttpOnly; Secure; SameSite=Strict; Path=/`, no `Domain` (the `__Host-` prefix makes a browser refuse them otherwise, so a sibling subdomain cannot plant one). The session cookie has no `Max-Age`, so it dies with the browser.
 - **Every POST** needs a CSRF token in a hidden `csrf` field, compared in constant time, **and** a same-origin proof: `Sec-Fetch-Site: same-origin`, or, when the browser sent no `Sec-Fetch-Site`, an `Origin` equal to the request's own origin. A POST with neither is refused. Signed-in pages use a per-session token; the sign-in forms use a pre-session token (double-submit: a random value in `__Host-fw_login` and in the form). A refusal is `403`, a `request_rejected` event, and nothing reaches Vaultwarden.
@@ -314,7 +314,7 @@ The global limit means 10 bad guesses can block your own sign-in for 15 minutes;
 | Derived master key, login hash | `Zeroizing` buffers; the master key is wiped as soon as the hash exists. The hash is kept only inside a pending two-step login (wiped on removal) and is sent to Vaultwarden over HTTPS. The request body that carries it (and the second-factor code) is built in a wiped buffer, sized so that it is never moved; the HTTP library holds its own copy of the bytes it writes. |
 | Vaultwarden tokens and vault keys | Never read: a successful response is dropped unread. |
 | Vaultwarden error text | Never shown and never put in an event (a failed TOTP message contains the server time and IP). It is written to the server log at **debug** level only. |
-| Session id, CSRF token | Random, OS RNG. Only the SHA-256 of the session id is stored. Never logged. The CSRF token is rendered into its own form, which is how CSRF protection works. |
+| Session id, CSRF token | Random, OS RNG. Only the SHA-384 of the session id is stored. Never logged. The CSRF token is rendered into its own form, which is how CSRF protection works. |
 
 The request body is read into a buffer Ferrowarden owns and wipes, but the HTTP stack's own read buffers (hyper, the TCP stack) are outside its control, as is any swap or core dump of the host. Run Ferrowarden with swap disabled or encrypted if that matters to you.
 

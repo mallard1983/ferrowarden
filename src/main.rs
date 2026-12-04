@@ -4,6 +4,7 @@ mod approvers;
 mod card_use;
 mod config;
 mod create;
+mod digest;
 #[cfg(test)]
 mod docs_tests;
 mod error;

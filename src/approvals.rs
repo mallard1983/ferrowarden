@@ -115,7 +115,7 @@ pub struct LinkToken(zeroize::Zeroizing<String>);
 
 impl LinkToken {
     /// A new token and its digest. `None` only if the OS RNG fails.
-    fn generate() -> Option<(Self, [u8; 32])> {
+    fn generate() -> Option<(Self, crate::digest::Digest)> {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
         let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
@@ -150,10 +150,9 @@ pub fn valid_link_token_shape(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The SHA-256 digest a pending approval keeps of its link token.
-fn link_digest(token: &str) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(token.as_bytes()).into()
+/// The SHA-384 digest a pending approval keeps of its link token.
+fn link_digest(token: &str) -> crate::digest::Digest {
+    crate::digest::sha384(token.as_bytes())
 }
 
 /// Is `id` shaped like an id [`new_id`] makes? Checked before a path segment
@@ -728,7 +727,7 @@ struct Pending {
     fingerprint: Option<String>,
     /// SHA-256 of the token in the link of the prompt (never the token). The
     /// page behind the link needs the token as well as the id.
-    link_digest: [u8; 32],
+    link_digest: crate::digest::Digest,
     tx: watch::Sender<Decision>,
 }
 
@@ -1638,7 +1637,7 @@ impl ApprovalStore {
     /// The open approval `id`, if `token` is the token of its prompt's link.
     /// The page behind a notification link uses this and nothing else: an
     /// unknown id, an expired approval, a missing or a wrong token all give
-    /// `None`, and nothing tells them apart. The token's SHA-256 digest is
+    /// `None`, and nothing tells them apart. The token's SHA-384 digest is
     /// compared with the stored one in constant time, and the same work is
     /// done whether or not the id exists.
     pub fn get_with_link(&self, id: &str, token: &str, now: DateTime<Utc>) -> Option<PendingView> {
@@ -1649,7 +1648,7 @@ impl ApprovalStore {
         let given = link_digest(token);
         let inner = self.lock();
         let found = inner.pending.get(id).filter(|p| p.view.expires > now);
-        let stored = found.map_or([0u8; 32], |p| p.link_digest);
+        let stored = found.map_or([0u8; crate::digest::LEN], |p| p.link_digest);
         let same = bool::from(given.as_slice().ct_eq(stored.as_slice()));
         found.filter(|_| same).map(|p| p.view.clone())
     }

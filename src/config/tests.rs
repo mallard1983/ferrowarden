@@ -2175,10 +2175,10 @@ fn debug_of_the_whole_config_shows_no_secret() {
 
 #[test]
 fn only_a_digest_of_the_metrics_token_is_held() {
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha384};
     let token = crate::test_values::random_secret();
     let held = MetricsToken::from_token(&token);
-    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let digest: [u8; 48] = Sha384::digest(token.as_bytes()).into();
     assert!(held.digest() == Some(digest));
     // A presented token is compared by digest, in constant time.
     assert!(crate::metrics::server::token_matches(&digest, &token));

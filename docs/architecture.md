@@ -128,7 +128,7 @@ A one-shot `internal-certs` service (`ferrowarden internal-certs`, the same bina
 
 Ferrowarden is the proxy. It manages:
 
-- **Agent authentication**: `X-Agent-Key` header check on every request (the token is hashed with SHA-256 and the hash looked up among the stored hashes; the admin key is compared in constant time)
+- **Agent authentication**: `X-Agent-Key` header check on every request (the token is hashed with SHA-384, and with SHA-256 for keys made by 0.3.x or earlier, and the hashes looked up among the stored ones; the admin key is compared in constant time)
 - **Admin authentication**: Separate admin key for management operations
 - **Vault lock state**: Tracks whether the vault backend is unlocked; rejects requests when locked
 - **Credential cache**: Item names, ids, URIs, field names and which values exist (never values), loaded at unlock and refreshed every `refresh_interval_secs` after a sync. The refresher also notices when the vault has locked (Ferrowarden saw the account's keys change) and, in file mode, unlocks it again
@@ -137,7 +137,7 @@ Ferrowarden is the proxy. It manages:
 - **Forwarding**: Sends the substituted request to the target with a configurable timeout (default 30 seconds), no redirect following, no HTTP proxy, and a response size cap
 - **Scrubbing**: Removes every encoding of each substituted secret value (not usernames, TOTP codes, boolean fields or values under 4 characters) from the response body and headers (error messages are fixed text), then runs regex patterns that redact bearer tokens, API key JSON fields, Proxmox tokens, basic auth in URLs, and PEM private key blocks
 - **Captured sessions**: When a login request asks for it (`capture`), reads a token from the raw response (a JSON pointer, a header or a cookie), keeps it in memory under (agent key, name) and bound to the login's origin, and shows the agent `[CAPTURED:name]`. Later requests use `{{session:name}}`; every session value of the key is scrubbed from every response of that key. In memory only, never persisted; cleared on revoke, policy change, vault lock and restart ([sessions.md](sessions.md))
-- **Agent key persistence**: On create, writes a SHA-256 hash of the token to a JSON file (never the plaintext). On startup, loads those hashes so keys survive container restarts.
+- **Agent key persistence**: On create, writes a SHA-384 hash of the token, tagged with its algorithm (`sha384:<hex>`), to a JSON file (never the plaintext). On startup, loads those hashes so keys survive container restarts.
 - **Security event log**: Records every security-relevant action of the running server (forwards with credential names and outcome, failed authentication, key changes, vault lock/unlock, startup/shutdown) as structured events to stdout, an optional rotating file, optional syslog, and a ring buffer ([events.md](events.md))
 
 ---

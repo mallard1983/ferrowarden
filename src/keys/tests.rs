@@ -12,24 +12,84 @@ fn hash_differs_for_different_inputs() {
 }
 
 #[test]
-fn hash_matches_known_sha256_vectors() {
-    // FIPS 180-2 test vectors. Agent key files store this exact lowercase
-    // hex form, so a dependency upgrade that changed it would invalidate
-    // every persisted agent key.
+fn hash_matches_known_sha384_vectors() {
+    // FIPS 180-4 test vectors. Agent key files store this exact tagged
+    // lowercase hex form, so a dependency upgrade that changed it would
+    // invalidate every persisted agent key.
     assert_eq!(
         hash_token(""),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        "sha384:38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
     );
     assert_eq!(
         hash_token("abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        "sha384:cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
     );
 }
 
 #[test]
-fn hash_is_hex_sha256_length() {
-    // SHA-256 → 32 bytes → 64 hex chars
-    assert_eq!(hash_token("any_token").len(), 64);
+fn the_legacy_hash_is_the_sha256_that_release_0_3_wrote() {
+    // FIPS 180-2: what a 0.3.x key file holds, bare, for the token "abc".
+    assert_eq!(
+        legacy_hash_token("abc"),
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert!(is_legacy_hash(&legacy_hash_token("abc")));
+    assert!(!is_legacy_hash(&hash_token("abc")));
+}
+
+#[test]
+fn a_key_file_written_by_release_0_3_loads_and_is_saved_tagged() {
+    // The exact shape 0.3.x wrote: a bare 64-digit SHA-256 hex.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    let bare = legacy_hash_token("old-token")
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        &path,
+        format!(
+            r#"[{{"id":"i","name":"n","token_hash":"{bare}","created_at":"2024-01-01T00:00:00Z","credentials":["a_*"],"methods":["GET"]}}]"#
+        ),
+    )
+    .unwrap();
+    let keys = load(&path).unwrap();
+    assert_eq!(keys[0].token_hash, legacy_hash_token("old-token"));
+    // The next save writes it tagged, and it loads the same again.
+    save(&path, &keys).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(&format!("\"sha256:{bare}\"")), "{text}");
+    assert_eq!(load(&path).unwrap()[0].token_hash, keys[0].token_hash);
+}
+
+#[test]
+fn a_token_hash_ferrowarden_did_not_write_fails_startup_naming_the_entry() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    let sha384 = hash_token("t");
+    let upper = sha384.to_uppercase();
+    let bare_384 = sha384.strip_prefix("sha384:").unwrap().to_string();
+    for bad in ["h", "", "md5:abc", upper.as_str(), bare_384.as_str()] {
+        std::fs::write(
+            &path,
+            format!(
+                r#"[{{"id":"the-id","name":"the-name","token_hash":"{bad}","created_at":"2024-01-01T00:00:00Z","credentials":["a_*"],"methods":["GET"]}}]"#
+            ),
+        )
+        .unwrap();
+        let msg = load(&path).unwrap_err().to_string();
+        assert!(
+            msg.contains("the-id") && msg.contains("token_hash"),
+            "{bad:?}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn a_new_key_hash_is_sha384_and_names_it() {
+    let h = hash_token("any_token");
+    assert!(h.starts_with("sha384:"), "{h}");
+    assert_eq!(h.len(), "sha384:".len() + 96);
 }
 
 #[test]
@@ -138,7 +198,7 @@ fn save_overwrites_existing_file() {
     let v1 = vec![StoredKey {
         id: "original".to_string(),
         name: "old".to_string(),
-        token_hash: "hash1".to_string(),
+        token_hash: hash_token("token-1"),
         created_at: Utc::now(),
         credentials: vec![],
         methods: vec![],
@@ -164,11 +224,11 @@ fn write_raw(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 /// A valid entry: the policy fields every entry needs.
-const WITH_POLICY: &str = r#"{"id":"i","name":"n","token_hash":"h","created_at":"2024-01-01T00:00:00Z","credentials":["a_*"],"methods":["GET"]}"#;
+const WITH_POLICY: &str = r#"{"id":"i","name":"n","token_hash":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","created_at":"2024-01-01T00:00:00Z","credentials":["a_*"],"methods":["GET"]}"#;
 
 /// An entry without a policy, as release 0.1.0 wrote it. Tests add the
 /// policy fields they need (`ONE.replace('}', ...)`).
-const ONE: &str = r#"{"id":"i","name":"n","token_hash":"h","created_at":"2024-01-01T00:00:00Z"}"#;
+const ONE: &str = r#"{"id":"i","name":"n","token_hash":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","created_at":"2024-01-01T00:00:00Z"}"#;
 
 #[test]
 fn load_accepts_valid_key_file() {
@@ -184,7 +244,7 @@ fn load_accepts_valid_key_file() {
 #[test]
 fn load_rejects_duplicate_keys_in_an_entry() {
     let (_d, p) = write_raw(
-        r#"[{"id":"i","id":"j","name":"n","token_hash":"h","created_at":"2024-01-01T00:00:00Z"}]"#,
+        r#"[{"id":"i","id":"j","name":"n","token_hash":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","created_at":"2024-01-01T00:00:00Z"}]"#,
     );
     let e = load(&p).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
@@ -315,7 +375,7 @@ fn policy_roundtrips_and_is_always_written_explicitly() {
     let keys = vec![StoredKey::new(
         "i".into(),
         "n".into(),
-        "h".into(),
+        hash_token("t"),
         Utc::now(),
         &policy,
     )];
@@ -390,7 +450,7 @@ fn approval_roundtrips_and_a_changed_policy_writes_it() {
         vec![],
     )
     .unwrap();
-    let mut key = StoredKey::new("i".into(), "n".into(), "h".into(), Utc::now(), &policy);
+    let mut key = StoredKey::new("i".into(), "n".into(), hash_token("t"), Utc::now(), &policy);
     save(&path, std::slice::from_ref(&key)).unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()
@@ -466,7 +526,7 @@ fn create_roundtrips_and_a_changed_policy_writes_it() {
         vec![],
     )
     .unwrap();
-    let mut key = StoredKey::new("i".into(), "n".into(), "h".into(), Utc::now(), &policy);
+    let mut key = StoredKey::new("i".into(), "n".into(), hash_token("t"), Utc::now(), &policy);
     save(&path, std::slice::from_ref(&key)).unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()
@@ -541,7 +601,7 @@ fn rotate_roundtrips_and_a_changed_policy_writes_it() {
         vec!["agent_*".into()],
     )
     .unwrap();
-    let mut key = StoredKey::new("i".into(), "n".into(), "h".into(), Utc::now(), &policy);
+    let mut key = StoredKey::new("i".into(), "n".into(), hash_token("t"), Utc::now(), &policy);
     save(&path, std::slice::from_ref(&key)).unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()
