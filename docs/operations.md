@@ -629,13 +629,15 @@ docker compose up -d        # a new CA, a new certificate, and a bundle with the
 docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt
 ```
 
-Then, on every client that imported the old CA (browsers, operating systems, the Bitwarden CLI, other services), **remove the old CA from the trust store** and import `vault-ca.crt`. Check the result: the bundle holds one certificate, the old CA is rejected and the new one accepted (the test stack's published vault is at `127.0.0.1:8443`; use your `VAULTWARDEN_PUBLISH` and port):
+Then, on every client that imported the old CA (browsers, operating systems, the Bitwarden CLI, other services), **remove the old CA from the trust store** and import `vault-ca.crt`. Check the result: the bundle holds one certificate, and the certificate `traefik` serves for the name `vaultwarden` (the one Ferrowarden gets, whatever the web vault serves) is rejected under the old CA and accepted under the new one (the published vault is at `127.0.0.1:8443` by default; use your `VAULTWARDEN_PUBLISH` and port; an ML-DSA-87 CA needs OpenSSL 3.5 or later):
 
 ```sh
 openssl crl2pkcs7 -nocrl -certfile vault-ca.crt | openssl pkcs7 -print_certs -noout | grep -c subject    # 1
-openssl s_client -connect 127.0.0.1:8443 -servername localhost -verify_hostname localhost -CAfile old-ca.crt -verify_return_error </dev/null    # must fail: unable to get local issuer certificate
-openssl s_client -connect 127.0.0.1:8443 -servername localhost -verify_hostname localhost -CAfile vault-ca.crt -verify_return_error </dev/null  # must succeed: Verification: OK
+openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile old-ca.crt -verify_return_error </dev/null    # must fail: unable to get local issuer certificate
+openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile vault-ca.crt -verify_return_error </dev/null  # must succeed: Verification: OK
 ```
+
+**A web vault certificate of your own** (`VAULTWARDEN_WEB_CERT_DIR`, [tls.md](tls.md#the-web-vaults-certificate)) is not touched by any of this. If the compromised CA signed it, replace it as well, then `docker compose restart traefik`, and check it with the name you browse with (`-servername vault.example.com -verify_hostname vault.example.com`) against the CA that issued the new one.
 
 A certificate signed with the old key still verifies on any machine where the old CA remains trusted, so that removal is not optional.
 
