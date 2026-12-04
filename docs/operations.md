@@ -638,10 +638,10 @@ In both cases `traefik` stays stopped until `internal-certs` has issued the new 
 
 Each case has its own checks, because the bundles differ: after case 1 it holds the new CA and the old ones, after case 2 the new CA only. The published vault is at `127.0.0.1:8443` by default; use your `VAULTWARDEN_PUBLISH` and port. `-no-CAstore` needs OpenSSL 3.0 or later, an ML-DSA-87 CA 3.5 or later. The certificate checked is the one `traefik` serves for the name `vaultwarden`, the one Ferrowarden gets, whatever the web vault serves.
 
-*After case 1:* the bundle holds two or more certificates, and the served certificate is accepted under the new CA alone, the bundle's first certificate:
+*After case 1:* the bundle holds two or more certificates (one only if every old CA has already expired: `internal-certs` drops expired CAs from it), and the served certificate is accepted under the new CA alone, the bundle's first certificate:
 
 ```sh
-openssl crl2pkcs7 -nocrl -certfile vault-ca.crt | openssl pkcs7 -print_certs -noout | grep -c subject    # 2 or more
+openssl crl2pkcs7 -nocrl -certfile vault-ca.crt | openssl pkcs7 -print_certs -noout | grep -c subject    # 2 or more (1 if every old CA has expired)
 openssl x509 -in vault-ca.crt -out new-ca.crt    # the first certificate: the new CA
 openssl s_client -connect 127.0.0.1:8443 -servername vaultwarden -verify_hostname vaultwarden -CAfile new-ca.crt -no-CApath -no-CAstore -verify_return_error </dev/null  # must succeed: Verification: OK
 ```
@@ -723,8 +723,13 @@ docker compose up -d
 # Stop the stack
 docker compose down
 
-# Restore the volumes (the archives carry the original owners and modes)
+# Restore the volumes (the archives carry the original owners and modes).
+# The PKI archive is optional: without it internal-certs makes a new CA on the next up.
 for vol in vaultwarden-data ferrowarden-keys internal-pki; do
+  if [ "$vol" = internal-pki ] && [ ! -e "/backup/${vol}.tar.gz" ]; then
+    echo "No /backup/${vol}.tar.gz: skipping it; a new internal CA will be made"
+    continue
+  fi
   docker volume create "ferrowarden_${vol}"
   docker run --rm -v "ferrowarden_${vol}:/data" -v /backup:/backup alpine \
     tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
