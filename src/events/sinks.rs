@@ -496,6 +496,8 @@ pub struct SyslogSink {
     facility: u8,
     hostname: String,
     tls: Option<TlsConnector>,
+    /// The `syslog` crypto profile, named in a failed handshake's error.
+    profile: crate::tls::Profile,
     conn: Option<Conn>,
     next_attempt: Instant,
     backoff: Duration,
@@ -524,6 +526,7 @@ impl SyslogSink {
             facility,
             hostname: syslog_hostname(),
             tls,
+            profile,
             conn: None,
             next_attempt: Instant::now(),
             backoff: BACKOFF_MIN,
@@ -613,7 +616,19 @@ impl SyslogSink {
                 let name = ServerName::try_from(host.to_string())
                     .map_err(|_| io::Error::other("syslog host is not a valid TLS server name"))?;
                 let connector = self.tls.as_ref().expect("built for tls transport");
-                Ok(Conn::Tls(Box::new(connector.connect(name, stream).await?)))
+                // A collector that does not meet the profile fails here, and
+                // only the sink's warning says so: name the profile, so the
+                // cause is plain (docs/tls.md, "Crypto profiles").
+                let tls = connector.connect(name, stream).await.map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "TLS handshake with the syslog server failed under crypto profile {}: {e}",
+                            self.profile.name()
+                        ),
+                    )
+                })?;
+                Ok(Conn::Tls(Box::new(tls)))
             }
         }
     }

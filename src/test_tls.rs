@@ -49,6 +49,11 @@ fn make_ca() -> (rcgen::Certificate, KeyPair, CertificateParams) {
 }
 
 pub async fn serve() -> TlsServer {
+    serve_with_profile(crate::tls::Profile::Compatible).await
+}
+
+/// Like [`serve`], with the listeners' configuration under `profile`.
+pub async fn serve_with_profile(profile: crate::tls::Profile) -> TlsServer {
     let (ca, ca_key, ca_params) = make_ca();
     let issuer = Issuer::new(ca_params, ca_key);
     let leaf_key = KeyPair::generate().unwrap();
@@ -58,7 +63,7 @@ pub async fn serve() -> TlsServer {
         .unwrap();
 
     let config = crate::tls::server_config(
-        crate::tls::Profile::Compatible,
+        profile,
         vec![CertificateDer::from(leaf.der().to_vec())],
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
     )

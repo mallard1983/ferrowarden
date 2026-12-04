@@ -31,6 +31,7 @@ All notable changes to this project are documented here. The format is based on 
 ### Upgrading
 
 - **A client that speaks only TLS 1.2 can no longer connect to the listeners.** To check one, run `openssl s_client -connect host:port -tls1_3` or `curl --tlsv1.3` from the client's machine; if that fails, update the client or terminate TLS in a proxy in front of Ferrowarden. Connections Ferrowarden makes still allow TLS 1.2 under `compatible`.
+- **Before raising a profile, check the syslog collector.** A collector that cannot meet the profile loses events with only a log warning (it names the profile); the other connections fail visibly. [docs/tls.md](docs/tls.md#crypto-profiles) says how to check.
 - **Builds need a C compiler**, as they did for `ring`. On x86-64 Windows (MSVC) NASM is not needed: without it, the build uses the assembly objects `aws-lc-sys` ships ([docs/setup.md](docs/setup.md#windows-development)).
 - **A key created with 0.1.0 and never given a policy must be replaced** before upgrading: revoke it and create a new key with a policy. A 0.1.0 key that was given a policy with `PATCH` was saved with both lists and loads as before.
 

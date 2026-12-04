@@ -385,3 +385,38 @@ fn every_named_syslog_facility_has_its_rfc_5424_code() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_failed_tls_handshake_names_the_crypto_profile() {
+    // A collector offering only P-384 (`cnsa1`) cannot meet a `cnsa2` sink:
+    // the handshake fails, and the error says under which profile.
+    let server = crate::test_tls::serve_with_profile(crate::tls::Profile::Cnsa1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &server.ca_pem).unwrap();
+    let target = SyslogTarget {
+        transport: SyslogTransport::Tls,
+        host: "localhost".into(),
+        port: server.addr.port(),
+    };
+    let mut sink = SyslogSink::new(target, 4, Some(&ca), crate::tls::Profile::Cnsa2).unwrap();
+    let e = event(Action::Startup);
+    let error = sink
+        .send_event(&e, &line(&e))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("TLS handshake with the syslog server failed under crypto profile cnsa2"),
+        "{error}"
+    );
+
+    // The same collector is reached under `compatible`.
+    let target = SyslogTarget {
+        transport: SyslogTransport::Tls,
+        host: "localhost".into(),
+        port: server.addr.port(),
+    };
+    let mut sink = SyslogSink::new(target, 4, Some(&ca), crate::tls::Profile::Compatible).unwrap();
+    sink.send_event(&e, &line(&e)).await.unwrap();
+}
