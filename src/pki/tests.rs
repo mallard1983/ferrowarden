@@ -317,6 +317,7 @@ fn a_fresh_run_creates_every_file() {
         [
             "ca.crt",
             "ca.key",
+            "internal-certs.lock",
             "vaultwarden.crt",
             "vaultwarden.key",
             "vaultwarden.sans"
@@ -3352,4 +3353,43 @@ fn a_rustls_handshake_works_with_an_ml_dsa_87_certificate() {
 
 fn read_public(d: &Dirs) -> Vec<u8> {
     fs::read(d.public.join("ca.crt")).unwrap()
+}
+
+#[test]
+fn a_second_run_waits_for_the_first_to_finish() {
+    // A run by hand and the run at stack start can share the volume: the
+    // second waits on `internal-certs.lock` instead of interleaving its writes.
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(d.pki.join("internal-certs.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pki = d.pki.clone();
+    let public = d.public.clone();
+    let waiter = std::thread::spawn(move || {
+        let c = PkiConfig::from_lookup(|key| match key {
+            "PKI_DIR" => Some(pki.display().to_string()),
+            "CA_PUBLIC_DIR" => Some(public.display().to_string()),
+            "VW_EXTRA_SANS" => Some(LOCAL.to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let mut log = Vec::new();
+        let result = run(&c, base() + days(1), &mut log);
+        tx.send(()).unwrap();
+        result.map(|()| String::from_utf8(log).unwrap())
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the second run finished while the lock was held"
+    );
+    drop(held);
+    let log = waiter.join().unwrap().unwrap();
+    assert!(log.contains("Another internal-certs run holds"), "{log}");
+    assert!(log.contains("[certs] Done"), "{log}");
 }
