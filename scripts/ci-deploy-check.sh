@@ -1064,11 +1064,26 @@ check_vault_certificate() {
 # A fresh stack has a P-384 CA and certificate. An upgraded one keeps its old
 # P-256 CA (check_ca_kept) and, from the first run, has a P-384 next CA in the
 # published bundle beside it and a P-384 certificate.
-check_p384() {
+# `fresh`: a new install has one CA, P-384, and it signs the certificate.
+# `upgrade`: the old CA stays current for the overlap, so a P-384 CA in the
+# bundle (the next one) is enough.
+check_p384() { # fresh | upgrade
     local ca="$WORK/ca-p384-$TAG.crt" crt="$WORK/vaultwarden-p384-$TAG.crt" n
+    local current="$WORK/ca-current-$TAG.crt"
     fetch_ca_and_cert "$ca" "$crt"
     openssl x509 -in "$(hostpath "$crt")" -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
         || fail "the vault certificate is not ECDSA P-384"
+    if [ "$1" = fresh ]; then
+        # The bundle's first certificate is the current CA.
+        sed -n '1,/-----END CERTIFICATE-----/p' "$ca" > "$current"
+        openssl x509 -in "$(hostpath "$current")" -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
+            || fail "the current CA (the first certificate in the published ca.crt) is not ECDSA P-384"
+        openssl verify -CAfile "$(hostpath "$current")" -purpose sslserver -verify_hostname vaultwarden \
+            "$(hostpath "$crt")" > /dev/null 2>&1 \
+            || fail "the vault certificate does not verify against the current CA alone"
+        ok "the current CA and the vault certificate it signs are ECDSA P-384"
+        return
+    fi
     n="$(openssl crl2pkcs7 -nocrl -certfile "$(hostpath "$ca")" 2>/dev/null \
         | openssl pkcs7 -print_certs -text -noout 2>/dev/null | grep -c "ASN1 OID: secp384r1")"
     [ "${n:-0}" -ge 1 ] || fail "the published ca.crt holds no ECDSA P-384 CA"
@@ -1180,7 +1195,7 @@ stage_fresh() {
     check_environments
     check_hardening ferrowarden,internal-certs,vaultwarden
     check_vault_certificate
-    check_p384
+    check_p384 fresh
     finish_stage
     say "fresh deploy: passed in $((SECONDS - began)) s"
 }
@@ -1232,7 +1247,7 @@ stage_upgrade() {
     check_ca_kept "$old_ca"
     check_old_ca_signs "$old_ca"
     check_vault_certificate
-    check_p384
+    check_p384 upgrade
     check_served_p384
     check_environments
     check_hardening ferrowarden,internal-certs,vaultwarden
