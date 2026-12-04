@@ -1,0 +1,49 @@
+# docker/traefik/static-env: static configuration of the TLS terminator in
+# front of Vaultwarden (the `traefik` service of docker-compose.yml and
+# docker-compose.test.yml, which load this file with `env_file`; docs/tls.md,
+# "The terminator in front of Vaultwarden").
+#
+# Vaultwarden's own TLS (Rocket, on rustls with `ring`) has no post-quantum
+# algorithms: no ML-KEM key exchange and no ML-DSA certificate. Traefik (Go's
+# crypto/tls) has both, so it serves HTTPS for Vaultwarden and passes the
+# requests to it as plain HTTP on the `vaultwarden-backend` network, which only
+# the two of them are on.
+#
+# Environment variables, not a traefik.yml: Traefik reads its static
+# configuration from one source only (a file, flags or the environment), and
+# the trusted proxies (VAULTWARDEN_TRUSTED_PROXIES in .env) must come from
+# Compose. `traefik healthcheck` (the service's health check) reads the same
+# environment, so it finds the ping entry point. Do not add `--ping` or other
+# flags to it: with a flag, Traefik ignores the environment.
+#
+# Configuration comes from these variables and docker/traefik/dynamic.yml
+# only: no Docker socket, no labels, no API, no dashboard.
+
+# Vaultwarden's HTTPS port, for Ferrowarden (as https://vaultwarden on
+# vault-internal) and for the published web vault. Port 443 without
+# capabilities: the container's net.ipv4.ip_unprivileged_port_start is 0.
+TRAEFIK_ENTRYPOINTS_WEBSECURE_ADDRESS=:443
+TRAEFIK_ENTRYPOINTS_WEBSECURE_HTTP_TLS=true
+# Requests whose header names alias another header (X_Real_IP for X-Real-IP)
+# are refused, so a client cannot pass a header that Traefik sets itself.
+TRAEFIK_ENTRYPOINTS_WEBSECURE_HTTP_ALIASHEADERSSTRATEGY=reject
+# X-Real-IP and X-Forwarded-*: Traefik replaces them with the client's own
+# address unless the client is a trusted proxy. The trusted proxies are set in
+# docker-compose.yml from VAULTWARDEN_TRUSTED_PROXIES (none by default), as
+# TRAEFIK_ENTRYPOINTS_WEBSECURE_FORWARDEDHEADERS_TRUSTEDIPS.
+
+# The health check's endpoint, on a port that is not published.
+TRAEFIK_ENTRYPOINTS_PING_ADDRESS=:8082
+TRAEFIK_ENTRYPOINTS_PING_HTTP_ALIASHEADERSSTRATEGY=reject
+TRAEFIK_PING_ENTRYPOINT=ping
+
+# The routes and certificates. The file is read once: it never changes while
+# the stack runs.
+TRAEFIK_PROVIDERS_FILE_FILENAME=/etc/traefik/dynamic.yml
+TRAEFIK_PROVIDERS_FILE_WATCH=false
+
+# Nothing leaves the stack: no version check and no usage statistics.
+TRAEFIK_GLOBAL_CHECKNEWVERSION=false
+TRAEFIK_GLOBAL_SENDANONYMOUSUSAGE=false
+
+TRAEFIK_LOG_LEVEL=WARN

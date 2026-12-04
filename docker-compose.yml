@@ -2,13 +2,19 @@
 #
 # Ferrowarden production stack: Vaultwarden + Ferrowarden (native vault backend)
 #
+# Vaultwarden is reached only through `traefik`, a TLS terminator with
+# post-quantum TLS (docs/tls.md, "The terminator in front of Vaultwarden"):
+#   ferrowarden ──https──▶ traefik ──http (vaultwarden-backend)──▶ vaultwarden
+#   web vault   ──https──▶ traefik
+#
 # BEFORE FIRST RUN:
 #   1. Generate secrets (see the secrets section at the bottom).
 #   2. Generate a TLS certificate (see docs/setup.md Step 0).
 #   3. Optional: copy .env.example to .env and set where the Vaultwarden web
 #      vault is published and the URL you reach it at.
 #   4. Start Vaultwarden with signups enabled, just long enough to create
-#      your account in the web vault (https://127.0.0.1:8443 by default):
+#      your account in the web vault (https://127.0.0.1:8443 by default; this
+#      starts traefik, its HTTPS front, too):
 #        VAULTWARDEN_SIGNUPS_ALLOWED=true docker compose up -d vaultwarden
 #   5. In the web vault: Settings → Security → Keys → View API key. Write the
 #      client_id and client_secret to secrets/bw_client_id and
@@ -26,9 +32,9 @@ services:
   # ── Internal PKI (one-shot) ──────────────────────────────────────────────────
   # Creates a private CA and a certificate for "vaultwarden" in the
   # internal-pki volume. Ferrowarden refuses plain-HTTP vault URLs (a
-  # loopback address, for tests, is the one exception), so
-  # Vaultwarden serves HTTPS on the internal network and ferrowarden trusts this
-  # CA. Idempotent: re-issues the server cert only when missing or expiring,
+  # loopback address, for tests, is the one exception), so traefik serves
+  # HTTPS for Vaultwarden on the internal network with this certificate, and
+  # ferrowarden trusts this CA. Idempotent: re-issues the server cert only when missing or expiring,
   # and keeps an existing CA (including one an older release made with openssl).
   #
   # It runs `ferrowarden internal-certs`: the same static binary as the proxy,
@@ -39,7 +45,7 @@ services:
     build: .
     entrypoint: ["/app/ferrowarden", "internal-certs"]
     # Root, because the internal-pki volume (made by earlier releases too) is
-    # root-owned with mode-0600 keys, and Vaultwarden runs as root. Root with no
+    # root-owned with mode-0600 keys, and traefik reads them as root. Root with no
     # capabilities: it writes only files it owns, so it needs neither
     # CAP_DAC_OVERRIDE nor CAP_CHOWN.
     user: "0"
@@ -56,24 +62,111 @@ services:
       # Receives ca.crt only (never a key), for ferrowarden: a bundle of the
       # current CA and, during a renewal, the next and the previous one.
       - internal-ca-public:/ca-public
+      # Receives vaultwarden.pem only (the certificate and its key, never a CA
+      # key), for traefik (SERVER_TLS_DIR below).
+      - vaultwarden-tls:/server-tls
     environment:
       VW_HOSTNAME: "vaultwarden"
+      # Copy the server certificate and its key here on every run: traefik
+      # mounts this volume, not internal-pki, so it cannot read a CA key.
+      SERVER_TLS_DIR: /server-tls
       # Extra names/IPs for the certificate, for browsing to the web vault
       # directly (e.g. "vault.lan,192.168.1.20"). Not needed behind a reverse
-      # proxy that has its own certificate (e.g. Pangolin + Let's Encrypt).
-      VW_EXTRA_SANS: "${VAULTWARDEN_CERT_SANS:-localhost,127.0.0.1}"
+      # proxy that has its own certificate (e.g. Pangolin + Let's Encrypt), or
+      # when the web vault has its own (VAULTWARDEN_WEB_CERT_DIR): set it to
+      # empty then (VAULTWARDEN_CERT_SANS=), so that only Ferrowarden's name
+      # selects this certificate.
+      VW_EXTRA_SANS: "${VAULTWARDEN_CERT_SANS-localhost,127.0.0.1}"
       # Key algorithm of the CA and the certificate: ecdsa-p384 (the default
-      # when empty) or ml-dsa-87. ml-dsa-87 makes Vaultwarden fail to start, as
-      # it cannot serve that key (docs/cryptography.md).
+      # when empty) or ml-dsa-87. Browsers cannot use an ML-DSA-87 certificate:
+      # with ml-dsa-87, give the web vault its own (VAULTWARDEN_WEB_CERT_DIR;
+      # docs/tls.md).
       PKI_ALGORITHM: "${PKI_ALGORITHM:-}"
     restart: "no"
+
+  # ── TLS terminator for Vaultwarden ──────────────────────────────────────────
+  # Vaultwarden's own TLS has no post-quantum algorithms (Rocket on rustls with
+  # `ring`: no ML-KEM, no ML-DSA). Traefik (Go's crypto/tls) serves HTTPS for it
+  # instead: the post-quantum key exchanges X25519MLKEM768 and
+  # SecP384r1MLKEM1024, and the internal CA's certificate, ML-DSA-87 included
+  # (docs/tls.md, "The terminator in front of Vaultwarden"). It passes requests
+  # to Vaultwarden as plain HTTP on vaultwarden-backend, a network only the two
+  # of them are on. Its configuration is two files in docker/traefik/: no Docker
+  # socket, no labels, no dashboard.
+  traefik:
+    # Pinned: the version the deploy check and the tests run. Upgrade
+    # deliberately and re-run them.
+    image: traefik:v3.8.0
+    restart: unless-stopped
+    # Root, to read the internal certificate's key (root-owned, mode 0600, in
+    # vaultwarden-tls). Root with no capabilities: it only reads files it owns, and
+    # binds 443 through the network namespace's sysctl below, not a capability.
+    user: "0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    # Static configuration: entry points, ping, the file provider
+    # (docker/traefik/static-env says why it is the environment).
+    env_file:
+      - ./docker/traefik/static-env
+    environment:
+      # Proxies in front of the web vault whose X-Real-IP and X-Forwarded-For
+      # are kept, so Vaultwarden sees the client's address (its sign-in limits
+      # and logs key on it): comma-separated IPs or CIDRs, as traefik sees
+      # them. Empty (the default): no proxy is trusted, and traefik sets these
+      # headers to the address that connected. See docs/tls.md.
+      TRAEFIK_ENTRYPOINTS_WEBSECURE_FORWARDEDHEADERS_TRUSTEDIPS: "${VAULTWARDEN_TRUSTED_PROXIES:-}"
+    volumes:
+      - ./docker/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      # The internal certificate and its key, copied by internal-certs: this
+      # volume holds nothing else, so no CA key is within traefik's reach.
+      - vaultwarden-tls:/pki:ro
+      # The web vault's certificate: vaultwarden.pem (the certificate chain,
+      # then its key) in this directory. By default the internal one (the same volume as /pki); a directory
+      # of your own with VAULTWARDEN_WEB_CERT_DIR (e.g. ./certs/web), which
+      # PKI_ALGORITHM=ml-dsa-87 needs, as browsers cannot use ML-DSA (docs/tls.md).
+      - ${VAULTWARDEN_WEB_CERT_DIR:-vaultwarden-tls}:/web:ro
+    depends_on:
+      internal-certs:
+        condition: service_completed_successfully
+    healthcheck:
+      # No flags: they would make traefik ignore the environment, where the
+      # ping entry point is (docker/traefik/static-env).
+      test: ["CMD", "traefik", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      # vault-internal: ferrowarden reaches it as https://vaultwarden (the
+      # alias), so the vault URL and the certificate's name stay as they were.
+      vault-internal:
+        aliases:
+          - vaultwarden
+      # The hop to Vaultwarden.
+      vaultwarden-backend: {}
+      # An ordinary bridge so the web vault can be published.
+      vault-web: {}
+    ports:
+      # The web vault. Loopback by default; set VAULTWARDEN_PUBLISH=0.0.0.0
+      # (in .env) for a reverse proxy or LAN clients — see docs/tls.md.
+      - "${VAULTWARDEN_PUBLISH:-127.0.0.1}:${VAULTWARDEN_PORT:-8443}:443"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
   # ── Vaultwarden ─────────────────────────────────────────────────────────────
   # Self-hosted Bitwarden-compatible server: your password manager. Its web
   # vault (and any Bitwarden app or browser extension) is where you store and
   # manage passwords, including the credentials agents use through
-  # ferrowarden. Ferrowarden is the only other service that talks to it, over
-  # the internal network.
+  # ferrowarden. Only traefik reaches it (on vaultwarden-backend); everyone
+  # else, ferrowarden included, goes through traefik.
   vaultwarden:
     # Pinned: the version Ferrowarden is tested against (CI also runs 1.36.0).
     # Upgrade deliberately and re-run the tests.
@@ -81,12 +174,18 @@ services:
     restart: unless-stopped
     volumes:
       - vaultwarden-data:/data
-      - internal-pki:/pki:ro
+    tmpfs:
+      - /tmp
     depends_on:
-      internal-certs:
-        condition: service_completed_successfully
-    # The only hardening applied here: Vaultwarden binds port 443 as root, so
-    # it keeps its capabilities and a writable filesystem (docs/deployment-profiles.md).
+      # Its HTTPS front: `docker compose up -d vaultwarden` starts both.
+      traefik:
+        condition: service_started
+    # Hardening: plain HTTP on an unprivileged port (traefik does TLS), so no
+    # capabilities; a read-only root filesystem (it writes only /data, and
+    # /tmp); no privilege escalation.
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - "no-new-privileges:true"
     environment:
@@ -97,19 +196,19 @@ services:
       # (VAULTWARDEN_SIGNUPS_ALLOWED=true docker compose up -d vaultwarden).
       # Anyone who can reach the web vault could otherwise register.
       SIGNUPS_ALLOWED: "${VAULTWARDEN_SIGNUPS_ALLOWED:-false}"
-      # HTTPS with the internal CA's certificate: Ferrowarden refuses plain
-      # HTTP vault URLs (loopback excepted), and the web vault needs a secure context.
-      ROCKET_TLS: '{certs="/pki/vaultwarden.crt",key="/pki/vaultwarden.key"}'
-      ROCKET_PORT: "443"
+      # Plain HTTP for traefik, which does TLS (docs/tls.md says why this hop
+      # is not TLS). Its health check follows ROCKET_PORT.
+      ROCKET_PORT: "8080"
     networks:
-      # vault-internal: reached by ferrowarden as https://vaultwarden.
-      # vault-web: an ordinary bridge so the web vault can be published.
-      - vault-internal
-      - vault-web
-    ports:
-      # The web vault. Loopback by default; set VAULTWARDEN_PUBLISH=0.0.0.0
-      # (in .env) for a reverse proxy or LAN clients — see docs/tls.md.
-      - "${VAULTWARDEN_PUBLISH:-127.0.0.1}:${VAULTWARDEN_PORT:-8443}:443"
+      # vaultwarden-backend: traefik only, nothing else can reach it. traefik
+      # calls it vaultwarden-app, a name that exists on this network only
+      # (`vaultwarden` is traefik's own alias on vault-internal).
+      # vaultwarden-egress: its own way out (website icons, email, push), with
+      # no other container on it and no published port.
+      vaultwarden-backend:
+        aliases:
+          - vaultwarden-app
+      vaultwarden-egress: {}
     logging:
       driver: json-file
       options:
@@ -297,6 +396,8 @@ services:
         # Ferrowarden signs in and unlocks at start. If Vaultwarden is not ready
         # yet, the start fails and the restart policy tries again.
         condition: service_started
+      traefik:
+        condition: service_healthy
     healthcheck:
       # The image has no curl: the binary checks itself. It requests the public
       # /health endpoint (no auth) on the port it listens on, over TLS when TLS
@@ -318,13 +419,25 @@ services:
 
 # ── Networks ──────────────────────────────────────────────────────────────────
 networks:
-  # Internal network for vault communication. Vaultwarden and ferrowarden can
-  # reach each other here; nothing outside Docker can reach it.
+  # Internal network for vault communication: ferrowarden reaches Vaultwarden
+  # here, through traefik (as https://vaultwarden); nothing outside Docker can
+  # reach it.
   vault-internal:
     driver: bridge
     internal: true
 
-  # Network used only to publish the Vaultwarden web vault.
+  # The hop from traefik to Vaultwarden (plain HTTP). Only those two are on it,
+  # and it has no route out.
+  vaultwarden-backend:
+    driver: bridge
+    internal: true
+
+  # Vaultwarden's way out (website icons, email, push notifications), as it
+  # had before. Nothing else is on it, and nothing is published on it.
+  vaultwarden-egress:
+    driver: bridge
+
+  # Network used only to publish the web vault (traefik's port).
   vault-web:
     driver: bridge
 
@@ -348,6 +461,10 @@ volumes:
   # internal-certs.
   # This is what ferrowarden mounts, so it never sees the CA private key.
   internal-ca-public:
+  # Only the Vaultwarden certificate and its key, copied from internal-pki by
+  # internal-certs. This is what traefik mounts, so it never sees a CA key.
+  # Nothing to back up: it is written again on every run.
+  vaultwarden-tls:
 
 
 # ── Secrets ──────────────────────────────────────────────────────────────────

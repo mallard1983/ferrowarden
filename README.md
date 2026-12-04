@@ -111,7 +111,8 @@ sudo chown 999:999 certs/server.key secrets/bw_master_password secrets/ferroward
                    secrets/bw_client_id secrets/bw_client_secret
 sudo chmod 600 secrets/* && sudo chmod 400 certs/server.key
 
-# 2. Vaultwarden, with signups enabled only to create your account.
+# 2. Vaultwarden, with signups enabled only to create your account (this also
+#    starts traefik, the post-quantum TLS terminator in front of it).
 #    The web vault is at https://127.0.0.1:8443 (cp .env.example .env to publish
 #    it for a reverse proxy or your LAN and to set its URL).
 VAULTWARDEN_SIGNUPS_ALLOWED=true docker compose up -d vaultwarden

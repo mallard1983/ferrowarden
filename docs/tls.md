@@ -77,7 +77,7 @@ The same pattern applies to any TLS-terminating proxy:
 
 ## The Vaultwarden web vault
 
-This section applies to the Vaultwarden stack only. The web vault (your password manager) is published separately from Ferrowarden, on `VAULTWARDEN_PUBLISH:VAULTWARDEN_PORT` (default `127.0.0.1:8443`). It always serves HTTPS, using a certificate from the stack's internal CA (the `internal-pki` volume).
+This section applies to the Vaultwarden stack only. The web vault (your password manager) is published separately from Ferrowarden, on `VAULTWARDEN_PUBLISH:VAULTWARDEN_PORT` (default `127.0.0.1:8443`). It always serves HTTPS, through the `traefik` service in front of Vaultwarden ([below](#the-terminator-in-front-of-vaultwarden)), by default with a certificate from the stack's internal CA (the `internal-pki` volume).
 
 **Behind Pangolin (or any reverse proxy):** in `.env` set
 
@@ -86,15 +86,54 @@ VAULTWARDEN_PUBLISH=0.0.0.0
 VAULTWARDEN_DOMAIN=https://vault.example.com
 ```
 
-and point the proxy at `https://<this-host>:8443`. Pangolin accepts the internal-CA certificate on the backend and presents its own Let's Encrypt certificate to browsers. Putting the site behind SSO works for the browser; Bitwarden mobile/desktop apps and browser extensions cannot complete an SSO login, so if you use them through the proxy, bypass SSO for `/api/*`, `/identity/*`, `/notifications/*` and `/icons/*` (the web vault UI itself can stay behind SSO). Enable two-step login on your Vaultwarden account either way.
+and point the proxy at `https://<this-host>:8443`. Add `VAULTWARDEN_TRUSTED_PROXIES=<the proxy's address>` too, so Vaultwarden sees each client's address rather than the proxy's ([below](#the-terminator-in-front-of-vaultwarden), "The client's address"). Pangolin accepts the internal-CA certificate on the backend and presents its own Let's Encrypt certificate to browsers. Putting the site behind SSO works for the browser; Bitwarden mobile/desktop apps and browser extensions cannot complete an SSO login, so if you use them through the proxy, bypass SSO for `/api/*`, `/identity/*`, `/notifications/*` and `/icons/*` (the web vault UI itself can stay behind SSO). Enable two-step login on your Vaultwarden account either way.
 
 **Directly on your LAN:** set `VAULTWARDEN_PUBLISH` to the host's LAN address (or `0.0.0.0`), add the names and IPs you browse with to `VAULTWARDEN_CERT_SANS` (e.g. `localhost,127.0.0.1,vault.lan,192.168.1.20`), and install the internal CA on your devices to avoid certificate warnings:
 
 ```sh
 docker compose run --rm internal-certs                     # (re)issues the cert with the new names
 docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt  # the published CA bundle; then trust vault-ca.crt (see Option B, step 4)
-docker compose restart vaultwarden
+docker compose restart traefik                             # serves the new certificate
 ```
+
+### The terminator in front of Vaultwarden
+
+Vaultwarden does not serve TLS itself in the shipped stack. Its own TLS (Rocket, on rustls with the `ring` provider) has no post-quantum algorithms: no ML-KEM key exchange and no ML-DSA certificate (tested with Vaultwarden 1.37.5 in December 2026; see [cryptography.md](cryptography.md#why-ml-dsa-87-is-not-the-default)). So a TLS terminator, Traefik (`traefik:v3.8.0`, Go's `crypto/tls`), serves HTTPS for it:
+
+```
+ferrowarden ──https (vault-internal, as "vaultwarden")──▶ traefik ──http (vaultwarden-backend)──▶ vaultwarden-app:8080
+web vault   ──https (VAULTWARDEN_PUBLISH:VAULTWARDEN_PORT)──▶ traefik
+```
+
+- **What it offers.** The post-quantum hybrid key exchanges `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, preferred, then X25519 and the NIST curves; TLS 1.3 and 1.2. Ferrowarden's `compatible` profile gets `X25519MLKEM768` and `cnsa1` gets P-384 ([Crypto profiles](#crypto-profiles)). The certificate is the internal CA's, ECDSA P-384 or ML-DSA-87 (`PKI_ALGORITHM`).
+- **Pure ML-KEM-1024 is not offered yet.** Go supports it but leaves it out of its defaults, and Traefik 3.8.0 cannot be told to offer it: its `curvePreferences` does not know the name. The change is upstream, [traefik/traefik#14451](https://github.com/traefik/traefik/pull/14451) (issue [#14450](https://github.com/traefik/traefik/issues/14450)). Until a Traefik release has it, `cnsa2` on the `vault` class cannot reach Vaultwarden.
+- **Only Traefik reaches Vaultwarden.** Vaultwarden is on two networks: `vaultwarden-backend` (`internal: true`, with Traefik and nothing else) and `vaultwarden-egress` (its own way out, for website icons, email and push notifications, with no other container and nothing published). It is not on `vault-internal`. On `vaultwarden-backend` Traefik calls it `vaultwarden-app`, a name that exists only there. Traefik joins `vault-internal` under the alias `vaultwarden`, so Ferrowarden's vault URL stays `https://vaultwarden` and the certificate's name is unchanged. The deploy check proves all of this on every run ([cicd.md](cicd.md#deploy-check)).
+- **The hop to Vaultwarden is plain HTTP.** It is one Docker bridge with two members and no route out. TLS on it could only be classical (the same `ring` limit), and would need a second certificate for Vaultwarden and a CA in Traefik, to protect a link that recording would need the Docker host for. What crosses it is what Vaultwarden sees in any case: the sign-in and the vault as ciphertext; Ferrowarden decrypts only in its own process ([security.md](security.md)). Vaultwarden listens on all of its interfaces, so the Docker host itself (not other containers: `vaultwarden-egress` has no other member) can reach port 8080 at its address on `vaultwarden-egress`, as it can reach any container; there it bypasses Traefik's TLS and its handling of `X-Real-IP`. Treat local accounts on the Docker host as able to reach Vaultwarden directly.
+- **No CA key within reach.** Traefik does not mount `internal-pki`, which holds the CA keys. `internal-certs` copies the server certificate and its key, and nothing else, to a volume of their own, `vaultwarden-tls` (`SERVER_TLS_DIR`), on every run, as one file, `vaultwarden.pem` (the certificate, then the key), so the pair is replaced in one rename and a run that stops part-way never leaves a certificate beside the wrong key. Traefik mounts that volume. A compromise of the process facing the network exposes the key of the certificate it serves, not the power to issue certificates under the CA. The deploy check verifies that this volume holds that one file only.
+- **Configuration.** Two files, `docker/traefik/static-env` (the static configuration, as environment variables: entry points, the health check's `ping`, no version check and no usage statistics) and `docker/traefik/dynamic.yml` (the route and the certificates). No Docker socket, no labels, no dashboard or API. The static configuration is environment variables because Traefik takes it from one source only, and the trusted proxies below come from `.env`.
+- **The client's address.** Vaultwarden keys its sign-in limits and its logs on the client's address, which it reads from `X-Real-IP`. Traefik sets that header to the address that connected, and drops any `X-Real-IP` or `X-Forwarded-*` the client sent, so no client can claim another's address. Behind a reverse proxy, that address is the proxy's, for every client. List the proxy in `VAULTWARDEN_TRUSTED_PROXIES` (`.env`, comma-separated IPs or CIDRs) and Traefik keeps the headers it sends. Use the address Traefik sees: the proxy's LAN address when it runs on another host; on the same host, the gateway of the `vault-web` network (`docker network inspect <project>_vault-web`), which is also every local process's address, so trust it only if nothing else on the host can reach the port.
+- **Hardening.** Traefik runs as root (to read the root-owned, mode-0600 key in `vaultwarden-tls`) with all capabilities dropped, a read-only root filesystem and `no-new-privileges`. It binds port 443 through the container's `net.ipv4.ip_unprivileged_port_start` sysctl, not a capability. Vaultwarden, which no longer binds 443, runs with all capabilities dropped and a read-only root filesystem too (it writes `/data`, and `/tmp` on a tmpfs).
+- **Starting it.** `docker compose up -d vaultwarden` starts Traefik as well (Vaultwarden depends on it), so the first-run steps in [setup.md](setup.md) are unchanged.
+
+Traefik loads its certificates when it starts. After `internal-certs` issues a certificate again, restart it: `docker compose restart traefik`.
+
+### The web vault's certificate
+
+By default the web vault gets the same certificate as Ferrowarden: the internal CA's, with the names in `VAULTWARDEN_CERT_SANS`. That works while the CA is ECDSA P-384 (the default). **Browsers and the Bitwarden apps cannot use an ML-DSA-87 certificate**, so with `PKI_ALGORITHM=ml-dsa-87` give the web vault a certificate of its own:
+
+1. Put a classical certificate (ECDSA or RSA) for the names you browse with, any intermediate certificates, and its key, in one file named `vaultwarden.pem` in a directory, for example `certs/web/`: `cat cert.pem chain.pem key.pem > certs/web/vaultwarden.pem`. One file means a replacement swaps the certificate and its key together (write it beside and rename it over the old one). Any CA your devices trust will do: your own, or a public one. On Linux hosts the file must belong to root (Traefik reads it as root, without capabilities): `sudo chown 0:0 certs/web/vaultwarden.pem && sudo chmod 600 certs/web/vaultwarden.pem`.
+2. In `.env`:
+
+   ```sh
+   PKI_ALGORITHM=ml-dsa-87
+   VAULTWARDEN_WEB_CERT_DIR=./certs/web
+   VAULTWARDEN_CERT_SANS=
+   ```
+
+   `VAULTWARDEN_CERT_SANS=` (empty) leaves `vaultwarden` as the internal certificate's only name. Traefik picks a certificate by the name the client asks for: Ferrowarden asks for `vaultwarden` and gets the ML-DSA-87 one, and a browser asking for any other name (or none, for an IP address) gets the web vault's. A name in both would send that browser the ML-DSA-87 certificate.
+3. `docker compose up -d`, then `docker compose restart traefik` when either certificate changes.
+
+The deploy check runs exactly this setup in its `ml-dsa` stage. A public certificate needs no CA import on your devices. Traefik can get one itself from Let's Encrypt with the DNS-01 challenge, which works for a web vault that is not reachable from the internet; the shipped stack does not configure that yet.
 
 ### The internal CA: how it is made
 
@@ -107,7 +146,7 @@ It is configured with these variables (set them in the service's `environment:`,
 | `PKI_DIR` | `/pki` | The `internal-pki` volume: CA, certificate, keys. |
 | `CA_PUBLIC_DIR` | `/ca-public` | The `internal-ca-public` volume: `ca.crt`, a PEM **bundle** of CA certificates (see [Renewing the CA](#renewing-the-ca)), nothing else and never a key. Ferrowarden mounts this one. |
 | `VW_HOSTNAME` | `vaultwarden` | The certificate's subject and first name. |
-| `PKI_ALGORITHM` | `ecdsa-p384` | The key algorithm of new CAs and of the Vaultwarden certificate: `ecdsa-p384` (ECDSA P-384 with SHA-384, CNSA 1.0) or `ml-dsa-87` (ML-DSA-87, FIPS 204, CNSA 2.0). Unset or empty is the default; anything else is an error and nothing is written. P-256 is not offered. **`ml-dsa-87` makes Vaultwarden fail to start**: it cannot serve that key. See [Why ML-DSA-87 is not the default](cryptography.md#why-ml-dsa-87-is-not-the-default). A change of the setting rolls the CA over: see [Changing the algorithm](#changing-the-algorithm). |
+| `PKI_ALGORITHM` | `ecdsa-p384` | The key algorithm of new CAs and of the Vaultwarden certificate: `ecdsa-p384` (ECDSA P-384 with SHA-384, CNSA 1.0) or `ml-dsa-87` (ML-DSA-87, FIPS 204, CNSA 2.0). Unset or empty is the default; anything else is an error and nothing is written. P-256 is not offered. **With `ml-dsa-87`, give the web vault its own certificate**: browsers cannot use ML-DSA ([The web vault's certificate](#the-web-vaults-certificate), [Why ML-DSA-87 is not the default](cryptography.md#why-ml-dsa-87-is-not-the-default)). A change of the setting rolls the CA over: see [Changing the algorithm](#changing-the-algorithm). |
 | `VW_EXTRA_SANS` | empty | Comma-separated extra names and IP addresses. An entry with `:` is an IPv6 address, an entry of only digits and dots is an IPv4 address, anything else is a DNS name. Spaces are ignored and empty entries skipped. An entry that does not parse is an error that names it, and nothing is written. |
 
 Files in `PKI_DIR`:
@@ -135,7 +174,7 @@ Every file is written to a temporary file in the same directory, synced and rena
 - its key algorithm is not the configured one (`Vaultwarden certificate uses ECDSA P-256 with SHA-256; the configured algorithm is ECDSA P-384 with SHA-384`); or
 - the CA was just created.
 
-Each run says which: `[certs] Internal CA exists`, `[certs] Vaultwarden certificate is valid`, or the reason followed by `[certs] Issuing Vaultwarden certificate for ...`. Vaultwarden loads its certificate at start, so restart it after a renewal (`docker compose restart vaultwarden`).
+Each run says which: `[certs] Internal CA exists`, `[certs] Vaultwarden certificate is valid`, or the reason followed by `[certs] Issuing Vaultwarden certificate for ...`. Traefik loads the certificate at start, so restart it after a renewal (`docker compose restart traefik`).
 
 **Renewing the CA.** The CA is renewed before it expires, in two phases with an overlap, so that nothing that trusts the published `ca.crt` stops working at the switch. See [Renewing the CA](#renewing-the-ca).
 
@@ -147,11 +186,11 @@ Each run says which: `[certs] Internal CA exists`, `[certs] Vaultwarden certific
 
 The CA lives 10 years. `internal-certs` renews it ahead of time, using the clock of each run.
 
-**It only runs when the stack starts.** `internal-certs` is a one-shot service: it runs at `docker compose up` (and when you run it by hand), not on a timer. A stack that stays up for a year without a restart is never checked. Restart it at least every few months, or run the check by hand, then restart Vaultwarden (so it serves any new certificate) and Ferrowarden (it reads the CA bundle only when it starts):
+**It only runs when the stack starts.** `internal-certs` is a one-shot service: it runs at `docker compose up` (and when you run it by hand), not on a timer. A stack that stays up for a year without a restart is never checked. Restart it at least every few months, or run the check by hand, then restart Traefik (so it serves any new certificate) and Ferrowarden (it reads the CA bundle only when it starts):
 
 ```sh
 docker compose run --rm internal-certs
-docker compose restart vaultwarden ferrowarden
+docker compose restart traefik ferrowarden
 ```
 
 Ferrowarden's own warning (below) is also checked only at its start. What each run does:
@@ -167,7 +206,7 @@ A next CA made inside the 90 days (an install that was not running earlier) is s
 
 **What to do when the prepare line appears.** Two things, in this order:
 
-1. **Restart Ferrowarden**, so it trusts both CAs. It reads the published bundle (`vault.ca_file`) only when it starts, so it keeps trusting the old CA alone until then. Once it has restarted with the bundle, a later restart of Vaultwarden alone (which loads the new certificate after the switch) cannot break it. `docker compose up -d` does not restart containers that are already running, so use:
+1. **Restart Ferrowarden**, so it trusts both CAs. It reads the published bundle (`vault.ca_file`) only when it starts, so it keeps trusting the old CA alone until then. Once it has restarted with the bundle, a later restart of Traefik alone (which loads the new certificate after the switch) cannot break it. `docker compose up -d` does not restart containers that are already running, so use:
 
    ```sh
    docker compose run --rm internal-certs      # if the prepare line has not appeared yet
@@ -182,13 +221,13 @@ A next CA made inside the 90 days (an install that was not running earlier) is s
 
    then import it as in [Importing a bundle of two CAs](#importing-a-bundle-of-two-cas): most platforms need the file split into one certificate per file.
 
-**After the switch line appears**, restart both containers: Vaultwarden loads the new certificate only when it starts, and Ferrowarden reads the bundle only when it starts (and refreshes its `vault_ca_*` startup details):
+**After the switch line appears**, restart both containers: Traefik loads the new certificate only when it starts, and Ferrowarden reads the bundle only when it starts (and refreshes its `vault_ca_*` startup details):
 
 ```sh
-docker compose restart vaultwarden ferrowarden
+docker compose restart traefik ferrowarden
 ```
 
-A client that imported the bundle during the overlap keeps working across the switch and does not need to do anything again. A client that did not import it fails with a certificate error once Vaultwarden serves the new certificate.
+A client that imported the bundle during the overlap keeps working across the switch and does not need to do anything again. A client that did not import it fails with a certificate error once Traefik serves the new certificate.
 
 ### Changing the algorithm
 
@@ -202,7 +241,7 @@ A CA whose key algorithm is not `PKI_ALGORITHM` is replaced through the same two
 
 **The deadline is the date in the log**, not a fixed 30 days: the switch can come sooner when the current CA is near its own end. Import the published bundle wherever you imported `ca.crt` before that date.
 
-Both phases need a run, and `internal-certs` runs only when the stack starts ([above](#renewing-the-ca)). The switch waits for the first run on or after the date. Restart Ferrowarden after the first run, as in [What to do when the prepare line appears](#renewing-the-ca). Vaultwarden loads its certificate at start, so restart it after each run that issues its certificate (`docker compose restart vaultwarden`). Neither `docker compose up -d --build` nor a plain `up` restarts it when its image and settings did not change. **At the switch, restart both** (`docker compose restart vaultwarden ferrowarden`): Vaultwarden then serves the certificate signed by the new CA, and Ferrowarden, which reads the bundle only when it starts, is sure to trust that CA even if it was not restarted after the first run.
+Both phases need a run, and `internal-certs` runs only when the stack starts ([above](#renewing-the-ca)). The switch waits for the first run on or after the date. Restart Ferrowarden after the first run, as in [What to do when the prepare line appears](#renewing-the-ca). Traefik loads the certificate at start, so restart it after each run that issues the certificate (`docker compose restart traefik`). Neither `docker compose up -d --build` nor a plain `up` restarts it when its image and settings did not change. **At the switch, restart both** (`docker compose restart traefik ferrowarden`), after a run that ended with `[certs] Done` (a failed run can leave `traefik`'s copy at the old certificate): Traefik then serves the certificate signed by the new CA, and Ferrowarden, which reads the bundle only when it starts, is sure to trust that CA even if it was not restarted after the first run.
 
 **Going back from ML-DSA-87 to ECDSA P-384 switches at once.** That is the one exception to the wait. Clients that cannot verify ML-DSA-87 never trusted the current CA, and those clients are the reason to go back, so waiting 30 days would leave them out for 30 more days. In one run, a P-384 CA is made and becomes current, the Vaultwarden certificate is issued under it, and the ML-DSA-87 CA moves to `ca-previous.crt`, so certificates it signed keep verifying for clients that can. The log says `Switching at once, without waiting for the next CA to be published ...`. Anyone who imported the bundle must import it again then.
 
@@ -210,9 +249,9 @@ Both phases need a run, and `internal-certs` runs only when the stack starts ([a
 
 **`ca-previous.crt` holds every CA that was replaced and has not expired**, not only the last one. Two switches in a row (P-256 to P-384, then P-384 to ML-DSA-87, say) keep both old CAs in the bundle until each one's own end.
 
-**Upgrading from 0.3.0.** Ferrowarden needs nothing: it trusts the published bundle, and `docker compose up -d --build` rebuilds and restarts it. Then restart Vaultwarden (`docker compose restart vaultwarden`), which loads the P-384 certificate issued by the first run only when it starts; Compose leaves it running when its image and settings did not change. **Anywhere else you imported `ca.crt`** (a browser, an operating system trust store, the Bitwarden apps, another service), import the published bundle (the file you get from `docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt`, see [Importing a bundle of two CAs](#importing-a-bundle-of-two-cas)) **before the switch date the first run logs**, 30 days after the upgrade at the latest. If you do not, the web vault's certificate stops being trusted there after the switch. Importing it once, after the first run, covers both the old and the new CA. At the switch, restart Vaultwarden and Ferrowarden (`docker compose restart vaultwarden ferrowarden`), so Vaultwarden serves the certificate issued under the new CA and Ferrowarden trusts it.
+**Upgrading from 0.3.0.** Ferrowarden and Traefik need nothing: Ferrowarden trusts the published bundle, and `docker compose up -d --build` rebuilds and restarts Ferrowarden and creates Traefik, which is new in this release, after that run, so it starts with the P-384 certificate issued by the first run. **Anywhere else you imported `ca.crt`** (a browser, an operating system trust store, the Bitwarden apps, another service), import the published bundle (the file you get from `docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt`, see [Importing a bundle of two CAs](#importing-a-bundle-of-two-cas)) **before the switch date the first run logs**, 30 days after the upgrade at the latest. If you do not, the web vault's certificate stops being trusted there after the switch. Importing it once, after the first run, covers both the old and the new CA. At the switch, restart Traefik and Ferrowarden (`docker compose restart traefik ferrowarden`), so Traefik serves the certificate issued under the new CA and Ferrowarden trusts it.
 
-**Going back to an older release.** An older release cannot read an ML-DSA-87 key, so after `PKI_ALGORITHM=ml-dsa-87` has made an ML-DSA-87 CA (next or current), its `internal-certs` stops. Before going back, set `PKI_ALGORITHM` to `ecdsa-p384` (or leave it empty) and run this release once: it removes an ML-DSA-87 next CA, or switches back from an ML-DSA-87 current CA at once. Then go back. An ECDSA P-384 CA needs nothing: 0.3.0 loads P-384 keys. But 0.3.0 keeps one replaced CA, not several: it publishes only the first certificate of `ca-previous.crt`, and at its own switch (when the current CA has 90 days left) it overwrites the file with the CA it replaces, which deletes the others from the volume. A later upgrade cannot publish them again. If you go back after two switches, or stay on 0.3.0 until its switch, copy `ca-previous.crt` out of the volume first (`docker compose cp internal-certs:/pki/ca-previous.crt ./ca-previous-backup.crt`, or from a backup of the `internal-pki` volume), and keep the CAs in it imported wherever they are still needed.
+**Going back to an older release.** Its Compose files have no `traefik` (Vaultwarden served TLS itself), so start them with `docker compose up -d --build --remove-orphans`: a plain `up` leaves `traefik` running, holding the web vault's published port and the name `vaultwarden`. An older release has no `VAULTWARDEN_WEB_CERT_DIR` either: its Vaultwarden serves the internal certificate to browsers too. If you used a web vault certificate of your own, set `VAULTWARDEN_CERT_SANS` back to the names you browse with (or remove it, for `localhost,127.0.0.1`) in the same run of this release that sets `PKI_ALGORITHM` back (below), so the internal certificate carries them, and import the published bundle on the devices that browse to the web vault before going back. An older release cannot read an ML-DSA-87 key, so after `PKI_ALGORITHM=ml-dsa-87` has made an ML-DSA-87 CA (next or current), its `internal-certs` stops. Before going back, set `PKI_ALGORITHM` to `ecdsa-p384` (or leave it empty) and run this release once: it removes an ML-DSA-87 next CA, or switches back from an ML-DSA-87 current CA at once. Then go back. An ECDSA P-384 CA needs nothing: 0.3.0 loads P-384 keys. But 0.3.0 keeps one replaced CA, not several: it publishes only the first certificate of `ca-previous.crt`, and at its own switch (when the current CA has 90 days left) it overwrites the file with the CA it replaces, which deletes the others from the volume. A later upgrade cannot publish them again. If you go back after two switches, or stay on 0.3.0 until its switch, copy `ca-previous.crt` out of the volume first (`docker compose cp internal-certs:/pki/ca-previous.crt ./ca-previous-backup.crt`, or from a backup of the `internal-pki` volume), and keep the CAs in it imported wherever they are still needed.
 
 ### Importing a bundle of two CAs
 
@@ -261,7 +300,7 @@ Check the number of files against the number of certificates (`openssl crl2pkcs7
 
 **Ferrowarden warns when the CA needs attention.** At startup Ferrowarden reads the certificates in `vault.ca_file`. The `startup` event reports `vault_ca_certs` (how many), `vault_ca_not_after` (the latest end among them: the newest CA, which is the one that matters) and `vault_ca_renewal_due` (true when that end is within a year). When it is true, Ferrowarden logs a warning and the admin UI status page shows a line: `internal-certs` is not running, or the CA in `vault.ca_file` is your own and needs renewing. The renewal itself happens in `internal-certs`, a separate process that writes files Ferrowarden does not see, so it is `internal-certs` that logs the renewal; Ferrowarden raises no security event for it. See [operations.md](operations.md#internal-ca-renewal) for how to check and force it.
 
-**The one-shot's hardening.** It runs with no network (`network_mode: none`), a read-only root filesystem, every capability dropped and `no-new-privileges`. It runs as root only because the `internal-pki` volume (also those made by earlier releases) is root-owned with mode-0600 keys and Vaultwarden runs as root; as root without `CAP_DAC_OVERRIDE` or `CAP_CHOWN` it can only write files it owns.
+**The one-shot's hardening.** It runs with no network (`network_mode: none`), a read-only root filesystem, every capability dropped and `no-new-privileges`. It runs as root only because the `internal-pki` volume (also those made by earlier releases) is root-owned with mode-0600 keys, and so is the copy it writes for `traefik`, which runs as root; as root without `CAP_DAC_OVERRIDE` or `CAP_CHOWN` it can only write files it owns.
 
 ---
 
@@ -509,7 +548,7 @@ syslog    = "compatible"  # syslog over TLS
 
 In the environment: `FERROWARDEN_CRYPTO__PROFILE`, `FERROWARDEN_CRYPTO__LISTENERS`, `FERROWARDEN_CRYPTO__VAULT`, `FERROWARDEN_CRYPTO__FORWARD`, `FERROWARDEN_CRYPTO__NOTIFY` and `FERROWARDEN_CRYPTO__SYSLOG`. An unknown key in `[crypto]` or an unknown profile name stops the start with an error.
 
-A strict profile on one class refuses what that class talks to. `cnsa1` on `forward` refuses a target that offers no P-384 or no AES-256-GCM with SHA-384; `cnsa2` on `forward` or `vault` refuses any server that does not offer TLS 1.3 with ML-KEM-1024. **Vaultwarden offers no ML-KEM** (1.37.5; its TLS runs on `ring`): under `compatible` the connection to it uses classical X25519, and `cnsa2` on `vault` cannot reach it. Keep `vault` at `compatible` or `cnsa1` with the Vaultwarden backend ([cryptography.md](cryptography.md#why-ml-dsa-87-is-not-the-default)). Start with the classes you control (`listeners`), and raise the others one at a time. A class you leave unset follows `profile`, so raising `profile` raises every class you have not set.
+A strict profile on one class refuses what that class talks to. `cnsa1` on `forward` refuses a target that offers no P-384 or no AES-256-GCM with SHA-384; `cnsa2` on `forward` or `vault` refuses any server that does not offer TLS 1.3 with ML-KEM-1024. **Vaultwarden itself offers no ML-KEM** (1.37.5; its TLS runs on `ring`), so the shipped stack puts Traefik in front of it ([The terminator in front of Vaultwarden](#the-terminator-in-front-of-vaultwarden)): under `compatible` the connection gets `X25519MLKEM768`, and under `cnsa1` P-384. **`cnsa2` on `vault` cannot reach it yet**: Traefik 3.8.0 cannot offer pure ML-KEM-1024 ([traefik/traefik#14451](https://github.com/traefik/traefik/pull/14451) adds it). Keep `vault` at `compatible` or `cnsa1` with the Vaultwarden backend until a Traefik release with that change is pinned. A Vaultwarden you run without the terminator (an older Compose file, or your own) gives classical X25519 under `compatible`. Start with the classes you control (`listeners`), and raise the others one at a time. A class you leave unset follows `profile`, so raising `profile` raises every class you have not set.
 
 **Check the syslog collector before raising its profile.** The other classes fail where you see it: a refused forward answers the agent with an error, a refused vault connection stops the unlock, and a refused notifier is counted as failed on the admin UI's status page. A syslog collector that cannot meet the profile fails more quietly: Ferrowarden keeps running and its health check stays green, but the security events for that collector are lost from then on. Two things show it: `ferrowarden_event_sink_failures_total{sink="syslog"}` rises with every event the sink fails to send ([metrics.md](metrics.md)), and the sink's warning in the log (at most once a minute) names the profile (`TLS handshake with the syslog server failed under crypto profile cnsa2`). Between connection attempts the sink waits (1 second, doubling up to a minute), and writes in that wait fail without trying. Their error repeats the last attempt's (`reconnect backoff in progress; the last attempt failed: TLS handshake ... cnsa2`), so whichever failure the warning shows, it names the profile. While the handshakes fail, each attempt is slow. The syslog sink has its own queue, and if events arrive faster than they fail, that queue fills. Events dropped there never reach the sink, so they are not in the sink's failure count. They are counted in `ferrowarden_events_dropped_total`, and the log warns that a remote sink fell behind. Watch both counters. Lowering the profile again resumes delivery; the events in between are not sent again. So before you raise `profile` or set `syslog`, check that the collector supports both the group and the cipher suite. For `cnsa2`, run `openssl s_client -connect collector:6514 -tls1_3 -groups MLKEM1024 -ciphersuites TLS_AES_256_GCM_SHA384`. This needs OpenSSL 3.5 or later on the machine you run it from. Older versions do not know `MLKEM1024`, and the command fails whatever the collector supports (`openssl version` shows yours). For `cnsa1`, which also allows TLS 1.2, the collector passes if either of these connects: `openssl s_client -connect collector:6514 -tls1_3 -groups secp384r1 -ciphersuites TLS_AES_256_GCM_SHA384` or `openssl s_client -connect collector:6514 -tls1_2 -groups secp384r1 -cipher ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384`. Then, after the change, check that new events arrive at the collector. If they cannot, set `syslog` to a profile the collector supports.
 
@@ -532,3 +571,5 @@ At start Ferrowarden logs one info line, `TLS crypto profiles`, with the default
 | `certs/server.csr` | No | Certificate signing request: not needed after signing |
 | `certs/server.ext` | No | SAN extension file: keep for re-issuance |
 | `certs/README.md` | Yes | This directory's index |
+| `certs/web/vaultwarden.pem` | No | The web vault's own certificate chain and key, in one file, only with `VAULTWARDEN_WEB_CERT_DIR` ([The web vault's certificate](#the-web-vaults-certificate)) |
+| `docker/traefik/static-env`, `docker/traefik/dynamic.yml` | Yes | The configuration of the TLS terminator in front of Vaultwarden |
