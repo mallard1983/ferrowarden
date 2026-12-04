@@ -4,7 +4,9 @@ These five files are a complete `internal-pki` volume made by the **old openssl 
 (`docker/gen-internal-certs.sh` as of 0.1.x, run in an `alpine` container with OpenSSL 3.5.9,
 `VW_HOSTNAME=vaultwarden`, `VW_EXTRA_SANS=localhost,127.0.0.1`). They exist to prove that
 `internal-certs` reuses a CA an earlier release made, does not re-issue a valid certificate,
-and signs new certificates that verify against that old `ca.crt`.
+and signs new certificates that verify against that old `ca.crt`. They also test the
+algorithm rollover: the fixture is P-256, the default is now P-384, so it is the old CA that
+is replaced (the old leaf verifies during the overlap, the new one after the switch).
 
 | File | What it is |
 |---|---|

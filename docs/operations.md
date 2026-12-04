@@ -576,7 +576,7 @@ Current Bitwarden clients raise an account's PBKDF2 iterations (e.g. 100,000 →
 
 ### Internal certificate renewal
 
-`internal-certs` (`ferrowarden internal-certs`, from the Ferrowarden image) runs on every `docker compose up` and re-issues Vaultwarden's certificate when it is within 30 days of expiry (it is valid for 825 days), when it is missing, when its names no longer match `VAULTWARDEN_CERT_SANS`, or when it was not signed by the current CA. The CA is kept. To renew without restarting the stack, run `docker compose up internal-certs` (or `docker compose run --rm internal-certs`). Vaultwarden only loads the certificate at start, so restart it after a renewal: `docker compose restart vaultwarden` (and `ferrowarden` too when the CA itself switched, below). The output says what it did (`Internal CA exists`, `Vaultwarden certificate is valid`, or the reason it issued a new one). See [tls.md](tls.md#the-internal-ca-how-it-is-made).
+`internal-certs` (`ferrowarden internal-certs`, from the Ferrowarden image) runs on every `docker compose up` and re-issues Vaultwarden's certificate when it is within 30 days of expiry (it is valid for 825 days), when it is missing, when its names no longer match `VAULTWARDEN_CERT_SANS`, or when it was not signed by the current CA, or when its key algorithm is not `PKI_ALGORITHM`. The CA is kept unless its algorithm is not the configured one ([tls.md](tls.md#changing-the-algorithm)). To renew without restarting the stack, run `docker compose up internal-certs` (or `docker compose run --rm internal-certs`). Vaultwarden only loads the certificate at start, so restart it after a renewal: `docker compose restart vaultwarden` (and `ferrowarden` too when the CA itself switched, below). The output says what it did (`Internal CA exists`, `Vaultwarden certificate is valid`, or the reason it issued a new one). See [tls.md](tls.md#the-internal-ca-how-it-is-made).
 
 ### Internal CA renewal
 
@@ -610,11 +610,11 @@ With the stack stopped, read the volume instead: `docker run --rm -v ferrowarden
 
 **Force a renewal early.** Two different cases; pick the one that matches why you are doing it. `ferrowarden_internal-pki` is the volume name for Compose project `ferrowarden`; use yours (`docker volume ls`).
 
-*Case 1: a planned renewal (the CA key was not exposed).* This is the switch done by hand, with the old CA kept in the bundle until it expires. There is no lead time: clients that imported the old `ca.crt` fail until they import the new bundle, so be ready to import it at once. The Vaultwarden certificate is issued under the new CA.
+*Case 1: a planned renewal (the CA key was not exposed).* This is the switch done by hand, with the old CA kept in the bundle until it expires. The old certificate goes in front of those already in `ca-previous.crt` (the CAs of earlier switches that have not expired), as the automatic switch does, so none of them is lost. There is no lead time: clients that imported the old `ca.crt` fail until they import the new bundle, so be ready to import it at once. The Vaultwarden certificate is issued under the new CA.
 
 ```sh
 docker compose stop vaultwarden ferrowarden
-docker run --rm -v ferrowarden_internal-pki:/pki alpine sh -c 'cp /pki/ca.crt /pki/ca-previous.crt && rm /pki/ca.crt /pki/ca.key'
+docker run --rm -v ferrowarden_internal-pki:/pki alpine sh -c 'cat /pki/ca.crt $(ls /pki/ca-previous.crt 2>/dev/null) > /pki/ca-previous.new && mv /pki/ca-previous.new /pki/ca-previous.crt && rm /pki/ca.crt /pki/ca.key'
 docker compose up -d        # internal-certs makes the new CA, issues the certificate and publishes the bundle
 docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt   # new CA first, then the old one
 ```
@@ -624,7 +624,7 @@ docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt   # new CA first,
 ```sh
 docker compose cp ferrowarden:/ca-public/ca.crt ./old-ca.crt        # to identify what to remove from clients
 docker compose stop vaultwarden ferrowarden
-docker run --rm -v ferrowarden_internal-pki:/pki alpine sh -c 'rm -f /pki/ca.crt /pki/ca.key /pki/ca-next.crt /pki/ca-next.key /pki/ca-previous.crt'
+docker run --rm -v ferrowarden_internal-pki:/pki alpine sh -c 'rm -f /pki/ca.crt /pki/ca.key /pki/ca-next.crt /pki/ca-next.key /pki/ca-next.published /pki/ca-previous.crt'
 docker compose up -d        # a new CA, a new certificate, and a bundle with the new CA only
 docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt
 ```

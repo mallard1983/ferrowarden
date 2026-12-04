@@ -1060,6 +1060,57 @@ check_vault_certificate() {
     ok "the vault certificate verifies against the published ca.crt"
 }
 
+# The default algorithm is ECDSA P-384 (docs/tls.md, "Changing the algorithm").
+# A fresh stack has a P-384 CA and certificate. An upgraded one keeps its old
+# P-256 CA (check_ca_kept) and, from the first run, has a P-384 next CA in the
+# published bundle beside it and a P-384 certificate.
+# `fresh`: a new install has one CA, P-384, and it signs the certificate.
+# `upgrade`: the old CA stays current for the overlap, so a P-384 CA in the
+# bundle (the next one) is enough.
+check_p384() { # fresh | upgrade
+    local ca="$WORK/ca-p384-$TAG.crt" crt="$WORK/vaultwarden-p384-$TAG.crt" n
+    local current="$WORK/ca-current-$TAG.crt"
+    fetch_ca_and_cert "$ca" "$crt"
+    openssl x509 -in "$(hostpath "$crt")" -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
+        || fail "the vault certificate is not ECDSA P-384"
+    if [ "$1" = fresh ]; then
+        # The bundle's first certificate is the current CA.
+        sed -n '1,/-----END CERTIFICATE-----/p' "$ca" > "$current"
+        openssl x509 -in "$(hostpath "$current")" -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
+            || fail "the current CA (the first certificate in the published ca.crt) is not ECDSA P-384"
+        openssl verify -CAfile "$(hostpath "$current")" -purpose sslserver -verify_hostname vaultwarden \
+            "$(hostpath "$crt")" > /dev/null 2>&1 \
+            || fail "the vault certificate does not verify against the current CA alone"
+        ok "the current CA and the vault certificate it signs are ECDSA P-384"
+        return
+    fi
+    n="$(openssl crl2pkcs7 -nocrl -certfile "$(hostpath "$ca")" 2>/dev/null \
+        | openssl pkcs7 -print_certs -text -noout 2>/dev/null | grep -c "ASN1 OID: secp384r1")"
+    [ "${n:-0}" -ge 1 ] || fail "the published ca.crt holds no ECDSA P-384 CA"
+    ok "the vault certificate and a CA in the published ca.crt are ECDSA P-384"
+}
+
+# The certificate Vaultwarden serves, not the file: Vaultwarden loads its
+# certificate at start, so a new file is only served after a restart.
+check_served_p384() {
+    openssl s_client -connect "127.0.0.1:$VW_PORT" -servername vaultwarden < /dev/null 2>/dev/null \
+        | openssl x509 -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
+        || fail "Vaultwarden does not serve an ECDSA P-384 certificate on 127.0.0.1:$VW_PORT"
+    ok "Vaultwarden serves the ECDSA P-384 certificate"
+}
+
+# The rollover keeps the old CA current for 30 days (docs/tls.md, "Changing
+# the algorithm"): right after the upgrade it still signs the certificate,
+# which verifies against the old CA alone.
+check_old_ca_signs() { # file holding the ca.crt from before the upgrade
+    local crt="$WORK/vaultwarden-signed-$TAG.crt"
+    fetch_ca_and_cert "$WORK/ca-signed-$TAG.crt" "$crt"
+    openssl verify -CAfile "$(hostpath "$1")" -purpose sslserver -verify_hostname vaultwarden \
+        "$(hostpath "$crt")" > /dev/null 2>&1 \
+        || fail "the vault certificate is not signed by the CA from before the upgrade: the CA switched at once instead of after the overlap"
+    ok "the CA from before the upgrade still signs the vault certificate (no switch before the overlap ends)"
+}
+
 check_ca_kept() { # file holding the ca.crt from before the upgrade
     local now="$WORK/ca-after-$TAG.crt" crt="$WORK/vaultwarden-after-$TAG.crt"
     fetch_ca_and_cert "$now" "$crt"
@@ -1144,6 +1195,7 @@ stage_fresh() {
     check_environments
     check_hardening ferrowarden,internal-certs,vaultwarden
     check_vault_certificate
+    check_p384 fresh
     finish_stage
     say "fresh deploy: passed in $((SECONDS - began)) s"
 }
@@ -1182,9 +1234,13 @@ stage_upgrade() {
     switch_tree
     COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
     # CHANGELOG.md, [Unreleased] > Upgrading: pull the new files, rebuild,
-    # restart: `docker compose up -d --build`.
+    # restart: `docker compose up -d --build`, then restart Vaultwarden, which
+    # Compose leaves running when its image and settings did not change and
+    # which loads its certificate only at start.
     say "docker compose up -d --build (the documented upgrade)"
     dc up -d --build
+    say "docker compose restart vaultwarden (the documented step: it loads the new certificate)"
+    dc restart vaultwarden
     load_long_running
     start_mock
     check_services
@@ -1193,7 +1249,10 @@ stage_upgrade() {
     check_agent_key
     check_forward
     check_ca_kept "$old_ca"
+    check_old_ca_signs "$old_ca"
     check_vault_certificate
+    check_p384 upgrade
+    check_served_p384
     check_environments
     check_hardening ferrowarden,internal-certs,vaultwarden
     finish_stage

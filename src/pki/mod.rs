@@ -15,8 +15,10 @@
 //!   else, so Ferrowarden can trust Vaultwarden without ever seeing a CA
 //!   private key.
 //!
-//! The CA (ECDSA P-256, 10 years) is created once and reused, **including a CA
-//! an older release made with openssl**: existing installs keep their CA.
+//! The CA (10 years) is created once and reused, **including a CA an older
+//! release made with openssl**: existing installs keep their CA. Its key
+//! algorithm is `PKI_ALGORITHM`: ECDSA P-384 with SHA-384 (the default) or
+//! ML-DSA-87 (post-quantum). The server certificate uses the same algorithm.
 //!
 //! The CA is renewed in two phases, with an overlap (docs/tls.md):
 //!
@@ -25,18 +27,49 @@
 //!    everything that trusts the published bundle trusts both before anything
 //!    changes.
 //! 2. **Switch**, when the CA has 90 days or less left: the next CA becomes
-//!    `ca.crt`/`ca.key`, the old certificate is kept as `ca-previous.crt` (its
+//!    `ca.crt`/`ca.key`, the old certificate is added to `ca-previous.crt` (its
 //!    key is deleted) so leaves signed before the switch still verify, and the
 //!    Vaultwarden certificate is issued again under the new CA.
+//!
+//! `ca-previous.crt` is a PEM bundle of every replaced CA that has not expired
+//! (a second switch inside the first one's lifetime, say P-256 to P-384 to
+//! ML-DSA-87, keeps both); each leaves the file, and the published bundle, when
+//! it expires. An older release wrote one certificate: the same format.
+//!
+//! A CA whose key algorithm is not the configured one (an install from before
+//! P-384, or a changed `PKI_ALGORITHM`) is replaced through the same two
+//! phases, without waiting for its expiry: a next CA with the configured
+//! algorithm is prepared and published at once, and the switch happens once it
+//! has been in the published bundle for 30 days, so clients have time to
+//! import it. The 30 days count from the first run that found that exact next
+//! CA in the published bundle, recorded in `ca-next.published` (the time and
+//! the SHA-256 of its certificate), not from when it was made: a run that wrote
+//! the next CA and died before publishing it has given clients nothing. The
+//! file is written once (republishing does not reset the clock) and removed
+//! with the next CA. A next CA with the wrong algorithm has signed nothing, so
+//! it is removed; a new one is made in the same run only when one is due by the
+//! rules above (the renewal window, or the current CA's algorithm differs), so
+//! an interrupted run and an uninterrupted one end the same. The server
+//! certificate is issued again with the configured algorithm at once, under the
+//! current CA; the old and the new CA are both in the bundle, so clients accept
+//! it either way.
+//!
+//! Going back from ML-DSA-87 to ECDSA P-384 is the exception: clients that
+//! cannot verify ML-DSA-87 never trusted the current CA, and restoring them is
+//! the reason to go back, so there is nothing to wait for. A P-384 next CA is
+//! prepared and switched to in the same run, as for an expired CA; the
+//! ML-DSA-87 CA goes to `ca-previous.crt` and stays in the bundle until it
+//! expires, for clients that can verify it.
 //!
 //! A CA that has already expired is replaced in one run (nothing trusts an
 //! expired CA anyway). A certificate is never signed under an expired CA, and
 //! a leaf never outlives the CA that signed it.
-//! The server certificate (ECDSA P-256, 825 days) is issued again when it is
+//! The server certificate (825 days) is issued again when it is
 //! missing, when it is not valid now or would not verify against the CA 30 days
 //! from now (not yet valid, expiring, expired, or signed by another CA; a leaf
 //! whose CA ends sooner is judged at its CA's end), when
-//! its key file is not the certificate's key, or when the requested names
+//! its key file is not the certificate's key, when its key algorithm is not the
+//! configured one, or when the requested names
 //! changed. A CA with only one of its two files, or whose key is not the
 //! certificate's key, is an error with recovery instructions: it is never
 //! replaced silently.
@@ -58,11 +91,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use rcgen::string::{Ia5String, PrintableString};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, DnValue,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, SanType,
-    SerialNumber, PKCS_ECDSA_P256_SHA256,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, PublicKeyData,
+    SanType, SerialNumber, SignatureAlgorithm, SigningKey, PKCS_ECDSA_P256_SHA256,
+    PKCS_ECDSA_P384_SHA384, PKCS_ML_DSA_87,
 };
 use rustls::pki_types::{
-    pem::PemObject, CertificateDer, IpAddr as PkiIpAddr, ServerName, UnixTime,
+    pem::PemObject, CertificateDer, IpAddr as PkiIpAddr, PrivatePkcs8KeyDer, ServerName, UnixTime,
 };
 use time::OffsetDateTime;
 use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
@@ -81,6 +115,11 @@ const RENEW_WITHIN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub(crate) const CA_RENEW_WITHIN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// The next CA replaces the current one when it has this much time left or less.
 const CA_SWITCH_WITHIN: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// A next CA made because the configured algorithm changed replaces the
+/// current one once it has been published this long (counted from the first
+/// run that found it in the published bundle, `ca-next.published`): time for
+/// clients to import the bundle that holds it.
+const ALGORITHM_SWITCH_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// A CA made by this code is named `ferrowarden-internal-ca-YYYY` (its
 /// creation year), so two CAs in one bundle never share a subject (path
@@ -93,6 +132,12 @@ const CA_KEY: &str = "ca.key";
 const CA_NEXT_CRT: &str = "ca-next.crt";
 const CA_NEXT_KEY: &str = "ca-next.key";
 const CA_PREVIOUS_CRT: &str = "ca-previous.crt";
+/// When the current next CA was first published:
+/// `<unix seconds> <lowercase hex SHA-256 of its certificate DER>`, followed by
+/// ` pending` from just before the bundle is written until just after.
+const CA_NEXT_PUBLISHED: &str = "ca-next.published";
+/// Held by a run for its whole length, so two runs never interleave.
+const PKI_LOCK: &str = "internal-certs.lock";
 const SERVER_CRT: &str = "vaultwarden.crt";
 const SERVER_KEY: &str = "vaultwarden.key";
 const SERVER_SANS: &str = "vaultwarden.sans";
@@ -132,6 +177,155 @@ pub struct PkiConfig {
     pub hostname: String,
     /// The primary name first, then `VW_EXTRA_SANS` in order.
     pub sans: Vec<SanEntry>,
+    /// The key algorithm of new CAs and certificates (`PKI_ALGORITHM`).
+    pub algorithm: CertAlgorithm,
+}
+
+/// The key algorithm `PKI_ALGORITHM` selects. P-256 is not offered: a CA made
+/// with it by an older release is still loaded, and is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertAlgorithm {
+    /// ECDSA over P-384 with SHA-384 (the default).
+    EcdsaP384,
+    /// ML-DSA-87 (FIPS 204, post-quantum).
+    MlDsa87,
+}
+
+impl CertAlgorithm {
+    /// The value `PKI_ALGORITHM` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::EcdsaP384 => "ecdsa-p384",
+            Self::MlDsa87 => "ml-dsa-87",
+        }
+    }
+
+    /// The algorithm as a message names it.
+    pub fn label(self) -> &'static str {
+        self.key_algorithm().label()
+    }
+
+    fn from_name(value: &str) -> Result<Self> {
+        match value {
+            "ecdsa-p384" => Ok(Self::EcdsaP384),
+            "ml-dsa-87" => Ok(Self::MlDsa87),
+            other => bail!("PKI_ALGORITHM: {other:?} is not a supported algorithm; use ecdsa-p384 or ml-dsa-87"),
+        }
+    }
+
+    fn rcgen(self) -> &'static SignatureAlgorithm {
+        match self {
+            Self::EcdsaP384 => &PKCS_ECDSA_P384_SHA384,
+            Self::MlDsa87 => &PKCS_ML_DSA_87,
+        }
+    }
+
+    fn key_algorithm(self) -> KeyAlgorithm {
+        match self {
+            Self::EcdsaP384 => KeyAlgorithm::EcdsaP384,
+            Self::MlDsa87 => KeyAlgorithm::MlDsa87,
+        }
+    }
+}
+
+/// The algorithm of a key found on disk: the configured ones, P-256 (what
+/// older releases made), or something else (a CA the operator brought).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyAlgorithm {
+    EcdsaP256,
+    EcdsaP384,
+    MlDsa87,
+    Other,
+}
+
+impl KeyAlgorithm {
+    fn label(self) -> &'static str {
+        match self {
+            Self::EcdsaP256 => "ECDSA P-256 with SHA-256",
+            Self::EcdsaP384 => "ECDSA P-384 with SHA-384",
+            Self::MlDsa87 => "ML-DSA-87",
+            Self::Other => "an algorithm this tool does not issue",
+        }
+    }
+}
+
+/// A private key read back from disk. rcgen loads and signs with the ECDSA
+/// keys itself but cannot load an ML-DSA key (`KeyPair::from_pem` does not
+/// recognise one), so those are loaded through aws-lc-rs and given to rcgen
+/// through its signing traits.
+enum PkiKey {
+    Rcgen(KeyPair),
+    MlDsa(aws_lc_rs::signature::PqdsaKeyPair),
+}
+
+impl PkiKey {
+    /// Load a PKCS#8 PEM private key of any algorithm this tool knows.
+    fn from_pem(pem: &str) -> Result<Self> {
+        match KeyPair::from_pem(pem) {
+            Ok(key) => Ok(Self::Rcgen(key)),
+            Err(rcgen_error) => {
+                let der = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
+                    .map_err(|_| anyhow!("{rcgen_error}"))?;
+                aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(
+                    &aws_lc_rs::signature::ML_DSA_87_SIGNING,
+                    der.secret_pkcs8_der(),
+                )
+                .map(Self::MlDsa)
+                .map_err(|_| anyhow!("{rcgen_error}"))
+            }
+        }
+    }
+
+    /// The public key as it sits in the certificate's SubjectPublicKeyInfo.
+    fn public_key_raw(&self) -> &[u8] {
+        self.der_bytes()
+    }
+
+    fn algorithm(&self) -> KeyAlgorithm {
+        match self {
+            Self::MlDsa(_) => KeyAlgorithm::MlDsa87,
+            Self::Rcgen(key) => {
+                let alg = key.algorithm();
+                if alg == &PKCS_ECDSA_P256_SHA256 {
+                    KeyAlgorithm::EcdsaP256
+                } else if alg == &PKCS_ECDSA_P384_SHA384 {
+                    KeyAlgorithm::EcdsaP384
+                } else {
+                    KeyAlgorithm::Other
+                }
+            }
+        }
+    }
+}
+
+impl PublicKeyData for PkiKey {
+    fn der_bytes(&self) -> &[u8] {
+        match self {
+            Self::Rcgen(key) => key.der_bytes(),
+            Self::MlDsa(key) => aws_lc_rs::signature::KeyPair::public_key(key).as_ref(),
+        }
+    }
+
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        match self {
+            Self::Rcgen(key) => PublicKeyData::algorithm(key),
+            Self::MlDsa(_) => &PKCS_ML_DSA_87,
+        }
+    }
+}
+
+impl SigningKey for PkiKey {
+    fn sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, rcgen::Error> {
+        match self {
+            Self::Rcgen(key) => key.sign(msg),
+            Self::MlDsa(key) => {
+                let mut signature = vec![0; key.algorithm().signature_len()];
+                key.sign(msg, &mut signature)
+                    .map_err(|_| rcgen::Error::RingUnspecified)?;
+                Ok(signature)
+            }
+        }
+    }
 }
 
 /// Whether `name` is a DNS name a certificate can carry: dot-separated labels
@@ -197,10 +391,44 @@ pub fn parse_extra_sans(value: &str) -> Result<Vec<SanEntry>> {
         .collect()
 }
 
+/// The variables [`PkiConfig`] reads.
+const ENV_KEYS: [&str; 5] = [
+    "VW_HOSTNAME",
+    "VW_EXTRA_SANS",
+    "PKI_ALGORITHM",
+    "PKI_DIR",
+    "CA_PUBLIC_DIR",
+];
+
+/// One environment variable as read: unset is `None`; a value that is not
+/// valid Unicode is an error that names the variable.
+fn env_value(
+    key: &str,
+    value: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<String>> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{key} is not valid UTF-8; set it to plain text, or unset it to use the default")
+        }
+    }
+}
+
 impl PkiConfig {
     /// Read the configuration from the process environment.
+    ///
+    /// A value that is not valid Unicode is an error that names the variable:
+    /// reading it as unset would silently run with the default (another
+    /// algorithm, another directory) instead of what the operator wrote.
     pub fn from_env() -> Result<Self> {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        let mut values = std::collections::HashMap::new();
+        for key in ENV_KEYS {
+            if let Some(value) = env_value(key, std::env::var(key))? {
+                values.insert(key, value);
+            }
+        }
+        Self::from_lookup(|key| values.get(key).cloned())
     }
 
     /// Read the configuration through `lookup`. An unset or empty variable
@@ -220,11 +448,13 @@ impl PkiConfig {
             text: hostname.clone(),
         }];
         sans.extend(parse_extra_sans(&get("VW_EXTRA_SANS", ""))?);
+        let algorithm = CertAlgorithm::from_name(&get("PKI_ALGORITHM", "ecdsa-p384"))?;
         Ok(Self {
             pki_dir: PathBuf::from(get("PKI_DIR", "/pki")),
             ca_public_dir: PathBuf::from(get("CA_PUBLIC_DIR", "/ca-public")),
             hostname,
             sans,
+            algorithm,
         })
     }
 
@@ -245,7 +475,7 @@ impl PkiConfig {
 pub fn run_from_env() -> i32 {
     let outcome = PkiConfig::from_env().and_then(|config| {
         let mut out = std::io::stdout().lock();
-        run(&config, SystemTime::now(), &mut out)
+        run(&config, &SystemTime::now, &mut out)
     });
     match outcome {
         Ok(()) => 0,
@@ -263,6 +493,7 @@ struct Paths {
     next_crt: PathBuf,
     next_key: PathBuf,
     previous_crt: PathBuf,
+    next_published: PathBuf,
     server_crt: PathBuf,
     server_key: PathBuf,
     sans: PathBuf,
@@ -276,6 +507,7 @@ impl Paths {
             next_crt: pki.join(CA_NEXT_CRT),
             next_key: pki.join(CA_NEXT_KEY),
             previous_crt: pki.join(CA_PREVIOUS_CRT),
+            next_published: pki.join(CA_NEXT_PUBLISHED),
             server_crt: pki.join(SERVER_CRT),
             server_key: pki.join(SERVER_KEY),
             sans: pki.join(SERVER_SANS),
@@ -306,12 +538,22 @@ fn checkpoint() -> Result<()> {
 }
 
 /// Create or renew the CA and the Vaultwarden certificate, and publish the CA
-/// certificates. Progress lines go to `log`; key material never does.
-pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<()> {
+/// certificates. Progress lines go to `log`; key material never does. `clock`
+/// is read once, after the lock on `PKI_DIR` is held, so time spent waiting for
+/// another run does not count toward any interval this run records.
+pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Write) -> Result<()> {
     let sans = config.san_string();
     let pki = &config.pki_dir;
     // data-inventory: pki-dir
     fs::create_dir_all(pki).with_context(|| format!("creating {}", pki.display()))?;
+    // One run at a time: a run by hand and the one at stack start can share
+    // the volume, and the steps below are a sequence of file writes, not one
+    // transaction (a run that replaced the next CA under another that was
+    // switching to it could install a key that is not its certificate's).
+    // Held until `run` returns; the operating system releases it if the
+    // process dies.
+    let _lock = lock_pki_dir(pki, log)?;
+    let now = clock();
     let paths = Paths::new(pki);
     let now_s = unix_secs(now)?;
 
@@ -334,7 +576,8 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     match (crt_present, key_present) {
         (false, false) => {
             say(log, "[certs] Creating internal CA")?;
-            let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
+            let (cert_pem, key_pem) =
+                create_ca_avoiding(now, &bundle_ca_names(&paths), config.algorithm)?;
             // data-inventory: pki-ca
             write_ca_pair(&paths.ca_key, &paths.ca_crt, &cert_pem, &key_pem)?;
             new_ca = true;
@@ -358,14 +601,56 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
 
     let mut ca = load_ca(&paths.ca_crt, &paths.ca_key)?;
     discard_interrupted_prepare(&paths, log)?;
-    let mut next = load_next_ca(&paths, now_s)?;
+    let mut next = load_next_ca(&paths, now_s, config.algorithm)?;
 
-    // Phase 1, prepare: the CA ends within a year and no next CA exists.
+    // A next CA with another algorithm than the configured one (an older
+    // release made it, or the setting changed) has signed nothing: it is
+    // removed. A new one is made below only when one is due, by the same rule
+    // as for any CA, so a run that died after the removals and the next run
+    // end in the same state as one that did not.
+    if let Some(n) = next.take_if(|n| n.key.algorithm() != config.algorithm.key_algorithm()) {
+        say(
+            log,
+            &format!(
+                "[certs] The next CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({}). It has not signed anything, so it is removed. A new next CA is made in this run when one is due (the current CA ends within a year, or its own algorithm is not the configured one); otherwise none is needed. If it was in the published ca.crt bundle, clients that imported it do not need it any more",
+                ca_name(&n.parts),
+                n.key.algorithm().label(),
+                config.algorithm.name(),
+                config.algorithm.label()
+            ),
+        )?;
+        // Certificate first: a run that dies between the two leaves a key
+        // without a certificate, which `discard_interrupted_prepare` clears
+        // whatever the configured algorithm is by then.
+        // data-inventory: pki-ca-next
+        remove_if_exists(&paths.next_crt)?;
+        checkpoint()?;
+        // data-inventory: pki-ca-next
+        remove_if_exists(&paths.next_key)?;
+        checkpoint()?;
+        // Its publication time is of no use to any other next CA. (A run that
+        // dies before this leaves a file that names another certificate: the
+        // end of a run removes it.)
+        // data-inventory: pki-ca-next
+        remove_if_exists(&paths.next_published)?;
+        checkpoint()?;
+    }
+
+    // Phase 1, prepare: the CA ends within a year, or its key algorithm is not
+    // the configured one, and no next CA exists.
     let remaining = ca.parts.not_after - now_s;
     let expired = remaining <= 0;
+    let algorithm_differs = ca.key.algorithm() != config.algorithm.key_algorithm();
+    // Going back from ML-DSA-87 to ECDSA P-384: a client that cannot verify
+    // ML-DSA-87 never trusted the current CA, and restoring such clients is
+    // the reason to go back, so there is no overlap to wait for.
+    let rollback = algorithm_differs
+        && ca.key.algorithm() == KeyAlgorithm::MlDsa87
+        && config.algorithm == CertAlgorithm::EcdsaP384;
     let mut next_created_now = false;
-    if next.is_none() && remaining <= secs_i64(CA_RENEW_WITHIN) {
-        let (cert_pem, key_pem) = create_ca_avoiding(now, &bundle_ca_names(&paths))?;
+    if next.is_none() && (remaining <= secs_i64(CA_RENEW_WITHIN) || algorithm_differs) {
+        let (cert_pem, key_pem) =
+            create_ca_avoiding(now, &bundle_ca_names(&paths), config.algorithm)?;
         // data-inventory: pki-ca-next
         write_ca_pair(&paths.next_key, &paths.next_crt, &cert_pem, &key_pem)?;
         let created = load_ca_with(&paths.next_crt, &paths.next_key, NEXT_CA_RESTART)?;
@@ -376,6 +661,33 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
                     "[certs] WARNING: the internal CA {} expired on {}. Created a new CA ({}) and switching to it now. Every client that imported the old ca.crt (a browser, an operating system trust store, another service) must import the new ca.crt: nothing trusts an expired CA anyway",
                     ca_name(&ca.parts),
                     date(ca.parts.not_after),
+                    ca_name(&created.parts)
+                ),
+            )?;
+        } else if rollback {
+            say(
+                log,
+                &format!(
+                    "[certs] The internal CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({}). Created the next CA ({}) with that algorithm and added it to the published ca.crt bundle",
+                    ca_name(&ca.parts),
+                    ca.key.algorithm().label(),
+                    config.algorithm.name(),
+                    config.algorithm.label(),
+                    ca_name(&created.parts)
+                ),
+            )?;
+        } else if algorithm_differs {
+            // The switch date is said once the bundle is published, at the end
+            // of this run: a run that dies before that has given clients no
+            // time, so a date said here could be too early.
+            say(
+                log,
+                &format!(
+                    "[certs] The internal CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({}). Created the next CA ({}) with that algorithm; it is added to the published ca.crt bundle at the end of this run, which then says when the switch happens",
+                    ca_name(&ca.parts),
+                    ca.key.algorithm().label(),
+                    config.algorithm.name(),
+                    config.algorithm.label(),
                     ca_name(&created.parts)
                 ),
             )?;
@@ -401,9 +713,26 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     // the current CA has already expired; otherwise clients get one run (the
     // next start) to pick up the bundle first.
     let mut renewed = false;
-    let switch_due = remaining <= secs_i64(CA_SWITCH_WITHIN) && (expired || !next_created_now);
-    if switch_due {
+    //
+    // Besides that, a CA whose algorithm is not the configured one is switched
+    // out once the next CA (with the configured algorithm) has been in the
+    // published bundle for `ALGORITHM_SWITCH_AFTER`, counted from the run that
+    // first found it there (`ca-next.published`), not from when it was made:
+    // a next CA written by a run that died before publishing it has not given
+    // clients any time. An expired CA, and an ML-DSA-87 CA that is given up for
+    // ECDSA P-384, are replaced at once (nothing waits to be published).
+    let at_once = expired || rollback;
+    let expiry_due = remaining <= secs_i64(CA_SWITCH_WITHIN) && (expired || !next_created_now);
+    let algorithm_due = algorithm_differs
+        && (rollback || !next_created_now)
+        && next
+            .as_ref()
+            .is_some_and(|n| n.key.algorithm() == config.algorithm.key_algorithm());
+    if expiry_due || algorithm_due {
         if let Some(n) = next.take() {
+            // When this next CA was first published; `None` until a run that
+            // finds it in the bundle writes the file (at its end).
+            let published_at = next_published_at(&paths, &n.der);
             if n.parts.not_before > now_s {
                 // A CA that is not valid yet cannot sign anything now.
                 say(
@@ -415,7 +744,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
                     ),
                 )?;
                 next = Some(n);
-            } else if !expired && !is_published(&config.ca_public_dir, &n.der) {
+            } else if !at_once && !is_published(&config.ca_public_dir, &n.der) {
                 // Nobody can trust a CA they were never offered: publish the
                 // bundle (at the end of this run) and switch on a later run.
                 say(
@@ -426,7 +755,36 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
                     ),
                 )?;
                 next = Some(n);
+            } else if !expiry_due
+                && !rollback
+                && published_at.is_none_or(|t| t + secs_i64(ALGORITHM_SWITCH_AFTER) > now_s)
+            {
+                say(
+                    log,
+                    &format!(
+                        "[certs] Not switching to the next CA {} yet: the internal CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({}). The switch happens on the first run on or after {}, 30 days after the next CA was published (or when the current CA has 90 days left, if that is earlier)",
+                        ca_name(&n.parts),
+                        ca_name(&ca.parts),
+                        ca.key.algorithm().label(),
+                        config.algorithm.name(),
+                        config.algorithm.label(),
+                        date(algorithm_switch_at(published_at.unwrap_or(now_s), &ca))
+                    ),
+                )?;
+                next = Some(n);
             } else {
+                if rollback && !expired {
+                    say(
+                        log,
+                        &format!(
+                            "[certs] Switching at once, without waiting for the next CA to be published: the configured algorithm (PKI_ALGORITHM) is {} ({}), so clients that cannot verify {} never trusted the current CA {}. Anyone who imported the published ca.crt bundle (a browser, an operating system trust store, another service) must import it again now",
+                            config.algorithm.name(),
+                            config.algorithm.label(),
+                            ca.key.algorithm().label(),
+                            ca_name(&ca.parts)
+                        ),
+                    )?;
+                }
                 switch_ca(&paths, &ca, &n, now_s, log)?;
                 ca = load_ca(&paths.ca_crt, &paths.ca_key)?;
                 renewed = true;
@@ -434,7 +792,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
         }
     }
 
-    // The previous CA is kept only while it can still verify something.
+    // A previous CA is kept only while it can still verify something.
     let previous = load_previous_ca(&paths, now_s, log)?;
 
     let reason = if new_ca {
@@ -488,6 +846,7 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
             &paths.ca_crt,
             &paths.next_crt,
             &paths.previous_crt,
+            &paths.next_published,
             &paths.server_crt,
             &paths.sans,
         ],
@@ -496,16 +855,35 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     // data-inventory: pki-modes
     set_modes(&[&paths.ca_key, &paths.next_key, &paths.server_key], true)?;
 
-    // The bundle: the current CA, then the next, then the previous one.
+    // The bundle: the current CA, then the next, then the previous ones.
     let mut bundle = vec![ca.der.clone()];
     bundle.extend(next.as_ref().map(|n| n.der.clone()));
-    if let Some(previous) = previous {
+    for previous in previous {
         if !bundle.contains(&previous) {
             bundle.push(previous);
         }
     }
+    // When the next CA is first published: marked pending before the bundle
+    // is written and confirmed after (see `stage_next_published`).
+    let first_published =
+        stage_next_published(&paths, &config.ca_public_dir, next.as_ref(), now_s)?;
     // data-inventory: pki-ca-public
     publish_ca(&config.ca_public_dir, &bundle)?;
+    checkpoint()?;
+    // Confirmed with the time the bundle was written, read now: time this run
+    // spent before publishing gave clients nothing. A pending record of an
+    // earlier run that died after publishing keeps that run's time.
+    let first_published = match (first_published, next.as_ref()) {
+        (Some(staged), Some(n)) => {
+            let at = match staged {
+                Staged::Recovered(at) => at,
+                Staged::New(at) => unix_secs(clock())?.max(at),
+            };
+            write_next_published(&paths, at, n, false)?;
+            Some(at)
+        }
+        _ => None,
+    };
     say(
         log,
         &format!(
@@ -514,8 +892,58 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
             config.ca_public_dir.join(CA_CRT).display()
         ),
     )?;
+    // The deadline for clients, said on the run that published the next CA,
+    // from the time it recorded.
+    if let (Some(at), Some(n)) = (first_published, next.as_ref()) {
+        if ca.key.algorithm() != config.algorithm.key_algorithm() {
+            say(
+                log,
+                &format!(
+                    "[certs] The next CA {} ({}) is now in the published ca.crt bundle. Anyone who imported ca.crt (a browser, an operating system trust store, another service) must import the published bundle now; the switch to the new CA happens on the first run on or after {}, so clients have time to take the bundle",
+                    ca_name(&n.parts),
+                    n.key.algorithm().label(),
+                    date(algorithm_switch_at(at, &ca))
+                ),
+            )?;
+        }
+    }
     say(log, "[certs] Done")?;
     Ok(())
+}
+
+/// Take the exclusive lock on `PKI_DIR/internal-certs.lock`, waiting (and
+/// saying so) while another run holds it.
+fn lock_pki_dir(pki: &Path, log: &mut dyn Write) -> Result<fs::File> {
+    let path = pki.join(PKI_LOCK);
+    // data-inventory: pki-lock
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            say(
+                log,
+                &format!(
+                    "[certs] Another internal-certs run holds {}; waiting for it to finish",
+                    path.display()
+                ),
+            )?;
+            file.lock()
+                .with_context(|| format!("locking {}", path.display()))?;
+        }
+        Err(fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", path.display()));
+        }
+    }
+    Ok(file)
 }
 
 fn say(log: &mut dyn Write, line: &str) -> Result<()> {
@@ -553,11 +981,15 @@ fn write_ca_pair(key_path: &Path, crt_path: &Path, cert_pem: &str, key_pem: &str
 
 const NEXT_CA_RESTART: &str = "to make a new next CA, remove ca-next.crt and ca-next.key and run again (the current CA keeps working and nothing that trusts it breaks)";
 
-/// A preparation that stopped between its two writes leaves `ca-next.key`
-/// without `ca-next.crt` (the key is written first). Nothing else does: the
-/// switch removes `ca-next.key` before `ca-next.crt`. That key never signed
-/// anything and its certificate was never published, so it is removed and the
-/// preparation is done again.
+/// `ca-next.key` without `ca-next.crt` is left by a preparation that stopped
+/// between its two writes (the key is written first), or by a removal of a
+/// next CA with the wrong algorithm that stopped between its two removals (the
+/// certificate is removed first). Nothing else leaves it: the switch removes
+/// `ca-next.key` before `ca-next.crt`. Either way the key has signed nothing
+/// and is not needed, so it is removed. Whether a new next CA is made is then
+/// decided by the same rule as for any run (a next CA is made when one is
+/// due), so a run that died and the run after it end as one that did not. A
+/// lone `ca-next.crt` is a broken pair a person may need: `load_next_ca` stops.
 fn discard_interrupted_prepare(paths: &Paths, log: &mut dyn Write) -> Result<()> {
     let key_present = paths
         .next_key
@@ -570,18 +1002,21 @@ fn discard_interrupted_prepare(paths: &Paths, log: &mut dyn Write) -> Result<()>
     if key_present && !crt_present {
         // data-inventory: pki-ca-next
         remove_if_exists(&paths.next_key)?;
+        checkpoint()?;
         say(
             log,
-            "[certs] Removed ca-next.key left without its certificate by an interrupted preparation; the next CA is made again",
+            "[certs] Removed ca-next.key left without its certificate by an interrupted preparation or removal; a new next CA is made when one is due",
         )?;
     }
     Ok(())
 }
 
 /// The next CA, if there is one. One file of the pair missing, a key that is
-/// not the certificate's key, or a next CA that has expired is an error that
-/// says how to recover: it is never replaced silently.
-fn load_next_ca(paths: &Paths, now_s: i64) -> Result<Option<Ca>> {
+/// not the certificate's key, or a next CA with the configured algorithm that
+/// has expired is an error that says how to recover: it is never replaced
+/// silently. An expired next CA with another algorithm is returned, so that
+/// `run` removes it like any next CA with the wrong algorithm.
+fn load_next_ca(paths: &Paths, now_s: i64, algorithm: CertAlgorithm) -> Result<Option<Ca>> {
     let crt_present = paths
         .next_crt
         .try_exists()
@@ -594,7 +1029,7 @@ fn load_next_ca(paths: &Paths, now_s: i64) -> Result<Option<Ca>> {
         (false, false) => Ok(None),
         (true, true) => {
             let next = load_ca_with(&paths.next_crt, &paths.next_key, NEXT_CA_RESTART)?;
-            if next.parts.not_after <= now_s {
+            if next.parts.not_after <= now_s && next.key.algorithm() == algorithm.key_algorithm() {
                 bail!(
                     "the next CA {} expired on {}, so it cannot replace the current CA and nothing was changed; {}",
                     ca_name(&next.parts),
@@ -621,7 +1056,7 @@ fn load_next_ca(paths: &Paths, now_s: i64) -> Result<Option<Ca>> {
 }
 
 /// The names of the CAs a new CA will share a bundle with: the current one (if
-/// it exists) and the previous one (if there is one). Unreadable files are
+/// it exists) and the previous ones (if there are any). Unreadable files are
 /// skipped here; the checks that need them report them.
 fn bundle_ca_names(paths: &Paths) -> Vec<String> {
     // The next CA too: a CA made by hand while a next one exists must not
@@ -629,7 +1064,11 @@ fn bundle_ca_names(paths: &Paths) -> Vec<String> {
     [&paths.ca_crt, &paths.next_crt, &paths.previous_crt]
         .iter()
         .filter_map(|p| fs::read(p).ok())
-        .filter_map(|pem| pem_to_der(&pem, "certificate").ok())
+        .flat_map(|pem| {
+            CertificateDer::pem_slice_iter(&pem)
+                .filter_map(std::result::Result::ok)
+                .collect::<Vec<_>>()
+        })
         .filter_map(|der| der::parse_cert(&der).ok())
         .map(|parts| ca_name(&parts))
         .collect()
@@ -644,39 +1083,196 @@ fn is_published(public_dir: &Path, cert: &CertificateDer<'_>) -> bool {
     })
 }
 
-/// The previous CA's certificate while it has not expired; removed once it has.
-fn load_previous_ca(
-    paths: &Paths,
-    now_s: i64,
-    log: &mut dyn Write,
-) -> Result<Option<CertificateDer<'static>>> {
+/// Every certificate in `ca-previous.crt`, a PEM bundle of the CAs that were
+/// replaced (an older release wrote one certificate: the same format). An
+/// unreadable file is an error: it only keeps older certificates verifying, so
+/// removing it is safe.
+fn read_previous(paths: &Paths) -> Result<Vec<(CertificateDer<'static>, CertParts)>> {
     if !paths
         .previous_crt
         .try_exists()
         .with_context(|| format!("checking {}", paths.previous_crt.display()))?
     {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let name = paths.previous_crt.display().to_string();
     let pem = fs::read(&paths.previous_crt).with_context(|| format!("reading {name}"))?;
-    let der = pem_to_der(&pem, &name).map_err(|e| {
-        anyhow!("{e}; it only keeps older certificates verifying, so remove it and run again")
-    })?;
-    let parts = der::parse_cert(&der).map_err(|e| anyhow!("{name}: {e}"))?;
-    if parts.not_after <= now_s {
+    let not_pem = |e: &dyn fmt::Display| {
+        anyhow!("{name} is not a PEM certificate: {e}; it only keeps older certificates verifying, so remove it and run again")
+    };
+    let ders = CertificateDer::pem_slice_iter(&pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| not_pem(&e))?;
+    if ders.is_empty() {
+        return Err(not_pem(&"no certificate found"));
+    }
+    ders.into_iter()
+        .map(|der| {
+            let parts = der::parse_cert(&der).map_err(|e| anyhow!("{name}: {e}"))?;
+            Ok((der, parts))
+        })
+        .collect()
+}
+
+/// `ca-previous.crt` as written: the certificates as PEM, in order.
+fn previous_pem(certs: &[CertificateDer<'_>]) -> String {
+    certs.iter().map(|c| der_to_pem(c)).collect()
+}
+
+/// The previous CAs' certificates while they have not expired. Each one that
+/// has is removed from `ca-previous.crt` (the file is removed when none is
+/// left) and said so.
+fn load_previous_ca(
+    paths: &Paths,
+    now_s: i64,
+    log: &mut dyn Write,
+) -> Result<Vec<CertificateDer<'static>>> {
+    let (kept, expired): (Vec<_>, Vec<_>) = read_previous(paths)?
+        .into_iter()
+        .partition(|(_, parts)| parts.not_after > now_s);
+    if expired.is_empty() {
+        return Ok(kept.into_iter().map(|(der, _)| der).collect());
+    }
+    let kept: Vec<_> = kept.into_iter().map(|(der, _)| der).collect();
+    if kept.is_empty() {
         // data-inventory: pki-ca-previous
         remove_if_exists(&paths.previous_crt)?;
+    } else {
+        // data-inventory: pki-ca-previous
+        write_atomic(&paths.previous_crt, previous_pem(&kept).as_bytes(), false)?;
+    }
+    checkpoint()?;
+    for (_, parts) in &expired {
         say(
             log,
             &format!(
                 "[certs] The previous CA {} expired on {} and was removed from the bundle",
-                ca_name(&parts),
+                ca_name(parts),
                 date(parts.not_after)
             ),
         )?;
-        return Ok(None);
     }
-    Ok(Some(der))
+    Ok(kept)
+}
+
+/// `ca-next.published`: when the next CA was first published, and whether
+/// that is still pending (written just before the bundle, by a run that may
+/// have died before writing the bundle).
+struct NextPublished {
+    at: i64,
+    pending: bool,
+}
+
+/// The record for `next_der` in `ca-next.published`: `None` when the file is
+/// missing, unreadable, or names another certificate (a stale file is harmless
+/// and is overwritten).
+fn read_next_published(paths: &Paths, next_der: &CertificateDer<'_>) -> Option<NextPublished> {
+    let text = fs::read_to_string(&paths.next_published).ok()?;
+    let mut fields = text.split_whitespace();
+    let at = fields.next()?.parse().ok()?;
+    if fields.next()? != cert_digest(next_der) {
+        return None;
+    }
+    let pending = match fields.next() {
+        None => false,
+        Some("pending") => true,
+        Some(_) => return None,
+    };
+    fields
+        .next()
+        .is_none()
+        .then_some(NextPublished { at, pending })
+}
+
+/// When `next_der` was first published. A pending record counts too: the
+/// switch also needs the next CA to be in the published bundle, and a pending
+/// record of a next CA that is there is of a run that died after writing it.
+fn next_published_at(paths: &Paths, next_der: &CertificateDer<'_>) -> Option<i64> {
+    read_next_published(paths, next_der).map(|r| r.at)
+}
+
+/// The lowercase hex SHA-256 of a certificate's DER.
+fn cert_digest(der: &CertificateDer<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(der.as_ref())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The first run on or after which a CA with the wrong algorithm is switched
+/// out: `ALGORITHM_SWITCH_AFTER` after the next CA was first published, or
+/// when the current CA reaches its switch window, if that is earlier.
+fn algorithm_switch_at(published_at: i64, ca: &Ca) -> i64 {
+    (published_at + secs_i64(ALGORITHM_SWITCH_AFTER))
+        .min(ca.parts.not_after - secs_i64(CA_SWITCH_WITHIN))
+}
+
+/// A first publication that `stage_next_published` marked pending.
+#[derive(Debug, Clone, Copy)]
+enum Staged {
+    /// This run publishes the next CA first; `run` confirms the record with
+    /// the time the bundle was written, read again then.
+    New(i64),
+    /// An earlier run published it and died before confirming: its time.
+    Recovered(i64),
+}
+
+/// Just before the bundle is published: the time this run records as the first
+/// publication of the next CA, marked pending in `ca-next.published` (`run`
+/// confirms it once the bundle is written), or `None` when the record stands.
+///
+/// - No record (none yet, or it was lost): now.
+/// - A pending record and the published bundle holds the next CA: the run that
+///   wrote the record died after publishing, so its time stands.
+/// - A pending record and the bundle does not hold the next CA: that run died
+///   before publishing and gave clients no time, so now.
+/// - A confirmed record stands, even when the published bundle was lost since:
+///   clients that took it still have it, and republishing does not reset the
+///   clock.
+///
+/// Without a next CA the file is dropped (a run that died after the switch or
+/// the removal of a next CA left it).
+fn stage_next_published(
+    paths: &Paths,
+    public_dir: &Path,
+    next: Option<&Ca>,
+    now_s: i64,
+) -> Result<Option<Staged>> {
+    let Some(n) = next else {
+        let present = paths
+            .next_published
+            .try_exists()
+            .with_context(|| format!("checking {}", paths.next_published.display()))?;
+        if present {
+            // data-inventory: pki-ca-next
+            remove_if_exists(&paths.next_published)?;
+            checkpoint()?;
+        }
+        return Ok(None);
+    };
+    let staged = match read_next_published(paths, &n.der) {
+        None => Staged::New(now_s),
+        Some(r) if r.pending && is_published(public_dir, &n.der) => Staged::Recovered(r.at),
+        Some(r) if r.pending => Staged::New(now_s),
+        Some(_) => return Ok(None),
+    };
+    let (Staged::New(at) | Staged::Recovered(at)) = staged;
+    write_next_published(paths, at, n, true)?;
+    Ok(Some(staged))
+}
+
+/// Write `ca-next.published` for `next`: `at`, the certificate's digest, and
+/// `pending` until the bundle holding it is written.
+fn write_next_published(paths: &Paths, at: i64, next: &Ca, pending: bool) -> Result<()> {
+    let line = format!(
+        "{at} {}{}\n",
+        cert_digest(&next.der),
+        if pending { " pending" } else { "" }
+    );
+    // data-inventory: pki-ca-next
+    write_atomic(&paths.next_published, line.as_bytes(), false)?;
+    checkpoint()
 }
 
 /// Make the next CA the current one.
@@ -684,14 +1280,18 @@ fn load_previous_ca(
 /// The steps, each atomic, in the order that never loses a key that is still
 /// needed and that any run can pick up where a dead one stopped:
 ///
-/// 1. `ca-previous.crt` = the old certificate. (The old key is still there.)
+/// 1. `ca-previous.crt` = the old certificate followed by the previous CAs
+///    that have not expired (a bundle: a second switch must not drop a CA that
+///    still verifies leaves). (The old key is still there.)
 /// 2. `ca.key` = the next key. This is the commit point: the old key is not
 ///    needed from here (nothing is signed under the old CA again) and the next
 ///    key now lives in two files. `ca.crt` and `ca.key` disagree until step 3.
 /// 3. `ca.crt` = the next certificate.
-/// 4. `ca-next.key` removed, then `ca-next.crt` removed. The key goes first
-///    so that a run that dies between the two leaves `ca-next.crt` equal to
-///    `ca.crt`, which is a finished switch, never a lone key.
+/// 4. `ca-next.key` removed, then `ca-next.crt`, then `ca-next.published`. The
+///    key goes first so that a run that dies between the two leaves
+///    `ca-next.crt` equal to `ca.crt`, which is a finished switch, never a
+///    lone key. (A `ca-next.published` left behind names a certificate that is
+///    no longer a next CA; the end of the next run removes it.)
 ///
 /// After step 2 the next run sees `ca.key` matching `ca-next.crt` and
 /// completes steps 3 and 4 (`finish_interrupted_switch`); before step 2 the
@@ -717,8 +1317,18 @@ fn switch_ca(paths: &Paths, ca: &Ca, next: &Ca, now_s: i64, log: &mut dyn Write)
         fs::read(&paths.next_key)
             .with_context(|| format!("reading {}", paths.next_key.display()))?,
     );
+    let mut replaced = vec![ca.der.clone()];
+    for (der, parts) in read_previous(paths)? {
+        if parts.not_after > now_s && !replaced.contains(&der) {
+            replaced.push(der);
+        }
+    }
     // data-inventory: pki-ca-previous
-    write_atomic(&paths.previous_crt, der_to_pem(&ca.der).as_bytes(), false)?;
+    write_atomic(
+        &paths.previous_crt,
+        previous_pem(&replaced).as_bytes(),
+        false,
+    )?;
     checkpoint()?;
     // data-inventory: pki-ca
     write_atomic(&paths.ca_key, &next_key, true)?;
@@ -736,6 +1346,10 @@ fn finish_switch(paths: &Paths, next_der: &CertificateDer<'_>) -> Result<()> {
     checkpoint()?;
     // data-inventory: pki-ca-next
     remove_if_exists(&paths.next_crt)?;
+    checkpoint()?;
+    // The time is of this next CA only.
+    // data-inventory: pki-ca-next
+    remove_if_exists(&paths.next_published)?;
     checkpoint()
 }
 
@@ -749,7 +1363,7 @@ fn finish_interrupted_switch(paths: &Paths, log: &mut dyn Write) -> Result<()> {
     let Ok(key_pem) = fs::read_to_string(&paths.ca_key) else {
         return Ok(());
     };
-    let Ok(ca_key) = KeyPair::from_pem(&key_pem) else {
+    let Ok(ca_key) = PkiKey::from_pem(&key_pem) else {
         return Ok(());
     };
     let Ok(next_der) = pem_to_der(&next_pem, CA_NEXT_CRT) else {
@@ -774,7 +1388,7 @@ fn finish_interrupted_switch(paths: &Paths, log: &mut dyn Write) -> Result<()> {
 struct Ca {
     der: CertificateDer<'static>,
     parts: CertParts,
-    key: KeyPair,
+    key: PkiKey,
 }
 
 fn offset_time(t: SystemTime) -> Result<OffsetDateTime> {
@@ -848,8 +1462,8 @@ fn random_serial() -> Result<SerialNumber> {
 
 /// Create the CA: returns the certificate PEM and the key PEM (PKCS#8).
 #[cfg(test)]
-fn create_ca(now: SystemTime) -> Result<(String, String)> {
-    create_ca_avoiding(now, &[])
+fn create_ca(now: SystemTime, algorithm: CertAlgorithm) -> Result<(String, String)> {
+    create_ca_avoiding(now, &[], algorithm)
 }
 
 /// The name for a new CA: `ferrowarden-internal-ca-YYYY`, with `-2`, `-3`, ...
@@ -867,8 +1481,12 @@ fn unique_ca_name(year: i32, taken: &[String]) -> String {
 }
 
 /// [`create_ca`] with a name that differs from every name in `taken`.
-fn create_ca_avoiding(now: SystemTime, taken: &[String]) -> Result<(String, String)> {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generating the CA key")?;
+fn create_ca_avoiding(
+    now: SystemTime,
+    taken: &[String],
+    algorithm: CertAlgorithm,
+) -> Result<(String, String)> {
+    let key = KeyPair::generate_for(algorithm.rcgen()).context("generating the CA key")?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(
@@ -908,9 +1526,9 @@ fn load_ca_with(crt_path: &Path, key_path: &Path, restart: &str) -> Result<Ca> {
         fs::read_to_string(key_path).with_context(|| format!("reading {}", key_path.display()))?;
     let der = pem_to_der(&crt, &crt_path.display().to_string())?;
     let parts = der::parse_cert(&der).map_err(|e| anyhow!("{}: {e}", crt_path.display()))?;
-    let key = KeyPair::from_pem(&key_pem).map_err(|e| {
+    let key = PkiKey::from_pem(&key_pem).map_err(|e| {
         anyhow!(
-            "{} is not a usable PKCS#8 ECDSA private key ({e}); {restart}",
+            "{} is not a usable PKCS#8 private key ({e}); {restart}",
             key_path.display()
         )
     })?;
@@ -927,7 +1545,7 @@ fn load_ca_with(crt_path: &Path, key_path: &Path, restart: &str) -> Result<Ca> {
 /// The signing identity of an existing CA: its key, a subject name that
 /// encodes byte for byte like the certificate's subject, and its subject key
 /// identifier (which becomes the authority key identifier of what it signs).
-fn ca_issuer(ca: &Ca) -> Result<Issuer<'_, &KeyPair>> {
+fn ca_issuer(ca: &Ca) -> Result<Issuer<'_, &PkiKey>> {
     let mut dn = DistinguishedName::new();
     for entry in &ca.parts.subject {
         let value = match entry.kind {
@@ -1086,9 +1704,17 @@ fn server_cert_problem(
     }
     match fs::read_to_string(key_path)
         .map_err(|e| e.to_string())
-        .and_then(|pem| KeyPair::from_pem(&pem).map_err(|e| e.to_string()))
+        .and_then(|pem| PkiKey::from_pem(&pem).map_err(|e| e.to_string()))
     {
-        Ok(key) if key.public_key_raw() == leaf.public_key.as_slice() => {}
+        Ok(key) if key.public_key_raw() == leaf.public_key.as_slice() => {
+            if key.algorithm() != config.algorithm.key_algorithm() {
+                return Some(format!(
+                    "Vaultwarden certificate uses {}; the configured algorithm is {}",
+                    key.algorithm().label(),
+                    config.algorithm.label()
+                ));
+            }
+        }
         Ok(_) => return Some("Vaultwarden key does not match its certificate".into()),
         Err(_) => return Some("Vaultwarden key cannot be read".into()),
     }
@@ -1116,8 +1742,8 @@ fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(St
             date(ca.parts.not_before)
         );
     }
-    let key =
-        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generating the Vaultwarden key")?;
+    let key = KeyPair::generate_for(config.algorithm.rcgen())
+        .context("generating the Vaultwarden key")?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, config.hostname.as_str());
