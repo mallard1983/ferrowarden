@@ -210,17 +210,37 @@ impl KeyPolicy {
     }
 
     /// Whether `version` is this policy's fingerprint, under the algorithm it
-    /// names (a bare hex value is the SHA-256 of release 0.3.x). Anything
-    /// else, malformed values included, is not.
+    /// names. A bare hex value is what release 0.3.x gave out: the SHA-256 of
+    /// its own input, [`Self::canonical_0_3`]. Anything else, malformed values
+    /// included, is not.
     pub fn has_fingerprint(&self, version: &str) -> bool {
         use crate::digest::{Algorithm, Tagged};
-        Tagged::parse(version, Some(Algorithm::Sha256))
-            .is_some_and(|given| given == Tagged::of(given.algorithm(), &self.canonical()))
+        let Some(given) = Tagged::parse(version, Some(Algorithm::Sha256)) else {
+            return false;
+        };
+        let input = match given.algorithm() {
+            Algorithm::Sha384 => self.canonical(),
+            Algorithm::Sha256 => self.canonical_0_3(),
+        };
+        given == Tagged::of(given.algorithm(), &input)
     }
 
     fn canonical(&self) -> Vec<u8> {
         json!({
             "purpose": "ferrowarden.key-policy.v1",
+            "policy": self.to_json(),
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// What release 0.3.x hashed for `policy_version`: the policy with its
+    /// `policy_set` flag. Every key that loads in this release has a policy,
+    /// which is what that flag said, so it is `true`.
+    fn canonical_0_3(&self) -> Vec<u8> {
+        json!({
+            "purpose": "ferrowarden.key-policy.v1",
+            "policy_set": true,
             "policy": self.to_json(),
         })
         .to_string()

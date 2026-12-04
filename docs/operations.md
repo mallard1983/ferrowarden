@@ -168,10 +168,10 @@ Release 0.3.x stored a token's SHA-256 as bare hex. This release reads such an e
 
 ```sh
 docker compose stop ferrowarden
-docker run --rm -v ferrowarden_ferrowarden-keys:/data alpine sh -c 'f=/data/agent_keys.json; sed "s/\"token_hash\": \"sha256:/\"token_hash\": \"/" "$f" > /tmp/k && cat /tmp/k > "$f"'
+docker run --rm -v ferrowarden_ferrowarden-keys:/data alpine sh -c 'set -e; f=/data/agent_keys.json; cp -p "$f" "$f.untagged"; sed "s/\"token_hash\": \"sha256:/\"token_hash\": \"/" "$f" > "$f.untagged"; [ "$(grep -c "\"token_hash\"" "$f")" = "$(grep -c "\"token_hash\"" "$f.untagged")" ]; sync; mv "$f.untagged" "$f"'
 ```
 
-The file keeps its owner and mode (it is rewritten in place). The keys made by 0.3.x then work in 0.3.x, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
+The new file is written beside the old one, with its owner and mode, checked to hold as many entries, and then renamed over it in one step, so an interrupted or failed run leaves the key file as it was (and at most an `agent_keys.json.untagged` to delete). The keys made by 0.3.x then work in 0.3.x, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
 
 ### Staged rollout with scoped keys
 

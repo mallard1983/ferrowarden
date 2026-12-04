@@ -32,7 +32,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Removed
 
-- **Key files written by 0.1.0.** Their entries have no policy; they used to load as deny-all with `policy_set: false`. Such an entry now stops the start with an error that names it. With it go `policy_set` in the key API and the admin UI, the `policy_set` label of `ferrowarden_agent_keys`, and `keys_without_policy` in the `startup` event. A key's `policy_version` changes value once, because the flag is no longer part of it.
+- **Key files written by 0.1.0.** Their entries have no policy; they used to load as deny-all with `policy_set: false`. Such an entry now stops the start with an error that names it. With it go `policy_set` in the key API and the admin UI, the `policy_set` label of `ferrowarden_agent_keys`, and `keys_without_policy` in the `startup` event. A key's `policy_version` changes value, because the flag is no longer part of it; a `base` that 0.3.x gave out is still accepted for the same policy (see Upgrading).
 - `FerroError::VaultClient`, which nothing produced, and checks that cannot fail; see the audit.
 
 ### Upgrading

@@ -1015,17 +1015,18 @@ fn the_policy_fingerprint_names_sha384_and_accepts_the_bare_sha256_of_0_3() {
         "{v}"
     );
     assert!(p.has_fingerprint(&v));
-    // What release 0.3.x gave out: the bare SHA-256 hex of the same text.
-    let canonical = serde_json::json!({
-        "purpose": "ferrowarden.key-policy.v1",
-        "policy": p.to_json(),
-    })
-    .to_string();
-    let legacy: String = Sha256::digest(canonical.as_bytes())
+    // What release 0.3.x gave out for this policy: the SHA-256 of exactly
+    // these bytes (its input had `policy_set`, true for every key with a
+    // policy; serde_json writes object keys sorted).
+    const INPUT_0_3: &str = r#"{"policy":{"approval":[],"create":[],"credentials":["a_*"],"methods":["GET"],"rotate":[]},"policy_set":true,"purpose":"ferrowarden.key-policy.v1"}"#;
+    const VERSION_0_3: &str = "5d3cfb8944ba57886010ea6d5b669161a36689d860f8da31822b46922ac972e4";
+    assert_eq!(p.canonical_0_3(), INPUT_0_3.as_bytes());
+    let legacy: String = Sha256::digest(INPUT_0_3.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    assert!(p.has_fingerprint(&legacy));
+    assert_eq!(legacy, VERSION_0_3);
+    assert!(p.has_fingerprint(VERSION_0_3));
     assert!(p.has_fingerprint(&format!("sha256:{legacy}")));
     // Another policy's version, a changed digit, other shapes: no.
     let other = pol(&["b_*"], &["GET"]);
