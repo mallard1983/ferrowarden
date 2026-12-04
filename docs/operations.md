@@ -164,37 +164,14 @@ A key written by 0.1.0 that was never given a policy has no `credentials` and `m
 
 Release 0.3.x stored a token's SHA-256 as bare hex. This release reads such an entry as `sha256:<hex>`, so the key keeps working, and writes it back that way the next time the key file is saved (any create, revoke or policy change). A new key is stored as `sha384:<hex>`. An old key cannot move to SHA-384 by itself, since that needs the token: startup logs how many keys are still SHA-256, and replacing one (create a new key, give the agent its token, revoke the old one) stores SHA-384.
 
-0.3.x reads `token_hash` as plain text, so once the file has been saved by this release, 0.3.x starts but none of its keys authenticate. Restoring a backup from before the upgrade loses every key change made since. To go back without losing them, take the tag off the old keys, with the stack stopped (`ferrowarden_ferrowarden-keys` is the volume for Compose project `ferrowarden`; use yours):
+0.3.x reads `token_hash` as plain text, so once the file has been saved by this release, 0.3.x starts but none of its keys authenticate. Restoring a backup from before the upgrade loses every key change made since. To go back without losing them, take the tag off the old keys with this release's own command, before you switch the image back:
 
 ```sh
-docker compose stop ferrowarden && docker run --rm -i -v ferrowarden_ferrowarden-keys:/data python:3.13-alpine python3 - <<'EOF'
-import json, os, tempfile
-f = "/data/agent_keys.json"
-with open(f) as src:
-    keys = json.load(src)
-for key in keys:
-    if key["token_hash"].startswith("sha256:"):
-        key["token_hash"] = key["token_hash"][len("sha256:"):]
-assert not any(k["token_hash"].startswith("sha256:") for k in keys)
-st = os.stat(f)
-# A new file under a random name, created exclusively with mode 0600.
-fd, t = tempfile.mkstemp(dir=os.path.dirname(f), prefix=".agent_keys.json.")
-try:
-    os.fchown(fd, st.st_uid, st.st_gid)
-    with os.fdopen(fd, "w") as out:
-        json.dump(keys, out, indent=2)
-        out.flush()
-        os.fsync(out.fileno())
-    os.chmod(t, st.st_mode & 0o7777)
-    os.replace(t, f)
-except BaseException:
-    os.unlink(t)
-    raise
-print(f"{len(keys)} key(s); the sha256: tag is off")
-EOF
+docker compose stop ferrowarden
+docker compose run --rm --no-deps ferrowarden keys untag-sha256
 ```
 
-The conversion runs only if Ferrowarden stopped, so nothing writes the file meanwhile. It parses the file as JSON, so the layout does not matter, and changes nothing but the `token_hash` values: every other field stays as it was, in its order. The new file is created beside the old one under a random name, exclusively and with mode 0600 before anything is written to it, given the old file's owner, and renamed over it in one step once no `sha256:` tag is left. A run that fails leaves the key file as it was and removes its new file; only a run killed outright can leave a `.agent_keys.json.*` file (mode 0600) to delete. The keys made by 0.3.x then work in 0.3.x, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
+`keys untag-sha256` runs in the Ferrowarden image you already run, as the same user and with the same configuration, so it reads the key file at `keys_file` and nothing else is given to another program. Run it only with Ferrowarden stopped, so nothing writes the file meanwhile. It reads the file as startup does (a file that does not load is refused and left as it was), writes each key made before 0.4.0 with its bare SHA-256 hex as 0.3.x wrote it, and changes nothing else: the policies stay as they are. The new file is written the way Ferrowarden always writes it, to a new owner-only (0600) file beside the old one, renamed over it in one step. It prints how many keys it found and how many are from before 0.4.0, and writes nothing when there are none or the file is already untagged, so running it twice is harmless. Then start 0.3.x: the keys made by 0.3.x work, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
 
 ### Staged rollout with scoped keys
 

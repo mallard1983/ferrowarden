@@ -58,12 +58,11 @@ fn a_key_file_written_by_release_0_3_loads_and_is_saved_tagged() {
     // The next save writes it tagged, and it loads the same again.
     save(&path, &keys).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    // This exact text is what docs/operations.md's way back to 0.3.x edits.
     let tagged_line = format!("\"token_hash\": \"sha256:{bare}\"");
     assert!(text.contains(&tagged_line), "{text}");
     assert_eq!(load(&path).unwrap()[0].token_hash, keys[0].token_hash);
-    // With the tag taken off, the entry is exactly what 0.3.x wrote, and this
-    // release reads it as the same key.
+    // With the tag taken off (what `keys untag-sha256` writes), the entry is
+    // exactly what 0.3.x wrote, and this release reads it as the same key.
     let untagged = text.replace(&tagged_line, &format!("\"token_hash\": \"{bare}\""));
     std::fs::write(&path, untagged).unwrap();
     assert_eq!(load(&path).unwrap()[0].token_hash, keys[0].token_hash);
@@ -639,4 +638,143 @@ fn a_bare_file_name_is_written_in_the_current_directory() {
     let _ = std::fs::remove_file(&name);
     wrote.unwrap();
     assert_eq!(read.unwrap(), b"data");
+}
+
+// ── keys untag-sha256: the way back to 0.3.x ─────────────────────────────────
+
+/// A key file as this release saves it after loading a 0.3.x file and adding
+/// a key: one `sha256:` entry, one `sha384:` entry. Returns the bare hex of
+/// the old one.
+fn a_key_file_with_an_old_and_a_new_key(path: &Path) -> String {
+    let policy = KeyPolicy {
+        credentials: vec!["a_*".into()],
+        methods: vec!["GET".into()],
+        ..KeyPolicy::default()
+    };
+    let at = "2024-01-01T00:00:00Z".parse().unwrap();
+    let old = StoredKey::new(
+        "old".into(),
+        "old".into(),
+        legacy_hash_token("old-token"),
+        at,
+        &policy,
+    );
+    let new = StoredKey::new(
+        "new".into(),
+        "new".into(),
+        hash_token("new-token"),
+        at,
+        &policy,
+    );
+    save(path, &[old, new]).unwrap();
+    legacy_hash_token("old-token")
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn untag_sha256_writes_the_old_keys_as_0_3_wrote_them_and_keeps_the_rest() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    let bare = a_key_file_with_an_old_and_a_new_key(&path);
+
+    let done = untag_sha256(&path).unwrap();
+    assert_eq!(
+        done,
+        Untagged {
+            keys: 2,
+            sha256: 1,
+            written: true
+        }
+    );
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(&format!("\"token_hash\": \"{bare}\"")),
+        "{text}"
+    );
+    assert!(!text.contains("sha256:"), "{text}");
+    assert!(text.contains(&format!("\"token_hash\": \"{}\"", hash_token("new-token"))));
+    // This release still reads the file, as the same two keys and policies.
+    let keys = load(&path).unwrap();
+    assert_eq!(keys[0].token_hash, legacy_hash_token("old-token"));
+    assert_eq!(keys[1].token_hash, hash_token("new-token"));
+    assert_eq!(keys[0].policy(), keys[1].policy());
+    assert_eq!(keys[0].credentials, vec!["a_*".to_string()]);
+    // No temporary file is left beside it.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn untag_sha256_run_again_or_without_old_keys_writes_nothing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    a_key_file_with_an_old_and_a_new_key(&path);
+    untag_sha256(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let again = untag_sha256(&path).unwrap();
+    assert_eq!((again.sha256, again.written), (1, false));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // Only keys made by this release: nothing to do, whatever the layout.
+    let compact = format!(
+        r#"[{{"id":"n","name":"n","token_hash":"{}","created_at":"2024-01-01T00:00:00Z","credentials":["a_*"],"methods":["GET"]}}]"#,
+        hash_token("new-token")
+    );
+    std::fs::write(&path, &compact).unwrap();
+    let none = untag_sha256(&path).unwrap();
+    assert_eq!((none.keys, none.sha256, none.written), (1, 0, false));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), compact);
+}
+
+#[test]
+fn untag_sha256_refuses_a_missing_or_unreadable_key_file() {
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join("keys.json");
+    let err = untag_sha256(&missing).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(!missing.exists());
+
+    std::fs::write(&missing, "not json").unwrap();
+    assert!(untag_sha256(&missing).is_err());
+    assert_eq!(std::fs::read_to_string(&missing).unwrap(), "not json");
+}
+
+#[test]
+fn the_keys_command_runs_only_untag_sha256_on_a_configured_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    a_key_file_with_an_old_and_a_new_key(&path);
+    let run = |args: &[&str], path: Option<&Path>| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_cli_at(&args, path, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+
+    let (code, _, err) = run(&[], Some(&path));
+    assert_eq!(code, 2);
+    assert!(err.contains("usage: ferrowarden keys untag-sha256"));
+    assert_eq!(run(&["untag-sha256", "x"], Some(&path)).0, 2);
+    let (code, _, err) = run(&["untag-sha256"], None);
+    assert_eq!(code, 1);
+    assert!(err.contains("keys_file"), "{err}");
+
+    let (code, out, _) = run(&["untag-sha256"], Some(&path));
+    assert_eq!(code, 0);
+    assert!(out.contains("took the sha256: tag off the 1"), "{out}");
+    let (code, out, _) = run(&["untag-sha256"], Some(&path));
+    assert_eq!(code, 0);
+    assert!(out.contains("already has no sha256: tag"), "{out}");
 }

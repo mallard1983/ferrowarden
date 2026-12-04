@@ -439,7 +439,7 @@ A card value is never sent without a human's approval of that exact request.
 
 ## Security event log
 
-Every security-relevant action of the running server produces one structured event with a stable schema (see [events.md](events.md)). The one exception: enrolling or removing an approver (`ferrowarden approver`) or a local account (`ferrowarden ui-account`) from the command line runs as a separate process and is not an event ([events.md](events.md#actions)):
+Every security-relevant action of the running server produces one structured event with a stable schema (see [events.md](events.md)). The one exception: enrolling or removing an approver (`ferrowarden approver`) or a local account (`ferrowarden ui-account`) from the command line, and taking the tag off the keys made before 0.4.0 to go back to 0.3.x (`ferrowarden keys untag-sha256`, with the server stopped), run as a separate process and are not events ([events.md](events.md#actions)):
 
 - every forwarded request (agent key id and name, method, target URL as the agent sent it, credential names, outcome, a reason code when it failed, the HTTP status, duration);
 - failed agent and admin authentication (missing or invalid key), with source IP and request ID;

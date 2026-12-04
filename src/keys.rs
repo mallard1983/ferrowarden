@@ -275,6 +275,132 @@ pub fn save(path: &Path, keys: &[StoredKey]) -> io::Result<()> {
     write_atomic(path, json.as_bytes())
 }
 
+/// What [`untag_sha256`] found and did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Untagged {
+    /// Keys in the file.
+    pub keys: usize,
+    /// Keys made before 0.4.0 (SHA-256), now written as bare hex.
+    pub sha256: usize,
+    /// Whether the file was rewritten: false when it already held exactly
+    /// what would be written.
+    pub written: bool,
+}
+
+/// Write the key file at `path` so that release 0.3.x, which compares
+/// `token_hash` with a bare SHA-256 hex, authenticates the keys made before
+/// 0.4.0 again: their `sha256:` tag is taken off (docs/operations.md, going
+/// back to 0.3.x). The file is read like at startup and written by
+/// [`save`]'s private writer: every other field is kept, and the new file is
+/// owner-only and replaces the old one in one step. `sha384:` entries (keys
+/// made by this release) are left as they are: 0.3.x loads them but they
+/// never authenticate there. Nothing is written when the file has no
+/// SHA-256 key or already holds exactly what would be written. A missing key
+/// file is an error, not an empty store.
+pub fn untag_sha256(path: &Path) -> io::Result<Untagged> {
+    if !path.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("key file {}: does not exist", path.display()),
+        ));
+    }
+    let mut keys = load(path)?;
+    let mut sha256 = 0;
+    for key in &mut keys {
+        if let Some(bare) = key.token_hash.strip_prefix("sha256:") {
+            key.token_hash = bare.to_string();
+            sha256 += 1;
+        }
+    }
+    let json = serde_json::to_string_pretty(&keys)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let written = sha256 > 0 && std::fs::read(path)? != json.as_bytes();
+    if written {
+        // data-inventory: agent-keys-file
+        write_atomic(path, json.as_bytes())?;
+    }
+    Ok(Untagged {
+        keys: keys.len(),
+        sha256,
+        written,
+    })
+}
+
+/// `ferrowarden keys untag-sha256`: [`untag_sha256`] on the configured key
+/// file. Run with Ferrowarden stopped, from this release's image
+/// (`docker compose run --rm --no-deps ferrowarden keys untag-sha256`).
+pub fn run_cli(args: &[String]) -> i32 {
+    if args != ["untag-sha256"] {
+        // The usage, before reading any configuration.
+        return run_cli_at(args, None, &mut io::stdout(), &mut io::stderr());
+    }
+    let config = match crate::config::Config::load_for_healthcheck() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ferrowarden keys: cannot load the configuration: {e}");
+            return 1;
+        }
+    };
+    run_cli_at(
+        args,
+        config.keys_file.as_deref(),
+        &mut io::stdout(),
+        &mut io::stderr(),
+    )
+}
+
+/// [`run_cli`] with the key file's path and the output streams given.
+pub fn run_cli_at(
+    args: &[String],
+    path: Option<&Path>,
+    out: &mut dyn io::Write,
+    err: &mut dyn io::Write,
+) -> i32 {
+    let rest: Vec<&str> = args.iter().map(String::as_str).collect();
+    if rest != ["untag-sha256"] {
+        let _ = writeln!(err, "usage: ferrowarden keys untag-sha256");
+        return 2;
+    }
+    let Some(path) = path else {
+        let _ = writeln!(
+            err,
+            "ferrowarden keys: no key file: keys_file (FERROWARDEN_KEYS_FILE) is not set"
+        );
+        return 1;
+    };
+    match untag_sha256(path) {
+        Ok(Untagged {
+            keys, sha256: 0, ..
+        }) => {
+            let _ = writeln!(
+                out,
+                "{keys} key(s), none made before 0.4.0: the key file is unchanged. Keys made by 0.4.0 (sha384:) do not work in 0.3.x."
+            );
+            0
+        }
+        Ok(Untagged {
+            keys,
+            sha256,
+            written,
+        }) => {
+            let done = if written {
+                "took the sha256: tag off"
+            } else {
+                "the key file already has no sha256: tag on"
+            };
+            let _ = writeln!(
+                out,
+                "{keys} key(s); {done} the {sha256} made before 0.4.0, which work in 0.3.x. Keys made by 0.4.0 (sha384:) do not."
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "ferrowarden keys: {e}");
+            1
+        }
+    }
+}
+
 /// Replace the file at `path` with `data`, atomically: the data goes to a
 /// fresh, randomly named, owner-only temporary file next to it (created
 /// exclusively, so an existing entry or symlink is never opened), is synced,
