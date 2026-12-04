@@ -630,6 +630,8 @@ docker compose up -d        # a new CA, a new certificate, and a bundle with the
 docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt
 ```
 
+In both cases `traefik` stays stopped until `internal-certs` has issued the new certificate and copied it to `traefik`'s volume: `docker compose up -d` starts it only after `internal-certs` exits successfully. If `up` reports that `internal-certs` failed, the web vault stays down; fix what its log names and run `docker compose up -d` again. Do not start or restart `traefik` by hand in between, as it would serve whatever its volume still holds, and do not change any client's trust until the check below passes.
+
 Then, on every client that imported the old CA (browsers, operating systems, the Bitwarden CLI, other services), **remove the old CA from the trust store** and import `vault-ca.crt`. Check the result: the bundle holds one certificate, and the certificate `traefik` serves for the name `vaultwarden` (the one Ferrowarden gets, whatever the web vault serves) is rejected under the old CA and accepted under the new one (the published vault is at `127.0.0.1:8443` by default; use your `VAULTWARDEN_PUBLISH` and port; `-no-CAstore` needs OpenSSL 3.0 or later, an ML-DSA-87 CA 3.5 or later):
 
 ```sh
@@ -673,11 +675,20 @@ done
 
 # Keep this copy apart from /backup (other media, or encrypt it)
 sudo cp -a secrets/. /backup-secrets/   # Linux: the files are owned by UID 999
-# With VAULTWARDEN_WEB_CERT_DIR: the web vault's own certificate and key, from the directory
-# .env names (its contents, so a second backup replaces the first instead of nesting).
+# With VAULTWARDEN_WEB_CERT_DIR: the web vault's own certificate and key. web_cert_dir
+# (below) asks Compose where traefik's /web comes from, so quoting and interpolation in
+# .env are read as Compose reads them; it prints nothing when /web is the default volume.
+# The contents are copied, so a second backup replaces the first instead of nesting.
 # It holds a key: keep /backup-web-cert with /backup-secrets, apart from /backup.
-WEB_CERT_DIR="$(sed -n 's/^VAULTWARDEN_WEB_CERT_DIR=//p' .env)"
-[ -n "$WEB_CERT_DIR" ] && sudo cp -a "$WEB_CERT_DIR/." /backup-web-cert/
+web_cert_dir() {
+  docker compose create traefik > /dev/null 2>&1 || return 1
+  docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/web") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' \
+    "$(docker compose ps -aq traefik)"
+}
+WEB_CERT_DIR="$(web_cert_dir)" || echo "STOP: docker compose could not create traefik"
+if [ -n "$WEB_CERT_DIR" ]; then
+  sudo cp -a "$WEB_CERT_DIR/." /backup-web-cert/ || echo "STOP: the web vault's certificate was not backed up"
+fi
 docker compose up -d
 ```
 
@@ -699,10 +710,14 @@ sudo cp -a /backup-secrets/. ./secrets/
 sudo chown 999:999 secrets/*   # Linux only: the container runs as UID 999
 sudo chmod 600 secrets/*
 
-# With VAULTWARDEN_WEB_CERT_DIR (read from .env, so restore .env first): the web vault's
-# certificate, back into that directory (cp -a keeps root and mode 0600 on Linux)
-WEB_CERT_DIR="$(sed -n 's/^VAULTWARDEN_WEB_CERT_DIR=//p' .env)"
-[ -n "$WEB_CERT_DIR" ] && sudo mkdir -p "$WEB_CERT_DIR" && sudo cp -a /backup-web-cert/. "$WEB_CERT_DIR/"
+# With VAULTWARDEN_WEB_CERT_DIR (restore .env first): the web vault's certificate, back
+# into the directory Compose resolves (web_cert_dir, as defined for the backup above;
+# cp -a keeps root and mode 0600 on Linux). Do not start the stack if this fails.
+WEB_CERT_DIR="$(web_cert_dir)" || echo "STOP: docker compose could not create traefik"
+if [ -n "$WEB_CERT_DIR" ]; then
+  sudo mkdir -p "$WEB_CERT_DIR" && sudo cp -a /backup-web-cert/. "$WEB_CERT_DIR/" \
+    || echo "STOP: the web vault's certificate was not restored; do not start the stack"
+fi
 
 # Start the stack from the same directory (or with the same -p / COMPOSE_PROJECT_NAME)
 docker compose up -d
