@@ -361,26 +361,31 @@ pub struct KeyFileLock {
     _file: std::fs::File,
 }
 
+/// The sidecar lock of the store at `path`: the same path with `.lock`
+/// added (`agent_keys.json.lock`). A store is replaced by a rename, so it
+/// cannot itself be what is locked. The key file, the approver store and the
+/// local accounts all lock this way, and startup refuses a configuration in
+/// which any of these files is another one ([`crate::config::Config::check_store_paths`]).
+pub fn lock_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    let mut lock_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?
+        .to_os_string();
+    lock_name.push(".lock");
+    Ok(path.with_file_name(lock_name))
+}
+
 /// Take the [`KeyFileLock`] of the key file at `path`, without waiting: if
 /// another process holds it, this fails and says so. The lock file is
 /// created if missing (owner-only, empty; its directory too) and never
 /// removed: it holds nothing, and removing it would let two processes lock
 /// two different files.
 pub fn lock(path: &Path) -> io::Result<KeyFileLock> {
-    let dir = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            // data-inventory: agent-keys-lock
-            std::fs::create_dir_all(parent)?;
-            parent
-        }
-        _ => Path::new("."),
-    };
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?;
-    let mut lock_name = file_name.to_os_string();
-    lock_name.push(".lock");
-    let lock_path = dir.join(lock_name);
+    let lock_path = lock_path(path)?;
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        // data-inventory: agent-keys-lock
+        std::fs::create_dir_all(dir)?;
+    }
 
     // data-inventory: agent-keys-lock
     let mut opts = std::fs::OpenOptions::new();
@@ -434,6 +439,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if let Err(e) = config.check_store_paths(Some(crate::config::Store::Keys)) {
+        eprintln!("ferrowarden keys: {e}");
+        return 1;
+    }
     run_cli_at(
         args,
         config.keys_file.as_deref(),

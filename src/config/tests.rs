@@ -2134,6 +2134,47 @@ fn each_store_command_checks_only_the_pairs_that_hold_its_own_store() {
 }
 
 #[test]
+fn no_store_may_be_another_stores_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.approvers_file = Some(at("approvers.json"));
+    c.ui.local_accounts_file = Some(at("accounts.json"));
+    for only in [
+        None,
+        Some(Store::Keys),
+        Some(Store::Approvers),
+        Some(Store::LocalAccounts),
+    ] {
+        assert!(c.check_store_paths(only).is_ok(), "{only:?}");
+    }
+
+    // The approver store at the key file's lock: an approver save would
+    // replace the file the server holds its lock on.
+    c.approvers_file = Some(at("agent_keys.json.lock"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("the lock of keys_file"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+    assert!(c.check_store_paths(Some(Store::LocalAccounts)).is_ok());
+    assert!(c.validate().is_err());
+
+    // The key file at the approver store's lock.
+    c.approvers_file = Some(at("approvers.json"));
+    c.keys_file = Some(at("approvers.json.lock"));
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+
+    // The local accounts at the key file's lock.
+    c.keys_file = Some(at("agent_keys.json"));
+    c.ui.local_accounts_file = Some(at("agent_keys.json.lock"));
+    assert!(c.check_store_paths(Some(Store::LocalAccounts)).is_err());
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_ok());
+}
+
+#[test]
 fn debug_of_the_whole_config_shows_no_secret() {
     let admin = crate::test_values::random_secret();
     let metrics = crate::test_values::random_secret();

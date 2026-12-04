@@ -1616,6 +1616,7 @@ pub fn split_list(raw: &str) -> Vec<String> {
 /// A store of secrets that a command writes: see [`Config::check_store_paths`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Store {
+    Keys,
     Approvers,
     LocalAccounts,
 }
@@ -1782,9 +1783,10 @@ impl Config {
     }
 
     /// The key store, the approver store and the local accounts are three
-    /// different files. Startup checks every pair (`None`); the `approver`
-    /// and `ui-account` commands check the pairs that hold the store they
-    /// write, so a mistake in two other paths does not stop them.
+    /// different files, and none of them is another's sidecar lock
+    /// (`<file>.lock`). Startup checks every pair (`None`); the `approver`,
+    /// `ui-account` and `keys` commands check the pairs that hold the store
+    /// they write, so a mistake in two other paths does not stop them.
     pub fn check_store_paths(&self, only: Option<Store>) -> FerroResult<()> {
         let checks = |store: Store| only.is_none_or(|o| o == store);
         // The approver store holds TOTP secrets and the key store holds token
@@ -1832,6 +1834,41 @@ impl Config {
                     "ui.local_accounts_file resolves to the same file as the approver store: set ui.local_accounts_file to a different path"
                         .to_string(),
                 ));
+            }
+        }
+
+        // Each store is replaced by a rename under its own sidecar lock
+        // (`<file>.lock`, [`crate::keys::lock_path`]): a store at another's lock
+        // would replace the file that lock is held on, and two processes could
+        // then hold "the" lock at once. Every one of these files must be its own.
+        let approvers =
+            crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref());
+        let accounts = crate::ui::local_accounts::store_path(
+            self.ui.local_accounts_file.as_deref(),
+            self.approvers_file.as_deref(),
+            self.keys_file.as_deref(),
+        );
+        let mut files: Vec<(Store, String, PathBuf)> = Vec::new();
+        for (store, name, path) in [
+            (Store::Keys, "keys_file", self.keys_file.clone()),
+            (Store::Approvers, "the approver store", approvers),
+            (Store::LocalAccounts, "ui.local_accounts_file", accounts),
+        ] {
+            let Some(path) = path else { continue };
+            if let Ok(lock) = crate::keys::lock_path(&path) {
+                files.push((store, format!("the lock of {name}"), lock));
+            }
+            files.push((store, name.to_string(), path));
+        }
+        for (i, (store_a, name_a, a)) in files.iter().enumerate() {
+            for (store_b, name_b, b) in &files[i + 1..] {
+                if (checks(*store_a) || checks(*store_b)) && crate::approvers::same_file(a, b) {
+                    return Err(FerroError::Config(format!(
+                        "{name_a} ({}) and {name_b} ({}) resolve to the same file: give each store its own path",
+                        a.display(),
+                        b.display()
+                    )));
+                }
             }
         }
         Ok(())

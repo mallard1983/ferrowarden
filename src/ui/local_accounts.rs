@@ -290,12 +290,7 @@ impl LocalAccounts {
         };
         // The sidecar lock file: the store itself is replaced by a rename, so
         // it cannot be the thing that is locked.
-        let mut lock_name = path
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?
-            .to_os_string();
-        lock_name.push(".lock");
-        let lock_path = path.with_file_name(lock_name);
+        let lock_path = crate::keys::lock_path(path)?;
         if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             // data-inventory: ui-accounts-file
             std::fs::create_dir_all(dir)?;
