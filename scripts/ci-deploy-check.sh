@@ -1388,7 +1388,10 @@ stage_upgrade() {
     switch_tree
     COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
     # CHANGELOG.md, [Unreleased] > Upgrading: pull the new files, rebuild,
-    # restart: `docker compose up -d --build`.
+    # restart: `docker compose up -d --build`, and nothing else. traefik, which
+    # serves the certificate and loads it only at start, is new in this
+    # release, so Compose creates it after internal-certs has issued the P-384
+    # certificate; check_served_p384 below shows no restart is needed.
     say "docker compose up -d --build (the documented upgrade)"
     dc up -d --build
     load_long_running

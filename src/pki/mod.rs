@@ -132,9 +132,12 @@ const CA_KEY: &str = "ca.key";
 const CA_NEXT_CRT: &str = "ca-next.crt";
 const CA_NEXT_KEY: &str = "ca-next.key";
 const CA_PREVIOUS_CRT: &str = "ca-previous.crt";
-/// When the current next CA was first seen in the published bundle:
-/// `<unix seconds> <lowercase hex SHA-256 of its certificate DER>`.
+/// When the current next CA was first published:
+/// `<unix seconds> <lowercase hex SHA-256 of its certificate DER>`, followed by
+/// ` pending` from just before the bundle is written until just after.
 const CA_NEXT_PUBLISHED: &str = "ca-next.published";
+/// Held by a run for its whole length, so two runs never interleave.
+const PKI_LOCK: &str = "internal-certs.lock";
 const SERVER_CRT: &str = "vaultwarden.crt";
 const SERVER_KEY: &str = "vaultwarden.key";
 const SERVER_SANS: &str = "vaultwarden.sans";
@@ -472,7 +475,7 @@ impl PkiConfig {
 pub fn run_from_env() -> i32 {
     let outcome = PkiConfig::from_env().and_then(|config| {
         let mut out = std::io::stdout().lock();
-        run(&config, SystemTime::now(), &mut out)
+        run(&config, &SystemTime::now, &mut out)
     });
     match outcome {
         Ok(()) => 0,
@@ -535,12 +538,22 @@ fn checkpoint() -> Result<()> {
 }
 
 /// Create or renew the CA and the Vaultwarden certificate, and publish the CA
-/// certificates. Progress lines go to `log`; key material never does.
-pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<()> {
+/// certificates. Progress lines go to `log`; key material never does. `clock`
+/// is read once, after the lock on `PKI_DIR` is held, so time spent waiting for
+/// another run does not count toward any interval this run records.
+pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Write) -> Result<()> {
     let sans = config.san_string();
     let pki = &config.pki_dir;
     // data-inventory: pki-dir
     fs::create_dir_all(pki).with_context(|| format!("creating {}", pki.display()))?;
+    // One run at a time: a run by hand and the one at stack start can share
+    // the volume, and the steps below are a sequence of file writes, not one
+    // transaction (a run that replaced the next CA under another that was
+    // switching to it could install a key that is not its certificate's).
+    // Held until `run` returns; the operating system releases it if the
+    // process dies.
+    let _lock = lock_pki_dir(pki, log)?;
+    let now = clock();
     let paths = Paths::new(pki);
     let now_s = unix_secs(now)?;
 
@@ -885,6 +898,41 @@ pub fn run(config: &PkiConfig, now: SystemTime, log: &mut dyn Write) -> Result<(
     }
     say(log, "[certs] Done")?;
     Ok(())
+}
+
+/// Take the exclusive lock on `PKI_DIR/internal-certs.lock`, waiting (and
+/// saying so) while another run holds it.
+fn lock_pki_dir(pki: &Path, log: &mut dyn Write) -> Result<fs::File> {
+    let path = pki.join(PKI_LOCK);
+    // data-inventory: pki-lock
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            say(
+                log,
+                &format!(
+                    "[certs] Another internal-certs run holds {}; waiting for it to finish",
+                    path.display()
+                ),
+            )?;
+            file.lock()
+                .with_context(|| format!("locking {}", path.display()))?;
+        }
+        Err(fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", path.display()));
+        }
+    }
+    Ok(file)
 }
 
 fn say(log: &mut dyn Write, line: &str) -> Result<()> {
