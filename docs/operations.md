@@ -664,7 +664,10 @@ Compose prefixes volume names with the project name, which defaults to the direc
 
 Stop the stack first so the files are not written mid-copy. The secret files go to a **separate** destination from the volume archives (`/backup-secrets` below stands for other media or an encrypted store), so that one stolen backup never holds both the encrypted vault and the master password:
 
+Each block runs in a subshell with `set -e`: pasted into a terminal, it stops at the first command that fails, before `docker compose up -d`, and leaves the terminal open.
+
 ```sh
+( set -e
 docker compose down
 sudo mkdir -p /backup /backup-secrets /backup-web-cert
 
@@ -675,26 +678,30 @@ done
 
 # Keep this copy apart from /backup (other media, or encrypt it)
 sudo cp -a secrets/. /backup-secrets/   # Linux: the files are owned by UID 999
+
 # With VAULTWARDEN_WEB_CERT_DIR: the web vault's own certificate and key. web_cert_dir
-# (below) asks Compose where traefik's /web comes from, so quoting and interpolation in
-# .env are read as Compose reads them; it prints nothing when /web is the default volume.
-# The contents are copied, so a second backup replaces the first instead of nesting.
+# asks Compose where traefik's /web comes from, so quoting and interpolation in .env are
+# read as Compose reads them; it prints nothing when /web is the default volume. The
+# contents are copied, so a second backup replaces the first instead of nesting.
 # It holds a key: keep /backup-web-cert with /backup-secrets, apart from /backup.
 web_cert_dir() {
-  docker compose create traefik > /dev/null 2>&1 || return 1
+  docker compose create traefik > /dev/null
   docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/web") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' \
     "$(docker compose ps -aq traefik)"
 }
-WEB_CERT_DIR="$(web_cert_dir)" || echo "STOP: docker compose could not create traefik"
+WEB_CERT_DIR="$(web_cert_dir)"
 if [ -n "$WEB_CERT_DIR" ]; then
-  sudo cp -a "$WEB_CERT_DIR/." /backup-web-cert/ || echo "STOP: the web vault's certificate was not backed up"
+  sudo cp -a "$WEB_CERT_DIR/." /backup-web-cert/
 fi
+
 docker compose up -d
+)
 ```
 
 ### Restoring
 
 ```sh
+( set -e
 # Stop the stack
 docker compose down
 
@@ -711,16 +718,21 @@ sudo chown 999:999 secrets/*   # Linux only: the container runs as UID 999
 sudo chmod 600 secrets/*
 
 # With VAULTWARDEN_WEB_CERT_DIR (restore .env first): the web vault's certificate, back
-# into the directory Compose resolves (web_cert_dir, as defined for the backup above;
-# cp -a keeps root and mode 0600 on Linux). Do not start the stack if this fails.
-WEB_CERT_DIR="$(web_cert_dir)" || echo "STOP: docker compose could not create traefik"
+# into the directory Compose resolves (cp -a keeps root and mode 0600 on Linux).
+web_cert_dir() {
+  docker compose create traefik > /dev/null
+  docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/web") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' \
+    "$(docker compose ps -aq traefik)"
+}
+WEB_CERT_DIR="$(web_cert_dir)"
 if [ -n "$WEB_CERT_DIR" ]; then
-  sudo mkdir -p "$WEB_CERT_DIR" && sudo cp -a /backup-web-cert/. "$WEB_CERT_DIR/" \
-    || echo "STOP: the web vault's certificate was not restored; do not start the stack"
+  sudo mkdir -p "$WEB_CERT_DIR"
+  sudo cp -a /backup-web-cert/. "$WEB_CERT_DIR/"
 fi
 
 # Start the stack from the same directory (or with the same -p / COMPOSE_PROJECT_NAME)
 docker compose up -d
+)
 ```
 
 Start the stack under the same Compose project name as the backup. A different name creates new, empty `<project>_…` volumes and ignores the ones you just restored. After the restore, check that `agent_keys.json` is owned by 999 (the Ferrowarden image has no shell, so look with a throwaway container): `docker run --rm -v ferrowarden_ferrowarden-keys:/data:ro alpine ls -ln /data`.
