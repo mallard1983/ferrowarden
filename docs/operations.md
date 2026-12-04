@@ -726,6 +726,9 @@ docker compose down
 # Restore the volumes (the archives carry the original owners and modes).
 # The PKI archive is optional: without it the internal-pki volume is left as it is, and
 # internal-certs makes a new CA on the next up if the volume holds none (a new host).
+# Then every client that imported the old ca.crt rejects the vault until it imports the
+# new bundle (docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt; see
+# "Importing a bundle of two CAs" in docs/tls.md).
 for vol in vaultwarden-data ferrowarden-keys internal-pki; do
   if [ "$vol" = internal-pki ] && [ ! -e "/backup/${vol}.tar.gz" ]; then
     echo "No /backup/${vol}.tar.gz: skipping it"
