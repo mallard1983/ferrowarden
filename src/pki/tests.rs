@@ -2473,6 +2473,16 @@ fn a_p256_install_is_moved_to_p384_through_the_rollover() {
     assert_eq!(bundle[1].as_ref(), next_der.as_ref());
     let overlap_leaf = read(&d, "vaultwarden.crt");
     assert!(leaf_ok(&d, &overlap_leaf, t0));
+    // The 30 days count from this run, which saw the next CA in the bundle.
+    assert_eq!(
+        String::from_utf8(read(&d, "ca-next.published")).unwrap(),
+        format!(
+            "{} {}
+",
+            secs(t0),
+            cert_digest(&next_der)
+        )
+    );
 
     // Day 29: nothing changes; the log says when the switch happens.
     let settled = snapshot(&d);
@@ -2489,6 +2499,7 @@ fn a_p256_install_is_moved_to_p384_through_the_rollover() {
     assert_eq!(der_of(&read(&d, "ca.crt")).as_ref(), next_der.as_ref());
     assert_eq!(read(&d, "ca-previous.crt"), old_ca);
     assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+    assert!(!exists(&d, "ca-next.published"));
     assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
     assert_pair(
         &d,
@@ -2560,8 +2571,28 @@ fn put_p256_next_ca(d: &Dirs) {
     }
 }
 
+/// A copy of both directories in a new temporary directory.
+fn clone_dirs(d: &Dirs) -> Dirs {
+    let copy = dirs();
+    for (from, to) in [(&d.pki, &copy.pki), (&d.public, &copy.public)] {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+    copy
+}
+
+/// The names of the files in both directories.
+fn file_names(d: &Dirs) -> BTreeSet<String> {
+    snapshot(d).into_keys().collect()
+}
+
 #[test]
-fn a_p256_next_ca_left_by_an_older_release_is_replaced_by_a_p384_one() {
+fn a_p256_next_ca_left_by_an_older_release_is_removed_and_replaced_only_when_one_is_due() {
+    // Outside the renewal window: the current CA is P-384 and nothing else is
+    // due, so the wrong-algorithm next CA is removed and no other is made.
     let d = dirs();
     let c = config(&d, LOCAL);
     run_logged(&c, base()).unwrap();
@@ -2575,7 +2606,28 @@ fn a_p256_next_ca_left_by_an_older_release_is_replaced_by_a_p384_one() {
         log.contains("The next CA ferrowarden-internal-ca uses ECDSA P-256 with SHA-256, but the configured algorithm (PKI_ALGORITHM) is ecdsa-p384"),
         "{log}"
     );
-    assert!(log.contains("must import the bundle again"), "{log}");
+    assert!(
+        log.contains("so it is removed. A new next CA is made in this run when one is due"),
+        "{log}"
+    );
+    assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+    assert!(!exists(&d, "ca-next.published"));
+    let bundle = published(&d);
+    assert_eq!(bundle.len(), 1);
+    assert_eq!(bundle[0].as_ref(), current_ca(&d).der.as_ref());
+    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    let settled = snapshot(&d);
+    run_logged(&c, base() + days(11)).unwrap();
+    assert_eq!(snapshot(&d), settled);
+
+    // Inside the renewal window a new next CA is due, and is made in the same run.
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    put_p256_next_ca(&d);
+    let old_next = der_of(&read(&d, "ca-next.crt"));
+    publish_ca(&d.public, &[current_ca(&d).der, old_next.clone()]).unwrap();
+    run_logged(&c, before_end(300)).unwrap();
     assert_pair(
         &d,
         "ca-next",
@@ -2583,62 +2635,74 @@ fn a_p256_next_ca_left_by_an_older_release_is_replaced_by_a_p384_one() {
         KeyAlgorithm::EcdsaP384,
     );
     assert_ne!(der_of(&read(&d, "ca-next.crt")).as_ref(), old_next.as_ref());
-    // The bundle holds the current CA and the new next CA, not the old next CA.
     let bundle = published(&d);
     assert_eq!(bundle.len(), 2);
-    assert_eq!(bundle[0].as_ref(), current_ca(&d).der.as_ref());
     assert_eq!(bundle[1].as_ref(), next_ca(&d).der.as_ref());
-    // The current CA is P-384, so nothing else is due: it is not switched out.
-    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
-    let settled = snapshot(&d);
-    run_logged(&c, base() + days(11)).unwrap();
-    assert_eq!(snapshot(&d), settled);
 }
 
 #[test]
-fn a_run_that_dies_while_replacing_a_wrong_algorithm_next_ca_is_finished_by_the_next_one() {
-    let mut crash_points = 0;
-    for stop_after in 0..10 {
-        let d = dirs();
-        let c = config(&d, LOCAL);
-        run_logged(&c, base()).unwrap();
-        put_p256_next_ca(&d);
-        let now = base() + days(10);
-        STOP_AFTER.with(|s| s.set(Some(stop_after)));
-        let crashed = run_logged(&c, now);
-        STOP_AFTER.with(|s| s.set(None));
-        if crashed.is_ok() {
-            break;
-        }
-        crash_points += 1;
-        // The key goes first: the certificate may be left without its key,
-        // never a key without a way to tell it is not wanted.
-        run_logged(&c, now).unwrap_or_else(|e| panic!("stop after {stop_after}: {e:#}"));
-        // A run that died after both removals leaves a settled install with
-        // no next CA (the current one is not due for renewal); the other
-        // point ends with the new P-384 next CA, as an uninterrupted run does.
-        // The old P-256 one is gone from the files and the bundle either way.
-        let old_next = der_of(&fs::read(fixture_dir().join("ca.crt")).unwrap());
-        assert!(
-            published(&d)
-                .iter()
-                .all(|c| c.as_ref() != old_next.as_ref()),
-            "stop after {stop_after}"
-        );
-        if exists(&d, "ca-next.crt") {
-            assert_pair(
-                &d,
-                "ca-next",
-                KeyAlgorithm::EcdsaP384,
-                KeyAlgorithm::EcdsaP384,
-            );
-            assert_eq!(published(&d).len(), 2, "stop after {stop_after}");
+fn a_run_that_dies_while_replacing_a_wrong_algorithm_next_ca_ends_as_an_uninterrupted_one() {
+    // `due` = inside the renewal window, so a new next CA is made; otherwise
+    // none is. Either way an interrupted run, finished by the next one, ends
+    // where an uninterrupted run does.
+    for due in [false, true] {
+        let now = if due {
+            before_end(300)
         } else {
-            assert!(!exists(&d, "ca-next.key"), "stop after {stop_after}");
-            assert_eq!(published(&d).len(), 1, "stop after {stop_after}");
+            base() + days(10)
+        };
+        let mut crash_points = 0;
+        for stop_after in 0..20 {
+            let d = dirs();
+            let c = config(&d, LOCAL);
+            run_logged(&c, base()).unwrap();
+            put_p256_next_ca(&d);
+            let old_next = der_of(&read(&d, "ca-next.crt"));
+            publish_ca(&d.public, &[current_ca(&d).der, old_next.clone()]).unwrap();
+            let whole = clone_dirs(&d);
+            let cw = config(&whole, LOCAL);
+            run_logged(&cw, now).unwrap();
+
+            STOP_AFTER.with(|s| s.set(Some(stop_after)));
+            let crashed = run_logged(&c, now);
+            STOP_AFTER.with(|s| s.set(None));
+            if crashed.is_ok() {
+                break;
+            }
+            crash_points += 1;
+            run_logged(&c, now).unwrap_or_else(|e| panic!("stop after {stop_after}: {e:#}"));
+            // The old P-256 next CA is gone from the files and the bundle.
+            assert!(
+                published(&d)
+                    .iter()
+                    .all(|c| c.as_ref() != old_next.as_ref()),
+                "due {due}, stop after {stop_after}"
+            );
+            assert_eq!(
+                file_names(&d),
+                file_names(&whole),
+                "due {due}, stop after {stop_after}"
+            );
+            assert_eq!(
+                published(&d).len(),
+                published(&whole).len(),
+                "due {due}, stop after {stop_after}"
+            );
+            if due {
+                assert_pair(
+                    &d,
+                    "ca-next",
+                    KeyAlgorithm::EcdsaP384,
+                    KeyAlgorithm::EcdsaP384,
+                );
+                assert!(exists(&d, "ca-next.published"));
+            } else {
+                // Nothing is random in this run: the same bytes.
+                assert_eq!(snapshot(&d), snapshot(&whole), "stop after {stop_after}");
+            }
         }
+        assert!(crash_points >= 3, "due {due}: {crash_points}");
     }
-    assert!(crash_points >= 2, "{crash_points}");
 }
 
 #[test]
@@ -2792,30 +2856,335 @@ fn changing_the_setting_moves_an_install_to_the_new_algorithm() {
     assert!(leaf_ok(&d, &overlap_leaf, base() + days(31)));
     assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), base() + days(31)));
 
-    // And back to P-384 the same way.
+    // And back to P-384: at once, in one run, because clients that cannot
+    // verify ML-DSA-87 never trusted this CA (see the rollback test). The
+    // P-384 CA that came first is still in `ca-previous.crt` with the ML-DSA-87 one.
+    let ml_ca = current_ca(&d).der;
     let back = config(&d, LOCAL);
     run_logged(&back, base() + days(40)).unwrap();
-    assert_pair(
-        &d,
-        "ca-next",
-        KeyAlgorithm::EcdsaP384,
-        KeyAlgorithm::EcdsaP384,
-    );
+    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.published"));
     assert_pair(
         &d,
         "vaultwarden",
         KeyAlgorithm::EcdsaP384,
-        KeyAlgorithm::MlDsa87,
+        KeyAlgorithm::EcdsaP384,
     );
     assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), base() + days(40)));
+    assert_eq!(published(&d).len(), 3);
+    assert_eq!(published(&d)[1].as_ref(), ml_ca.as_ref());
+    let settled = snapshot(&d);
     run_logged(&back, base() + days(70)).unwrap();
+    assert_eq!(snapshot(&d), settled);
+}
+
+#[test]
+fn the_thirty_days_count_from_the_first_publication_not_from_when_the_next_ca_was_made() {
+    let t0 = fixture_now();
+    let mut crashed_before_publishing = 0;
+    for stop_after in 0..8 {
+        let d = openssl_volume();
+        let c = config(&d, LOCAL);
+        // Day 0: the next CA pair is written and the run dies before the
+        // bundle is published.
+        STOP_AFTER.with(|s| s.set(Some(stop_after)));
+        let crashed = run_logged(&c, t0);
+        STOP_AFTER.with(|s| s.set(None));
+        if crashed.is_ok() {
+            break;
+        }
+        if d.public.join("ca.crt").exists() {
+            continue; // died after publishing: another scenario
+        }
+        assert!(exists(&d, "ca-next.crt"), "stop after {stop_after}");
+        crashed_before_publishing += 1;
+        let old_ca = der_of(&read(&d, "ca.crt"));
+
+        // Day 40: published for the first time (the switch waits for that).
+        let log = run_logged(&c, t0 + days(40)).unwrap();
+        assert!(log.contains("was not in the published ca.crt"), "{log}");
+        assert_eq!(published(&d).len(), 2);
+        let recorded = String::from_utf8(read(&d, "ca-next.published")).unwrap();
+        assert_eq!(
+            recorded,
+            format!(
+                "{} {}\n",
+                secs(t0 + days(40)),
+                cert_digest(&next_ca(&d).der)
+            )
+        );
+        // Day 41: one day of overlap is not 30.
+        let log = run_logged(&c, t0 + days(41)).unwrap();
+        assert!(
+            log.contains("Not switching to the next CA")
+                && log.contains(&date(secs(t0 + days(70)))),
+            "{log}"
+        );
+        assert_eq!(der_of(&read(&d, "ca.crt")).as_ref(), old_ca.as_ref());
+        // Day 69: still waiting. Republishing does not reset the clock.
+        fs::remove_file(d.public.join("ca.crt")).unwrap();
+        run_logged(&c, t0 + days(50)).unwrap();
+        assert_eq!(published(&d).len(), 2);
+        assert_eq!(
+            String::from_utf8(read(&d, "ca-next.published")).unwrap(),
+            recorded
+        );
+        run_logged(&c, t0 + days(69)).unwrap();
+        assert_eq!(der_of(&read(&d, "ca.crt")).as_ref(), old_ca.as_ref());
+        // Day 70: switched, and the record goes with the next CA.
+        let log = run_logged(&c, t0 + days(70)).unwrap();
+        assert!(log.contains("Switching to the next CA"), "{log}");
+        assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.published"));
+        assert_eq!(
+            read(&d, "ca-previous.crt"),
+            der_to_pem(&old_ca).into_bytes()
+        );
+    }
+    assert!(crashed_before_publishing >= 1);
+}
+
+#[test]
+fn the_publication_record_names_one_certificate_and_a_stale_one_is_overwritten() {
+    let d = openssl_volume();
+    let c = config(&d, LOCAL);
+    let t0 = fixture_now();
+    run_logged(&c, t0).unwrap();
+    let first = String::from_utf8(read(&d, "ca-next.published")).unwrap();
+    assert_eq!(
+        first,
+        format!("{} {}\n", secs(t0), cert_digest(&next_ca(&d).der))
+    );
+    // A record of another certificate (or garbage) says nothing about this one:
+    // it is written again, from this run.
+    for stale in [
+        format!("{} {}\n", secs(t0 - days(100)), "00".repeat(32)),
+        "garbage".to_string(),
+        String::new(),
+    ] {
+        fs::write(d.pki.join("ca-next.published"), &stale).unwrap();
+        run_logged(&c, t0 + days(5)).unwrap();
+        assert_eq!(
+            String::from_utf8(read(&d, "ca-next.published")).unwrap(),
+            format!("{} {}\n", secs(t0 + days(5)), cert_digest(&next_ca(&d).der))
+        );
+    }
+    // Nothing to record without a next CA: a leftover file is removed.
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    fs::write(d.pki.join("ca-next.published"), "1 aa\n").unwrap();
+    run_logged(&c, base() + days(1)).unwrap();
+    assert!(!exists(&d, "ca-next.published"));
+}
+
+#[test]
+fn going_back_from_ml_dsa_87_to_p384_switches_at_once() {
+    let d = dirs();
+    let ml = config_algo(&d, LOCAL, "ml-dsa-87");
+    run_logged(&ml, base()).unwrap();
+    let ml_ca = current_ca(&d).der;
+    let ml_leaf = read(&d, "vaultwarden.crt");
+
+    let now = base() + days(1);
+    let log = run_logged(&config(&d, LOCAL), now).unwrap();
+    assert!(
+        log.contains("Switching at once, without waiting for the next CA to be published")
+            && log.contains("clients that cannot verify ML-DSA-87 never trusted the current CA")
+            && log.contains("must import it again now"),
+        "{log}"
+    );
+    assert!(log.contains("Switching to the next CA"), "{log}");
     assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+    assert!(!exists(&d, "ca-next.published"));
     assert_pair(
         &d,
         "vaultwarden",
         KeyAlgorithm::EcdsaP384,
         KeyAlgorithm::EcdsaP384,
     );
+    let leaf = read(&d, "vaultwarden.crt");
+    let bundle = fs::read(d.public.join("ca.crt")).unwrap();
+    let certs = pems(&bundle);
+    assert_eq!(certs.len(), 2);
+    assert_eq!(certs[0].as_ref(), current_ca(&d).der.as_ref());
+    assert_eq!(
+        certs[1].as_ref(),
+        ml_ca.as_ref(),
+        "kept for those that can verify it"
+    );
+    assert_eq!(
+        der_of(&read(&d, "ca-previous.crt")).as_ref(),
+        ml_ca.as_ref()
+    );
+    // The new leaf verifies against the new CA alone, which a client without
+    // ML-DSA can use; the old ML-DSA leaf still verifies against the bundle.
+    assert!(verifies_with_bundle(
+        der_to_pem(&certs[0]).as_bytes(),
+        &leaf,
+        now,
+        "vaultwarden"
+    ));
+    assert!(verifies_with_bundle(&bundle, &ml_leaf, now, "vaultwarden"));
+    let settled = snapshot(&d);
+    run_logged(&config(&d, LOCAL), now + days(1)).unwrap();
+    assert_eq!(snapshot(&d), settled);
+
+    // The other direction still waits: only ML-DSA-87 to P-384 is immediate.
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    run_logged(&config_algo(&d, LOCAL, "ml-dsa-87"), now).unwrap();
+    assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+    assert!(exists(&d, "ca-next.crt"));
+}
+
+#[test]
+fn a_run_that_dies_anywhere_in_a_rollback_to_p384_is_finished_by_the_next_one() {
+    let now = base() + days(1);
+    let mut crash_points = 0;
+    for stop_after in 0..40 {
+        let d = dirs();
+        run_logged(&config_algo(&d, LOCAL, "ml-dsa-87"), base()).unwrap();
+        let c = config(&d, LOCAL);
+        STOP_AFTER.with(|s| s.set(Some(stop_after)));
+        let crashed = run_logged(&c, now);
+        STOP_AFTER.with(|s| s.set(None));
+        if crashed.is_ok() {
+            break;
+        }
+        crash_points += 1;
+        run_logged(&c, now).unwrap_or_else(|e| panic!("stop after {stop_after}: {e:#}"));
+        assert_pair(&d, "ca", KeyAlgorithm::EcdsaP384, KeyAlgorithm::EcdsaP384);
+        assert_pair(
+            &d,
+            "vaultwarden",
+            KeyAlgorithm::EcdsaP384,
+            KeyAlgorithm::EcdsaP384,
+        );
+        assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+        assert!(!exists(&d, "ca-next.published"), "stop after {stop_after}");
+        assert_eq!(published(&d).len(), 2, "stop after {stop_after}");
+        assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), now));
+    }
+    assert!(crash_points >= 9, "{crash_points}");
+}
+
+/// A P-256 install moved to P-384 (day 30), then to ML-DSA-87 (day 61): two
+/// switches inside the first previous CA's lifetime.
+fn two_switches() -> (Dirs, SystemTime) {
+    let d = openssl_volume();
+    let t0 = fixture_now();
+    run_logged(&config(&d, LOCAL), t0).unwrap();
+    run_logged(&config(&d, LOCAL), t0 + days(30)).unwrap();
+    let ml = config_algo(&d, LOCAL, "ml-dsa-87");
+    run_logged(&ml, t0 + days(31)).unwrap();
+    let at = t0 + days(61);
+    run_logged(&ml, at).unwrap();
+    (d, at)
+}
+
+#[test]
+fn a_second_switch_keeps_the_first_previous_ca() {
+    let (d, at) = two_switches();
+    let p256 = der_of(&fs::read(fixture_dir().join("ca.crt")).unwrap());
+    assert_pair(&d, "ca", KeyAlgorithm::MlDsa87, KeyAlgorithm::MlDsa87);
+    let previous = pems(&read(&d, "ca-previous.crt"));
+    assert_eq!(previous.len(), 2, "the P-384 CA and the P-256 CA");
+    let parts = der::parse_cert(&previous[0]).unwrap();
+    assert_eq!(
+        KeyAlgorithm::of_certificate(&parts),
+        KeyAlgorithm::EcdsaP384
+    );
+    assert_eq!(previous[1].as_ref(), p256.as_ref());
+    // The bundle: current, then the previous ones in file order.
+    let bundle = published(&d);
+    assert_eq!(bundle.len(), 3);
+    assert_eq!(bundle[0].as_ref(), current_ca(&d).der.as_ref());
+    assert_eq!(bundle[1].as_ref(), previous[0].as_ref());
+    assert_eq!(bundle[2].as_ref(), previous[1].as_ref());
+    // A run again changes nothing (and no duplicates).
+    let settled = snapshot(&d);
+    run_logged(&config_algo(&d, LOCAL, "ml-dsa-87"), at + days(1)).unwrap();
+    assert_eq!(snapshot(&d), settled);
+
+    // Each leaves when it expires; the file is rewritten without it, then removed.
+    let paths = Paths::new(&d.pki);
+    let ends: Vec<i64> = previous
+        .iter()
+        .map(|c| der::parse_cert(c).unwrap().not_after)
+        .collect();
+    let (first, second) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
+    assert!(first < second, "the two CAs end at different times");
+    let mut log = Vec::new();
+    let kept = load_previous_ca(&paths, first + 1, &mut log).unwrap();
+    assert_eq!(kept.len(), 1);
+    let log = String::from_utf8(log).unwrap();
+    assert!(
+        log.contains("expired on") && log.contains("was removed from the bundle"),
+        "{log}"
+    );
+    assert_eq!(pems(&read(&d, "ca-previous.crt")).len(), 1);
+    assert_eq!(
+        pems(&read(&d, "ca-previous.crt"))[0].as_ref(),
+        kept[0].as_ref()
+    );
+    let kept = load_previous_ca(&paths, second + 1, &mut Vec::new()).unwrap();
+    assert!(kept.is_empty());
+    assert!(!exists(&d, "ca-previous.crt"));
+}
+
+#[test]
+fn a_previous_ca_file_of_one_certificate_from_an_older_release_still_loads() {
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    fs::copy(d.pki.join("ca.crt"), d.pki.join("ca-previous.crt")).unwrap();
+    let kept = load_previous_ca(&Paths::new(&d.pki), secs(base()), &mut Vec::new()).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].as_ref(), current_ca(&d).der.as_ref());
+    // A file that is not PEM keeps today's error: remove it and run again.
+    fs::write(d.pki.join("ca-previous.crt"), "not a certificate").unwrap();
+    let err = run_logged(&config(&d, LOCAL), base())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("ca-previous.crt is not a PEM certificate")
+            && err.contains("remove it and run again"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_value_that_is_not_unicode_is_an_error_naming_the_variable() {
+    use std::env::VarError;
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    let bad: OsString = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'e', 0xff, 0xfe])
+    };
+    #[cfg(windows)]
+    let bad: OsString = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0x65, 0xd800])
+    };
+    #[cfg(not(any(unix, windows)))]
+    let bad = OsString::new();
+    assert!(bad.to_str().is_none() || cfg!(not(any(unix, windows))));
+    for key in ENV_KEYS {
+        let err = env_value(key, Err(VarError::NotUnicode(bad.clone())))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(key) && err.contains("not valid UTF-8"),
+            "{err}"
+        );
+        // Unset and set values pass through; empty stays empty (the default applies later).
+        assert_eq!(env_value(key, Err(VarError::NotPresent)).unwrap(), None);
+        assert_eq!(
+            env_value(key, Ok(String::new())).unwrap(),
+            Some(String::new())
+        );
+    }
 }
 
 #[test]

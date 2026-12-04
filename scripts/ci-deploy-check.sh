@@ -1075,6 +1075,27 @@ check_p384() {
     ok "the vault certificate and a CA in the published ca.crt are ECDSA P-384"
 }
 
+# The certificate Vaultwarden serves, not the file: Vaultwarden loads its
+# certificate at start, so a new file is only served after a restart.
+check_served_p384() {
+    openssl s_client -connect "127.0.0.1:$VW_PORT" -servername vaultwarden < /dev/null 2>/dev/null \
+        | openssl x509 -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
+        || fail "Vaultwarden does not serve an ECDSA P-384 certificate on 127.0.0.1:$VW_PORT"
+    ok "Vaultwarden serves the ECDSA P-384 certificate"
+}
+
+# The rollover keeps the old CA current for 30 days (docs/tls.md, "Changing
+# the algorithm"): right after the upgrade it still signs the certificate,
+# which verifies against the old CA alone.
+check_old_ca_signs() { # file holding the ca.crt from before the upgrade
+    local crt="$WORK/vaultwarden-signed-$TAG.crt"
+    fetch_ca_and_cert "$WORK/ca-signed-$TAG.crt" "$crt"
+    openssl verify -CAfile "$(hostpath "$1")" -purpose sslserver -verify_hostname vaultwarden \
+        "$(hostpath "$crt")" > /dev/null 2>&1 \
+        || fail "the vault certificate is not signed by the CA from before the upgrade: the CA switched at once instead of after the overlap"
+    ok "the CA from before the upgrade still signs the vault certificate (no switch before the overlap ends)"
+}
+
 check_ca_kept() { # file holding the ca.crt from before the upgrade
     local now="$WORK/ca-after-$TAG.crt" crt="$WORK/vaultwarden-after-$TAG.crt"
     fetch_ca_and_cert "$now" "$crt"
@@ -1209,8 +1230,10 @@ stage_upgrade() {
     check_agent_key
     check_forward
     check_ca_kept "$old_ca"
+    check_old_ca_signs "$old_ca"
     check_vault_certificate
     check_p384
+    check_served_p384
     check_environments
     check_hardening ferrowarden,internal-certs,vaultwarden
     finish_stage
