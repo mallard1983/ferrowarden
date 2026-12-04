@@ -321,28 +321,26 @@ pub struct Api {
 impl Api {
     /// Build the HTTP client once. `ca_file` is an optional PEM bundle; when it
     /// is set it is the only trust anchor (the public roots are not used).
-    pub fn new(base_url: &str, ca_file: &str) -> Result<Self, String> {
-        let mut builder = Client::builder()
+    pub fn new(
+        base_url: &str,
+        ca_file: &str,
+        profile: crate::tls::Profile,
+    ) -> Result<Self, String> {
+        // The operator's CA, when set, is the whole trust: a server
+        // certificate from a public CA is not accepted for this connection.
+        let roots = if ca_file.trim().is_empty() {
+            crate::tls::public_roots()
+        } else {
+            let certs =
+                crate::tls::load_pem_certs(std::path::Path::new(ca_file.trim()), "vault.ca_file")?;
+            crate::tls::roots_of(&certs)?
+        };
+        let tls = crate::tls::client_config(profile, roots)?;
+        let client = crate::tls::http_client(&tls)
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
             .redirect(Policy::none())
-            .no_proxy();
-        if !ca_file.trim().is_empty() {
-            let pem = std::fs::read(ca_file.trim())
-                .map_err(|e| format!("cannot read vault.ca_file: {e}"))?;
-            let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                .map_err(|e| format!("vault.ca_file is not a PEM certificate: {e}"))?;
-            if certs.is_empty() {
-                return Err("vault.ca_file contains no certificate".to_string());
-            }
-            // The operator's CA is the whole trust: a server certificate from
-            // a public CA is not accepted for this connection.
-            builder = builder.tls_built_in_root_certs(false);
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-        let client = builder
+            .no_proxy()
             .build()
             .map_err(|e| format!("cannot build the Vaultwarden HTTP client: {e}"))?;
         Ok(Self {

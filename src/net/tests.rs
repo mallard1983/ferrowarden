@@ -40,6 +40,7 @@ fn cfg(allowed: &str, allow_private: bool) -> Config {
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        crypto: Default::default(),
     }
 }
 

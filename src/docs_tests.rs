@@ -109,4 +109,5 @@ fn the_read_policy_grants_no_write() {
 mod cryptography;
 mod index;
 mod inventory;
+mod tls;
 mod ui_routes;

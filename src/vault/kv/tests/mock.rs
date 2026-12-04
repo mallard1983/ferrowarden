@@ -327,9 +327,14 @@ impl Mock {
         let app = Router::new()
             .fallback(handle)
             .with_state(Arc::clone(&state));
-        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(SERVER_CERT, SERVER_KEY)
-            .await
-            .unwrap();
+        let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(
+            crate::tls::server_config_from_files(
+                crate::tls::Profile::Compatible,
+                std::path::Path::new(SERVER_CERT),
+                std::path::Path::new(SERVER_KEY),
+            )
+            .unwrap(),
+        ));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {

@@ -114,10 +114,13 @@ async fn wait_until_listening(addr: SocketAddr) {
 /// A client that fully verifies the server against `ca_file` only (no
 /// built-in roots) and records the certificate it was shown.
 fn verifying_client(ca_file: &str) -> reqwest::Client {
-    let ca = reqwest::Certificate::from_pem(&std::fs::read(ca_file).unwrap()).unwrap();
-    reqwest::Client::builder()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(ca)
+    let certs = crate::tls::load_pem_certs(std::path::Path::new(ca_file), "ca_file").unwrap();
+    let tls = crate::tls::client_config(
+        crate::tls::Profile::Compatible,
+        crate::tls::roots_of(&certs).unwrap(),
+    )
+    .unwrap();
+    crate::tls::http_client(&tls)
         .tls_info(true)
         .build()
         .unwrap()
@@ -142,9 +145,14 @@ fn presented(response: &reqwest::Response) -> Vec<u8> {
 #[tokio::test]
 async fn the_metrics_listener_serves_tls_with_the_configured_certificate() {
     let addr = free_port_addr();
-    let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(METRICS_CERT, METRICS_KEY)
-        .await
-        .unwrap();
+    let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(
+        crate::tls::server_config_from_files(
+            crate::tls::Profile::Compatible,
+            std::path::Path::new(METRICS_CERT),
+            std::path::Path::new(METRICS_KEY),
+        )
+        .unwrap(),
+    ));
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let server = tokio::spawn(serve(
         "Metrics listening",
@@ -186,13 +194,13 @@ async fn the_metrics_listener_serves_tls_with_the_configured_certificate() {
         .send()
         .await
         .is_err());
-    assert!(reqwest::Client::new()
+    assert!(crate::test_tls::public_client()
         .get(&url)
         .bearer_auth(METRICS_TEST_TOKEN)
         .send()
         .await
         .is_err());
-    assert!(reqwest::Client::new()
+    assert!(crate::test_tls::public_client()
         .get(format!("http://{addr}/metrics"))
         .bearer_auth(METRICS_TEST_TOKEN)
         .send()
@@ -220,7 +228,7 @@ async fn the_metrics_listener_without_tls_is_plain_http_and_stops_gracefully() {
         stop_rx,
     ));
     wait_until_listening(addr).await;
-    let client = reqwest::Client::new();
+    let client = crate::test_tls::public_client();
     let url = format!("http://{addr}/metrics");
     let ok = client
         .get(&url)

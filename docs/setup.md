@@ -33,7 +33,7 @@ Run every command in this guide from the repository root.
 
 ### Windows development
 
-To build Ferrowarden from source on Windows you need the MSVC Rust toolchain. The `ring` crate (pulled in by TLS support) needs a C compiler that the GNU toolchain does not provide without MinGW. With the MSVC toolchain and Visual Studio Build Tools installed, the build needs nothing else.
+To build Ferrowarden from source on Windows you need the MSVC Rust toolchain. The TLS backend (`aws-lc-sys`, pulled in by TLS support) compiles C code, which the GNU toolchain cannot do without MinGW. With the MSVC toolchain and Visual Studio Build Tools installed, the build needs nothing else: the assembly comes prebuilt with the crate when [NASM](https://www.nasm.us/) is not installed.
 
 ```powershell
 rustup default stable-x86_64-pc-windows-msvc

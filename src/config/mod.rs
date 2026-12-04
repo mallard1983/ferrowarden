@@ -256,6 +256,56 @@ pub struct Config {
     /// `FERROWARDEN_REMINDERS__*` in the environment.
     #[serde(default)]
     pub reminders: RemindersConfig,
+
+    /// The crypto profile of each kind of TLS connection (src/tls.rs,
+    /// docs/tls.md). `[crypto]` in the TOML file, `FERROWARDEN_CRYPTO__*` in
+    /// the environment.
+    #[serde(default)]
+    pub crypto: CryptoConfig,
+}
+
+/// Which crypto profile each kind of connection uses. `profile` is the
+/// default; a class set to a profile overrides it for that class only.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CryptoConfig {
+    /// The profile of every class not set below. Default `compatible`.
+    #[serde(default)]
+    pub profile: crate::tls::Profile,
+    /// The API, admin UI and metrics listeners (always TLS 1.3), and the
+    /// container health check that connects to them.
+    #[serde(default)]
+    pub listeners: Option<crate::tls::Profile>,
+    /// Vaultwarden, the KV store, and the admin UI's sign-in through them.
+    #[serde(default)]
+    pub vault: Option<crate::tls::Profile>,
+    /// The targets agents' requests are forwarded to.
+    #[serde(default)]
+    pub forward: Option<crate::tls::Profile>,
+    /// The notifiers (Gotify, ntfy, the webhook).
+    #[serde(default)]
+    pub notify: Option<crate::tls::Profile>,
+    /// The syslog-over-TLS event sink.
+    #[serde(default)]
+    pub syslog: Option<crate::tls::Profile>,
+}
+
+impl CryptoConfig {
+    pub fn listeners(&self) -> crate::tls::Profile {
+        self.listeners.unwrap_or(self.profile)
+    }
+    pub fn vault(&self) -> crate::tls::Profile {
+        self.vault.unwrap_or(self.profile)
+    }
+    pub fn forward(&self) -> crate::tls::Profile {
+        self.forward.unwrap_or(self.profile)
+    }
+    pub fn notify(&self) -> crate::tls::Profile {
+        self.notify.unwrap_or(self.profile)
+    }
+    pub fn syslog(&self) -> crate::tls::Profile {
+        self.syslog.unwrap_or(self.profile)
+    }
 }
 
 /// Settings of the daily rotation reminder check.

@@ -145,8 +145,8 @@ impl EventLog {
 
     /// Start the event log with the sinks enabled in `cfg`. Must be called
     /// inside a Tokio runtime (it spawns the writer task).
-    pub fn start(cfg: &EventsConfig) -> FerroResult<Arc<Self>> {
-        let sinks = Sink::from_config(cfg)?;
+    pub fn start(cfg: &EventsConfig, profile: crate::tls::Profile) -> FerroResult<Arc<Self>> {
+        let sinks = Sink::from_config(cfg, profile)?;
         Ok(Arc::new(Self::with_sinks(
             cfg.buffer_size,
             cfg.queue_size,

@@ -6,7 +6,13 @@ use crate::vault::kv::tests::mock::{
 use serde_json::json;
 
 async fn api(mock: &Mock) -> Api {
-    Api::new(&mock.address(), CA_FILE, None).unwrap()
+    Api::new(
+        &mock.address(),
+        CA_FILE,
+        None,
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap()
 }
 
 fn token(mock: &Mock) -> String {
@@ -36,38 +42,66 @@ fn only_an_https_address_builds_a_client() {
         "",
     ] {
         assert!(
-            Api::new(address, "", None).is_err(),
+            Api::new(address, "", None, crate::tls::Profile::Compatible).is_err(),
             "case {address:?} is refused"
         );
     }
-    assert!(Api::new("https://openbao.internal:8200/", "", None).is_ok());
+    assert!(Api::new(
+        "https://openbao.internal:8200/",
+        "",
+        None,
+        crate::tls::Profile::Compatible
+    )
+    .is_ok());
     assert_eq!(
-        Api::new("https://openbao.internal:8200/", "", None)
-            .unwrap()
-            .base(),
+        Api::new(
+            "https://openbao.internal:8200/",
+            "",
+            None,
+            crate::tls::Profile::Compatible
+        )
+        .unwrap()
+        .base(),
         "https://openbao.internal:8200"
     );
 }
 
 #[test]
 fn the_ca_file_has_to_be_a_usable_pem_bundle() {
-    let err = Api::new("https://x", "/nonexistent/ca.crt", None)
-        .err()
-        .unwrap();
+    let err = Api::new(
+        "https://x",
+        "/nonexistent/ca.crt",
+        None,
+        crate::tls::Profile::Compatible,
+    )
+    .err()
+    .unwrap();
     assert!(err.contains("vault.kv.ca_file"), "{err}");
     let dir = tempfile::tempdir().unwrap();
     let junk = dir.path().join("junk.crt");
     std::fs::write(&junk, "nothing here\n").unwrap();
-    let err = Api::new("https://x", junk.to_str().unwrap(), None)
-        .err()
-        .unwrap();
+    let err = Api::new(
+        "https://x",
+        junk.to_str().unwrap(),
+        None,
+        crate::tls::Profile::Compatible,
+    )
+    .err()
+    .unwrap();
     assert!(err.contains("vault.kv.ca_file"), "{err}");
-    assert!(Api::new("https://x", CA_FILE, None).is_ok());
+    assert!(Api::new("https://x", CA_FILE, None, crate::tls::Profile::Compatible).is_ok());
 }
 
 #[test]
 fn a_namespace_that_is_not_a_header_value_is_refused() {
-    let err = Api::new("https://x", "", Some("a\nb")).err().unwrap();
+    let err = Api::new(
+        "https://x",
+        "",
+        Some("a\nb"),
+        crate::tls::Profile::Compatible,
+    )
+    .err()
+    .unwrap();
     assert!(err.contains("vault.kv.namespace"), "{err}");
 }
 
@@ -77,11 +111,17 @@ async fn the_configured_ca_is_the_only_trust() {
     let ok = api(&mock).await;
     assert!(ok.health().await.is_ok());
     // Another CA does not vouch for the server's certificate.
-    let other = Api::new(&mock.address(), OTHER_CA_FILE, None).unwrap();
+    let other = Api::new(
+        &mock.address(),
+        OTHER_CA_FILE,
+        None,
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap();
     assert_eq!(other.health().await.unwrap_err(), ApiError::Unavailable);
     // Nor does the public root store when no CA is configured (the test
     // CA is not in it).
-    let none = Api::new(&mock.address(), "", None).unwrap();
+    let none = Api::new(&mock.address(), "", None, crate::tls::Profile::Compatible).unwrap();
     assert_eq!(none.health().await.unwrap_err(), ApiError::Unavailable);
 }
 
@@ -106,7 +146,13 @@ async fn a_redirect_is_not_followed_and_the_token_goes_nowhere_else() {
 #[tokio::test]
 async fn the_namespace_and_the_request_marker_are_sent_on_every_request() {
     let mock = Mock::start().await;
-    let a = Api::new(&mock.address(), CA_FILE, Some("team-a")).unwrap();
+    let a = Api::new(
+        &mock.address(),
+        CA_FILE,
+        Some("team-a"),
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap();
     let t = token(&mock);
     a.health().await.unwrap();
     a.lookup_self(&t).await.unwrap();
@@ -806,9 +852,14 @@ fn a_pem_block_that_does_not_decode_is_not_a_certificate_bundle() {
         "-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n",
     )
     .unwrap();
-    let err = Api::new("https://localhost:8200", f.path().to_str().unwrap(), None)
-        .err()
-        .unwrap();
+    let err = Api::new(
+        "https://localhost:8200",
+        f.path().to_str().unwrap(),
+        None,
+        crate::tls::Profile::Compatible,
+    )
+    .err()
+    .unwrap();
     assert!(err.contains("vault.kv.ca_file"), "{err}");
 }
 

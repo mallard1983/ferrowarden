@@ -40,6 +40,7 @@ fn policy(allowed: &str) -> Arc<TargetPolicy> {
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        crypto: Default::default(),
     }))
 }
 
@@ -47,7 +48,10 @@ fn limits() -> ForwardLimits {
     ForwardLimits {
         timeout: Duration::from_secs(5),
         max_response_bytes: 1024,
-        roots: Default::default(),
+        tls: Arc::new(
+            crate::tls::client_config(crate::tls::Profile::Compatible, crate::tls::public_roots())
+                .unwrap(),
+        ),
     }
 }
 
@@ -855,7 +859,7 @@ async fn each_kind_of_send_failure_has_its_own_message_and_names_no_url() {
 #[tokio::test]
 async fn the_debug_text_of_a_send_error_is_its_causes_and_never_its_url() {
     // An error with a cause: the causes, joined.
-    let err = reqwest::Client::new()
+    let err = crate::test_tls::public_client()
         .get("ftp://127.0.0.1/?k=hidden")
         .send()
         .await

@@ -9,6 +9,11 @@
 
 #[path = "../mcp/mod.rs"]
 mod mcp;
+// The TLS setup shared with the main binary. This binary uses the client side
+// only, so the listener helpers are unused here.
+#[allow(dead_code)]
+#[path = "../tls.rs"]
+mod tls;
 
 use std::io::Write as _;
 use std::process::ExitCode;

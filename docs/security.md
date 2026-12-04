@@ -170,7 +170,9 @@ When TLS is disabled, Ferrowarden logs a prominent multi-line warning at startup
 
 **Certificate management is the operator's responsibility.** Ferrowarden does not auto-rotate or provision certificates. Restart ferrowarden after replacing a cert to pick up the new one.
 
-**Crypto backend:** We use `axum-server` with the `tls-rustls-ring` feature (ring crypto provider). This is preferred over the `aws-lc-rs` backend for easier cross-platform builds, particularly on Windows development environments with MinGW toolchains.
+**Crypto backend:** rustls with the `aws-lc-rs` provider, for every TLS client and server, built in one file (`src/tls.rs`). It replaced `ring` because `aws-lc-rs` has the ML-KEM key exchange: by default Ferrowarden offers the post-quantum hybrid X25519MLKEM768, so a recorded connection cannot be decrypted later by a quantum computer from the key exchange alone. The cost is a C compiler at build time (AWS-LC is C); see [cicd.md](cicd.md) and [setup.md](setup.md) for Windows.
+
+**Protocol versions and profiles:** Ferrowarden's own listeners accept **TLS 1.3 only**. Connections Ferrowarden makes use TLS 1.3 and 1.2 under the default `compatible` profile. The `[crypto]` section can set a stricter profile (`cnsa1`, `cnsa2`) for all connections or per class, and a peer that does not meet it fails the handshake. The profiles, the keys and what each refuses are in [tls.md](tls.md#crypto-profiles) and [cryptography.md](cryptography.md#tls).
 
 ### 11. Agent key persistence: SHA-256 hashing, no plaintext on disk
 

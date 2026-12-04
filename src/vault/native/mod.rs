@@ -212,7 +212,12 @@ impl NativeVault {
                     .to_string(),
             ));
         };
-        let api = Api::new(&config.vault.url, &config.vault.ca_file).map_err(FerroError::Config)?;
+        let api = Api::new(
+            &config.vault.url,
+            &config.vault.ca_file,
+            config.crypto.vault(),
+        )
+        .map_err(FerroError::Config)?;
         let full_sync_every = (config.refresh_interval_secs > 0).then(|| {
             Duration::from_secs(config.refresh_interval_secs)
                 .saturating_mul(FULL_SYNC_EVERY_TICKS)

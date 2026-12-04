@@ -187,7 +187,13 @@ fn a_credential_file_is_read_without_its_line_end_and_errors_do_not_show_it() {
 // ── Signing in ────────────────────────────────────────────────────────────────
 
 async fn api(mock: &Mock) -> Api {
-    Api::new(&mock.address(), CA_FILE, None).unwrap()
+    Api::new(
+        &mock.address(),
+        CA_FILE,
+        None,
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap()
 }
 
 #[tokio::test]

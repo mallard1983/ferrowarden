@@ -12,12 +12,13 @@
 
 # ── Build stage ──────────────────────────────────────────────────────────────
 # rust:alpine's host target is x86_64/aarch64-unknown-linux-musl, which links
-# statically by default. TLS is rustls on ring and the rest of the cryptography is
-# pure-Rust RustCrypto, so the only native code is C and assembly (ring),
-# compiled with the Alpine toolchain below.
+# statically by default. TLS is rustls on aws-lc-rs (src/tls.rs) and the rest of
+# the cryptography is pure-Rust RustCrypto, so the only native code is AWS-LC's
+# C and assembly, compiled with the Alpine toolchain below. aws-lc-sys ships
+# bindings for both musl targets, so neither CMake nor bindgen is needed.
 FROM rust:1.100-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS builder
 
-# A C compiler and the musl headers: ring compiles C and assembly.
+# A C compiler and the musl headers: aws-lc-sys compiles C and assembly.
 RUN apk add --no-cache gcc musl-dev
 
 WORKDIR /build

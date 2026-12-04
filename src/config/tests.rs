@@ -37,6 +37,7 @@ fn base_config(mode: UnlockMode) -> Config {
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        crypto: Default::default(),
     }
 }
 
@@ -2286,4 +2287,91 @@ fn an_invalid_kv_login_mount_falls_back_to_the_default_mount() {
         ..Default::default()
     };
     assert_eq!(ui.kv_login_mount(), DEFAULT_KV_LOGIN_MOUNT);
+}
+
+// ── [crypto] ──────────────────────────────────────────────────────────────────
+
+use crate::tls::Profile;
+
+const MANUAL: &str = "unlock_mode = \"manual\"\n";
+
+#[test]
+fn every_class_is_compatible_unless_the_crypto_section_says_otherwise() {
+    let c = from_toml(MANUAL).unwrap().crypto;
+    for profile in [
+        c.listeners(),
+        c.vault(),
+        c.forward(),
+        c.notify(),
+        c.syslog(),
+    ] {
+        assert_eq!(profile, Profile::Compatible);
+    }
+    assert_eq!(c, CryptoConfig::default());
+}
+
+#[test]
+fn the_crypto_profile_applies_to_every_class() {
+    let c = from_toml(&format!("{MANUAL}[crypto]\nprofile = \"cnsa2\"\n"))
+        .unwrap()
+        .crypto;
+    for profile in [
+        c.listeners(),
+        c.vault(),
+        c.forward(),
+        c.notify(),
+        c.syslog(),
+    ] {
+        assert_eq!(profile, Profile::Cnsa2);
+    }
+    // The same from the environment.
+    let c = from_env(&[
+        ("FERROWARDEN_UNLOCK_MODE", "manual"),
+        ("FERROWARDEN_CRYPTO__PROFILE", "cnsa1"),
+    ])
+    .unwrap()
+    .crypto;
+    assert_eq!(c.listeners(), Profile::Cnsa1);
+    assert_eq!(c.forward(), Profile::Cnsa1);
+}
+
+#[test]
+fn a_class_override_wins_over_the_profile_for_that_class_only() {
+    let c = from_toml(&format!(
+        "{MANUAL}[crypto]\nprofile = \"cnsa2\"\nforward = \"compatible\"\nvault = \"cnsa1\"\n"
+    ))
+    .unwrap()
+    .crypto;
+    assert_eq!(c.forward(), Profile::Compatible);
+    assert_eq!(c.vault(), Profile::Cnsa1);
+    assert_eq!(c.listeners(), Profile::Cnsa2);
+    assert_eq!(c.notify(), Profile::Cnsa2);
+    assert_eq!(c.syslog(), Profile::Cnsa2);
+
+    // An override without a profile leaves the other classes compatible.
+    let c = from_toml(&format!("{MANUAL}[crypto]\nlisteners = \"cnsa2\"\n"))
+        .unwrap()
+        .crypto;
+    assert_eq!(c.listeners(), Profile::Cnsa2);
+    assert_eq!(c.vault(), Profile::Compatible);
+}
+
+#[test]
+fn an_unknown_crypto_key_or_profile_name_is_an_error() {
+    let err = from_toml(&format!("{MANUAL}[crypto]\nprofil = \"cnsa2\"\n")).unwrap_err();
+    assert!(err.contains("profil"), "{err}");
+    let err = from_toml(&format!("{MANUAL}[crypto]\nsyslogg = \"cnsa2\"\n")).unwrap_err();
+    assert!(err.contains("syslogg"), "{err}");
+    for bad in ["CNSA2", "cnsa3", "", "fips"] {
+        let err = from_toml(&format!("{MANUAL}[crypto]\nprofile = \"{bad}\"\n")).unwrap_err();
+        assert!(
+            err.contains("unknown variant") || err.contains("profile"),
+            "{bad}: {err}"
+        );
+        let err = from_toml(&format!("{MANUAL}[crypto]\nforward = \"{bad}\"\n")).unwrap_err();
+        assert!(
+            err.contains("unknown variant") || err.contains("forward"),
+            "{bad}: {err}"
+        );
+    }
 }

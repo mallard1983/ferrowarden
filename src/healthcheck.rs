@@ -46,6 +46,9 @@ pub struct Target {
     pub addr: SocketAddr,
     /// The server's configured certificate file; `None` means plain HTTP.
     pub tls_cert_file: Option<PathBuf>,
+    /// The crypto profile of the listeners (`crypto.listeners`): the check
+    /// speaks it, so a listener that does not meet it is unhealthy.
+    pub profile: crate::tls::Profile,
 }
 
 /// Work out the target from the configuration. A wildcard bind address
@@ -74,6 +77,7 @@ pub fn target(config: &Config) -> Result<Target, String> {
     Ok(Target {
         addr: SocketAddr::new(ip, bind.port()),
         tls_cert_file,
+        profile: config.crypto.listeners(),
     })
 }
 
@@ -159,18 +163,12 @@ fn load_server_cert(path: &Path) -> Result<CertificateDer<'static>, String> {
 }
 
 /// A TLS client that trusts only the server's own configured certificate.
-fn tls_connector(cert_file: &Path) -> Result<TlsConnector, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+fn tls_connector(cert_file: &Path, profile: crate::tls::Profile) -> Result<TlsConnector, String> {
     let verifier = PinnedCertVerifier {
         expected: load_server_cert(cert_file)?,
-        provider: provider.clone(),
+        provider: crate::tls::provider(profile),
     };
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS setup failed: {e}"))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
+    let config = crate::tls::client_config_with_verifier(profile, Arc::new(verifier))?;
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
@@ -200,7 +198,10 @@ async fn get_health<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result
 /// Run the check against `target`, within [`TIMEOUT`]. `Ok` means HTTP 200.
 pub async fn check(target: &Target) -> Result<(), String> {
     let work = async {
-        let tls = target.tls_cert_file.as_deref().map(tls_connector);
+        let tls = target
+            .tls_cert_file
+            .as_deref()
+            .map(|path| tls_connector(path, target.profile));
         let mut tcp = TcpStream::connect(target.addr)
             .await
             .map_err(|e| format!("cannot connect to {}: {e}", target.addr))?;

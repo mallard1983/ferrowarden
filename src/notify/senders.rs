@@ -39,6 +39,8 @@ pub struct SendOptions {
     pub timeout: Duration,
     /// Waits before the first and second retry.
     pub retry_delays: Vec<Duration>,
+    /// The crypto profile of the connection (`crypto.notify`).
+    pub profile: crate::tls::Profile,
 }
 
 impl Default for SendOptions {
@@ -46,6 +48,7 @@ impl Default for SendOptions {
         Self {
             timeout: REQUEST_TIMEOUT,
             retry_delays: vec![Duration::from_millis(500), Duration::from_secs(2)],
+            profile: crate::tls::Profile::default(),
         }
     }
 }
@@ -271,32 +274,27 @@ pub async fn run_worker(sender: Arc<Sender>, mut rx: mpsc::Receiver<Arc<Notifica
 
 /// The extra CA certificates in `path`, or why they cannot be used (no file
 /// content in the message).
-pub fn load_ca(path: &str) -> Result<Vec<reqwest::Certificate>, String> {
-    let pem =
-        std::fs::read(path).map_err(|e| format!("cannot read notify.ca_file ({:?})", e.kind()))?;
-    let certs = reqwest::Certificate::from_pem_bundle(&pem)
-        .map_err(|_| "notify.ca_file is not a PEM certificate bundle".to_string())?;
-    if certs.is_empty() {
-        return Err("notify.ca_file contains no certificate".to_string());
-    }
-    Ok(certs)
+pub fn load_ca(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    crate::tls::load_pem_certs(std::path::Path::new(path), "notify.ca_file")
 }
 
 /// The shared client: no redirects, a timeout, optional extra CA. It ignores
 /// proxy environment variables, like the other clients of the project.
 fn build_client(cfg: &NotifyConfig, opts: &SendOptions) -> FerroResult<Client> {
-    let mut builder = Client::builder()
+    let mut roots = crate::tls::public_roots();
+    if !cfg.ca_file.trim().is_empty() {
+        let certs = load_ca(cfg.ca_file.trim()).map_err(FerroError::Config)?;
+        crate::tls::add_roots(&mut roots, &certs).map_err(|_| {
+            FerroError::Config("notify.ca_file holds a certificate that cannot be a CA".into())
+        })?;
+    }
+    let tls = crate::tls::client_config(opts.profile, roots).map_err(FerroError::Config)?;
+    crate::tls::http_client(&tls)
         .redirect(Policy::none())
         .timeout(opts.timeout)
         .connect_timeout(opts.timeout)
         .no_proxy()
-        .user_agent(concat!("ferrowarden/", env!("CARGO_PKG_VERSION")));
-    if !cfg.ca_file.trim().is_empty() {
-        for cert in load_ca(cfg.ca_file.trim()).map_err(FerroError::Config)? {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    builder
+        .user_agent(concat!("ferrowarden/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|_| FerroError::Config("cannot build the notifier HTTP client".to_string()))
 }

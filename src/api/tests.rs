@@ -75,6 +75,7 @@ fn build_configured(
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        crypto: Default::default(),
     };
     tweak(&mut cfg);
     let state = Arc::new(AppState::new(cfg, Arc::new(EventLog::buffer_only(100))));
@@ -1452,6 +1453,7 @@ fn build_notify(notify: crate::config::NotifyConfig) -> (Router, Arc<AppState>) 
         crate::notify::senders::SendOptions {
             timeout: std::time::Duration::from_secs(2),
             retry_delays: vec![std::time::Duration::from_millis(10)],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1995,13 +1997,11 @@ async fn upstream_tls(
     std::fs::write(&ca_file, ca_cert.pem()).unwrap();
 
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![leaf.der().clone()], key)
+    let config = crate::tls::server_config(
+        crate::tls::Profile::Compatible,
+        vec![leaf.der().clone()],
+        key,
+    )
     .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 

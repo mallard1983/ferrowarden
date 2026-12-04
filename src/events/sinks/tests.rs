@@ -186,7 +186,7 @@ async fn syslog_tcp_uses_octet_counting_and_reconnects() {
         host: "127.0.0.1".into(),
         port,
     };
-    let mut sink = SyslogSink::new(target, 4, None).unwrap();
+    let mut sink = SyslogSink::new(target, 4, None, crate::tls::Profile::Compatible).unwrap();
 
     let e = event(Action::Startup);
     let l = line(&e);
@@ -224,7 +224,7 @@ async fn syslog_udp_sends_one_datagram_per_event() {
         host: "127.0.0.1".into(),
         port,
     };
-    let mut sink = SyslogSink::new(target, 10, None).unwrap();
+    let mut sink = SyslogSink::new(target, 10, None, crate::tls::Profile::Compatible).unwrap();
     let e = event(Action::AdminAuth).reason(Reason::InvalidAdminKey);
     sink.send_event(&e, &line(&e)).await.unwrap();
 
@@ -254,6 +254,7 @@ async fn syslog_connect_failure_backs_off() {
         },
         4,
         None,
+        crate::tls::Profile::Compatible,
     )
     .unwrap();
     let e = event(Action::Startup);
@@ -264,12 +265,16 @@ async fn syslog_connect_failure_backs_off() {
 
 #[test]
 fn tls_connector_needs_a_valid_ca_file() {
-    assert!(tls_connector(None).is_ok());
+    assert!(tls_connector(None, crate::tls::Profile::Compatible).is_ok());
     let dir = tempdir().unwrap();
     let empty = dir.path().join("ca.pem");
     fs::write(&empty, "not a certificate").unwrap();
-    assert!(tls_connector(Some(&empty)).is_err());
-    assert!(tls_connector(Some(&dir.path().join("missing.pem"))).is_err());
+    assert!(tls_connector(Some(&empty), crate::tls::Profile::Compatible).is_err());
+    assert!(tls_connector(
+        Some(&dir.path().join("missing.pem")),
+        crate::tls::Profile::Compatible
+    )
+    .is_err());
 }
 
 // ── sink wrapper ──

@@ -1,7 +1,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use reqwest::header::HeaderMap;
-use reqwest::{Client, Method, Url};
+use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -210,9 +210,9 @@ pub struct ProxyResponse {
 pub struct ForwardLimits {
     pub timeout: Duration,
     pub max_response_bytes: usize,
-    /// Extra CA certificates to trust (`forward_ca_file`), beside the public
-    /// roots.
-    pub roots: Arc<Vec<reqwest::Certificate>>,
+    /// The TLS configuration of the request: the public roots and
+    /// `forward_ca_file`, with the `forward` crypto profile.
+    pub tls: Arc<rustls::ClientConfig>,
 }
 
 /// What the target answered, before anything is removed from it. Held only
@@ -274,11 +274,7 @@ pub async fn send_request(
         .port_or_known_default()
         .ok_or_else(|| FerroError::InvalidTargetUrl("Target URL has no port".to_string()))?;
 
-    let mut builder = Client::builder();
-    for root in limits.roots.iter() {
-        builder = builder.add_root_certificate(root.clone());
-    }
-    let client = builder
+    let client = crate::tls::http_client(&limits.tls)
         .timeout(limits.timeout)
         // Do not follow redirects — the agent should see the real response,
         // and a redirect must not carry credentials to another host.

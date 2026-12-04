@@ -15,6 +15,7 @@ pub const ENV_URL: &str = "FERROWARDEN_URL";
 pub const ENV_KEY: &str = "FERROWARDEN_AGENT_KEY";
 pub const ENV_KEY_FILE: &str = "FERROWARDEN_AGENT_KEY_FILE";
 pub const ENV_CA_FILE: &str = "FERROWARDEN_CA_FILE";
+pub const ENV_TLS_PROFILE: &str = "FERROWARDEN_TLS_PROFILE";
 pub const ENV_TIMEOUT: &str = "FERROWARDEN_MCP_TIMEOUT_SECS";
 pub const ENV_ALLOW_HTTP: &str = "FERROWARDEN_MCP_ALLOW_HTTP";
 
@@ -46,7 +47,9 @@ pub struct Config {
     pub base_url: Url,
     pub agent_key: Zeroizing<String>,
     /// Extra root certificates, added to the built-in webpki roots.
-    pub extra_roots: Vec<reqwest::Certificate>,
+    pub extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    /// The crypto profile of the connection (`FERROWARDEN_TLS_PROFILE`).
+    pub profile: crate::tls::Profile,
     pub timeout: Duration,
 }
 
@@ -58,6 +61,7 @@ impl fmt::Debug for Config {
             .field("host", &self.host_for_log())
             .field("agent_key", &"<redacted>")
             .field("extra_roots", &self.extra_roots.len())
+            .field("profile", &self.profile)
             .field("timeout", &self.timeout)
             .field("insecure_http", &self.uses_insecure_http())
             .finish()
@@ -123,6 +127,18 @@ impl Config {
             None => Vec::new(),
         };
 
+        let profile = match get(ENV_TLS_PROFILE)? {
+            None => crate::tls::Profile::default(),
+            Some(raw) => match crate::tls::Profile::parse(raw.trim()) {
+                Some(profile) => profile,
+                None => {
+                    return err(format!(
+                        "{ENV_TLS_PROFILE} must be one of compatible, cnsa1 or cnsa2 (or unset for compatible)"
+                    ))
+                }
+            },
+        };
+
         let timeout = match get(ENV_TIMEOUT)? {
             None => Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             Some(raw) => match raw.trim().parse::<u64>() {
@@ -142,6 +158,7 @@ impl Config {
             base_url,
             agent_key,
             extra_roots,
+            profile,
             timeout,
         })
     }
@@ -240,20 +257,11 @@ where
     Ok(key)
 }
 
-fn read_ca_file(path: PathBuf) -> Result<Vec<reqwest::Certificate>, ConfigError> {
-    let pem = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) => {
-            return err(format!("could not read {ENV_CA_FILE} ({:?})", e.kind()));
-        }
-    };
-    match reqwest::Certificate::from_pem_bundle(&pem) {
-        Ok(certs) if !certs.is_empty() => Ok(certs),
-        Ok(_) => err(format!("{ENV_CA_FILE} contains no certificates")),
-        Err(_) => err(format!(
-            "{ENV_CA_FILE} is not a valid PEM certificate bundle"
-        )),
-    }
+fn read_ca_file(
+    path: PathBuf,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, ConfigError> {
+    // No message holds file content (see crate::tls::load_pem_certs).
+    crate::tls::load_pem_certs(&path, ENV_CA_FILE).or_else(err)
 }
 
 #[cfg(test)]

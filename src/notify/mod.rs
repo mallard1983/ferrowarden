@@ -337,8 +337,19 @@ impl NotifyHandle {
 /// Build the senders, start the notifier task and attach it to the event log.
 /// Without a configured sender nothing is started. Must run inside a Tokio
 /// runtime.
-pub fn start(cfg: &NotifyConfig, events: &Arc<EventLog>) -> FerroResult<Arc<NotifyHandle>> {
-    start_with(cfg, events, SendOptions::default())
+pub fn start(
+    cfg: &NotifyConfig,
+    events: &Arc<EventLog>,
+    profile: crate::tls::Profile,
+) -> FerroResult<Arc<NotifyHandle>> {
+    start_with(
+        cfg,
+        events,
+        SendOptions {
+            profile,
+            ..SendOptions::default()
+        },
+    )
 }
 
 /// [`start`] with the senders' timeout and retry delays given (tests).

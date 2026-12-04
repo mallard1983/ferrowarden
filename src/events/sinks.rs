@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
-use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -71,7 +71,7 @@ impl Sink {
 
     /// Build the sinks enabled in `cfg`. File and syslog setup errors are
     /// startup errors.
-    pub fn from_config(cfg: &EventsConfig) -> FerroResult<Vec<Sink>> {
+    pub fn from_config(cfg: &EventsConfig, profile: crate::tls::Profile) -> FerroResult<Vec<Sink>> {
         let mut sinks = Vec::new();
         if cfg.stdout {
             sinks.push(Sink::new("stdout", SinkKind::Stdout));
@@ -84,7 +84,7 @@ impl Sink {
             sinks.push(Sink::new("file", SinkKind::File(file)));
         }
         if !cfg.syslog.is_empty() {
-            let syslog = SyslogSink::from_config(cfg)?;
+            let syslog = SyslogSink::from_config(cfg, profile)?;
             sinks.push(Sink::new("syslog", SinkKind::Syslog(Box::new(syslog))));
         }
         Ok(sinks)
@@ -502,16 +502,21 @@ pub struct SyslogSink {
 }
 
 impl SyslogSink {
-    pub fn from_config(cfg: &EventsConfig) -> FerroResult<Self> {
+    pub fn from_config(cfg: &EventsConfig, profile: crate::tls::Profile) -> FerroResult<Self> {
         let target = parse_syslog_url(&cfg.syslog).map_err(FerroError::Config)?;
         let facility = parse_facility(&cfg.syslog_facility).map_err(FerroError::Config)?;
         let ca_file = (!cfg.syslog_ca_file.is_empty()).then(|| Path::new(&cfg.syslog_ca_file));
-        Self::new(target, facility, ca_file)
+        Self::new(target, facility, ca_file, profile)
     }
 
-    pub fn new(target: SyslogTarget, facility: u8, ca_file: Option<&Path>) -> FerroResult<Self> {
+    pub fn new(
+        target: SyslogTarget,
+        facility: u8,
+        ca_file: Option<&Path>,
+        profile: crate::tls::Profile,
+    ) -> FerroResult<Self> {
         let tls = match target.transport {
-            SyslogTransport::Tls => Some(tls_connector(ca_file)?),
+            SyslogTransport::Tls => Some(tls_connector(ca_file, profile)?),
             _ => None,
         };
         Ok(Self {
@@ -629,40 +634,25 @@ impl SyslogSink {
     }
 }
 
-/// TLS client config: webpki roots plus an optional operator CA bundle (PEM).
-/// Hostname verification is always on.
-fn tls_connector(ca_file: Option<&Path>) -> FerroResult<TlsConnector> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+/// TLS client config: webpki roots plus an optional operator CA bundle (PEM),
+/// with the `syslog` crypto profile. Hostname verification is always on.
+fn tls_connector(
+    ca_file: Option<&Path>,
+    profile: crate::tls::Profile,
+) -> FerroResult<TlsConnector> {
+    let mut roots = crate::tls::public_roots();
     if let Some(path) = ca_file {
-        let mut added = 0;
-        for cert in CertificateDer::pem_file_iter(path)
-            .map_err(|e| FerroError::Config(format!("cannot read syslog_ca_file {path:?}: {e}")))?
-        {
-            let cert = cert.map_err(|e| {
-                FerroError::Config(format!(
-                    "invalid certificate in syslog_ca_file {path:?}: {e}"
-                ))
-            })?;
-            roots.add(cert).map_err(|e| {
-                FerroError::Config(format!(
-                    "invalid certificate in syslog_ca_file {path:?}: {e}"
-                ))
-            })?;
-            added += 1;
-        }
-        if added == 0 {
-            return Err(FerroError::Config(format!(
-                "syslog_ca_file {path:?} contains no certificates"
-            )));
-        }
+        let certs = crate::tls::load_pem_certs(path, &format!("syslog_ca_file {path:?}"))
+            .map_err(FerroError::Config)?;
+        crate::tls::add_roots(&mut roots, &certs).map_err(|e| {
+            FerroError::Config(format!(
+                "invalid certificate in syslog_ca_file {path:?}: {e}"
+            ))
+        })?;
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| FerroError::Internal(format!("TLS setup failed: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config = crate::tls::client_config(profile, roots).map_err(FerroError::Internal)?;
+    // Syslog is not HTTP: no ALPN protocol is offered.
+    config.alpn_protocols.clear();
     Ok(TlsConnector::from(Arc::new(config)))
 }
 

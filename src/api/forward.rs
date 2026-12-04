@@ -751,7 +751,7 @@ async fn run_forward(
     let limits = ForwardLimits {
         timeout: Duration::from_secs(state.config.forward_timeout_secs),
         max_response_bytes: state.config.max_response_bytes,
-        roots: state.forward_roots.clone(),
+        tls: state.forward_tls.clone(),
     };
 
     let up = send_request(

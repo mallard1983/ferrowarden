@@ -1,6 +1,6 @@
 # TLS
 
-This page is for operators who secure the connection between an agent and Ferrowarden, and the connection to Vaultwarden's web vault. The proxy endpoint carries real credential values on every forwarded request, so that connection must be encrypted whenever the agent and Ferrowarden talk over a network. The page covers two ways to do that (a TLS reverse proxy, or Ferrowarden's own TLS), the web vault's certificate, and how the internal CA behind the Vaultwarden connection is made and renewed.
+This page is for operators who secure the connection between an agent and Ferrowarden, and the connection to Vaultwarden's web vault. The proxy endpoint carries real credential values on every forwarded request, so that connection must be encrypted whenever the agent and Ferrowarden talk over a network. The page covers two ways to do that (a TLS reverse proxy, or Ferrowarden's own TLS), the web vault's certificate, how the internal CA behind the Vaultwarden connection is made and renewed, and the [crypto profiles](#crypto-profiles) that set what every TLS connection allows.
 
 ---
 
@@ -443,6 +443,51 @@ Ferrowarden reads the certificate files at startup and does not reload them live
 2. Restart the ferrowarden container: `docker compose restart ferrowarden`
 
 If you are rotating because the CA key is compromised, a new server certificate is not enough: whoever holds the old CA key can issue certificates that every machine trusting the old CA accepts. Make a new CA ([Step 1](#step-1-generate-the-root-ca)), issue the server certificate from it, install the new CA on every connecting machine, and **remove the old CA from each of their trust stores** ([Step 4](#step-4-trust-the-ca-on-each-connecting-machine) shows where they are). Then check on each machine that the old CA is no longer in its trust store, and that `curl https://<host>:3000/health` (no `--cacert`, no `-k`) still succeeds with the new certificate.
+
+---
+
+## Crypto profiles
+
+Every TLS connection Ferrowarden makes or accepts is built with the `aws-lc-rs` backend, in one file (`src/tls.rs`), under a **crypto profile**. A profile fixes the protocol versions, the key-exchange groups and the cipher suites. A peer that does not meet the profile fails the handshake; nothing falls back to a weaker setting quietly.
+
+| Profile | Versions | Key exchange | Cipher suites |
+|---|---|---|---|
+| `compatible` (default) | TLS 1.3 and 1.2 | X25519MLKEM768 (post-quantum hybrid, preferred), X25519, P-256, P-384, ML-KEM-1024 | The backend's defaults: AES-GCM and ChaCha20-Poly1305 |
+| `cnsa1` | TLS 1.3 and 1.2 | P-384 only | AES-256-GCM with SHA-384 |
+| `cnsa2` | TLS 1.3 only | ML-KEM-1024 only | `TLS13_AES_256_GCM_SHA384` |
+
+With `compatible`, a peer that supports the hybrid key exchange gets it, which protects a recorded connection against a later quantum computer. A peer that does not gets a classical exchange. The `cnsa1` and `cnsa2` profiles follow the NSA's CNSA 1.0 and 2.0 suites. The NSA's advisory [Immediate Actions to Push Toward Post-Quantum](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (PP-26-4956, December 2026) is the reason they are there.
+
+Three points hold for every profile:
+
+- **The listeners (API, admin UI, metrics) speak TLS 1.3 only.** A client that speaks only TLS 1.2 cannot connect to them directly; put a proxy that terminates TLS 1.2 in front, or update the client. To check a client, run `openssl s_client -connect host:port -tls1_3` from the machine, or `curl --tlsv1.3`.
+- **The profile governs the handshake, not which certificates are trusted.** Chains are verified with every signature algorithm the backend supports, so a public CA's certificate verifies under `cnsa1` and `cnsa2` too. The trust rules of each connection (the public roots, plus or instead of a CA file) are unchanged.
+- **`cnsa2` is pure ML-KEM-1024.** rustls has no hybrid of P-384 and ML-KEM-1024, so there is no classical exchange beside it. A server that does not offer ML-KEM-1024 cannot be reached under `cnsa2`.
+
+### The `[crypto]` section
+
+```toml
+[crypto]
+# The profile of every class below that is not set. Default "compatible".
+profile = "compatible"
+
+# Each class can override it. All optional.
+listeners = "cnsa1"  # API, admin UI and metrics listeners, and the container health check
+vault     = "compatible"  # Vaultwarden, the KV store, and the admin UI's sign-in through them
+forward   = "compatible"  # forward targets (what agents call)
+notify    = "compatible"  # Gotify, ntfy, the webhook
+syslog    = "compatible"  # syslog over TLS
+```
+
+In the environment: `FERROWARDEN_CRYPTO__PROFILE`, `FERROWARDEN_CRYPTO__LISTENERS`, `FERROWARDEN_CRYPTO__VAULT`, `FERROWARDEN_CRYPTO__FORWARD`, `FERROWARDEN_CRYPTO__NOTIFY` and `FERROWARDEN_CRYPTO__SYSLOG`. An unknown key in `[crypto]` or an unknown profile name stops the start with an error.
+
+A strict profile on one class refuses what that class talks to. `cnsa1` on `forward` refuses a target that offers no P-384 or no AES-256-GCM with SHA-384; `cnsa2` on `forward` or `vault` refuses any server that does not offer TLS 1.3 with ML-KEM-1024. Start with the classes you control (`listeners`), and raise the others one at a time. A class you leave unset follows `profile`.
+
+At start Ferrowarden logs one info line, `TLS crypto profiles`, with the default and the profile of each class, so you can check what is in force.
+
+### The MCP bridge
+
+`ferrowarden-mcp` reads `FERROWARDEN_TLS_PROFILE` (`compatible`, `cnsa1` or `cnsa2`; unset or empty means `compatible`; any other value is a configuration error). It applies to the one connection the bridge makes, to Ferrowarden. See [mcp.md](mcp.md).
 
 ---
 

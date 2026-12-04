@@ -176,7 +176,12 @@ async fn rig_with(namespace: &str) -> Rig {
         namespace: namespace.to_string(),
         ..Default::default()
     };
-    let kv = KvLogin::new(&config, &UiConfig::default()).unwrap();
+    let kv = KvLogin::new(
+        &config,
+        &UiConfig::default(),
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap();
     Rig { mock, kv }
 }
 
@@ -236,7 +241,7 @@ async fn the_login_mount_is_configurable() {
         kv_login_mount: "/corp/people/".to_string(),
         ..Default::default()
     };
-    let kv = KvLogin::new(&config, &ui).unwrap();
+    let kv = KvLogin::new(&config, &ui, crate::tls::Profile::Compatible).unwrap();
     let _ = kv
         .login("admin", &crate::test_values::random_secret())
         .await;
@@ -341,7 +346,12 @@ async fn the_sentinel_path_is_under_the_mount_and_the_prefix() {
         mount: "kv2".to_string(),
         ..Default::default()
     };
-    let kv = KvLogin::new(&config, &UiConfig::default()).unwrap();
+    let kv = KvLogin::new(
+        &config,
+        &UiConfig::default(),
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap();
     assert_eq!(kv.sentinel, "kv2/data/.ferrowarden-admin");
 }
 
@@ -430,7 +440,12 @@ async fn a_server_with_another_ca_is_refused() {
         ca_file: crate::vault::kv::tests::mock::OTHER_CA_FILE.to_string(),
         ..Default::default()
     };
-    let kv = KvLogin::new(&config, &UiConfig::default()).unwrap();
+    let kv = KvLogin::new(
+        &config,
+        &UiConfig::default(),
+        crate::tls::Profile::Compatible,
+    )
+    .unwrap();
     assert_eq!(
         kv.login("admin", &crate::test_values::random_secret())
             .await
