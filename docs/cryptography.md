@@ -116,7 +116,7 @@ The store's own encryption at rest is the store's.
 - **Window**: the step of the current time and the ones either side. All three are computed and compared in constant time, none skipped.
 - **Replay**: the step of the last accepted code is stored for each approver, in the file, before the code is accepted; a code at or before that step is refused, also across a restart. If the file cannot be written, the code is not accepted.
 - **Unknown names** are checked against a dummy secret, so the time does not say whether the approver exists.
-- **Lockout**: wrong codes count towards the same lockout as the sign-ins (5 per client address, 10 in all, in 15 minutes).
+- **Lockout**: wrong codes have the same limits as the sign-ins (5 per client address, 10 in all, in 15 minutes), but are counted apart from them: approvals use their own counter (`AppState.approver_lockouts`), the sign-ins another (`UiState.lockouts`), so wrong codes do not lock anyone out of signing in, nor wrong passwords out of approving. On top of that, ten wrong codes within 30 days lock the approver whose name was given, until it is reset or enrolled again.
 
 **TOTP fields of vault items** (`{{vault:name:totp}}`): any of the secret forms Bitwarden stores, with HMAC-SHA-1, -256 or -512, 1 to 10 digits and any period, or Steam's 5-character variant. Computed from the decrypted field for one request. A TOTP code is not scrubbed from responses: it is short-lived and too short to match by value ([security.md](security.md#13-credential-host-binding)).
 

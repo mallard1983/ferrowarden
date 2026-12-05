@@ -72,7 +72,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # Secure random number generation (for key generation)
 rand = "0.10"
 
-# SHA-256 for token hashing in the key store (tokens are stored as hashes, never plaintext)
+# SHA-384 for token hashing (SHA-256 and SHA-512 where a format fixes them) in the key store (tokens are stored as hashes, never plaintext)
 sha2 = "0.11"
 
 # URL encoding for vault item lookups and response scrubbing variants

@@ -238,7 +238,7 @@ impl CreateRequest {
         uris
     }
 
-    /// Identifies this one operation for the approval: a SHA-256 over the agent
+    /// Identifies this one operation for the approval: a SHA-384 over the agent
     /// key's id, the name, the username, the **sorted** URIs, the generation
     /// options and the approval flag. The same request from the same key has
     /// the same fingerprint (the URIs in any order); change any field, or ask

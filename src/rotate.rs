@@ -125,7 +125,7 @@ struct Canonical<'a> {
 }
 
 impl RotateRequest {
-    /// Identifies this one operation for the approval: a SHA-256 over the
+    /// Identifies this one operation for the approval: a SHA-384 over the
     /// agent key's id, the item's id, its name and the generation options. The
     /// same request from the same key for the same item has the same
     /// fingerprint; change any of them, or ask from another key, or for

@@ -57,7 +57,7 @@ unlock_file = "/run/secrets/bw_master_password"
 
 # Path to the agent key store file. Optional.
 # When set, agent keys survive container restarts. The file stores only
-# SHA-256 hashes of tokens — plaintext is never written to disk.
+# SHA-384 hashes of tokens (SHA-256 for keys made by 0.3.x) — plaintext is never written to disk.
 # Omit to use in-memory-only storage (keys are lost when the process stops).
 #
 # Docker: use a named volume mounted at /data and set this to /data/agent_keys.json
