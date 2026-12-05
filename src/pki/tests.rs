@@ -4271,6 +4271,54 @@ fn permitted_domains_are_validated() {
 }
 
 #[test]
+fn a_name_the_verifier_refuses_is_refused_at_parse_time_and_nothing_is_written() {
+    // rustls-webpki refuses a DNS name whose last label is all digits, as a
+    // permitted subtree and as a certificate name.
+    let d = dirs();
+    let (pki, public) = (d.pki.clone(), d.public.clone());
+    for (variable, value) in [
+        ("PKI_PERMITTED_DOMAINS", "lab.123"),
+        ("PKI_PERMITTED_DOMAINS", "home.arpa,lab.123"),
+        ("VW_EXTRA_SANS", "vault.123"),
+        ("VW_EXTRA_SANS", "*.vault.123"),
+        ("VW_HOSTNAME", "vault.123"),
+    ] {
+        let err = PkiConfig::from_lookup(|k| match k {
+            "PKI_DIR" => Some(pki.display().to_string()),
+            "CA_PUBLIC_DIR" => Some(public.display().to_string()),
+            k if k == variable => Some(value.into()),
+            _ => None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(variable) && err.contains("123"),
+            "{variable}={value}: {err}"
+        );
+    }
+    assert!(!d.pki.exists());
+    assert!(!d.public.exists());
+    // Names that stay accepted.
+    for domain in [
+        "lab.home.arpa",
+        "vault.lan",
+        "localhost",
+        "vaultwarden",
+        "a1.b2",
+    ] {
+        assert_eq!(parse_permitted_domains(domain).unwrap(), [domain]);
+        assert!(parse_extra_sans(domain).is_ok(), "{domain}");
+    }
+    let c = PkiConfig::from_lookup(|k| match k {
+        "VW_EXTRA_SANS" => Some("vault.lan,*.lab.home.arpa,localhost".into()),
+        "PKI_PERMITTED_DOMAINS" => Some("lab.home.arpa".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(c.hostname, "vaultwarden");
+}
+
+#[test]
 fn the_der_reader_reads_name_constraints_and_refuses_minimum_and_maximum() {
     // permitted: dNSName "a.lan"; excluded: iPAddress 0.0.0.0/0.
     let good = [

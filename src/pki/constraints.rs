@@ -86,6 +86,13 @@ pub(super) fn for_new_ca(sans: &[San], domains: &[String]) -> RcgenConstraints {
 
 /// Whether a CA with these constraints (`None`: no extension) permits `san`.
 pub(super) fn permits(constraints: Option<&NameConstraints>, san: &San) -> bool {
+    permits_with(constraints, san, false)
+}
+
+/// [`permits`]; `whole_domain` makes a wildcard stand for every name below
+/// its domain, at any depth (an exclusion anywhere below refuses it), instead
+/// of the one-label names a certificate wildcard matches.
+fn permits_with(constraints: Option<&NameConstraints>, san: &San, whole_domain: bool) -> bool {
     let Some(nc) = constraints else {
         return true;
     };
@@ -99,7 +106,7 @@ pub(super) fn permits(constraints: Option<&NameConstraints>, san: &San) -> bool 
             !nc.excluded
                 .iter()
                 .filter_map(dns_subtree)
-                .any(|base| dns_may_match(&name, base))
+                .any(|base| dns_may_match(&name, base, whole_domain))
         }
         San::Ip(ip) => {
             let bytes = match ip {
@@ -124,8 +131,8 @@ pub(super) fn permits(constraints: Option<&NameConstraints>, san: &San) -> bool 
 /// (and `domain` itself): what a domain in `PKI_PERMITTED_DOMAINS` asks for.
 pub(super) fn permits_domain(constraints: Option<&NameConstraints>, domain: &str) -> bool {
     // `*.domain` stands for the names below it; `domain` for itself.
-    permits(constraints, &San::Dns(domain.to_string()))
-        && permits(constraints, &San::Dns(format!("*.{domain}")))
+    permits_with(constraints, &San::Dns(domain.to_string()), true)
+        && permits_with(constraints, &San::Dns(format!("*.{domain}")), true)
 }
 
 fn dns_subtree(subtree: &Subtree) -> Option<&str> {
@@ -172,12 +179,25 @@ fn dns_permitted(name: &str, base: &str) -> bool {
 
 /// Whether some name the SAN `name` stands for may be in the subtree `base`
 /// (for excluded subtrees: a wildcard is refused when any name it covers is
-/// excluded).
-fn dns_may_match(name: &str, base: &str) -> bool {
+/// excluded). A wildcard `*.rest` matches one label above `rest`, so a base
+/// more than one label below `rest` cannot hold any of its names; with
+/// `whole_domain` the wildcard stands for every name below `rest`, so any
+/// base below it counts.
+fn dns_may_match(name: &str, base: &str, whole_domain: bool) -> bool {
     match name.strip_prefix("*.") {
         Some(rest) => {
             let trimmed = base.trim_start_matches('.').to_ascii_lowercase();
-            dns_permitted(name, base) || dns_within(&trimmed, rest)
+            if dns_permitted(name, base) {
+                return true;
+            }
+            if !dns_within(&trimmed, rest) {
+                return false;
+            }
+            // `trimmed` is `rest` or below it: only one label below `rest`
+            // (`x.rest`) can be a name the wildcard matches.
+            whole_domain
+                || trimmed == rest
+                || !trimmed[..trimmed.len() - rest.len() - 1].contains('.')
         }
         None => dns_within(name, base),
     }
@@ -296,6 +316,37 @@ mod tests {
         // `*.example.lan` covers `bad.example.lan`.
         assert!(!permits(Some(&nc), &d("*.example.lan")));
         assert!(permits(Some(&nc), &d("*.good.example.lan")));
+    }
+
+    #[test]
+    fn a_deeper_exclusion_does_not_refuse_a_wildcard_but_a_domain_is_still_checked_in_full() {
+        let excluding = |base: &str| NameConstraints {
+            permitted: vec![Subtree::Dns("example.lan".into())],
+            excluded: vec![Subtree::Dns(base.into())],
+        };
+        // `*.example.lan` matches one label: `a.b.example.lan` is out of reach.
+        assert!(permits(
+            Some(&excluding("a.b.example.lan")),
+            &d("*.example.lan")
+        ));
+        // `b.example.lan` is one label down: a name the wildcard matches.
+        assert!(!permits(
+            Some(&excluding("b.example.lan")),
+            &d("*.example.lan")
+        ));
+        // The domain itself, or a parent, excludes every name of it.
+        assert!(!permits(
+            Some(&excluding("example.lan")),
+            &d("*.example.lan")
+        ));
+        assert!(!permits(Some(&excluding("lan")), &d("*.example.lan")));
+        // A whole domain (`PKI_PERMITTED_DOMAINS`) is still refused by an
+        // exclusion at any depth.
+        assert!(!permits_domain(
+            Some(&excluding("a.b.example.lan")),
+            "example.lan"
+        ));
+        assert!(permits_domain(Some(&dns(&["example.lan"])), "example.lan"));
     }
 
     #[test]

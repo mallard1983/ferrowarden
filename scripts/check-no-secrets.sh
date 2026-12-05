@@ -159,7 +159,7 @@ PYTHON="$(command -v python3 || command -v python || true)"
 # per distinct form of each value, "label (<encoding> form)<TAB>encoded"; the
 # raw form keeps the plain label.
 expand_secrets() {
-    "$PYTHON" -I - "$1" <<'PY' | tr -d '\r' > "$2"
+    "$PYTHON" -I - "$(native_path "$1")" <<'PY' | tr -d '\r' > "$2"
 import base64, json, sys, urllib.parse
 
 sys.stdout.reconfigure(newline="\n", encoding="utf-8")

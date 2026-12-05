@@ -65,13 +65,18 @@
 //! ML-DSA-87 CA goes to `ca-previous.crt` and stays in the bundle until it
 //! expires, for clients that can verify it.
 //!
-//! Every CA made here carries a critical NameConstraints extension
-//! (`constraints.rs`): it permits the names configured when it is made and the
-//! domains of `PKI_PERMITTED_DOMAINS`, so a device that trusts the published
-//! bundle trusts it for nothing else. A CA whose constraints do not permit
-//! every configured name is replaced like a CA with the wrong algorithm (a
-//! next CA that permits them, published at once, switched to 30 days after its
-//! first publication); until then the server certificate carries only the
+//! Every CA made here, from this release on, carries a critical
+//! NameConstraints extension (`constraints.rs`): it permits the names
+//! configured when it is made and the domains of `PKI_PERMITTED_DOMAINS`. A
+//! device that trusts a CA of this release trusts it for nothing else, if the
+//! device enforces name constraints on trust anchors (not every client does).
+//! The published `ca.crt` can still hold a CA from an earlier release, current
+//! or previous, that permits every name, until it is gone from the bundle. A
+//! CA whose constraints do not permit every configured name is replaced like a
+//! CA with the wrong algorithm (a next CA that permits them, published at
+//! once, switched to on the first run on or after the date the run logs: 30
+//! days after its first publication, or earlier when the current CA enters its
+//! 90-day switch window); until then the server certificate carries only the
 //! names the current CA permits, and the run says which wait and until when.
 //! A next CA that does not permit them (the names changed again) has signed
 //! nothing and is removed, like one with the wrong algorithm. A CA without
@@ -379,6 +384,26 @@ pub fn is_valid_dns_name(name: &str) -> bool {
     })
 }
 
+/// Refuse a DNS name that becomes a permitted subtree of the CA, or that a
+/// leaf carries, when the verifier (rustls-webpki, `is_valid_dns_id`) would
+/// refuse it: a final label of only digits (`lab.123`; it would read as an IPv4
+/// address). The CA would be written with the constraint and every leaf check
+/// would then fail, and the next run would reuse that CA. `name` has any
+/// leading `*.` removed. The other rules (label characters and lengths, no
+/// leading or trailing hyphen, 253 bytes) are those of `is_valid_dns_name`.
+fn check_verifiable_dns(variable: &str, entry: &str, name: &str) -> Result<()> {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "{variable}: {entry:?}: the last label ({last:?}) is all digits, which certificate verifiers refuse in a DNS name; end the name with a label that has a letter (for example `.lan`)"
+        );
+    }
+    if name.len() > 253 {
+        bail!("{variable}: {entry:?} is longer than 253 bytes, which certificate verifiers refuse in a DNS name");
+    }
+    Ok(())
+}
+
 /// Classify and validate one SAN entry the way the script classified it
 /// (`:` means IPv6, only digits and dots means IPv4, anything else a DNS
 /// name), but reject what does not parse instead of passing it to openssl.
@@ -403,6 +428,11 @@ fn parse_san(entry: &str) -> Result<SanEntry> {
                 );
             }
         }
+        check_verifiable_dns(
+            "VW_EXTRA_SANS",
+            entry,
+            entry.strip_prefix("*.").unwrap_or(entry),
+        )?;
         San::Dns(entry.to_string())
     } else {
         bail!("VW_EXTRA_SANS: {entry:?} is not a valid DNS name");
@@ -444,6 +474,7 @@ pub fn parse_permitted_domains(value: &str) -> Result<Vec<String>> {
         if !is_valid_dns_name(&entry) {
             bail!("PKI_PERMITTED_DOMAINS: {entry:?} is not a valid DNS name");
         }
+        check_verifiable_dns("PKI_PERMITTED_DOMAINS", &entry, &entry)?;
         let entry = entry.to_ascii_lowercase();
         if !out.contains(&entry) {
             out.push(entry);
@@ -506,6 +537,7 @@ impl PkiConfig {
         if !is_valid_dns_name(&hostname) {
             bail!("VW_HOSTNAME: {hostname:?} is not a valid DNS name");
         }
+        check_verifiable_dns("VW_HOSTNAME", &hostname, &hostname)?;
         let mut sans = vec![SanEntry {
             san: San::Dns(hostname.clone()),
             text: hostname.clone(),
