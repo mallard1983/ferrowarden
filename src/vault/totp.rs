@@ -12,6 +12,8 @@
 //! are wiped when dropped.
 
 use hmac::{Hmac, KeyInit, Mac};
+// The item's TOTP settings choose the hash (RFC 6238); Ferrowarden computes
+// what the issuer expects.
 use sha2::{Sha256, Sha512};
 use zeroize::Zeroizing;
 

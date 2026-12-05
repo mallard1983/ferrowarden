@@ -52,7 +52,6 @@
 //! overwritten.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::approvals::{self, RotateDetail};
@@ -146,13 +145,7 @@ impl RotateRequest {
         let text = serde_json::to_string(&canonical).map_err(|_| {
             FerroError::Internal("a rotate request could not be identified".to_string())
         })?;
-        Ok(Sha256::digest(text.as_bytes())
-            .iter()
-            .fold(String::with_capacity(64), |mut out, b| {
-                use std::fmt::Write;
-                let _ = write!(out, "{b:02x}");
-                out
-            }))
+        Ok(crate::digest::sha384_hex(text.as_bytes()))
     }
 
     /// What the approval shows the human, with the collection the item is in.

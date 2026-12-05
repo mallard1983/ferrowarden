@@ -387,6 +387,16 @@ fn ui_account_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
 }
 
 #[test]
+fn keys_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
+    assert_eq!(
+        parse(&["keys", "untag-sha256"]),
+        Cli::Keys(vec!["untag-sha256".into()])
+    );
+    assert_eq!(parse(&["keys"]), Cli::Keys(vec![]));
+    assert!(USAGE.contains("keys untag-sha256"));
+}
+
+#[test]
 fn the_startup_event_says_whether_local_accounts_are_on() {
     let build = |ui: serde_json::Value| -> Config {
         serde_json::from_value(serde_json::json!({

@@ -197,22 +197,54 @@ impl KeyPolicy {
         methods_wider || patterns_wider || approval_weaker || create_wider || rotate_wider
     }
 
-    /// A stable fingerprint of this policy as saved: a SHA-256 over the five
+    /// A stable fingerprint of this policy as saved: a SHA-384 over the five
     /// lists in a fixed order. It names "the policy the operator reviewed": a save that
     /// carries it is refused when the stored policy no longer has it. It
     /// contains no secret and is safe to put in a form or an API body.
+    ///
+    /// It names its algorithm (`sha384:<hex>`), because a client may hold it
+    /// across an upgrade: [`Self::has_fingerprint`] still accepts the bare
+    /// SHA-256 hex that release 0.3.x gave out.
     pub fn fingerprint(&self) -> String {
-        use sha2::{Digest, Sha256};
-        use std::fmt::Write;
-        let canonical = json!({
+        crate::digest::Tagged::new(&self.canonical()).to_string()
+    }
+
+    /// Whether `version` is this policy's fingerprint, under the algorithm it
+    /// names. A bare hex value is what release 0.3.x gave out: the SHA-256 of
+    /// its own input, [`Self::canonical_0_3`]. Anything else, malformed values
+    /// included, is not.
+    pub fn has_fingerprint(&self, version: &str) -> bool {
+        use crate::digest::{Algorithm, Tagged};
+        let Some(given) = Tagged::parse(version, Some(Algorithm::Sha256)) else {
+            return false;
+        };
+        let input = match given.algorithm() {
+            Algorithm::Sha384 => self.canonical(),
+            Algorithm::Sha256 => self.canonical_0_3(),
+        };
+        given == Tagged::of(given.algorithm(), &input)
+    }
+
+    fn canonical(&self) -> Vec<u8> {
+        json!({
             "purpose": "ferrowarden.key-policy.v1",
             "policy": self.to_json(),
-        });
-        let digest = Sha256::digest(canonical.to_string().as_bytes());
-        digest.iter().fold(String::with_capacity(64), |mut out, b| {
-            let _ = write!(out, "{b:02x}");
-            out
         })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// What release 0.3.x hashed for `policy_version`: the policy with its
+    /// `policy_set` flag. Every key that loads in this release has a policy,
+    /// which is what that flag said, so it is `true`.
+    fn canonical_0_3(&self) -> Vec<u8> {
+        json!({
+            "purpose": "ferrowarden.key-policy.v1",
+            "policy_set": true,
+            "policy": self.to_json(),
+        })
+        .to_string()
+        .into_bytes()
     }
 
     /// `{ "credentials": [...], "methods": [...], "approval": [...], "create": [...] }`, as

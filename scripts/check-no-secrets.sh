@@ -470,7 +470,11 @@ for file in "${scan_files[@]}"; do
         grep -qF -e "$value" -- "$file" || rc=$?
         case "$rc" in
             0)
-                echo "LEAK: secret '$label' appears in $shown" >&2
+                # Its length and whether it is all digits say what kind of
+                # value it was; the value itself is never printed.
+                kind="${#value} chars"
+                case "$value" in *[!0-9]*) ;; *) kind="$kind, digits only" ;; esac
+                echo "LEAK: secret '$label' ($kind) appears in $shown" >&2
                 hits=$((hits + 1))
                 ;;
             1) ;;

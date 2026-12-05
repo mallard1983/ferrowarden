@@ -1004,3 +1004,43 @@ fn methods_have_a_limit_on_their_number() {
     let e = validate_methods(many).unwrap_err().to_string();
     assert!(e.contains("methods may have at most"), "{e}");
 }
+
+#[test]
+fn the_policy_fingerprint_names_sha384_and_accepts_the_bare_sha256_of_0_3() {
+    use sha2::{Digest, Sha256};
+    let p = pol(&["a_*"], &["GET"]);
+    let v = p.fingerprint();
+    assert!(
+        v.starts_with("sha384:") && v.len() == "sha384:".len() + 96,
+        "{v}"
+    );
+    assert!(p.has_fingerprint(&v));
+    // What release 0.3.x gave out for this policy: the SHA-256 of exactly
+    // these bytes (its input had `policy_set`, true for every key with a
+    // policy; serde_json writes object keys sorted).
+    const INPUT_0_3: &str = r#"{"policy":{"approval":[],"create":[],"credentials":["a_*"],"methods":["GET"],"rotate":[]},"policy_set":true,"purpose":"ferrowarden.key-policy.v1"}"#;
+    const VERSION_0_3: &str = "5d3cfb8944ba57886010ea6d5b669161a36689d860f8da31822b46922ac972e4";
+    assert_eq!(p.canonical_0_3(), INPUT_0_3.as_bytes());
+    let legacy: String = Sha256::digest(INPUT_0_3.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(legacy, VERSION_0_3);
+    assert!(p.has_fingerprint(VERSION_0_3));
+    assert!(p.has_fingerprint(&format!("sha256:{legacy}")));
+    // Another policy's version, a changed digit, other shapes: no.
+    let other = pol(&["b_*"], &["GET"]);
+    assert!(!other.has_fingerprint(&v));
+    assert!(!other.has_fingerprint(&legacy));
+    let last = if v.ends_with('0') { '1' } else { '0' };
+    let flipped = format!("{}{last}", &v[..v.len() - 1]);
+    for bad in [
+        "",
+        "sha384:",
+        flipped.as_str(),
+        &v.to_uppercase(),
+        &v["sha384:".len()..],
+    ] {
+        assert!(!p.has_fingerprint(bad), "{bad:?}");
+    }
+}

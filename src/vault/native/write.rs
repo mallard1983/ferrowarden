@@ -19,6 +19,8 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+// SHA-256 here is Bitwarden's, not a choice of Ferrowarden's: the format
+// fixes it, and changing it would break every client (docs/cryptography.md).
 use sha2::{Digest, Sha256};
 
 use super::enc::{encrypt_str, EncError, SymKey};

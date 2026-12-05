@@ -19,7 +19,6 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
@@ -41,7 +40,7 @@ pub struct MetricsServer {
     app: Arc<AppState>,
     metrics: Arc<Metrics>,
     /// SHA-256 of the bearer token; `None` serves without authentication.
-    token_digest: Option<[u8; 32]>,
+    token_digest: Option<crate::digest::Digest>,
     ui: Option<Arc<UiState>>,
     reports: RateLimitReports,
     /// One scrape at a time: the gauges are written into the registry just
@@ -72,11 +71,11 @@ pub fn router(server: Arc<MetricsServer>) -> Router {
     Router::new().fallback(handle).with_state(server)
 }
 
-/// Whether `presented` is the token whose SHA-256 is `expected`. Compares the
+/// Whether `presented` is the token whose SHA-384 is `expected`. Compares the
 /// digests in constant time.
-pub fn token_matches(expected: &[u8; 32], presented: &str) -> bool {
-    let got = Sha256::digest(presented.as_bytes());
-    bool::from(expected.as_slice().ct_eq(got.as_slice()))
+pub fn token_matches(expected: &crate::digest::Digest, presented: &str) -> bool {
+    let got = crate::digest::sha384(presented.as_bytes());
+    bool::from(expected.ct_eq(&got))
 }
 
 /// What the `Authorization` header holds.

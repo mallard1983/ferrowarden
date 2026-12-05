@@ -3088,10 +3088,48 @@ fn the_publication_record_names_one_certificate_and_a_stale_one_is_overwritten()
         first,
         format!("{} {}\n", secs(t0), cert_digest(&next_ca(&d).der))
     );
-    // A record of another certificate (or garbage) says nothing about this one:
-    // it is written again, from this run.
+    // The digest names its algorithm.
+    let der = next_ca(&d).der;
+    assert_eq!(
+        first,
+        format!(
+            "{} sha384:{}\n",
+            secs(t0),
+            crate::digest::sha384_hex(der.as_ref())
+        )
+    );
+    // A record that names another known algorithm is compared under it, so it
+    // still counts: its time is kept.
+    let sha256_record = format!(
+        "{} {}\n",
+        secs(t0),
+        crate::digest::Tagged::of(crate::digest::Algorithm::Sha256, der.as_ref())
+    );
+    fs::write(d.pki.join("ca-next.published"), &sha256_record).unwrap();
+    run_logged(&c, t0 + days(1)).unwrap();
+    assert_eq!(
+        String::from_utf8(read(&d, "ca-next.published")).unwrap(),
+        sha256_record
+    );
+    // So does an untagged one, the bare SHA-256 written before records were
+    // tagged: a rollover already under way keeps its publication time.
+    let bare_record = sha256_record.replacen("sha256:", "", 1);
+    fs::write(d.pki.join("ca-next.published"), &bare_record).unwrap();
+    run_logged(&c, t0 + days(2)).unwrap();
+    assert_eq!(
+        String::from_utf8(read(&d, "ca-next.published")).unwrap(),
+        bare_record
+    );
+    // A record of another certificate (or garbage, or a SHA-384 of the right
+    // one without its algorithm) says nothing about this one: it is written
+    // again, from this run.
     for stale in [
         format!("{} {}\n", secs(t0 - days(100)), "00".repeat(32)),
+        format!(
+            "{} {}\n",
+            secs(t0 - days(100)),
+            crate::digest::sha384_hex(der.as_ref())
+        ),
         "garbage".to_string(),
         String::new(),
     ] {

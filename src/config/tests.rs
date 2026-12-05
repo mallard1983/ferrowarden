@@ -341,7 +341,8 @@ fn the_admin_key_file_is_read_without_touching_the_environment() {
     let loaded = load_isolated(dir.path(), &vars);
     // The key stays out of the process environment.
     assert!(std::env::var_os("FERROWARDEN_ADMIN_KEY") == inherited);
-    assert!(!std::env::vars().any(|(_, v)| v == key));
+    // vars_os: another variable that is not Unicode must not panic the scan.
+    assert!(!std::env::vars_os().any(|(_, v)| v == std::ffi::OsStr::new(key.as_str())));
     assert_eq!(loaded.unwrap().admin_key.as_str(), key);
 
     // The removed backend fails the whole load, from the environment too.
@@ -2131,6 +2132,152 @@ fn each_store_command_checks_only_the_pairs_that_hold_its_own_store() {
     for only in [None, Some(Store::Approvers), Some(Store::LocalAccounts)] {
         assert!(c.check_store_paths(only).is_err(), "{only:?}");
     }
+    // The keys command writes neither of them, so it still runs.
+    assert!(c.check_store_paths(Some(Store::Keys)).is_ok());
+}
+
+#[test]
+fn no_store_may_be_another_stores_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.approvers_file = Some(at("approvers.json"));
+    c.ui.local_accounts_file = Some(at("accounts.json"));
+    for only in [
+        None,
+        Some(Store::Keys),
+        Some(Store::Approvers),
+        Some(Store::LocalAccounts),
+    ] {
+        assert!(c.check_store_paths(only).is_ok(), "{only:?}");
+    }
+
+    // The approver store at the key file's lock: an approver save would
+    // replace the file the server holds its lock on.
+    c.approvers_file = Some(at("agent_keys.json.lock"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("the lock of keys_file"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+    assert!(c.check_store_paths(Some(Store::LocalAccounts)).is_ok());
+    assert!(c.validate().is_err());
+
+    // The key file at the approver store's lock.
+    c.approvers_file = Some(at("approvers.json"));
+    c.keys_file = Some(at("approvers.json.lock"));
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+
+    // The local accounts at the key file's lock.
+    c.keys_file = Some(at("agent_keys.json"));
+    c.ui.local_accounts_file = Some(at("agent_keys.json.lock"));
+    assert!(c.check_store_paths(Some(Store::LocalAccounts)).is_err());
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_ok());
+}
+
+#[test]
+fn the_event_file_and_the_files_beside_the_key_file_are_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+    assert!(c.check_store_paths(None).is_ok());
+
+    // The event file at the key file's lock: a rotation would rename the
+    // file the server holds its lock on.
+    c.events.file = at("agent_keys.json.lock").to_string_lossy().into_owned();
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("the lock of keys_file"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    assert!(c.validate().is_err());
+
+    // A rotated copy of the event file on the approver store.
+    c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+    c.approvers_file = Some(at("events.jsonl.3"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("copy .3"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+    c.approvers_file = None;
+
+    // The approver store on the reminder state beside the key file.
+    c.approvers_file = Some(at("reminders_state.json"));
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+}
+
+#[test]
+fn the_event_file_retention_stops_at_1000_copies_and_each_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+    c.events.file_keep = crate::config::MAX_FILE_KEEP;
+    assert!(c.check_store_paths(None).is_ok());
+    // The last copy is still checked.
+    c.approvers_file = Some(at("events.jsonl.1000"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("copy .1000"), "{err}");
+    c.approvers_file = None;
+
+    // One more stops the server at startup...
+    c.events.file_keep = crate::config::MAX_FILE_KEEP + 1;
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("at most 1000"), "{err}");
+    assert!(c.validate().is_err());
+    // ...but not a store command, which does not rotate the event file: an
+    // operator can still revoke a key or remove an approver.
+    for only in [
+        Some(Store::Keys),
+        Some(Store::Approvers),
+        Some(Store::LocalAccounts),
+    ] {
+        assert!(c.check_store_paths(only).is_ok(), "{only:?}");
+    }
+    // It still sees a store on a copy within the limit.
+    c.approvers_file = Some(at("events.jsonl.7"));
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+}
+
+#[test]
+fn no_written_file_may_be_inside_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    // The approver store below the key file's lock: that path would have
+    // to be a directory, and the lock a file.
+    c.approvers_file = Some(at("agent_keys.json.lock").join("approvers.json"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("would be a directory holding"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
+    // The other way round: the key file below the approver store.
+    c.approvers_file = Some(at("approvers.json"));
+    c.keys_file = Some(at("approvers.json").join("agent_keys.json"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("approvers.json"), "{err}");
+    // Files side by side in one directory are fine.
+    c.keys_file = Some(at("agent_keys.json"));
+    assert!(c.check_store_paths(None).is_ok());
+}
+
+/// A hard link is one file under two names: its path does not show it.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_to_a_written_file_is_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("agent_keys.json"), "{}").unwrap();
+    std::fs::hard_link(at("agent_keys.json"), at("events.jsonl")).unwrap();
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(err.contains("is the same file as"), "{err}");
+    assert!(c.check_store_paths(Some(Store::Keys)).is_err());
 }
 
 #[test]
@@ -2175,10 +2322,10 @@ fn debug_of_the_whole_config_shows_no_secret() {
 
 #[test]
 fn only_a_digest_of_the_metrics_token_is_held() {
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha384};
     let token = crate::test_values::random_secret();
     let held = MetricsToken::from_token(&token);
-    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let digest: [u8; 48] = Sha384::digest(token.as_bytes()).into();
     assert!(held.digest() == Some(digest));
     // A presented token is compared by digest, in constant time.
     assert!(crate::metrics::server::token_matches(&digest, &token));

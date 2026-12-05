@@ -30,7 +30,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use sha2::Sha256;
+use sha2::Sha384;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::api::{obj, Obj, SecretMetadata};
@@ -166,7 +166,7 @@ impl IdKey {
     }
 }
 
-/// The opaque id of a secret: `kv_` and 16 hex digits of the HMAC-SHA256 of
+/// The opaque id of a secret: `kv_` and 16 hex digits of the HMAC-SHA-384 of
 /// its name (the path under the prefix) under the instance key. The same
 /// secret has the same id in every sync, and, with a keys file, in every run,
 /// so a `vault_sync` event can say *which* secrets were left out without
@@ -175,7 +175,7 @@ impl IdKey {
 /// `GET /v1/admin/vault/excluded`.
 pub fn secret_id(key: &IdKey, name: &str) -> String {
     use hmac::{Hmac, KeyInit, Mac};
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key.0[..])
+    let mut mac = <Hmac<Sha384> as KeyInit>::new_from_slice(&key.0[..])
         .expect("HMAC takes a key of any length");
     mac.update(name.as_bytes());
     let digest = mac.finalize().into_bytes();

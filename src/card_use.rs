@@ -20,7 +20,6 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::approvals::CardDetail;
 use crate::error::{FerroError, FerroResult};
@@ -130,13 +129,7 @@ fn fingerprint_of(
     };
     let text = serde_json::to_string(&canonical)
         .map_err(|_| FerroError::Internal("a card request could not be identified".to_string()))?;
-    Ok(Sha256::digest(text.as_bytes())
-        .iter()
-        .fold(String::with_capacity(64), |mut out, b| {
-            use std::fmt::Write;
-            let _ = write!(out, "{b:02x}");
-            out
-        }))
+    Ok(crate::digest::sha384_hex(text.as_bytes()))
 }
 
 #[cfg(test)]

@@ -526,7 +526,7 @@ async fn patch_key_inner(
     // the base, so a confirmation cannot be replayed onto another policy and
     // a concurrent change is never overwritten without notice.
     if let SaveBase::Reviewed { version, .. } = base {
-        if version != before.fingerprint() {
+        if !before.has_fingerprint(version) {
             return Err(FerroError::PolicyChanged);
         }
     }

@@ -160,6 +160,19 @@ A field you leave out is unchanged; a field you send replaces the old value (`nu
 
 A key written by 0.1.0 that was never given a policy has no `credentials` and `methods` in the key file, and is no longer supported. A key file with such an entry fails to load at startup, with an error that names the entry (its id and name) and says to revoke it. Remove the entry from the key file, restart, and create a new key with a policy. A 0.1.0 key that was given a policy with `PATCH` was saved with both lists and loads as any other.
 
+### Keys made before 0.4.0, and going back to 0.3.x: the key file
+
+Release 0.3.x stored a token's SHA-256 as bare hex. This release reads such an entry as `sha256:<hex>`, so the key keeps working, and writes it back that way the next time the key file is saved (any create, revoke or policy change). A new key is stored as `sha384:<hex>`. An old key cannot move to SHA-384 by itself, since that needs the token: startup logs how many keys are still SHA-256, and replacing one (create a new key, give the agent its token, revoke the old one) stores SHA-384.
+
+0.3.x reads `token_hash` as plain text, so once the file has been saved by this release, 0.3.x starts but none of its keys authenticate. Restoring a backup from before the upgrade loses every key change made since. To go back without losing them, take the tag off the old keys with this release's own command, before you switch the image back:
+
+```sh
+docker compose stop ferrowarden
+docker compose run --rm --no-deps ferrowarden keys untag-sha256
+```
+
+`keys untag-sha256` runs in the Ferrowarden image you already run, as the same user and with the same configuration, so it reads the key file at `keys_file` and nothing else is given to another program. It runs only with Ferrowarden stopped: the server holds a lock on the key file (`agent_keys.json.lock` beside it) while it runs, and the command refuses with "Ferrowarden is running with this key file; stop it first" rather than race a save of the server. It reads the file once, as startup does (a file that does not load is refused and left as it was), writes each key made before 0.4.0 with its bare SHA-256 hex as 0.3.x wrote it, and changes nothing else: the policies stay as they are. The new file is written the way Ferrowarden always writes it, to a new owner-only (0600) file beside the old one, renamed over it in one step. It prints how many keys it found and how many are from before 0.4.0, and writes nothing when no entry in the file is tagged `sha256:` (whatever its layout), so running it twice is harmless. Then start 0.3.x: the keys made by 0.3.x work, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
+
 ### Staged rollout with scoped keys
 
 Give every agent its own key and only the access it needs, then widen on demand. The preview endpoint shows the effect of a policy before you save it, without touching the vault values or the network.

@@ -36,9 +36,9 @@ fn print(req: &ProxyRequest) -> String {
 }
 
 #[test]
-fn a_fingerprint_is_64_hex_digits_and_the_same_request_gives_the_same_one() {
+fn a_fingerprint_is_96_hex_digits_and_the_same_request_gives_the_same_one() {
     let a = print(&request());
-    assert_eq!(a.len(), 64);
+    assert_eq!(a.len(), 96);
     assert!(a
         .bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));

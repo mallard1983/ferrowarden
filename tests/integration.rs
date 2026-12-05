@@ -12674,13 +12674,17 @@ async fn test_kv_excluded_secrets_are_listed_by_name_with_keyed_ids() {
             let hex_id = regex::Regex::new(r"^kv_[0-9a-f]{16}$").unwrap();
             assert!(hex_id.is_match(&id), "an id is kv_ and 16 hex digits");
 
-            // Keyed: it is not the plain hash of the name that anyone could compute.
+            // Keyed: it is not the plain hash of the name that anyone could
+            // compute, under the hash the ids use (SHA-384) or the one they
+            // used up to 0.3.x (SHA-256).
             use sha2::Digest;
-            let plain: String = sha2::Sha256::digest(name.as_bytes())[..8]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            assert_ne!(id, format!("kv_{plain}"), "the id is not an unkeyed hash");
+            let hex8 = |d: &[u8]| -> String { d[..8].iter().map(|b| format!("{b:02x}")).collect() };
+            for plain in [
+                hex8(&sha2::Sha384::digest(name.as_bytes())),
+                hex8(&sha2::Sha256::digest(name.as_bytes())),
+            ] {
+                assert_ne!(id, format!("kv_{plain}"), "the id is not an unkeyed hash");
+            }
 
             // The seeded cases are there too, by name, with their reasons.
             let all = env.excluded().await;
@@ -13904,9 +13908,10 @@ async fn ui_next_code(name: &str, link: &str, monotonic: bool) -> String {
             &[step, step - 1, step + 1]
         };
         if let Some(s) = ui_claim_step(name, steps, monotonic) {
-            let code = seed_totp_code(link, s * TOTP_STEP).expect("a code for the account");
-            record_secret_for_gate(&code);
-            return code;
+            // Not recorded for the secret gate: a six-digit code matches
+            // ordinary numbers in a log by chance (scripts/check-no-secrets.sh
+            // says why codes are not searched for), and is dead in 90 seconds.
+            return seed_totp_code(link, s * TOTP_STEP).expect("a code for the account");
         }
         let left = (step + 1) * TOTP_STEP - now;
         tokio::time::sleep(std::time::Duration::from_millis(left * 1000 + 500)).await;

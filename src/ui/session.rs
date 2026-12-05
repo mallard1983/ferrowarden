@@ -8,7 +8,7 @@
 //! Secrets and how they are kept:
 //!
 //! * **session id** (32 random bytes, base64url, in the `__Host-fw_session`
-//!   cookie): only its SHA-256 is stored, so a memory dump yields no usable
+//!   cookie): only its SHA-384 is stored, so a memory dump yields no usable
 //!   cookie. Lookup is by that hash.
 //! * **CSRF token** (32 random bytes): lives in the session, `Zeroizing`.
 //! * **pending login** (a correct password, waiting for the second factor):
@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use crate::digest::Digest;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -57,8 +57,8 @@ pub fn random_token() -> Option<Zeroizing<String>> {
 }
 
 /// What the stores key on instead of the secret itself.
-pub fn digest(token: &str) -> [u8; 32] {
-    Sha256::digest(token.as_bytes()).into()
+pub fn digest(token: &str) -> Digest {
+    crate::digest::sha384(token.as_bytes())
 }
 
 /// Constant-time equality of two secret strings. Different lengths are
@@ -114,7 +114,7 @@ struct Session {
     last_seen: Instant,
     csrf: Zeroizing<String>,
     /// Digests of the issued, not yet used form ids, oldest first.
-    form_ids: Vec<[u8; 32]>,
+    form_ids: Vec<Digest>,
 }
 
 /// What a handler may know about a valid session.
@@ -131,7 +131,7 @@ pub struct SessionView {
     pub account: Option<String>,
     /// Which session this is (the digest of its id), for the store's
     /// per-session state such as form ids. Not a secret on its own.
-    handle: [u8; 32],
+    handle: Digest,
 }
 
 impl SessionView {
@@ -156,7 +156,7 @@ pub enum Lookup {
 }
 
 pub struct SessionStore {
-    sessions: HashMap<[u8; 32], Session>,
+    sessions: HashMap<Digest, Session>,
     next_seq: u64,
     idle: Duration,
     max_age: Duration,
@@ -193,7 +193,7 @@ impl SessionStore {
         let id = random_token()?;
         let csrf = random_token()?;
 
-        let live: Vec<[u8; 32]> = self
+        let live: Vec<Digest> = self
             .sessions
             .iter()
             .filter(|(_, s)| self.is_live(s, now))
@@ -469,7 +469,7 @@ pub enum PendingCheck {
 /// one; Vaultwarden itself only tolerates one incomplete 2FA login per device.
 #[derive(Default)]
 pub struct PendingSlot {
-    slot: Option<([u8; 32], PendingLogin)>,
+    slot: Option<(Digest, PendingLogin)>,
 }
 
 impl PendingSlot {

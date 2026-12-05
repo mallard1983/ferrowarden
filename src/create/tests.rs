@@ -177,7 +177,7 @@ fn the_same_request_from_the_same_key_has_the_same_fingerprint() {
         a.fingerprint("key-1", "coll-1").unwrap(),
         request(ok()).fingerprint("key-1", "coll-1").unwrap()
     );
-    assert_eq!(a.fingerprint("key-1", "coll-1").unwrap().len(), 64);
+    assert_eq!(a.fingerprint("key-1", "coll-1").unwrap().len(), 96);
     assert!(a
         .fingerprint("key-1", "coll-1")
         .unwrap()

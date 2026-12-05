@@ -235,7 +235,7 @@ fn the_options_are_checked_like_a_creates() {
 fn the_fingerprint_identifies_one_operation() {
     let r = payload("{}").unwrap();
     let base = r.fingerprint("key-1", "item-1", "svc").unwrap();
-    assert_eq!(base.len(), 64);
+    assert_eq!(base.len(), 96);
     assert!(base.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(
         base,

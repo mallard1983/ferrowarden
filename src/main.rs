@@ -4,6 +4,7 @@ mod approvers;
 mod card_use;
 mod config;
 mod create;
+mod digest;
 #[cfg(test)]
 mod docs_tests;
 mod error;
@@ -167,7 +168,8 @@ fn with_kv_flavour(event: SecurityEvent, flavour: Option<&str>) -> SecurityEvent
 
 /// What the command line asks for. Ferrowarden takes no options: configuration
 /// comes from `ferrowarden.toml` and `FERROWARDEN_*` environment variables.
-/// The subcommands are `healthcheck` and `internal-certs`.
+/// The subcommands are `healthcheck`, `internal-certs`, `approver`,
+/// `ui-account` and `keys`.
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
     /// No arguments: run the proxy.
@@ -187,13 +189,17 @@ enum Cli {
     /// `ui-account add NAME | list | remove NAME`: manage the local accounts
     /// of the admin UI (docs/admin-ui.md). The arguments after `ui-account`.
     UiLocal(Vec<String>),
+    /// `keys untag-sha256`: take the `sha256:` tag off the key file's old
+    /// keys, to go back to 0.3.x (docs/operations.md). The arguments after
+    /// `keys`.
+    Keys(Vec<String>),
     /// An argument that is not recognised.
     Unknown(String),
 }
 
 /// Parse the arguments after the program name. The first argument decides.
 /// `healthcheck` and `internal-certs` take no arguments of their own;
-/// `approver` and `ui-account` pass the rest to their own parsers.
+/// `approver`, `ui-account` and `keys` pass the rest to their own parsers.
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
     let mut args = args.into_iter();
     match args.next().as_deref() {
@@ -210,6 +216,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
         },
         Some("approver") => Cli::Approver(args.collect()),
         Some("ui-account") => Cli::UiLocal(args.collect()),
+        Some("keys") => Cli::Keys(args.collect()),
         Some(other) => Cli::Unknown(other.to_string()),
     }
 }
@@ -217,7 +224,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
 const USAGE: &str = "\
 Ferrowarden \u{2014} proxy authenticated API calls for agents using named vault credentials.
 
-Usage: ferrowarden [healthcheck | internal-certs | approver ... | ui-account ... | --help | --version]
+Usage: ferrowarden [healthcheck | internal-certs | approver ... | ui-account ... | keys ... | --help | --version]
 
 Ferrowarden takes no other options. Configuration comes from ferrowarden.toml
 and FERROWARDEN_* environment variables; see docs/setup.md for the full list.
@@ -257,6 +264,14 @@ Commands:
                    ui-account list         Print the names and dates
                    ui-account remove NAME  Remove NAME
                  See docs/admin-ui.md.
+  keys           Work on the agent key file (keys_file) offline:
+                   keys untag-sha256  Take the sha256: tag off the keys made
+                                      before 0.4.0, so release 0.3.x
+                                      authenticates them again. Run it with
+                                      Ferrowarden stopped (docker compose run
+                                      --rm --no-deps ferrowarden keys
+                                      untag-sha256), before going back
+                 See docs/operations.md.
 
 Options:
   -h, --help     Print this help and exit
@@ -279,6 +294,7 @@ async fn main() -> anyhow::Result<()> {
         Cli::InternalCerts => std::process::exit(pki::run_from_env()),
         Cli::Approver(args) => std::process::exit(approvers::run_cli(&args)),
         Cli::UiLocal(args) => std::process::exit(ui::local_accounts::run_cli(&args)),
+        Cli::Keys(args) => std::process::exit(keys::run_cli(&args)),
         Cli::Unknown(arg) => {
             eprintln!("ferrowarden: unrecognized argument {arg:?}\n\n{USAGE}");
             std::process::exit(2);
@@ -384,10 +400,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Load persisted agent keys if a key file is configured. An entry
     // written by release 0.1.0 (no policy) makes this fail: startup fails
-    // closed and the error names the entry.
-    if let Some(ref path) = config.keys_file {
-        state.load_keys(path).await?;
-    }
+    // closed and the error names the entry. The key file's lock is taken
+    // first and held until the process exits, so no other Ferrowarden and no
+    // `keys untag-sha256` uses the same file while this one runs.
+    let _key_file_lock = match config.keys_file {
+        Some(ref path) => {
+            let lock = keys::lock(path)?;
+            state.load_keys(path).await?;
+            Some(lock)
+        }
+        None => None,
+    };
 
     let ca_status =
         pki::ca_file_status(config.vault.ca_file_in_use(), std::time::SystemTime::now());
