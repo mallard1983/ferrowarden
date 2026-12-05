@@ -70,7 +70,7 @@ Run commands and deploy files on hosts without the agent holding SSH keys or see
 | [#19](https://github.com/mallard1983/ferrowarden/issues/19) | **Rules and profiles** — Claude Code-style allow rules, the environment from the vault, approval from credentials, protected paths |
 | [#97](https://github.com/mallard1983/ferrowarden/issues/97) | **Hard gate** — no command gets inside Ferrowarden or the vault; hard-coded, not configurable |
 | [#98](https://github.com/mallard1983/ferrowarden/issues/98) | **`ferrowarden-exec`** — the forced-command wrapper on the target: secrets by stdin, no shell, checks on the host |
-| [#99](https://github.com/mallard1983/ferrowarden/issues/99) | **Plan approval** — approve `terraform apply` for the SHA-256 of the plan file |
+| [#99](https://github.com/mallard1983/ferrowarden/issues/99) | **Plan approval** — approve `terraform apply` for the SHA-384 of the plan file |
 | [#100](https://github.com/mallard1983/ferrowarden/issues/100) | **Time conditions on approvals** — not before, and windows (HTTP too) |
 | [#101](https://github.com/mallard1983/ferrowarden/issues/101) | **Redaction rules** for secrets Ferrowarden never knew (HTTP too) |
 | [#35](https://github.com/mallard1983/ferrowarden/issues/35) | **Append-only audit store** on S3-compatible storage (age-encrypted, Object Lock) for events and SSH recordings |
