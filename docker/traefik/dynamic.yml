@@ -51,5 +51,6 @@ tls:
       # X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024 and prefer
       # them, then X25519 and the NIST curves. Pure MLKEM1024 (what the cnsa2
       # profile offers) needs listing here, and Traefik accepts that name
-      # only once traefik/traefik#14451 is released: until then cnsa2 on the
-      # vault class cannot connect (docs/tls.md).
+      # only from the first release with traefik/traefik#14453 (merged
+      # 2026-12-04, not yet released): until then cnsa2 on the vault class
+      # cannot connect (docs/tls.md).
