@@ -100,6 +100,9 @@
 #   DEPLOY_CHECK_OPENBAO_IMAGE  the store's image (default: the test stack's KV_SERVER_IMAGE default)
 
 set -Eeuo pipefail
+# With pipefail, never end a pipeline in `grep -q`: grep exits at the first
+# match, the writer can then die of SIGPIPE, and the pipeline fails although
+# the line was there. Read all of the input instead: `grep ... > /dev/null`.
 
 # The run's ID, in the environment from the first exec on. A dead run's
 # processes are told apart from other processes of its group (a wrapper's
@@ -413,7 +416,7 @@ holder_children() { # recorded group, run ID, start token
         }'); do
         if [ ! -e "/proc/$q" ]; then continue; fi   # ended meanwhile
         if ! tr '\0' '\n' < "/proc/$q/environ" > /dev/null 2>&1; then echo alive; return; fi
-        if tr '\0' '\n' < "/proc/$q/environ" 2> /dev/null | grep -qx "FERROWARDEN_DEPLOY_CHECK_RUN=$run"; then
+        if tr '\0' '\n' < "/proc/$q/environ" 2> /dev/null | grep -x "FERROWARDEN_DEPLOY_CHECK_RUN=$run" > /dev/null; then
             echo alive
             return
         fi
@@ -1062,7 +1065,7 @@ if bad:
 # The service that serves the vault certificate, and so mounts /pki: traefik,
 # or Vaultwarden itself in a release from before it (the upgrade's start).
 pki_service() {
-    if dc config --services | grep -qx traefik; then echo traefik; else echo vaultwarden; fi
+    if dc config --services | grep -x traefik > /dev/null; then echo traefik; else echo vaultwarden; fi
 }
 
 # The published CA bundle and the vault certificate (docs/tls.md).
@@ -1107,12 +1110,12 @@ check_p384() { # fresh | upgrade
     local ca="$WORK/ca-p384-$TAG.crt" crt="$WORK/vaultwarden-p384-$TAG.crt" n
     local current="$WORK/ca-current-$TAG.crt"
     fetch_ca_and_cert "$ca" "$crt"
-    openssl x509 -in "$(hostpath "$crt")" -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
+    openssl x509 -in "$(hostpath "$crt")" -noout -text 2>/dev/null | grep "ASN1 OID: secp384r1" > /dev/null \
         || fail "the vault certificate is not ECDSA P-384"
     if [ "$1" = fresh ]; then
         # The bundle's first certificate is the current CA.
         sed -n '1,/-----END CERTIFICATE-----/p' "$ca" > "$current"
-        openssl x509 -in "$(hostpath "$current")" -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
+        openssl x509 -in "$(hostpath "$current")" -noout -text 2>/dev/null | grep "ASN1 OID: secp384r1" > /dev/null \
             || fail "the current CA (the first certificate in the published ca.crt) is not ECDSA P-384"
         openssl verify -CAfile "$(hostpath "$current")" -purpose sslserver -verify_hostname vaultwarden \
             "$(hostpath "$crt")" > /dev/null 2>&1 \
@@ -1131,7 +1134,7 @@ check_p384() { # fresh | upgrade
 # start, so a new file is only served after a restart.
 check_served_p384() {
     openssl s_client -connect "127.0.0.1:$VW_PORT" -servername vaultwarden < /dev/null 2>/dev/null \
-        | openssl x509 -noout -text 2>/dev/null | grep -q "ASN1 OID: secp384r1" \
+        | openssl x509 -noout -text 2>/dev/null | grep "ASN1 OID: secp384r1" > /dev/null \
         || fail "no ECDSA P-384 certificate is served for Vaultwarden on 127.0.0.1:$VW_PORT"
     ok "the ECDSA P-384 certificate is served for Vaultwarden"
 }
