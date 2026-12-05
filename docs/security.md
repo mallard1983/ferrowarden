@@ -174,6 +174,8 @@ When TLS is disabled, Ferrowarden logs a prominent multi-line warning at startup
 
 **Protocol versions and profiles:** Ferrowarden's own listeners accept **TLS 1.3 only**. Connections Ferrowarden makes use TLS 1.3 and 1.2 under the default `compatible` profile. The `[crypto]` section can set a stricter profile (`cnsa1`, `cnsa2`) for all connections or per class, and a peer that does not meet it fails the handshake. The profiles, the keys and what each refuses are in [tls.md](tls.md#crypto-profiles) and [cryptography.md](cryptography.md#tls).
 
+**CNSA status:** every use of cryptography, TLS and others, is listed in [cryptography.md](cryptography.md#at-a-glance) with its role and its status against CNSA 2.0 and 1.0. What Ferrowarden cannot bring to CNSA 2.0 yet (Bitwarden's vault format, TOTP, release signing, the KV store's TLS, the planned SSH client) is in its [mitigation plan](cryptography.md#cnsa-status-and-the-mitigation-plan), with what limits the exposure meanwhile and what would trigger a change.
+
 ### 11. Agent key persistence: SHA-384 hashing, no plaintext on disk
 
 When `FERROWARDEN_KEYS_FILE` is configured, agent keys survive container restarts. Only a hash of each token is written to disk — the plaintext token is never stored. New keys store SHA-384; a key made by release 0.3.x or earlier keeps the SHA-256 it was stored with, because the hash cannot be changed without the token. Startup logs how many such keys there are; replacing one (create a new key, then revoke the old) stores SHA-384.

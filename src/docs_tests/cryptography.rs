@@ -102,3 +102,117 @@ fn the_table_and_the_lock_file_readers_work() {
         ]
     );
 }
+
+/// The cells of the rows of the table under `## At a glance`, header first.
+fn glance_rows(markdown: &str) -> Vec<Vec<String>> {
+    let text = markdown.replace("\r\n", "\n");
+    let section = text
+        .split("\n## At a glance\n")
+        .nth(1)
+        .expect("an At a glance section");
+    section
+        .lines()
+        .take_while(|l| !l.starts_with("## "))
+        .filter(|l| l.starts_with('|') && !l.starts_with("|---"))
+        .map(|l| {
+            // `\|` inside a cell is a literal bar, not a column.
+            l.replace(r"\|", "\u{0}")
+                .trim()
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim().replace('\u{0}', "|"))
+                .collect()
+        })
+        .collect()
+}
+
+/// #111: every use of cryptography says what it does, where it stands
+/// against CNSA, and what would change it.
+#[test]
+fn every_row_of_the_cryptography_inventory_has_a_role_a_cnsa_status_and_a_path_forward() {
+    const ROLES: &[&str] = &[
+        "key establishment",
+        "signature",
+        "certificate",
+        "symmetric",
+        "mac",
+        "hash",
+        "kdf",
+        "random",
+    ];
+    const STATUSES: &[&str] = &["cnsa 2.0", "cnsa 1.0", "not approved", "not applicable"];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let page = std::fs::read_to_string(root.join("docs/cryptography.md")).expect("page");
+    let rows = glance_rows(&page);
+    let header = rows.first().expect("a header row");
+    let column = |name: &str| {
+        header
+            .iter()
+            .position(|c| c == name)
+            .unwrap_or_else(|| panic!("no {name} column in {header:?}"))
+    };
+    let (role, status, path) = (
+        column("Role"),
+        column("CNSA status"),
+        column("Path forward"),
+    );
+    assert!(rows.len() > 15, "only {} rows", rows.len() - 1);
+    for row in &rows[1..] {
+        assert_eq!(
+            row.len(),
+            header.len(),
+            "a row with the wrong cells: {row:?}"
+        );
+        let name = &row[0];
+        for r in row[role].split(',').map(|r| r.trim().to_lowercase()) {
+            assert!(ROLES.contains(&r.as_str()), "{name}: unknown role {r:?}");
+        }
+        let s = row[status].to_lowercase();
+        assert!(
+            STATUSES.iter().any(|known| s.contains(known)),
+            "{name}: no CNSA status in {:?}",
+            row[status]
+        );
+        assert!(!row[path].is_empty(), "{name}: no path forward");
+    }
+}
+
+/// #111: each item Ferrowarden cannot change yet is in the mitigation plan,
+/// with what limits it meanwhile and what would change it.
+#[test]
+fn the_mitigation_plan_names_each_items_limit_and_trigger() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let page = std::fs::read_to_string(root.join("docs/cryptography.md"))
+        .expect("page")
+        .replace("\r\n", "\n");
+    let plan = page
+        .split("\n## CNSA status and the mitigation plan\n")
+        .nth(1)
+        .expect("a mitigation plan section");
+    let plan = plan.split("\n## ").next().unwrap_or(plan);
+    for item in [
+        "Bitwarden's vault format",
+        "TOTP",
+        "Release signing",
+        "The KV store's TLS",
+        "The SSH client",
+    ] {
+        let body = plan
+            .split(&format!("\n### {item}\n"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("no item {item:?} in the mitigation plan"));
+        let body = body.split("\n### ").next().unwrap_or(body);
+        for label in [
+            "**Owner:**",
+            "**Algorithm:**",
+            "**Exposure and what limits it:**",
+            "**Path forward:**",
+            "**Trigger for change:**",
+        ] {
+            assert!(body.contains(label), "{item}: no {label}");
+        }
+    }
+    // The references the plan is checked against.
+    assert!(plan.contains("CSA_Immediate_Actions_Push_Toward_PQC.PDF"));
+    assert!(plan.contains("[CNSS Policy 15](https://www.cnss.gov/"));
+}
