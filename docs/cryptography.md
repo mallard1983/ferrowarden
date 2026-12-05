@@ -17,6 +17,7 @@ Ferrowarden uses primitives from established crates (the RustCrypto family, `aws
 - [Hashes: SHA-384 and the algorithm tag](#hashes-sha-384-and-the-algorithm-tag)
 - [TLS](#tls)
 - [The internal CA](#the-internal-ca)
+- [CNSA status and the mitigation plan](#cnsa-status-and-the-mitigation-plan)
 - [Release integrity](#release-integrity)
 - [Randomness](#randomness)
 - [Constant-time comparisons](#constant-time-comparisons)
@@ -26,29 +27,31 @@ Ferrowarden uses primitives from established crates (the RustCrypto family, `aws
 
 ## At a glance
 
-| Operation | Protects | Algorithm and parameters | Key source and where it lives | File |
-|---|---|---|---|---|
-| Master key derivation | The vault: turns the master password into a key | PBKDF2-HMAC-SHA-256 (5 000 to 2 000 000 iterations) or Argon2id v1.3 (16 to 1024 MiB, 2 to 10 passes, 1 to 16 lanes), 32-byte output; parameters from the server, bounded before use | The master password, read from the password file (file mode) or `POST /v1/unlock` (manual mode); the salt is the account email | `src/ui/crypto.rs` |
-| Key stretching | The master key becomes a 64-byte key | HKDF-Expand (SHA-256), the master key as the PRK, info `enc` and `mac`, 32 bytes each | The master key; in memory for the duration of the unlock | `src/vault/native/keys.rs` |
-| Symmetric decryption (`EncString` type 2) | The user key, organisation keys, per-item keys and every field of every item | AES-256-CBC with PKCS#7 padding, and HMAC-SHA-256 over `iv \|\| ciphertext`, verified first and in constant time | The 64-byte key (32 AES + 32 HMAC) in a wiped buffer: the user key from the stretched master key, an organisation key from RSA, an item key from its wrapping key | `src/vault/native/enc.rs` |
-| RSA unwrap (`EncString` type 3 and 4) | Organisation keys | RSA-OAEP with SHA-256 (type 3) or SHA-1 (type 4); the private key is 2048 to 4096 bits, PKCS#8 | The account's RSA private key, itself an `EncString` under the user key; in memory while unlocked | `src/vault/native/enc.rs`, `keys.rs` |
-| Login hash (admin UI sign-in only) | Proves the master password to Vaultwarden without sending it | Base64 of PBKDF2-HMAC-SHA-256(master key, password, 1 iteration) | Derived per sign-in and wiped | `src/ui/crypto.rs` |
-| Encrypting an item (managed credentials) | New and changed vault items | `EncString` type 2 with a fresh random IV; a per-item key of 64 random bytes, itself wrapped under the organisation key | The OS random generator | `src/vault/native/enc.rs`, `write.rs` |
-| Generated passwords | A password an agent asked for | Uniform choice from the character set, rejecting bytes that would bias it | The OS random generator | `src/generate.rs` |
-| KV backend | The connection to OpenBao or HashiCorp Vault | TLS (the `vault` [crypto profile](#tls)) and the store's own tokens. No cryptography of Ferrowarden's on values | AppRole or token files | `src/vault/kv/` |
-| Agent key token | Authenticating an agent | 48 characters from 62 (about 285.8 bits), stored as a SHA-384 hash tagged `sha384:` (SHA-256 for a key made by 0.3.x or earlier) | `rand::rng()` | `src/api/key_service.rs`, `src/keys.rs` |
-| Admin key | Authenticating the operator's API calls | At least 32 characters, compared as SHA-384 digests in constant time | Environment or secret file, in memory | `src/state.rs`, `src/config/mod.rs` |
-| Admin UI sessions and CSRF tokens | The operator's browser session | 32 random bytes each, base64url; only the SHA-384 digest of a session id is kept | The OS random generator | `src/ui/session.rs` |
-| Local UI accounts | An account of the admin UI that is not a vault account | Argon2id v1.3, m = 64 MiB, t = 3, p = 1, 16-byte random salt, 32-byte output; plus a TOTP second factor | The account's password; the TOTP secret in `ui_accounts.json` | `src/ui/local_accounts.rs` |
-| Approvers' codes | A person's approval by code | TOTP (RFC 6238): HMAC-SHA-1, 6 digits, 30-second step, the step before, the current one and the one after accepted, each code once; 160-bit secret | The OS random generator; the secret in `approvers.json` | `src/approvers.rs`, `src/vault/totp.rs` |
-| Notification link forms | The form behind an approval link | HMAC-SHA-384 over a fixed label, the approval id and an expiry (15 minutes) | A 48-byte key made at start; in memory | `src/ui/link_pages.rs` |
-| Metrics token | The metrics listener | SHA-384 digest of the token; digests compared in constant time | Environment or secret file | `src/metrics/server.rs`, `src/config/mod.rs` |
-| KV secret ids in events | Names of excluded KV secrets | First 8 bytes of HMAC-SHA-384(name) under a 32-byte instance key | `kv_id_key` beside the key file | `src/vault/kv/map.rs` |
-| Vault item TOTP | A TOTP code an agent may ask for | HMAC-SHA-1, -256 or -512; 1 to 10 digits; any period; or Steam's variant | The item's TOTP field, decrypted for the request | `src/vault/totp.rs` |
-| TLS | All connections | rustls with `aws-lc-rs`; a crypto profile per connection class (`compatible`, `cnsa1`, `cnsa2`); post-quantum hybrid key exchange (X25519MLKEM768) preferred by default; the listeners speak TLS 1.3 only | Certificates and trust as the [TLS section](#tls) lists | `src/tls.rs` |
-| Internal CA | The Vaultwarden connection | ECDSA P-384 with SHA-384 (default) or ML-DSA-87, set by `PKI_ALGORITHM`; CA 10 years, leaf up to 825 days | Generated by `ferrowarden internal-certs` | `src/pki/mod.rs` |
-| Approval and policy fingerprints | Binding an approval to one request or policy | SHA-384 over a canonical JSON text | Nothing secret | `src/card_use.rs`, `create.rs`, `rotate.rs`, `policy.rs` |
-| Release integrity | A release you download | Signed tag (SSH), SHA-256 sums, build provenance, an SBOM | The maintainer's signing key | [verifying-releases.md](verifying-releases.md) |
+**Role** is what the operation does: key establishment, signature, certificate, symmetric (encryption), MAC, hash, KDF (a key or hash derived from a password or another key) or random. **CNSA status** is checked against the NSA's Commercial National Security Algorithm Suite ([what the statuses mean](#cnsa-status-and-the-mitigation-plan)): **CNSA 2.0**, **CNSA 1.0**, **not approved**, or **not applicable** (no algorithm the suites cover). **Path forward** is what would change it, or "none needed".
+
+| Operation | Protects | Algorithm and parameters | Key source and where it lives | File | Role | CNSA status | Path forward |
+|---|---|---|---|---|---|---|---|
+| Master key derivation | The vault: turns the master password into a key | PBKDF2-HMAC-SHA-256 (5 000 to 2 000 000 iterations) or Argon2id v1.3 (16 to 1024 MiB, 2 to 10 passes, 1 to 16 lanes), 32-byte output; parameters from the server, bounded before use | The master password, read from the password file (file mode) or `POST /v1/unlock` (manual mode); the salt is the account email | `src/ui/crypto.rs` | KDF | Not approved (SHA-256; Argon2id is in neither suite) | Bitwarden's format: [mitigation plan](#bitwardens-vault-format). The KV backend has no master key |
+| Key stretching | The master key becomes a 64-byte key | HKDF-Expand (SHA-256), the master key as the PRK, info `enc` and `mac`, 32 bytes each | The master key; in memory for the duration of the unlock | `src/vault/native/keys.rs` | KDF | Not approved (SHA-256) | [Bitwarden's vault format](#bitwardens-vault-format) |
+| Symmetric decryption (`EncString` type 2) | The user key, organisation keys, per-item keys and every field of every item | AES-256-CBC with PKCS#7 padding, and HMAC-SHA-256 over `iv \|\| ciphertext`, verified first and in constant time | The 64-byte key (32 AES + 32 HMAC) in a wiped buffer: the user key from the stretched master key, an organisation key from RSA, an item key from its wrapping key | `src/vault/native/enc.rs` | Symmetric, MAC | Not approved: AES-256 is in both suites, HMAC-SHA-256 is in neither | [Bitwarden's vault format](#bitwardens-vault-format) |
+| RSA unwrap (`EncString` type 3 and 4) | Organisation keys | RSA-OAEP with SHA-256 (type 3) or SHA-1 (type 4); the private key is 2048 to 4096 bits, PKCS#8 | The account's RSA private key, itself an `EncString` under the user key; in memory while unlocked | `src/vault/native/enc.rs`, `keys.rs` | Key establishment | Not approved (RSA is CNSA 1.0 only at 3072 bits or more, and in no case CNSA 2.0) | [Bitwarden's vault format](#bitwardens-vault-format): the one item here a quantum computer would break |
+| Login hash (admin UI sign-in only) | Proves the master password to Vaultwarden without sending it | Base64 of PBKDF2-HMAC-SHA-256(master key, password, 1 iteration) | Derived per sign-in and wiped | `src/ui/crypto.rs` | KDF | Not approved (SHA-256) | Vaultwarden's sign-in protocol: [Bitwarden's vault format](#bitwardens-vault-format) |
+| Encrypting an item (managed credentials) | New and changed vault items | `EncString` type 2 with a fresh random IV; a per-item key of 64 random bytes, itself wrapped under the organisation key | The OS random generator | `src/vault/native/enc.rs`, `write.rs` | Symmetric, MAC | Not approved (as type 2 above) | [Bitwarden's vault format](#bitwardens-vault-format) |
+| Generated passwords | A password an agent asked for | Uniform choice from the character set, rejecting bytes that would bias it | The OS random generator | `src/generate.rs` | Random | Not applicable (no algorithm the suites cover) | None needed |
+| KV backend | The connection to OpenBao or HashiCorp Vault | TLS (the `vault` [crypto profile](#tls)) and the store's own tokens. No cryptography of Ferrowarden's on values | AppRole or token files | `src/vault/kv/` | Key establishment | Set by the `vault` profile: CNSA 2.0 under `cnsa2`, CNSA 1.0 under `cnsa1`, not approved under `compatible` | [The KV store's TLS](#the-kv-stores-tls) |
+| Agent key token | Authenticating an agent | 48 characters from 62 (about 285.8 bits), stored as a SHA-384 hash tagged `sha384:` (SHA-256 for a key made by 0.3.x or earlier) | `rand::rng()` | `src/api/key_service.rs`, `src/keys.rs` | Random, hash | CNSA 2.0 (SHA-384); a key made by 0.3.x or earlier keeps its SHA-256 hash: not approved | Replace the keys made before 0.4.0; startup logs how many there are |
+| Admin key | Authenticating the operator's API calls | At least 32 characters, compared as SHA-384 digests in constant time | Environment or secret file, in memory | `src/state.rs`, `src/config/mod.rs` | Hash | CNSA 2.0 (SHA-384) | None needed |
+| Admin UI sessions and CSRF tokens | The operator's browser session | 32 random bytes each, base64url; only the SHA-384 digest of a session id is kept | The OS random generator | `src/ui/session.rs` | Random, hash | CNSA 2.0 (SHA-384) | None needed |
+| Local UI accounts | An account of the admin UI that is not a vault account | Argon2id v1.3, m = 64 MiB, t = 3, p = 1, 16-byte random salt, 32-byte output; plus a TOTP second factor | The account's password; the TOTP secret in `ui_accounts.json` | `src/ui/local_accounts.rs` | KDF, MAC | Not applicable for the password hash (password hashing is outside both suites); its TOTP is not approved | [TOTP](#totp) |
+| Approvers' codes | A person's approval by code | TOTP (RFC 6238): HMAC-SHA-1, 6 digits, 30-second step, the step before, the current one and the one after accepted, each code once; 160-bit secret | The OS random generator; the secret in `approvers.json` | `src/approvers.rs`, `src/vault/totp.rs` | MAC | Not approved (HMAC-SHA-1) | [TOTP](#totp) |
+| Notification link forms | The form behind an approval link | HMAC-SHA-384 over a fixed label, the approval id and an expiry (15 minutes) | A 48-byte key made at start; in memory | `src/ui/link_pages.rs` | MAC | CNSA 2.0 (HMAC-SHA-384) | None needed |
+| Metrics token | The metrics listener | SHA-384 digest of the token; digests compared in constant time | Environment or secret file | `src/metrics/server.rs`, `src/config/mod.rs` | Hash | CNSA 2.0 (SHA-384) | None needed |
+| KV secret ids in events | Names of excluded KV secrets | First 8 bytes of HMAC-SHA-384(name) under a 32-byte instance key | `kv_id_key` beside the key file | `src/vault/kv/map.rs` | MAC | CNSA 2.0 (HMAC-SHA-384) | None needed |
+| Vault item TOTP | A TOTP code an agent may ask for | HMAC-SHA-1, -256 or -512; 1 to 10 digits; any period; or Steam's variant | The item's TOTP field, decrypted for the request | `src/vault/totp.rs` | MAC | Not approved, except HMAC-SHA-512: CNSA 2.0. The item's issuer chooses | [TOTP](#totp) |
+| TLS | All connections | rustls with `aws-lc-rs`; a crypto profile per connection class (`compatible`, `cnsa1`, `cnsa2`); post-quantum hybrid key exchange (X25519MLKEM768) preferred by default; the listeners speak TLS 1.3 only | Certificates and trust as the [TLS section](#tls) lists | `src/tls.rs` | Key establishment, symmetric | Set per connection class: CNSA 2.0 under `cnsa2`, CNSA 1.0 under `cnsa1`, not approved under `compatible`, the default (X25519MLKEM768 is ML-KEM-768, and CNSA 2.0 asks for ML-KEM-1024) | Set `cnsa2` for each class whose peers support it; the peers' certificates are their CAs' choice |
+| Internal CA | The Vaultwarden connection | ECDSA P-384 with SHA-384 (default) or ML-DSA-87, set by `PKI_ALGORITHM`; CA 10 years, leaf up to 825 days | Generated by `ferrowarden internal-certs` | `src/pki/mod.rs` | Certificate, signature | CNSA 1.0 (ECDSA P-384, the default) or CNSA 2.0 (ML-DSA-87) | ML-DSA-87 becomes the default under the conditions in [Why ML-DSA-87 is not the default](#why-ml-dsa-87-is-not-the-default) |
+| Approval and policy fingerprints | Binding an approval to one request or policy | SHA-384 over a canonical JSON text | Nothing secret | `src/card_use.rs`, `create.rs`, `rotate.rs`, `policy.rs` | Hash | CNSA 2.0 (SHA-384) | None needed |
+| Release integrity | A release you download | Signed tag (SSH), SHA-256 sums, build provenance, an SBOM | The maintainer's signing key | [verifying-releases.md](verifying-releases.md) | Signature, hash | Not approved (an Ed25519 tag signature, SHA-256 sums, a Sigstore ECDSA signature) | [Release signing](#release-signing) |
 
 ## Vaultwarden vault decryption
 
@@ -195,6 +198,59 @@ ML-DSA-87 is implemented, tested, and works with the shipped Compose stack: the 
 - **What would change the default.** ML-DSA-87 becomes the default when browsers and the Bitwarden apps accept ML-DSA certificates, or when the stack gives the web vault its own certificate by default, for example a public one that Traefik gets from Let's Encrypt with the DNS-01 challenge.
 
 The listener's own certificate is **not** made by Ferrowarden: it is the operator's ([tls.md](tls.md)).
+
+## CNSA status and the mitigation plan
+
+The reference is the NSA's advisory [Immediate Actions to Push Toward Post-Quantum](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (PP-26-4956, December 2026). Its first step asks for this inventory, and its sixth for a plan for what cannot be fixed yet. The algorithm suites are those of CNSS Policy 15 (Committee on National Security Systems, March 2025 release); the [NSA's CNSA 2.0 FAQ](https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0_FAQ_.PDF) lists them.
+
+- **CNSA 2.0**: ML-KEM-1024 (key establishment), ML-DSA-87 (signatures), LMS and XMSS (firmware and software signing), AES-256, and SHA-384 or SHA-512.
+- **CNSA 1.0**: ECDH and ECDSA on P-384, RSA and Diffie-Hellman of 3072 bits or more, AES-256 and SHA-384. A quantum computer large enough would break its public-key algorithms.
+- **Not approved**: an algorithm in neither suite, or a parameter below theirs (SHA-1, SHA-256, RSA-2048, Ed25519, X25519, ML-KEM-768).
+- **Not applicable**: no algorithm either suite covers (a uniform choice from the random generator, password hashing).
+
+What a quantum computer threatens is public-key cryptography: RSA, ECDH, ECDSA, Ed25519 and X25519. A key exchange recorded today can be broken later; a signature can only be forged once such a computer exists. AES-256, SHA-384 and HMAC keep their strength.
+
+Every row Ferrowarden can change is CNSA 2.0 or can be set to it, with three exceptions. TLS defaults to `compatible`, so that peers without ML-KEM-1024 keep working. The internal CA defaults to ECDSA P-384, for the reasons [above](#why-ml-dsa-87-is-not-the-default). And agent keys made before 0.4.0 keep their SHA-256 hash until they are replaced. The items below are those it cannot change yet. Each names the owner, the algorithm, what limits the exposure meanwhile, the path forward, and what would trigger the change.
+
+### Bitwarden's vault format
+
+- **Owner:** Bitwarden (the format) and Vaultwarden (the server). Ferrowarden reads and writes it from published descriptions and cannot change it alone: a vault it wrote in another format would be unreadable to the Bitwarden apps.
+- **Algorithm:** PBKDF2-HMAC-SHA-256 or Argon2id for the master key, HKDF-SHA-256, AES-256-CBC with HMAC-SHA-256, RSA-OAEP (2048 bits in practice) to wrap organisation keys, and the PBKDF2 login hash.
+- **Exposure and what limits it:** only the RSA wrap of organisation keys would fall to a quantum computer; AES-256 and the HMAC would not. To use it, an attacker needs the encrypted vault data: a copy of Vaultwarden's database or volume, or a recording of a sync. Vaultwarden sits on the internal network and serves only through the `traefik` terminator. Ferrowarden's connection to it negotiates X25519MLKEM768 under the default `compatible` profile, so a recording of that connection does not hold the data in a form a quantum computer can open later. The KV backend avoids this format entirely.
+- **Path forward:** support the new key wrap once Bitwarden publishes one and Vaultwarden serves it. Until then, operators who need CNSA throughout use the KV backend.
+- **Trigger for change:** a Bitwarden release with a post-quantum wrap of organisation keys, supported by Vaultwarden.
+
+### TOTP
+
+- **Owner:** RFC 6238 and the authenticator apps; for a vault item's TOTP, the service that issued the secret.
+- **Algorithm:** HMAC-SHA-1, 6 digits, 30-second step, for approvers' codes and the second factor of local UI accounts. A vault item's TOTP uses what its issuer set (SHA-1, -256 or -512).
+- **Exposure and what limits it:** a quantum computer does not make HMAC-SHA-1 practical to forge; SHA-1's weakness is in collisions, which an HMAC does not depend on. A code lives for at most 90 seconds and is accepted once. The 160-bit secrets are in owner-only files and are never logged, put in an event or exported as a metric. An approval also needs the approver's link or the admin key.
+- **Path forward:** make HMAC-SHA-512, which CNSA 2.0 allows, the algorithm of approvers' codes and local accounts. Vault item TOTP stays as each issuer sets it.
+- **Trigger for change:** the common authenticator apps honouring `algorithm=SHA512` in an `otpauth://` link. Many ignore it today and compute SHA-1 codes, which would lock the approver out.
+
+### Release signing
+
+- **Owner:** GitHub (SSH signing keys on tags), Sigstore (the provenance and SBOM attestations), and the maintainer.
+- **Algorithm:** the release tag is signed with an SSH **Ed25519** key, which the advisory flags. The archives come with `SHA256SUMS`. The attestations are signed through Sigstore with ECDSA.
+- **Exposure and what limits it:** a signature can only be forged once a quantum computer exists, so recording today's signatures gains an attacker nothing. Checking a tag needs only the public key on the maintainer's GitHub profile, and [verifying-releases.md](verifying-releases.md) shows its fingerprint. Finding a collision in SHA-256 stays out of reach for a quantum computer as well.
+- **Path forward:** sign tags with ML-DSA or LMS when git and GitHub accept such keys, and publish SHA-384 or SHA-512 sums beside `SHA256SUMS`.
+- **Trigger for change:** GitHub accepting ML-DSA or LMS signing keys, or Sigstore issuing ML-DSA certificates.
+
+### The KV store's TLS
+
+- **Owner:** OpenBao or HashiCorp Vault, both written in Go, and the operator who configures the store.
+- **Algorithm:** what the store's TLS library offers. Ferrowarden offers what its `vault` profile allows and refuses anything less. Under `compatible` that is X25519MLKEM768 first; `cnsa2` offers ML-KEM-1024 only. Go supports ML-KEM-1024 but does not enable it by default, so a store that has not enabled it fails a `cnsa2` handshake rather than falling back.
+- **Exposure and what limits it:** the store is on the internal network, and Ferrowarden sends no secret before the handshake completes at the profile it was set to. Whatever is negotiated, the store's certificate is checked against `vault.kv.ca_file` or the public roots.
+- **Path forward:** set `cnsa2` on the `vault` class once the store offers ML-KEM-1024. Reporting the negotiated group (#112) will show what each connection actually uses.
+- **Trigger for change:** a store release, or a store setting, that offers ML-KEM-1024.
+
+### The SSH client
+
+- **Owner:** Ferrowarden (#20, planned for v0.5.0), and the SSH servers it will connect to.
+- **Algorithm:** not yet chosen. The design note, [ssh-v0.5.0.md](design/ssh-v0.5.0.md), is to name the key-exchange and host-key algorithms and how the crypto profile setting covers them (#113).
+- **Exposure and what limits it:** none today; Ferrowarden has no SSH client yet.
+- **Path forward:** build it on the same backend and profile setting as TLS, so that it is post-quantum ready from its first release, and add its rows to this page.
+- **Trigger for change:** the SSH design note naming its algorithms.
 
 ## Release integrity
 

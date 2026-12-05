@@ -115,6 +115,7 @@ Feed it to the scanner you use (for example `grype sbom:verified-sbom.cdx.json`,
 - **That GitHub is honest.** The provenance is signed by GitHub Actions' identity; you trust GitHub's runners and its Sigstore signing as you trust any CI. The tag signature does not depend on GitHub: it is checked against the maintainer's key, and GitHub only publishes that key.
 - **That the build is reproducible.** Rebuilding the same tag yourself gives working binaries, but not yet byte-for-byte the same ones (timestamps and paths differ). A reproducible build is a goal, not a feature.
 - **Anything about a Docker image you did not build from a verified tag.** The project does not publish images.
+- **That the signatures will hold against a quantum computer.** The tag is signed with Ed25519, the sums are SHA-256, and the attestations are signed with ECDSA: none is a CNSA 2.0 algorithm. A signature can only be forged once such a computer exists, so a check made today is sound; why they are not ML-DSA or LMS yet, and what would change that, is in [cryptography.md](cryptography.md#release-signing).
 
 ## For maintainers: cutting a release
 
