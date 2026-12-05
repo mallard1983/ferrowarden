@@ -996,7 +996,7 @@ paths:
       description: |
         Creates an agent key with an explicit policy. Both `credentials` and `methods` are required: there is no default access. Use `["*"]` to allow everything and `[]` to allow nothing.
 
-        The token is returned in this response only. Ferrowarden keeps a SHA-256 hash of it, so it cannot be shown again.
+        The token is returned in this response only. Ferrowarden keeps a SHA-384 hash of it, so it cannot be shown again.
       security:
         - adminKey: []
         - adminBearer: []

@@ -47,7 +47,7 @@
 //! has been in the published bundle for 30 days, so clients have time to
 //! import it. The 30 days count from the first run that found that exact next
 //! CA in the published bundle, recorded in `ca-next.published` (the time and
-//! the SHA-256 of its certificate), not from when it was made: a run that wrote
+//! the SHA-384 of its certificate, tagged), not from when it was made: a run that wrote
 //! the next CA and died before publishing it has given clients nothing. The
 //! file is written once (republishing does not reset the clock) and removed
 //! with the next CA. A next CA with the wrong algorithm has signed nothing, so
@@ -138,7 +138,7 @@ const CA_NEXT_CRT: &str = "ca-next.crt";
 const CA_NEXT_KEY: &str = "ca-next.key";
 const CA_PREVIOUS_CRT: &str = "ca-previous.crt";
 /// When the current next CA was first published:
-/// `<unix seconds> <lowercase hex SHA-256 of its certificate DER>`, followed by
+/// `<unix seconds> <tagged SHA-384 of its certificate DER, `sha384:<hex>`>`, followed by
 /// ` pending` from just before the bundle is written until just after.
 const CA_NEXT_PUBLISHED: &str = "ca-next.published";
 /// Held by a run for its whole length, so two runs never interleave.

@@ -688,7 +688,7 @@ pub const ENV_METRICS_TOKEN: &str = "FERROWARDEN_METRICS_TOKEN";
 /// The shortest metrics token accepted.
 pub const MIN_METRICS_TOKEN_LEN: usize = 16;
 
-/// The metrics bearer token, kept only as its SHA-256 digest: the plaintext is
+/// The metrics bearer token, kept only as its SHA-384 digest: the plaintext is
 /// wiped as soon as it has been read, and nothing after start can read it
 /// back. Never read from a config file (serde skips the field), `[redacted]`
 /// in `Debug` output.

@@ -102,7 +102,7 @@ services:
       FERROWARDEN_TLS_ENABLED: "true"
       FERROWARDEN_TLS_CERT_FILE: "/run/certs/server.crt"
       FERROWARDEN_TLS_KEY_FILE: "/run/certs/server.key"
-      # Persist agent keys across restarts (SHA-256 hashes only, never plaintext).
+      # Persist agent keys across restarts (SHA-384 hashes only, never plaintext).
       FERROWARDEN_KEYS_FILE: "/data/agent_keys.json"
       FERROWARDEN_LOG_LEVEL: "info"
       # Credentials are only sent to hosts listed in their secret's

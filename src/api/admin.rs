@@ -106,7 +106,7 @@ pub struct PreviewRequest {
 
 /// POST /v1/admin/keys
 ///
-/// Create a new agent API key. Returns the token once — only its SHA-256 hash
+/// Create a new agent API key. Returns the token once — only its SHA-384 hash
 /// is stored (in memory and optionally on disk). Admin auth required.
 pub async fn create_key(
     State(state): State<Arc<AppState>>,

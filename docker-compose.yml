@@ -259,7 +259,7 @@ services:
       # See docs/setup.md Step 0 or scripts/dev-setup.ps1 / dev-setup.sh.
       - ./certs/server.crt:/run/certs/server.crt:ro
       - ./certs/server.key:/run/certs/server.key:ro
-      # Persistent agent key store. Only SHA-256 hashes are written — plaintext
+      # Persistent agent key store. Only SHA-384 hashes are written — plaintext
       # tokens are never stored on disk. Keys survive container restarts and
       # can be rotated via the admin API without shell access.
       - ferrowarden-keys:/data
@@ -295,7 +295,7 @@ services:
       FERROWARDEN_TLS_ENABLED: "true"
       FERROWARDEN_TLS_CERT_FILE: "/run/certs/server.crt"
       FERROWARDEN_TLS_KEY_FILE: "/run/certs/server.key"
-      # Persist agent keys across restarts (SHA-256 hashes only, never plaintext).
+      # Persist agent keys across restarts (SHA-384 hashes only, never plaintext).
       FERROWARDEN_KEYS_FILE: "/data/agent_keys.json"
       # Log level. Valid values: trace, debug, info, warn, error.
       # Module-scoped: "ferrowarden=debug,tower_http=warn"

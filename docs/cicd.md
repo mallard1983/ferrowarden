@@ -224,7 +224,7 @@ The second way to run the same suites (#75, [kv-backend.md](kv-backend.md#how-it
 
 | Service | What it is | Ports |
 |---|---|---|
-| `kv-server` | OpenBao `2.7.2` (the default) or HashiCorp Vault `2.2.1`, in server mode (not dev mode): integrated `raft` storage on a volume (OpenBao 2.7 no longer has the `file` backend), TLS from the internal CA (`kv-server` is one of its SANs), a real init and unseal. One service: `KV_SERVER_IMAGE` picks the image and `docker/kv-server-entrypoint.sh` starts the binary the image has (`bao` or `vault`) | 8200 |
+| `kv-server` | OpenBao `2.7.3` (the default) or HashiCorp Vault `2.2.1`, in server mode (not dev mode): integrated `raft` storage on a volume (OpenBao 2.7 no longer has the `file` backend), TLS from the internal CA (`kv-server` is one of its SANs), a real init and unseal. One service: `KV_SERVER_IMAGE` picks the image and `docker/kv-server-entrypoint.sh` starts the binary the image has (`bao` or `vault`) | 8200 |
 | `kv-seed-prep`, `kv-setup` | two one-shots. `kv-seed-prep` (`docker/kv-seed-prep.js`, in the setup image, no network) turns the seed files and the policy block of `docs/kv-backend.md` into plain files. `kv-setup` (`docker/kv-setup.sh`, a shell script in a container of the server's own image) does every server operation with the server's CLI (`bao` or `vault`), with the token and the keys passed as environment and files, never on a command line: init and unseal, KV v2 at `secret/`, AppRole, `userpass`, the documented policies (read from `docs/kv-backend.md`: the read-only one, and that one with the write section added, `ferrowarden-managed`, which is the role's), the `ferrowarden` role, the seed credentials as secrets under `agents/`. Re-runnable. Writes `kv_root_token` and `kv_unseal_key` (mode 600, never printed), `kv_role_id`, `kv_secret_id` and the CA's public certificate `kv_ca.crt` to `secrets-test/` | |
 | `ferrowarden-kv` | Ferrowarden with `vault.backend = "kv"`, AppRole sign-in and `vault.kv.managed_prefix = "agents/managed/"` (it creates and rotates there). Its own keys volume and event file; the same admin key, rate limits and approval timing as `ferrowarden` | 3006 (API), 3007 (UI), 9098 (metrics) |
 | `kv-overpriv` | one-shot: the same instance signing in with the **root token**, which startup must refuse (`test_kv_an_over_privileged_token_refuses_startup`) | none |
@@ -253,7 +253,7 @@ In `.github/workflows/test.yml`, the job `integration-kv` has a matrix of two en
 
 | Check name | Server |
 |---|---|
-| `Integration tests (OpenBao)` | OpenBao 2.7.2 |
+| `Integration tests (OpenBao)` | OpenBao 2.7.3 |
 | `Integration tests (HashiCorp Vault)` | HashiCorp Vault 2.2.1 |
 
 Each runs, in order: `scripts/dev-setup.sh`, the integration suite, the MCP suite and the secret gate (with `FERROWARDEN_TEST_BACKEND=kv`: the KV instance's log, events and metrics, and the root token, the unseal key, the role ID and secret ID, the KV agent key and every seeded KV value). Both are **required checks** (see the [table](#required-checks)): each is added to the ruleset once it has passed on GitHub. The images are pinned by tag, as every image in the test stack is.

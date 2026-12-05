@@ -50,7 +50,7 @@
 # The KV stack (FERROWARDEN_TEST_KV set) needs no Vaultwarden. It:
 #   1. generates the admin key, the notifier token and the metrics token if
 #      they are missing
-#   2. starts kv-server (OpenBao 2.7.2 or HashiCorp Vault 2.2.1: server mode,
+#   2. starts kv-server (OpenBao 2.7.3 or HashiCorp Vault 2.2.1: server mode,
 #      raft storage, TLS from the internal CA)
 #   3. runs kv-seed-prep and kv-setup: init and unseal, KV v2 at secret/, AppRole, userpass, the
 #      documented policies (read-only, and with the write section for the managed
@@ -258,7 +258,7 @@ setup_kv() {
         trap 'unset KV_SERVER_IMAGE' EXIT
     fi
     case "$flavour" in
-        openbao) KV_SERVER_IMAGE="openbao/openbao:2.7.2"; export KV_SERVER_IMAGE ;;
+        openbao) KV_SERVER_IMAGE="openbao/openbao:2.7.3"; export KV_SERVER_IMAGE ;;
         vault) KV_SERVER_IMAGE="hashicorp/vault:2.2.1"; export KV_SERVER_IMAGE ;;
         *)
             echo "ERROR: FERROWARDEN_TEST_KV must be openbao or vault, not '$flavour'" >&2

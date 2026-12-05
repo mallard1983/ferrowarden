@@ -489,7 +489,7 @@ services:
   # The KV backend's store (docs/kv-backend.md), in server mode: raft storage on
   # a volume, TLS with the internal CA's certificate (the name kv-server is one
   # of its SANs), and a real init and unseal, done by kv-setup. One service for
-  # both servers: KV_SERVER_IMAGE picks the image (openbao/openbao:2.7.2 by
+  # both servers: KV_SERVER_IMAGE picks the image (openbao/openbao:2.7.3 by
   # default; scripts/dev-setup.* sets hashicorp/vault:2.2.1 for
   # FERROWARDEN_TEST_KV=vault) and docker/kv-server-entrypoint.sh starts the
   # binary the image has (`bao` or `vault`).
