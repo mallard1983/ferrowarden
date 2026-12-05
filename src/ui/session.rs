@@ -1,4 +1,4 @@
-//! Server-side state of the admin UI: sessions and the one pending sign-in.
+//! Server-side state of the admin UI: sessions and the pending sign-ins.
 //!
 //! Everything is in memory and lost on restart, which is fine: the operator
 //! signs in again. Nothing here talks to Vaultwarden and no Vaultwarden token
@@ -33,6 +33,13 @@ use crate::ui::vw_login::{Provider, TwoFactorRequired};
 pub const MAX_SESSIONS: usize = 8;
 /// Vaultwarden forgets an incomplete two-factor login after this long.
 pub const PENDING_TTL: Duration = Duration::from_secs(180);
+/// Pending sign-ins held at once, one per user. A new password step of a user
+/// replaces only that user's own; a user with none is refused once this many
+/// are in progress (never by evicting another user's, which would let any
+/// account that can reach the second factor keep the others out). Real use is
+/// one operator; 16 leaves room for a few admins and stragglers, and the
+/// 3-minute TTL frees the room again.
+pub const MAX_PENDING_LOGINS: usize = 16;
 /// Wrong second-factor codes allowed per pending login.
 pub const MAX_CODE_ATTEMPTS: u8 = 3;
 /// Minimum time between two "send the email code" requests.
@@ -347,6 +354,9 @@ pub enum PendingKind {
 #[derive(ZeroizeOnDrop)]
 pub struct PendingLogin {
     secret: Zeroizing<String>,
+    /// Whose sign-in this is, normalised: see [`normalise_user`].
+    #[zeroize(skip)]
+    user: String,
     #[zeroize(skip)]
     kind: PendingKind,
     #[zeroize(skip)]
@@ -378,6 +388,7 @@ impl PendingLogin {
     ) -> Self {
         Self {
             secret: auth_hash,
+            user: normalise_user(&email),
             kind: PendingKind::Vaultwarden {
                 email,
                 providers: two_factor.providers,
@@ -402,6 +413,7 @@ impl PendingLogin {
     ) -> Self {
         Self {
             secret: request_id,
+            user: normalise_user(&username),
             kind: PendingKind::Kv {
                 method_id,
                 username,
@@ -452,10 +464,26 @@ impl PendingLogin {
     }
 }
 
+/// The key of a user's pending login: the account name (the KV username or
+/// the Vaultwarden email) folded to lower case, because the stores treat the
+/// same account alike whatever the case typed, so no spelling gives a second
+/// entry.
+fn normalise_user(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+/// Why a pending login could not be stored.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PendingSetError {
+    /// No random id could be made.
+    Random,
+    /// [`MAX_PENDING_LOGINS`] other users are signing in.
+    Full,
+}
+
 /// What a request learns about the pending login it presented.
 #[derive(Debug)]
 pub enum PendingCheck {
-    Ok,
     Missing,
     /// Presented from another IP than the password step: refused, kept.
     WrongIp,
@@ -465,11 +493,12 @@ pub enum PendingCheck {
     Busy,
 }
 
-/// The single, global pending sign-in. A new password step replaces an older
-/// one; Vaultwarden itself only tolerates one incomplete 2FA login per device.
+/// The pending sign-ins: at most one per user (a new password step of the
+/// same user replaces the older one, which is wiped), at most
+/// [`MAX_PENDING_LOGINS`] in all. One user's steps never remove another's.
 #[derive(Default)]
 pub struct PendingSlot {
-    slot: Option<(Digest, PendingLogin)>,
+    entries: Vec<(Digest, PendingLogin)>,
 }
 
 impl PendingSlot {
@@ -477,42 +506,65 @@ impl PendingSlot {
         Self::default()
     }
 
-    /// Store a pending login, wiping any older one. Returns the id for the
-    /// `__Host-fw_pending` cookie.
-    pub fn set(&mut self, login: PendingLogin) -> Option<Zeroizing<String>> {
-        let id = random_token()?;
-        // Dropping the old value zeroizes it.
-        self.slot = Some((digest(&id), login));
-        Some(id)
+    /// Store a pending login, wiping the older one of the same user. Returns
+    /// the id for the `__Host-fw_pending` cookie. Expired entries go first; if
+    /// the map is still full and this user has no entry, nothing is stored and
+    /// no other user's entry is touched.
+    pub fn set(&mut self, login: PendingLogin) -> Result<Zeroizing<String>, PendingSetError> {
+        let now = login.created;
+        self.entries
+            .retain(|(_, p)| now.saturating_duration_since(p.created) < PENDING_TTL);
+        let own = self.entries.iter().position(|(_, p)| p.user == login.user);
+        if own.is_none() && self.entries.len() >= MAX_PENDING_LOGINS {
+            return Err(PendingSetError::Full);
+        }
+        let id = random_token().ok_or(PendingSetError::Random)?;
+        let entry = (digest(&id), login);
+        match own {
+            // Dropping the old value zeroizes it.
+            Some(i) => self.entries[i] = entry,
+            None => self.entries.push(entry),
+        }
+        Ok(id)
     }
 
-    fn expire(&mut self, now: Instant) -> bool {
-        let expired = self
-            .slot
-            .as_ref()
-            .is_some_and(|(_, p)| now.duration_since(p.created) >= PENDING_TTL);
+    /// The entry the cookie value `id` names. Every digest is compared in
+    /// constant time, and the whole list is always walked.
+    fn find(&self, id: &str) -> Option<usize> {
+        let wanted = digest(id);
+        let mut found = None;
+        for (i, (key, _)) in self.entries.iter().enumerate() {
+            if bool::from(key.ct_eq(&wanted)) {
+                found = Some(i);
+            }
+        }
+        found
+    }
+
+    /// Remove (and wipe) the entry `id` names if its TTL ran out.
+    fn expire(&mut self, id: &str, now: Instant) -> bool {
+        let Some(i) = self.find(id) else {
+            return false;
+        };
+        let expired = now.duration_since(self.entries[i].1.created) >= PENDING_TTL;
         if expired {
-            self.slot = None;
+            self.entries.swap_remove(i);
         }
         expired
     }
 
-    /// Match the presented cookie value against the slot.
-    fn check(&mut self, id: &str, ip: IpAddr, now: Instant) -> PendingCheck {
-        if self.expire(now) {
+    /// Match the presented cookie value against the entries; returns the
+    /// index of the one it names.
+    fn locate(&mut self, id: &str, ip: IpAddr, now: Instant) -> Result<usize, PendingCheck> {
+        if self.expire(id, now) {
             // Whoever asks next learns only that nothing is pending, unless
             // it was their cookie.
-            return PendingCheck::Expired;
+            return Err(PendingCheck::Expired);
         }
-        match &self.slot {
-            Some((key, p)) if bool::from(key.ct_eq(&digest(id))) => {
-                if p.client_ip == ip {
-                    PendingCheck::Ok
-                } else {
-                    PendingCheck::WrongIp
-                }
-            }
-            _ => PendingCheck::Missing,
+        match self.find(id) {
+            Some(i) if self.entries[i].1.client_ip == ip => Ok(i),
+            Some(_) => Err(PendingCheck::WrongIp),
+            None => Err(PendingCheck::Missing),
         }
     }
 
@@ -523,26 +575,22 @@ impl PendingSlot {
         ip: IpAddr,
         now: Instant,
     ) -> Result<&PendingLogin, PendingCheck> {
-        match self.check(id, ip, now) {
-            PendingCheck::Ok => Ok(&self.slot.as_ref().expect("checked").1),
-            other => Err(other),
-        }
+        let i = self.locate(id, ip, now)?;
+        Ok(&self.entries[i].1)
     }
 
     /// Validate (id, IP, TTL) and consume the pending login in one step, under
     /// the caller's lock: the login comes back only if it matches and has not
-    /// expired, and the slot is empty afterwards. A second caller for the same
-    /// login finds nothing. A mismatch (wrong id or IP) leaves the slot alone.
+    /// expired, and its entry is gone afterwards. A second caller for the same
+    /// login finds nothing. A mismatch (wrong id or IP) leaves every entry alone.
     pub fn take(
         &mut self,
         id: &str,
         ip: IpAddr,
         now: Instant,
     ) -> Result<PendingLogin, PendingCheck> {
-        match self.check(id, ip, now) {
-            PendingCheck::Ok => Ok(self.slot.take().expect("checked").1),
-            other => Err(other),
-        }
+        let i = self.locate(id, ip, now)?;
+        Ok(self.entries.swap_remove(i).1)
     }
 
     /// Reserve one code attempt before the upstream call, so concurrent
@@ -570,17 +618,11 @@ impl PendingSlot {
         ip: IpAddr,
         now: Instant,
     ) -> Result<(Zeroizing<String>, String, String), PendingCheck> {
-        match self.check(id, ip, now) {
-            PendingCheck::Ok => {}
-            other => return Err(other),
-        }
+        let i = self.locate(id, ip, now)?;
         // Before the attempts are looked at: a check in flight is the first
         // answer to wait for, and a refused second one costs nothing.
-        if self
-            .slot
-            .as_ref()
-            .is_some_and(|(_, p)| p.is_kv() && p.checking)
-        {
+        let p = &self.entries[i].1;
+        if p.is_kv() && p.checking {
             return Err(PendingCheck::Busy);
         }
         let p = self.reserve_attempt(id, ip, now)?;
@@ -598,13 +640,11 @@ impl PendingSlot {
     }
 
     /// The check of `id` ended (verdict, no verdict, or the request went
-    /// away): the next one may start. Does nothing if `id` is not the pending
+    /// away): the next one may start. Does nothing if `id` is not a pending
     /// login any more.
     pub fn finish_check(&mut self, id: &str) {
-        if let Some((key, p)) = self.slot.as_mut() {
-            if bool::from(key.ct_eq(&digest(id))) {
-                p.checking = false;
-            }
+        if let Some(i) = self.find(id) {
+            self.entries[i].1.checking = false;
         }
     }
 
@@ -616,32 +656,24 @@ impl PendingSlot {
         ip: IpAddr,
         now: Instant,
     ) -> Result<&mut PendingLogin, PendingCheck> {
-        match self.check(id, ip, now) {
-            PendingCheck::Ok => {}
-            other => return Err(other),
-        }
-        let used_up = self
-            .slot
-            .as_ref()
-            .is_some_and(|(_, p)| p.attempts >= MAX_CODE_ATTEMPTS);
-        if used_up {
-            self.slot = None;
+        let i = self.locate(id, ip, now)?;
+        if self.entries[i].1.attempts >= MAX_CODE_ATTEMPTS {
+            self.entries.swap_remove(i);
             return Err(PendingCheck::Missing);
         }
-        let p = &mut self.slot.as_mut().expect("checked").1;
+        let p = &mut self.entries[i].1;
         p.attempts += 1;
         Ok(p)
     }
 
     /// The reserved attempt did not reach a verdict (Vaultwarden was down or
-    /// rate-limited): give it back. Does nothing if `id` is no longer the
+    /// rate-limited): give it back. Does nothing if `id` is no longer a
     /// pending login (it was replaced meanwhile).
     pub fn refund_code_attempt(&mut self, id: &str) {
-        if let Some((key, p)) = self.slot.as_mut() {
-            if bool::from(key.ct_eq(&digest(id))) {
-                p.attempts = p.attempts.saturating_sub(1);
-                p.checking = false;
-            }
+        if let Some(i) = self.find(id) {
+            let p = &mut self.entries[i].1;
+            p.attempts = p.attempts.saturating_sub(1);
+            p.checking = false;
         }
     }
 
@@ -649,13 +681,13 @@ impl PendingSlot {
     /// attempts are used up; returns whether it did.
     pub fn code_rejected(&mut self, id: &str) -> bool {
         self.finish_check(id);
-        let used_up = self.slot.as_ref().is_some_and(|(key, p)| {
-            bool::from(key.ct_eq(&digest(id))) && p.attempts >= MAX_CODE_ATTEMPTS
-        });
-        if used_up {
-            self.slot = None;
+        match self.find(id) {
+            Some(i) if self.entries[i].1.attempts >= MAX_CODE_ATTEMPTS => {
+                self.entries.swap_remove(i);
+                true
+            }
+            _ => false,
         }
-        used_up
     }
 
     /// May an email code be requested now? Reserves the slot (the 60 s
@@ -666,11 +698,8 @@ impl PendingSlot {
         ip: IpAddr,
         now: Instant,
     ) -> Result<Option<(Zeroizing<String>, String)>, PendingCheck> {
-        match self.check(id, ip, now) {
-            PendingCheck::Ok => {}
-            other => return Err(other),
-        }
-        let p = &mut self.slot.as_mut().expect("checked").1;
+        let i = self.locate(id, ip, now)?;
+        let p = &mut self.entries[i].1;
         let PendingKind::Vaultwarden { email, .. } = &p.kind else {
             return Ok(None);
         };
@@ -687,27 +716,28 @@ impl PendingSlot {
         Ok(Some((p.secret.clone(), email)))
     }
 
-    /// Remove and wipe the pending login (success, logout, abandonment).
+    /// Remove and wipe every pending login.
     #[cfg(test)]
     pub fn clear(&mut self) {
-        self.slot = None;
+        self.entries.clear();
     }
 
     /// Remove and wipe the pending login that the cookie value `id` names, and
-    /// only that one: a pending login of another browser stays.
+    /// only that one: a pending login of another user or browser stays.
     pub fn clear_if(&mut self, id: &str) {
-        let mine = self
-            .slot
-            .as_ref()
-            .is_some_and(|(key, _)| bool::from(key.ct_eq(&digest(id))));
-        if mine {
-            self.slot = None;
+        if let Some(i) = self.find(id) {
+            self.entries.swap_remove(i);
         }
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.slot.is_none()
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 

@@ -655,3 +655,126 @@ fn giving_back_an_attempt_of_another_login_changes_nothing() {
         Err(PendingCheck::Busy)
     ));
 }
+
+// ── pending logins of several users ──
+
+fn pending_of(user: &str, now: Instant) -> PendingLogin {
+    PendingLogin::kv(
+        Zeroizing::new(pending_hash().to_string()),
+        "totp".to_string(),
+        user.to_string(),
+        ip(1),
+        now,
+    )
+}
+
+#[test]
+fn two_users_have_pending_logins_side_by_side() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let a = slot.set(pending_of("alice", t0)).unwrap();
+    let b = slot.set(pending_of("bob", t0)).unwrap();
+    assert_eq!(slot.len(), 2);
+    assert!(slot.peek(&a, ip(1), t0).is_ok());
+    assert!(slot.peek(&b, ip(1), t0).is_ok());
+    // Taking one leaves the other.
+    slot.take(&a, ip(1), t0).unwrap();
+    assert!(slot.peek(&b, ip(1), t0).is_ok());
+    slot.clear_if(&b);
+    assert!(slot.is_empty());
+}
+
+#[test]
+fn a_second_password_step_replaces_only_the_same_users_login() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let a1 = slot.set(pending_of("alice", t0)).unwrap();
+    let b = slot.set(pending_of("bob", t0)).unwrap();
+    // The same account, spelled with another case, is the same user.
+    let a2 = slot.set(pending_of(" Alice ", t0 + secs(1))).unwrap();
+    assert_eq!(slot.len(), 2);
+    assert!(matches!(
+        slot.peek(&a1, ip(1), t0 + secs(1)),
+        Err(PendingCheck::Missing)
+    ));
+    assert!(slot.peek(&a2, ip(1), t0 + secs(1)).is_ok());
+    assert!(slot.peek(&b, ip(1), t0 + secs(1)).is_ok());
+}
+
+#[test]
+fn one_users_repeated_steps_never_remove_anothers() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let admin = slot.set(pending_of("admin", t0)).unwrap();
+    for n in 0..50 {
+        slot.set(pending_of("mallory", t0 + secs(n))).unwrap();
+        assert!(slot.peek(&admin, ip(1), t0 + secs(n)).is_ok());
+    }
+    assert_eq!(slot.len(), 2);
+}
+
+#[test]
+fn the_map_is_bounded_and_a_full_map_refuses_a_new_user_without_evicting() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let ids: Vec<_> = (0..MAX_PENDING_LOGINS)
+        .map(|n| slot.set(pending_of(&format!("user{n}"), t0)).unwrap())
+        .collect();
+    assert_eq!(slot.len(), MAX_PENDING_LOGINS);
+    assert_eq!(
+        slot.set(pending_of("newcomer", t0 + secs(1))).err(),
+        Some(PendingSetError::Full)
+    );
+    assert_eq!(slot.len(), MAX_PENDING_LOGINS);
+    for id in &ids {
+        assert!(slot.peek(id, ip(1), t0 + secs(1)).is_ok(), "nobody evicted");
+    }
+    // A user who already has an entry can still replace it.
+    let again = slot.set(pending_of("user3", t0 + secs(2))).unwrap();
+    assert_eq!(slot.len(), MAX_PENDING_LOGINS);
+    assert!(slot.peek(&again, ip(1), t0 + secs(2)).is_ok());
+    assert!(matches!(
+        slot.peek(&ids[3], ip(1), t0 + secs(2)),
+        Err(PendingCheck::Missing)
+    ));
+}
+
+#[test]
+fn expiry_frees_room_in_a_full_map() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    for n in 0..MAX_PENDING_LOGINS {
+        slot.set(pending_of(&format!("user{n}"), t0)).unwrap();
+    }
+    assert!(slot.set(pending_of("late", t0 + secs(10))).is_err());
+    let id = slot.set(pending_of("late", t0 + PENDING_TTL)).unwrap();
+    assert_eq!(slot.len(), 1);
+    assert!(slot.peek(&id, ip(1), t0 + PENDING_TTL).is_ok());
+}
+
+#[test]
+fn failure_and_expiry_remove_only_their_own_entry() {
+    let t0 = Instant::now();
+    let mut slot = PendingSlot::new();
+    let a = slot.set(pending_of("alice", t0)).unwrap();
+    let b = slot.set(pending_of("bob", t0 + secs(100))).unwrap();
+    // Alice's TTL runs out; Bob's stays.
+    assert!(matches!(
+        slot.peek(&a, ip(1), t0 + PENDING_TTL),
+        Err(PendingCheck::Expired)
+    ));
+    assert_eq!(slot.len(), 1);
+    assert!(slot.peek(&b, ip(1), t0 + PENDING_TTL).is_ok());
+    // Three wrong codes of Bob remove Bob's alone.
+    let c = slot.set(pending_of("carol", t0 + secs(100))).unwrap();
+    for _ in 0..MAX_CODE_ATTEMPTS {
+        slot.begin_kv_code_attempt(&b, ip(1), t0 + secs(101))
+            .unwrap();
+        slot.code_rejected(&b);
+    }
+    assert!(matches!(
+        slot.peek(&b, ip(1), t0 + secs(101)),
+        Err(PendingCheck::Missing)
+    ));
+    assert!(slot.peek(&c, ip(1), t0 + secs(101)).is_ok());
+}
