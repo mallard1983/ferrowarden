@@ -32,7 +32,8 @@ use crate::ui::pages::{
     NotifyTestView, NotifyView, ProviderOption, RotationView, StatusPage, SudoInfo, TwoFactorPage,
 };
 use crate::ui::session::{
-    random_token, secrets_equal, Lookup, Method, PendingCheck, PendingLogin, SessionView,
+    random_token, secrets_equal, Lookup, Method, PendingCheck, PendingLogin, PendingSetError,
+    SessionView,
 };
 use crate::ui::vw_login::{LoginOutcome, Provider, TwoFactorRequired, VwError};
 use crate::ui::web::{
@@ -47,6 +48,8 @@ use crate::vault::Vault;
 
 const MSG_INVALID: &str = "Invalid password or code.";
 const MSG_LOCKED: &str = "Too many attempts. Try again later.";
+const MSG_TOO_MANY_PENDING: &str =
+    "Too many sign-ins are waiting for their second factor. Wait a few minutes and try again.";
 const MSG_BUSY: &str = "Another sign-in is being checked. Wait a moment and try again.";
 const MSG_UPSTREAM: &str =
     "Ferrowarden could not complete the sign-in with Vaultwarden. Try again later.";
@@ -191,6 +194,37 @@ impl UiState {
             "Ferrowarden could not process the request. Try again.",
             Some(("/ui/login", "Back to sign in")),
         )
+    }
+
+    /// The password was right but its pending login could not be stored: no
+    /// random id (an internal error), or too many other users are mid-sign-in
+    /// (refused, with an event; nobody else's pending login is touched).
+    fn pending_refused(
+        &self,
+        ctx: &RequestContext,
+        method: Method,
+        error: PendingSetError,
+    ) -> Reply {
+        match error {
+            PendingSetError::Random => self.internal_error(),
+            PendingSetError::Full => {
+                self.login_event_as(
+                    ctx,
+                    method,
+                    None,
+                    Outcome::Failure,
+                    Some(Reason::LoginLockedOut),
+                    None,
+                    StatusCode::TOO_MANY_REQUESTS,
+                );
+                self.message(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Sign-in busy",
+                    MSG_TOO_MANY_PENDING,
+                    Some(("/ui/login", "Back to sign in")),
+                )
+            }
+        }
     }
 
     fn back_to_login(&self, status: StatusCode, heading: &str, message: &str) -> Reply {
@@ -1244,8 +1278,9 @@ fn begin_two_factor(
     // factor is verified.
     let login =
         PendingLogin::new(auth_hash, email, two_factor, ctx.client_ip, ui.now()).with_next(next);
-    let Some(id) = lock(&ui.pending).set(login) else {
-        return ui.internal_error();
+    let id = match lock(&ui.pending).set(login) {
+        Ok(id) => id,
+        Err(error) => return ui.pending_refused(ctx, Method::Vaultwarden, error),
     };
     ui.login_event(
         ctx,
@@ -1700,8 +1735,9 @@ async fn kv_login_post(
                 ui.now(),
             )
             .with_next(next);
-            let Some(id) = lock(&ui.pending).set(login) else {
-                return ui.internal_error();
+            let id = match lock(&ui.pending).set(login) {
+                Ok(id) => id,
+                Err(error) => return ui.pending_refused(ctx, Method::KvUserpass, error),
             };
             ui.login_event_as(
                 ctx,

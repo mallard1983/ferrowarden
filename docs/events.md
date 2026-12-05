@@ -282,7 +282,7 @@ The startup event (shown formatted):
 | `two_factor_failed` | 401 | Admin UI: a second-factor code was rejected |
 | `second_factor_missing` | 403 | Admin UI with the KV backend: the store signed the account in without a login-MFA step and `ui.kv_require_mfa` is on; the token was revoked and no session started |
 | `not_authorized` | 403 | Admin UI with the KV backend: the password (and code) were right, but the account may not `update` the sentinel path `<mount>/data/<prefix>.ferrowarden-admin`; the token was revoked; `details.account` names the account |
-| `login_locked_out` | 429 | Admin UI: refused before any work because too many sign-ins failed (per IP or global) |
+| `login_locked_out` | 429 | Admin UI: refused before any work because too many sign-ins failed (per IP or global), or because 16 other accounts already have a sign-in waiting for its second factor |
 | `upstream_rate_limited` | 429 | Admin UI: Vaultwarden answered `429` |
 | `insecure_transport` | 400 | Admin UI: the request was not over HTTPS, so the sign-in form was not served |
 | `missing_metrics_token` | 401 | Metrics listener: no bearer token presented |
