@@ -247,7 +247,8 @@ pub async fn forward(
     state.events.emit(match &result {
         Ok(resp) => event
             .response_bytes(resp.upstream_bytes)
-            .status(resp.status),
+            .status(resp.status)
+            .tls(resp.tls),
         Err(e) => event.failed_with(e).status(e.status_code().as_u16()),
     });
 

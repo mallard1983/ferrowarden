@@ -691,7 +691,8 @@ fn tls_connector(
             ))
         })?;
     }
-    let mut config = crate::tls::client_config(profile, roots).map_err(FerroError::Internal)?;
+    let mut config = crate::tls::client_config(profile, crate::tls::Class::Syslog, roots)
+        .map_err(FerroError::Internal)?;
     // Syslog is not HTTP: no ALPN protocol is offered.
     config.alpn_protocols.clear();
     Ok(TlsConnector::from(Arc::new(config)))

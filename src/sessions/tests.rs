@@ -44,6 +44,7 @@ fn up(body: &[u8], headers: &[(&str, &str)]) -> UpstreamResponse {
         status: 200,
         headers: map,
         body: Zeroizing::new(body.to_vec()),
+        tls: None,
     }
 }
 

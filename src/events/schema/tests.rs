@@ -620,3 +620,42 @@ fn metrics_auth_is_an_authentication_failure_event() {
         "metrics authentication blocked: no metrics token presented"
     );
 }
+
+/// #112: a forward over TLS carries ECS `tls` with what the handshake
+/// negotiated, and whether its key exchange was post-quantum.
+#[test]
+fn a_forward_over_tls_carries_what_the_handshake_negotiated() {
+    let pq = SecurityEvent::new(Action::Forward).tls(Some(crate::tls::Negotiated {
+        version: "1.3",
+        group: "X25519MLKEM768",
+        cipher: Some("TLS_AES_256_GCM_SHA384"),
+    }));
+    let v = to_json(&pq);
+    assert_eq!(
+        v["tls"],
+        json!({
+            "version_protocol": "tls",
+            "version": "1.3",
+            "curve": "X25519MLKEM768",
+            "cipher": "TLS_AES_256_GCM_SHA384",
+            "established": true
+        })
+    );
+    assert_eq!(v["ferrowarden"]["details"]["tls_post_quantum"], true);
+
+    let classical = SecurityEvent::new(Action::Forward).tls(Some(crate::tls::Negotiated {
+        version: "1.2",
+        group: "secp256r1",
+        cipher: None,
+    }));
+    let v = to_json(&classical);
+    assert_eq!(v["tls"]["version"], "1.2");
+    assert_eq!(v["tls"]["curve"], "secp256r1");
+    assert!(v["tls"].get("cipher").is_none(), "{v}");
+    assert_eq!(v["ferrowarden"]["details"]["tls_post_quantum"], false);
+
+    // Plain HTTP: no `tls` and no detail.
+    let v = to_json(&SecurityEvent::new(Action::Forward).tls(None));
+    assert!(v.get("tls").is_none(), "{v}");
+    assert!(v["ferrowarden"].get("details").is_none(), "{v}");
+}

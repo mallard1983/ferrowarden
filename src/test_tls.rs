@@ -26,9 +26,12 @@ impl TlsServer {
 /// A client that trusts the public roots only, for tests that need a client
 /// and no particular trust (`reqwest` has no TLS provider of its own).
 pub fn public_client() -> reqwest::Client {
-    let config =
-        crate::tls::client_config(crate::tls::Profile::Compatible, crate::tls::public_roots())
-            .unwrap();
+    let config = crate::tls::client_config(
+        crate::tls::Profile::Compatible,
+        crate::tls::Class::Forward,
+        crate::tls::public_roots(),
+    )
+    .unwrap();
     crate::tls::http_client(&config).build().unwrap()
 }
 

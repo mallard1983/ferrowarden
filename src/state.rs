@@ -127,8 +127,8 @@ fn forward_tls(config: &Config) -> FerroResult<Arc<rustls::ClientConfig>> {
             FerroError::Config("forward_ca_file holds a certificate that cannot be a CA".into())
         })?;
     }
-    let tls =
-        crate::tls::client_config(config.crypto.forward(), roots).map_err(FerroError::Config)?;
+    let tls = crate::tls::client_config(config.crypto.forward(), crate::tls::Class::Forward, roots)
+        .map_err(FerroError::Config)?;
     Ok(Arc::new(tls))
 }
 

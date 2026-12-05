@@ -294,7 +294,7 @@ impl VwClient {
             let certs = crate::tls::load_pem_certs(std::path::Path::new(ca_file), "vault.ca_file")?;
             crate::tls::roots_of(&certs)?
         };
-        let tls = crate::tls::client_config(profile, roots)?;
+        let tls = crate::tls::client_config(profile, crate::tls::Class::Vault, roots)?;
         let client = crate::tls::http_client(&tls)
             .timeout(Duration::from_secs(10))
             .redirect(Policy::none())
