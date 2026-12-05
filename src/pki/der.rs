@@ -13,7 +13,9 @@
 //!   name is really in it;
 //! - the **validity** (`notBefore`, `notAfter`), as Unix seconds, because
 //!   a trust anchor's own dates are not checked by the path verifier, so the
-//!   CA's expiry has to be read here.
+//!   CA's expiry has to be read here;
+//! - the **name constraints** (RFC 5280 4.2.1.10) of a CA, so `internal-certs`
+//!   knows which names a CA it made (or an older one) permits before it signs.
 //!
 //! It reads only; it never validates a certificate (rustls-webpki does that),
 //! and anything it does not understand is an error, not a guess.
@@ -90,6 +92,31 @@ const CTX_2_PRIM: u8 = 0x82;
 const OID_SKI: &[u8] = &[0x55, 0x1d, 0x0e];
 /// The subjectAltName extension, 2.5.29.17.
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
+/// The nameConstraints extension, 2.5.29.30.
+const OID_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
+/// `[0]` permittedSubtrees and `[1]` excludedSubtrees (implicit, constructed).
+const CTX_1: u8 = 0xa1;
+/// `[7]` iPAddress inside a GeneralName.
+const CTX_7_PRIM: u8 = 0x87;
+
+/// One subtree of a NameConstraints extension, by its name form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subtree {
+    /// A dNSName: the name and every name below it.
+    Dns(String),
+    /// An iPAddress: an address and a mask of the same length (4 or 16 bytes).
+    Ip { addr: Vec<u8>, mask: Vec<u8> },
+    /// Another name form (its GeneralName tag byte), which constrains names
+    /// of that form only: none that `internal-certs` issues.
+    Other(u8),
+}
+
+/// The NameConstraints extension of a CA certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NameConstraints {
+    pub permitted: Vec<Subtree>,
+    pub excluded: Vec<Subtree>,
+}
 
 /// How a subject string is encoded, which decides how it is written again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +154,9 @@ pub struct CertParts {
     pub not_before: i64,
     /// `notAfter`, in seconds since the Unix epoch.
     pub not_after: i64,
+    /// The NameConstraints extension; `None` when the certificate has none
+    /// (it constrains nothing).
+    pub name_constraints: Option<NameConstraints>,
 }
 
 /// Days from 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's algorithm).
@@ -341,6 +371,7 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
 
     let mut ski = None;
     let mut dns_sans = Vec::new();
+    let mut name_constraints = None;
     for field in fields {
         if field.tag != CTX_3 {
             continue;
@@ -366,6 +397,12 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
                     }
                 }
             }
+            if oid.tag == OID && oid.content == OID_NAME_CONSTRAINTS && value.tag == OCTET_STRING {
+                if name_constraints.is_some() {
+                    return Err("the certificate has two name constraints extensions".into());
+                }
+                name_constraints = Some(read_name_constraints(value.content)?);
+            }
         }
     }
 
@@ -378,5 +415,72 @@ pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
         dns_sans,
         not_before,
         not_after,
+        name_constraints,
     })
+}
+
+/// Read the value of a NameConstraints extension:
+///
+/// ```text
+/// NameConstraints ::= SEQUENCE {
+///      permittedSubtrees       [0]     GeneralSubtrees OPTIONAL,
+///      excludedSubtrees        [1]     GeneralSubtrees OPTIONAL }
+/// GeneralSubtree ::= SEQUENCE {
+///      base                    GeneralName,
+///      minimum         [0]     BaseDistance DEFAULT 0,
+///      maximum         [1]     BaseDistance OPTIONAL }
+/// ```
+///
+/// RFC 5280 forbids `minimum` and `maximum`; a subtree that has either is
+/// refused rather than read without them.
+pub fn read_name_constraints(value: &[u8]) -> Result<NameConstraints, String> {
+    let bad = || "the certificate's name constraints cannot be read".to_string();
+    let (seq, rest) = read_tlv(value).ok_or_else(bad)?;
+    if seq.tag != SEQUENCE || !rest.is_empty() {
+        return Err(bad());
+    }
+    let mut out = NameConstraints::default();
+    let mut last_tag = None;
+    for part in children(seq.content).ok_or_else(bad)? {
+        let list = match part.tag {
+            CTX_0 if last_tag.is_none() => &mut out.permitted,
+            CTX_1 if last_tag != Some(CTX_1) => &mut out.excluded,
+            _ => return Err(bad()),
+        };
+        last_tag = Some(part.tag);
+        let subtrees = children(part.content).ok_or_else(bad)?;
+        if subtrees.is_empty() {
+            return Err(bad());
+        }
+        for subtree in subtrees {
+            if subtree.tag != SEQUENCE {
+                return Err(bad());
+            }
+            let fields = children(subtree.content).ok_or_else(bad)?;
+            let [base] = fields.as_slice() else {
+                return Err("the certificate's name constraints use minimum or maximum, which RFC 5280 forbids".into());
+            };
+            list.push(match base.tag {
+                CTX_2_PRIM => Subtree::Dns(
+                    std::str::from_utf8(base.content)
+                        .ok()
+                        .filter(|s| s.is_ascii())
+                        .ok_or_else(bad)?
+                        .to_string(),
+                ),
+                CTX_7_PRIM => match base.content.len() {
+                    8 | 32 => {
+                        let (addr, mask) = base.content.split_at(base.content.len() / 2);
+                        Subtree::Ip {
+                            addr: addr.to_vec(),
+                            mask: mask.to_vec(),
+                        }
+                    }
+                    _ => return Err(bad()),
+                },
+                other => Subtree::Other(other),
+            });
+        }
+    }
+    Ok(out)
 }
