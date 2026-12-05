@@ -495,7 +495,7 @@ services:
   # binary the image has (`bao` or `vault`).
   #   port 8200 (the tests' root-token calls)
   kv-server:
-    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.2}
+    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.3}
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/kv/entrypoint.sh"]
     # The volume and the certificate are root's; nothing else is needed.
@@ -574,7 +574,7 @@ services:
 
   kv-setup:
     profiles: ["setup"]
-    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.2}
+    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.3}
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     entrypoint: ["/bin/sh", "/kv/setup.sh"]
     cap_drop:
