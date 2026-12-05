@@ -176,6 +176,6 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 # Integration tests validate real responses against docs/openapi.yaml. No HTTP
 # or file `$ref` resolvers and no TLS stack: the spec is one local document.
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 # Reads the issued certificates back in the internal-certs tests (extensions, validity).
 x509-parser = "0.18.1"
