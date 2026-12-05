@@ -274,6 +274,9 @@ impl PkiKey {
         match KeyPair::from_pem(pem) {
             Ok(key) => Ok(Self::Rcgen(key)),
             Err(rcgen_error) => {
+                // The DER copy rustls-pki-types decodes is its own buffer and
+                // is not wiped on drop (outside our control), as is aws-lc's
+                // parsed key.
                 let der = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
                     .map_err(|_| anyhow!("{rcgen_error}"))?;
                 aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(
@@ -1385,7 +1388,7 @@ fn finish_interrupted_switch(paths: &Paths, log: &mut dyn Write) -> Result<()> {
     let Ok(next_pem) = fs::read(&paths.next_crt) else {
         return Ok(());
     };
-    let Ok(key_pem) = fs::read_to_string(&paths.ca_key) else {
+    let Ok(key_pem) = fs::read_to_string(&paths.ca_key).map(zeroize::Zeroizing::new) else {
         return Ok(());
     };
     let Ok(ca_key) = PkiKey::from_pem(&key_pem) else {
@@ -1487,7 +1490,10 @@ fn random_serial() -> Result<SerialNumber> {
 
 /// Create the CA: returns the certificate PEM and the key PEM (PKCS#8).
 #[cfg(test)]
-fn create_ca(now: SystemTime, algorithm: CertAlgorithm) -> Result<(String, String)> {
+fn create_ca(
+    now: SystemTime,
+    algorithm: CertAlgorithm,
+) -> Result<(String, zeroize::Zeroizing<String>)> {
     create_ca_avoiding(now, &[], algorithm)
 }
 
@@ -1510,7 +1516,7 @@ fn create_ca_avoiding(
     now: SystemTime,
     taken: &[String],
     algorithm: CertAlgorithm,
-) -> Result<(String, String)> {
+) -> Result<(String, zeroize::Zeroizing<String>)> {
     let key = KeyPair::generate_for(algorithm.rcgen()).context("generating the CA key")?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
@@ -1528,7 +1534,12 @@ fn create_ca_avoiding(
         .self_signed(&key)
         .context("signing the CA certificate")?;
     // PEM with LF line ends, like every other CA certificate this code writes.
-    Ok((der_to_pem(cert.der()), key.serialize_pem()))
+    // rcgen returns the key PEM as a plain String; wrap it at once. rcgen's own
+    // `KeyPair` copy of the key is outside our control.
+    Ok((
+        der_to_pem(cert.der()),
+        zeroize::Zeroizing::new(key.serialize_pem()),
+    ))
 }
 
 fn pem_to_der(pem: &[u8], what: &str) -> Result<CertificateDer<'static>> {
@@ -1547,8 +1558,9 @@ fn load_ca(crt_path: &Path, key_path: &Path) -> Result<Ca> {
 /// to start over with that pair.
 fn load_ca_with(crt_path: &Path, key_path: &Path, restart: &str) -> Result<Ca> {
     let crt = fs::read(crt_path).with_context(|| format!("reading {}", crt_path.display()))?;
-    let key_pem =
-        fs::read_to_string(key_path).with_context(|| format!("reading {}", key_path.display()))?;
+    let key_pem = zeroize::Zeroizing::new(
+        fs::read_to_string(key_path).with_context(|| format!("reading {}", key_path.display()))?,
+    );
     let der = pem_to_der(&crt, &crt_path.display().to_string())?;
     let parts = der::parse_cert(&der).map_err(|e| anyhow!("{}: {e}", crt_path.display()))?;
     let key = PkiKey::from_pem(&key_pem).map_err(|e| {
@@ -1729,6 +1741,7 @@ fn server_cert_problem(
     }
     match fs::read_to_string(key_path)
         .map_err(|e| e.to_string())
+        .map(zeroize::Zeroizing::new)
         .and_then(|pem| PkiKey::from_pem(&pem).map_err(|e| e.to_string()))
     {
         Ok(key) if key.public_key_raw() == leaf.public_key.as_slice() => {
@@ -1750,7 +1763,11 @@ fn server_cert_problem(
 }
 
 /// Issue the Vaultwarden certificate: returns the certificate PEM and the key PEM.
-fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(String, String)> {
+fn issue_server_cert(
+    config: &PkiConfig,
+    ca: &Ca,
+    now: SystemTime,
+) -> Result<(String, zeroize::Zeroizing<String>)> {
     // Never sign under an expired CA. The renewal above makes this unreachable;
     // the check stays so a mistake there cannot produce a certificate.
     if ca.parts.not_after <= unix_secs(now)? {
@@ -1811,7 +1828,9 @@ fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(St
     verify_server_cert(ca, cert.der(), &config.sans, now)
         .map_err(|e| anyhow!("the issued certificate does not verify against the CA: {e}"))?;
 
-    Ok((cert.pem(), key.serialize_pem()))
+    // rcgen returns the key PEM as a plain String; wrap it at once. rcgen's own
+    // `KeyPair` copy of the key is outside our control.
+    Ok((cert.pem(), zeroize::Zeroizing::new(key.serialize_pem())))
 }
 
 // ── Files ────────────────────────────────────────────────────────────────────
