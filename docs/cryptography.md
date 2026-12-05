@@ -248,10 +248,10 @@ Every row Ferrowarden can change is CNSA 2.0 or can be set to it, with three exc
 ### The SSH client
 
 - **Owner:** Ferrowarden (#20, planned for v0.5.0), and the SSH servers it will connect to.
-- **Algorithm:** not yet chosen. The design note, [ssh-v0.5.0.md](design/ssh-v0.5.0.md), is to name the key-exchange and host-key algorithms and how the crypto profile setting covers them (#113).
-- **Exposure and what limits it:** none today; Ferrowarden has no SSH client yet.
-- **Path forward:** build it on the same backend and profile setting as TLS, so that it is post-quantum ready from its first release, and add its rows to this page.
-- **Trigger for change:** the SSH design note naming its algorithms.
+- **Algorithm:** chosen in the design note ([ssh-v0.5.0.md](design/ssh-v0.5.0.md#cryptography-algorithms-and-the-crypto-profile)), for the client russh 0.66.0. An `ssh` class in `[crypto]` sets the profile. `compatible` prefers the `mlkem768x25519-sha256` hybrid, then `sntrup761x25519-sha512` (and its `@openssh.com` name for OpenSSH 9.0 to 9.8), then classical X25519 and ECDH; `cnsa1` is RFC 9212 (ECDH and ECDSA on P-384, AES-256-GCM); `cnsa2` is `mlkem1024nistp384-sha384` with `ssh-mldsa87-p384` host keys. No finite-field Diffie-Hellman, DSA, SHA-1 exchange or MAC, or non-AEAD cipher is built in; `ssh-rsa` signatures are built in with RSA support but never offered or used.
+- **Exposure and what limits it:** none today; Ferrowarden has no SSH client yet. Once it has one, `cnsa2` uses CNSA 2.0 algorithms in a hybrid with P-384, not the pure `mlkem1024-sha384` and ML-DSA-87 of the draft CNSA 2.0 profile for SSH, which neither russh nor OpenSSH implements. Stock OpenSSH has neither hybrid, so `cnsa2` reaches only servers that do. The key exchange and the signatures come from RustCrypto crates (`ml-kem`, `p384`, `ml-dsa` through `ssh-key`, the dalek crates), not aws-lc-rs, which supplies only the ciphers: the client shares the profile setting with TLS, not the backend.
+- **Path forward:** build the client as designed, with its rows added to the table above and its crates to the versions table; route the key exchange through aws-lc-rs if russh supports it; offer the pure methods when a library and the servers have them and the draft profile is settled.
+- **Trigger for change:** russh or OpenSSH implementing `mlkem1024-sha384` and pure ML-DSA-87 host keys, or the CNSA 2.0 SSH profile becoming an RFC.
 
 ## Release integrity
 
