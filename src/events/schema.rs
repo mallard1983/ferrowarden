@@ -832,6 +832,23 @@ pub struct UrlInfo {
     pub domain: Option<String>,
 }
 
+/// ECS `tls`: what the handshake of a connection negotiated. Every value is
+/// from a fixed set (see [`crate::tls::Negotiated`]); no certificate, name
+/// or key material.
+#[derive(Debug, Clone, Serialize)]
+pub struct TlsInfo {
+    /// Always `tls`.
+    pub version_protocol: &'static str,
+    /// `1.3` or `1.2`.
+    pub version: &'static str,
+    /// The key-exchange group, e.g. `X25519MLKEM768`.
+    pub curve: &'static str,
+    /// The cipher suite by its IANA name, e.g. `TLS_AES_256_GCM_SHA384`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<&'static str>,
+    pub established: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Service {
     pub name: &'static str,
@@ -880,6 +897,8 @@ pub struct SecurityEvent {
     pub http: Option<Http>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<UrlInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsInfo>,
     pub service: Service,
     pub ferrowarden: FerrowardenInfo,
     /// Vault item names of the placeholders a request used, without the
@@ -913,6 +932,7 @@ impl SecurityEvent {
             source: None,
             http: None,
             url: None,
+            tls: None,
             service: Service {
                 name: "ferrowarden",
                 version: env!("CARGO_PKG_VERSION"),
@@ -1086,6 +1106,22 @@ impl SecurityEvent {
     }
 
     /// The agent-supplied URL, before substitution.
+    /// ECS `tls`, and `ferrowarden.details.tls_post_quantum`: what the
+    /// handshake with the target negotiated. `None` (plain HTTP) sets nothing.
+    pub fn tls(mut self, negotiated: Option<crate::tls::Negotiated>) -> Self {
+        if let Some(n) = negotiated {
+            self.tls = Some(TlsInfo {
+                version_protocol: "tls",
+                version: n.version,
+                curve: n.group,
+                cipher: n.cipher,
+                established: true,
+            });
+            self = self.detail("tls_post_quantum", n.post_quantum());
+        }
+        self
+    }
+
     pub fn url(mut self, original: &str) -> Self {
         let domain = Url::parse(original)
             .ok()

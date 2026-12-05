@@ -135,7 +135,7 @@ impl FerroClient {
                 super::config::ENV_CA_FILE
             )
         })?;
-        let tls = crate::tls::client_config(config.profile, roots)?;
+        let tls = crate::tls::client_config(config.profile, crate::tls::Class::Mcp, roots)?;
         let http = crate::tls::http_client(&tls)
             .default_headers(headers)
             .user_agent(concat!("ferrowarden-mcp/", env!("CARGO_PKG_VERSION")))

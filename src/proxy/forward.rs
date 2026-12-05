@@ -204,6 +204,11 @@ pub struct ProxyResponse {
     /// Left out when the request had none. Never holds a value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub captures: Option<Vec<crate::sessions::CaptureResult>>,
+    /// What the TLS handshake with the target negotiated, for the `tls`
+    /// fields of the `forward` event; `None` for plain HTTP. Never sent to
+    /// the agent.
+    #[serde(skip)]
+    pub tls: Option<crate::tls::Negotiated>,
 }
 
 /// Limits applied to one forwarded request.
@@ -222,6 +227,10 @@ pub struct UpstreamResponse {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: Zeroizing<Vec<u8>>,
+    /// What the TLS handshake negotiated; `None` for plain HTTP. Each request
+    /// has a client of its own, so its connection is new and the handshake
+    /// is this request's.
+    pub tls: Option<crate::tls::Negotiated>,
 }
 
 impl UpstreamResponse {
@@ -331,7 +340,8 @@ pub async fn send_request(
         req = req.body(crate::secret_buf::body(bytes));
     }
 
-    let mut resp = req.send().await.map_err(|e| map_send_error(&e))?;
+    let (sent, tls) = crate::tls::observe(req.send()).await;
+    let mut resp = sent.map_err(|e| map_send_error(&e))?;
 
     let status = resp.status().as_u16();
 
@@ -371,6 +381,7 @@ pub async fn send_request(
         status,
         headers,
         body: raw.into_inner(),
+        tls,
     })
 }
 
@@ -465,6 +476,7 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool
         body_encoding,
         upstream_bytes: up.body.len(),
         captures: None,
+        tls: up.tls,
     }
 }
 

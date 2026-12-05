@@ -161,6 +161,7 @@ A profile fixes the protocol versions, the key-exchange groups and the cipher su
 - The profile governs the handshake, **not certificate trust**. A certificate chain is verified with every signature algorithm the backend supports, so the public CAs keep working under `cnsa1` and `cnsa2`. Which algorithm a certificate uses is the CA's choice ([the internal CA](#the-internal-ca) below).
 - rustls has no hybrid of P-384 and ML-KEM-1024, so `cnsa2` uses plain ML-KEM-1024, with no classical key exchange beside it.
 - The profile is set per connection class in the `[crypto]` section; [tls.md](tls.md#crypto-profiles) lists the keys. `ferrowarden-mcp` takes `FERROWARDEN_TLS_PROFILE`. At start Ferrowarden logs one `TLS crypto profiles` line with the profile of each class.
+- What each connection actually negotiated is recorded: `ferrowarden_tls_key_exchanges_total` counts every key exchange by class, version and key-exchange group, a forward's event carries the `tls` fields of its own handshake, and under `compatible` the log warns once per class and group when a peer took a classical exchange ([tls.md](tls.md#what-each-connection-negotiated)). So the profile tables say what is allowed, and the metric says what happened. TLS 1.2 session resumption is off in the clients, so that every connection makes a key exchange to count.
 
 | Connection | Role | Certificate and trust | `[crypto]` class |
 |---|---|---|---|

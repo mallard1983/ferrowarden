@@ -49,8 +49,12 @@ fn limits() -> ForwardLimits {
         timeout: Duration::from_secs(5),
         max_response_bytes: 1024,
         tls: Arc::new(
-            crate::tls::client_config(crate::tls::Profile::Compatible, crate::tls::public_roots())
-                .unwrap(),
+            crate::tls::client_config(
+                crate::tls::Profile::Compatible,
+                crate::tls::Class::Forward,
+                crate::tls::public_roots(),
+            )
+            .unwrap(),
         ),
     }
 }
@@ -187,6 +191,7 @@ fn answer(body: &[u8], headers: &[(&str, &str)]) -> UpstreamResponse {
         status: 200,
         headers: map,
         body: Zeroizing::new(body.to_vec()),
+        tls: None,
     }
 }
 
@@ -906,4 +911,53 @@ fn a_basic_value_that_is_not_base64_is_checked_as_it_is_and_not_decoded() {
     assert!(with_headers(&[("Authorization", carrying.as_str())])
         .check_no_ferrowarden_credentials(&secrets)
         .is_err());
+}
+
+/// Limits whose TLS trusts `ca_pem` only.
+fn limits_trusting(ca_pem: &str) -> ForwardLimits {
+    let roots =
+        crate::tls::roots_of(&crate::tls::parse_pem_certs(ca_pem.as_bytes(), "test CA").unwrap())
+            .unwrap();
+    ForwardLimits {
+        tls: Arc::new(
+            crate::tls::client_config(
+                crate::tls::Profile::Compatible,
+                crate::tls::Class::Forward,
+                roots,
+            )
+            .unwrap(),
+        ),
+        ..limits()
+    }
+}
+
+/// #112: a forward reports what its own handshake with the target
+/// negotiated: the hybrid with a post-quantum target, P-384 with a
+/// classical one, and nothing over plain HTTP.
+#[tokio::test]
+async fn a_forward_reports_the_tls_its_handshake_negotiated() {
+    for (profile, group) in [
+        (crate::tls::Profile::Compatible, "X25519MLKEM768"),
+        (crate::tls::Profile::Cnsa1, "secp384r1"),
+    ] {
+        let server = crate::test_tls::serve_with_profile(profile).await;
+        let up = send_request(
+            "GET",
+            &Url::parse(&server.url()).unwrap(),
+            HashMap::new(),
+            None,
+            &policy("localhost"),
+            &limits_trusting(&server.ca_pem),
+        )
+        .await
+        .unwrap();
+        assert_eq!(up.status, 200);
+        let tls = render_response(&up, &[], false).tls.expect("a TLS forward");
+        assert_eq!((tls.version, tls.group), ("1.3", group), "{profile:?}");
+        assert_eq!(tls.cipher, Some("TLS_AES_256_GCM_SHA384"), "{profile:?}");
+        assert_eq!(
+            tls.post_quantum(),
+            profile == crate::tls::Profile::Compatible
+        );
+    }
 }

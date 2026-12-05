@@ -33,6 +33,11 @@ fn snapshot() -> Snapshot {
         agent_keys: 4,
         events_dropped: 4,
         sink_failures: vec![("stdout", 0), ("syslog", 3)],
+        tls_key_exchanges: vec![
+            (crate::tls::Class::Forward, "1.3", "X25519MLKEM768", 5),
+            (crate::tls::Class::Forward, "1.3", "X25519", 2),
+            (crate::tls::Class::Listeners, "1.3", "X25519MLKEM768", 9),
+        ],
         approvals_pending: 2,
         approval_grants: 1,
         rotation: crate::reminders::Counts {
@@ -165,6 +170,7 @@ fn every_family_is_registered_with_the_right_type() {
         ("ferrowarden_agent_keys", "gauge"),
         ("ferrowarden_events_dropped", "counter"),
         ("ferrowarden_event_sink_failures", "counter"),
+        ("ferrowarden_tls_key_exchanges", "counter"),
         ("ferrowarden_metrics_events_dropped", "counter"),
         ("ferrowarden_notifications", "counter"),
         ("ferrowarden_ui_sessions", "gauge"),
@@ -228,6 +234,11 @@ fn series_carry_exactly_the_documented_labels() {
     assert_eq!(labels("ferrowarden_rate_limited_total"), ["limiter"]);
     assert_eq!(labels("ferrowarden_auth_failures_total"), ["kind"]);
     assert_eq!(labels("ferrowarden_event_sink_failures_total"), ["sink"]);
+    // #112: bounded sets only, never a host.
+    assert_eq!(
+        labels("ferrowarden_tls_key_exchanges_total"),
+        ["class", "group", "version"]
+    );
     assert!(labels("ferrowarden_agent_keys").is_empty());
     assert_eq!(
         labels("ferrowarden_notifications_total"),
@@ -303,6 +314,20 @@ fn scrape_time_values_come_from_the_snapshot() {
         Some(0.0)
     );
     assert_eq!(value(&text, "ferrowarden_ui_sessions"), Some(2.0));
+    for (series, want) in [
+        (
+            "class=\"forward\",version=\"1.3\",group=\"X25519MLKEM768\"",
+            5.0,
+        ),
+        ("class=\"forward\",version=\"1.3\",group=\"X25519\"", 2.0),
+        (
+            "class=\"listeners\",version=\"1.3\",group=\"X25519MLKEM768\"",
+            9.0,
+        ),
+    ] {
+        let name = format!("ferrowarden_tls_key_exchanges_total{{{series}}}");
+        assert_eq!(value(&text, &name), Some(want), "{series}");
+    }
     for (series, want) in [
         ("sender=\"webhook\",result=\"sent\"", 5.0),
         ("sender=\"webhook\",result=\"failed\"", 2.0),

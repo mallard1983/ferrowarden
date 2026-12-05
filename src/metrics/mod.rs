@@ -123,6 +123,17 @@ struct SinkLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TlsLabels {
+    /// The connection class (`listeners`, `vault`, `forward`, `notify`,
+    /// `syslog`): a fixed set, never a host.
+    class: &'static str,
+    /// `1.3` or `1.2`.
+    version: &'static str,
+    /// The key-exchange group: one the profiles offer, or `other`.
+    group: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct NotifyLabels {
     sender: &'static str,
     result: &'static str,
@@ -224,6 +235,7 @@ pub struct Metrics {
     agent_keys: Gauge,
     events_dropped: Counter,
     event_sink_failures: Family<SinkLabels, Counter>,
+    tls_key_exchanges: Family<TlsLabels, Counter>,
     metrics_dropped: Counter,
     notifications: Family<NotifyLabels, Counter>,
     ui_sessions: Gauge,
@@ -279,6 +291,7 @@ impl Metrics {
             agent_keys: Gauge::default(),
             events_dropped: Counter::default(),
             event_sink_failures: Family::default(),
+            tls_key_exchanges: Family::default(),
             metrics_dropped: Counter::default(),
             notifications: Family::default(),
             ui_sessions: Gauge::default(),
@@ -360,6 +373,11 @@ impl Metrics {
             "event_sink_failures",
             "Failed writes and flushes of a security event sink, by sink (stdout, file or syslog): events that may not have reached it",
             m.event_sink_failures.clone(),
+        );
+        registry.register(
+            "tls_key_exchanges",
+            "TLS key exchanges completed, inbound and outbound, by connection class, TLS version and key-exchange group",
+            m.tls_key_exchanges.clone(),
         );
         registry.register(
             "metrics_events_dropped",
@@ -536,6 +554,16 @@ impl Metrics {
                 .inner()
                 .store(*n, Ordering::Relaxed);
         }
+        for (class, version, group, n) in &s.tls_key_exchanges {
+            self.tls_key_exchanges
+                .get_or_create(&TlsLabels {
+                    class: class.name(),
+                    version,
+                    group,
+                })
+                .inner()
+                .store(*n, Ordering::Relaxed);
+        }
         let set_notifications = |sender: &'static str, result: &'static str, value: u64| {
             self.notifications
                 .get_or_create(&NotifyLabels { sender, result })
@@ -568,6 +596,8 @@ pub struct Snapshot {
     pub events_dropped: u64,
     /// Failed writes and flushes per configured sink, since start.
     pub sink_failures: Vec<(&'static str, u64)>,
+    /// TLS key exchanges since start, by class, version and group.
+    pub tls_key_exchanges: Vec<(crate::tls::Class, &'static str, &'static str, u64)>,
     pub notify: crate::notify::Snapshot,
     pub ui_sessions: usize,
     /// Live captured sessions, all keys together.
@@ -602,6 +632,7 @@ impl Snapshot {
             agent_keys,
             events_dropped: state.events.dropped_total(),
             sink_failures: state.events.sink_failures(),
+            tls_key_exchanges: crate::tls::key_exchange_counts(),
             notify: state.notify.snapshot(),
             ui_sessions: ui_sessions.unwrap_or(0),
             sessions_active: state.sessions.active(chrono::Utc::now()),

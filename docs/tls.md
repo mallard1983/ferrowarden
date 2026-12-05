@@ -554,6 +554,16 @@ A strict profile on one class refuses what that class talks to. `cnsa1` on `forw
 
 At start Ferrowarden logs one info line, `TLS crypto profiles`, with the default and the profile of each class, so you can check what is in force.
 
+### What each connection negotiated
+
+A profile says what may be negotiated; what a connection actually got is recorded too. Every key exchange Ferrowarden completes, inbound and outbound, is counted in `ferrowarden_tls_key_exchanges_total` by class, TLS version and key-exchange group ([metrics.md](metrics.md#the-metrics)). The labels come from fixed lists, never a host. A forward also records its own handshake in its event: `tls.version`, `tls.curve` (the group), `tls.cipher` and `ferrowarden.details.tls_post_quantum` ([events.md](events.md#schema-schema_version-1)). Each forward has a client and a connection of its own, so the fields describe that request's connection to that target.
+
+The record is taken inside the handshake, from the key exchange that ran: the observation wraps the backend's groups and cipher suites, and changes nothing that is negotiated. Under TLS 1.3 the key exchange comes before the peer's certificate is checked, so a connection refused for its certificate is counted too (under TLS 1.2 the certificate is checked first, and such a connection is not): the metric says what peers agreed to, not how many connections succeeded. TLS 1.2 session resumption is off for Ferrowarden's clients, so that every TLS 1.2 connection makes a key exchange that can be counted. A resumed TLS 1.3 session still makes a fresh key exchange (rustls resumes only with `psk_dhe_ke`) and is counted like a full one.
+
+Under `compatible`, the first time a class completes a key exchange with a classical group (X25519, P-256 or P-384), the log has a warning naming the class and the group: `a TLS peer of this class did not agree to a post-quantum key exchange`. It comes once per class and group while Ferrowarden runs, and it is a signal about the key exchange, like the counter: a connection that fails after it (a certificate refused, a peer that aborts) still takes the warning for its class and group, and a later successful one is not warned about again. The counter has every one, and for a forward the event says which target it was. `cnsa1` uses a classical group by design and `cnsa2` cannot fall back, so neither warns.
+
+The container health check and `ferrowarden-mcp` are processes of their own. Their connections to Ferrowarden are counted on the server's side, under `listeners`.
+
 ### The MCP bridge
 
 `ferrowarden-mcp` reads `FERROWARDEN_TLS_PROFILE` (`compatible`, `cnsa1` or `cnsa2`; unset or empty means `compatible`; any other value is a configuration error). It applies to the one connection the bridge makes, to Ferrowarden. See [mcp.md](mcp.md).

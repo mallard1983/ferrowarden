@@ -311,7 +311,7 @@ impl Api {
             )?;
             crate::tls::roots_of(&certs)?
         };
-        let tls = crate::tls::client_config(profile, roots)?;
+        let tls = crate::tls::client_config(profile, crate::tls::Class::Vault, roots)?;
         let client = crate::tls::http_client(&tls)
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)

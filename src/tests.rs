@@ -117,6 +117,7 @@ fn verifying_client(ca_file: &str) -> reqwest::Client {
     let certs = crate::tls::load_pem_certs(std::path::Path::new(ca_file), "ca_file").unwrap();
     let tls = crate::tls::client_config(
         crate::tls::Profile::Compatible,
+        crate::tls::Class::Vault,
         crate::tls::roots_of(&certs).unwrap(),
     )
     .unwrap();

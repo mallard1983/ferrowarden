@@ -288,7 +288,8 @@ fn build_client(cfg: &NotifyConfig, opts: &SendOptions) -> FerroResult<Client> {
             FerroError::Config("notify.ca_file holds a certificate that cannot be a CA".into())
         })?;
     }
-    let tls = crate::tls::client_config(opts.profile, roots).map_err(FerroError::Config)?;
+    let tls = crate::tls::client_config(opts.profile, crate::tls::Class::Notify, roots)
+        .map_err(FerroError::Config)?;
     crate::tls::http_client(&tls)
         .redirect(Policy::none())
         .timeout(opts.timeout)

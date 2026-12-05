@@ -335,7 +335,7 @@ impl Api {
                 crate::tls::load_pem_certs(std::path::Path::new(ca_file.trim()), "vault.ca_file")?;
             crate::tls::roots_of(&certs)?
         };
-        let tls = crate::tls::client_config(profile, roots)?;
+        let tls = crate::tls::client_config(profile, crate::tls::Class::Vault, roots)?;
         let client = crate::tls::http_client(&tls)
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)

@@ -53,7 +53,7 @@ impl Pki {
 
     /// The module's client configuration for `profile`, trusting this CA.
     fn client(&self, profile: Profile) -> ClientConfig {
-        client_config(profile, self.roots()).unwrap()
+        client_config(profile, Class::Forward, self.roots()).unwrap()
     }
 
     /// A TLS 1.3 server that offers only `groups`, whatever the profiles say.
@@ -75,19 +75,48 @@ impl Pki {
 #[derive(Debug)]
 struct Seen {
     group: String,
+    group_value: NamedGroup,
     version: Option<ProtocolVersion>,
     suite: String,
+    suite_value: rustls::CipherSuite,
     alpn: Option<Vec<u8>>,
 }
 
 /// Connect `client` to `server` over an in-memory pipe. `Ok` holds what the
 /// client negotiated; an error is the failure of either side.
+///
+/// Each side runs under [`observe`], and what each recorded is checked
+/// against what rustls says the connection negotiated (#112), so every
+/// handshake test also tests the observation.
 async fn handshake(client: ClientConfig, server: ServerConfig) -> Result<Seen, String> {
+    let (seen, client_observed, server_observed) = handshake_observed(client, server).await?;
+    let expected = Some(Negotiated {
+        version: match seen.version {
+            Some(ProtocolVersion::TLSv1_3) => "1.3",
+            Some(ProtocolVersion::TLSv1_2) => "1.2",
+            other => panic!("unexpected version {other:?}"),
+        },
+        group: group_name(seen.group_value),
+        cipher: Some(iana_name(seen.suite_value.as_str().unwrap())),
+    });
+    assert_eq!(client_observed, expected, "the client's observation");
+    // A server built outside this module is not observed.
+    if let Some(server_observed) = server_observed {
+        assert_eq!(Some(server_observed), expected, "the server's observation");
+    }
+    Ok(seen)
+}
+
+/// [`handshake`], returning what each side observed instead of checking it.
+async fn handshake_observed(
+    client: ClientConfig,
+    server: ServerConfig,
+) -> Result<(Seen, Option<Negotiated>, Option<Negotiated>), String> {
     let (c_io, s_io) = tokio::io::duplex(16 * 1024);
     let connector = TlsConnector::from(Arc::new(client));
     let acceptor = TlsAcceptor::from(Arc::new(server));
     let name = ServerName::try_from("localhost").unwrap();
-    let server_side = async move {
+    let server_side = observe(async move {
         let mut stream = acceptor
             .accept(s_io)
             .await
@@ -102,8 +131,8 @@ async fn handshake(client: ClientConfig, server: ServerConfig) -> Result<Seen, S
             .await
             .map_err(|e| format!("server: {e}"))?;
         stream.flush().await.map_err(|e| format!("server: {e}"))
-    };
-    let client_side = async move {
+    });
+    let client_side = observe(async move {
         let mut stream = connector
             .connect(name, c_io)
             .await
@@ -120,18 +149,23 @@ async fn handshake(client: ClientConfig, server: ServerConfig) -> Result<Seen, S
             .map_err(|e| format!("client: {e}"))?;
         assert_eq!(&byte, b"x");
         let conn = stream.get_ref().1;
+        let group = conn.negotiated_key_exchange_group().unwrap().name();
+        let suite = conn.negotiated_cipher_suite().unwrap().suite();
         Ok::<_, String>(Seen {
-            group: format!("{:?}", conn.negotiated_key_exchange_group().unwrap().name()),
+            group: format!("{group:?}"),
+            group_value: group,
             version: conn.protocol_version(),
-            suite: format!("{:?}", conn.negotiated_cipher_suite().unwrap().suite()),
+            suite: format!("{suite:?}"),
+            suite_value: suite,
             alpn: conn.alpn_protocol().map(<[u8]>::to_vec),
         })
-    };
-    let (client_result, server_result) = tokio::join!(client_side, server_side);
+    });
+    let ((client_result, client_observed), (server_result, server_observed)) =
+        tokio::join!(client_side, server_side);
     // A refusal shows on both sides; the client's words come first.
     let seen = client_result?;
     server_result?;
-    Ok(seen)
+    Ok((seen, client_observed, server_observed))
 }
 
 #[tokio::test]
@@ -215,15 +249,145 @@ async fn cnsa1_peers_use_p_384_and_aes_256_gcm() {
     assert_eq!(seen.suite, "TLS13_AES_256_GCM_SHA384");
 }
 
+/// #112: a peer that speaks only TLS 1.2 is observed as 1.2, with the ECDHE
+/// group and the suite it used, and so is a classical server's X25519 under
+/// TLS 1.3 (above, through the hybrid's X25519 component).
+#[tokio::test]
+async fn a_compatible_client_observes_a_tls_1_2_server() {
+    let pki = Pki::new();
+    let server = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(pki.chain.clone(), pki.key())
+        .unwrap();
+    let seen = handshake(pki.client(Profile::Compatible), server)
+        .await
+        .unwrap();
+    assert_eq!(seen.version, Some(ProtocolVersion::TLSv1_2));
+}
+
+/// #112: every handshake is counted under its class, version and group. The
+/// class is one only this test uses here, so the count is exact.
+#[tokio::test]
+async fn each_handshake_is_counted_by_class_version_and_group() {
+    let pki = Pki::new();
+    let count = |group: &str| {
+        key_exchange_counts()
+            .into_iter()
+            .find(|&(c, v, g, _)| c == Class::Healthcheck && v == "1.3" && g == group)
+            .map_or(0, |(_, _, _, n)| n)
+    };
+    let before = count("X25519MLKEM768");
+    for _ in 0..2 {
+        let client = client_config(Profile::Compatible, Class::Healthcheck, pki.roots()).unwrap();
+        handshake(client, pki.server(Profile::Compatible))
+            .await
+            .unwrap();
+    }
+    assert_eq!(count("X25519MLKEM768"), before + 2);
+    // The server side is counted under the listeners.
+    assert!(key_exchange_counts()
+        .iter()
+        .any(|&(c, v, g, n)| c == Class::Listeners
+            && v == "1.3"
+            && g == "X25519MLKEM768"
+            && n >= 2));
+    // Labels come from fixed sets only.
+    for (_, version, group, _) in key_exchange_counts() {
+        assert!(["1.3", "1.2", "unknown"].contains(&version), "{version}");
+        assert!(
+            [
+                "X25519MLKEM768",
+                "MLKEM1024",
+                "X25519",
+                "secp256r1",
+                "secp384r1",
+                "other"
+            ]
+            .contains(&group),
+            "{group}"
+        );
+    }
+}
+
+/// #112: every series the service can produce exists from the start, so the
+/// first handshake of each is an increase Prometheus can see: 6 groups under
+/// TLS 1.3 for each of the five classes, and 4 classical ones under TLS 1.2
+/// for the four that may speak it.
+#[test]
+fn every_series_exists_from_the_start() {
+    let base = baseline();
+    assert_eq!(base.len(), 5 * 6 + 4 * 4);
+    assert!(base.values().all(|&n| n == 0));
+    let counts = key_exchange_counts();
+    for key in base.keys() {
+        assert!(
+            counts.iter().any(|&(c, v, g, _)| (c, v, g) == *key),
+            "{key:?}"
+        );
+    }
+    assert!(!base.contains_key(&(Class::Listeners, "1.2", "X25519")));
+    assert!(!base.contains_key(&(Class::Forward, "1.2", "MLKEM1024")));
+    assert!(!base
+        .keys()
+        .any(|&(c, _, _)| c == Class::Healthcheck || c == Class::Mcp));
+}
+
+/// #112: outside [`observe`] nothing is recorded for the caller, and a
+/// plain future observes nothing.
+#[tokio::test]
+async fn a_future_without_a_handshake_observes_nothing() {
+    let (out, seen) = observe(async { 7 }).await;
+    assert_eq!(out, 7);
+    assert_eq!(seen, None);
+}
+
+/// #112: under `compatible`, a peer that would not use ML-KEM is warned
+/// about, once per class and group; a post-quantum one is not, and the
+/// stricter profiles never fall back. The class is one nothing else in this
+/// binary uses, so the once is this test's.
+#[tokio::test]
+async fn a_classical_peer_under_compatible_is_warned_about_once() {
+    let pki = Pki::new();
+    let client = || client_config(Profile::Compatible, Class::Mcp, pki.roots()).unwrap();
+    handshake(client(), pki.server(Profile::Compatible))
+        .await
+        .unwrap();
+    // The post-quantum handshake took no warning.
+    assert!(first_classical(
+        Profile::Compatible,
+        Class::Mcp,
+        "secp256r1"
+    ));
+    handshake(client(), pki.server_with_groups(vec![kx_group::X25519]))
+        .await
+        .unwrap();
+    // The classical one did: a second would not warn again.
+    assert!(!first_classical(Profile::Compatible, Class::Mcp, "X25519"));
+    assert!(!first_classical(
+        Profile::Compatible,
+        Class::Mcp,
+        "X25519MLKEM768"
+    ));
+    assert!(!first_classical(
+        Profile::Compatible,
+        Class::Mcp,
+        "MLKEM1024"
+    ));
+    assert!(!first_classical(Profile::Cnsa1, Class::Mcp, "secp384r1"));
+}
+
 #[tokio::test]
 async fn the_listeners_refuse_a_tls_1_2_client() {
     let pki = Pki::new();
     for profile in [Profile::Compatible, Profile::Cnsa1, Profile::Cnsa2] {
-        let client = ClientConfig::builder_with_provider(provider(Profile::Compatible))
-            .with_protocol_versions(&[&rustls::version::TLS12])
-            .unwrap()
-            .with_root_certificates(pki.roots())
-            .with_no_client_auth();
+        let client =
+            ClientConfig::builder_with_provider(provider(Profile::Compatible, Class::Forward))
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_root_certificates(pki.roots())
+                .with_no_client_auth();
         assert!(
             handshake(client, pki.server(profile)).await.is_err(),
             "{profile:?}"
@@ -235,7 +399,7 @@ async fn the_listeners_refuse_a_tls_1_2_client() {
 async fn a_client_that_does_not_trust_the_ca_is_refused() {
     let pki = Pki::new();
     let other = Pki::new();
-    let client = client_config(Profile::Compatible, other.roots()).unwrap();
+    let client = client_config(Profile::Compatible, Class::Forward, other.roots()).unwrap();
     let err = handshake(client, pki.server(Profile::Compatible))
         .await
         .unwrap_err();
@@ -378,7 +542,7 @@ async fn an_http_client_trusts_what_its_configuration_trusts() {
     let port = https_server(&pki).await;
     let url = format!("https://localhost:{port}/");
 
-    let trusting = client_config(Profile::Compatible, pki.roots()).unwrap();
+    let trusting = client_config(Profile::Compatible, Class::Forward, pki.roots()).unwrap();
     let reply = http_client(&trusting)
         .no_proxy()
         .build()
@@ -391,7 +555,7 @@ async fn an_http_client_trusts_what_its_configuration_trusts() {
     assert_eq!(reply.text().await.unwrap(), "ok");
 
     // The public roots alone do not hold the test CA.
-    let public = client_config(Profile::Compatible, public_roots()).unwrap();
+    let public = client_config(Profile::Compatible, Class::Forward, public_roots()).unwrap();
     let result = http_client(&public)
         .no_proxy()
         .build()

@@ -166,9 +166,13 @@ fn load_server_cert(path: &Path) -> Result<CertificateDer<'static>, String> {
 fn tls_connector(cert_file: &Path, profile: crate::tls::Profile) -> Result<TlsConnector, String> {
     let verifier = PinnedCertVerifier {
         expected: load_server_cert(cert_file)?,
-        provider: crate::tls::provider(profile),
+        provider: crate::tls::provider(profile, crate::tls::Class::Healthcheck),
     };
-    let config = crate::tls::client_config_with_verifier(profile, Arc::new(verifier))?;
+    let config = crate::tls::client_config_with_verifier(
+        profile,
+        crate::tls::Class::Healthcheck,
+        Arc::new(verifier),
+    )?;
     Ok(TlsConnector::from(Arc::new(config)))
 }
 

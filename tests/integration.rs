@@ -50,8 +50,12 @@ mod tls;
 
 /// A client builder that trusts the public roots.
 fn client_builder() -> reqwest::ClientBuilder {
-    let config = tls::client_config(tls::Profile::Compatible, tls::public_roots())
-        .expect("the TLS client configuration");
+    let config = tls::client_config(
+        tls::Profile::Compatible,
+        tls::Class::Forward,
+        tls::public_roots(),
+    )
+    .expect("the TLS client configuration");
     tls::http_client(&config)
 }
 
@@ -11913,6 +11917,7 @@ impl KvServer {
         // Only the test CA is trusted, not the public roots.
         let kv_tls = tls::client_config(
             tls::Profile::Compatible,
+            tls::Class::Vault,
             tls::roots_of(&ca).expect("kv_ca.crt is not a usable CA certificate"),
         )
         .expect("the KV TLS client configuration");

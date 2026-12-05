@@ -1171,7 +1171,7 @@ fn handshake(
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    crate::tls::provider(crate::tls::Profile::Compatible)
+    crate::tls::provider(crate::tls::Profile::Compatible, crate::tls::Class::Vault)
 }
 
 #[test]

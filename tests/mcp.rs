@@ -31,8 +31,12 @@ mod tls;
 
 /// A client builder that trusts the public roots.
 fn client_builder() -> reqwest::ClientBuilder {
-    let config = tls::client_config(tls::Profile::Compatible, tls::public_roots())
-        .expect("the TLS client configuration");
+    let config = tls::client_config(
+        tls::Profile::Compatible,
+        tls::Class::Mcp,
+        tls::public_roots(),
+    )
+    .expect("the TLS client configuration");
     tls::http_client(&config)
 }
 
