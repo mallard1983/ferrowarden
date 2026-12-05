@@ -112,3 +112,12 @@ fn the_stem_stays_short_whatever_the_url_holds() {
     assert!(!all.contains(&stem), "{stem}");
     assert!(stem.len() <= 8, "{stem}");
 }
+
+#[test]
+fn the_placeholders_in_the_path_are_known() {
+    let m = Marked::parse(
+        "https://{{vault:u}}@h.example.com/a/{{vault:p}}/b?q={{vault:q}}#{{vault:f}}",
+    )
+    .unwrap();
+    assert_eq!(m.path_placeholders(), vec!["{{vault:p}}"]);
+}

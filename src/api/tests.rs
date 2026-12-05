@@ -3125,7 +3125,7 @@ async fn a_value_that_would_change_the_path_is_refused_before_anything_is_sent()
             http(
                 200,
                 &[],
-                r#"{"slashy":"admin/op","dots":"%2e%2e","plain":"tok-plain-1234"}"#,
+                r#"{"slashy":"admin/op","dots":"%2e%2e","plain":"tok-plain-1234","qmark":"tok?x=evil"}"#,
             )
         } else {
             http(200, &[], "{}")
@@ -3142,7 +3142,8 @@ async fn a_value_that_would_change_the_path_is_refused_before_anything_is_sent()
             json!([
                 {"from": "json:/slashy", "as": "slashy"},
                 {"from": "json:/dots", "as": "dots"},
-                {"from": "json:/plain", "as": "plain"}
+                {"from": "json:/plain", "as": "plain"},
+                {"from": "json:/qmark", "as": "qmark"}
             ]),
         ),
     )
@@ -3153,6 +3154,11 @@ async fn a_value_that_would_change_the_path_is_refused_before_anything_is_sent()
     for url in [
         format!("{}/safe/{{{{session:slashy}}}}/../delete", up.base()),
         format!("{}/a/{{{{session:dots}}}}/b", up.base()),
+        // A `?` would move path text into a query that holds a placeholder.
+        format!(
+            "{}/a/{{{{session:qmark}}}}?k={{{{session:plain}}}}",
+            up.base()
+        ),
     ] {
         let (s, body) = fwd(
             &app,

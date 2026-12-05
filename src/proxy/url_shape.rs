@@ -122,6 +122,17 @@ impl Marked {
         out
     }
 
+    /// The placeholders, as written, that stand in the path.
+    pub fn path_placeholders(&self) -> Vec<&str> {
+        let path = self.url.path();
+        self.originals
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| path.contains(&format!("{0}{i}{0}", self.stem)))
+            .map(|(_, original)| original.as_str())
+            .collect()
+    }
+
     fn is_marked(&self, text: &str) -> bool {
         text.contains(&self.stem)
     }
@@ -166,7 +177,10 @@ impl Marked {
     /// placeholder identical; and a query or fragment that held no
     /// placeholder is unchanged. A value can only fill the segment, query or
     /// fragment its placeholder stood in: it cannot add or remove a path
-    /// segment, or move text out of the path.
+    /// segment, or move text out of the path. With [`Self::path_placeholders`]
+    /// checked too (no `/`, `\`, `?` or `#` in a value that goes into the
+    /// path), a value cannot move text from the path into a query or fragment
+    /// that also holds a placeholder.
     pub fn same_shape(&self, sent: &Url) -> bool {
         let ours: Vec<&str> = self.url.path().split('/').collect();
         let theirs: Vec<&str> = sent.path().split('/').collect();
