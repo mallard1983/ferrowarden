@@ -680,7 +680,10 @@ fn every_trigger_reissues_the_certificate_and_keeps_the_ca() {
         Trigger {
             name: "names changed",
             prepare: |_| {},
-            extra: "localhost,127.0.0.1,vault.lan",
+            // A name the CA's constraints permit (below `localhost`): one
+            // they do not is left out until a next CA (see the name
+            // constraints tests).
+            extra: "localhost,127.0.0.1,api.localhost",
             later: 0,
             expect: "names changed",
         },
@@ -1688,6 +1691,7 @@ fn a_leaf_that_ends_with_its_ca_is_not_judged_expiring() {
     let ca = current_ca(&d);
     let problem = server_cert_problem(
         &c,
+        &c.sans,
         &ca,
         before_end(19),
         &d.pki.join("vaultwarden.crt"),
@@ -1709,14 +1713,14 @@ fn a_certificate_is_never_signed_under_an_expired_ca() {
     let c = config(&d, LOCAL);
     run_logged(&c, base()).unwrap();
     let ca = current_ca(&d);
-    let err = issue_server_cert(&c, &ca, ca_end() + days(1))
+    let err = issue_server_cert(&c, &c.sans, &ca, ca_end() + days(1))
         .unwrap_err()
         .to_string();
     assert!(
         err.contains("ferrowarden-internal-ca-2027") && err.contains("expired on"),
         "{err}"
     );
-    assert!(issue_server_cert(&c, &ca, ca_end() - days(1)).is_ok());
+    assert!(issue_server_cert(&c, &c.sans, &ca, ca_end() - days(1)).is_ok());
 
     // And an existing leaf is not reported good under an expired CA.
     let leaf = der_of(&read(&d, "vaultwarden.crt"));
@@ -2234,12 +2238,14 @@ fn a_certificate_is_never_signed_under_a_ca_that_is_not_valid_yet() {
     let c = config(&d, LOCAL);
     run_logged(&c, base() + days(10)).unwrap();
     let ca = current_ca(&d);
-    let err = issue_server_cert(&c, &ca, base()).unwrap_err().to_string();
+    let err = issue_server_cert(&c, &c.sans, &ca, base())
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("ferrowarden-internal-ca-2027") && err.contains("not valid until"),
         "{err}"
     );
-    assert!(issue_server_cert(&c, &ca, base() + days(11)).is_ok());
+    assert!(issue_server_cert(&c, &c.sans, &ca, base() + days(11)).is_ok());
 }
 
 #[test]
@@ -2293,6 +2299,7 @@ fn a_certificate_that_outlives_its_ca_is_reissued_and_one_that_ends_with_it_is_k
         ca.parts.not_after = ca_end;
         server_cert_problem(
             &c,
+            &c.sans,
             &ca,
             now,
             &paths.server_crt,
@@ -3615,4 +3622,679 @@ fn the_server_tls_copy_of_an_ml_dsa_87_certificate_is_one_file_too() {
         fs::read(tls.join("vaultwarden.pem")).unwrap(),
         expected_pem(&d)
     );
+}
+
+// ── Name constraints ─────────────────────────────────────────────────────────
+
+/// [`config`] with more variables set.
+fn config_with(d: &Dirs, vars: &[(&str, &str)]) -> PkiConfig {
+    let (pki, public) = (d.pki.clone(), d.public.clone());
+    let vars: Vec<(String, String)> = vars
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    PkiConfig::from_lookup(|key| match key {
+        "PKI_DIR" => Some(pki.display().to_string()),
+        "CA_PUBLIC_DIR" => Some(public.display().to_string()),
+        _ => vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()),
+    })
+    .unwrap()
+}
+
+/// The names a PEM certificate carries, as `DNS:` / `IP:` labels.
+fn cert_names(pem: &[u8]) -> Vec<String> {
+    let der = der_of(pem);
+    let cert = parse(&der);
+    cert.subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .map(|n| match n {
+            GeneralName::DNSName(s) => format!("DNS:{s}"),
+            GeneralName::IPAddress(b) => format!("IP:{}", ip_from_bytes(b)),
+            other => panic!("unexpected name {other:?}"),
+        })
+        .collect()
+}
+
+/// A certificate for `sans` signed by `ca` without any of the checks of
+/// `issue_server_cert`: what someone holding `ca.key` could make.
+fn forged_leaf(ca: &Ca, sans: &[San], now: SystemTime) -> String {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "forged");
+    params.distinguished_name = dn;
+    params.subject_alt_names = sans
+        .iter()
+        .map(|s| match s {
+            San::Dns(n) => SanType::DnsName(Ia5String::try_from(n.as_str()).unwrap()),
+            San::Ip(ip) => SanType::IpAddress(*ip),
+        })
+        .collect();
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
+    params.not_before = offset_time(now).unwrap();
+    params.not_after = offset_time(now + days(30)).unwrap();
+    params.serial_number = Some(random_serial().unwrap());
+    params
+        .signed_by(&key, &ca_issuer(ca).unwrap())
+        .unwrap()
+        .pem()
+}
+
+/// Whether rustls-webpki, trusting only `ca`, accepts `leaf_pem` for
+/// server authentication and for `name`.
+fn webpki_accepts(ca: &Ca, leaf_pem: &str, name: ServerName<'_>, at: SystemTime) -> bool {
+    let anchors = [anchor_from_trusted_cert(&ca.der).unwrap()];
+    let leaf = der_of(leaf_pem.as_bytes());
+    let end_entity = EndEntityCert::try_from(&leaf).unwrap();
+    end_entity
+        .verify_for_usage(
+            ALL_VERIFICATION_ALGS,
+            &anchors,
+            &[],
+            unix_time(at).unwrap(),
+            KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .is_ok()
+        && end_entity.verify_is_valid_for_subject_name(&name).is_ok()
+}
+
+fn dns_name(name: &str) -> ServerName<'static> {
+    ServerName::try_from(name.to_string()).unwrap()
+}
+
+fn ip_name(ip: &str) -> ServerName<'static> {
+    ServerName::IpAddress(PkiIpAddr::from(ip.parse::<IpAddr>().unwrap()))
+}
+
+#[test]
+fn a_new_ca_carries_critical_name_constraints_for_the_configured_names() {
+    for algorithm in ["ecdsa-p384", "ml-dsa-87"] {
+        let d = dirs();
+        let c = config_with(
+            &d,
+            &[
+                ("VW_EXTRA_SANS", "localhost,127.0.0.1,*.vault.lan"),
+                ("PKI_PERMITTED_DOMAINS", "Home.Arpa"),
+                ("PKI_ALGORITHM", algorithm),
+            ],
+        );
+        run_logged(&c, base()).unwrap();
+        let ca_der = der_of(&read(&d, "ca.crt"));
+        let ca = parse(&ca_der);
+        // Read with x509-parser, not the code under test.
+        let nc = ca.name_constraints().unwrap().unwrap();
+        assert!(nc.critical, "{algorithm}: the extension is critical");
+        let subtrees = |list: &Option<Vec<x509_parser::extensions::GeneralSubtree<'_>>>| {
+            list.as_ref()
+                .map(|l| {
+                    l.iter()
+                        .map(|t| match &t.base {
+                            GeneralName::DNSName(s) => format!("DNS:{s}"),
+                            GeneralName::IPAddress(b) => format!("IP:{b:02x?}"),
+                            other => panic!("unexpected subtree {other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            subtrees(&nc.value.permitted_subtrees),
+            [
+                "DNS:vaultwarden",
+                "DNS:localhost",
+                "DNS:vault.lan",
+                "DNS:home.arpa",
+                "IP:[7f, 00, 00, 01, ff, ff, ff, ff]",
+            ],
+            "{algorithm}"
+        );
+        assert_eq!(
+            subtrees(&nc.value.excluded_subtrees),
+            [format!("IP:{:02x?}", [0u8; 32])],
+            "{algorithm}: no IPv6 address configured, so IPv6 is excluded"
+        );
+        // The certificate under it has every name, and verifies.
+        assert_eq!(
+            cert_names(&read(&d, "vaultwarden.crt")),
+            [
+                "DNS:vaultwarden",
+                "DNS:localhost",
+                "IP:127.0.0.1",
+                "DNS:*.vault.lan"
+            ]
+        );
+        assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), base()));
+    }
+}
+
+#[test]
+fn a_verifier_accepts_permitted_names_and_refuses_a_forged_certificate_for_any_other() {
+    for algorithm in ["ecdsa-p384", "ml-dsa-87"] {
+        let d = dirs();
+        let c = config_with(
+            &d,
+            &[
+                ("VW_EXTRA_SANS", "localhost,192.168.1.20,*.vault.lan"),
+                ("PKI_PERMITTED_DOMAINS", "home.arpa"),
+                ("PKI_ALGORITHM", algorithm),
+            ],
+        );
+        run_logged(&c, base()).unwrap();
+        let ca = current_ca(&d);
+        let now = base() + days(1);
+        let issued = String::from_utf8(read(&d, "vaultwarden.crt")).unwrap();
+        for name in ["vaultwarden", "localhost", "x.vault.lan"] {
+            assert!(
+                webpki_accepts(&ca, &issued, dns_name(name), now),
+                "{algorithm}: {name}"
+            );
+        }
+        assert!(webpki_accepts(&ca, &issued, ip_name("192.168.1.20"), now));
+
+        // Names the CA permits, in a certificate made by hand with ca.key.
+        for permitted in [
+            San::Dns("nas.home.arpa".into()),
+            San::Dns("deep.sub.vault.lan".into()),
+            San::Dns("*.home.arpa".into()),
+            San::Ip("192.168.1.20".parse().unwrap()),
+        ] {
+            let leaf = forged_leaf(&ca, std::slice::from_ref(&permitted), now);
+            let name = match &permitted {
+                San::Dns(n) => dns_name(&n.replace('*', "any")),
+                San::Ip(ip) => ServerName::IpAddress(PkiIpAddr::from(*ip)),
+            };
+            assert!(
+                webpki_accepts(&ca, &leaf, name, now),
+                "{algorithm}: {permitted:?} is permitted"
+            );
+        }
+        // And names it does not: each refused, even beside a permitted one.
+        for (forged, name) in [
+            (
+                vec![San::Dns("example.com".into())],
+                dns_name("example.com"),
+            ),
+            (
+                vec![San::Dns("badvault.lan".into())],
+                dns_name("badvault.lan"),
+            ),
+            (
+                vec![San::Dns("vault.lan.evil".into())],
+                dns_name("vault.lan.evil"),
+            ),
+            (
+                vec![San::Dns("*.lan.example".into())],
+                dns_name("x.lan.example"),
+            ),
+            (
+                vec![
+                    San::Dns("vaultwarden".into()),
+                    San::Dns("bank.example".into()),
+                ],
+                dns_name("vaultwarden"),
+            ),
+            (
+                vec![San::Ip("192.168.1.21".parse().unwrap())],
+                ip_name("192.168.1.21"),
+            ),
+            (
+                vec![San::Ip("10.0.0.1".parse().unwrap())],
+                ip_name("10.0.0.1"),
+            ),
+            (
+                vec![San::Ip("2001:db8::1".parse().unwrap())],
+                ip_name("2001:db8::1"),
+            ),
+        ] {
+            for san in &forged {
+                if !matches!(san, San::Dns(n) if n == "vaultwarden") {
+                    assert!(
+                        !constraints::permits(ca.parts.name_constraints.as_ref(), san),
+                        "{san:?}: our matching agrees"
+                    );
+                }
+            }
+            let leaf = forged_leaf(&ca, &forged, now);
+            assert!(
+                !webpki_accepts(&ca, &leaf, name, now),
+                "{algorithm}: a certificate with {forged:?} must be refused"
+            );
+        }
+    }
+}
+
+#[test]
+fn ip_addresses_of_a_family_not_configured_are_refused() {
+    // No IP at all, IPv4 only, IPv6 only: a forged certificate for an address
+    // of a family the CA was not made with is refused by webpki.
+    for (extra, good, bad) in [
+        ("localhost", vec![], vec!["127.0.0.1", "::1"]),
+        (
+            "localhost,10.0.0.5",
+            vec!["10.0.0.5"],
+            vec!["10.0.0.6", "::1", "::ffff:10.0.0.5"],
+        ),
+        (
+            "localhost,fd00::5",
+            vec!["fd00::5"],
+            vec!["fd00::6", "10.0.0.5", "127.0.0.1"],
+        ),
+    ] {
+        let d = dirs();
+        run_logged(&config(&d, extra), base()).unwrap();
+        let ca = current_ca(&d);
+        let now = base() + days(1);
+        for ip in good {
+            let leaf = forged_leaf(&ca, &[San::Ip(ip.parse().unwrap())], now);
+            assert!(
+                webpki_accepts(&ca, &leaf, ip_name(ip), now),
+                "{extra}: {ip}"
+            );
+        }
+        for ip in bad {
+            let san = San::Ip(ip.parse().unwrap());
+            assert!(
+                !constraints::permits(ca.parts.name_constraints.as_ref(), &san),
+                "{extra}: {ip}"
+            );
+            let leaf = forged_leaf(&ca, &[san], now);
+            assert!(
+                !webpki_accepts(&ca, &leaf, ip_name(ip), now),
+                "{extra}: {ip}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_name_outside_the_constraints_waits_for_a_next_ca_and_arrives_at_the_switch() {
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    let first_ca = current_ca(&d).der;
+
+    let c = config(&d, "localhost,127.0.0.1,vault.lan,192.168.1.20");
+    let t1 = base() + days(10);
+    let log = run_logged(&c, t1).unwrap();
+    assert!(
+        log.contains("does not permit DNS:vault.lan, IP:192.168.1.20")
+            && log.contains("Created the next CA (ferrowarden-internal-ca-2027-2)"),
+        "{log}"
+    );
+    let switch_on = date(secs(t1) + 30 * 86_400);
+    assert!(
+        log.contains(
+            "[certs] Left DNS:vault.lan,IP:192.168.1.20 out of the Vaultwarden certificate for now: the internal CA ferrowarden-internal-ca-2027 does not permit them"
+        ) && log.contains(&format!(
+            "they are added when it replaces the current CA, on the first run on or after {switch_on}"
+        )),
+        "{log}"
+    );
+    // The certificate was not issued again: its names did not change.
+    assert!(log.contains("Vaultwarden certificate is valid"), "{log}");
+    assert_eq!(
+        cert_names(&read(&d, "vaultwarden.crt")),
+        ["DNS:vaultwarden", "DNS:localhost", "IP:127.0.0.1"]
+    );
+    assert_eq!(
+        fs::read_to_string(d.pki.join("vaultwarden.sans")).unwrap(),
+        "DNS:vaultwarden,DNS:localhost,IP:127.0.0.1"
+    );
+    assert_eq!(current_ca(&d).der.as_ref(), first_ca.as_ref());
+    let next = next_ca(&d);
+    assert!(published(&d)
+        .iter()
+        .any(|c| c.as_ref() == next.der.as_ref()));
+    assert!(c.not_permitted_by(&next.parts).is_empty());
+
+    // Until the date: the same, said again.
+    let log = run_logged(&c, t1 + days(29)).unwrap();
+    assert!(log.contains("Not switching to the next CA"), "{log}");
+    assert!(log.contains(&switch_on), "{log}");
+    assert_eq!(current_ca(&d).der.as_ref(), first_ca.as_ref());
+
+    // On the date: the next CA takes over and the certificate has every name.
+    let t2 = t1 + days(30);
+    let log = run_logged(&c, t2).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
+    assert!(!log.contains("Left "), "{log}");
+    assert_eq!(current_ca(&d).der.as_ref(), next.der.as_ref());
+    let leaf = read(&d, "vaultwarden.crt");
+    assert_eq!(
+        cert_names(&leaf),
+        [
+            "DNS:vaultwarden",
+            "DNS:localhost",
+            "IP:127.0.0.1",
+            "DNS:vault.lan",
+            "IP:192.168.1.20"
+        ]
+    );
+    assert_eq!(
+        parse(&der_of(&leaf)).issuer().to_string(),
+        "CN=ferrowarden-internal-ca-2027-2"
+    );
+    for name in ["vaultwarden", "vault.lan"] {
+        assert!(
+            verifies_with_bundle(&fs::read(d.public.join("ca.crt")).unwrap(), &leaf, t2, name),
+            "{name}"
+        );
+    }
+    let settled = snapshot(&d);
+    run_logged(&c, t2 + days(1)).unwrap();
+    assert_eq!(snapshot(&d), settled);
+}
+
+#[test]
+fn a_name_under_a_permitted_domain_needs_no_new_ca() {
+    let d = dirs();
+    let domains = ("PKI_PERMITTED_DOMAINS", "home.arpa, example.lan");
+    run_logged(
+        &config_with(&d, &[("VW_EXTRA_SANS", LOCAL), domains]),
+        base(),
+    )
+    .unwrap();
+    let ca = read(&d, "ca.crt");
+    let c = config_with(
+        &d,
+        &[
+            (
+                "VW_EXTRA_SANS",
+                "localhost,127.0.0.1,vault.home.arpa,*.example.lan",
+            ),
+            domains,
+        ],
+    );
+    let log = run_logged(&c, base() + days(1)).unwrap();
+    assert!(log.contains("names changed"), "{log}");
+    assert!(!log.contains("next CA") && !log.contains("Left "), "{log}");
+    assert!(!exists(&d, "ca-next.crt"));
+    assert_eq!(read(&d, "ca.crt"), ca);
+    assert_eq!(
+        cert_names(&read(&d, "vaultwarden.crt")),
+        [
+            "DNS:vaultwarden",
+            "DNS:localhost",
+            "IP:127.0.0.1",
+            "DNS:vault.home.arpa",
+            "DNS:*.example.lan"
+        ]
+    );
+    assert!(leaf_ok(&d, &read(&d, "vaultwarden.crt"), base() + days(1)));
+}
+
+#[test]
+fn a_permitted_domain_added_later_is_prepared_like_a_name() {
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    let c = config_with(
+        &d,
+        &[
+            ("VW_EXTRA_SANS", LOCAL),
+            ("PKI_PERMITTED_DOMAINS", "home.arpa"),
+        ],
+    );
+    let log = run_logged(&c, base() + days(1)).unwrap();
+    assert!(log.contains("does not permit domain home.arpa"), "{log}");
+    // Every configured name is permitted: none is left out.
+    assert!(!log.contains("Left "), "{log}");
+    assert!(log.contains("Vaultwarden certificate is valid"), "{log}");
+    assert!(constraints::permits_domain(
+        next_ca(&d).parts.name_constraints.as_ref(),
+        "home.arpa"
+    ));
+}
+
+#[test]
+fn a_ca_without_name_constraints_permits_every_name_and_triggers_nothing() {
+    // A CA made the way earlier releases made them (no extension).
+    let d = dirs();
+    fs::create_dir_all(&d.pki).unwrap();
+    let (crt, key) = create_ca(base(), CertAlgorithm::EcdsaP384).unwrap();
+    fs::write(d.pki.join("ca.crt"), &crt).unwrap();
+    fs::write(d.pki.join("ca.key"), &key).unwrap();
+    assert!(current_ca(&d).parts.name_constraints.is_none());
+    let c = config_with(
+        &d,
+        &[
+            ("VW_EXTRA_SANS", "localhost,127.0.0.1,vault.lan,::1"),
+            ("PKI_PERMITTED_DOMAINS", "home.arpa"),
+        ],
+    );
+    let log = run_logged(&c, base()).unwrap();
+    assert!(!log.contains("next CA") && !log.contains("Left "), "{log}");
+    assert!(!exists(&d, "ca-next.crt"));
+    assert_eq!(read(&d, "ca.crt"), crt.as_bytes());
+    assert_eq!(
+        cert_names(&read(&d, "vaultwarden.crt")),
+        [
+            "DNS:vaultwarden",
+            "DNS:localhost",
+            "IP:127.0.0.1",
+            "DNS:vault.lan",
+            "IP:::1"
+        ]
+    );
+    // It gets constraints at its renewal: the next CA has them.
+    run_logged(&c, before_end(300)).unwrap();
+    let next = next_ca(&d);
+    assert!(next.parts.name_constraints.is_some());
+    assert!(c.not_permitted_by(&next.parts).is_empty());
+
+    // The openssl-made CA of an earlier release has none either.
+    let old = openssl_volume();
+    let old_ca = load_ca(&old.pki.join("ca.crt"), &old.pki.join("ca.key")).unwrap();
+    assert!(old_ca.parts.name_constraints.is_none());
+    assert!(config(&old, "evil.example")
+        .not_permitted_by(&old_ca.parts)
+        .is_empty());
+}
+
+#[test]
+fn a_next_ca_that_does_not_permit_the_names_is_replaced() {
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    let c1 = config(&d, "localhost,127.0.0.1,vault.lan");
+    run_logged(&c1, base() + days(1)).unwrap();
+    let first_next = next_ca(&d);
+
+    // The names change again before the switch: the next CA does not permit
+    // the new one, so it is removed and a new one made.
+    let c2 = config(&d, "localhost,127.0.0.1,vault.lan,nas.lan");
+    let log = run_logged(&c2, base() + days(20)).unwrap();
+    assert!(
+        log.contains(&format!(
+            "The next CA {} does not permit DNS:nas.lan",
+            ca_name(&first_next.parts)
+        )) && log.contains("It has not signed anything, so it is removed"),
+        "{log}"
+    );
+    let second_next = next_ca(&d);
+    assert_ne!(second_next.der.as_ref(), first_next.der.as_ref());
+    assert!(c2.not_permitted_by(&second_next.parts).is_empty());
+    let bundle = published(&d);
+    assert!(bundle
+        .iter()
+        .any(|c| c.as_ref() == second_next.der.as_ref()));
+    assert!(!bundle.iter().any(|c| c.as_ref() == first_next.der.as_ref()));
+    // The 30 days count from this next CA's publication.
+    let log = run_logged(&c2, base() + days(31)).unwrap();
+    assert!(log.contains("Not switching to the next CA"), "{log}");
+    assert!(log.contains(&date(secs(base() + days(50)))), "{log}");
+    run_logged(&c2, base() + days(50)).unwrap();
+    assert_eq!(current_ca(&d).der.as_ref(), second_next.der.as_ref());
+    assert!(cert_names(&read(&d, "vaultwarden.crt")).contains(&"DNS:nas.lan".to_string()));
+
+    // A name removed needs nothing.
+    let fewer = config(&d, "localhost");
+    let log = run_logged(&fewer, base() + days(51)).unwrap();
+    assert!(!log.contains("next CA") && !log.contains("Left "), "{log}");
+    assert!(!exists(&d, "ca-next.crt"));
+}
+
+#[test]
+fn a_run_that_dies_anywhere_in_a_names_switch_is_finished_by_the_next_one() {
+    let t0 = base();
+    let t1 = t0 + days(1);
+    let switch_at = t1 + ALGORITHM_SWITCH_AFTER;
+    let mut crash_points = 0;
+    for stop_after in 0..40 {
+        let d = dirs();
+        run_logged(&config(&d, LOCAL), t0).unwrap();
+        let c = config(&d, "localhost,127.0.0.1,vault.lan");
+        run_logged(&c, t1).unwrap();
+        let old_ca = der_of(&read(&d, "ca.crt"));
+        let next = next_ca(&d);
+
+        STOP_AFTER.with(|s| s.set(Some(stop_after)));
+        let crashed = run_logged(&c, switch_at);
+        STOP_AFTER.with(|s| s.set(None));
+        if crashed.is_ok() {
+            break;
+        }
+        crash_points += 1;
+
+        run_logged(&c, switch_at).unwrap_or_else(|e| panic!("stop after {stop_after}: {e:#}"));
+        let ca = current_ca(&d);
+        assert_eq!(
+            ca.der.as_ref(),
+            next.der.as_ref(),
+            "stop after {stop_after}"
+        );
+        assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+        assert_eq!(
+            der_of(&read(&d, "ca-previous.crt")).as_ref(),
+            old_ca.as_ref(),
+            "stop after {stop_after}"
+        );
+        let leaf = read(&d, "vaultwarden.crt");
+        verify_server_cert(&ca, &der_of(&leaf), &c.sans, switch_at)
+            .unwrap_or_else(|e| panic!("stop after {stop_after}: {e}"));
+        let settled = snapshot(&d);
+        run_logged(&c, switch_at).unwrap();
+        assert_eq!(snapshot(&d), settled, "stop after {stop_after}");
+    }
+    assert!(crash_points >= 9, "{crash_points}");
+}
+
+#[test]
+fn a_host_name_the_ca_does_not_permit_is_an_error_until_the_switch() {
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    let old_leaf = read(&d, "vaultwarden.crt");
+    let c = config_with(
+        &d,
+        &[("VW_HOSTNAME", "vault.internal"), ("VW_EXTRA_SANS", LOCAL)],
+    );
+    let t1 = base() + days(1);
+    let mut log = Vec::new();
+    let err = run(&c, &|| t1, &mut log).unwrap_err().to_string();
+    let log = String::from_utf8(log).unwrap();
+    assert!(
+        err.contains("does not permit the host name vault.internal (VW_HOSTNAME)")
+            && err.contains("no Vaultwarden certificate was issued"),
+        "{err}"
+    );
+    // Nothing was issued without it, and the next CA that permits it is
+    // published, so the clock toward the switch runs.
+    assert_eq!(read(&d, "vaultwarden.crt"), old_leaf);
+    assert!(!log.contains("Issuing"), "{log}");
+    let next = next_ca(&d);
+    assert!(published(&d)
+        .iter()
+        .any(|p| p.as_ref() == next.der.as_ref()));
+    assert!(
+        log.contains(&date(secs(t1 + ALGORITHM_SWITCH_AFTER))),
+        "{log}"
+    );
+
+    run_logged(&c, t1 + ALGORITHM_SWITCH_AFTER).unwrap();
+    assert_eq!(current_ca(&d).der.as_ref(), next.der.as_ref());
+    assert_eq!(
+        cert_names(&read(&d, "vaultwarden.crt"))[0],
+        "DNS:vault.internal"
+    );
+}
+
+#[test]
+fn a_certificate_is_never_signed_for_a_name_its_ca_does_not_permit() {
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let ca = current_ca(&d);
+    let wider = config(&d, "localhost,127.0.0.1,example.com");
+    let err = issue_server_cert(&wider, &wider.sans, &ca, base())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not permit DNS:example.com"), "{err}");
+}
+
+#[test]
+fn permitted_domains_are_validated() {
+    assert_eq!(
+        parse_permitted_domains(" Home.Arpa,,example.lan , home.arpa").unwrap(),
+        ["home.arpa", "example.lan"]
+    );
+    assert!(parse_permitted_domains("").unwrap().is_empty());
+    for bad in [
+        "10.0.0.1",
+        "fd00::1",
+        "*.example.lan",
+        "-bad.lan",
+        "a..b",
+        "a/b",
+    ] {
+        let err = parse_permitted_domains(bad).unwrap_err().to_string();
+        assert!(
+            err.contains("PKI_PERMITTED_DOMAINS") && err.contains(bad),
+            "{bad}: {err}"
+        );
+    }
+    let d = dirs();
+    let (pki, public) = (d.pki.clone(), d.public.clone());
+    assert!(PkiConfig::from_lookup(|k| match k {
+        "PKI_DIR" => Some(pki.display().to_string()),
+        "CA_PUBLIC_DIR" => Some(public.display().to_string()),
+        "PKI_PERMITTED_DOMAINS" => Some("*.lan".into()),
+        _ => None,
+    })
+    .is_err());
+    assert!(!d.pki.exists());
+}
+
+#[test]
+fn the_der_reader_reads_name_constraints_and_refuses_minimum_and_maximum() {
+    // permitted: dNSName "a.lan"; excluded: iPAddress 0.0.0.0/0.
+    let good = [
+        0x30, 0x19, 0xa0, 0x09, 0x30, 0x07, 0x82, 0x05, b'a', b'.', b'l', b'a', b'n', 0xa1, 0x0c,
+        0x30, 0x0a, 0x87, 0x08, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let nc = der::read_name_constraints(&good).unwrap();
+    assert_eq!(nc.permitted, [der::Subtree::Dns("a.lan".into())]);
+    assert_eq!(
+        nc.excluded,
+        [der::Subtree::Ip {
+            addr: vec![0; 4],
+            mask: vec![0; 4]
+        }]
+    );
+    // The same subtree with `maximum [1] 1`.
+    let with_max = [
+        0x30, 0x0e, 0xa0, 0x0c, 0x30, 0x0a, 0x82, 0x05, b'a', b'.', b'l', b'a', b'n', 0x81, 0x01,
+        0x01,
+    ];
+    assert!(der::read_name_constraints(&with_max)
+        .unwrap_err()
+        .contains("minimum or maximum"));
+    // An iPAddress subtree of the wrong length.
+    let bad_ip = [0x30, 0x09, 0xa0, 0x07, 0x30, 0x05, 0x87, 0x03, 1, 2, 3];
+    assert!(der::read_name_constraints(&bad_ip).is_err());
 }

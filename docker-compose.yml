@@ -77,6 +77,11 @@ services:
       # empty then (VAULTWARDEN_CERT_SANS=), so that only Ferrowarden's name
       # selects this certificate.
       VW_EXTRA_SANS: "${VAULTWARDEN_CERT_SANS-localhost,127.0.0.1}"
+      # Domains a new CA may issue under besides those names (name
+      # constraints: a device that trusts ca.crt trusts it for these only).
+      # A name added later outside them waits 30 days for a new CA
+      # (docs/tls.md, "Name constraints").
+      PKI_PERMITTED_DOMAINS: "${VAULTWARDEN_CERT_DOMAINS:-}"
       # Key algorithm of the CA and the certificate: ecdsa-p384 (the default
       # when empty) or ml-dsa-87. Browsers cannot use an ML-DSA-87 certificate:
       # with ml-dsa-87, give the web vault its own (VAULTWARDEN_WEB_CERT_DIR;

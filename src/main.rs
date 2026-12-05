@@ -240,7 +240,8 @@ Commands:
                  Reads PKI_DIR (default /pki), CA_PUBLIC_DIR (default
                  /ca-public), VW_HOSTNAME (default vaultwarden) and
                  VW_EXTRA_SANS (comma-separated names and IPs). An existing CA
-                 is kept. This is the one-shot service of the default
+                 is kept. A new CA permits only those names and the domains
+                 in PKI_PERMITTED_DOMAINS (name constraints). This is the one-shot service of the default
                  deployment; see docs/tls.md.
   approver       Manage the approvers, whose one-time code an approval through
                  the admin API or a notification link needs. Run it inside the

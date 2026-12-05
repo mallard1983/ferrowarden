@@ -145,6 +145,94 @@ native_path() {
 PYTHON="$(command -v python3 || command -v python || true)"
 [ -n "$PYTHON" ] || fail "python3 is required to read the seed file"
 
+# ── Encodings ────────────────────────────────────────────────────────────────
+# The proxy's scrubber (src/proxy/scrub.rs, `variants`) removes a credential in
+# eight forms: raw, JSON-escaped (the inside of a JSON string: a seed such as
+# one with `"` or `\` is written differently in events.jsonl), URL-encoded in
+# upper- and lower-case hex, and base64 (standard and URL-safe, padded and
+# unpadded). A leak in any of them is a leak, so each secret is searched in all
+# of them. Values shorter than the scrubber's MIN_SCRUB_LEN are skipped, as the
+# scrubber skips them.
+# BEGIN-ENCODING-FUNCTIONS (the self-test of this script, and tests of it, extract this block)
+
+# expand_secrets IN OUT: IN holds "label<TAB>value" lines; OUT gets one line
+# per distinct form of each value, "label (<encoding> form)<TAB>encoded"; the
+# raw form keeps the plain label.
+expand_secrets() {
+    "$PYTHON" -I - "$1" <<'PY' | tr -d '\r' > "$2"
+import base64, json, sys, urllib.parse
+
+sys.stdout.reconfigure(newline="\n", encoding="utf-8")
+
+MIN_SCRUB_LEN = 4  # src/proxy/scrub.rs
+
+def lower_percent_hex(text):
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == "%" and i + 2 < len(text):
+            out.append("%" + text[i + 1 : i + 3].lower())
+            i += 3
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+def forms(value):
+    raw = value.encode("utf-8")
+    quoted = urllib.parse.quote(value, safe="", encoding="utf-8")
+    return [
+        ("raw", value),
+        ("JSON-escaped", json.dumps(value, ensure_ascii=False)[1:-1]),
+        ("URL-encoded", quoted),
+        ("URL-encoded lower-case", lower_percent_hex(quoted)),
+        ("base64", base64.b64encode(raw).decode("ascii")),
+        ("base64 unpadded", base64.b64encode(raw).decode("ascii").rstrip("=")),
+        ("base64 URL-safe", base64.urlsafe_b64encode(raw).decode("ascii")),
+        ("base64 URL-safe unpadded", base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")),
+    ]
+
+with open(sys.argv[1], encoding="utf-8", newline="") as f:
+    for line in f:
+        label, sep, value = line.rstrip("\n").partition("\t")
+        if not sep or len(value) < MIN_SCRUB_LEN or "\t" in value or "\n" in value:
+            continue
+        seen = set()
+        for name, form in forms(value):
+            if form in seen or "\t" in form or not form:
+                continue
+            seen.add(form)
+            print(f"{label}\t{form}" if name == "raw" else f"{label} ({name} form)\t{form}")
+PY
+}
+
+# scan_file SECRETS_TSV FILE: print "LEAK: ..." (never the value) for every
+# line of SECRETS_TSV found in FILE; sets `scan_hits` to their number. Status 0
+# of grep is a match, 1 is no match, anything else (an unreadable input) is an
+# error: never a silent pass.
+scan_hits=0
+scan_file() {
+    local tsv="$1" file="$2" shown="$3" label value rc kind
+    scan_hits=0
+    while IFS=$'\t' read -r label value; do
+        [ -n "$value" ] || continue
+        rc=0
+        grep -qF -e "$value" -- "$file" || rc=$?
+        case "$rc" in
+            0)
+                # Its length and whether it is all digits say what kind of
+                # value it was; the value itself is never printed.
+                kind="${#value} chars"
+                case "$value" in *[!0-9]*) ;; *) kind="$kind, digits only" ;; esac
+                echo "LEAK: secret '$label' ($kind) appears in $shown" >&2
+                scan_hits=$((scan_hits + 1))
+                ;;
+            1) ;;
+            *) fail "cannot search $shown (grep exit status $rc)" ;;
+        esac
+    done < "$tsv"
+}
+# END-ENCODING-FUNCTIONS
+
 # ── 1. Collect secrets: one "label<TAB>value" per line ───────────────────────
 secrets="$work/secrets.tsv"
 "$PYTHON" -I - "$SEED_FILE" "$HIDDEN_FILE" "$KV_ONLY_FILE" "$BACKEND" <<'PY' | tr -d '\r' > "$secrets"
@@ -394,6 +482,28 @@ count="$(wc -l < "$secrets" | tr -d ' ')"
 [ "$count" -ge 20 ] || fail "only $count secrets collected; the seed file looks wrong"
 echo "Checking for $count secret values (never printed)."
 
+# Every secret in every encoding the scrubber removes (see expand_secrets).
+searched="$work/secrets-all-encodings.tsv"
+expand_secrets "$secrets" "$searched"
+searched_count="$(wc -l < "$searched" | tr -d ' ')"
+[ "$searched_count" -ge "$count" ] || fail "the encoded forms of the secrets could not be built"
+echo "Searching $searched_count forms of them (raw, JSON-escaped, URL-encoded, base64)."
+
+# Self-test of the encodings: a dummy value with a quote and a backslash must be
+# found in the form a JSON log writes it, and in each of the others.
+printf 'selftest\ta"b\\c d+e/f~g\n' > "$work/enc-secret.tsv"
+expand_secrets "$work/enc-secret.tsv" "$work/enc-forms.tsv"
+[ "$(wc -l < "$work/enc-forms.tsv" | tr -d ' ')" -ge 7 ] \
+    || fail "self-test failed: the encoded forms were not built"
+while IFS=$'\t' read -r _ form; do
+    printf 'x %s y\n' "$form" > "$work/enc-canary.txt"
+    scan_file "$work/enc-forms.tsv" "$work/enc-canary.txt" "the encoding self-test" 2>/dev/null
+    [ "$scan_hits" -ge 1 ] || fail "self-test failed: an encoded form was not detected"
+done < "$work/enc-forms.tsv"
+printf 'nothing to see here\n' > "$work/enc-clean.txt"
+scan_file "$work/enc-forms.tsv" "$work/enc-clean.txt" "the encoding self-test"
+[ "$scan_hits" -eq 0 ] || fail "self-test failed: a clean file was reported as a leak"
+
 # Self-test: the search must find a secret that is really there, otherwise a
 # parsing or line-ending problem would make the gate pass vacuously.
 IFS=$'\t' read -r _ canary < "$secrets"
@@ -462,25 +572,8 @@ done
 hits=0
 for file in "${scan_files[@]}"; do
     shown="${file#"$work"/}"
-    while IFS=$'\t' read -r label value; do
-        [ -n "$value" ] || continue
-        # Status 0 is a match, 1 is no match, anything else (an unreadable
-        # input) is an error: never a silent pass.
-        rc=0
-        grep -qF -e "$value" -- "$file" || rc=$?
-        case "$rc" in
-            0)
-                # Its length and whether it is all digits say what kind of
-                # value it was; the value itself is never printed.
-                kind="${#value} chars"
-                case "$value" in *[!0-9]*) ;; *) kind="$kind, digits only" ;; esac
-                echo "LEAK: secret '$label' ($kind) appears in $shown" >&2
-                hits=$((hits + 1))
-                ;;
-            1) ;;
-            *) fail "cannot search $shown (grep exit status $rc)" ;;
-        esac
-    done < "$secrets"
+    scan_file "$searched" "$file" "$shown"
+    hits=$((hits + scan_hits))
     while IFS=$'\t' read -r label pattern; do
         [ -n "$pattern" ] || continue
         # Status 0 is a match, 1 is no match, anything else (an unreadable
