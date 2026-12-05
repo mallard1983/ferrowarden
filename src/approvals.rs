@@ -605,27 +605,73 @@ impl PendingView {
     }
 }
 
-/// The path of `url` **as it is sent**, without query and fragment, cut to
-/// [`MAX_PATH_CHARS`] characters.
+/// `url` parsed the way the forwarder parses it, with every placeholder put
+/// back as the agent wrote it.
 ///
 /// The request goes out with the URL as the WHATWG parser reads it: `\` is a
 /// `/`, `.` and `..` segments (also `%2e` forms) are resolved, tabs and line
-/// breaks are dropped. The approver is shown that parsed path, not the text the
-/// agent wrote, so it cannot differ from what the target receives. Only `{` and
-/// `}` are shown decoded, so that `{{vault:name}}` placeholders read as
-/// written; no other escape is decoded. A URL that does not parse is refused by
-/// the forwarder; it shows as `/`.
+/// breaks are dropped, some characters are percent-encoded. The approver must
+/// see that, not the text the agent wrote. Placeholders are swapped for
+/// markers of letters and digits before parsing (the parser leaves those
+/// alone wherever a placeholder may stand) and swapped back after, so a
+/// placeholder reads as written while nothing else is decoded: an agent's own
+/// `%7B%7Bvault:x%7D%7D` stays encoded and does not pass for a placeholder.
+/// If a placeholder does not parse, the URL is parsed as written (the
+/// forwarder refuses such a request, but the approver still sees the parsed
+/// path). `None` when the URL does not parse: the forwarder refuses it.
+fn parse_as_sent(url: &str) -> Option<(reqwest::Url, Vec<(String, String)>)> {
+    let found = crate::proxy::placeholder::scan(url).unwrap_or_default();
+    // A marker stem that occurs nowhere in the URL, so that no marker can
+    // collide with the agent's own text.
+    let mut stem = String::from("fwph");
+    while url.contains(&stem) {
+        stem.push('x');
+    }
+    let mut marked = String::with_capacity(url.len());
+    let mut swaps = Vec::with_capacity(found.len());
+    let mut at = 0;
+    for (i, occ) in found.iter().enumerate() {
+        let marker = format!("{stem}{i}{stem}");
+        marked.push_str(&url[at..occ.start]);
+        marked.push_str(&marker);
+        swaps.push((marker, url[occ.start..occ.end].to_string()));
+        at = occ.end;
+    }
+    marked.push_str(&url[at..]);
+    let parsed = reqwest::Url::parse(&marked).ok()?;
+    Some((parsed, swaps))
+}
+
+fn restore(text: &str, swaps: &[(String, String)]) -> String {
+    // A marker is the stem, a number, the stem. The stem occurs nowhere else,
+    // so a marker matches only where it was put: `fwph1fwph` cannot match
+    // inside `fwph11fwph`, or across two markers.
+    swaps
+        .iter()
+        .fold(text.to_string(), |acc, (marker, original)| {
+            acc.replace(marker, original)
+        })
+}
+
+/// The path of `url` **as it is sent** ([`parse_as_sent`]), without query
+/// and fragment, cut to [`MAX_PATH_CHARS`] characters. A URL that does not
+/// parse is refused by the forwarder; it shows as `/`.
 pub fn path_of(url: &str) -> String {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
+    let Some((parsed, swaps)) = parse_as_sent(url) else {
         return "/".to_string();
     };
-    let path = parsed
-        .path()
-        .replace("%7B", "{")
-        .replace("%7b", "{")
-        .replace("%7D", "}")
-        .replace("%7d", "}");
-    truncate(&path, MAX_PATH_CHARS)
+    truncate(&restore(parsed.path(), &swaps), MAX_PATH_CHARS)
+}
+
+/// The whole of `url` **as it is sent** ([`parse_as_sent`]), cut to
+/// [`MAX_URL_CHARS`] characters. A URL that does not parse is refused by the
+/// forwarder; it is shown as written.
+pub fn url_as_sent(url: &str) -> String {
+    let shown = parse_as_sent(url).map_or_else(
+        || url.to_string(),
+        |(parsed, swaps)| restore(parsed.as_str(), &swaps),
+    );
+    truncate(&shown, MAX_URL_CHARS)
 }
 
 /// One live grant, as the UI and the admin API show it.
@@ -1125,7 +1171,7 @@ impl ApprovalStore {
                     scheme: ask.origin.scheme().to_string(),
                     host: ask.origin.host_label(),
                     port: ask.origin.port(),
-                    url: truncate(ask.url, MAX_URL_CHARS),
+                    url: url_as_sent(ask.url),
                     request_id: truncate(ask.request_id, 64),
                     created: now,
                     expires: now + ttl,
@@ -1347,7 +1393,7 @@ impl ApprovalStore {
                     port: ask.target.map(|(_, o, _)| o.port()).unwrap_or(0),
                     url: ask
                         .target
-                        .map(|(_, _, u)| truncate(u, MAX_URL_CHARS))
+                        .map(|(_, _, u)| url_as_sent(u))
                         .unwrap_or_default(),
                     request_id: truncate(ask.request_id, 64),
                     created: now,

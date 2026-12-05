@@ -151,7 +151,7 @@ fn the_path_shown_is_the_path_that_is_sent() {
         "https://api.example.com/a/%2e%2e/%2E%2E/admin?x=1",
         "https://api.example.com/a/b/../c/./d",
         "https://api.example.com/ad\tmi\nn/de\rlete",
-        "https://api.example.com/{{vault:x}}/../{{vault:y|z}}/p",
+        "https://api.example.com/{{vault:x}}/../{{vault:y}}/p",
     ] {
         let sent = Url::parse(input).unwrap().path().to_string();
         let expected = sent
@@ -174,7 +174,8 @@ fn the_path_shown_is_the_path_that_is_sent() {
         "/admin"
     );
     assert_eq!(path_of("https://api.example.com/ad\tmi\nn"), "/admin");
-    assert_eq!(path_of("https://h/{{vault:x|y}}/p"), "/{{vault:x|y}}/p");
+    // A quoted name with a space: the parser would encode it, the marker keeps it.
+    assert_eq!(path_of("https://h/{{vault:'x y'}}/p"), "/{{vault:'x y'}}/p");
     // Structure-changing escapes stay as the parser leaves them.
     assert_eq!(path_of("https://h/a%2Fb"), "/a%2Fb");
 }
@@ -1846,4 +1847,45 @@ fn a_source_item_that_is_also_used_directly_keeps_the_smaller_cap_and_both_reaso
     let sources = session_sources(&required, &limits, &item_ids, &none, 60);
     let ids: Vec<_> = sources.iter().map(|s| s.item.as_str()).collect();
     assert_eq!(ids, ["shared"]);
+}
+
+#[test]
+fn the_full_url_shown_is_the_url_that_is_sent() {
+    // Backslashes and dot segments are what the target gets after parsing.
+    assert_eq!(
+        url_as_sent(r"https://api.example.com\admin\delete?x=1"),
+        "https://api.example.com/admin/delete?x=1"
+    );
+    assert_eq!(
+        url_as_sent("https://h.example.com/ok/%2e%2e/admin"),
+        "https://h.example.com/admin"
+    );
+    // Placeholders read as written, wherever they stand.
+    assert_eq!(
+        url_as_sent("https://{{vault:u}}:{{vault:p}}@h.example.com/{{vault:x}}/../a?k={{vault:t}}"),
+        "https://{{vault:u}}:{{vault:p}}@h.example.com/a?k={{vault:t}}"
+    );
+    assert_eq!(
+        path_of("https://h.example.com/{{vault:x}}/{{session:s}}"),
+        "/{{vault:x}}/{{session:s}}"
+    );
+}
+
+#[test]
+fn an_encoded_brace_is_not_shown_as_a_placeholder() {
+    // Not substituted by the forwarder, so it must not read like a placeholder.
+    let p = path_of("https://h.example.com/%7B%7Bvault:x%7D%7D");
+    assert!(!p.contains("{{"), "{p}");
+    let u = url_as_sent("https://h.example.com/a?q=%7B%7Bvault:x%7D%7D");
+    assert!(!u.contains("{{"), "{u}");
+}
+
+#[test]
+fn markers_never_collide_with_the_agents_text() {
+    // The agent's URL already holds the default marker stem.
+    let url = "https://h.example.com/fwph0fwph/{{vault:x}}/fwphx";
+    assert_eq!(path_of(url), "/fwph0fwph/{{vault:x}}/fwphx");
+    let many: String = (0..12).map(|i| format!("/{{{{vault:n{i}}}}}")).collect();
+    let url = format!("https://h.example.com{many}");
+    assert_eq!(path_of(&url), many);
 }
