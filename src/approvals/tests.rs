@@ -144,6 +144,42 @@ fn either_source_requires_approval_and_neither_can_exempt_the_other() {
 }
 
 #[test]
+fn the_path_shown_is_the_path_that_is_sent() {
+    for input in [
+        "https://api.example.com\\admin\\delete",
+        "https://api.example.com/ok\\..\\..\\admin",
+        "https://api.example.com/a/%2e%2e/%2E%2E/admin?x=1",
+        "https://api.example.com/a/b/../c/./d",
+        "https://api.example.com/ad\tmi\nn/de\rlete",
+        "https://api.example.com/{{vault:x}}/../{{vault:y|z}}/p",
+    ] {
+        let sent = Url::parse(input).unwrap().path().to_string();
+        let expected = sent
+            .replace("%7B", "{")
+            .replace("%7b", "{")
+            .replace("%7D", "}")
+            .replace("%7d", "}");
+        assert_eq!(path_of(input), expected, "{input}");
+    }
+    assert_eq!(
+        path_of("https://api.example.com\\admin\\delete"),
+        "/admin/delete"
+    );
+    assert_eq!(
+        path_of("https://api.example.com/ok\\..\\..\\admin"),
+        "/admin"
+    );
+    assert_eq!(
+        path_of("https://api.example.com/a/%2e%2e/%2E%2E/admin"),
+        "/admin"
+    );
+    assert_eq!(path_of("https://api.example.com/ad\tmi\nn"), "/admin");
+    assert_eq!(path_of("https://h/{{vault:x|y}}/p"), "/{{vault:x|y}}/p");
+    // Structure-changing escapes stay as the parser leaves them.
+    assert_eq!(path_of("https://h/a%2Fb"), "/a%2Fb");
+}
+
+#[test]
 fn the_path_of_a_url_has_no_query_or_fragment_and_is_cut() {
     assert_eq!(path_of("https://h.example.com/a/b?x=1#f"), "/a/b");
     assert_eq!(path_of("https://h.example.com:8006/a?x=1"), "/a");

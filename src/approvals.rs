@@ -109,7 +109,7 @@ pub fn new_id() -> Option<String> {
 ///
 /// It is made when the approval is opened and handed out **once**, to the code
 /// that writes the prompt for the approver. The approval keeps only its
-/// SHA-256 digest ([`link_digest`]), in memory. It is in no view, no listing, no
+/// SHA-384 digest ([`link_digest`]), in memory. It is in no view, no listing, no
 /// event, no log line and no `Debug` output, and it is wiped when dropped.
 pub struct LinkToken(zeroize::Zeroizing<String>);
 
@@ -605,16 +605,27 @@ impl PendingView {
     }
 }
 
-/// The path of `url` (as the agent sent it) without query and fragment, cut to
-/// [`MAX_PATH_CHARS`] characters. Placeholders stay as written.
+/// The path of `url` **as it is sent**, without query and fragment, cut to
+/// [`MAX_PATH_CHARS`] characters.
+///
+/// The request goes out with the URL as the WHATWG parser reads it: `\` is a
+/// `/`, `.` and `..` segments (also `%2e` forms) are resolved, tabs and line
+/// breaks are dropped. The approver is shown that parsed path, not the text the
+/// agent wrote, so it cannot differ from what the target receives. Only `{` and
+/// `}` are shown decoded, so that `{{vault:name}}` placeholders read as
+/// written; no other escape is decoded. A URL that does not parse is refused by
+/// the forwarder; it shows as `/`.
 pub fn path_of(url: &str) -> String {
-    let after = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let path = match after.find(['/', '?', '#']) {
-        Some(i) if after.as_bytes()[i] == b'/' => &after[i..],
-        _ => "/",
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return "/".to_string();
     };
-    let path = path.split(['?', '#']).next().unwrap_or("/");
-    truncate(path, MAX_PATH_CHARS)
+    let path = parsed
+        .path()
+        .replace("%7B", "{")
+        .replace("%7b", "{")
+        .replace("%7D", "}")
+        .replace("%7d", "}");
+    truncate(&path, MAX_PATH_CHARS)
 }
 
 /// One live grant, as the UI and the admin API show it.
@@ -725,7 +736,7 @@ struct Pending {
     /// The fingerprint of the one operation a create, rotate or card-use
     /// approval covers.
     fingerprint: Option<String>,
-    /// SHA-256 of the token in the link of the prompt (never the token). The
+    /// SHA-384 of the token in the link of the prompt (never the token). The
     /// page behind the link needs the token as well as the id.
     link_digest: crate::digest::Digest,
     tx: watch::Sender<Decision>,
