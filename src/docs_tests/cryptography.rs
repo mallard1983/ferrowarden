@@ -214,5 +214,5 @@ fn the_mitigation_plan_names_each_items_limit_and_trigger() {
     }
     // The references the plan is checked against.
     assert!(plan.contains("CSA_Immediate_Actions_Push_Toward_PQC.PDF"));
-    assert!(plan.contains("CNSS Policy 15"));
+    assert!(plan.contains("[CNSS Policy 15](https://www.cnss.gov/"));
 }
