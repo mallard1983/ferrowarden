@@ -92,3 +92,23 @@ fn a_value_cannot_move_text_out_of_the_path() {
     assert!(!m.same_shape(&sent("https://h.example.com/a/q?z?k=v")));
     assert!(m.same_shape(&sent("https://h.example.com/a/q?k=v")));
 }
+
+#[test]
+fn the_stem_stays_short_whatever_the_url_holds() {
+    // A URL built to make a stem that grows one letter per collision long.
+    let mut url = String::from("https://h.example.com/fwph");
+    url.push_str(&"q".repeat(50_000));
+    url.push_str(&"/{{vault:x}}".repeat(1_000));
+    let m = Marked::parse(&url).unwrap();
+    assert!(m.stem.len() <= 8, "{}", m.stem.len());
+    assert!(m.path().ends_with("/{{vault:x}}"));
+    // Every stem of four letters after the prefix taken still finds one.
+    let all: String = (0..26u8)
+        .flat_map(|a| {
+            (0..26u8).map(move |b| format!("fwph{}{}-", (b'a' + a) as char, (b'a' + b) as char))
+        })
+        .collect();
+    let stem = free_stem(&all);
+    assert!(!all.contains(&stem), "{stem}");
+    assert!(stem.len() <= 8, "{stem}");
+}

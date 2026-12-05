@@ -19,6 +19,41 @@ use reqwest::Url;
 
 use crate::proxy::placeholder::scan;
 
+/// The shortest `fwph` + letters that occurs nowhere in `folded` (the URL,
+/// lower-cased: the parser lower-cases the host, and the stem must not appear
+/// there either).
+///
+/// A URL of `n` bytes holds at most `n` different substrings of any one
+/// length, and there are 26^k suffixes of `k` letters, so a free stem is
+/// found with `k` of at most about log26(n) + 1: 7 letters for a URL of a
+/// gigabyte. All substrings of the candidate length are collected once, so
+/// the search is linear in the URL, and the stem, which every marker repeats
+/// twice, stays short whatever the agent writes.
+fn free_stem(folded: &str) -> String {
+    const PREFIX: &[u8] = b"fwph";
+    let bytes = folded.as_bytes();
+    for k in 0usize.. {
+        let len = PREFIX.len() + k;
+        let taken: std::collections::HashSet<&[u8]> = bytes.windows(len).collect();
+        // Suffixes of k letters in order: aa..a, aa..b, and so on. Among the
+        // first taken.len() + 1 of them, one is free (when 26^k allows).
+        let total = 26usize.checked_pow(u32::try_from(k).unwrap_or(u32::MAX));
+        let tries = total.map_or(taken.len() + 1, |t| t.min(taken.len() + 1));
+        for n in 0..tries {
+            let mut candidate = PREFIX.to_vec();
+            let mut rest = n;
+            for _ in 0..k {
+                candidate.push(b'a' + u8::try_from(rest % 26).unwrap_or(0));
+                rest /= 26;
+            }
+            if !taken.contains(candidate.as_slice()) {
+                return String::from_utf8(candidate).unwrap_or_default();
+            }
+        }
+    }
+    unreachable!("a free stem exists for every finite URL")
+}
+
 /// A URL parsed with its placeholders replaced by markers.
 pub struct Marked {
     url: Url,
@@ -36,13 +71,7 @@ impl Marked {
     /// forwarder refuses such a request). `None` when the URL does not parse.
     pub fn parse(url: &str) -> Option<Self> {
         let found = scan(url).unwrap_or_default();
-        // Checked against the lower-cased URL: the parser lower-cases the
-        // host, and the stem must not appear there either.
-        let folded = url.to_ascii_lowercase();
-        let mut stem = String::from("fwph");
-        while folded.contains(&stem) {
-            stem.push('q');
-        }
+        let stem = free_stem(&url.to_ascii_lowercase());
         let mut marked = String::with_capacity(url.len() + found.len() * (2 * stem.len() + 4));
         let mut originals = Vec::with_capacity(found.len());
         let mut at = 0;
