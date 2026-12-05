@@ -3116,3 +3116,63 @@ async fn a_key_file_that_cannot_be_read_stops_every_key_change_and_changes_nothi
     .await;
     assert_eq!(s, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_value_that_would_change_the_path_is_refused_before_anything_is_sent() {
+    // A target that hands out a token with a `/` and a `..` in it.
+    let up = upstream(|path, _| {
+        if path.starts_with("/login") {
+            http(
+                200,
+                &[],
+                r#"{"slashy":"admin/op","dots":"%2e%2e","plain":"tok-plain-1234"}"#,
+            )
+        } else {
+            http(200, &[], "{}")
+        }
+    })
+    .await;
+    let (app, _) = local_app(|_| {}).await;
+    let (_, token) = make_agent(&app, "agent-a").await;
+    let (s, body) = fwd(
+        &app,
+        &token,
+        login_payload(
+            &up.base(),
+            json!([
+                {"from": "json:/slashy", "as": "slashy"},
+                {"from": "json:/dots", "as": "dots"},
+                {"from": "json:/plain", "as": "plain"}
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let before = up.hits();
+    // Shown as /safe/delete; the value would make it /safe/admin/delete.
+    for url in [
+        format!("{}/safe/{{{{session:slashy}}}}/../delete", up.base()),
+        format!("{}/a/{{{{session:dots}}}}/b", up.base()),
+    ] {
+        let (s, body) = fwd(
+            &app,
+            &token,
+            json!({"request": {"method": "GET", "url": url}}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{url}: {body}");
+        assert!(!body.to_string().contains("admin/op"), "{body}");
+    }
+    assert_eq!(up.hits(), before, "nothing was sent");
+    // A value that fills its own segment goes through.
+    let url = format!("{}/safe/{{{{session:plain}}}}/x", up.base());
+    let (s, body) = fwd(
+        &app,
+        &token,
+        json!({"request": {"method": "GET", "url": url}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let sent = up.requests().pop().unwrap();
+    assert!(sent.contains("/safe/tok-plain-1234/x"), "{sent}");
+}

@@ -1,0 +1,94 @@
+use super::*;
+
+fn sent(url: &str) -> Url {
+    Url::parse(url).unwrap()
+}
+
+#[test]
+fn the_display_is_the_parsed_url_with_placeholders_as_written() {
+    let m = Marked::parse(r"https://api.example.com\admin\{{vault:x}}?k={{vault:t}}#f").unwrap();
+    assert_eq!(m.path(), "/admin/{{vault:x}}");
+    assert_eq!(
+        m.display(),
+        "https://api.example.com/admin/{{vault:x}}?k={{vault:t}}#f"
+    );
+    let m = Marked::parse("https://{{vault:u}}:{{vault:p}}@h.example.com:8443/a/../b").unwrap();
+    assert_eq!(
+        m.display(),
+        "https://{{vault:u}}:{{vault:p}}@h.example.com:8443/b"
+    );
+    // A quoted name with a space: the parser would encode it, the marker
+    // keeps it as written.
+    let m = Marked::parse("https://h.example.com/{{vault:'x y'}}/p").unwrap();
+    assert_eq!(m.path(), "/{{vault:'x y'}}/p");
+}
+
+#[test]
+fn the_host_is_never_rewritten() {
+    // The parser lower-cases the host; a marker-like host label must stay
+    // what the request goes to.
+    let m = Marked::parse("https://FWPH0FWPH.example/{{vault:x}}").unwrap();
+    assert_eq!(m.display(), "https://fwph0fwph.example/{{vault:x}}");
+    let m = Marked::parse("https://fwph0fwph.example/fwph0fwph/{{vault:x}}").unwrap();
+    assert_eq!(
+        m.display(),
+        "https://fwph0fwph.example/fwph0fwph/{{vault:x}}"
+    );
+}
+
+#[test]
+fn encoded_braces_do_not_pass_for_a_placeholder() {
+    let m = Marked::parse("https://h.example.com/%7B%7Bvault:x%7D%7D?q=%7B%7B").unwrap();
+    assert!(!m.display().contains("{{"), "{}", m.display());
+}
+
+#[test]
+fn a_malformed_placeholder_still_shows_the_parsed_path() {
+    let m = Marked::parse(r"https://h.example.com/a\..\{{vault:}}").unwrap();
+    assert!(m.path().starts_with('/'), "{}", m.path());
+    assert!(!m.path().contains(".."), "{}", m.path());
+}
+
+#[test]
+fn many_placeholders_are_restored_in_one_pass() {
+    let many: String = (0..2000)
+        .map(|i| format!("/{{{{vault:n{}}}}}", i % 7))
+        .collect();
+    let m = Marked::parse(&format!("https://h.example.com{many}")).unwrap();
+    assert_eq!(m.path(), many);
+}
+
+#[test]
+fn a_value_that_fills_its_segment_keeps_the_shape() {
+    let m =
+        Marked::parse("https://h.example.com/safe/{{vault:x}}/../delete?k={{vault:t}}").unwrap();
+    assert!(m.same_shape(&sent("https://h.example.com/safe/admin/../delete?k=a&b=c")));
+    let m = Marked::parse("https://h.example.com/bot{{vault:t}}/send").unwrap();
+    assert!(m.same_shape(&sent("https://h.example.com/bot123:abc/send")));
+}
+
+#[test]
+fn a_value_that_changes_the_path_is_refused() {
+    let m = Marked::parse("https://h.example.com/safe/{{vault:x}}/../delete").unwrap();
+    // Shown as /safe/delete; a `/` in the value would send /safe/admin/delete.
+    assert_eq!(m.path(), "/safe/delete");
+    assert!(!m.same_shape(&sent("https://h.example.com/safe/admin/op/../delete")));
+    let m = Marked::parse("https://h.example.com/a/{{vault:x}}/b").unwrap();
+    for value in ["..", ".", "%2e%2e", "x/y", r"x\y"] {
+        let url = format!("https://h.example.com/a/{value}/b");
+        assert!(!m.same_shape(&sent(&url)), "{value}");
+    }
+    // Two dots made of a value and the text around it.
+    let m = Marked::parse("https://h.example.com/a/{{vault:x}}./b").unwrap();
+    assert!(!m.same_shape(&sent("https://h.example.com/a/../b")));
+}
+
+#[test]
+fn a_value_cannot_move_text_out_of_the_path() {
+    let m = Marked::parse("https://h.example.com/a/{{vault:x}}").unwrap();
+    assert!(!m.same_shape(&sent("https://h.example.com/a/q?z")));
+    assert!(!m.same_shape(&sent("https://h.example.com/a/q#z")));
+    let m = Marked::parse("https://h.example.com/a/{{vault:x}}?k=v").unwrap();
+    assert!(!m.same_shape(&sent("https://h.example.com/a/q?z?k=v")));
+    assert!(m.same_shape(&sent("https://h.example.com/a/q?k=v")));
+}
