@@ -303,6 +303,12 @@ jobs:
           set -euo pipefail
           version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           cargo cyclonedx --format json --spec-version 1.5 --all-features --target all --override-filename "ferrowarden-${version}.cdx"
+          # cargo-cyclonedx also lists optional dependencies no feature turns
+          # on, and dev-dependencies, as required (it reads `cargo metadata`);
+          # keep only the crates `cargo tree`, which applies features, shows in
+          # the build of every target. scripts/sbom-prune.py says why.
+          cargo tree --locked --target all --all-features -e normal,build --prefix none -f '{p}' > "${RUNNER_TEMP}/built-crates.txt"
+          python3 scripts/sbom-prune.py "ferrowarden-${version}.cdx.json" "${RUNNER_TEMP}/built-crates.txt"
           mkdir -p dist
           mv "ferrowarden-${version}.cdx.json" dist/
           ls -l dist

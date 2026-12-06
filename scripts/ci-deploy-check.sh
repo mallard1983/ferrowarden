@@ -133,7 +133,7 @@ trap 'printf "[deploy-check] error at line %s: %s
 # The release the upgrade starts from: the PREVIOUS release. Bump it at every
 # release (to the version just released), and say so in the release notes'
 # checklist; docs/cicd.md ("Deploy check") says the same.
-UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.3.0}"
+UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.4.0}"
 
 FRESH_PROJECT="ferrowarden-deploy-check"
 MLDSA_PROJECT="ferrowarden-deploy-check-ml-dsa"
@@ -1101,11 +1101,12 @@ check_vault_certificate() {
 
 # The default algorithm is ECDSA P-384 (docs/tls.md, "Changing the algorithm").
 # A fresh stack has a P-384 CA and certificate. An upgraded one keeps its old
-# P-256 CA (check_ca_kept) and, from the first run, has a P-384 next CA in the
-# published bundle beside it and a P-384 certificate.
+# CA (check_ca_kept) and has a P-384 certificate. From 0.3.0 the old CA is
+# P-256, and the first run adds a P-384 next CA to the published bundle; from
+# 0.4.0 the old CA is already P-384.
 # `fresh`: a new install has one CA, P-384, and it signs the certificate.
-# `upgrade`: the old CA stays current for the overlap, so a P-384 CA in the
-# bundle (the next one) is enough.
+# `upgrade`: the old CA stays current for any overlap, so a P-384 CA anywhere
+# in the bundle is enough.
 check_p384() { # fresh | upgrade
     local ca="$WORK/ca-p384-$TAG.crt" crt="$WORK/vaultwarden-p384-$TAG.crt" n
     local current="$WORK/ca-current-$TAG.crt"
@@ -1422,11 +1423,12 @@ stage_upgrade() {
     say "switching the directory to this checkout's files (volumes, secrets/, certs/ and .env stay)"
     switch_tree
     COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
-    # CHANGELOG.md, [Unreleased] > Upgrading: pull the new files, rebuild,
-    # restart: `docker compose up -d --build`, and nothing else. traefik, which
-    # serves the certificate and loads it only at start, is new in this
-    # release, so Compose creates it after internal-certs has issued the P-384
-    # certificate; check_served_p384 below shows no restart is needed.
+    # CHANGELOG.md, Upgrading: pull the new files, rebuild, restart:
+    # `docker compose up -d --build`, and nothing else. traefik serves the
+    # certificate and loads it only at start. Upgrading from 0.3.0, Compose
+    # creates it (it is new in 0.4.0) after internal-certs has issued the P-384
+    # certificate; from 0.4.0 it already serves a P-384 one. Either way
+    # check_served_p384 below shows no restart is needed.
     say "docker compose up -d --build (the documented upgrade)"
     dc up -d --build
     load_long_running
