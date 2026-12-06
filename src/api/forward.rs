@@ -715,19 +715,22 @@ async fn run_forward(
     }
     // ...nor the path the approver was shown: a value fills its own segment
     // (or query, or fragment) and cannot add or remove a path segment.
-    // A value in the path may not hold a separator at all: one with `?` or
-    // `#` could move path text into a query or fragment that also holds a
-    // placeholder, which the shape check alone would not see.
+    // A value may not hold a character that ends its part of the URL: one
+    // with `?` or `#` in the path, or `#` in the query, could move text into
+    // a part that also holds a placeholder, which the shape check alone would
+    // not see.
     let same_shape = crate::proxy::url_shape::Marked::parse(&req.url).is_some_and(|marked| {
         marked.same_shape(&subst_target)
-            && marked.path_placeholders().into_iter().all(|placeholder| {
-                !substitute_str(placeholder, &values, &session_values)
-                    .contains(['/', '\\', '?', '#'])
-            })
+            && marked
+                .forbidden_in_values()
+                .into_iter()
+                .all(|(placeholder, forbidden)| {
+                    !substitute_str(placeholder, &values, &session_values).contains(forbidden)
+                })
     });
     if !same_shape {
         return Err(FerroError::InvalidTargetUrl(
-            "a credential value in the URL may not change its path: a value in the path cannot hold '/', '\\', '?' or '#', or make a '.' or '..' segment".to_string(),
+            "a credential value in the URL may not change its parts: a value in the path cannot hold '/', '\\', '?' or '#', one in the query cannot hold '#', and none may make a '.' or '..' segment".to_string(),
         ));
     }
 

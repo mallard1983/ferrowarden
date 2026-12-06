@@ -63,7 +63,29 @@ pub struct Marked {
     stem: String,
     /// The placeholder each marker stands for, by marker number.
     originals: Vec<String>,
+    /// Where each marker ended up after parsing, by marker number.
+    places: Vec<Place>,
 }
+
+/// The part of the parsed URL a placeholder ended up in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    UserInfo,
+    Path,
+    Query,
+    Fragment,
+    /// Not in the parsed URL: the parser removed it, as with a segment that
+    /// a `..` after it takes away. Such a placeholder stood in the path.
+    Lost,
+}
+
+/// The characters a value may not hold where its placeholder stands, because
+/// in the URL text they would end that part and move what follows into the
+/// next one. A path value cannot hold a separator; a query value cannot hold
+/// a `#`, which would move the rest of the query into the fragment, which is
+/// not sent. In the user info the host check after substitution decides.
+const PATH_FORBIDDEN: &[char] = &['/', '\\', '?', '#'];
+const QUERY_FORBIDDEN: &[char] = &['#'];
 
 impl Marked {
     /// Parse `url` the way the forwarder does, placeholders swapped for
@@ -85,11 +107,55 @@ impl Marked {
         }
         marked.push_str(&url[at..]);
         let url = Url::parse(&marked).ok()?;
-        Some(Self {
+        let mut marked = Self {
             url,
             stem,
+            places: vec![Place::Lost; originals.len()],
             originals,
-        })
+        };
+        // One pass over each part of the parsed URL.
+        let parts = [
+            (Place::UserInfo, marked.url.username().to_string()),
+            (
+                Place::UserInfo,
+                marked.url.password().unwrap_or_default().to_string(),
+            ),
+            (Place::Path, marked.url.path().to_string()),
+            (
+                Place::Query,
+                marked.url.query().unwrap_or_default().to_string(),
+            ),
+            (
+                Place::Fragment,
+                marked.url.fragment().unwrap_or_default().to_string(),
+            ),
+        ];
+        for (place, text) in parts {
+            for n in marked.markers_in(&text) {
+                if let Some(p) = marked.places.get_mut(n) {
+                    *p = place;
+                }
+            }
+        }
+        Some(marked)
+    }
+
+    /// The numbers of the markers in `text`, in one pass.
+    fn markers_in(&self, text: &str) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut rest = text;
+        while let Some(i) = rest.find(&self.stem) {
+            let after = &rest[i + self.stem.len()..];
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            match after[..digits].parse::<usize>() {
+                Ok(n) if after[digits..].starts_with(&self.stem) => {
+                    found.push(n);
+                    rest = &after[digits + self.stem.len()..];
+                }
+                _ => rest = after,
+            }
+        }
+        found
     }
 
     /// `text` with every marker replaced by its placeholder, in one pass.
@@ -122,14 +188,18 @@ impl Marked {
         out
     }
 
-    /// The placeholders, as written, that stand in the path.
-    pub fn path_placeholders(&self) -> Vec<&str> {
-        let path = self.url.path();
+    /// Each placeholder, as written, with the characters its value may not
+    /// hold where it stands ([`PATH_FORBIDDEN`], [`QUERY_FORBIDDEN`]). A
+    /// placeholder the parser removed from the path counts as in the path.
+    pub fn forbidden_in_values(&self) -> Vec<(&str, &'static [char])> {
         self.originals
             .iter()
-            .enumerate()
-            .filter(|(i, _)| path.contains(&format!("{0}{i}{0}", self.stem)))
-            .map(|(_, original)| original.as_str())
+            .zip(&self.places)
+            .filter_map(|(original, place)| match place {
+                Place::Path | Place::Lost => Some((original.as_str(), PATH_FORBIDDEN)),
+                Place::Query => Some((original.as_str(), QUERY_FORBIDDEN)),
+                Place::UserInfo | Place::Fragment => None,
+            })
             .collect()
     }
 
@@ -177,10 +247,10 @@ impl Marked {
     /// placeholder identical; and a query or fragment that held no
     /// placeholder is unchanged. A value can only fill the segment, query or
     /// fragment its placeholder stood in: it cannot add or remove a path
-    /// segment, or move text out of the path. With [`Self::path_placeholders`]
-    /// checked too (no `/`, `\`, `?` or `#` in a value that goes into the
-    /// path), a value cannot move text from the path into a query or fragment
-    /// that also holds a placeholder.
+    /// segment, or move text out of the path. With
+    /// [`Self::forbidden_in_values`] checked too, a value cannot move text
+    /// from the path into a query, or from the query into the fragment, when
+    /// those also hold a placeholder.
     pub fn same_shape(&self, sent: &Url) -> bool {
         let ours: Vec<&str> = self.url.path().split('/').collect();
         let theirs: Vec<&str> = sent.path().split('/').collect();

@@ -3125,7 +3125,7 @@ async fn a_value_that_would_change_the_path_is_refused_before_anything_is_sent()
             http(
                 200,
                 &[],
-                r#"{"slashy":"admin/op","dots":"%2e%2e","plain":"tok-plain-1234","qmark":"tok?x=evil"}"#,
+                r#"{"slashy":"admin/op","dots":"%2e%2e","plain":"tok-plain-1234","qmark":"tok?x=evil","hash":"tok#dropped"}"#,
             )
         } else {
             http(200, &[], "{}")
@@ -3143,7 +3143,8 @@ async fn a_value_that_would_change_the_path_is_refused_before_anything_is_sent()
                 {"from": "json:/slashy", "as": "slashy"},
                 {"from": "json:/dots", "as": "dots"},
                 {"from": "json:/plain", "as": "plain"},
-                {"from": "json:/qmark", "as": "qmark"}
+                {"from": "json:/qmark", "as": "qmark"},
+                {"from": "json:/hash", "as": "hash"}
             ]),
         ),
     )
@@ -3157,6 +3158,17 @@ async fn a_value_that_would_change_the_path_is_refused_before_anything_is_sent()
         // A `?` would move path text into a query that holds a placeholder.
         format!(
             "{}/a/{{{{session:qmark}}}}?k={{{{session:plain}}}}",
+            up.base()
+        ),
+        // The same from a segment that a `..` removes from the parsed path.
+        format!(
+            "{}/a/{{{{session:qmark}}}}/..?k={{{{session:plain}}}}",
+            up.base()
+        ),
+        // A `#` would move the rest of the query into the fragment, which is
+        // not sent: `dry_run=1` would be dropped.
+        format!(
+            "{}/a?k={{{{session:hash}}}}&dry_run=1#{{{{session:plain}}}}",
             up.base()
         ),
     ] {

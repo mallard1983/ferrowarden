@@ -119,5 +119,17 @@ fn the_placeholders_in_the_path_are_known() {
         "https://{{vault:u}}@h.example.com/a/{{vault:p}}/b?q={{vault:q}}#{{vault:f}}",
     )
     .unwrap();
-    assert_eq!(m.path_placeholders(), vec!["{{vault:p}}"]);
+    let rules = m.forbidden_in_values();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0], ("{{vault:p}}", PATH_FORBIDDEN));
+    assert_eq!(rules[1], ("{{vault:q}}", QUERY_FORBIDDEN));
+    // A placeholder that a `..` removes from the path still counts as in it.
+    let m = Marked::parse("https://h.example.com/a/{{vault:x}}/..?k={{vault:y}}").unwrap();
+    assert_eq!(
+        m.forbidden_in_values(),
+        vec![
+            ("{{vault:x}}", PATH_FORBIDDEN),
+            ("{{vault:y}}", QUERY_FORBIDDEN)
+        ]
+    );
 }
