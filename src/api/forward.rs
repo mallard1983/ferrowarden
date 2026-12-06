@@ -325,6 +325,14 @@ async fn prepare(
         return Err(FerroError::VaultLocked);
     }
 
+    // A tab or line break is dropped by the parser wherever it stands, so the
+    // text around it joins up in ways the approver and the shape check could
+    // not follow. No URL needs one: it is refused before anything else.
+    if req.url.contains(['\t', '\n', '\r']) {
+        return Err(FerroError::InvalidTargetUrl(
+            "the URL may not contain a tab or a line break".to_string(),
+        ));
+    }
     // Parse the URL *before* substitution. Placeholders are not valid in a
     // host, so this also pins the scheme/host/port the credentials are bound to.
     let target = Url::parse(&req.url)

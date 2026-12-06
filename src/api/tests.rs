@@ -3160,6 +3160,8 @@ async fn a_value_that_would_change_the_path_is_refused_before_anything_is_sent()
             "{}/a/{{{{session:qmark}}}}?k={{{{session:plain}}}}",
             up.base()
         ),
+        // A tab: the parser would drop it and join the text around it.
+        format!("{}/a\t/{{{{session:plain}}}}", up.base()),
         // The same from a segment that a `..` removes from the parsed path.
         format!(
             "{}/a/{{{{session:qmark}}}}/..?k={{{{session:plain}}}}",

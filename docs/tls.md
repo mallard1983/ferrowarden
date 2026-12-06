@@ -285,7 +285,7 @@ A name (or a domain in `VAULTWARDEN_CERT_DOMAINS`) that the current CA does not 
 Import the published bundle on your devices before the date, as for any renewal ([Importing a bundle of two CAs](#importing-a-bundle-of-two-cas)), and restart Traefik and Ferrowarden at the switch. A certificate is never issued with a name its CA does not permit: every client would refuse it.
 
 - **The names change again before the switch.** A next CA that does not permit the new configuration has signed nothing, so it is removed and a new one made, and the 30 days start again from its publication.
-- **A name removed** needs nothing: the CA still permits the others, and the certificate is issued again without it.
+- **A name removed** needs nothing: the CA still permits the others, and the certificate is issued again without it. Removing is not undone for free, though: a CA made after the removal permits only the names configured then, so putting the name back (a reverted `VW_HOSTNAME` included) is adding a name outside it, with a next CA and a wait for its switch again. The old CA cannot sign it any more: a replaced CA's key is not kept.
 - **A new `VW_HOSTNAME`** outside the CA is an error, not a certificate without it: the run prepares and publishes the next CA as above, issues nothing, and stops with `the internal CA ... does not permit the host name ... (VW_HOSTNAME)`. The certificate is issued at the switch. To use the new name sooner, regenerate the CA.
 - **A fresh install** that no device trusts yet can skip the wait: regenerate the CA after changing the names.
 

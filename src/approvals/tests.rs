@@ -150,7 +150,6 @@ fn the_path_shown_is_the_path_that_is_sent() {
         "https://api.example.com/ok\\..\\..\\admin",
         "https://api.example.com/a/%2e%2e/%2E%2E/admin?x=1",
         "https://api.example.com/a/b/../c/./d",
-        "https://api.example.com/ad\tmi\nn/de\rlete",
         "https://api.example.com/{{vault:x}}/../{{vault:y}}/p",
     ] {
         let sent = Url::parse(input).unwrap().path().to_string();
@@ -173,7 +172,8 @@ fn the_path_shown_is_the_path_that_is_sent() {
         path_of("https://api.example.com/a/%2e%2e/%2E%2E/admin"),
         "/admin"
     );
-    assert_eq!(path_of("https://api.example.com/ad\tmi\nn"), "/admin");
+    // A tab or line break: the forwarder refuses the URL, nothing is shown.
+    assert_eq!(path_of("https://api.example.com/ad\tmi\nn"), "/");
     // A quoted name with a space: the parser would encode it, the marker keeps it.
     assert_eq!(path_of("https://h/{{vault:'x y'}}/p"), "/{{vault:'x y'}}/p");
     // Structure-changing escapes stay as the parser leaves them.

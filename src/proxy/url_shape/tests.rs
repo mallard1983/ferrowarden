@@ -133,3 +133,14 @@ fn the_placeholders_in_the_path_are_known() {
         ]
     );
 }
+
+#[test]
+fn a_tab_or_line_break_is_not_parsed() {
+    for url in [
+        "https://h.example.com/a\t/{{vault:x}}",
+        "https://h.example.com/a\n?b",
+        "https://h.example.com/a\r",
+    ] {
+        assert!(Marked::parse(url).is_none(), "{url:?}");
+    }
+}

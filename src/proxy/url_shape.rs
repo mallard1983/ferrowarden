@@ -92,6 +92,11 @@ impl Marked {
     /// markers. A placeholder that does not parse is left as written (the
     /// forwarder refuses such a request). `None` when the URL does not parse.
     pub fn parse(url: &str) -> Option<Self> {
+        // The parser drops tabs and line breaks wherever they stand, which can
+        // join text across a marker; the forwarder refuses such a URL.
+        if url.contains(['\t', '\n', '\r']) {
+            return None;
+        }
         let found = scan(url).unwrap_or_default();
         let stem = free_stem(&url.to_ascii_lowercase());
         let mut marked = String::with_capacity(url.len() + found.len() * (2 * stem.len() + 4));
