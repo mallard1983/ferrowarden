@@ -185,6 +185,28 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "$TARGET" --bin ferrowarden --bin ferrowarden-mcp
 
+      # The crates this build uses, for the SBOM job: `cargo tree` applies
+      # features (the build's own: the defaults) and resolves the target's
+      # dependencies and, natively, the build host's (build scripts and
+      # proc-macros), as this job compiles them.
+      - name: List the crates this build uses
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p crates
+          cargo tree --locked --target "$TARGET" -e normal,build --prefix none -f '{p}' > "crates/built-crates-${TARGET}.txt"
+          wc -l "crates/built-crates-${TARGET}.txt"
+
+      - name: Keep the crate list
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-crates-${{ matrix.target }}
+          path: crates/built-crates-*.txt
+          if-no-files-found: error
+          retention-days: 14
+
       # Both binaries must at least start on the machine that built them.
       - name: Smoke test
         shell: bash
@@ -272,17 +294,17 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # ── SBOM: every dependency of the release, from Cargo.lock ───────────────────
+  # ── SBOM: the crates the release archives are built from ─────────────────────
   # A CycloneDX document listing each crate (name, version, licence, checksum)
-  # the release is built from, for every target (`--target all`: one SBOM is
-  # attested on every archive, so it must hold the Windows- and macOS-only
-  # crates too, not only the build host's). Runs on a dry run too. cargo-cyclonedx is a tool
-  # of this job only, never a dependency of Ferrowarden; it is installed at a
-  # pinned version with its own lock file.
+  # that one or more of the four builds uses. One SBOM is attested on every
+  # archive, so it holds the Windows- and macOS-only crates too: the union of
+  # the lists the build jobs write. Runs on a dry run too. cargo-cyclonedx is a
+  # tool of this job only, never a dependency of Ferrowarden; it is installed at
+  # a pinned version with its own lock file.
   sbom:
     name: SBOM
-    needs: verify-tag
-    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') }}
+    needs: [verify-tag, build]
+    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -298,17 +320,25 @@ jobs:
       - name: Install cargo-cyclonedx
         run: cargo install --locked cargo-cyclonedx --version 0.5.10
 
+      - name: Download the crate lists of the builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: built-crates-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/built-crates
+
       - name: Write the SBOM
         run: |
           set -euo pipefail
           version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           cargo cyclonedx --format json --spec-version 1.5 --all-features --target all --override-filename "ferrowarden-${version}.cdx"
           # cargo-cyclonedx also lists optional dependencies no feature turns
-          # on, and dev-dependencies, as required (it reads `cargo metadata`);
-          # keep only the crates `cargo tree`, which applies features, shows in
-          # the build of every target. scripts/sbom-prune.py says why.
-          cargo tree --locked --target all --all-features -e normal,build --prefix none -f '{p}' > "${RUNNER_TEMP}/built-crates.txt"
-          python3 scripts/sbom-prune.py "ferrowarden-${version}.cdx.json" "${RUNNER_TEMP}/built-crates.txt"
+          # on, dev-dependencies, and crates for targets no archive is built
+          # for, all as required (it reads `cargo metadata`); keep only the
+          # crates one of the four builds uses. scripts/sbom-prune.py says why.
+          lists=("${RUNNER_TEMP}"/built-crates/built-crates-*.txt)
+          [ "${#lists[@]}" -eq 4 ] || { echo "::error::expected the crate lists of 4 builds, found ${#lists[@]}"; exit 1; }
+          python3 scripts/sbom-prune.py "ferrowarden-${version}.cdx.json" "${lists[@]}"
           mkdir -p dist
           mv "ferrowarden-${version}.cdx.json" dist/
           ls -l dist

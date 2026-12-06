@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""Keep in a CycloneDX SBOM only the crates the release is built from.
+"""Keep in a CycloneDX SBOM only the crates the release archives are built from.
 
 cargo-cyclonedx (0.5.10) reads `cargo metadata`, whose dependency graph
-includes optional dependencies that no enabled feature turns on, and the
-dev-dependencies and theirs. It lists them as `required`, so the
-v0.4.0 SBOM named `ring` although no binary contains it (upstream:
-CycloneDX/cyclonedx-rust-cargo#766 and #877).
+includes optional dependencies that no enabled feature turns on, the
+dev-dependencies and theirs, and, with `--target all`, crates for targets no
+archive is built for (WebAssembly, Redox, Android). It lists them all as
+`required`, so the v0.4.0 SBOM named `ring` although no binary contains it
+(upstream: CycloneDX/cyclonedx-rust-cargo#766 and #877).
 
-`cargo tree` applies features. The release workflow runs
+`cargo tree` applies features and targets. Each build job of the release
+workflow runs, on the runner that builds that target,
 
-    cargo tree --locked --target all --all-features -e normal,build \
+    cargo tree --locked --target "$TARGET" -e normal,build \
         --prefix none -f '{p}'
 
-and passes its output here. This script removes every component that is not
-in that list, and every reference to one in `dependencies`, and rewrites the
-SBOM in place. It stops, writing nothing, if a crate in the list is missing
-from the SBOM (a crate the release is built from must never be dropped), if
-two components share a name and version, or if the result refers to a
-component it does not hold.
+(the build's own features, and its build scripts and proc-macros as that
+host compiles them), and the SBOM job passes the four lists here. This
+script keeps the components in one list or more, removes every other one
+and every reference to one in `dependencies`, and rewrites the SBOM in
+place. It stops, writing nothing, if a crate in a list is missing from the
+SBOM (a crate a build uses must never be dropped), if two components share
+a name and version, or if the result refers to a component it does not hold.
 
-Usage: sbom-prune.py SBOM.cdx.json CARGO_TREE_OUTPUT
+Usage: sbom-prune.py SBOM.cdx.json CARGO_TREE_OUTPUT...
 """
 
 import json
@@ -45,10 +48,15 @@ def built_crates(path):
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3:
         sys.exit(__doc__.strip().splitlines()[-1])
-    sbom_path, tree_path = sys.argv[1], sys.argv[2]
-    built = built_crates(tree_path)
+    sbom_path = sys.argv[1]
+    built = set()
+    for tree_path in sys.argv[2:]:
+        crates = built_crates(tree_path)
+        if not crates:
+            sys.exit(f"sbom-prune: {tree_path} lists no crates")
+        built |= crates
     with open(sbom_path, encoding="utf-8") as f:
         sbom = json.load(f)
 
