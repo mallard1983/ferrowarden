@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-05
+
 ### Added
 
 - **`ferrowarden keys untag-sha256`**, to go back to 0.3.x without losing the key changes made since: it takes the `sha256:` tag off the keys made before 0.4.0, in place ([docs/operations.md](docs/operations.md#keys-made-before-040-and-going-back-to-03x-the-key-file)).
@@ -52,7 +54,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Upgrading
 
-- **The web vault is now served by `traefik`.** `docker compose up -d --build` starts it; the published address (`VAULTWARDEN_PUBLISH`, `VAULTWARDEN_PORT`) and the certificate are unchanged. After `internal-certs` issues the certificate again, restart `traefik`, not `vaultwarden` ([docs/tls.md](docs/tls.md#the-terminator-in-front-of-vaultwarden)). If your own Compose override or reverse proxy reached Vaultwarden on `vault-internal` or the container's port 443, point it at `traefik` instead. **Behind a reverse proxy, set `VAULTWARDEN_TRUSTED_PROXIES`** to the proxy's address: Vaultwarden used to take the client's address from the proxy's `X-Real-IP` as it came, and now `traefik` keeps that header only from a trusted proxy, so without the setting every client looks like the proxy to Vaultwarden's sign-in limits ([docs/tls.md](docs/tls.md#the-terminator-in-front-of-vaultwarden)). **Going back to an older release:** run `docker compose up -d --build --remove-orphans` with its files, so `traefik`, which those files do not have, is removed; a plain `up` leaves it running, with the web vault's published port and the name `vaultwarden` on `vault-internal`.
+- **The web vault is now served by `traefik`.** `docker compose up -d --build` starts it; the published address (`VAULTWARDEN_PUBLISH`, `VAULTWARDEN_PORT`) is unchanged, and the certificate is issued again as P-384 (below). After `internal-certs` issues the certificate again, restart `traefik`, not `vaultwarden` ([docs/tls.md](docs/tls.md#the-terminator-in-front-of-vaultwarden)). If your own Compose override or reverse proxy reached Vaultwarden on `vault-internal` or the container's port 443, point it at `traefik` instead. **Behind a reverse proxy, set `VAULTWARDEN_TRUSTED_PROXIES`** to the proxy's address: Vaultwarden used to take the client's address from the proxy's `X-Real-IP` as it came, and now `traefik` keeps that header only from a trusted proxy, so without the setting every client looks like the proxy to Vaultwarden's sign-in limits ([docs/tls.md](docs/tls.md#the-terminator-in-front-of-vaultwarden)). **Going back to an older release:** run `docker compose up -d --build --remove-orphans` with its files, so `traefik`, which those files do not have, is removed; a plain `up` leaves it running, with the web vault's published port and the name `vaultwarden` on `vault-internal`.
 - **Agent keys keep working; keys made before this release keep a SHA-256 hash.** The key file's bare SHA-256 hashes are read as such and written back as `sha256:<hex>` the next time the file is saved, and an older release reads `token_hash` as an opaque string, so after any key change (create, revoke, policy edit) it still loads the file but no key authenticates. To go back to 0.3.x, stop Ferrowarden and run the new `ferrowarden keys untag-sha256` from this release's image before switching back ([docs/operations.md](docs/operations.md#keys-made-before-040-and-going-back-to-03x-the-key-file)): it takes the tag off in place, and the keys made by 0.3.x work again and every change made since stays; keys created after the upgrade do not work in 0.3.x. A token's hash cannot become SHA-384 without the token, so startup logs how many keys are still SHA-256; replace one (create a new key, then revoke the old one) to store SHA-384. A `token_hash` that is not one of these forms now stops the start, naming the entry.
 - **`policy_version` is now `sha384:` and 96 hex digits.** A `base` read from 0.3.x (bare SHA-256 hex) is still accepted for the same policy, so a script that holds one across the upgrade keeps working.
 - **The `kv_` ids in `vault_sync` events change once** (KV backend only), because they are HMAC-SHA-384 now. Ids in events written before the upgrade no longer match `GET /v1/admin/vault/excluded`.
@@ -473,7 +475,8 @@ First public release. Ferrowarden is a credential proxy for AI agents: credentia
 - **`/v1/unlock`** now accepts `X-Admin-Key` (as documented) and shares the admin rate limit; `Authorization: Bearer` still works.
 - **Forward responses** include a new `body_encoding` field (`"utf8"` or `"base64"`).
 
-[Unreleased]: https://github.com/mallard1983/ferrowarden/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/mallard1983/ferrowarden/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/mallard1983/ferrowarden/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/mallard1983/ferrowarden/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/mallard1983/ferrowarden/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mallard1983/ferrowarden/releases/tag/v0.1.0
