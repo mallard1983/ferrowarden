@@ -768,7 +768,9 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     //
     // Except when replacing it would leave clients too little time: a next CA
     // whose only fault is its names, that is in the published bundle and that
-    // permits every configured name the current CA permits, is kept when a
+    // permits the host name (`VW_HOSTNAME`: without it the switch would leave
+    // no certificate to serve) and every configured name the current CA
+    // permits, is kept when a
     // new one could not be in the bundle for `SWITCH_AFTER_PUBLISHED` before
     // the latest switch (`SWITCH_BEFORE_EXPIRY` before the current CA
     // expires), or the current CA has expired. Switching to a new one would
@@ -794,6 +796,10 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
         if now_s + secs_i64(SWITCH_AFTER_PUBLISHED) > latest_switch(&ca)
             && is_published(&config.ca_public_dir, &n.der)
             && missing.iter().all(|m| current_missing.contains(m))
+            && constraints::permits(
+                n.parts.name_constraints.as_ref(),
+                &San::Dns(config.hostname.clone()),
+            )
         {
             kept_without = missing;
             return None;
@@ -989,7 +995,11 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
                     ),
                 )?;
                 next = Some(n);
-            } else if !at_once && published_at.is_none_or(|t| switch_at(t, &ca, early) > now_s) {
+            } else if !at_once && switch_at(published_at.unwrap_or(now_s), &ca, early) > now_s {
+                // Without a record for it (lost, or written for another
+                // certificate) the next CA counts as published now; it is in
+                // the bundle an earlier run published, so at the latest
+                // switch it is switched to all the same.
                 let why = early_reason.clone().unwrap_or_else(|| {
                     format!(
                         "the internal CA {} expires on {}",

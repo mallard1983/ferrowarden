@@ -4299,6 +4299,41 @@ fn a_name_change_after_the_ca_expired_switches_to_the_published_next_ca() {
 }
 
 #[test]
+fn a_kept_next_ca_needs_the_host_name() {
+    // The host name changes after the CA expired: the published next CA does
+    // not permit it, so switching to it would leave no certificate to serve.
+    // It is replaced by a new CA, switched to at once, and the run issues the
+    // certificate for the new host name.
+    let (d, _) = after_prepare();
+    let first_next = next_ca(&d);
+    let c = config_with(
+        &d,
+        &[("VW_HOSTNAME", "vault.internal"), ("VW_EXTRA_SANS", LOCAL)],
+    );
+    let log = run_logged(&c, ca_end() + days(1)).unwrap();
+    assert!(log.contains("so it is removed"), "{log}");
+    assert!(!log.contains("but it is kept"), "{log}");
+    assert_ne!(current_ca(&d).der.as_ref(), first_next.der.as_ref());
+    assert_eq!(
+        cert_names(&read(&d, "vaultwarden.crt"))[0],
+        "DNS:vault.internal"
+    );
+}
+
+#[test]
+fn a_published_next_ca_without_its_record_is_switched_to_at_the_latest_switch() {
+    // The publication record is lost; the next CA is still in the bundle an
+    // earlier run published. A run at the latest switch (14 days before the
+    // end) switches to it instead of starting the 30 days again.
+    let (d, c) = after_prepare();
+    let next = next_ca(&d);
+    fs::remove_file(d.pki.join("ca-next.published")).unwrap();
+    let log = run_logged(&c, before_end(14)).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
+    assert_eq!(current_ca(&d).der.as_ref(), next.der.as_ref());
+}
+
+#[test]
 fn a_kept_next_ca_needs_every_name_the_current_one_permits() {
     // A name both CAs permit is dropped from the configuration and another
     // added: the next CA permits the new configuration's names no better than
