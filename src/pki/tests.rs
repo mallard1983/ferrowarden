@@ -3162,7 +3162,8 @@ fn the_publication_record_names_one_certificate_and_a_stale_one_is_overwritten()
     );
     // A record of another certificate (or garbage, or a SHA-384 of the right
     // one without its algorithm) says nothing about this one: it is written
-    // again, from this run.
+    // again, from this run, as `unknown` (the next CA is in the published
+    // bundle, so it was first published before this run).
     for stale in [
         format!("{} {}\n", secs(t0 - days(100)), "00".repeat(32)),
         format!(
@@ -3177,7 +3178,11 @@ fn the_publication_record_names_one_certificate_and_a_stale_one_is_overwritten()
         run_logged(&c, t0 + days(5)).unwrap();
         assert_eq!(
             String::from_utf8(read(&d, "ca-next.published")).unwrap(),
-            format!("{} {}\n", secs(t0 + days(5)), cert_digest(&next_ca(&d).der))
+            format!(
+                "{} {} unknown\n",
+                secs(t0 + days(5)),
+                cert_digest(&next_ca(&d).der)
+            )
         );
     }
     // Nothing to record without a next CA: a leftover file is removed.
@@ -4318,6 +4323,86 @@ fn a_kept_next_ca_needs_the_host_name() {
         cert_names(&read(&d, "vaultwarden.crt"))[0],
         "DNS:vault.internal"
     );
+}
+
+#[test]
+fn a_lost_record_does_not_start_a_new_overlap() {
+    // The publication record is lost 60 days before the end. The next CA is
+    // in the bundle an earlier run published, so it is recorded as found, of
+    // unknown first publication: the switch is the latest switch (14 days
+    // before the end), not 30 days after the run that found it.
+    let (d, c) = after_prepare();
+    let next = next_ca(&d);
+    let old = read(&d, "ca.crt");
+    fs::remove_file(d.pki.join("ca-next.published")).unwrap();
+    let log = run_logged(&c, before_end(60)).unwrap();
+    assert!(!log.contains("Switching"), "{log}");
+    assert!(
+        log.contains("had no record of when it was first published"),
+        "{log}"
+    );
+    assert!(log.contains(&date(secs(before_end(14)))), "{log}");
+    let record = fs::read_to_string(d.pki.join("ca-next.published")).unwrap();
+    assert!(record.trim_end().ends_with(" unknown"), "{record}");
+    // 30 days after that run: still waiting, and the log gives the same date.
+    let log = run_logged(&c, before_end(30)).unwrap();
+    assert!(log.contains("Not switching to the next CA"), "{log}");
+    assert!(log.contains(&date(secs(before_end(14)))), "{log}");
+    assert_eq!(read(&d, "ca.crt"), old);
+    run_logged(&c, before_end(14)).unwrap();
+    assert_eq!(current_ca(&d).der.as_ref(), next.der.as_ref());
+}
+
+#[test]
+fn a_lost_record_of_an_early_switch_counts_from_the_run_that_found_it() {
+    // A name added outside the renewal window has no latest switch nearby
+    // (the current CA ends in years): a lost record counts the overlap from
+    // the run that found the next CA without one, no earlier than the first
+    // publication, and never puts it off to the CA's end.
+    let d = dirs();
+    run_logged(&config(&d, LOCAL), base()).unwrap();
+    let c = config(&d, "localhost,127.0.0.1,vault.lan");
+    run_logged(&c, base() + days(1)).unwrap();
+    let next = next_ca(&d);
+    fs::remove_file(d.pki.join("ca-next.published")).unwrap();
+    let log = run_logged(&c, base() + days(10)).unwrap();
+    assert!(
+        log.contains("had no record of when it was first published"),
+        "{log}"
+    );
+    assert!(log.contains(&date(secs(base() + days(40)))), "{log}");
+    run_logged(&c, base() + days(31)).unwrap();
+    assert_ne!(current_ca(&d).der.as_ref(), next.der.as_ref());
+    run_logged(&c, base() + days(40)).unwrap();
+    assert_eq!(current_ca(&d).der.as_ref(), next.der.as_ref());
+}
+
+#[test]
+fn a_record_names_its_first_publication_or_says_it_is_unknown() {
+    let (d, _) = after_prepare();
+    let paths = Paths::new(&d.pki);
+    let next = next_ca(&d);
+    let at = secs(before_end(300));
+    write_next_published(&paths, at, &next, false, false).unwrap();
+    assert!(matches!(next_published(&paths, &next.der), Some(Published::At(t)) if t == at));
+    write_next_published(&paths, at, &next, true, true).unwrap();
+    let r = read_next_published(&paths, &next.der).unwrap();
+    assert!(r.unknown && r.pending && r.at == at);
+    assert!(matches!(
+        next_published(&paths, &next.der),
+        Some(Published::Unknown(_))
+    ));
+    // Anything else after the digest is not a record.
+    let digest = cert_digest(&next.der);
+    fs::write(
+        &paths.next_published,
+        format!(
+            "{at} {digest} pending unknown
+"
+        ),
+    )
+    .unwrap();
+    assert!(read_next_published(&paths, &next.der).is_none());
 }
 
 #[test]
