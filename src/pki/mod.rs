@@ -30,7 +30,8 @@
 //!    (`ca-next.crt`, `ca-next.key`) and published beside the current one, so
 //!    everything that trusts the published bundle trusts both before anything
 //!    changes.
-//! 2. **Switch**, when the CA has 90 days or less left: the next CA becomes
+//! 2. **Switch**, when the CA has 90 days or less left and the next CA has
+//!    been in the published bundle for 30 days (the overlap, below): it becomes
 //!    `ca.crt`/`ca.key`, the old certificate is added to `ca-previous.crt` (its
 //!    key is deleted) so leaves signed before the switch still verify, and the
 //!    Vaultwarden certificate is issued again under the new CA.
@@ -45,7 +46,12 @@
 //! phases, without waiting for its expiry: a next CA with the configured
 //! algorithm is prepared and published at once, and the switch happens once it
 //! has been in the published bundle for 30 days, so clients have time to
-//! import it. The 30 days count from the first run that found that exact next
+//! import it. That overlap applies to every switch, an expiry renewal
+//! included: a switch never happens before the next CA has been published
+//! for 30 days, nor on the run that first published it. It is cut short only
+//! so that the current CA is not left closer than 14 days to its expiry (a
+//! switch needs a run, and the server certificate ends with its CA), and an
+//! expired CA is replaced at once: it is never kept to wait out the overlap. The 30 days count from the first run that found that exact next
 //! CA in the published bundle, recorded in `ca-next.published` (the time and
 //! the SHA-384 of its certificate, tagged), not from when it was made: a run that wrote
 //! the next CA and died before publishing it has given clients nothing. The
@@ -75,11 +81,15 @@
 //! CA whose constraints do not permit every configured name is replaced like a
 //! CA with the wrong algorithm (a next CA that permits them, published at
 //! once, switched to on the first run on or after the date the run logs: 30
-//! days after its first publication, or earlier when the current CA enters its
-//! 90-day switch window); until then the server certificate carries only the
+//! days after its first publication, or 14 days before the current CA expires
+//! if that is earlier); until then the server certificate carries only the
 //! names the current CA permits, and the run says which wait and until when.
 //! A next CA that does not permit them (the names changed again) has signed
-//! nothing and is removed, like one with the wrong algorithm. A CA without
+//! nothing and is removed, like one with the wrong algorithm, unless a
+//! replacement could not get its 30 days before the latest switch: then a
+//! published next CA that permits every configured name the current CA
+//! permits is kept and switched to as planned, so devices that imported it
+//! keep working, and the new names wait for the CA prepared after it. A CA without
 //! the extension (every CA earlier releases made) permits every name; it gets
 //! constraints when it is next replaced. A certificate is never signed with a
 //! name its CA does not permit, and a primary host name the CA does not permit
@@ -141,11 +151,21 @@ const RENEW_WITHIN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub(crate) const CA_RENEW_WITHIN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// The next CA replaces the current one when it has this much time left or less.
 const CA_SWITCH_WITHIN: Duration = Duration::from_secs(90 * 24 * 60 * 60);
-/// A next CA made because the configured algorithm changed replaces the
-/// current one once it has been published this long (counted from the first
-/// run that found it in the published bundle, `ca-next.published`): time for
-/// clients to import the bundle that holds it.
-const ALGORITHM_SWITCH_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// The overlap: a next CA replaces the current one only once it has been
+/// published this long (counted from the first run that found it in the
+/// published bundle, `ca-next.published`), whatever the reason for the switch:
+/// time for clients to import the bundle that holds it. The exceptions switch
+/// at once: a current CA that has expired (nothing trusts it; it is never kept
+/// to wait out the overlap) and going back from ML-DSA-87 to ECDSA P-384.
+const SWITCH_AFTER_PUBLISHED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// The overlap is cut short rather than let the current CA come this close to
+/// its expiry: a switch happens only on a run (`docker compose up`), and a
+/// current CA that expires before one comes takes the server certificate with
+/// it, for every client. A next CA first published later than
+/// `SWITCH_AFTER_PUBLISHED + SWITCH_BEFORE_EXPIRY` before the current CA
+/// expires is switched to on the first run on or after this point (and never
+/// on the run that first published it).
+const SWITCH_BEFORE_EXPIRY: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 /// A CA made by this code is named `ferrowarden-internal-ca-YYYY` (its
 /// creation year), so two CAs in one bundle never share a subject (path
@@ -160,6 +180,8 @@ const CA_NEXT_KEY: &str = "ca-next.key";
 const CA_PREVIOUS_CRT: &str = "ca-previous.crt";
 /// When the current next CA was first published:
 /// `<unix seconds> <tagged SHA-384 of its certificate DER, `sha384:<hex>`>`, followed by
+/// ` unknown` when a run found it in the published bundle without a record
+/// (the time is then when it was found, not its first publication), and by
 /// ` pending` from just before the bundle is written until just after.
 const CA_NEXT_PUBLISHED: &str = "ca-next.published";
 /// Held by a run for its whole length, so two runs never interleave.
@@ -745,6 +767,20 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     // when one is due, by the same rule as for any CA, so a run that died
     // after the removals and the next run end in the same state as one that
     // did not.
+    //
+    // Except when replacing it would leave clients too little time: a next CA
+    // whose only fault is its names, that is in the published bundle and that
+    // permits the host name (`VW_HOSTNAME`: without it the switch would leave
+    // no certificate to serve) and every configured name the current CA
+    // permits, is kept when a
+    // new one could not be in the bundle for `SWITCH_AFTER_PUBLISHED` before
+    // the latest switch (`SWITCH_BEFORE_EXPIRY` before the current CA
+    // expires), or the current CA has expired. Switching to a new one would
+    // cut off every client that imported this one, for names that did not
+    // change too. This one is
+    // switched to as usual; the names it does not permit wait for the CA
+    // prepared after the switch.
+    let mut kept_without: Vec<String> = Vec::new();
     let unfit = next.as_ref().and_then(|n| {
         if n.key.algorithm() != config.algorithm.key_algorithm() {
             return Some(format!(
@@ -755,13 +791,45 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
             ));
         }
         let missing = config.not_permitted_by(&n.parts);
-        (!missing.is_empty()).then(|| {
-            format!(
-                "does not permit {} (its name constraints were set from the names configured when it was made)",
-                missing.join(", ")
+        if missing.is_empty() {
+            return None;
+        }
+        let current_missing = config.not_permitted_by(&ca.parts);
+        if now_s + secs_i64(SWITCH_AFTER_PUBLISHED) > latest_switch(&ca)
+            && is_published(&config.ca_public_dir, &n.der)
+            && missing.iter().all(|m| current_missing.contains(m))
+            && constraints::permits(
+                n.parts.name_constraints.as_ref(),
+                &San::Dns(config.hostname.clone()),
             )
-        })
+        {
+            kept_without = missing;
+            return None;
+        }
+        Some(format!(
+            "does not permit {} (its name constraints were set from the names configured when it was made)",
+            missing.join(", ")
+        ))
     });
+    if let Some(n) = next.as_ref().filter(|_| !kept_without.is_empty()) {
+        say(
+            log,
+            &format!(
+                "[certs] The next CA {} does not permit {} (its name constraints were set from the names configured when it was made), but it is kept: the internal CA {} {}, too soon for a replacement to be in the published ca.crt bundle for {} days before the switch, which happens no later than {} days before that, and clients that imported this one would lose access. It replaces the current CA as planned; {} are added by the CA prepared after that",
+                ca_name(&n.parts),
+                kept_without.join(", "),
+                ca_name(&ca.parts),
+                if ca.parts.not_after <= now_s {
+                    format!("expired on {}", date(ca.parts.not_after))
+                } else {
+                    format!("expires on {}", date(ca.parts.not_after))
+                },
+                SWITCH_AFTER_PUBLISHED.as_secs() / 86_400,
+                SWITCH_BEFORE_EXPIRY.as_secs() / 86_400,
+                kept_without.join(", "),
+            ),
+        )?;
+    }
     if let Some((why, n)) = unfit.and_then(|why| next.take().map(|n| (why, n))) {
         say(
             log,
@@ -869,12 +937,13 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
             say(
                 log,
                 &format!(
-                    "[certs] The internal CA {} expires on {} ({} days left). Created the next CA ({}) and added it to the published ca.crt bundle. Anyone who imported ca.crt (a browser, an operating system trust store, another service) must import the published bundle now; the switch to the new CA happens when the current one has {} days left",
+                    "[certs] The internal CA {} expires on {} ({} days left). Created the next CA ({}) and added it to the published ca.crt bundle. Anyone who imported ca.crt (a browser, an operating system trust store, another service) must import the published bundle now; the switch to the new CA happens when the current one has {} days left, and no sooner than {} days after the bundle is published",
                     ca_name(&ca.parts),
                     date(ca.parts.not_after),
                     remaining / 86_400,
                     ca_name(&created.parts),
-                    CA_SWITCH_WITHIN.as_secs() / 86_400
+                    CA_SWITCH_WITHIN.as_secs() / 86_400,
+                    SWITCH_AFTER_PUBLISHED.as_secs() / 86_400
                 ),
             )?;
         }
@@ -882,35 +951,33 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
         next_created_now = true;
     }
 
-    // Phase 2, switch: the CA ends within 90 days (or has ended) and a next CA
-    // exists. A next CA made in this very run is switched to at once only if
-    // the current CA has already expired; otherwise clients get one run (the
-    // next start) to pick up the bundle first.
+    // Phase 2, switch: the CA ends within 90 days (or has ended), or its
+    // algorithm is not the configured one, or its name constraints do not
+    // permit every configured name (and the next CA has the configured
+    // algorithm and permits them all). Whatever the reason, the switch waits
+    // until the next CA has been in the published bundle for
+    // `SWITCH_AFTER_PUBLISHED`, counted from the run that first found it
+    // there (`ca-next.published`), not from when it was made: a next CA
+    // written by a run that died before publishing it has not given clients
+    // any time, and one made in this very run has given them none. An expired
+    // CA, and an ML-DSA-87 CA that is given up for ECDSA P-384, are replaced
+    // at once (nothing waits to be published): an expired CA is never kept to
+    // wait out the overlap.
     let mut renewed = false;
-    //
-    // Besides that, a CA whose algorithm is not the configured one, or whose
-    // name constraints do not permit every configured name, is switched out
-    // once the next CA (with the configured algorithm, permitting every
-    // configured name) has been in the published bundle for
-    // `ALGORITHM_SWITCH_AFTER`, counted from the run that
-    // first found it there (`ca-next.published`), not from when it was made:
-    // a next CA written by a run that died before publishing it has not given
-    // clients any time. An expired CA, and an ML-DSA-87 CA that is given up for
-    // ECDSA P-384, are replaced at once (nothing waits to be published).
     let at_once = expired || rollback;
-    let expiry_due = remaining <= secs_i64(CA_SWITCH_WITHIN) && (expired || !next_created_now);
+    let expiry_due = remaining <= secs_i64(CA_SWITCH_WITHIN);
     let early_reason = early_switch_reason(config, &ca);
-    let algorithm_due = early_reason.is_some()
-        && (rollback || !next_created_now)
-        && next.as_ref().is_some_and(|n| {
-            n.key.algorithm() == config.algorithm.key_algorithm()
-                && config.not_permitted_by(&n.parts).is_empty()
-        });
-    if expiry_due || algorithm_due {
+    let early = replaces_early(config, &ca, next.as_ref());
+    // A next CA made in this run waits for the next run (unless the switch is
+    // at once): it says when the switch happens once the bundle is published.
+    if (expiry_due || early) && (at_once || !next_created_now) {
         if let Some(n) = next.take() {
-            // When this next CA was first published; `None` until a run that
-            // finds it in the bundle writes the file (at its end).
-            let published_at = next_published_at(&paths, &n.der);
+            // When this next CA was first published. Without a record for it
+            // (lost, or written for another certificate) while it is in the
+            // bundle an earlier run published, the time is unknown: a renewal
+            // gets the latest switch, never a new overlap counted from this
+            // run (see `Published::Unknown`).
+            let published = next_published(&paths, &n.der).unwrap_or(Published::Unknown(now_s));
             if n.parts.not_before > now_s {
                 // A CA that is not valid yet cannot sign anything now.
                 say(
@@ -933,17 +1000,20 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
                     ),
                 )?;
                 next = Some(n);
-            } else if !expiry_due
-                && !rollback
-                && published_at.is_none_or(|t| t + secs_i64(ALGORITHM_SWITCH_AFTER) > now_s)
-            {
+            } else if !at_once && switch_at(published, &ca, early) > now_s {
+                let why = early_reason.clone().unwrap_or_else(|| {
+                    format!(
+                        "the internal CA {} expires on {}",
+                        ca_name(&ca.parts),
+                        date(ca.parts.not_after)
+                    )
+                });
                 say(
                     log,
                     &format!(
-                        "[certs] Not switching to the next CA {} yet: {}. The switch happens on the first run on or after {}, 30 days after the next CA was published (or when the current CA has 90 days left, if that is earlier)",
+                        "[certs] Not switching to the next CA {} yet: {why}. The switch happens on the first run on or after {}",
                         ca_name(&n.parts),
-                        early_reason.as_deref().unwrap_or("the current CA is still valid"),
-                        date(algorithm_switch_at(published_at.unwrap_or(now_s), &ca))
+                        switch_when(published, &ca, early),
                     ),
                 )?;
                 next = Some(n);
@@ -1077,12 +1147,18 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     // earlier run that died after publishing keeps that run's time.
     let first_published = match (first_published, next.as_ref()) {
         (Some(staged), Some(n)) => {
-            let at = match staged {
-                Staged::Recovered(at) => at,
-                Staged::New(at) => unix_secs(clock())?.max(at),
+            // The record as staged, confirmed (`New` with the time read now).
+            let (at, published) = match staged {
+                Staged::New(at) => {
+                    let at = unix_secs(clock())?.max(at);
+                    (at, Published::At(at))
+                }
+                Staged::Recovered(at, published) => (at, published),
+                Staged::Found(at) => (at, Published::Unknown(at)),
             };
-            write_next_published(&paths, at, n, false)?;
-            Some(at)
+            let unknown = matches!(published, Published::Unknown(_));
+            write_next_published(&paths, at, n, unknown, false)?;
+            Some((staged, published))
         }
         _ => None,
     };
@@ -1096,56 +1172,93 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     )?;
     // The deadline for clients, said on the run that published the next CA,
     // from the time it recorded.
-    if let (Some(at), Some(n)) = (first_published, next.as_ref()) {
-        if early_switch_reason(config, &ca).is_some() {
-            say(
-                log,
-                &format!(
-                    "[certs] The next CA {} ({}) is now in the published ca.crt bundle. Anyone who imported ca.crt (a browser, an operating system trust store, another service) must import the published bundle now; the switch to the new CA happens on the first run on or after {}, so clients have time to take the bundle",
-                    ca_name(&n.parts),
-                    n.key.algorithm().label(),
-                    date(algorithm_switch_at(at, &ca))
-                ),
-            )?;
-        }
+    let early = replaces_early(config, &ca, next.as_ref());
+    if let (Some((staged, published)), Some(n)) = (first_published, next.as_ref()) {
+        let found = if matches!(staged, Staged::Found(_)) {
+            format!(
+                " (it was there already, but {} had no record of when it was first published)",
+                CA_NEXT_PUBLISHED
+            )
+        } else {
+            String::new()
+        };
+        say(
+            log,
+            &format!(
+                "[certs] The next CA {} ({}) is now in the published ca.crt bundle{found}. Anyone who imported ca.crt (a browser, an operating system trust store, another service) must import the published bundle now; the switch to the new CA happens on the first run on or after {}",
+                ca_name(&n.parts),
+                n.key.algorithm().label(),
+                switch_when(published, &ca, early)
+            ),
+        )?;
     }
+    // Whether the next CA permits what the current one does not (it does not
+    // when it was kept for the overlap, above).
+    let next_permits = |san: &San| {
+        next.as_ref()
+            .is_some_and(|n| constraints::permits(n.parts.name_constraints.as_ref(), san))
+    };
     if !left_out.is_empty() {
-        // When the next CA, which permits every configured name, replaces the
-        // current one: from its publication record (written by this run or
-        // an earlier one).
-        let next_name = next.as_ref().map_or_else(
-            || "The next CA".to_string(),
-            |n| format!("The next CA {}", ca_name(&n.parts)),
-        );
-        let when = next
-            .as_ref()
-            .and_then(|n| first_published.or_else(|| next_published_at(&paths, &n.der)))
-            .map_or_else(
-                || "when it replaces the current CA".to_string(),
-                |at| {
-                    format!(
-                        "when it replaces the current CA, on the first run on or after {}",
-                        date(algorithm_switch_at(at, &ca))
-                    )
-                },
-            );
         let (them, they_are) = if left_out.len() == 1 {
             ("it", "it is")
         } else {
             ("them", "they are")
         };
+        let after = if left_out.iter().all(|s| next_permits(&s.san)) {
+            // When the next CA replaces the current one: from its publication
+            // record (written by this run or an earlier one).
+            let next_name = next.as_ref().map_or_else(
+                || "The next CA".to_string(),
+                |n| format!("The next CA {}", ca_name(&n.parts)),
+            );
+            let when = next
+                .as_ref()
+                .and_then(|n| {
+                    first_published
+                        .map(|(_, p)| p)
+                        .or_else(|| next_published(&paths, &n.der))
+                })
+                .map_or_else(
+                    || "when it replaces the current CA".to_string(),
+                    |published| {
+                        format!(
+                            "when it replaces the current CA, on the first run on or after {}",
+                            switch_when(published, &ca, early)
+                        )
+                    },
+                );
+            format!("{next_name}, in the published ca.crt bundle, permits {them}; {they_are} added {when}")
+        } else if next.is_none() {
+            // The run that switched to a next CA kept for the overlap.
+            format!(
+                "A next CA that permits {them} is made on the next run; {they_are} added when it replaces the current CA, {} days after it is first published",
+                SWITCH_AFTER_PUBLISHED.as_secs() / 86_400
+            )
+        } else {
+            format!(
+                "The next CA does not permit {them} either (it was kept, see above); {they_are} added by the CA prepared after it replaces the current one, {} days after that CA is first published",
+                SWITCH_AFTER_PUBLISHED.as_secs() / 86_400
+            )
+        };
         say(
             log,
             &format!(
-                "[certs] Left {} out of the Vaultwarden certificate for now: the internal CA {} does not permit {them} (its name constraints were set from the names configured when it was made, and a certificate with a name its CA does not permit is refused by every client). {next_name}, in the published ca.crt bundle, permits {them}; {they_are} added {when}",
+                "[certs] Left {} out of the Vaultwarden certificate for now: the internal CA {} does not permit {them} (its name constraints were set from the names configured when it was made, and a certificate with a name its CA does not permit is refused by every client). {after}",
                 san_string(&left_out),
                 ca_name(&ca.parts),
             ),
         )?;
     }
     if hostname_refused {
+        let after = if next_permits(&San::Dns(config.hostname.clone())) {
+            "The next CA, which permits it, is in the published ca.crt bundle; the certificate is issued when it replaces the current CA (see the lines above)"
+        } else if next.is_none() {
+            "A next CA that permits it is made on the next run; the certificate is issued when it replaces the current CA"
+        } else {
+            "The next CA does not permit it either (it was kept, see above); the certificate is issued under the CA prepared after it replaces the current one"
+        };
         bail!(
-            "the internal CA {} does not permit the host name {} (VW_HOSTNAME), so no Vaultwarden certificate was issued: one without it would not serve Vaultwarden. The next CA, which permits it, is in the published ca.crt bundle; the certificate is issued when it replaces the current CA (see the lines above). To use the new host name sooner, start over with a new CA: remove ca.crt and ca.key and run again (every client that imported the old ca.crt must import the new one)",
+            "the internal CA {} does not permit the host name {} (VW_HOSTNAME), so no Vaultwarden certificate was issued: one without it would not serve Vaultwarden. {after}. To use the new host name sooner, start over with a new CA: remove ca.crt and ca.key and run again (every client that imported the old ca.crt must import the new one)",
             ca_name(&ca.parts),
             config.hostname
         );
@@ -1409,12 +1522,29 @@ fn load_previous_ca(
     Ok(kept)
 }
 
-/// `ca-next.published`: when the next CA was first published, and whether
-/// that is still pending (written just before the bundle, by a run that may
-/// have died before writing the bundle).
+/// `ca-next.published`: when the next CA was first published (or, when
+/// `unknown`, when a run found it in the published bundle without a record),
+/// and whether that is still pending (written just before the bundle, by a run
+/// that may have died before writing the bundle).
 struct NextPublished {
     at: i64,
+    unknown: bool,
     pending: bool,
+}
+
+/// When a next CA was first published, as the switch date is counted from it.
+#[derive(Debug, Clone, Copy)]
+enum Published {
+    /// First published at this time.
+    At(i64),
+    /// In the bundle an earlier run published, but when it was first
+    /// published is not known (`ca-next.published` was lost, or names another
+    /// certificate); the time is when a run found it so. A renewal gets the
+    /// latest switch, not a new overlap from that run. A switch before the
+    /// renewal window (algorithm or names) has no such date to wait for: its
+    /// overlap counts from that run, which is no earlier than the first
+    /// publication.
+    Unknown(i64),
 }
 
 /// The record for `next_der` in `ca-next.published`: `None` when the file is
@@ -1429,22 +1559,34 @@ fn read_next_published(paths: &Paths, next_der: &CertificateDer<'_>) -> Option<N
     if recorded != Tagged::of(recorded.algorithm(), next_der.as_ref()) {
         return None;
     }
-    let pending = match fields.next() {
+    let mut flag = fields.next();
+    let unknown = flag == Some("unknown");
+    if unknown {
+        flag = fields.next();
+    }
+    let pending = match flag {
         None => false,
         Some("pending") => true,
         Some(_) => return None,
     };
-    fields
-        .next()
-        .is_none()
-        .then_some(NextPublished { at, pending })
+    fields.next().is_none().then_some(NextPublished {
+        at,
+        unknown,
+        pending,
+    })
 }
 
 /// When `next_der` was first published. A pending record counts too: the
 /// switch also needs the next CA to be in the published bundle, and a pending
 /// record of a next CA that is there is of a run that died after writing it.
-fn next_published_at(paths: &Paths, next_der: &CertificateDer<'_>) -> Option<i64> {
-    read_next_published(paths, next_der).map(|r| r.at)
+fn next_published(paths: &Paths, next_der: &CertificateDer<'_>) -> Option<Published> {
+    read_next_published(paths, next_der).map(|r| {
+        if r.unknown {
+            Published::Unknown(r.at)
+        } else {
+            Published::At(r.at)
+        }
+    })
 }
 
 /// The hash `ca-next.published` records of a certificate: `sha384:<hex>` of
@@ -1470,19 +1612,111 @@ fn early_switch_reason(config: &PkiConfig, ca: &Ca) -> Option<String> {
     let missing = config.not_permitted_by(&ca.parts);
     (!missing.is_empty()).then(|| {
         format!(
-            "the internal CA {} does not permit {}, which the next CA permits",
+            "the internal CA {} does not permit {}",
             ca_name(&ca.parts),
             missing.join(", ")
         )
     })
 }
 
-/// The first run on or after which a CA with the wrong algorithm (or names)
-/// is switched out: `ALGORITHM_SWITCH_AFTER` after the next CA was first published, or
-/// when the current CA reaches its switch window, if that is earlier.
-fn algorithm_switch_at(published_at: i64, ca: &Ca) -> i64 {
-    (published_at + secs_i64(ALGORITHM_SWITCH_AFTER))
-        .min(ca.parts.not_after - secs_i64(CA_SWITCH_WITHIN))
+/// Whether `ca` is replaced before its renewal window, by `next`: the current
+/// CA's algorithm is not the configured one or it does not permit every
+/// configured name, and `next` has the configured algorithm and permits them
+/// all.
+fn replaces_early(config: &PkiConfig, ca: &Ca, next: Option<&Ca>) -> bool {
+    early_switch_reason(config, ca).is_some()
+        && next.is_some_and(|n| {
+            n.key.algorithm() == config.algorithm.key_algorithm()
+                && config.not_permitted_by(&n.parts).is_empty()
+        })
+}
+
+/// The first run on or after which the current CA is switched out for a next
+/// CA first published at `published`: `SWITCH_AFTER_PUBLISHED` after that
+/// (the overlap), and for a renewal (`early` false: the CA is replaced only
+/// because it is ending) not before the CA reaches its switch window. Never
+/// later than `SWITCH_BEFORE_EXPIRY` before the current CA expires: a next CA
+/// published too late for the whole overlap gets the time that is left. A
+/// next CA whose first publication is not known gets that latest switch for a
+/// renewal, and for an early switch the overlap from the run that found it
+/// (`Published::Unknown`).
+fn switch_at(published: Published, ca: &Ca, early: bool) -> i64 {
+    let published_at = match published {
+        Published::At(at) => at,
+        Published::Unknown(_) if !early => return latest_switch(ca),
+        Published::Unknown(found) => found,
+    };
+    let after_overlap = published_at + secs_i64(SWITCH_AFTER_PUBLISHED);
+    let at = if early {
+        after_overlap
+    } else {
+        after_overlap.max(ca.parts.not_after - secs_i64(CA_SWITCH_WITHIN))
+    };
+    at.min(latest_switch(ca))
+}
+
+/// The latest a switch is put off to: `SWITCH_BEFORE_EXPIRY` before the
+/// current CA expires.
+fn latest_switch(ca: &Ca) -> i64 {
+    ca.parts.not_after - secs_i64(SWITCH_BEFORE_EXPIRY)
+}
+
+/// The day a switch happens, as a message says it: the date and why that
+/// date (the overlap, the switch window, or the current CA's expiry when that
+/// cuts the overlap short).
+fn switch_when(published: Published, ca: &Ca, early: bool) -> String {
+    let at = switch_at(published, ca, early);
+    let overlap_days = SWITCH_AFTER_PUBLISHED.as_secs() / 86_400;
+    let published_at = match published {
+        Published::At(at) => at,
+        Published::Unknown(_) if !early => {
+            return format!(
+                "{} ({} days before the current CA {} expires on {}: when the next CA was first published is not known, so it is not given a new {overlap_days} days, and the switch is put off as late as it goes)",
+                date(at),
+                SWITCH_BEFORE_EXPIRY.as_secs() / 86_400,
+                ca_name(&ca.parts),
+                date(ca.parts.not_after)
+            );
+        }
+        Published::Unknown(found) => {
+            let after = found + secs_i64(SWITCH_AFTER_PUBLISHED);
+            if after <= latest_switch(ca) {
+                return format!(
+                    "{}, {overlap_days} days after the run that found the next CA in the published bundle without a record of when it was first published",
+                    date(at)
+                );
+            }
+            found
+        }
+    };
+    if published_at + secs_i64(SWITCH_AFTER_PUBLISHED) > latest_switch(ca) {
+        // Past already: the next run, never the one that published it.
+        let day = if at < published_at {
+            format!(
+                "{} (on a later run than the one that published it)",
+                date(published_at)
+            )
+        } else {
+            date(at)
+        };
+        format!(
+            "{day} ({} days before the current CA {} expires on {}: the switch is not put off closer to its expiry, so clients have until then to import the published ca.crt bundle, not the usual {overlap_days} days)",
+            SWITCH_BEFORE_EXPIRY.as_secs() / 86_400,
+            ca_name(&ca.parts),
+            date(ca.parts.not_after)
+        )
+    } else if at == published_at + secs_i64(SWITCH_AFTER_PUBLISHED) {
+        format!(
+            "{}, {overlap_days} days after the next CA was first published",
+            date(at)
+        )
+    } else {
+        format!(
+            "{}, when the current CA has {} days left",
+            date(at),
+            CA_SWITCH_WITHIN.as_secs() / 86_400
+        )
+    }
 }
 
 /// A first publication that `stage_next_published` marked pending.
@@ -1491,15 +1725,24 @@ enum Staged {
     /// This run publishes the next CA first; `run` confirms the record with
     /// the time the bundle was written, read again then.
     New(i64),
-    /// An earlier run published it and died before confirming: its time.
-    Recovered(i64),
+    /// An earlier run published it and died before confirming: the time it
+    /// recorded, and what that time is.
+    Recovered(i64, Published),
+    /// No record for it, but the published bundle already holds it (the
+    /// record was lost, or names another certificate): recorded as `unknown`,
+    /// with the time it was found.
+    Found(i64),
 }
 
 /// Just before the bundle is published: the time this run records as the first
 /// publication of the next CA, marked pending in `ca-next.published` (`run`
 /// confirms it once the bundle is written), or `None` when the record stands.
 ///
-/// - No record (none yet, or it was lost): now.
+/// - No record (none yet, or it was lost) and the published bundle does not
+///   hold the next CA: now.
+/// - No record and the bundle holds it: its first publication is not known,
+///   so it is recorded as `unknown` (with now, when it was found). It gets the
+///   latest switch, never a new overlap counted from now.
 /// - A pending record and the published bundle holds the next CA: the run that
 ///   wrote the record died after publishing, so its time stands.
 /// - A pending record and the bundle does not hold the next CA: that run died
@@ -1528,23 +1771,39 @@ fn stage_next_published(
         }
         return Ok(None);
     };
-    let staged = match read_next_published(paths, &n.der) {
-        None => Staged::New(now_s),
-        Some(r) if r.pending && is_published(public_dir, &n.der) => Staged::Recovered(r.at),
-        Some(r) if r.pending => Staged::New(now_s),
+    let in_bundle = is_published(public_dir, &n.der);
+    let (staged, at, unknown) = match read_next_published(paths, &n.der) {
+        None if in_bundle => (Staged::Found(now_s), now_s, true),
+        None => (Staged::New(now_s), now_s, false),
+        Some(r) if r.pending && in_bundle => {
+            let published = if r.unknown {
+                Published::Unknown(r.at)
+            } else {
+                Published::At(r.at)
+            };
+            (Staged::Recovered(r.at, published), r.at, r.unknown)
+        }
+        Some(r) if r.pending => (Staged::New(now_s), now_s, false),
         Some(_) => return Ok(None),
     };
-    let (Staged::New(at) | Staged::Recovered(at)) = staged;
-    write_next_published(paths, at, n, true)?;
+    write_next_published(paths, at, n, unknown, true)?;
     Ok(Some(staged))
 }
 
-/// Write `ca-next.published` for `next`: `at`, the certificate's digest, and
-/// `pending` until the bundle holding it is written.
-fn write_next_published(paths: &Paths, at: i64, next: &Ca, pending: bool) -> Result<()> {
+/// Write `ca-next.published` for `next`: `at`, the certificate's digest,
+/// `unknown` when `at` is when it was found in the bundle rather than its
+/// first publication, and `pending` until the bundle holding it is written.
+fn write_next_published(
+    paths: &Paths,
+    at: i64,
+    next: &Ca,
+    unknown: bool,
+    pending: bool,
+) -> Result<()> {
     let line = format!(
-        "{at} {}{}\n",
+        "{at} {}{}{}\n",
         cert_digest(&next.der),
+        if unknown { " unknown" } else { "" },
         if pending { " pending" } else { "" }
     );
     // data-inventory: pki-ca-next
