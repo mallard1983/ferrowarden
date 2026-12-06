@@ -2,6 +2,7 @@ pub mod forward;
 pub mod placeholder;
 pub mod scrub;
 pub mod substitute;
+pub mod url_shape;
 
 pub use forward::{render_response, send_request, ForwardLimits, UpstreamResponse};
 pub use substitute::{

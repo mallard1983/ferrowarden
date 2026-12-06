@@ -105,6 +105,8 @@ services:
       # (a card is only sent over https), and kv-server serves the KV stack's
       # API with it. Test stack only.
       VW_EXTRA_SANS: "mock-api,kv-server"
+      # No PKI_PERMITTED_DOMAINS: the CA is limited to the names above (name
+      # constraints, docs/tls.md), and the test stack never adds one.
     restart: "no"
 
   # ── TLS terminator for Vaultwarden ──────────────────────────────────────────
@@ -489,7 +491,7 @@ services:
   # The KV backend's store (docs/kv-backend.md), in server mode: raft storage on
   # a volume, TLS with the internal CA's certificate (the name kv-server is one
   # of its SANs), and a real init and unseal, done by kv-setup. One service for
-  # both servers: KV_SERVER_IMAGE picks the image (openbao/openbao:2.7.2 by
+  # both servers: KV_SERVER_IMAGE picks the image (openbao/openbao:2.7.3 by
   # default; scripts/dev-setup.* sets hashicorp/vault:2.2.1 for
   # FERROWARDEN_TEST_KV=vault) and docker/kv-server-entrypoint.sh starts the
   # binary the image has (`bao` or `vault`).

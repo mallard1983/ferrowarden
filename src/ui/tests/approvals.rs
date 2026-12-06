@@ -171,10 +171,11 @@ async fn the_detail_page_shows_what_the_agent_asked_for_and_never_a_value() {
     ] {
         assert!(r.body.contains(needle), "{needle}\n{}", r.body);
     }
-    // The URL as sent, with its placeholders, escaped; the path without query.
+    // The URL as sent, with its placeholders; the parser percent-encodes the
+    // markup, and the page escapes whatever is left.
     assert!(r.body.contains("{{vault:pve_root}}"));
     assert!(!r.body.contains("<img"), "escaped");
-    assert!(r.body.contains("&#60;img") || r.body.contains("&lt;img"));
+    assert!(r.body.contains("%3Cimg"), "{}", r.body);
     // Four presets, 15 minutes selected.
     for m in [5, 15, 60, 240] {
         assert!(

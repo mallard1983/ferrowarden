@@ -8,7 +8,7 @@
 //! it was given for a harmless-looking one, and an approval cannot be reused
 //! for a later request that happens to look the same to a person.
 //!
-//! The fingerprint is a SHA-256 over the agent key's id, the method, the full
+//! The fingerprint is a SHA-384 over the agent key's id, the method, the full
 //! URL before substitution, the header names and values before substitution
 //! (sorted by name), the body before substitution, the `capture` entries, and
 //! the card items the request uses with the values it uses, and the vault

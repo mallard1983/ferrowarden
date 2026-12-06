@@ -50,7 +50,7 @@
 # The KV stack (FERROWARDEN_TEST_KV set) needs no Vaultwarden. It:
 #   1. generates the admin key, the notifier token and the metrics token if
 #      they are missing
-#   2. starts kv-server (OpenBao 2.7.2 or HashiCorp Vault 2.2.1: server mode,
+#   2. starts kv-server (OpenBao 2.7.3 or HashiCorp Vault 2.2.1: server mode,
 #      raft storage, TLS from the internal CA)
 #   3. runs kv-seed-prep and kv-setup: init and unseal, KV v2 at secret/, AppRole, userpass, the
 #      documented policies (read-only, and with the write section for the managed
@@ -90,6 +90,23 @@ set -e
 
 COMPOSE="docker compose -f docker-compose.test.yml"
 SECRETS_DIR="./secrets-test"
+
+# The admin key goes to curl in a header file, never on the command line (where
+# `ps` shows it to every local user). The file is made on demand, in a private
+# directory (mode 700, the file mode 600) that is removed when the script ends.
+HDR_DIR="$(mktemp -d)"
+chmod 700 "$HDR_DIR"
+trap 'rm -rf "$HDR_DIR"' EXIT
+
+# Print the path of a file holding the `X-Admin-Key` header, for `curl -H @file`.
+admin_header_file() {
+    ( umask 077; printf 'X-Admin-Key: %s\n' "$(tr -d '\r\n' < "$SECRETS_DIR/ferrowarden_admin_key")" > "$HDR_DIR/admin-key" )
+    if command -v cygpath > /dev/null 2>&1; then
+        cygpath -m "$HDR_DIR/admin-key"
+    else
+        printf '%s\n' "$HDR_DIR/admin-key"
+    fi
+}
 
 # vault-setup runs as this user so it can write into ./secrets-test (see
 # docker-compose.test.yml). Ignored by Docker Desktop.
@@ -236,7 +253,7 @@ print(''.join(secrets.choice(chars) for _ in range(32)), end='')
 # clock. Each request is bounded too, so one that hangs cannot stall the wait.
 wait_ready() {
     local name="$1" url="$2" deadline=$(( $(date +%s) + 90 ))
-    until curl -sf --max-time 5 "$url/v1/admin/status"         -H "X-Admin-Key: $(cat "$SECRETS_DIR/ferrowarden_admin_key")" > /dev/null 2>&1; do
+    until curl -sf --max-time 5 "$url/v1/admin/status" -H "@$(admin_header_file)" > /dev/null 2>&1; do
         if [ "$(date +%s)" -ge "$deadline" ]; then
             echo "  ERROR: $name did not become ready within 90s" >&2
             $COMPOSE logs "$name" >&2
@@ -253,12 +270,12 @@ setup_kv() {
     # absence) is put back when the script ends.
     if [ "${KV_SERVER_IMAGE+set}" = "set" ]; then
         KV_SERVER_IMAGE_CALLER="$KV_SERVER_IMAGE"
-        trap 'KV_SERVER_IMAGE="$KV_SERVER_IMAGE_CALLER"; export KV_SERVER_IMAGE' EXIT
+        trap 'KV_SERVER_IMAGE="$KV_SERVER_IMAGE_CALLER"; export KV_SERVER_IMAGE; rm -rf "$HDR_DIR"' EXIT
     else
-        trap 'unset KV_SERVER_IMAGE' EXIT
+        trap 'unset KV_SERVER_IMAGE; rm -rf "$HDR_DIR"' EXIT
     fi
     case "$flavour" in
-        openbao) KV_SERVER_IMAGE="openbao/openbao:2.7.2"; export KV_SERVER_IMAGE ;;
+        openbao) KV_SERVER_IMAGE="openbao/openbao:2.7.3"; export KV_SERVER_IMAGE ;;
         vault) KV_SERVER_IMAGE="hashicorp/vault:2.2.1"; export KV_SERVER_IMAGE ;;
         *)
             echo "ERROR: FERROWARDEN_TEST_KV must be openbao or vault, not '$flavour'" >&2
@@ -305,7 +322,7 @@ setup_kv() {
     local admin_key response token
     admin_key="$(cat "$SECRETS_DIR/ferrowarden_admin_key")"
     if ! response=$(curl -sf --max-time 20 -X POST "$FERROWARDEN_KV_URL/v1/admin/keys" \
-        -H "X-Admin-Key: $admin_key" \
+        -H "@$(admin_header_file)" \
         -H "Content-Type: application/json" \
         -d '{"name": "integration-test-kv-agent", "credentials": ["*"], "methods": ["*"]}'); then
         echo "  ERROR: the request to create the agent key at $FERROWARDEN_KV_URL failed - check the ferrowarden-kv logs" >&2
@@ -616,9 +633,13 @@ echo "[3/7] Creating Vaultwarden account and API key..."
 # VAULTWARDEN_SIGNUPS_ALLOWED must be set for compose itself (not just with -e):
 # `run` re-applies the vaultwarden service config, and without it compose would
 # recreate Vaultwarden with signups disabled before registration runs.
+# The master password is passed by name (`-e NAME`, from the environment of this
+# one command), not as `-e NAME=value`: that would put it in the argument list
+# of docker, which `ps` shows to every local user.
+SETUP_MASTER_PASSWORD="$(cat "$SECRETS_DIR/bw_master_password")" \
 VAULTWARDEN_SIGNUPS_ALLOWED=true $COMPOSE run --rm \
     -e SETUP_EMAIL="${SETUP_EMAIL:-admin@ferrowarden.test}" \
-    -e SETUP_MASTER_PASSWORD="$(cat "$SECRETS_DIR/bw_master_password")" \
+    -e SETUP_MASTER_PASSWORD \
     vault-setup
 
 chmod 644 "$SECRETS_DIR/bw_client_id" "$SECRETS_DIR/bw_client_secret"   # test fixtures; see above
@@ -668,10 +689,8 @@ echo "  Stack is healthy."
 echo ""
 echo "[7/7] Creating the test agent key..."
 
-ADMIN_KEY="$(cat "$SECRETS_DIR/ferrowarden_admin_key")"
-
 response=$(curl -sf -X POST "$FERROWARDEN_URL/v1/admin/keys" \
-    -H "X-Admin-Key: $ADMIN_KEY" \
+    -H "@$(admin_header_file)" \
     -H "Content-Type: application/json" \
     -d '{"name": "integration-test-agent", "credentials": ["*"], "methods": ["*"], "create": ["agent_*"]}')
 token=$(printf '%s' "$response" | python3 -c "
@@ -690,7 +709,7 @@ fi
 
 # The agent key of the instance with cards on (a key belongs to one instance).
 cards_response=$(curl -sf -X POST "$FERROWARDEN_CARDS_URL/v1/admin/keys" \
-    -H "X-Admin-Key: $ADMIN_KEY" \
+    -H "@$(admin_header_file)" \
     -H "Content-Type: application/json" \
     -d '{"name": "integration-test-cards-agent", "credentials": ["*"], "methods": ["*"]}')
 cards_token=$(printf '%s' "$cards_response" | python3 -c "
@@ -711,7 +730,7 @@ fi
 # hidden-password item only, to the mock API's host (its target is the
 # instance's allowed_targets).
 hidden_response=$(curl -sf -X POST "$FERROWARDEN_HIDDEN_URL/v1/admin/keys" \
-    -H "X-Admin-Key: $ADMIN_KEY" \
+    -H "@$(admin_header_file)" \
     -H "Content-Type: application/json" \
     -d '{"name": "integration-test-hidden-agent", "credentials": ["hidden_password_item"], "methods": ["*"]}')
 hidden_token=$(printf '%s' "$hidden_response" | python3 -c "

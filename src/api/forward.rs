@@ -325,6 +325,14 @@ async fn prepare(
         return Err(FerroError::VaultLocked);
     }
 
+    // A tab or line break is dropped by the parser wherever it stands, so the
+    // text around it joins up in ways the approver and the shape check could
+    // not follow. No URL needs one: it is refused before anything else.
+    if req.url.contains(['\t', '\n', '\r']) {
+        return Err(FerroError::InvalidTargetUrl(
+            "the URL may not contain a tab or a line break".to_string(),
+        ));
+    }
     // Parse the URL *before* substitution. Placeholders are not valid in a
     // host, so this also pins the scheme/host/port the credentials are bound to.
     let target = Url::parse(&req.url)
@@ -711,6 +719,26 @@ async fn run_forward(
     {
         return Err(FerroError::InvalidTargetUrl(
             "placeholders may not change the URL scheme, host, or port".to_string(),
+        ));
+    }
+    // ...nor the path the approver was shown: a value fills its own segment
+    // (or query, or fragment) and cannot add or remove a path segment.
+    // A value may not hold a character that ends its part of the URL: one
+    // with `?` or `#` in the path, or `#` in the query, could move text into
+    // a part that also holds a placeholder, which the shape check alone would
+    // not see.
+    let same_shape = crate::proxy::url_shape::Marked::parse(&req.url).is_some_and(|marked| {
+        marked.same_shape(&subst_target)
+            && marked
+                .forbidden_in_values()
+                .into_iter()
+                .all(|(placeholder, forbidden)| {
+                    !substitute_str(placeholder, &values, &session_values).contains(forbidden)
+                })
+    });
+    if !same_shape {
+        return Err(FerroError::InvalidTargetUrl(
+            "a credential value in the URL may not change its parts: a value in the path cannot hold '/', '\\', '?' or '#', one in the query cannot hold '#', and none may make a '.' or '..' segment".to_string(),
         ));
     }
 

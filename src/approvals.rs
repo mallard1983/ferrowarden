@@ -76,6 +76,7 @@ use crate::error::{FerroError, FerroResult};
 use crate::events::{truncate, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::policy::KeyPolicy;
+use crate::proxy::url_shape::Marked;
 use crate::sessions::Origin;
 use crate::state::{AgentKey, AppState};
 
@@ -109,7 +110,7 @@ pub fn new_id() -> Option<String> {
 ///
 /// It is made when the approval is opened and handed out **once**, to the code
 /// that writes the prompt for the approver. The approval keeps only its
-/// SHA-256 digest ([`link_digest`]), in memory. It is in no view, no listing, no
+/// SHA-384 digest ([`link_digest`]), in memory. It is in no view, no listing, no
 /// event, no log line and no `Debug` output, and it is wiped when dropped.
 pub struct LinkToken(zeroize::Zeroizing<String>);
 
@@ -605,16 +606,21 @@ impl PendingView {
     }
 }
 
-/// The path of `url` (as the agent sent it) without query and fragment, cut to
-/// [`MAX_PATH_CHARS`] characters. Placeholders stay as written.
+/// The path of `url` **as it is sent** (see [`crate::proxy::url_shape`]),
+/// placeholders as written, without query and fragment, cut to
+/// [`MAX_PATH_CHARS`] characters. A URL that does not parse is refused by the
+/// forwarder; it shows as `/`.
 pub fn path_of(url: &str) -> String {
-    let after = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let path = match after.find(['/', '?', '#']) {
-        Some(i) if after.as_bytes()[i] == b'/' => &after[i..],
-        _ => "/",
-    };
-    let path = path.split(['?', '#']).next().unwrap_or("/");
-    truncate(path, MAX_PATH_CHARS)
+    let path = Marked::parse(url).map_or_else(|| "/".to_string(), |m| m.path());
+    truncate(&path, MAX_PATH_CHARS)
+}
+
+/// The whole of `url` **as it is sent**, placeholders as written, cut to
+/// [`MAX_URL_CHARS`] characters. A URL that does not parse is refused by the
+/// forwarder; it is shown as written.
+pub fn url_as_sent(url: &str) -> String {
+    let shown = Marked::parse(url).map_or_else(|| url.to_string(), |m| m.display());
+    truncate(&shown, MAX_URL_CHARS)
 }
 
 /// One live grant, as the UI and the admin API show it.
@@ -725,7 +731,7 @@ struct Pending {
     /// The fingerprint of the one operation a create, rotate or card-use
     /// approval covers.
     fingerprint: Option<String>,
-    /// SHA-256 of the token in the link of the prompt (never the token). The
+    /// SHA-384 of the token in the link of the prompt (never the token). The
     /// page behind the link needs the token as well as the id.
     link_digest: crate::digest::Digest,
     tx: watch::Sender<Decision>,
@@ -1114,7 +1120,7 @@ impl ApprovalStore {
                     scheme: ask.origin.scheme().to_string(),
                     host: ask.origin.host_label(),
                     port: ask.origin.port(),
-                    url: truncate(ask.url, MAX_URL_CHARS),
+                    url: url_as_sent(ask.url),
                     request_id: truncate(ask.request_id, 64),
                     created: now,
                     expires: now + ttl,
@@ -1336,7 +1342,7 @@ impl ApprovalStore {
                     port: ask.target.map(|(_, o, _)| o.port()).unwrap_or(0),
                     url: ask
                         .target
-                        .map(|(_, _, u)| truncate(u, MAX_URL_CHARS))
+                        .map(|(_, _, u)| url_as_sent(u))
                         .unwrap_or_default(),
                     request_id: truncate(ask.request_id, 64),
                     created: now,

@@ -1993,9 +1993,11 @@ fn the_path_is_cut_to_200_characters_and_made_printable() {
     );
     assert_eq!(approval_path(&n).chars().count(), 200);
     // Control characters, non-ASCII text and an embedded query never get through.
-    let n = prompt("https://pve.example.com:8006/a\nb/\u{202e}c/d e?x=y", None);
-    // Each unprintable character is shown as `?`; the real query is gone.
-    assert_eq!(approval_path(&n), "/a?b/?c/d?e");
+    let n = prompt("https://pve.example.com:8006/ab/\u{202e}c/d e?x=y", None);
+    // The path is the one that is sent: the characters are percent-encoded,
+    // the real query is gone. (A URL with a line break is refused by the
+    // forwarder before any prompt.)
+    assert_eq!(approval_path(&n), "/ab/%E2%80%AEc/d%20e");
     // Placeholders are shown as written: names, never values.
     let n = prompt(
         "https://pve.example.com:8006/api/{{vault:nas_admin:username}}/x?k={{vault:y}}",

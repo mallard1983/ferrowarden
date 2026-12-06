@@ -47,7 +47,7 @@
 //! has been in the published bundle for 30 days, so clients have time to
 //! import it. The 30 days count from the first run that found that exact next
 //! CA in the published bundle, recorded in `ca-next.published` (the time and
-//! the SHA-256 of its certificate), not from when it was made: a run that wrote
+//! the SHA-384 of its certificate, tagged), not from when it was made: a run that wrote
 //! the next CA and died before publishing it has given clients nothing. The
 //! file is written once (republishing does not reset the clock) and removed
 //! with the next CA. A next CA with the wrong algorithm has signed nothing, so
@@ -64,6 +64,26 @@
 //! prepared and switched to in the same run, as for an expired CA; the
 //! ML-DSA-87 CA goes to `ca-previous.crt` and stays in the bundle until it
 //! expires, for clients that can verify it.
+//!
+//! Every CA made here, from this release on, carries a critical
+//! NameConstraints extension (`constraints.rs`): it permits the names
+//! configured when it is made and the domains of `PKI_PERMITTED_DOMAINS`. A
+//! device that trusts a CA of this release trusts it for nothing else, if the
+//! device enforces name constraints on trust anchors (not every client does).
+//! The published `ca.crt` can still hold a CA from an earlier release, current
+//! or previous, that permits every name, until it is gone from the bundle. A
+//! CA whose constraints do not permit every configured name is replaced like a
+//! CA with the wrong algorithm (a next CA that permits them, published at
+//! once, switched to on the first run on or after the date the run logs: 30
+//! days after its first publication, or earlier when the current CA enters its
+//! 90-day switch window); until then the server certificate carries only the
+//! names the current CA permits, and the run says which wait and until when.
+//! A next CA that does not permit them (the names changed again) has signed
+//! nothing and is removed, like one with the wrong algorithm. A CA without
+//! the extension (every CA earlier releases made) permits every name; it gets
+//! constraints when it is next replaced. A certificate is never signed with a
+//! name its CA does not permit, and a primary host name the CA does not permit
+//! is an error, after the next CA is published.
 //!
 //! A CA that has already expired is replaced in one run (nothing trusts an
 //! expired CA anyway). A certificate is never signed under an expired CA, and
@@ -82,6 +102,7 @@
 //! (a temporary file in the same directory, synced, renamed), and a private
 //! key is created with mode 0600 from the first byte.
 
+mod constraints;
 mod der;
 
 use std::fmt;
@@ -138,7 +159,7 @@ const CA_NEXT_CRT: &str = "ca-next.crt";
 const CA_NEXT_KEY: &str = "ca-next.key";
 const CA_PREVIOUS_CRT: &str = "ca-previous.crt";
 /// When the current next CA was first published:
-/// `<unix seconds> <lowercase hex SHA-256 of its certificate DER>`, followed by
+/// `<unix seconds> <tagged SHA-384 of its certificate DER, `sha384:<hex>`>`, followed by
 /// ` pending` from just before the bundle is written until just after.
 const CA_NEXT_PUBLISHED: &str = "ca-next.published";
 /// Held by a run for its whole length, so two runs never interleave.
@@ -189,6 +210,9 @@ pub struct PkiConfig {
     pub sans: Vec<SanEntry>,
     /// The key algorithm of new CAs and certificates (`PKI_ALGORITHM`).
     pub algorithm: CertAlgorithm,
+    /// Domains a new CA permits besides the names in `sans`
+    /// (`PKI_PERMITTED_DOMAINS`), lowercase.
+    pub permitted_domains: Vec<String>,
 }
 
 /// The key algorithm `PKI_ALGORITHM` selects. P-256 is not offered: a CA made
@@ -274,6 +298,9 @@ impl PkiKey {
         match KeyPair::from_pem(pem) {
             Ok(key) => Ok(Self::Rcgen(key)),
             Err(rcgen_error) => {
+                // The DER copy rustls-pki-types decodes is its own buffer and
+                // is not wiped on drop (outside our control), as is aws-lc's
+                // parsed key.
                 let der = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
                     .map_err(|_| anyhow!("{rcgen_error}"))?;
                 aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(
@@ -357,6 +384,26 @@ pub fn is_valid_dns_name(name: &str) -> bool {
     })
 }
 
+/// Refuse a DNS name that becomes a permitted subtree of the CA, or that a
+/// leaf carries, when the verifier (rustls-webpki, `is_valid_dns_id`) would
+/// refuse it: a final label of only digits (`lab.123`; it would read as an IPv4
+/// address). The CA would be written with the constraint and every leaf check
+/// would then fail, and the next run would reuse that CA. `name` has any
+/// leading `*.` removed. The other rules (label characters and lengths, no
+/// leading or trailing hyphen, 253 bytes) are those of `is_valid_dns_name`.
+fn check_verifiable_dns(variable: &str, entry: &str, name: &str) -> Result<()> {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "{variable}: {entry:?}: the last label ({last:?}) is all digits, which certificate verifiers refuse in a DNS name; end the name with a label that has a letter (for example `.lan`)"
+        );
+    }
+    if name.len() > 253 {
+        bail!("{variable}: {entry:?} is longer than 253 bytes, which certificate verifiers refuse in a DNS name");
+    }
+    Ok(())
+}
+
 /// Classify and validate one SAN entry the way the script classified it
 /// (`:` means IPv6, only digits and dots means IPv4, anything else a DNS
 /// name), but reject what does not parse instead of passing it to openssl.
@@ -381,6 +428,11 @@ fn parse_san(entry: &str) -> Result<SanEntry> {
                 );
             }
         }
+        check_verifiable_dns(
+            "VW_EXTRA_SANS",
+            entry,
+            entry.strip_prefix("*.").unwrap_or(entry),
+        )?;
         San::Dns(entry.to_string())
     } else {
         bail!("VW_EXTRA_SANS: {entry:?} is not a valid DNS name");
@@ -401,10 +453,41 @@ pub fn parse_extra_sans(value: &str) -> Result<Vec<SanEntry>> {
         .collect()
 }
 
+/// Parse `PKI_PERMITTED_DOMAINS`: comma-separated DNS domains, spaces removed,
+/// empty entries skipped, each validated like a DNS name in `VW_EXTRA_SANS`.
+/// A wildcard or an IP address is refused: a domain already stands for every
+/// name below it, and IP addresses are permitted by listing them in
+/// `VW_EXTRA_SANS`.
+pub fn parse_permitted_domains(value: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in value
+        .split(',')
+        .map(|entry| entry.chars().filter(|c| *c != ' ').collect::<String>())
+        .filter(|entry| !entry.is_empty())
+    {
+        if entry.contains(':') || entry.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            bail!("PKI_PERMITTED_DOMAINS: {entry:?} is not a DNS domain; an IP address is permitted by adding it to VW_EXTRA_SANS (VAULTWARDEN_CERT_SANS)");
+        }
+        if let Some(rest) = entry.strip_prefix("*.") {
+            bail!("PKI_PERMITTED_DOMAINS: {entry:?}: write the domain without `*.` ({rest:?}); a domain already permits every name below it");
+        }
+        if !is_valid_dns_name(&entry) {
+            bail!("PKI_PERMITTED_DOMAINS: {entry:?} is not a valid DNS name");
+        }
+        check_verifiable_dns("PKI_PERMITTED_DOMAINS", &entry, &entry)?;
+        let entry = entry.to_ascii_lowercase();
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
 /// The variables [`PkiConfig`] reads.
-const ENV_KEYS: [&str; 6] = [
+const ENV_KEYS: [&str; 7] = [
     "VW_HOSTNAME",
     "VW_EXTRA_SANS",
+    "PKI_PERMITTED_DOMAINS",
     "PKI_ALGORITHM",
     "PKI_DIR",
     "CA_PUBLIC_DIR",
@@ -454,12 +537,14 @@ impl PkiConfig {
         if !is_valid_dns_name(&hostname) {
             bail!("VW_HOSTNAME: {hostname:?} is not a valid DNS name");
         }
+        check_verifiable_dns("VW_HOSTNAME", &hostname, &hostname)?;
         let mut sans = vec![SanEntry {
             san: San::Dns(hostname.clone()),
             text: hostname.clone(),
         }];
         sans.extend(parse_extra_sans(&get("VW_EXTRA_SANS", ""))?);
         let algorithm = CertAlgorithm::from_name(&get("PKI_ALGORITHM", "ecdsa-p384"))?;
+        let permitted_domains = parse_permitted_domains(&get("PKI_PERMITTED_DOMAINS", ""))?;
         Ok(Self {
             pki_dir: PathBuf::from(get("PKI_DIR", "/pki")),
             ca_public_dir: PathBuf::from(get("CA_PUBLIC_DIR", "/ca-public")),
@@ -469,18 +554,50 @@ impl PkiConfig {
             hostname,
             sans,
             algorithm,
+            permitted_domains,
         })
     }
 
-    /// The SAN string recorded in `vaultwarden.sans`, e.g.
+    /// The SAN string of every configured name, as `vaultwarden.sans` records
+    /// it when the CA permits them all, e.g.
     /// `DNS:vaultwarden,DNS:localhost,IP:127.0.0.1`.
+    #[cfg(test)]
     pub fn san_string(&self) -> String {
+        san_string(&self.sans)
+    }
+
+    /// The name constraints a new CA gets for this configuration.
+    fn new_ca_constraints(&self) -> rcgen::NameConstraints {
+        let sans: Vec<San> = self.sans.iter().map(|s| s.san.clone()).collect();
+        constraints::for_new_ca(&sans, &self.permitted_domains)
+    }
+
+    /// What of this configuration a CA's name constraints do not permit, as
+    /// a message names it: SANs as `DNS:name` / `IP:address`, domains of
+    /// `PKI_PERMITTED_DOMAINS` as `domain name`. Empty when it permits all
+    /// (always, for a CA without name constraints).
+    fn not_permitted_by(&self, ca: &CertParts) -> Vec<String> {
+        let nc = ca.name_constraints.as_ref();
         self.sans
             .iter()
+            .filter(|s| !constraints::permits(nc, &s.san))
             .map(SanEntry::label)
-            .collect::<Vec<_>>()
-            .join(",")
+            .chain(
+                self.permitted_domains
+                    .iter()
+                    .filter(|d| !constraints::permits_domain(nc, d))
+                    .map(|d| format!("domain {d}")),
+            )
+            .collect()
     }
+}
+
+/// The SAN string of `vaultwarden.sans` for these entries.
+fn san_string(sans: &[SanEntry]) -> String {
+    sans.iter()
+        .map(SanEntry::label)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 // ── Entry point ──────────────────────────────────────────────────────────────
@@ -556,7 +673,6 @@ fn checkpoint() -> Result<()> {
 /// is read once, after the lock on `PKI_DIR` is held, so time spent waiting for
 /// another run does not count toward any interval this run records.
 pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Write) -> Result<()> {
-    let sans = config.san_string();
     let pki = &config.pki_dir;
     // data-inventory: pki-dir
     fs::create_dir_all(pki).with_context(|| format!("creating {}", pki.display()))?;
@@ -590,8 +706,12 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     match (crt_present, key_present) {
         (false, false) => {
             say(log, "[certs] Creating internal CA")?;
-            let (cert_pem, key_pem) =
-                create_ca_avoiding(now, &bundle_ca_names(&paths), config.algorithm)?;
+            let (cert_pem, key_pem) = create_ca_avoiding(
+                now,
+                &bundle_ca_names(&paths),
+                config.algorithm,
+                Some(config.new_ca_constraints()),
+            )?;
             // data-inventory: pki-ca
             write_ca_pair(&paths.ca_key, &paths.ca_crt, &cert_pem, &key_pem)?;
             new_ca = true;
@@ -617,20 +737,37 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     discard_interrupted_prepare(&paths, log)?;
     let mut next = load_next_ca(&paths, now_s, config.algorithm)?;
 
-    // A next CA with another algorithm than the configured one (an older
-    // release made it, or the setting changed) has signed nothing: it is
-    // removed. A new one is made below only when one is due, by the same rule
-    // as for any CA, so a run that died after the removals and the next run
-    // end in the same state as one that did not.
-    if let Some(n) = next.take_if(|n| n.key.algorithm() != config.algorithm.key_algorithm()) {
-        say(
-            log,
-            &format!(
-                "[certs] The next CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({}). It has not signed anything, so it is removed. A new next CA is made in this run when one is due (the current CA ends within a year, or its own algorithm is not the configured one); otherwise none is needed. If it was in the published ca.crt bundle, clients that imported it do not need it any more",
-                ca_name(&n.parts),
+    // A next CA that cannot replace the current one as configured has signed
+    // nothing: it is removed. That is one with another algorithm than the
+    // configured one (an older release made it, or the setting changed), or
+    // one whose name constraints do not permit every configured name (the
+    // names changed again since it was made). A new one is made below only
+    // when one is due, by the same rule as for any CA, so a run that died
+    // after the removals and the next run end in the same state as one that
+    // did not.
+    let unfit = next.as_ref().and_then(|n| {
+        if n.key.algorithm() != config.algorithm.key_algorithm() {
+            return Some(format!(
+                "uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({})",
                 n.key.algorithm().label(),
                 config.algorithm.name(),
                 config.algorithm.label()
+            ));
+        }
+        let missing = config.not_permitted_by(&n.parts);
+        (!missing.is_empty()).then(|| {
+            format!(
+                "does not permit {} (its name constraints were set from the names configured when it was made)",
+                missing.join(", ")
+            )
+        })
+    });
+    if let Some((why, n)) = unfit.and_then(|why| next.take().map(|n| (why, n))) {
+        say(
+            log,
+            &format!(
+                "[certs] The next CA {} {why}. It has not signed anything, so it is removed. A new next CA is made in this run when one is due (the current CA ends within a year, its own algorithm is not the configured one, or it does not permit every configured name); otherwise none is needed. If it was in the published ca.crt bundle, clients that imported it do not need it any more",
+                ca_name(&n.parts),
             ),
         )?;
         // Certificate first: a run that dies between the two leaves a key
@@ -651,10 +788,15 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     }
 
     // Phase 1, prepare: the CA ends within a year, or its key algorithm is not
-    // the configured one, and no next CA exists.
+    // the configured one, or its name constraints do not permit every
+    // configured name, and no next CA exists. (A CA without name constraints,
+    // as earlier releases made them, permits every name: it gets them at its
+    // next renewal, since every new CA has them.)
     let remaining = ca.parts.not_after - now_s;
     let expired = remaining <= 0;
     let algorithm_differs = ca.key.algorithm() != config.algorithm.key_algorithm();
+    let not_permitted = config.not_permitted_by(&ca.parts);
+    let names_differ = !not_permitted.is_empty();
     // Going back from ML-DSA-87 to ECDSA P-384: a client that cannot verify
     // ML-DSA-87 never trusted the current CA, and restoring such clients is
     // the reason to go back, so there is no overlap to wait for.
@@ -662,9 +804,15 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
         && ca.key.algorithm() == KeyAlgorithm::MlDsa87
         && config.algorithm == CertAlgorithm::EcdsaP384;
     let mut next_created_now = false;
-    if next.is_none() && (remaining <= secs_i64(CA_RENEW_WITHIN) || algorithm_differs) {
-        let (cert_pem, key_pem) =
-            create_ca_avoiding(now, &bundle_ca_names(&paths), config.algorithm)?;
+    if next.is_none()
+        && (remaining <= secs_i64(CA_RENEW_WITHIN) || algorithm_differs || names_differ)
+    {
+        let (cert_pem, key_pem) = create_ca_avoiding(
+            now,
+            &bundle_ca_names(&paths),
+            config.algorithm,
+            Some(config.new_ca_constraints()),
+        )?;
         // data-inventory: pki-ca-next
         write_ca_pair(&paths.next_key, &paths.next_crt, &cert_pem, &key_pem)?;
         let created = load_ca_with(&paths.next_crt, &paths.next_key, NEXT_CA_RESTART)?;
@@ -705,6 +853,18 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
                     ca_name(&created.parts)
                 ),
             )?;
+        } else if names_differ {
+            // As for the algorithm: the switch date is said once the bundle
+            // is published.
+            say(
+                log,
+                &format!(
+                    "[certs] The internal CA {} does not permit {} (its name constraints were set from the names configured when it was made). Created the next CA ({}), whose name constraints permit them; it is added to the published ca.crt bundle at the end of this run, which then says when the switch happens",
+                    ca_name(&ca.parts),
+                    not_permitted.join(", "),
+                    ca_name(&created.parts)
+                ),
+            )?;
         } else {
             say(
                 log,
@@ -728,20 +888,24 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     // next start) to pick up the bundle first.
     let mut renewed = false;
     //
-    // Besides that, a CA whose algorithm is not the configured one is switched
-    // out once the next CA (with the configured algorithm) has been in the
-    // published bundle for `ALGORITHM_SWITCH_AFTER`, counted from the run that
+    // Besides that, a CA whose algorithm is not the configured one, or whose
+    // name constraints do not permit every configured name, is switched out
+    // once the next CA (with the configured algorithm, permitting every
+    // configured name) has been in the published bundle for
+    // `ALGORITHM_SWITCH_AFTER`, counted from the run that
     // first found it there (`ca-next.published`), not from when it was made:
     // a next CA written by a run that died before publishing it has not given
     // clients any time. An expired CA, and an ML-DSA-87 CA that is given up for
     // ECDSA P-384, are replaced at once (nothing waits to be published).
     let at_once = expired || rollback;
     let expiry_due = remaining <= secs_i64(CA_SWITCH_WITHIN) && (expired || !next_created_now);
-    let algorithm_due = algorithm_differs
+    let early_reason = early_switch_reason(config, &ca);
+    let algorithm_due = early_reason.is_some()
         && (rollback || !next_created_now)
-        && next
-            .as_ref()
-            .is_some_and(|n| n.key.algorithm() == config.algorithm.key_algorithm());
+        && next.as_ref().is_some_and(|n| {
+            n.key.algorithm() == config.algorithm.key_algorithm()
+                && config.not_permitted_by(&n.parts).is_empty()
+        });
     if expiry_due || algorithm_due {
         if let Some(n) = next.take() {
             // When this next CA was first published; `None` until a run that
@@ -776,12 +940,9 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
                 say(
                     log,
                     &format!(
-                        "[certs] Not switching to the next CA {} yet: the internal CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({}). The switch happens on the first run on or after {}, 30 days after the next CA was published (or when the current CA has 90 days left, if that is earlier)",
+                        "[certs] Not switching to the next CA {} yet: {}. The switch happens on the first run on or after {}, 30 days after the next CA was published (or when the current CA has 90 days left, if that is earlier)",
                         ca_name(&n.parts),
-                        ca_name(&ca.parts),
-                        ca.key.algorithm().label(),
-                        config.algorithm.name(),
-                        config.algorithm.label(),
+                        early_reason.as_deref().unwrap_or("the current CA is still valid"),
                         date(algorithm_switch_at(published_at.unwrap_or(now_s), &ca))
                     ),
                 )?;
@@ -809,13 +970,32 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     // A previous CA is kept only while it can still verify something.
     let previous = load_previous_ca(&paths, now_s, log)?;
 
-    let reason = if new_ca {
+    // The certificate carries only the names the current CA permits: one it
+    // does not permit would make every client refuse the certificate. The
+    // others are left out until the next CA, which permits them, replaces it
+    // (said once the bundle is published, below). Without the primary host
+    // name there is no certificate worth issuing.
+    let ca_constraints = ca.parts.name_constraints.as_ref();
+    let (issue_sans, left_out): (Vec<SanEntry>, Vec<SanEntry>) = config
+        .sans
+        .iter()
+        .cloned()
+        .partition(|s| constraints::permits(ca_constraints, &s.san));
+    let hostname_refused = left_out
+        .iter()
+        .any(|s| s.san == San::Dns(config.hostname.clone()));
+    let sans = san_string(&issue_sans);
+
+    let reason = if hostname_refused {
+        None
+    } else if new_ca {
         Some("the CA is new".to_string())
     } else if renewed {
         Some("the CA was renewed".to_string())
     } else {
         server_cert_problem(
             config,
+            &issue_sans,
             &ca,
             now,
             &paths.server_crt,
@@ -831,9 +1011,16 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
             }
             say(
                 log,
-                &format!("[certs] Issuing Vaultwarden certificate for {sans}"),
+                &format!(
+                    "[certs] Issuing Vaultwarden certificate for {sans}{}",
+                    if left_out.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (not yet {}: see below)", san_string(&left_out))
+                    }
+                ),
             )?;
-            let (cert_pem, key_pem) = issue_server_cert(config, &ca, now)?;
+            let (cert_pem, key_pem) = issue_server_cert(config, &issue_sans, &ca, now)?;
             // `vaultwarden.sans` is the commit marker: remove it first and write
             // it last, so a run that dies half-way is redone by the next one
             // instead of leaving a certificate and key that do not match.
@@ -849,6 +1036,7 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
             write_atomic(&paths.sans, sans.as_bytes(), false)?;
             checkpoint()?;
         }
+        None if hostname_refused => {}
         None => say(log, "[certs] Vaultwarden certificate is valid")?,
     }
 
@@ -909,7 +1097,7 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
     // The deadline for clients, said on the run that published the next CA,
     // from the time it recorded.
     if let (Some(at), Some(n)) = (first_published, next.as_ref()) {
-        if ca.key.algorithm() != config.algorithm.key_algorithm() {
+        if early_switch_reason(config, &ca).is_some() {
             say(
                 log,
                 &format!(
@@ -920,6 +1108,47 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
                 ),
             )?;
         }
+    }
+    if !left_out.is_empty() {
+        // When the next CA, which permits every configured name, replaces the
+        // current one: from its publication record (written by this run or
+        // an earlier one).
+        let next_name = next.as_ref().map_or_else(
+            || "The next CA".to_string(),
+            |n| format!("The next CA {}", ca_name(&n.parts)),
+        );
+        let when = next
+            .as_ref()
+            .and_then(|n| first_published.or_else(|| next_published_at(&paths, &n.der)))
+            .map_or_else(
+                || "when it replaces the current CA".to_string(),
+                |at| {
+                    format!(
+                        "when it replaces the current CA, on the first run on or after {}",
+                        date(algorithm_switch_at(at, &ca))
+                    )
+                },
+            );
+        let (them, they_are) = if left_out.len() == 1 {
+            ("it", "it is")
+        } else {
+            ("them", "they are")
+        };
+        say(
+            log,
+            &format!(
+                "[certs] Left {} out of the Vaultwarden certificate for now: the internal CA {} does not permit {them} (its name constraints were set from the names configured when it was made, and a certificate with a name its CA does not permit is refused by every client). {next_name}, in the published ca.crt bundle, permits {them}; {they_are} added {when}",
+                san_string(&left_out),
+                ca_name(&ca.parts),
+            ),
+        )?;
+    }
+    if hostname_refused {
+        bail!(
+            "the internal CA {} does not permit the host name {} (VW_HOSTNAME), so no Vaultwarden certificate was issued: one without it would not serve Vaultwarden. The next CA, which permits it, is in the published ca.crt bundle; the certificate is issued when it replaces the current CA (see the lines above). To use the new host name sooner, start over with a new CA: remove ca.crt and ca.key and run again (every client that imported the old ca.crt must import the new one)",
+            ca_name(&ca.parts),
+            config.hostname
+        );
     }
     if let Some(dir) = &config.server_tls_dir {
         // data-inventory: pki-server-tls
@@ -1225,8 +1454,31 @@ fn cert_digest(der: &CertificateDer<'_>) -> Tagged {
     Tagged::new(der.as_ref())
 }
 
-/// The first run on or after which a CA with the wrong algorithm is switched
-/// out: `ALGORITHM_SWITCH_AFTER` after the next CA was first published, or
+/// Why the current CA is replaced before its renewal window, or `None`: its
+/// algorithm is not the configured one, or its name constraints do not permit
+/// every configured name.
+fn early_switch_reason(config: &PkiConfig, ca: &Ca) -> Option<String> {
+    if ca.key.algorithm() != config.algorithm.key_algorithm() {
+        return Some(format!(
+            "the internal CA {} uses {}, but the configured algorithm (PKI_ALGORITHM) is {} ({})",
+            ca_name(&ca.parts),
+            ca.key.algorithm().label(),
+            config.algorithm.name(),
+            config.algorithm.label()
+        ));
+    }
+    let missing = config.not_permitted_by(&ca.parts);
+    (!missing.is_empty()).then(|| {
+        format!(
+            "the internal CA {} does not permit {}, which the next CA permits",
+            ca_name(&ca.parts),
+            missing.join(", ")
+        )
+    })
+}
+
+/// The first run on or after which a CA with the wrong algorithm (or names)
+/// is switched out: `ALGORITHM_SWITCH_AFTER` after the next CA was first published, or
 /// when the current CA reaches its switch window, if that is earlier.
 fn algorithm_switch_at(published_at: i64, ca: &Ca) -> i64 {
     (published_at + secs_i64(ALGORITHM_SWITCH_AFTER))
@@ -1385,7 +1637,7 @@ fn finish_interrupted_switch(paths: &Paths, log: &mut dyn Write) -> Result<()> {
     let Ok(next_pem) = fs::read(&paths.next_crt) else {
         return Ok(());
     };
-    let Ok(key_pem) = fs::read_to_string(&paths.ca_key) else {
+    let Ok(key_pem) = fs::read_to_string(&paths.ca_key).map(zeroize::Zeroizing::new) else {
         return Ok(());
     };
     let Ok(ca_key) = PkiKey::from_pem(&key_pem) else {
@@ -1485,10 +1737,14 @@ fn random_serial() -> Result<SerialNumber> {
     Ok(SerialNumber::from_slice(&bytes))
 }
 
-/// Create the CA: returns the certificate PEM and the key PEM (PKCS#8).
+/// Create a CA without name constraints, as earlier releases made them:
+/// returns the certificate PEM and the key PEM (PKCS#8).
 #[cfg(test)]
-fn create_ca(now: SystemTime, algorithm: CertAlgorithm) -> Result<(String, String)> {
-    create_ca_avoiding(now, &[], algorithm)
+fn create_ca(
+    now: SystemTime,
+    algorithm: CertAlgorithm,
+) -> Result<(String, zeroize::Zeroizing<String>)> {
+    create_ca_avoiding(now, &[], algorithm, None)
 }
 
 /// The name for a new CA: `ferrowarden-internal-ca-YYYY`, with `-2`, `-3`, ...
@@ -1505,12 +1761,15 @@ fn unique_ca_name(year: i32, taken: &[String]) -> String {
     name
 }
 
-/// [`create_ca`] with a name that differs from every name in `taken`.
+/// Create a CA with a name that differs from every name in `taken`, and the
+/// name constraints given (a CA this tool makes always has them:
+/// [`PkiConfig::new_ca_constraints`]; rcgen marks the extension critical).
 fn create_ca_avoiding(
     now: SystemTime,
     taken: &[String],
     algorithm: CertAlgorithm,
-) -> Result<(String, String)> {
+    name_constraints: Option<rcgen::NameConstraints>,
+) -> Result<(String, zeroize::Zeroizing<String>)> {
     let key = KeyPair::generate_for(algorithm.rcgen()).context("generating the CA key")?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
@@ -1524,11 +1783,17 @@ fn create_ca_avoiding(
     params.not_before = offset_time(now)?;
     params.not_after = offset_time(now + CA_VALIDITY)?;
     params.serial_number = Some(random_serial()?);
+    params.name_constraints = name_constraints;
     let cert = params
         .self_signed(&key)
         .context("signing the CA certificate")?;
     // PEM with LF line ends, like every other CA certificate this code writes.
-    Ok((der_to_pem(cert.der()), key.serialize_pem()))
+    // rcgen returns the key PEM as a plain String; wrap it at once. rcgen's own
+    // `KeyPair` copy of the key is outside our control.
+    Ok((
+        der_to_pem(cert.der()),
+        zeroize::Zeroizing::new(key.serialize_pem()),
+    ))
 }
 
 fn pem_to_der(pem: &[u8], what: &str) -> Result<CertificateDer<'static>> {
@@ -1547,8 +1812,9 @@ fn load_ca(crt_path: &Path, key_path: &Path) -> Result<Ca> {
 /// to start over with that pair.
 fn load_ca_with(crt_path: &Path, key_path: &Path, restart: &str) -> Result<Ca> {
     let crt = fs::read(crt_path).with_context(|| format!("reading {}", crt_path.display()))?;
-    let key_pem =
-        fs::read_to_string(key_path).with_context(|| format!("reading {}", key_path.display()))?;
+    let key_pem = zeroize::Zeroizing::new(
+        fs::read_to_string(key_path).with_context(|| format!("reading {}", key_path.display()))?,
+    );
     let der = pem_to_der(&crt, &crt_path.display().to_string())?;
     let parts = der::parse_cert(&der).map_err(|e| anyhow!("{}: {e}", crt_path.display()))?;
     let key = PkiKey::from_pem(&key_pem).map_err(|e| {
@@ -1691,6 +1957,7 @@ impl fmt::Display for VerifyFailure {
 /// Why the certificate must be issued again, or `None` if it is good.
 fn server_cert_problem(
     config: &PkiConfig,
+    sans: &[SanEntry],
     ca: &Ca,
     now: SystemTime,
     crt_path: &Path,
@@ -1713,7 +1980,7 @@ fn server_cert_problem(
     // as it can be made, and reissuing it every run would change nothing.
     let ca_end = UNIX_EPOCH + Duration::from_secs(u64::try_from(ca.parts.not_after).unwrap_or(0));
     for at in [now, (now + RENEW_WITHIN).min(ca_end.max(now))] {
-        if let Err(failure) = verify_server_cert(ca, &cert_der, &config.sans, at) {
+        if let Err(failure) = verify_server_cert(ca, &cert_der, sans, at) {
             return Some(failure.to_string());
         }
     }
@@ -1729,6 +1996,7 @@ fn server_cert_problem(
     }
     match fs::read_to_string(key_path)
         .map_err(|e| e.to_string())
+        .map(zeroize::Zeroizing::new)
         .and_then(|pem| PkiKey::from_pem(&pem).map_err(|e| e.to_string()))
     {
         Ok(key) if key.public_key_raw() == leaf.public_key.as_slice() => {
@@ -1744,13 +2012,21 @@ fn server_cert_problem(
         Err(_) => return Some("Vaultwarden key cannot be read".into()),
     }
     match fs::read_to_string(sans_path) {
-        Ok(recorded) if recorded == config.san_string() => None,
+        Ok(recorded) if recorded == san_string(sans) => None,
         _ => Some("Vaultwarden certificate names changed".into()),
     }
 }
 
-/// Issue the Vaultwarden certificate: returns the certificate PEM and the key PEM.
-fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(String, String)> {
+/// Issue the Vaultwarden certificate for `sans`: returns the certificate PEM
+/// and the key PEM. Every name must be one the CA permits (`run` leaves out
+/// the others); the result is verified against the CA, name constraints
+/// included, before it is returned.
+fn issue_server_cert(
+    config: &PkiConfig,
+    sans: &[SanEntry],
+    ca: &Ca,
+    now: SystemTime,
+) -> Result<(String, zeroize::Zeroizing<String>)> {
     // Never sign under an expired CA. The renewal above makes this unreachable;
     // the check stays so a mistake there cannot produce a certificate.
     if ca.parts.not_after <= unix_secs(now)? {
@@ -1773,8 +2049,17 @@ fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(St
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, config.hostname.as_str());
     params.distinguished_name = dn;
-    params.subject_alt_names = config
-        .sans
+    if let Some(entry) = sans
+        .iter()
+        .find(|s| !constraints::permits(ca.parts.name_constraints.as_ref(), &s.san))
+    {
+        bail!(
+            "the CA {} does not permit {}: refusing to sign a certificate with it",
+            ca_name(&ca.parts),
+            entry.label()
+        );
+    }
+    params.subject_alt_names = sans
         .iter()
         .map(|entry| match &entry.san {
             San::Dns(name) => Ok(SanType::DnsName(
@@ -1808,10 +2093,12 @@ fn issue_server_cert(config: &PkiConfig, ca: &Ca, now: SystemTime) -> Result<(St
     if issued.issuer_raw != ca.parts.subject_raw {
         bail!("the issued certificate's issuer name does not match the CA certificate's subject name (the CA's name uses an encoding internal-certs cannot reproduce)");
     }
-    verify_server_cert(ca, cert.der(), &config.sans, now)
+    verify_server_cert(ca, cert.der(), sans, now)
         .map_err(|e| anyhow!("the issued certificate does not verify against the CA: {e}"))?;
 
-    Ok((cert.pem(), key.serialize_pem()))
+    // rcgen returns the key PEM as a plain String; wrap it at once. rcgen's own
+    // `KeyPair` copy of the key is outside our control.
+    Ok((cert.pem(), zeroize::Zeroizing::new(key.serialize_pem())))
 }
 
 // ── Files ────────────────────────────────────────────────────────────────────

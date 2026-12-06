@@ -94,7 +94,7 @@ Landlock sets `no_new_privs`, so nothing in a read run can gain privileges throu
 1. **As arguments:** a protected path is refused as an argument to any rule, with `--file=/x/.env`, `..` and symlinks resolved.
 2. **By the file system, on the host.** The argument check can't stop a command that reads a protected file without naming it, such as `grep -r . /srv/app` or `tar c /srv/app`. So:
    - a protected file is owned by a user that no target's run user is, and can't be read by them (`0600`, or `0640` with a group they aren't in);
-   - `write-file` (#18) creates it that way, through **`ferrowarden-install`**, a root-owned helper installed with `ferrowarden-exec`, and its own sudoers entry. It isn't a general `sudo` rule: like `ferrowarden-compose`, it requires a signed single-use ticket on stdin, made by Ferrowarden when the write is approved, which names the target, the path and the SHA-256 of the content. It installs only that content, at that path, under the paths the target allows `write-file` to use, atomically, with the fixed protected owner and mode, and refuses anything else. It also refuses a path that any container's mount covers, running or stopped, at that path or any directory above it: a running container could read the file before a recheck stopped it, and a stopped one with a restart policy starts again when the daemon restarts. The caller removes or reconfigures those containers first; the installer doesn't remove containers itself. A child process that calls it directly has no ticket. It is never installed on the host that runs Ferrowarden or the vault, which takes no `write-file`;
+   - `write-file` (#18) creates it that way, through **`ferrowarden-install`**, a root-owned helper installed with `ferrowarden-exec`, and its own sudoers entry. It isn't a general `sudo` rule: like `ferrowarden-compose`, it requires a signed single-use ticket on stdin, made by Ferrowarden when the write is approved, which names the target, the path and the SHA-384 of the content. It installs only that content, at that path, under the paths the target allows `write-file` to use, atomically, with the fixed protected owner and mode, and refuses anything else. It also refuses a path that any container's mount covers, running or stopped, at that path or any directory above it: a running container could read the file before a recheck stopped it, and a stopped one with a restart policy starts again when the daemon restarts. The caller removes or reconfigures those containers first; the installer doesn't remove containers itself. A child process that calls it directly has no ticket. It is never installed on the host that runs Ferrowarden or the vault, which takes no `write-file`;
    - before every run, `ferrowarden-exec` checks, as the run user, that it can't open any protected path, and refuses the run if it can. A file that has been made readable is caught on the next run, not trusted from the time it was written.
 
    The test: a permitted recursive search over a directory that holds a protected file returns no part of that file, and the run is refused once the file is made readable.
@@ -260,7 +260,7 @@ The existing flow is reused: the agent's request is held, the notifier sends the
 - **One-shot**: approved for one run.
 - **Approving a plan**, which is new and binds the approval to exact content. A rule with `bind_file` means the approval covers:
   - that target, profile and argv;
-  - **the SHA-256 of the file named.** The program is never given the path the agent can write to. Instead, `ferrowarden-exec`:
+  - **the SHA-384 of the file named.** The program is never given the path the agent can write to. Instead, `ferrowarden-exec`:
     - copies the file into a new directory that only it can reach (made with `mkdtemp`, mode `0700`, owned by the run user, below a root-owned directory the user can't list);
     - hashes the copy;
     - passes the copy's path in place of the original;
@@ -294,7 +294,7 @@ One `ssh_exec` event is written for each request that got past authentication. I
 - the approval attribution (`approval_id`, `grant_id`, `approver`, `via`);
 - the hash of the bound file.
 
-It never holds stdin, environment values or output. `ssh_write_file` records the path, mode and size, and the SHA-256 of the template (not of the content). Recordings go to #35, which stays its own milestone item.
+It never holds stdin, environment values or output. `ssh_write_file` records the path, mode and size, and the SHA-384 of the template (not of the content). Recordings go to #35, which stays its own milestone item.
 
 ## Out of scope for v0.5.0
 

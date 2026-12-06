@@ -7,7 +7,7 @@
 //!
 //! With a token configured, `GET /metrics` needs `Authorization: Bearer
 //! <token>`. The token is read once at startup ([`crate::config::MetricsToken`]),
-//! kept only as a SHA-256 digest and compared in constant time (the digests of
+//! kept only as a SHA-384 digest and compared in constant time (the digests of
 //! both sides, so the length of the token cannot be learned either). A missing
 //! or wrong token is a 401 with `WWW-Authenticate: Bearer`, counted in
 //! `ferrowarden_auth_failures_total{kind="metrics"}` every time and reported as
@@ -39,7 +39,7 @@ pub const PATH: &str = "/metrics";
 pub struct MetricsServer {
     app: Arc<AppState>,
     metrics: Arc<Metrics>,
-    /// SHA-256 of the bearer token; `None` serves without authentication.
+    /// SHA-384 of the bearer token; `None` serves without authentication.
     token_digest: Option<crate::digest::Digest>,
     ui: Option<Arc<UiState>>,
     reports: RateLimitReports,

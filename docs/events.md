@@ -237,7 +237,7 @@ The startup event (shown formatted):
 | `invalid_json` | 400 | Body is not valid, strict JSON |
 | `invalid_request` | 400 | Valid JSON or query that is not acceptable (unknown field or parameter, bad value) |
 | `target_blocked` | 403 | The outbound target policy refused the destination |
-| `invalid_target_url` | 400 | URL cannot be parsed, or a placeholder tried to change scheme, host or port |
+| `invalid_target_url` | 400 | URL cannot be parsed, or a substituted value tried to change the scheme, host, port or path |
 | `forbidden_header` | 400 | A header of the forwarded request is `X-Agent-Key` or `X-Admin-Key`, or its value carries the calling key or the admin key, or it is named `Host`, `X-Forwarded-Host`, `Forwarded`, `X-Original-URL` or `X-Rewrite-URL` (nothing was sent) |
 | `credential_host_not_allowed` | 403 | A credential is not bound to the target host |
 | `credential_exists` | 409 | A request to create a credential named a vault item that already exists |
@@ -282,7 +282,7 @@ The startup event (shown formatted):
 | `two_factor_failed` | 401 | Admin UI: a second-factor code was rejected |
 | `second_factor_missing` | 403 | Admin UI with the KV backend: the store signed the account in without a login-MFA step and `ui.kv_require_mfa` is on; the token was revoked and no session started |
 | `not_authorized` | 403 | Admin UI with the KV backend: the password (and code) were right, but the account may not `update` the sentinel path `<mount>/data/<prefix>.ferrowarden-admin`; the token was revoked; `details.account` names the account |
-| `login_locked_out` | 429 | Admin UI: refused before any work because too many sign-ins failed (per IP or global) |
+| `login_locked_out` | 429 | Admin UI: refused before any work because too many sign-ins failed (per IP or global), or because 16 other accounts already have a sign-in waiting for its second factor |
 | `upstream_rate_limited` | 429 | Admin UI: Vaultwarden answered `429` |
 | `insecure_transport` | 400 | Admin UI: the request was not over HTTPS, so the sign-in form was not served |
 | `missing_metrics_token` | 401 | Metrics listener: no bearer token presented |

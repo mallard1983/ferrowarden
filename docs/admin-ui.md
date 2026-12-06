@@ -153,7 +153,7 @@ Supported second factors:
 
 If the account has none of the supported ones, the page says so. Add an authenticator app, an email address or a YubiKey to the account (in the web vault) to use the UI.
 
-The pending sign-in (your verified password hash, waiting for the code) is kept in memory for **3 minutes** (Vaultwarden's own window), is bound to your client IP, allows **3 wrong codes**, and exists **once** globally: starting a new password sign-in replaces an older one. It is wiped on success, on the third wrong code and on logout. Expiry is checked lazily, not by a timer: an expired pending sign-in is dropped (and wiped) at the next request that presents the pending cookie, or when the next password sign-in replaces it. The password and hash never go into a cookie, form field or URL: the browser only holds a random id (`__Host-fw_pending`).
+The pending sign-in (your verified password hash, waiting for the code) is kept in memory for **3 minutes** (Vaultwarden's own window), is bound to your client IP, allows **3 wrong codes**, and exists **once per account**: starting a new password sign-in for the same account replaces its older one, and never touches another account's. At most 16 accounts can be mid-sign-in at once; a 17th password step is refused (`429`, `login_locked_out` event, "Too many sign-ins are waiting") until one finishes or expires, and no one else's pending sign-in is dropped to make room. It is wiped on success, on the third wrong code and on logout. Expiry is checked lazily, not by a timer: an expired pending sign-in is dropped (and wiped) at the next request that presents its pending cookie, or when the next password sign-in needs the room. The password and hash never go into a cookie, form field or URL: the browser only holds a random id (`__Host-fw_pending`).
 
 Codes are format-checked locally before anything is sent; a malformed code costs no attempt.
 
@@ -194,9 +194,27 @@ vault write auth/userpass/users/alice password=@alice-password token_policies=fe
 
 (`bao` instead of `vault` for OpenBao.) The account's token also needs the store's `default` policy (the default for a token): it is what lets the token ask `sys/capabilities-self` and revoke itself. A user whose token has `token_no_default_policy` cannot be authorised. Give the policy only to the people who may administer Ferrowarden; the policy that **Ferrowarden itself** signs in with ([kv-backend.md](kv-backend.md#the-tokens-policy)) is a different one and is never given to a person.
 
+> **Warning: a policy for people who edit agent secrets can make them administrators.** A policy that grants `update` on the secrets under the prefix, such as
+>
+> ```text
+> path "secret/data/agents/*" {
+>   capabilities = ["create", "read", "update", "delete"]
+> }
+> ```
+>
+> also matches `secret/data/agents/.ferrowarden-admin`. A trailing `*` in a policy path matches any suffix, a name that starts with a dot included, and Ferrowarden asks only whether the token may `update` the sentinel path, so every holder of that policy can sign in to the admin UI. Do not give a policy like that to anyone you do not mean to make a Ferrowarden administrator. To keep the editors out, add a rule that denies the sentinel path to the editors' policy:
+>
+> ```text
+> path "secret/data/agents/.ferrowarden-admin" {
+>   capabilities = ["deny"]
+> }
+> ```
+>
+> The `deny` capability takes precedence over every other capability for the same path, in any policy attached to the token (the policy documentation of [OpenBao](https://openbao.org/docs/concepts/policies/) and [HashiCorp Vault](https://developer.hashicorp.com/vault/docs/concepts/policies) both say so). Put it in the editors' policy or in a policy given only to them, and never give it to an administrator, whose own `update` it would also cancel. The other way is to write the editors' paths without a pattern that reaches the sentinel, for example `secret/data/agents/svc-*` for names that start with a fixed word. Ferrowarden cannot check this for you: test it with `vault token capabilities` (or `bao token capabilities`) on an editor's token and the sentinel path, which must not list `update`.
+
 ### Login MFA
 
-Ferrowarden requires the account's sign-in to go through the store's **login MFA** with **one TOTP method**: the page then asks for the code of the authenticator app, in one field. `sys/mfa/validate` is called with the request id the login returned, the method's id and the code, and **without a token**: the request id is what ties the call to the login (checked against OpenBao 2.7.2; the call is the same in the HashiCorp Vault API documentation). The pending sign-in is the same as for Vaultwarden: 3 minutes, your client IP, **3 wrong codes**, one at a time, wiped on success and expiry. A code is 6 to 8 digits; a malformed one costs no attempt. A TOTP code can be used once: the store refuses a second sign-in with the same code, so wait for the next one.
+Ferrowarden requires the account's sign-in to go through the store's **login MFA** with **one TOTP method**: the page then asks for the code of the authenticator app, in one field. `sys/mfa/validate` is called with the request id the login returned, the method's id and the code, and **without a token**: the request id is what ties the call to the login (checked against OpenBao 2.7.2; the call is the same in the HashiCorp Vault API documentation). The pending sign-in is the same as for Vaultwarden: 3 minutes, your client IP, **3 wrong codes**, one at a time, wiped on success and expiry. It is kept per username (case folded), so another account of the store that repeats its own password step cannot replace yours; the limit of 16 at once applies as above. A code is 6 to 8 digits; a malformed one costs no attempt. A TOTP code can be used once: the store refuses a second sign-in with the same code, so wait for the next one.
 
 What the login MFA of the account may ask for: **exactly one** login enforcement may apply to the account, and it must list **exactly one** TOTP method. With two enforcements the store checks the code once for each, and a TOTP code can be used once, so the second check rejects a correct code as a replay; that holds even when both enforcements name the same method. An account whose login needs anything else (Duo, Okta, PingID, two TOTP methods, two enforcements) is refused with the same message as an account with an unsupported second factor (`two_factor_required`, `422`).
 

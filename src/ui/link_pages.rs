@@ -10,7 +10,7 @@
 //!   approval's id, so the id is not a capability. Each approval has a second,
 //!   random **link token** (256 bits), made when the approval is opened and
 //!   put into the prompt's link and nowhere else; the approval keeps only its
-//!   SHA-256 digest, in memory, and the digests are compared in constant time
+//!   SHA-384 digest, in memory, and the digests are compared in constant time
 //!   ([`approvals::ApprovalStore::get_with_link`]). The page and every POST
 //!   from it need it. A missing or wrong token gets the answer of an unknown
 //!   id, is never passed to the code verifier, and so cannot spend an
