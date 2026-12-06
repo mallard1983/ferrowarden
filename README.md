@@ -34,7 +34,9 @@ Ferrowarden gives the agent two things:
 
 The agent key is scoped to Ferrowarden's proxy endpoints. It does not give access to the vault or any other service, and each key carries a default-deny policy limiting which credentials and HTTP methods it may use.
 
-**What is in 0.3.0:** the items below. `bw-serve`, deprecated in 0.2.0, is removed, and approving through the admin API now needs an approver's one-time code. Read the upgrade notes in the [release notes](docs/release-notes/v0.3.0.md#upgrading-from-020) and the [Changelog](CHANGELOG.md) before you upgrade.
+**What is in 0.4.0:** crypto profiles for every TLS connection (`compatible`, `cnsa1`, `cnsa2`), with post-quantum hybrid key exchange (X25519MLKEM768) by default; a Traefik terminator in front of Vaultwarden, so the vault connection gets it too; SHA-384 for Ferrowarden's own hashes; a P-384 internal CA (ML-DSA-87 as an option) that is limited to the stack's own names; and fixes from a blind review, among them that an approver sees the URL exactly as it is sent. Devices that trust the internal CA must import `ca.crt` again. Read the upgrade notes in the [release notes](docs/release-notes/v0.4.0.md#upgrading-from-030) and the [Changelog](CHANGELOG.md) before you upgrade.
+
+**What came in 0.3.0:** the items below: human approval with approvers' one-time codes, the KV backend (OpenBao and HashiCorp Vault), agents that create and rotate credentials, rotation reminders and captured sessions. `bw-serve` was removed.
 
 **What came in 0.2.0:** field placeholders (`{{vault:name:username}}`, custom fields, notes, TOTP), strict JSON input, default-deny scoped agent keys with a policy preview, a structured security event stream for SIEMs, and an optional admin web UI.
 
