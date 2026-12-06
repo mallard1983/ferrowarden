@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Fixed
+
+- **The release SBOM lists only the crates the release archives are built from.** cargo-cyclonedx also listed, as `required`, optional dependencies that no enabled feature turns on, the dev-dependencies, and crates for targets no archive is built for: the v0.4.0 SBOM names crates no archive contains, `ring` among them, though no release binary uses `ring`. Each build job of the release workflow now writes the crates its build uses (`cargo tree`, on the runner that builds the target), and `scripts/sbom-prune.py` keeps only the crates in those four lists. The job stops if a crate a build uses would be removed ([docs/cicd.md](docs/cicd.md#release-workflow)). The deploy check's upgrade now starts from v0.4.0.
+
 ## [0.4.0] — 2026-12-05
 
 ### Added
