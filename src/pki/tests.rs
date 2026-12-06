@@ -4370,10 +4370,37 @@ fn a_lost_record_of_an_early_switch_counts_from_the_run_that_found_it() {
         log.contains("had no record of when it was first published"),
         "{log}"
     );
-    assert!(log.contains(&date(secs(base() + days(40)))), "{log}");
+    assert!(
+        log.contains(&format!(
+            "{}, 30 days after the run that found the next CA",
+            date(secs(base() + days(40)))
+        )),
+        "{log}"
+    );
     run_logged(&c, base() + days(31)).unwrap();
     assert_ne!(current_ca(&d).der.as_ref(), next.der.as_ref());
     run_logged(&c, base() + days(40)).unwrap();
+    assert_eq!(current_ca(&d).der.as_ref(), next.der.as_ref());
+}
+
+#[test]
+fn a_lost_record_turns_on_the_reason_not_the_time_left() {
+    // A name added 120 days before the end (outside the switch window), and
+    // the record lost 60 days before the end, inside it: the CA is replaced
+    // for its names, so the 30 days count from the run that found the next
+    // CA without a record (30 days before the end), not the renewal's latest
+    // switch (14 days before).
+    let (d, _) = after_prepare();
+    // The renewal's next CA does not permit the new name; it is replaced.
+    let c = config(&d, "localhost,127.0.0.1,nas.lan");
+    run_logged(&c, before_end(120)).unwrap();
+    let next = next_ca(&d);
+    fs::remove_file(d.pki.join("ca-next.published")).unwrap();
+    let log = run_logged(&c, before_end(60)).unwrap();
+    assert!(log.contains(&date(secs(before_end(30)))), "{log}");
+    run_logged(&c, before_end(31)).unwrap();
+    assert_ne!(current_ca(&d).der.as_ref(), next.der.as_ref());
+    run_logged(&c, before_end(30)).unwrap();
     assert_eq!(current_ca(&d).der.as_ref(), next.der.as_ref());
 }
 

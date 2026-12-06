@@ -1678,7 +1678,16 @@ fn switch_when(published: Published, ca: &Ca, early: bool) -> String {
                 date(ca.parts.not_after)
             );
         }
-        Published::Unknown(found) => found,
+        Published::Unknown(found) => {
+            let after = found + secs_i64(SWITCH_AFTER_PUBLISHED);
+            if after <= latest_switch(ca) {
+                return format!(
+                    "{}, {overlap_days} days after the run that found the next CA in the published bundle without a record of when it was first published",
+                    date(at)
+                );
+            }
+            found
+        }
     };
     if published_at + secs_i64(SWITCH_AFTER_PUBLISHED) > latest_switch(ca) {
         // Past already: the next run, never the one that published it.
