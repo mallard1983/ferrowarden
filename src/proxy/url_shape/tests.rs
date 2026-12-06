@@ -84,6 +84,33 @@ fn a_value_that_changes_the_path_is_refused() {
 }
 
 #[test]
+fn a_value_that_empties_its_segment_is_refused() {
+    // A `.` at the end of the path is resolved to an empty last segment.
+    let m = Marked::parse("https://h.example.com/a/{{vault:x}}").unwrap();
+    assert_eq!(sent("https://h.example.com/a/.").path(), "/a/");
+    assert!(!m.same_shape(&sent("https://h.example.com/a/.")));
+    assert!(!m.same_shape(&sent("https://h.example.com/a/%2e")));
+    assert!(!m.same_shape(&sent("https://h.example.com/a/")));
+    assert!(m.same_shape(&sent("https://h.example.com/a/tok")));
+}
+
+#[test]
+fn a_value_with_an_encoded_separator_is_refused() {
+    let m = Marked::parse("https://h.example.com/a/{{vault:x}}/b").unwrap();
+    for value in ["x%2Fy", "x%2fy", "x%5Cy", "x%5cy"] {
+        let url = format!("https://h.example.com/a/{value}/b");
+        assert!(!m.same_shape(&sent(&url)), "{value}");
+    }
+    // One made of the value and the text after the placeholder.
+    let m = Marked::parse("https://h.example.com/a/{{vault:x}}2F/b").unwrap();
+    assert!(!m.same_shape(&sent("https://h.example.com/a/x%2F/b")));
+    // One the agent wrote itself is shown and stays allowed.
+    let m = Marked::parse("https://h.example.com/a/%2F{{vault:x}}/b").unwrap();
+    assert!(m.same_shape(&sent("https://h.example.com/a/%2Ftok/b")));
+    assert!(!m.same_shape(&sent("https://h.example.com/a/%2Ftok%2F/b")));
+}
+
+#[test]
 fn a_value_cannot_move_text_out_of_the_path() {
     let m = Marked::parse("https://h.example.com/a/{{vault:x}}").unwrap();
     assert!(!m.same_shape(&sent("https://h.example.com/a/q?z")));

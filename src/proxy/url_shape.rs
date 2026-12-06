@@ -165,6 +165,17 @@ impl Marked {
 
     /// `text` with every marker replaced by its placeholder, in one pass.
     fn restore(&self, text: &str) -> String {
+        self.replace_markers(text, |original| original)
+    }
+
+    /// `text` with every marker removed: the text written around them.
+    fn without_markers(&self, text: &str) -> String {
+        self.replace_markers(text, |_| "")
+    }
+
+    /// `text` with every marker replaced by `with` of its placeholder, in one
+    /// pass.
+    fn replace_markers<'a>(&'a self, text: &str, with: impl Fn(&'a str) -> &'a str) -> String {
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
         while let Some(i) = rest.find(&self.stem) {
@@ -178,7 +189,7 @@ impl Marked {
                 .and_then(|n| self.originals.get(n));
             match original {
                 Some(original) => {
-                    out.push_str(original);
+                    out.push_str(with(original));
                     rest = &after[digits + self.stem.len()..];
                 }
                 // Cannot happen (the stem occurs only in markers); keep the
@@ -252,7 +263,11 @@ impl Marked {
     /// placeholder identical; and a query or fragment that held no
     /// placeholder is unchanged. A value can only fill the segment, query or
     /// fragment its placeholder stood in: it cannot add or remove a path
-    /// segment, or move text out of the path. With
+    /// segment, or move text out of the path. A segment that held a
+    /// placeholder may not come out empty (a value of `.` at the end of the
+    /// path is resolved away, leaving one), nor hold more encoded `/` or `\`
+    /// (`%2F`, `%5C`, which some targets decode into separators) than the
+    /// text written around the placeholder. With
     /// [`Self::forbidden_in_values`] checked too, a value cannot move text
     /// from the path into a query, or from the query into the fragment, when
     /// those also hold a placeholder.
@@ -262,10 +277,14 @@ impl Marked {
         if ours.len() != theirs.len() {
             return false;
         }
-        let segments_match = ours
-            .iter()
-            .zip(&theirs)
-            .all(|(o, t)| self.is_marked(o) || o == t);
+        let segments_match = ours.iter().zip(&theirs).all(|(o, t)| {
+            if self.is_marked(o) {
+                !t.is_empty()
+                    && encoded_separators(t) == encoded_separators(&self.without_markers(o))
+            } else {
+                o == t
+            }
+        });
         let part_matches = |o: Option<&str>, t: Option<&str>| match o {
             Some(o) if self.is_marked(o) => t.is_some(),
             o => o == t,
@@ -274,6 +293,20 @@ impl Marked {
             && part_matches(self.url.query(), sent.query())
             && part_matches(self.url.fragment(), sent.fragment())
     }
+}
+
+/// How many encoded path separators (`%2F`, `%5C`, either case) `segment`
+/// holds.
+fn encoded_separators(segment: &str) -> usize {
+    segment
+        .as_bytes()
+        .windows(3)
+        .filter(|w| {
+            w[0] == b'%'
+                && (w[1] == b'2' && w[2].eq_ignore_ascii_case(&b'f')
+                    || w[1] == b'5' && w[2].eq_ignore_ascii_case(&b'c'))
+        })
+        .count()
 }
 
 #[cfg(test)]
