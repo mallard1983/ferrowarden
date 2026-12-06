@@ -1579,7 +1579,7 @@ fn inside_the_switch_window_the_next_ca_takes_over() {
 }
 
 #[test]
-fn a_next_ca_made_inside_the_switch_window_is_switched_to_on_the_following_run() {
+fn a_next_ca_made_inside_the_switch_window_is_switched_to_after_the_overlap() {
     // An install that was not running until 60 days before the end.
     let d = dirs();
     let c = config(&d, LOCAL);
@@ -1587,15 +1587,40 @@ fn a_next_ca_made_inside_the_switch_window_is_switched_to_on_the_following_run()
     let old = read(&d, "ca.crt");
     let log = run_logged(&c, before_end(60)).unwrap();
     assert!(log.contains("Created the next CA"), "{log}");
+    assert!(!log.contains("Switching"), "{log}");
     assert!(
-        !log.contains("Switching"),
-        "clients get one run to take the bundle: {log}"
+        log.contains(&format!(
+            "{}, 30 days after the next CA was first published",
+            date(secs(before_end(30)))
+        )),
+        "{log}"
     );
     assert_eq!(read(&d, "ca.crt"), old);
     assert_eq!(published(&d).len(), 2);
+    // Clients get the overlap to take the bundle, inside the window too.
     let again = run_logged(&c, before_end(59)).unwrap();
-    assert!(again.contains("Switching to the next CA"), "{again}");
+    assert!(again.contains("Not switching to the next CA"), "{again}");
+    run_logged(&c, before_end(31)).unwrap();
+    assert_eq!(read(&d, "ca.crt"), old);
+    let log = run_logged(&c, before_end(30)).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
     assert_ne!(read(&d, "ca.crt"), old);
+}
+
+#[test]
+fn a_next_ca_published_too_late_for_the_overlap_is_still_never_switched_to_on_its_first_run() {
+    // Published 10 days before the end, later than the latest switch (14 days
+    // before): the switch comes on the next run, never on the one that
+    // published it.
+    let d = dirs();
+    let c = config(&d, LOCAL);
+    run_logged(&c, base()).unwrap();
+    let old = read(&d, "ca.crt");
+    let log = run_logged(&c, before_end(10)).unwrap();
+    assert!(!log.contains("Switching"), "{log}");
+    assert_eq!(read(&d, "ca.crt"), old);
+    let log = run_logged(&c, before_end(9)).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
 }
 
 #[test]
@@ -1699,11 +1724,19 @@ fn a_leaf_that_ends_with_its_ca_is_not_judged_expiring() {
         &d.pki.join("vaultwarden.sans"),
     );
     assert_eq!(problem, None);
+    // The next CA, published 20 days before the end, is too late for the
+    // whole overlap: the switch waits until 14 days before the end, and the
+    // leaf stays as it is until then.
+    let before = snapshot(&d);
+    let log = run_logged(&c, before_end(15)).unwrap();
+    assert!(!log.contains("Switching"), "{log}");
+    assert!(log.contains("not the usual 30 days"), "{log}");
+    assert_eq!(snapshot(&d), before);
     // Once the CA has switched, the leaf is new under the new CA, and stable.
-    let log = run_logged(&c, before_end(19)).unwrap();
+    let log = run_logged(&c, before_end(14)).unwrap();
     assert!(log.contains("Switching"), "{log}");
     let before = snapshot(&d);
-    run_logged(&c, before_end(18)).unwrap();
+    run_logged(&c, before_end(13)).unwrap();
     assert_eq!(snapshot(&d), before);
 }
 
@@ -1911,7 +1944,7 @@ fn a_new_ca_is_named_for_its_year_and_an_old_name_is_still_used() {
         next.parts.subject_raw, before_switch.parts.subject_raw,
         "two CAs in a bundle never share a subject"
     );
-    run_logged(&c, fixture_now() + ALGORITHM_SWITCH_AFTER).unwrap();
+    run_logged(&c, fixture_now() + SWITCH_AFTER_PUBLISHED).unwrap();
     let after = current_ca(&old);
     assert_eq!(after.der.as_ref(), next.der.as_ref());
     let leaf = der::parse_cert(&der_of(&read(&old, "vaultwarden.crt"))).unwrap();
@@ -2463,7 +2496,7 @@ fn a_p256_install_is_moved_to_p384_through_the_rollover() {
         "{log}"
     );
     assert!(
-        log.contains(&date(secs(t0 + ALGORITHM_SWITCH_AFTER))),
+        log.contains(&date(secs(t0 + SWITCH_AFTER_PUBLISHED))),
         "{log}"
     );
     assert_eq!(read(&d, "ca.crt"), old_ca);
@@ -2857,7 +2890,7 @@ fn the_switch_date_is_said_only_once_the_next_ca_is_published() {
 #[test]
 fn a_run_that_dies_anywhere_in_an_algorithm_switch_is_finished_by_the_next_one() {
     let t0 = fixture_now();
-    let switch_at = t0 + ALGORITHM_SWITCH_AFTER;
+    let switch_at = t0 + SWITCH_AFTER_PUBLISHED;
     let mut crash_points = 0;
     for stop_after in 0..40 {
         let d = openssl_volume();
@@ -4141,10 +4174,156 @@ fn a_next_ca_that_does_not_permit_the_names_is_replaced() {
 }
 
 #[test]
+fn a_name_change_inside_the_switch_window_waits_for_the_new_next_ca_overlap() {
+    // The next CA was published at the renewal (300 days before the end) for
+    // the old names. Nothing ran in the switch window until 80 days before the
+    // end, when a name was added: that next CA does not permit it, and there
+    // is time for a replacement's whole overlap before the latest switch, so
+    // it is replaced. The replacement is switched to 30 days after its
+    // publication, not on the following run.
+    let (d, _) = after_prepare();
+    let old_ca = der_of(&read(&d, "ca.crt"));
+    let first_next = next_ca(&d);
+    let c = config(&d, "localhost,127.0.0.1,nas.lan");
+    let log = run_logged(&c, before_end(80)).unwrap();
+    assert!(
+        log.contains("It has not signed anything, so it is removed"),
+        "{log}"
+    );
+    assert!(!log.contains("Switching"), "{log}");
+    let second_next = next_ca(&d);
+    assert_ne!(second_next.der.as_ref(), first_next.der.as_ref());
+    assert!(c.not_permitted_by(&second_next.parts).is_empty());
+    assert!(
+        log.contains(&date(secs(before_end(50)))),
+        "the date is said: {log}"
+    );
+
+    let log = run_logged(&c, before_end(79)).unwrap();
+    assert!(log.contains("Not switching to the next CA"), "{log}");
+    run_logged(&c, before_end(51)).unwrap();
+    assert_eq!(der_of(&read(&d, "ca.crt")).as_ref(), old_ca.as_ref());
+    run_logged(&c, before_end(50)).unwrap();
+    assert_eq!(current_ca(&d).der.as_ref(), second_next.der.as_ref());
+    assert!(cert_names(&read(&d, "vaultwarden.crt")).contains(&"DNS:nas.lan".to_string()));
+}
+
+#[test]
+fn a_name_change_close_to_the_end_keeps_the_published_next_ca() {
+    // As above, but the name is added 40 days before the end: a replacement
+    // could not be published 30 days before the latest switch (14 days before
+    // the end). The published next CA, which clients have had since the
+    // renewal and which permits every name the current certificate carries,
+    // is kept and switched to as planned; the new name waits for the CA
+    // prepared after the switch.
+    let (d, _) = after_prepare();
+    let old_leaf = read(&d, "vaultwarden.crt");
+    let first_next = next_ca(&d);
+    let c = config(&d, "localhost,127.0.0.1,nas.lan");
+    let log = run_logged(&c, before_end(40)).unwrap();
+    assert!(
+        log.contains(&format!(
+            "The next CA {} does not permit DNS:nas.lan",
+            ca_name(&first_next.parts)
+        )) && log.contains("but it is kept"),
+        "{log}"
+    );
+    assert!(!log.contains("so it is removed"), "{log}");
+    assert!(log.contains("Switching to the next CA"), "{log}");
+    assert_eq!(current_ca(&d).der.as_ref(), first_next.der.as_ref());
+    // The certificate under it carries the names it permits; the new one is
+    // left out, and the log says the next CA does not permit it either.
+    let leaf = read(&d, "vaultwarden.crt");
+    assert_ne!(leaf, old_leaf);
+    assert!(!cert_names(&leaf).contains(&"DNS:nas.lan".to_string()));
+    assert!(log.contains("Left DNS:nas.lan out"), "{log}");
+    assert!(
+        log.contains("A next CA that permits it is made on the next run"),
+        "{log}"
+    );
+    // A client that imported the bundle at the renewal still connects for the
+    // names that did not change.
+    assert!(verifies_with_bundle(
+        &fs::read(d.public.join("ca.crt")).unwrap(),
+        &leaf,
+        before_end(40),
+        "localhost"
+    ));
+
+    // The CA prepared after the switch permits the new name, and is switched
+    // to after its own overlap.
+    let log = run_logged(&c, before_end(39)).unwrap();
+    assert!(log.contains("Created the next CA"), "{log}");
+    let third = next_ca(&d);
+    assert!(c.not_permitted_by(&third.parts).is_empty());
+    run_logged(&c, before_end(39) + SWITCH_AFTER_PUBLISHED).unwrap();
+    assert_eq!(current_ca(&d).der.as_ref(), third.der.as_ref());
+    assert!(cert_names(&read(&d, "vaultwarden.crt")).contains(&"DNS:nas.lan".to_string()));
+}
+
+#[test]
+fn a_kept_next_ca_waits_for_its_own_overlap_and_says_the_name_waits_too() {
+    // Published 40 days before the end (an install that was not running
+    // earlier), a name added 35 days before the end: the next CA is kept, and
+    // switched to 14 days before the end, not at once.
+    let d = dirs();
+    let c0 = config(&d, LOCAL);
+    run_logged(&c0, base()).unwrap();
+    run_logged(&c0, before_end(40)).unwrap();
+    let first_next = next_ca(&d);
+    let old = read(&d, "ca.crt");
+    let c = config(&d, "localhost,127.0.0.1,nas.lan");
+    let log = run_logged(&c, before_end(35)).unwrap();
+    assert!(log.contains("but it is kept"), "{log}");
+    assert!(log.contains("does not permit it either"), "{log}");
+    assert!(log.contains("not the usual 30 days"), "{log}");
+    assert_eq!(read(&d, "ca.crt"), old);
+    run_logged(&c, before_end(15)).unwrap();
+    assert_eq!(read(&d, "ca.crt"), old);
+    run_logged(&c, before_end(14)).unwrap();
+    assert_eq!(current_ca(&d).der.as_ref(), first_next.der.as_ref());
+}
+
+#[test]
+fn a_name_change_after_the_ca_expired_switches_to_the_published_next_ca() {
+    // The current CA has expired with its published next CA never switched
+    // to (no run in the window). The expired CA is not kept; the next CA
+    // clients already have takes over at once, even though it does not
+    // permit the name added meanwhile.
+    let (d, _) = after_prepare();
+    let first_next = next_ca(&d);
+    let c = config(&d, "localhost,127.0.0.1,nas.lan");
+    let log = run_logged(&c, ca_end() + days(1)).unwrap();
+    assert!(log.contains("but it is kept"), "{log}");
+    assert_eq!(current_ca(&d).der.as_ref(), first_next.der.as_ref());
+}
+
+#[test]
+fn a_kept_next_ca_needs_every_name_the_current_one_permits() {
+    // A name both CAs permit is dropped from the configuration and another
+    // added: the next CA permits the new configuration's names no better than
+    // the current one, but does it permit every name the current CA permits?
+    // Here the current CA permits nas.lan (made with it), the next one does
+    // not, so keeping the next one would lose it: it is replaced.
+    let d = dirs();
+    let c1 = config(&d, "localhost,127.0.0.1,nas.lan");
+    run_logged(&c1, base()).unwrap();
+    run_logged(&config(&d, LOCAL), base() + days(1)).unwrap();
+    // A next CA without nas.lan, made at the renewal by a configuration
+    // without it, then the configuration gets nas.lan back near the end.
+    run_logged(&config(&d, LOCAL), before_end(300)).unwrap();
+    let first_next = next_ca(&d);
+    assert!(!c1.not_permitted_by(&first_next.parts).is_empty());
+    let log = run_logged(&c1, before_end(40)).unwrap();
+    assert!(log.contains("so it is removed"), "{log}");
+    assert!(!log.contains("but it is kept"), "{log}");
+}
+
+#[test]
 fn a_run_that_dies_anywhere_in_a_names_switch_is_finished_by_the_next_one() {
     let t0 = base();
     let t1 = t0 + days(1);
-    let switch_at = t1 + ALGORITHM_SWITCH_AFTER;
+    let switch_at = t1 + SWITCH_AFTER_PUBLISHED;
     let mut crash_points = 0;
     for stop_after in 0..40 {
         let d = dirs();
@@ -4212,11 +4391,11 @@ fn a_host_name_the_ca_does_not_permit_is_an_error_until_the_switch() {
         .iter()
         .any(|p| p.as_ref() == next.der.as_ref()));
     assert!(
-        log.contains(&date(secs(t1 + ALGORITHM_SWITCH_AFTER))),
+        log.contains(&date(secs(t1 + SWITCH_AFTER_PUBLISHED))),
         "{log}"
     );
 
-    run_logged(&c, t1 + ALGORITHM_SWITCH_AFTER).unwrap();
+    run_logged(&c, t1 + SWITCH_AFTER_PUBLISHED).unwrap();
     assert_eq!(current_ca(&d).der.as_ref(), next.der.as_ref());
     assert_eq!(
         cert_names(&read(&d, "vaultwarden.crt"))[0],
