@@ -2044,6 +2044,38 @@ impl Config {
         Ok(())
     }
 
+    /// Every store is saved by a rename and then a sync of its directory
+    /// ([`crate::keys::write_atomic`]), which needs the directory to be
+    /// openable for reading. A directory the process can write but not read
+    /// would let the rename through and fail the sync, every time: each save
+    /// would then hold only until the next power failure (a revoked key could
+    /// come back). So such a directory stops the start. A directory that is
+    /// not there yet is made, readable, at the first save. Unix only: Windows
+    /// does not sync directories.
+    pub fn check_store_dirs_syncable(&self) -> FerroResult<()> {
+        #[cfg(unix)]
+        for (store, name, path) in self.written_files() {
+            if store.is_none() {
+                continue;
+            }
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            match std::fs::File::open(dir) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(FerroError::Config(format!(
+                        "the directory of {name} ({}) cannot be opened ({e}): Ferrowarden syncs it after each save so that the save survives a power failure. Give the process read access to it",
+                        dir.display()
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> FerroResult<()> {
         if self.vault.backend == VaultBackend::Kv {
             if self.unlock_mode == UnlockMode::Manual {
@@ -2064,6 +2096,7 @@ impl Config {
         }
 
         self.check_store_paths(None)?;
+        self.check_store_dirs_syncable()?;
 
         // The targets the configuration file defines must pass every check
         // that the admin API's do, against the `ssh` crypto profile.

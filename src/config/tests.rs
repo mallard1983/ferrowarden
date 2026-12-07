@@ -2759,3 +2759,28 @@ fn the_ssh_targets_file_is_its_own_file() {
         None
     );
 }
+
+/// A store directory the process can write but not read would let every save
+/// through without the directory sync that makes it last: it stops the start.
+#[cfg(unix)]
+#[test]
+fn a_store_directory_that_cannot_be_read_stops_the_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().join("keys");
+    std::fs::create_dir(&place).unwrap();
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(place.join("agent_keys.json"));
+    assert!(c.check_store_dirs_syncable().is_ok());
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let refused = c.check_store_dirs_syncable();
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // As root the directory opens anyway, and there is nothing to refuse.
+    if unsafe { libc::geteuid() } != 0 {
+        let e = refused.unwrap_err().to_string();
+        assert!(e.contains("read access"), "{e}");
+    }
+    // A directory that is not there yet is made at the first save.
+    c.keys_file = Some(dir.path().join("later").join("agent_keys.json"));
+    assert!(c.check_store_dirs_syncable().is_ok());
+}

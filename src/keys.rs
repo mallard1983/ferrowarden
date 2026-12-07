@@ -610,7 +610,10 @@ pub fn run_cli_at(
 /// write has happened: a failed directory sync after it is logged, not
 /// returned. Returning it would tell the caller nothing changed when the
 /// file did, and a caller that then skips its own step (taking a revoked key
-/// out of memory) would leave the two disagreeing.
+/// out of memory) would leave the two disagreeing. The lasting cause, a
+/// directory the process cannot open, stops the start instead
+/// ([`crate::config::Config::check_store_dirs_syncable`]), so what is left
+/// here is an I/O error of the moment.
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     // Create parent directories if they don't exist
     let dir = match path.parent() {
