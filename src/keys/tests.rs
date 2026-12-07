@@ -964,8 +964,12 @@ fn a_new_directory_whose_parent_cannot_be_synced_is_not_confirmed() {
         return;
     }
     let written = write_atomic(Store::Reminders, &path, b"[1]");
+    // The next save makes no directory, but the entry of `a` in `base` is
+    // still not on disk: it stays uncertain until `base` syncs.
+    let again = write_atomic(Store::Reminders, &path, b"[1]");
     std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(written.unwrap(), Durability::Uncertain);
+    assert_eq!(again.unwrap(), Durability::Uncertain);
     assert_eq!(std::fs::read(&path).unwrap(), b"[1]");
 
     // Made in a directory that syncs, the same save is confirmed.

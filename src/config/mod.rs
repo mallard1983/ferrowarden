@@ -2079,8 +2079,10 @@ impl Config {
         Ok(())
     }
 
-    /// Sync every store's directory, so whatever rename survived to this
-    /// start is on disk from now on. A save the last run (or an offline
+    /// Sync every store's directory, and each directory above it on the same
+    /// filesystem ([`crate::keys::sync_dir_chain`], as every save does), so
+    /// whatever rename and whatever new directory survived to this start is on
+    /// disk from now on. A save the last run (or an offline
     /// command) reported as not confirmed (`durability: uncertain`) is then
     /// confirmed if it is still there, and `stores_unconfirmed`, which starts
     /// empty, is true: it lists only the saves of this run.
@@ -2101,13 +2103,13 @@ impl Config {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            match crate::keys::sync_dir_chain(dir) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
+                Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err((failed, e)) => {
                     return Err(FerroError::Config(format!(
-                        "the directory of {name} ({}) cannot be synced ({e}): Ferrowarden syncs it at start and after each save so that the save survives a power failure. Check the disk and the process's read access to it",
-                        dir.display()
+                        "the directory {} (holding {name}, or above it) cannot be synced ({e}): Ferrowarden syncs a store's directory and those above it on the same filesystem, at start and after each save, so that the save survives a power failure. Check the disk and the process's read access to it",
+                        failed.display()
                     )))
                 }
             }
