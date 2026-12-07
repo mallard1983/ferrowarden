@@ -458,12 +458,12 @@ curl https://<ferrowarden-host>:3000/v1/admin/status \
 
 ### A save that is not confirmed on disk
 
-Ferrowarden saves a store (the agent keys, the approvers, the local accounts, the SSH targets, the reminders' date, the KV id key) by writing a temporary file, renaming it over the store and, on Unix, syncing the directory so that the rename survives a power failure. The start refuses a store directory it cannot sync. If the disk starts failing **while the server runs**, only that last sync may fail. The change is then in effect (a revoked key is revoked now, in memory and in the file), so the save is not reported as an error, but after a power failure the **previous version of the file may come back**: a revoked agent key returning is the case that matters.
+Ferrowarden saves a store (the agent keys, the approvers, the local accounts, the SSH targets, the reminders' date, the KV id key) by writing a temporary file, renaming it over the store and, on Unix, syncing the directory so that the rename survives a power failure. The start syncs every store directory, and refuses one it cannot open or sync. If the disk starts failing **while the server runs**, only that last sync may fail. The change is then in effect (a revoked key is revoked now, in memory and in the file), so the save is not reported as an error, but after a power failure the **previous version of the file may come back**: a revoked agent key returning is the case that matters.
 
 You are told in four places:
 
 - the admin API answer of the change carries `"durability": "uncertain"` ([api-reference.md](api-reference.md#admin-endpoints)), and the change's [event](events.md#a-save-that-is-not-confirmed) has the detail `durability: "uncertain"` (absent when the save is confirmed);
-- `GET /v1/admin/status` lists the store in `stores_unconfirmed`, and the admin UI's status page shows an **Unconfirmed saves** warning, until the next save of that store is confirmed (a restart empties the list);
+- `GET /v1/admin/status` lists the store in `stores_unconfirmed`, and the admin UI's status page shows an **Unconfirmed saves** warning, until the next save of that store is confirmed. A restart empties the list: at start Ferrowarden syncs every store directory (and refuses to start if it cannot), so whatever survived the restart is on disk from then on;
 - `ferrowarden_store_sync_failures_total{store}` counts every such save ([metrics.md](metrics.md)): alert on `increase(...[5m]) > 0`;
 - the log has a warning naming the file.
 

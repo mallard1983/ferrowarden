@@ -2052,6 +2052,12 @@ impl Config {
     /// come back). So such a directory stops the start. A directory that is
     /// not there yet is made, readable, at the first save. Unix only: Windows
     /// does not sync directories.
+    ///
+    /// Each directory is also synced here, so whatever rename survived to this
+    /// start is on disk from now on. A save the last run reported as not
+    /// confirmed (`durability: uncertain`) is then confirmed if it is still
+    /// there, and `stores_unconfirmed`, which starts empty, is true: it lists
+    /// only the saves of this run.
     pub fn check_store_dirs_syncable(&self) -> FerroResult<()> {
         #[cfg(unix)]
         for (store, name, path) in self.written_files() {
@@ -2063,11 +2069,16 @@ impl Config {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             match std::fs::File::open(dir) {
-                Ok(_) => {}
+                Ok(d) => d.sync_all().map_err(|e| {
+                    FerroError::Config(format!(
+                        "the directory of {name} ({}) cannot be synced ({e}): Ferrowarden syncs it at start and after each save so that the save survives a power failure. Check the disk",
+                        dir.display()
+                    ))
+                })?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     return Err(FerroError::Config(format!(
-                        "the directory of {name} ({}) cannot be opened ({e}): Ferrowarden syncs it after each save so that the save survives a power failure. Give the process read access to it",
+                        "the directory of {name} ({}) cannot be opened ({e}): Ferrowarden syncs it at start and after each save so that the save survives a power failure. Give the process read access to it",
                         dir.display()
                     )))
                 }

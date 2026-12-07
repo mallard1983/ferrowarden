@@ -902,6 +902,12 @@ fn a_symlinked_or_hard_linked_key_file_is_refused() {
 #[test]
 fn a_directory_that_cannot_be_synced_does_not_undo_a_done_write() {
     use std::os::unix::fs::PermissionsExt;
+    // As root (or with CAP_DAC_OVERRIDE) mode 0300 does not stop the
+    // directory from being opened and synced, so no save is uncertain.
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     let _serial = crate::durability::test_lock();
     let count = |name: &str| {
         crate::durability::failure_counts()

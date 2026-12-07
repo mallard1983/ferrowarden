@@ -92,6 +92,14 @@ mod unsyncable {
         }
     }
 
+    /// As root (or with CAP_DAC_OVERRIDE) mode 0300 does not stop the
+    /// directory from being opened and synced: the save is confirmed, and
+    /// there is no uncertain save to test.
+    fn runs_as_root() -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
     fn count(store: &str) -> u64 {
         failure_counts()
             .into_iter()
@@ -106,6 +114,9 @@ mod unsyncable {
 
     #[tokio::test]
     async fn a_revoke_whose_directory_cannot_be_synced_is_done_and_says_so() {
+        if runs_as_root() {
+            return;
+        }
         let _serial = test_lock_async().await;
         let dir = tempfile::tempdir().unwrap();
         let place = dir.path().join("keys");
@@ -189,6 +200,9 @@ mod unsyncable {
 
     #[tokio::test]
     async fn an_ssh_target_change_whose_directory_cannot_be_synced_says_so() {
+        if runs_as_root() {
+            return;
+        }
         let _serial = test_lock_async().await;
         let dir = tempfile::tempdir().unwrap();
         let place = dir.path().join("ssh");

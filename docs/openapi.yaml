@@ -3526,7 +3526,7 @@ components:
           items:
             type: string
             enum: [agent_keys, approvers, ui_accounts, ssh_targets, reminders, kv_keys]
-          description: "The stores whose last save is not confirmed on disk: the file was renamed into place but the sync of its directory failed, so after a power failure the previous version may come back. Empty in the normal state. A later confirmed save of a store takes it off the list, and a restart empties it. See `Durability`."
+          description: "The stores whose last save is not confirmed on disk: the file was renamed into place but the sync of its directory failed, so after a power failure the previous version may come back. Empty in the normal state. A later confirmed save of a store takes it off the list. A restart empties it: at start Ferrowarden syncs every store directory, so a change that survived the restart is confirmed on disk (check after the restart that it is still there). See `Durability`."
     ExcludedItem:
       type: object
       required: [id, reason]

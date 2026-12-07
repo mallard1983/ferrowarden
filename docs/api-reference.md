@@ -816,7 +816,7 @@ Current operational status.
 }
 ```
 
-`stores_unconfirmed` lists the stores whose **last** save is [not confirmed on disk](#admin-endpoints): `agent_keys`, `approvers`, `ui_accounts`, `ssh_targets`, `reminders` or `kv_keys`. It is `[]` when every store's last save is confirmed, which is the normal state. The next confirmed save of a store takes it off the list; a restart empties it. The admin UI's status page shows the same as a warning ([operations.md](operations.md#a-save-that-is-not-confirmed-on-disk)).
+`stores_unconfirmed` lists the stores whose **last** save is [not confirmed on disk](#admin-endpoints): `agent_keys`, `approvers`, `ui_accounts`, `ssh_targets`, `reminders` or `kv_keys`. It is `[]` when every store's last save is confirmed, which is the normal state. The next confirmed save of a store takes it off the list. A restart empties it: at start Ferrowarden syncs every store directory, so a change that survived the restart is confirmed on disk from then on (check after the restart that it is still there). The admin UI's status page shows the same as a warning ([operations.md](operations.md#a-save-that-is-not-confirmed-on-disk)).
 
 `managed_collection` says whether `vault.managed.collection` is set (`configured`) and whether it can be written to now (`usable`), with its `name`, `id` and the number of readable `items` in it when it can. When it cannot, `setting` is what the operator configured and `reason` says why (`not_found`, `read_only`, `hides_passwords`, `ambiguous_name`, `no_organization_key`, or `vault_locked`), with a `message`. No secrets. See [managed-credentials.md](managed-credentials.md).
 
