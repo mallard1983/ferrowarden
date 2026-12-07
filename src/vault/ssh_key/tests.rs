@@ -8,12 +8,14 @@ use russh::keys::Algorithm;
 use super::test_support::{every_type, generate, openssh, passphrase_protected, public_line};
 use super::*;
 use crate::vault::fake::FakeVault;
-use crate::vault::model::CredentialEntry;
+use crate::vault::model::{CredentialEntry, ItemKind};
 
 fn text(key: &PrivateKey, public: Option<String>) -> SshKeyText {
     SshKeyText {
         private: Zeroizing::new(openssh(key)),
         public,
+        approval_required: false,
+        approval_cap: ApprovalCap::Absent,
     }
 }
 
@@ -56,6 +58,8 @@ fn line_endings_and_padding_do_not_matter() {
     let t = SshKeyText {
         private: Zeroizing::new(crlf),
         public: Some(format!("  {}\n", public_line(&key))),
+        approval_required: false,
+        approval_cap: ApprovalCap::Absent,
     };
     assert!(parse("k", &t).is_ok());
 }
@@ -100,6 +104,8 @@ fn text_of(private: String) -> SshKeyText {
     SshKeyText {
         private: Zeroizing::new(private),
         public: None,
+        approval_required: false,
+        approval_cap: ApprovalCap::Absent,
     }
 }
 
@@ -198,10 +204,13 @@ fn a_key_item_that_cannot_be_used_is_refused_by_name() {
 async fn the_key_comes_from_the_vault_with_its_access() {
     let vault = FakeVault::default();
     let key = generate(Algorithm::Ed25519);
-    vault.set_ssh_key("id1", &openssh(&key), Some(&public_line(&key)));
-    let mut entry = CredentialEntry::ssh_key("id1");
-    entry.approval_required = true;
-    let map = map_of(vec![("docker1_ssh_rw", entry)]);
+    let id = vault.add_item_with("docker1_ssh_rw", |e| {
+        e.kind = ItemKind::SshKey;
+        e.uris.clear();
+        e.approval_required = true;
+    });
+    vault.set_ssh_key(&id, &openssh(&key), Some(&public_line(&key)));
+    let map = vault.list_credentials().await.unwrap().map;
 
     let material = ssh_key(&vault, &map, "docker1_ssh_rw").await.unwrap();
     assert_eq!(material.access.class(), KeyClass::Write);
@@ -219,5 +228,43 @@ async fn the_key_comes_from_the_vault_with_its_access() {
     assert!(matches!(
         ssh_key(&vault, &map, "empty").await,
         Err(SshKeyError::NoPrivateKey(_))
+    ));
+}
+
+// The access comes from the same read as the key, not from the caller's map:
+// a map planned before an item became a write key does not get its key.
+#[tokio::test]
+async fn access_that_changed_since_the_map_was_planned_refuses_the_read() {
+    let vault = FakeVault::default();
+    let key = generate(Algorithm::Ed25519);
+    let id = vault.add_item_with("k", |e| {
+        e.kind = ItemKind::SshKey;
+        e.uris.clear();
+    });
+    vault.set_ssh_key(&id, &openssh(&key), None);
+    let planned = vault.list_credentials().await.unwrap().map;
+
+    // Unchanged: read.
+    let ok = ssh_key(&vault, &planned, "k").await.unwrap();
+    assert_eq!(ok.access.class(), KeyClass::Read);
+
+    // Approval is switched on after the plan: refused, and no key is parsed.
+    vault.edit_item(&id, |e| e.approval_required = true);
+    assert!(matches!(
+        ssh_key(&vault, &planned, "k").await,
+        Err(SshKeyError::AccessChanged(_))
+    ));
+    // A caller that plans again gets it, as a write key.
+    let fresh = vault.list_credentials().await.unwrap().map;
+    assert_eq!(
+        ssh_key(&vault, &fresh, "k").await.unwrap().access.class(),
+        KeyClass::Write
+    );
+
+    // A changed cap alone is a change.
+    vault.edit_item(&id, |e| e.approval_cap = ApprovalCap::Minutes(5));
+    assert!(matches!(
+        ssh_key(&vault, &fresh, "k").await,
+        Err(SshKeyError::AccessChanged(_))
     ));
 }

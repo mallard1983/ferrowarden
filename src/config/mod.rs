@@ -279,7 +279,8 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct SshConfig {
     /// The file the targets made through the admin API are kept in. Default:
-    /// `ssh_targets.json` in the directory of `keys_file`; with neither set,
+    /// `ssh_targets.json` in the directory of `keys_file` (`ssh_targets_store.json`
+    /// if the key file is itself called `ssh_targets.json`); with neither set,
     /// those targets last until the next start.
     /// `FERROWARDEN_SSH__TARGETS_FILE`.
     pub targets_file: Option<PathBuf>,

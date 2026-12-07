@@ -226,6 +226,8 @@ The owner's idea: tools that need credentials in their environment run through S
 - the general credential patterns;
 - the profile's `redact` rules. For example, `json_fields = ["apiKey", "token"]` for `/initialize.json`, or a regex for a known token shape.
 
+Output that isn't UTF-8 can't be edited in place safely, so when a credential pattern matches it, that stream is withheld whole. On a timeout, a stream's last bytes that could be the start of a substituted value are held back, since the rest of the value never arrived to be matched.
+
 **When a run ends, every process it started ends too.** The program runs in a new session and process group. On a timeout, or when the channel closes, `ferrowarden-exec` sends `SIGTERM` to the group, waits a grace period (10 s by default), then sends `SIGKILL`. It then sweeps the run user, still holding the user's lock (below). Runs of one user never overlap, so every other process of that uid is a leftover, because a run user belongs to one target and logs in only through the wrapper. It is killed, including one that daemonised. The response says how the run ended: `exit_code`, `timed_out` and `ended_cleanly`. `ended_cleanly` is false when processes of the run user were still alive after the sweep. While that is so, the target is marked `unsettled`, and every new run on it is refused with that reason until a check finds no leftover processes. A retried `terraform apply` can't overlap the first one.
 
 This also covers gap 3, secrets that a service hands out and Ferrowarden never knew, for output that goes through a profile. The same `redact` rules can then be offered per credential for HTTP forwards.
@@ -286,9 +288,9 @@ The existing flow is reused: the agent's request is held, the notifier sends the
 
 ## Audit
 
-One `ssh_exec` event is written for each request that got past authentication. It holds:
+One `ssh_exec` event is written for each request that got past authentication and had a body that could be parsed (an unparseable body is a `request_rejected` event, as for a forward). It holds:
 - the target, the rule and the profile;
-- the argv (placeholders are refused there, so argv holds no secret);
+- the argv as sent, with credential-shaped values redacted by pattern. Placeholders are refused there, but a literal secret is not recognisable, so this is a net and not a guarantee: secrets go in stdin;
 - the names of the credentials used;
 - the exit code, the duration and the number of bytes;
 - the approval attribution (`approval_id`, `grant_id`, `approver`, `via`);

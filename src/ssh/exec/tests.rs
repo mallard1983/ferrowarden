@@ -100,6 +100,8 @@ struct Handler {
     script: Script,
     seen: Arc<Seen>,
     accept_exec: bool,
+    /// How long the exec request waits before it is answered.
+    exec_delay: Duration,
     buffer: Vec<u8>,
 }
 
@@ -139,6 +141,9 @@ impl server::Handler for Handler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.seen.commands.lock().unwrap().push(data.to_vec());
+        if !self.exec_delay.is_zero() {
+            tokio::time::sleep(self.exec_delay).await;
+        }
         if self.accept_exec {
             session.channel_success(channel)?;
         } else {
@@ -217,6 +222,15 @@ async fn serve(
     accept_exec: bool,
     script: impl Fn(&Request) -> Reply + Send + Sync + 'static,
 ) -> TestServer {
+    serve_after(accept_exec, Duration::ZERO, script).await
+}
+
+/// [`serve`], answering the exec request only after `exec_delay`.
+async fn serve_after(
+    accept_exec: bool,
+    exec_delay: Duration,
+    script: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+) -> TestServer {
     let host_key = ed25519();
     let mut kex = vec![
         kex::MLKEM768X25519_SHA256,
@@ -253,6 +267,7 @@ async fn serve(
                     script: script.clone(),
                     seen: seen.clone(),
                     accept_exec,
+                    exec_delay,
                     buffer: Vec::new(),
                 };
                 if let Ok(session) = server::run_stream(config.clone(), stream, handler).await {
@@ -396,7 +411,17 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
     assert!(!outcome.stdout.base64 && !outcome.truncated && !outcome.timed_out);
     assert!(outcome.ended_cleanly);
     assert_eq!(outcome.bytes_out, outcome.stdout.body.len() as u64 + 4);
-    assert!(outcome.bytes_in > stdin.len() as u64);
+    // Everything of the request was sent, and that is what is counted.
+    let expected = Request {
+        argv: seen[0].argv.clone(),
+        cwd: None,
+        env: Vec::new(),
+        stdin: Zeroizing::new(stdin.as_bytes().to_vec()),
+    }
+    .encode()
+    .unwrap()
+    .len() as u64;
+    assert_eq!(outcome.bytes_in, expected);
     assert!(outcome.negotiated.strict_kex);
 }
 
@@ -619,20 +644,157 @@ async fn a_timeout_closes_the_channel_and_says_so() {
         Reply::frames(&[ResponseFrame::stdout(b"started\n")]).then(Tail::Hang)
     })
     .await;
+    // Nothing here depends on what the server managed to send before the
+    // limit: the output is checked in the test below, with a limit far past
+    // the time the server needs. This one is about the limit.
     let mut options = opts(1 << 16);
-    options.timeout = Duration::from_millis(400);
-    let began = Instant::now();
-    let outcome = run_on(&server, command(&["sleep", "1000"], b""), &[], &options)
-        .await
-        .unwrap();
+    options.timeout = Duration::from_millis(300);
+    // The guard is separate from the run's own limit: a run that hangs in
+    // its clean-up fails here and not by waiting for ever.
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(30),
+        run_on(&server, command(&["sleep", "1000"], b""), &[], &options),
+    )
+    .await
+    .expect("the run did not return after its time limit")
+    .unwrap();
     assert!(outcome.timed_out);
     assert_eq!(outcome.exit, None);
     assert!(!outcome.ended_cleanly, "the wrapper never said so");
-    assert!(began.elapsed() < Duration::from_secs(15));
-    // What the run printed before is still the agent's, scrubbed.
-    assert_eq!(outcome.stdout.body, "started\n");
     // Closing the channel is what makes the wrapper end the run.
     assert!(closed(&server).await);
+}
+
+#[tokio::test]
+async fn what_a_timed_out_run_printed_is_returned_but_not_the_start_of_a_secret() {
+    let secret = random_secret();
+    let started = format!("started\nkey=ok {}", &secret[..6]);
+    let server = serve(true, move |_| {
+        Reply::frames(&[ResponseFrame::stdout(started.as_bytes())]).then(Tail::Hang)
+    })
+    .await;
+    let mut options = opts(1 << 16);
+    // Far longer than the server needs to send its few bytes, so that the
+    // limit ends the run after the output has arrived and not before.
+    options.timeout = Duration::from_secs(4);
+    let secrets = [Secret::redacted(&secret)];
+    let outcome = run_on(
+        &server,
+        command(&["sleep", "1000"], b""),
+        &secrets,
+        &options,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.timed_out);
+    // What came before the partial secret is the agent's; the partial secret
+    // is not, and the output says it was held back.
+    assert_eq!(outcome.stdout.body, "started\nkey=ok ");
+    assert!(outcome.truncated);
+    assert!(!outcome.stdout.body.contains(&secret[..6]));
+}
+
+#[test]
+fn the_tail_that_could_begin_a_secret_is_found() {
+    let secret = "abcdefghij".to_string();
+    let secrets = [Secret::redacted(&secret)];
+    // One byte, several, and all but the last of the secret.
+    assert_eq!(partial_secret_tail(b"out a", &secrets), 1);
+    assert_eq!(partial_secret_tail(b"out abc", &secrets), 3);
+    assert_eq!(partial_secret_tail(b"out abcdefghi", &secrets), 9);
+    // Nothing of it: no tail. The whole secret is the scrubber's, not this.
+    assert_eq!(partial_secret_tail(b"out", &secrets), 0);
+    assert_eq!(partial_secret_tail(b"out abcdefghij", &secrets), 0);
+    assert_eq!(partial_secret_tail(b"", &secrets), 0);
+    // A start that repeats itself is found at its longest.
+    let repeating = [Secret::redacted("aaaaaaaaaaab")];
+    assert_eq!(partial_secret_tail(b"xaaaa", &repeating), 4);
+    assert_eq!(partial_secret_tail(b"aaaaaaaaaaaaa", &repeating), 11);
+    // The base64 form is held back as well.
+    let encoded = STANDARD.encode(&secret);
+    let held = format!("x {}", &encoded[..5]);
+    assert_eq!(partial_secret_tail(held.as_bytes(), &secrets), 5);
+}
+
+#[tokio::test]
+async fn the_run_limit_starts_when_the_channel_opens_and_covers_the_acknowledgement() {
+    // The wrapper takes longer to acknowledge than the run may last in all.
+    let server = serve_after(true, Duration::from_millis(1500), |_| {
+        Reply::frames(&[end(ExitStatus::Code(0))])
+    })
+    .await;
+    let mut options = opts(100);
+    options.timeout = Duration::from_millis(600);
+    let began = Instant::now();
+    let err = run_on(&server, command(&["ls"], b""), &[], &options)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ExecError::Timeout {
+                what: "starting the wrapper"
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(began.elapsed() < Duration::from_millis(1400));
+    assert!(server.seen.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bytes_after_the_final_frame_are_refused_in_the_same_message_or_the_next() {
+    for piece in [0, stream(&[end(ExitStatus::Code(0))]).len()] {
+        let server = serve(true, move |_| {
+            let mut bytes = stream(&[end(ExitStatus::Code(0))]);
+            bytes.extend_from_slice(b"more output");
+            Reply {
+                bytes,
+                piece,
+                tail: Tail::Finish,
+            }
+        })
+        .await;
+        let err = run_on(&server, command(&["ls"], b""), &[], &opts(100))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecError::Protocol(FrameError::DataAfterFinal)),
+            "piece {piece}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_final_frame_is_not_trusted_until_the_stream_has_ended() {
+    // The wrapper sends its end and then neither closes nor says more.
+    let server = serve(true, |_| {
+        Reply::frames(&[end(ExitStatus::Code(0))]).then(Tail::Hang)
+    })
+    .await;
+    let mut options = opts(100);
+    options.timeout = Duration::from_millis(500);
+    let err = run_on(&server, command(&["ls"], b""), &[], &options)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecError::Timeout { .. }), "{err:?}");
+    assert!(closed(&server).await);
+}
+
+#[tokio::test]
+async fn binary_output_that_looks_like_a_credential_is_withheld() {
+    let mut raw = vec![0xff, 0xfe, 0x00];
+    raw.extend_from_slice(b"Authorization: Bearer abcdefghijklmnop0123456789");
+    raw.extend_from_slice(&[0x80, 0x81]);
+    let server = serve(true, move |_| {
+        Reply::frames(&[ResponseFrame::stdout(&raw), end(ExitStatus::Code(0))])
+    })
+    .await;
+    let outcome = run_on(&server, command(&["dd"], b""), &[], &opts(1 << 16))
+        .await
+        .unwrap();
+    assert_eq!(outcome.stdout.body, BINARY_OUTPUT_WITHHELD);
+    assert!(!outcome.stdout.base64 && outcome.truncated);
 }
 
 #[tokio::test]
@@ -672,9 +834,12 @@ async fn an_answer_that_is_not_the_protocol_is_an_error() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ExecError::Protocol(FrameError::BadMagic { .. })),
+        matches!(err, ExecError::Protocol(FrameError::BadMagic)),
         "{err:?}"
     );
+    // The bytes the target wrote are in no part of the error.
+    assert!(!err.to_string().contains("Welcome"), "{err}");
+    assert!(!FerroError::from(err).to_string().contains("Welcome"));
 }
 
 #[tokio::test]

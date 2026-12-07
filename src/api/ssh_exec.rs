@@ -31,12 +31,22 @@
 //! One `ssh_exec` event is written for every request that got past
 //! authentication and had a body to read, refused ones included: the target,
 //! the command, the credential names (the key item and those in stdin) and
-//! the outcome. Never stdin, environment values or output.
+//! the outcome. Never stdin, environment values or output. A body that
+//! cannot be parsed gets a `request_rejected` event instead, exactly as for
+//! `POST /v1/forward`: there is no command to describe.
+//!
+//! The event's `argv` is the command **as sent**, with credential-shaped
+//! values redacted by the general patterns the HTTP path uses on responses
+//! ([`crate::proxy::scrub::scrub_response_with`]). That is a net, not a
+//! guarantee: a secret that matches no pattern is recorded as it was sent,
+//! which is why agents must pass secrets as `{{vault:...}}` placeholders in
+//! stdin. Placeholders in argv are refused, but a literal secret is not
+//! something Ferrowarden can recognise.
 
 use axum::{extract::State, http::HeaderMap, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -47,6 +57,7 @@ use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, truncate, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::proxy::placeholder::{self, Collected, Placeholder};
+use crate::proxy::scrub::scrub_response_with;
 use crate::ssh::exec::{
     ExecOutcome, DEFAULT_TIMEOUT_SECS, MAX_ARGV, MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
 };
@@ -217,9 +228,13 @@ async fn admit(
             target.name
         )));
     }
+    // The set answers "already recorded?" in constant time; the vector keeps
+    // the order the event lists them in. Every placeholder is still checked
+    // against the policy, recorded or not.
+    let mut recorded: HashSet<String> = HashSet::from([target.key.clone()]);
     for p in &stdin_placeholders {
         let label = p.label();
-        if !audit.credentials.contains(&label) {
+        if recorded.insert(label.clone()) {
             audit.credentials.push(label.clone());
         }
         if !agent.policy.allows_credential(&p.item) {
@@ -290,12 +305,22 @@ async fn find_target(state: &Arc<AppState>, name: &str) -> FerroResult<Target> {
 /// The event of a request, before its outcome. Never stdin, never
 /// environment values, never output.
 fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent {
-    let cut = audit.argv.len() > EVENT_ARGV_ITEMS;
+    // Each argument is scrubbed whole and then cut, so a token is never cut
+    // in two with its first half left in the event. No credential value is
+    // held for this request before it is admitted (nothing is fetched until
+    // then), so only the patterns apply; once a run holds values, they join
+    // the exact-match list here.
+    let mut cut = audit.argv.len() > EVENT_ARGV_ITEMS;
     let argv: Vec<String> = audit
         .argv
         .iter()
         .take(EVENT_ARGV_ITEMS)
-        .map(|a| truncate(a, EVENT_ARG_CHARS))
+        .map(|a| {
+            let scrubbed = scrub_response_with(a, &[]);
+            // An argument cut short is as incomplete as one left out.
+            cut |= scrubbed.chars().count() > EVENT_ARG_CHARS;
+            truncate(&scrubbed, EVENT_ARG_CHARS)
+        })
         .collect();
     let mut event = SecurityEvent::new(Action::SshExec)
         .request(ctx)

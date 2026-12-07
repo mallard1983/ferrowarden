@@ -205,9 +205,38 @@ pub async fn connect(p: &Params<'_>) -> Result<Connected, SshError> {
             preferred: algorithms::preferred(p.profile, offer),
             ..client::Config::default()
         });
-        let attempt =
-            tokio::time::timeout(p.timeout, client::connect(config, (p.host, p.port), client))
-                .await;
+        // The socket is made here and not by `client::connect`, so that this
+        // function keeps a way to close it: the library starts the session
+        // task before the key exchange is done, and that task does not end
+        // when the future waiting for it is dropped.
+        let attempt = tokio::time::timeout(p.timeout, async {
+            let io = |e: std::io::Error| SshError::Ssh(russh::Error::from(e));
+            let tcp = tokio::net::TcpStream::connect((p.host, p.port))
+                .await
+                .map_err(io)?;
+            let std = tcp.into_std().map_err(io)?;
+            let closer = SocketCloser(Some(std.try_clone().map_err(io)?));
+            let tcp = tokio::net::TcpStream::from_std(std).map_err(io)?;
+            let connected = client::connect_stream(config, tcp, client).await;
+            Ok::<_, SshError>((connected, closer))
+        })
+        .await;
+        let attempt = match attempt {
+            Ok(Ok((connected, closer))) => {
+                match &connected {
+                    // The session lives on; the socket is not closed.
+                    Ok(_) => closer.disarm(),
+                    // A failed key exchange ends the task by itself; closing
+                    // is harmless and makes sure.
+                    Err(_) => drop(closer),
+                }
+                Ok(connected)
+            }
+            // The socket could not be made.
+            Ok(Err(e)) => Ok(Err(e)),
+            // Dropping the `closer` with the future shut the socket down.
+            Err(elapsed) => Err(elapsed),
+        };
         let mut handle = match attempt {
             Ok(Ok(handle)) => handle,
             Ok(Err(e)) => {
@@ -261,6 +290,27 @@ pub async fn connect(p: &Params<'_>) -> Result<Connected, SshError> {
                     what: "authentication",
                 });
             }
+        }
+    }
+}
+
+/// Shuts the socket down when dropped, unless disarmed. The session task of
+/// the SSH library reads from its own copy of the socket; a shutdown ends that
+/// read, and the task then ends and closes its copy. This is what stops a
+/// peer that sends its identification and then says nothing from keeping
+/// both the task and the socket after the handshake timed out.
+struct SocketCloser(Option<std::net::TcpStream>);
+
+impl SocketCloser {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SocketCloser {
+    fn drop(&mut self) {
+        if let Some(socket) = self.0.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
         }
     }
 }

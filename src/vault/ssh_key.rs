@@ -34,6 +34,13 @@ use crate::error::FerroError;
 pub struct SshKeyText {
     pub private: Zeroizing<String>,
     pub public: Option<String>,
+    /// Whether the item needs approval, **as the backend found it in the
+    /// same read that returned the key**: the native item as fetched, the KV
+    /// metadata of that read. [`ssh_key`] takes the access from here and never
+    /// from the caller's earlier credential map, which may be older.
+    pub approval_required: bool,
+    /// The item's `ferrowarden_approval_max_minutes`, from the same read.
+    pub approval_cap: ApprovalCap,
 }
 
 impl std::fmt::Debug for SshKeyText {
@@ -124,6 +131,8 @@ pub enum SshKeyError {
     PublicUnreadable(String),
     #[error("the public key stored with {0} does not belong to its private key")]
     PublicMismatch(String),
+    #[error("the approval setting of SSH key item {0} changed since it was listed; list again and ask for approval again")]
+    AccessChanged(String),
     #[error(transparent)]
     Vault(FerroError),
 }
@@ -155,7 +164,17 @@ pub fn ssh_key_access(
 /// Read and parse the SSH key of the item `name` from `vault`, under the
 /// credential map `credentials` the caller checked it against. Whether the
 /// use needs approval is [`SshKeyMaterial::access`]; the caller gets that
-/// first with [`ssh_key_access`], before any key is read.
+/// first with [`ssh_key_access`], before any key is read, and plans (and
+/// asks a person) on it.
+///
+/// The access this returns is the one the backend found in the same read as
+/// the key, never a copy of the caller's map: a map kept across a sync could
+/// say "no approval" about an item that has since been made a write key. If
+/// the two differ (the class or the longest grant changed) the read is
+/// refused with [`SshKeyError::AccessChanged`] and no key leaves, so the
+/// caller plans again and runs approval again. When they agree the key is
+/// returned, but that only says the plan was current: approval itself still
+/// applies to each use of the key, which is the gate's job in #19.
 // Called by the SSH exec path once the rule engine lets a command through
 // (#19); `POST /v1/ssh/exec` refuses every request before that, so nothing
 // outside the tests reads a key yet.
@@ -165,14 +184,22 @@ pub async fn ssh_key<V: Vault + ?Sized>(
     credentials: &CredentialMap,
     name: &str,
 ) -> Result<SshKeyMaterial, SshKeyError> {
-    let access = ssh_key_access(credentials, name)?;
-    let text = match vault.get_ssh_key(&access.id, name).await {
+    let planned = ssh_key_access(credentials, name)?;
+    let text = match vault.get_ssh_key(&planned.id, name).await {
         Ok(text) => text,
         Err(FerroError::CredentialNotFound(_)) => {
             return Err(SshKeyError::NoPrivateKey(name.to_string()))
         }
         Err(e) => return Err(SshKeyError::Vault(e)),
     };
+    let access = SshKeyAccess {
+        id: planned.id.clone(),
+        approval_required: text.approval_required,
+        approval_cap: text.approval_cap,
+    };
+    if access != planned {
+        return Err(SshKeyError::AccessChanged(name.to_string()));
+    }
     let key = parse(name, &text)?;
     Ok(SshKeyMaterial {
         key,

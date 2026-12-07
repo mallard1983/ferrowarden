@@ -454,6 +454,119 @@ async fn the_default_timeout_and_a_long_command_are_recorded_cut() {
     assert!(d["argv"][0].as_str().unwrap().chars().count() <= 256);
 }
 
+// A literal secret in argv is not something Ferrowarden can know about, but
+// the shapes the HTTP path scrubs from responses are redacted in the event.
+#[tokio::test]
+async fn a_credential_shaped_argument_is_redacted_in_the_event() {
+    let s = setup().await;
+    let token = random_secret();
+    let (status, _) = exec(
+        &s,
+        json!({
+            "target": "docker1-ro",
+            "argv": [
+                "curl",
+                "-H",
+                format!("Authorization: Bearer {token}"),
+                format!("https://user:{token}@registry.lab/v2/"),
+                "https://registry.lab/v2/",
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let e = one_event(&s.state);
+    let argv = &e["ferrowarden"]["details"]["argv"];
+    assert_eq!(argv[2], "Authorization: Bearer [REDACTED]");
+    assert_eq!(argv[3], "https://[REDACTED]@registry.lab/v2/");
+    // The rest is as sent.
+    assert_eq!(argv[0], "curl");
+    assert_eq!(argv[4], "https://registry.lab/v2/");
+    assert!(e["ferrowarden"]["details"].get("argv_truncated").is_none());
+    assert!(!all_events_text(&s.state).contains(&token));
+}
+
+// The redaction runs before the cut, so a token that straddles the 256
+// character limit does not leave its first half in the event.
+#[tokio::test]
+async fn a_token_cut_by_the_length_limit_is_redacted_before_the_cut() {
+    let s = setup().await;
+    let token = random_secret();
+    let arg = format!("Bearer {token}{}", "z".repeat(300));
+    let (status, _) = exec(&s, json!({ "target": "docker1-ro", "argv": ["x", arg] })).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let e = one_event(&s.state);
+    assert_eq!(e["ferrowarden"]["details"]["argv"][1], "Bearer [REDACTED]");
+    assert!(!all_events_text(&s.state).contains(&token));
+}
+
+// An argument cut to the length limit is as incomplete as an argument left
+// out, so the event says so; one at the limit is whole.
+#[tokio::test]
+async fn an_argument_cut_to_the_length_limit_sets_argv_truncated() {
+    let s = setup().await;
+    let (status, _) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["ls", "a".repeat(257)] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let d = one_event(&s.state)["ferrowarden"]["details"].clone();
+    assert_eq!(d["argv"][1].as_str().unwrap().len(), 256);
+    assert_eq!(d["argv_truncated"], true);
+
+    let s = setup().await;
+    let (status, _) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["ls", "a".repeat(256)] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let d = one_event(&s.state)["ferrowarden"]["details"].clone();
+    assert_eq!(d["argv"][1].as_str().unwrap().len(), 256);
+    assert!(d.get("argv_truncated").is_none());
+}
+
+// Many placeholders in stdin: the event lists the key item first, then the
+// names in the order they appear, capped at the event's label limit; the
+// request is still judged on every one of them, not only the recorded ones.
+#[tokio::test]
+async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_checked() {
+    let s = setup().await;
+    let stdin: String = (0..100)
+        .map(|i| format!("{{{{vault:item_{i:03}}}}}"))
+        .collect();
+    let (status, _) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": stdin }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let e = one_event(&s.state);
+    let listed = e["ferrowarden"]["credentials"].as_array().unwrap();
+    assert_eq!(listed.len(), 64);
+    assert_eq!(listed[0], KEY_ITEM);
+    assert_eq!(listed[1], "item_000");
+
+    // A key that may use only item_00x is refused on item_099, which
+    // the event does not list.
+    let (_, narrow) = make_agent_with(
+        &s.app,
+        "narrow",
+        r#"["docker1_*","item_00*"]"#,
+        r#"["GET"]"#,
+    )
+    .await;
+    let (status, j) = exec_as(
+        &s.app,
+        &narrow,
+        json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": "{{vault:item_001}}{{vault:item_099}}" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert!(j["error"].as_str().unwrap().contains("item_099"));
+}
+
 #[tokio::test]
 async fn every_refusal_answer_carries_the_documented_status_and_code() {
     let s = setup().await;

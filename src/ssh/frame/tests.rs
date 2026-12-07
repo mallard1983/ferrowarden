@@ -149,7 +149,7 @@ fn every_response_frame_round_trips() {
 fn bad_magic_and_version_are_refused() {
     let mut req = sample_request().encode().unwrap().to_vec();
     req[0] = b'X';
-    assert!(matches!(decode_req(&req), Err(FrameError::BadMagic { .. })));
+    assert!(matches!(decode_req(&req), Err(FrameError::BadMagic)));
 
     let mut req = sample_request().encode().unwrap().to_vec();
     req[5] = 2;
@@ -160,15 +160,9 @@ fn bad_magic_and_version_are_refused() {
 
     // A response read as a request, and the reverse, is the wrong magic.
     let resp = stream(&[end_frame()]);
-    assert!(matches!(
-        decode_req(&resp),
-        Err(FrameError::BadMagic { .. })
-    ));
+    assert!(matches!(decode_req(&resp), Err(FrameError::BadMagic)));
     let req = sample_request().encode().unwrap();
-    assert!(matches!(
-        decode_all(&req, 10),
-        Err(FrameError::BadMagic { .. })
-    ));
+    assert!(matches!(decode_all(&req, 10), Err(FrameError::BadMagic)));
 
     let mut resp = stream(&[end_frame()]);
     resp[4] = 1; // version 0x0101
@@ -475,6 +469,67 @@ fn nothing_may_follow_a_final_frame() {
     assert!(matches!(
         w.send(&ResponseFrame::stdout(b"x")),
         Err(FrameError::SecondFinal)
+    ));
+}
+
+#[test]
+fn a_failed_finish_is_final_like_a_failed_push() {
+    let mut d = ResponseDecoder::new(DEFAULT_OUTPUT_CEILING);
+    d.push(&stream(&[ResponseFrame::stdout(b"abc")])).unwrap();
+    assert!(matches!(d.finish(), Err(FrameError::MissingFinal)));
+    // The refused end of stream cannot be followed by a final frame that
+    // makes the stream pass.
+    let mut end = ResponseWriter::new(Vec::new());
+    end.send(&end_frame()).unwrap();
+    let end = end.inner[HEADER_LEN..].to_vec();
+    assert!(matches!(d.push(&end), Err(FrameError::DecoderFailed)));
+    assert!(matches!(d.finish(), Err(FrameError::DecoderFailed)));
+
+    // A complete stream still finishes, as often as it is asked.
+    let mut d = ResponseDecoder::new(DEFAULT_OUTPUT_CEILING);
+    d.push(&stream(&[ResponseFrame::stdout(b"abc"), end_frame()]))
+        .unwrap();
+    d.finish().unwrap();
+    d.finish().unwrap();
+}
+
+#[test]
+fn a_bad_header_does_not_show_the_bytes_that_were_found() {
+    let mut d = ResponseDecoder::new(DEFAULT_OUTPUT_CEILING);
+    let e = d.push(b"hunter2-not-a-header").unwrap_err();
+    assert!(matches!(e, FrameError::BadMagic));
+    let text = e.to_string();
+    assert!(!text.contains("68") && !text.contains("hunt"), "{text}");
+}
+
+#[test]
+fn a_request_over_the_body_limit_is_refused_by_its_size_alone() {
+    let limits = RequestLimits {
+        max_body: 1024,
+        ..RequestLimits::default()
+    };
+    // The empty argv-less request is one stdin field: 5 bytes and the value.
+    let at_limit = Request {
+        argv: vec![b"x".to_vec()],
+        cwd: None,
+        env: Vec::new(),
+        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5]),
+    };
+    assert_eq!(
+        at_limit.encode_with(&limits).unwrap().len(),
+        HEADER_LEN + 4 + 1024
+    );
+    let over = Request {
+        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5 + 1]),
+        ..at_limit
+    };
+    assert!(matches!(
+        over.encode_with(&limits),
+        Err(FrameError::TooLarge {
+            what: "the request body",
+            len: 1025,
+            max: 1024
+        })
     ));
 }
 

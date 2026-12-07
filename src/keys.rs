@@ -218,7 +218,7 @@ pub fn is_legacy_hash(token_hash: &str) -> bool {
 /// is an error: treating an unreadable store as empty would start the server
 /// without the persisted agent keys.
 pub fn load(path: &Path) -> io::Result<Vec<StoredKey>> {
-    let raw = match std::fs::read(path) {
+    let raw = match read_regular(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
@@ -315,7 +315,7 @@ pub fn untag_sha256(path: &Path) -> io::Result<Untagged> {
         ));
     }
     let _lock = lock(path)?;
-    let raw = std::fs::read(path).map_err(|e| {
+    let raw = read_regular(path).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("key file {}: cannot read: {e}", path.display()),
@@ -381,6 +381,55 @@ pub fn lock_path(path: &Path) -> io::Result<std::path::PathBuf> {
         .unwrap_or(Path::new("."));
     let dir = crate::approvers::resolved(dir).unwrap_or_else(|| dir.to_path_buf());
     Ok(dir.join(lock_name))
+}
+
+/// Open the store at `path` for reading, only if it is a regular file.
+///
+/// A plain `File::open` (or `std::fs::read`) on a FIFO with no writer never
+/// returns, and the stores read their file while holding a lock, so a FIFO
+/// planted at the path would hang every operation on the store with no error.
+/// On Linux the file is opened with `O_NONBLOCK`, which makes that open return
+/// at once and has no effect on reads of a regular file, and the type is
+/// checked on the open handle, so a swap between a check and the open cannot
+/// get past it. Anything that is not a regular file is `InvalidData`. A file
+/// that is not there is `NotFound`, as `File::open` reports it.
+pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    // This only reads: it is listed because the scan of the inventory counts
+    // every open with options, and these are the stores it opens.
+    // data-inventory: agent-keys-file, approvers-file, ui-accounts-file, ssh-targets-file
+    let mut opts = std::fs::File::options();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    // Where the flag is not available (`libc` is a Linux-only dependency),
+    // the type is checked before the open as well; the check on the handle
+    // below stays, and only a swap in between could still block.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file (a directory, FIFO, socket or device)",
+        ));
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file (a directory, FIFO, socket or device)",
+        ));
+    }
+    Ok(file)
+}
+
+/// The whole of the store at `path`, read through [`open_regular`].
+pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    open_regular(path)?.read_to_end(&mut raw)?;
+    Ok(raw)
 }
 
 /// Refuse a store at `path` that is a symlink, or (Unix) a file with more

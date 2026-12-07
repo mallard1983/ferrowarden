@@ -526,7 +526,15 @@ pub fn ssh_key_text(keys: &Keys<'_>, c: &RawCipher, label: &str) -> FerroResult<
         Some(s) => Some(dec_value(&key, s)?.as_str().to_string()),
         None => None,
     };
-    Ok(SshKeyText { private, public })
+    // The approval setting of the same cipher the key was decrypted from, so
+    // the answer cannot be older than the key.
+    let (_, entry) = build_metadata(keys, c).map_err(unreadable)?;
+    Ok(SshKeyText {
+        private,
+        public,
+        approval_required: entry.approval_required,
+        approval_cap: entry.approval_cap,
+    })
 }
 
 /// One custom field's value, by name. Linked fields resolve to the login

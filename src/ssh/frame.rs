@@ -153,8 +153,10 @@ fn is_optional(tag: u8) -> bool {
 /// holds a secret: only lengths, tags and field names.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
-    #[error("bad magic {found:02x?}: this is not a Ferrowarden exec message")]
-    BadMagic { found: [u8; 4] },
+    // The bytes found are not shown: in a response they are whatever the
+    // target wrote, and an error must hold no output of a remote command.
+    #[error("bad magic: this is not a Ferrowarden exec message")]
+    BadMagic,
     #[error("unsupported protocol version {found}; this build speaks {VERSION}")]
     UnsupportedVersion { found: u16 },
     #[error("the stream ended early: {what} is missing {missing} more bytes")]
@@ -254,9 +256,8 @@ fn read_full<R: Read>(r: &mut R, buf: &mut [u8], what: &'static str) -> Result<(
 }
 
 fn check_header(bytes: &[u8], magic: [u8; 4]) -> Result<(), FrameError> {
-    let found = [bytes[0], bytes[1], bytes[2], bytes[3]];
-    if found != magic {
-        return Err(FrameError::BadMagic { found });
+    if bytes[..4] != magic {
+        return Err(FrameError::BadMagic);
     }
     let version = u16::from_be_bytes([bytes[4], bytes[5]]);
     if version != VERSION {
@@ -448,7 +449,18 @@ impl Request {
     /// The whole message, in a buffer that is wiped when dropped.
     pub fn encode_with(&self, limits: &RequestLimits) -> Result<Zeroizing<Vec<u8>>, FrameError> {
         self.validate(limits)?;
-        let mut body = Zeroizing::new(Vec::new());
+        // The size the body will have, worked out before any of it is copied:
+        // a request over the limit is refused without a second copy of its
+        // stdin, which placeholder replacement can have made large.
+        let size = self.body_len().unwrap_or(usize::MAX);
+        if size > limits.max_body {
+            return Err(FrameError::TooLarge {
+                what: "the request body",
+                len: size as u64,
+                max: limits.max_body as u64,
+            });
+        }
+        let mut body = Zeroizing::new(Vec::with_capacity(size));
         for a in &self.argv {
             put_field(&mut body, tag::ARGV, a)?;
         }
@@ -476,6 +488,29 @@ impl Request {
         put_u32(&mut out, body.len())?;
         out.extend_from_slice(&body);
         Ok(out)
+    }
+
+    /// The length of the encoded body: each field is a tag byte, a four-byte
+    /// length and its value (an environment entry's value holds the name's
+    /// length and the name as well). `None` if it does not fit a `usize`.
+    fn body_len(&self) -> Option<usize> {
+        let field = |value: usize| value.checked_add(5);
+        let mut total = 0usize;
+        for a in &self.argv {
+            total = total.checked_add(field(a.len())?)?;
+        }
+        if let Some(cwd) = &self.cwd {
+            total = total.checked_add(field(cwd.len())?)?;
+        }
+        for var in &self.env {
+            let value = var
+                .name
+                .len()
+                .checked_add(var.value.len())?
+                .checked_add(4)?;
+            total = total.checked_add(field(value)?)?;
+        }
+        total.checked_add(field(self.stdin.len())?)
     }
 
     /// Parses a whole message held in memory. Bytes after it are an error.
@@ -1040,7 +1075,19 @@ impl ResponseDecoder {
     }
 
     /// Call when the stream has ended. Succeeds only if the final frame came.
-    pub fn finish(&self) -> Result<(), FrameError> {
+    /// A failure is final, as one of [`push`](Self::push) is: the decoder
+    /// takes nothing more afterwards, so an end-of-stream that was refused
+    /// cannot be followed by a final frame that makes the stream pass.
+    pub fn finish(&mut self) -> Result<(), FrameError> {
+        let result = self.finish_inner();
+        if result.is_err() && !self.failed {
+            self.failed = true;
+            self.buf = Zeroizing::new(Vec::new());
+        }
+        result
+    }
+
+    fn finish_inner(&self) -> Result<(), FrameError> {
         if self.failed {
             return Err(FrameError::DecoderFailed);
         }

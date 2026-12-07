@@ -242,3 +242,170 @@ async fn a_change_of_marker_or_approval_since_the_sync_refuses_the_read() {
         Err(SshKeyError::Vault(FerroError::CredentialChanged(_)))
     ));
 }
+
+fn approval_marked(extra: Json) -> Json {
+    let mut meta = marked();
+    for (k, v) in extra.as_object().unwrap() {
+        meta[k] = v.clone();
+    }
+    meta
+}
+
+// The listing was refreshed between the check and the read, so the vault's
+// served view already says "SSH key" and the live metadata agrees. The old
+// comparison (live against served) would pass; the read asked for an
+// ordinary secret and must be refused.
+#[tokio::test]
+async fn an_ordinary_read_is_refused_when_the_secret_became_an_ssh_key_mid_read() {
+    let key = generate(Algorithm::Ed25519);
+    let r = rig().await;
+    r.mock.put(
+        "agents/k",
+        json!({ "password": random_secret() }),
+        bound(API),
+    );
+    let r = r.synced().await;
+    let id = r.id("k").await;
+    let path = "agents/k";
+    // Stable, ordinary: fine.
+    r.vault
+        .inner
+        .check_unchanged(&id, "k", path, None, false)
+        .await
+        .unwrap();
+
+    // The operator marks it as an SSH key and a sync publishes that.
+    r.mock
+        .bump("agents/k", json!({ "private_key": openssh(&key) }));
+    r.mock
+        .with(|s| s.secrets.get_mut("agents/k").unwrap().custom = Some(marked()));
+    r.vault.sync().await.unwrap();
+    assert_eq!(r.listing().await.map["k"][0].kind, ItemKind::SshKey);
+
+    // The ordinary read that began before is refused at its final check ...
+    assert!(matches!(
+        r.vault
+            .inner
+            .check_unchanged(&id, "k", path, None, false)
+            .await,
+        Err(FerroError::CredentialChanged(_))
+    ));
+    // ... and the SSH read of the same, stable now, goes through.
+    r.vault
+        .inner
+        .check_unchanged(&id, "k", path, None, true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_ssh_read_is_refused_when_the_secret_stopped_being_an_ssh_key_mid_read() {
+    let key = generate(Algorithm::Ed25519);
+    let r = rig().await;
+    r.mock.put(
+        "agents/k",
+        json!({ "private_key": openssh(&key) }),
+        marked(),
+    );
+    let r = r.synced().await;
+    let id = r.id("k").await;
+    r.mock
+        .bump("agents/k", json!({ "password": random_secret() }));
+    r.mock
+        .with(|s| s.secrets.get_mut("agents/k").unwrap().custom = Some(bound(API)));
+    r.vault.sync().await.unwrap();
+    r.listing().await;
+    assert!(matches!(
+        r.vault
+            .inner
+            .check_unchanged(&id, "k", "agents/k", None, true)
+            .await,
+        Err(FerroError::CredentialChanged(_))
+    ));
+    r.vault
+        .inner
+        .check_unchanged(&id, "k", "agents/k", None, false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_metadata_only_edit_from_ssh_key_to_login_is_not_served_from_the_cache() {
+    let key = generate(Algorithm::Ed25519);
+    let r = rig().await;
+    r.mock.put(
+        "agents/k",
+        json!({ "private_key": openssh(&key), "token": random_secret() }),
+        marked(),
+    );
+    let r = r.synced().await;
+    assert_eq!(r.data_reads("k"), 0);
+    // Only the custom metadata changes: the version and update time do not.
+    r.mock
+        .with(|s| s.secrets.get_mut("agents/k").unwrap().custom = Some(bound(API)));
+    r.vault.sync().await.unwrap();
+    let entry = &r.listing().await.map["k"][0];
+    assert_eq!(entry.kind, ItemKind::Login);
+    assert!(
+        entry.fields.iter().any(|f| f.name == "token"),
+        "the data was read again and its fields are listed: {:?}",
+        entry.fields
+    );
+}
+
+#[tokio::test]
+async fn approval_added_between_listing_and_read_refuses_the_key_and_unchanged_reads_it() {
+    let key = generate(Algorithm::Ed25519);
+    let r = rig().await;
+    r.mock.put(
+        "agents/k",
+        json!({ "private_key": openssh(&key) }),
+        marked(),
+    );
+    let r = r.synced().await;
+    let planned = r.listing().await;
+    // Nothing changed: the key is read, as a read key.
+    let ok = ssh_key(&r.vault, &planned.map, "k").await.unwrap();
+    assert_eq!(ok.access.class(), KeyClass::Read);
+
+    // Approval is switched on and the vault's view is refreshed, but the
+    // caller still holds the map it planned with.
+    r.mock
+        .bump("agents/k", json!({ "private_key": openssh(&key) }));
+    r.mock.with(|s| {
+        s.secrets.get_mut("agents/k").unwrap().custom = Some(approval_marked(
+            json!({ "ferrowarden_approval": "required" }),
+        ));
+    });
+    r.vault.sync().await.unwrap();
+    let fresh = r.listing().await;
+    assert!(matches!(
+        ssh_key(&r.vault, &planned.map, "k").await,
+        Err(SshKeyError::AccessChanged(_))
+    ));
+    // Planned again, it reads, and it is a write key now.
+    assert_eq!(
+        ssh_key(&r.vault, &fresh.map, "k")
+            .await
+            .unwrap()
+            .access
+            .class(),
+        KeyClass::Write
+    );
+
+    // A changed grant cap alone is a change too.
+    r.mock
+        .bump("agents/k", json!({ "private_key": openssh(&key) }));
+    r.mock.with(|s| {
+        s.secrets.get_mut("agents/k").unwrap().custom = Some(approval_marked(json!({
+            "ferrowarden_approval": "required",
+            "ferrowarden_approval_max_minutes": "5",
+        })));
+    });
+    r.vault.sync().await.unwrap();
+    r.listing().await;
+    assert!(matches!(
+        ssh_key(&r.vault, &fresh.map, "k").await,
+        Err(SshKeyError::AccessChanged(_))
+    ));
+}

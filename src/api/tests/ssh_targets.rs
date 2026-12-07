@@ -87,6 +87,20 @@ async fn every_route_needs_the_admin_key_before_it_looks_at_the_body() {
     assert!(!events_of(&state, "admin_auth").is_empty());
 }
 
+#[tokio::test]
+async fn admin_and_agent_answers_are_not_for_a_shared_cache_to_keep() {
+    let app = app("");
+    for (path, headers) in [
+        (LIST, &ADMIN[..]),
+        ("/v1/admin/keys", &ADMIN[..]),
+        // Refused, but the refusal is not stored either.
+        (LIST, &[][..]),
+    ] {
+        let (_, h, _) = call(&app, "GET", path, headers, None).await;
+        assert_eq!(h["cache-control"], "no-store", "{path}");
+    }
+}
+
 // ── Create and list ───────────────────────────────────────────────────────────
 
 #[tokio::test]

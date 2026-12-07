@@ -39,7 +39,8 @@
 //! * **The admin API** (`/v1/admin/ssh/targets`), kept in the targets file: a
 //!   JSON array in the data volume next to the agent key file
 //!   (`ssh.targets_file`, `FERROWARDEN_SSH__TARGETS_FILE`; by default
-//!   `ssh_targets.json` beside `keys_file`; with neither, in memory until the
+//!   `ssh_targets.json` beside `keys_file`, or `ssh_targets_store.json` when
+//!   the key file is itself called `ssh_targets.json`; with neither, in memory until the
 //!   next start). It is written atomically with mode 0600
 //!   ([`crate::keys::write_atomic`]), read again for every use under a `flock`
 //!   on a sidecar file, so two writers cannot lose each other's change, and
@@ -315,7 +316,10 @@ fn normalize_host(raw: &str) -> Result<String, String> {
                     .to_string(),
             );
         }
-        return Ok(host);
+        // The address as the parser prints it, so every spelling of one
+        // address (`2001:db8::1`, `2001:0db8:0:0:0:0:0:1`) is one host to
+        // the clash check.
+        return Ok(ip.to_string());
     }
     let labels: Vec<&str> = host.split('.').collect();
     let label_ok = |l: &str| {
@@ -508,18 +512,33 @@ fn stored_of(api: &[Target], now: DateTime<Utc>) -> Vec<StoredTarget> {
     api.iter().map(|t| StoredTarget::of(t, now)).collect()
 }
 
+/// The default file name of the store, beside the key file.
+pub const DEFAULT_FILE_NAME: &str = "ssh_targets.json";
+
+/// The default name when the key file itself is called [`DEFAULT_FILE_NAME`]:
+/// a deployment that upgraded with such a key file must still start, and the
+/// targets file is the new one of the two, so it is the one that gives way.
+pub const FALLBACK_FILE_NAME: &str = "ssh_targets_store.json";
+
 /// The store's file: the setting if there is one, else `ssh_targets.json` in
-/// the directory of the agent key store, else none.
+/// the directory of the agent key store (`ssh_targets_store.json` if the key
+/// file is itself called `ssh_targets.json`, which an earlier release let
+/// it be), else none.
 pub fn store_path(targets_file: Option<&Path>, keys_file: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = targets_file {
         return Some(p.to_path_buf());
     }
     let keys = keys_file?;
+    let name = if keys.file_name().is_some_and(|n| n == DEFAULT_FILE_NAME) {
+        FALLBACK_FILE_NAME
+    } else {
+        DEFAULT_FILE_NAME
+    };
     Some(
         keys.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
-            .join("ssh_targets.json"),
+            .join(name),
     )
 }
 
@@ -527,22 +546,30 @@ pub fn store_path(targets_file: Option<&Path>, keys_file: Option<&Path>) -> Opti
 /// failure, or a file that is not valid, is an error: the store is never
 /// treated as empty because it could not be read.
 fn load(path: &Path) -> io::Result<Vec<StoredTarget>> {
-    let raw = match std::fs::read(path) {
-        Ok(raw) => raw,
+    let cannot = |e: io::Error| {
+        let why = if e.kind() == io::ErrorKind::InvalidData {
+            e.to_string()
+        } else {
+            e.kind().to_string()
+        };
+        io::Error::new(
+            e.kind(),
+            format!("targets file {}: cannot read: {why}", path.display()),
+        )
+    };
+    // Opened without blocking and checked on the open handle: a FIFO at the
+    // path must not hang the store while it holds its lock.
+    let mut file = match crate::keys::open_regular(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!("targets file {}: cannot read: {}", path.display(), e.kind()),
-            ))
-        }
+        Err(e) => return Err(cannot(e)),
     };
     // Nothing secret is in it, but who may write it decides where agents can
     // log in: a file other users can write is refused.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        let mode = file.metadata()?.permissions().mode() & 0o777;
         if mode & 0o022 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -554,6 +581,8 @@ fn load(path: &Path) -> io::Result<Vec<StoredTarget>> {
             ));
         }
     }
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut raw).map_err(cannot)?;
     let list: Vec<StoredTarget> = crate::api::strict_json::parse_strict(&raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("targets file: {e}")))?;
     if list.len() > MAX_TARGETS {
@@ -771,6 +800,15 @@ impl TargetStore {
     fn resolve(&self, list: &[StoredTarget]) -> Result<Vec<Target>, StoreError> {
         if let Some(e) = &self.seed_error {
             return Err(StoreError::Unavailable(e.clone()));
+        }
+        // Each source is held to the limit on its own when it is read; the two
+        // together may not pass it either, or the store would list more
+        // targets than it lets anyone create.
+        if self.seeds.len() + list.len() > MAX_TARGETS {
+            return Err(StoreError::Unavailable(format!(
+                "targets file: {} targets with the configured ones, more than the store allows ({MAX_TARGETS})",
+                self.seeds.len() + list.len()
+            )));
         }
         let mut all = self.seeds.clone();
         for stored in list {

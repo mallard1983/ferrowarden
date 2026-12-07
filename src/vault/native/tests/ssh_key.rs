@@ -247,3 +247,39 @@ async fn the_ssh_key_item_the_web_vault_wrote_is_read() {
     assert_eq!(material.key.algorithm(), Algorithm::Ed25519);
     assert_eq!(material.access.class(), KeyClass::Read);
 }
+
+#[tokio::test]
+async fn approval_added_between_listing_and_read_refuses_the_key_and_unchanged_reads_it() {
+    let key = generate(Algorithm::Ed25519);
+    let h = with_items(|a| vec![ssh_item("s1", &a.user, "k", &openssh(&key), None)]).await;
+    let planned = h.vault.list_credentials().await.unwrap();
+    // Unchanged: read, and a read key.
+    let ok = ssh_key(&h.vault, &planned.map, "k").await.unwrap();
+    assert_eq!(ok.access.class(), KeyClass::Read);
+
+    // The item gets the approval marker and a sync brings it in; the caller
+    // still holds the map it planned with.
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.revision += 1;
+        let item = m.ciphers.iter_mut().find(|c| c["id"] == "s1").unwrap();
+        item["fields"] = json!([
+            {"name": enc(&h.acct.user, "ferrowarden_approval"), "value": enc(&h.acct.user, "required"), "type": 0, "linkedId": null},
+        ]);
+    }
+    h.vault.sync().await.unwrap();
+    let fresh = h.vault.list_credentials().await.unwrap();
+    assert!(matches!(
+        ssh_key(&h.vault, &planned.map, "k").await,
+        Err(SshKeyError::AccessChanged(_))
+    ));
+    // Planned again, it reads, as a write key.
+    assert_eq!(
+        ssh_key(&h.vault, &fresh.map, "k")
+            .await
+            .unwrap()
+            .access
+            .class(),
+        KeyClass::Write
+    );
+}

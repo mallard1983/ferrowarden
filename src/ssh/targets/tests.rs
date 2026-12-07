@@ -118,6 +118,9 @@ fn hosts_are_stored_in_one_form() {
         ("127.0.0.1", "127.0.0.1"),
         ("[::1]", "::1"),
         ("fd00::5", "fd00::5"),
+        // Every spelling of an address is stored as the parser prints it.
+        ("2001:0db8:0:0:0:0:0:1", "2001:db8::1"),
+        ("[2001:DB8::1]", "2001:db8::1"),
         ("a-b.c1", "a-b.c1"),
     ] {
         let t = make(&spec("t", given, "agent", &key), Profile::Compatible).unwrap();
@@ -740,6 +743,71 @@ fn write_file(dir: &tempfile::TempDir, text: &str) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_at_the_path_is_refused_and_does_not_block() {
+    // A FIFO with no writer never opens for a plain read, and the store reads
+    // its file under a lock: it must be refused at once instead.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ssh_targets.json");
+    let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let store = file_store(&dir);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(store.check());
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the store blocked on a FIFO");
+    let e = result.unwrap_err();
+    assert!(e.contains("not a regular file"), "{e}");
+}
+
+#[test]
+fn the_targets_of_both_sources_together_stay_within_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = ed25519();
+    let pin = key.to_openssh().unwrap();
+    let all: Vec<serde_json::Value> = (0..MAX_TARGETS)
+        .map(|i| {
+            entry(
+                &format!("t{i}"),
+                &format!("h{i}.lab"),
+                "agent",
+                std::slice::from_ref(&pin),
+            )
+        })
+        .collect();
+    write_file(&dir, &serde_json::Value::Array(all).to_string());
+    let seed = spec("seed", "seed.lab", "agent", &key);
+    let store = TargetStore::new(
+        Some(dir.path().join("ssh_targets.json")),
+        Profile::Compatible,
+        &[seed],
+    );
+    let e = store.check().unwrap_err();
+    assert!(e.contains("more than the store allows"), "{e}");
+    assert!(store.list().is_err());
+    // Exactly at the limit is fine.
+    let mut all: Vec<serde_json::Value> = (0..MAX_TARGETS - 1)
+        .map(|i| {
+            entry(
+                &format!("t{i}"),
+                &format!("h{i}.lab"),
+                "agent",
+                std::slice::from_ref(&pin),
+            )
+        })
+        .collect();
+    write_file(
+        &dir,
+        &serde_json::Value::Array(std::mem::take(&mut all)).to_string(),
+    );
+    assert_eq!(store.check(), Ok(()));
+    assert_eq!(store.list().unwrap().len(), MAX_TARGETS);
 }
 
 fn entry(name: &str, host: &str, user: &str, pins: &[String]) -> serde_json::Value {

@@ -183,6 +183,19 @@ fn group_router(group: Group) -> Router<Arc<AppState>> {
         .fold(Router::new(), |router, r| router.route(r.path, handler(r)))
 }
 
+/// Adds `Cache-Control: no-store` to a response that has no `Cache-Control`.
+async fn no_store(
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    response
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     // Agent endpoints: configurable, default 120 requests/min sustained with a
     // burst of 20 — a single agent making one call per second (60/min) fits
@@ -239,7 +252,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(rate_limit))
         .layer(Extension(admin_limiter));
 
-    let api = agent_routes.merge(admin_routes);
+    // Nothing an API route answers may be stored by a cache between Ferrowarden
+    // and its caller: the answers hold key names, credential names and hosts,
+    // and a shared cache would hand them to a caller that never
+    // authenticated. A route that sets its own `Cache-Control` keeps it.
+    let api = agent_routes
+        .merge(admin_routes)
+        .layer(middleware::from_fn(no_store));
 
     // Health check: public, no auth, no rate limit, never prefixed.
     // Used by Docker healthcheck and reverse proxies.

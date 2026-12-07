@@ -95,6 +95,12 @@ const VERIFIED_FOR: Duration = Duration::from_secs(30);
 struct Cached {
     version: u64,
     updated: Option<String>,
+    /// Whether the secret was an SSH key when its mapping was kept. An SSH
+    /// key's mapping is empty (its data is not read at a sync), and a
+    /// metadata-only edit changes neither the version nor the update time, so
+    /// without this a secret edited from an SSH key to a login would be
+    /// listed with no values until its data next changed.
+    ssh_key: bool,
     mapping: Mapping,
 }
 
@@ -948,7 +954,10 @@ impl Inner {
                 out.report.add_named(reason::NO_BINDING, &id, &name);
                 continue;
             }
-            let mapping = match cache.get(&name).filter(|c| is_current(c, &metadata)) {
+            let mapping = match cache
+                .get(&name)
+                .filter(|c| is_current(c, &metadata) && c.ssh_key == reserved.ssh_key)
+            {
                 Some(c) => c.mapping.clone(),
                 // An SSH key's data is not read at all at a sync: it has no
                 // values to offer, and the key is read when the SSH client
@@ -983,6 +992,7 @@ impl Inner {
                 Cached {
                     version: metadata.current_version,
                     updated: metadata.updated_time.clone(),
+                    ssh_key: reserved.ssh_key,
                     mapping,
                 },
             );
@@ -1030,6 +1040,23 @@ impl Inner {
         label: &str,
         ssh_key: bool,
     ) -> FerroResult<BTreeMap<String, Value>> {
+        self.read_values_live(id, label, ssh_key)
+            .await
+            .map(|(values, _)| values)
+    }
+
+    /// [`read_values_as`](Self::read_values_as), and the approval setting the
+    /// secret has in the same read (the metadata that was checked before the
+    /// values were released), for the SSH key reader.
+    async fn read_values_live(
+        &self,
+        id: &str,
+        label: &str,
+        ssh_key: bool,
+    ) -> FerroResult<(
+        BTreeMap<String, Value>,
+        (bool, crate::vault::model::ApprovalCap),
+    )> {
         let (name, served_ssh) = match &*self.state.read().await {
             State::Locked => return Err(FerroError::VaultLocked),
             State::Unlocked(u) => (
@@ -1068,8 +1095,10 @@ impl Inner {
             }
             Err(map::DataError::Malformed) => return Err(unreadable("malformed_data")),
         };
-        self.check_unchanged(id, label, &path, live).await?;
-        Ok(values)
+        let access = self
+            .check_unchanged(id, label, &path, live, ssh_key)
+            .await?;
+        Ok((values, access))
     }
 
     /// The pending value of a rotation (`{{vault:NAME:next}}`): the
@@ -1103,13 +1132,22 @@ impl Inner {
     /// `ferrowarden_uris`, approval switched on, a setting that no longer
     /// parses) refuses the request before any value leaves, and starts a
     /// refresh through the caller.
+    ///
+    /// The kind is checked against what **this read asked for** (`ssh_key`:
+    /// an SSH read, or an ordinary one), not against the listing, which a
+    /// concurrent sync may have replaced since the read began. An ordinary
+    /// read is refused if the secret is an SSH key now, and an SSH read if it
+    /// is not, so private-key text cannot reach the field mapper by a race.
+    ///
+    /// Returns the approval setting of the live metadata.
     async fn check_unchanged(
         &self,
         id: &str,
         label: &str,
         path: &str,
         live: Option<BTreeMap<String, String>>,
-    ) -> FerroResult<()> {
+        ssh_key: bool,
+    ) -> FerroResult<(bool, crate::vault::model::ApprovalCap)> {
         let live = match live {
             Some(live) => live,
             None => {
@@ -1137,16 +1175,18 @@ impl Inner {
             State::Unlocked(u) => u.served.get(id).cloned(),
         }
         .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
-        let unchanged = map::read_custom_metadata(Some(&live)).is_ok_and(|now| {
+        let now = map::read_custom_metadata(Some(&live)).ok();
+        let access = now.as_ref().map(|n| (n.approval_required, n.approval_cap));
+        let unchanged = now.is_some_and(|now| {
             let mut uris = now.uris;
             uris.sort();
             uris == served.uris
                 && now.approval_required == served.approval
                 && now.approval_cap == served.cap
-                && now.ssh_key == served.ssh_key
+                && now.ssh_key == ssh_key
         });
-        if unchanged {
-            Ok(())
+        if let (true, Some(access)) = (unchanged, access) {
+            Ok(access)
         } else {
             tracing::warn!(
                 reason = "binding_or_approval_changed",
@@ -1509,7 +1549,8 @@ impl Vault for KvVault {
 
     async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<SshKeyText> {
         let not_found = || FerroError::CredentialNotFound(label.to_string());
-        let mut values = self.inner.read_values_as(id, label, true).await?;
+        let (mut values, (approval_required, approval_cap)) =
+            self.inner.read_values_live(id, label, true).await?;
         let private = match values.remove(map::KEY_SSH_PRIVATE) {
             Some(Value::Text(text)) if !text.trim().is_empty() => text,
             _ => return Err(not_found()),
@@ -1520,7 +1561,12 @@ impl Vault for KvVault {
             Some(Value::Text(text)) => Some(text.as_str().to_string()),
             _ => None,
         };
-        Ok(SshKeyText { private, public })
+        Ok(SshKeyText {
+            private,
+            public,
+            approval_required,
+            approval_cap,
+        })
     }
 
     async fn managed_collection(&self) -> FerroResult<ManagedState> {

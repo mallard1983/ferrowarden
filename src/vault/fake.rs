@@ -422,12 +422,26 @@ impl Vault for FakeVault {
 
     async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<super::ssh_key::SshKeyText> {
         self.ssh_key_reads.fetch_add(1, Ordering::SeqCst);
+        // What the fake lists is what it serves: the approval setting comes
+        // from the item's entry as it is now, like a real backend's read.
+        let (approval_required, approval_cap) = self
+            .items
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .find(|e| e.id == id)
+            .map_or((false, super::model::ApprovalCap::Absent), |e| {
+                (e.approval_required, e.approval_cap)
+            });
         let values = self.values.lock().unwrap();
         let get = |key: &'static str| values.get(&(id.to_string(), key));
         match get("ssh_private") {
             Some(private) => Ok(super::ssh_key::SshKeyText {
                 private: Zeroizing::new(private.clone()),
                 public: get("ssh_public").cloned(),
+                approval_required,
+                approval_cap,
             }),
             None => Err(FerroError::CredentialNotFound(label.to_string())),
         }

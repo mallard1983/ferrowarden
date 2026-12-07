@@ -43,18 +43,22 @@
 //! SSH library copies what it sends into its own buffers, which this code
 //! cannot wipe: that is a limit of the library, not something to promise.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use russh::{ChannelMsg, Disconnect};
+use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
 use super::frame::{ExitStatus, FrameError, Request, ResponseDecoder, ResponseFrame};
 use super::targets::Target;
 use super::{connect, Negotiated, Params, SshError, TargetClass};
 use crate::error::FerroError;
-use crate::proxy::scrub::{cards, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret};
+use crate::proxy::scrub::{
+    cards, scrub_bytes_with, scrub_json_body, scrub_response_with, variants, Secret,
+};
 use crate::proxy::substitute::{substitute_str, ResolvedValues, SessionValues};
 use crate::tls::Profile;
 use crate::vault::ssh_key::{KeyClass, SshKeyMaterial};
@@ -75,6 +79,12 @@ pub const MAX_STDIN_BYTES: usize = 1024 * 1024;
 /// ceiling allows.
 pub const OUTPUT_WITHHELD: &str =
     "[WITHHELD: the command produced more output than Ferrowarden holds, and output that is cut cannot be checked for secrets]";
+
+/// Returned in place of a binary stream that held something shaped like a
+/// credential: the generic patterns read text, so the stream cannot be
+/// scrubbed in place without being changed, and it is withheld instead.
+pub const BINARY_OUTPUT_WITHHELD: &str =
+    "[WITHHELD: the command produced binary output that held something shaped like a credential]";
 
 /// What to run: the command and what to feed it.
 pub struct ExecRequest {
@@ -242,7 +252,10 @@ struct Raw {
     stderr: Zeroizing<Vec<u8>>,
     end: Option<End>,
     over_ceiling: bool,
+    /// The run's time limit passed before the answer was complete.
     timed_out: bool,
+    /// Bytes of the request the channel accepted.
+    bytes_sent: u64,
 }
 
 struct End {
@@ -292,10 +305,17 @@ pub async fn run(
     .await?;
 
     let raw = exchange(&connected.handle, &encoded, opts, secrets).await;
-    let _ = connected
-        .handle
-        .disconnect(Disconnect::ByApplication, "", "en")
-        .await;
+    // Bounded on its own: the library's disconnect waits for room in its
+    // send queue, and a peer that stopped reading must not keep the caller
+    // past the run's time limit. When the bound passes, the handle is dropped
+    // and what the run produced is returned all the same.
+    let _ = tokio::time::timeout(
+        opts.connect_timeout,
+        connected
+            .handle
+            .disconnect(Disconnect::ByApplication, "", "en"),
+    )
+    .await;
     let raw = raw?;
 
     let bytes_out = (raw.stdout.len() + raw.stderr.len()) as u64;
@@ -306,10 +326,22 @@ pub async fn run(
         };
         (marker(), marker(), true, true)
     } else {
+        // When the time limit cut the run off, the last bytes read may be the
+        // beginning of a secret whose rest never came; it would not match, so
+        // those bytes are held back. Everything before them is returned.
+        let held = |bytes: &[u8]| {
+            if raw.timed_out {
+                bytes.len() - partial_secret_tail(bytes, secrets)
+            } else {
+                bytes.len()
+            }
+        };
+        let (out_len, err_len) = (held(&raw.stdout), held(&raw.stderr));
+        let held_back = out_len < raw.stdout.len() || err_len < raw.stderr.len();
         // Scrub the whole of each stream, then cut it. In that order.
-        let (stdout, cut_out) = render(&raw.stdout, secrets, opts.cap);
-        let (stderr, cut_err) = render(&raw.stderr, secrets, opts.cap);
-        (stdout, stderr, cut_out || cut_err, false)
+        let (stdout, cut_out) = render(&raw.stdout[..out_len], secrets, opts.cap);
+        let (stderr, cut_err) = render(&raw.stderr[..err_len], secrets, opts.cap);
+        (stdout, stderr, cut_out || cut_err || held_back, false)
     };
     let (exit, timed_out, ended_cleanly) = match &raw.end {
         Some(end) => (Some(end.exit), end.timed_out, end.ended_cleanly),
@@ -324,7 +356,7 @@ pub async fn run(
         timed_out,
         ended_cleanly,
         duration: started.elapsed(),
-        bytes_in: encoded.len() as u64,
+        bytes_in: raw.bytes_sent,
         bytes_out,
         negotiated: connected.negotiated,
     })
@@ -332,6 +364,11 @@ pub async fn run(
 
 /// Open the channel, send the request and read the answer, within the
 /// timeout. Closes the channel before it returns, whatever happened.
+///
+/// The run's time limit is one deadline, set when the channel is open: asking
+/// for the wrapper, waiting for its acknowledgement, sending the request and
+/// reading the answer all draw on what is left of it, and the connection
+/// limit applies to the first two as well, whichever ends first.
 async fn exchange(
     handle: &russh::client::Handle<super::Client>,
     encoded: &[u8],
@@ -343,13 +380,20 @@ async fn exchange(
         .map_err(|_| ExecError::Timeout {
             what: "opening the channel",
         })??;
+    let deadline_at = tokio::time::Instant::now() + opts.timeout;
+    // The limit of a step before the answer starts.
+    let step_limit = || deadline_at.min(tokio::time::Instant::now() + opts.connect_timeout);
     // The command is empty on purpose: the forced command on the target is
     // what runs, and it takes its instructions from the message below.
-    channel.exec(true, "").await?;
+    tokio::time::timeout_at(step_limit(), channel.exec(true, ""))
+        .await
+        .map_err(|_| ExecError::Timeout {
+            what: "asking for the wrapper",
+        })??;
     let (mut reader, writer) = channel.split();
 
     // The target answers the exec request before anything else.
-    let accepted = tokio::time::timeout(opts.connect_timeout, async {
+    let accepted = tokio::time::timeout_at(step_limit(), async {
         loop {
             match reader.wait().await {
                 Some(ChannelMsg::Success) => return Ok(()),
@@ -363,7 +407,7 @@ async fn exchange(
         what: "starting the wrapper",
     })?;
     if let Err(e) = accepted {
-        let _ = writer.close().await;
+        close_bounded(&writer, opts).await;
         return Err(e);
     }
 
@@ -374,15 +418,30 @@ async fn exchange(
         end: None,
         over_ceiling: false,
         timed_out: false,
+        bytes_sent: 0,
     };
     // Writing and reading go together: a wrapper that starts answering while
     // a large request is still being written must not find nobody reading.
+    // What the channel accepted is counted as it goes, so that a deadline
+    // that ends the upload midway reports what was sent and not the whole.
+    let sent = Cell::new(0u64);
     let write = async {
-        writer.data(encoded).await?;
+        let mut tx = writer.make_writer();
+        let mut rest = encoded;
+        while !rest.is_empty() {
+            let n = tx.write(rest).await.map_err(russh::Error::from)?;
+            if n == 0 {
+                return Err(russh::Error::from(std::io::Error::from(
+                    std::io::ErrorKind::WriteZero,
+                )));
+            }
+            sent.set(sent.get() + n as u64);
+            rest = &rest[n..];
+        }
         writer.eof().await
     };
     tokio::pin!(write);
-    let deadline = tokio::time::sleep(opts.timeout);
+    let deadline = tokio::time::sleep_until(deadline_at);
     tokio::pin!(deadline);
     let mut writing = true;
 
@@ -399,21 +458,21 @@ async fn exchange(
                 break Ok(());
             }
             message = reader.wait() => match message {
-                // The channel is closed: what was read is all there is.
-                None | Some(ChannelMsg::Close) => break Ok(()),
+                // The target ended its side, or the channel is closed: what
+                // was read is all there is, and it is judged below.
+                None | Some(ChannelMsg::Eof | ChannelMsg::Close) => break Ok(()),
                 Some(ChannelMsg::Data { data }) => match decoder.push(&data) {
                     Ok(frames) => {
                         for frame in frames {
                             if let Err(e) = take(frame, &mut raw, secrets) {
-                                let _ = writer.close().await;
+                                close_bounded(&writer, opts).await;
                                 return Err(e);
                             }
                         }
-                        // The final frame is the end of the run. Anything
-                        // after it is not read.
-                        if decoder.is_done() {
-                            break Ok(());
-                        }
+                        // The final frame does not end the read: the stream
+                        // is checked through the target's end of it, so
+                        // bytes after the final frame, in this message or
+                        // the next, are refused alike.
                     }
                     Err(e) if e.is_over_ceiling() => {
                         raw.over_ceiling = true;
@@ -427,10 +486,18 @@ async fn exchange(
             },
         }
     };
+    raw.bytes_sent = sent.get();
     // Close the channel on every way out: on a timeout or past the ceiling it
     // is what makes the wrapper end the run's processes.
-    let _ = writer.close().await;
+    close_bounded(&writer, opts).await;
     outcome?;
+    if raw.timed_out && raw.end.is_some() {
+        // The answer was complete but the target did not end the stream
+        // before the limit, so it was not checked to its end.
+        return Err(ExecError::Timeout {
+            what: "the wrapper ending the stream",
+        });
+    }
     if !raw.timed_out && !raw.over_ceiling && raw.end.is_none() {
         // The stream ended without a final frame.
         return Err(match decoder.finish() {
@@ -439,6 +506,56 @@ async fn exchange(
         });
     }
     Ok(raw)
+}
+
+/// Close the channel, waiting no longer than the connection limit for room
+/// to send the message. A peer that stopped reading would otherwise hold the
+/// caller past the run's time limit; the handle is dropped afterwards and
+/// that closes the connection.
+async fn close_bounded(writer: &russh::ChannelWriteHalf<russh::client::Msg>, opts: &Options) {
+    let _ = tokio::time::timeout(opts.connect_timeout, writer.close()).await;
+}
+
+/// The length of the longest run of bytes at the end of `bytes` that is the
+/// beginning, but not the whole, of one of the forms of a substituted value.
+/// A run that was cut off while a value was being written ends like this, and
+/// its front half would not match the value.
+fn partial_secret_tail(bytes: &[u8], secrets: &[Secret<'_>]) -> usize {
+    let mut longest = 0;
+    for secret in secrets {
+        for form in variants(secret.value) {
+            let needle = form.as_bytes();
+            if needle.len() < 2 {
+                continue;
+            }
+            // Only the last `len - 1` bytes can start a partial match.
+            let tail = &bytes[bytes.len().saturating_sub(needle.len() - 1)..];
+            // Knuth-Morris-Pratt: after the tail, `state` is the longest
+            // prefix of the needle that the tail ends with.
+            let mut fail = vec![0usize; needle.len()];
+            let mut k = 0;
+            for i in 1..needle.len() {
+                while k > 0 && needle[i] != needle[k] {
+                    k = fail[k - 1];
+                }
+                if needle[i] == needle[k] {
+                    k += 1;
+                }
+                fail[i] = k;
+            }
+            let mut state = 0;
+            for &b in tail {
+                while state > 0 && needle[state] != b {
+                    state = fail[state - 1];
+                }
+                if needle[state] == b {
+                    state += 1;
+                }
+            }
+            longest = longest.max(state);
+        }
+    }
+    longest
 }
 
 /// One frame of the answer into `raw`. A refusal is the error it stands for,
@@ -485,7 +602,23 @@ fn render(raw: &[u8], secrets: &[Secret<'_>], cap: usize) -> (Stream, bool) {
             )
         }
         Err(_) => {
-            let scrubbed = scrub_bytes_with(raw, secrets);
+            let scrubbed = Zeroizing::new(scrub_bytes_with(raw, secrets));
+            // The generic credential patterns read text. They are run on the
+            // text the bytes make (a byte that is not UTF-8 becomes a
+            // replacement character, and a credential written in ASCII is
+            // not touched by that); a stream that matches one is withheld,
+            // since it cannot be edited in place and stay what it was.
+            let text = Zeroizing::new(String::from_utf8_lossy(&scrubbed).into_owned());
+            let generic = Zeroizing::new(scrub_response_with(&text, &[]));
+            if *generic != *text {
+                return (
+                    Stream {
+                        body: BINARY_OUTPUT_WITHHELD.to_string(),
+                        base64: false,
+                    },
+                    true,
+                );
+            }
             let cut = scrubbed.len() > cap;
             let kept = &scrubbed[..scrubbed.len().min(cap)];
             (
