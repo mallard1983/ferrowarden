@@ -94,8 +94,8 @@ services:
   # ── TLS terminator for Vaultwarden ──────────────────────────────────────────
   # Vaultwarden's own TLS has no post-quantum algorithms (Rocket on rustls with
   # `ring`: no ML-KEM, no ML-DSA). Traefik (Go's crypto/tls) serves HTTPS for it
-  # instead: the post-quantum key exchanges X25519MLKEM768 and
-  # SecP384r1MLKEM1024, and the internal CA's certificate, ML-DSA-87 included
+  # instead: the post-quantum key exchanges X25519MLKEM768, SecP384r1MLKEM1024
+  # and MLKEM1024, and the internal CA's certificate, ML-DSA-87 included
   # (docs/tls.md, "The terminator in front of Vaultwarden"). It passes requests
   # to Vaultwarden as plain HTTP on vaultwarden-backend, a network only the two
   # of them are on. Its configuration is two files in docker/traefik/: no Docker
@@ -103,7 +103,7 @@ services:
   traefik:
     # Pinned: the version the deploy check and the tests run. Upgrade
     # deliberately and re-run them.
-    image: traefik:v3.8.0
+    image: traefik:v3.8.1
     restart: unless-stopped
     # Root, to read the internal certificate's key (root-owned, mode 0600, in
     # vaultwarden-tls). Root with no capabilities: it only reads files it owns, and

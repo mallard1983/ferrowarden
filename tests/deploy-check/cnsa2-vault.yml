@@ -1,0 +1,14 @@
+# tests/deploy-check/cnsa2-vault.yml
+#
+# Compose override for scripts/ci-deploy-check.sh, ml-dsa stage only.
+#
+# The vault class under the cnsa2 crypto profile: TLS 1.3 with pure ML-KEM-1024
+# and AES-256-GCM, nothing else offered (docs/tls.md, "Crypto profiles"). The
+# stage then unlocks and forwards a seeded credential, both through Traefik to
+# Vaultwarden, so cnsa2 on the vault connection is checked end to end, with the
+# ML-DSA-87 certificate. A documented setting (FERROWARDEN_CRYPTO__VAULT) the
+# shipped compose file does not map, hence an override.
+services:
+  ferrowarden:
+    environment:
+      FERROWARDEN_CRYPTO__VAULT: "cnsa2"

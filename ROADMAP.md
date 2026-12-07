@@ -56,7 +56,7 @@ Move the cryptography Ferrowarden controls toward post-quantum, and make it swap
 | [#110](https://github.com/mallard1983/ferrowarden/issues/110) | **Hashes** — stored hashes say which algorithm made them; SHA-384 in Ferrowarden's own constructions |
 | [#111](https://github.com/mallard1983/ferrowarden/issues/111) | **Cryptography inventory** — CNSA status for every use, and the mitigation plan |
 | [#112](https://github.com/mallard1983/ferrowarden/issues/112) | **Report the negotiated TLS version and key exchange** of each connection, in metrics and events |
-| [#116](https://github.com/mallard1983/ferrowarden/issues/116) | **Post-quantum TLS to Vaultwarden**: a Traefik terminator in front of it (shipped). `cnsa2` on the vault connection follows once a Traefik release has ML-KEM-1024: the change is merged upstream (traefik/traefik#14453), and #116 stays open until the stack pins that release |
+| [#116](https://github.com/mallard1983/ferrowarden/issues/116) | **Post-quantum TLS to Vaultwarden**: a Traefik terminator in front of it (shipped in 0.4.0). `cnsa2` on the vault connection: the stack pins Traefik 3.8.1, the first release with ML-KEM-1024 (traefik/traefik#14453), and lists it (done) |
 
 ## v0.5.0 — Agent SSH client
 

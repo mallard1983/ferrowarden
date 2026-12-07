@@ -21,12 +21,15 @@
 #               are applied as `docker compose config` says the file declares
 #            6. Vaultwarden is reachable only through traefik: from
 #               vault-internal its own port is not, https://vaultwarden
-#               negotiates X25519MLKEM768 and SecP384r1MLKEM1024 and passes
+#               negotiates X25519MLKEM768, SecP384r1MLKEM1024 and
+#               MLKEM1024 and passes
 #               GET /alive through, and the web vault answers on its port
 # ml-dsa   The same fresh deploy with PKI_ALGORITHM=ml-dsa-87 and the web vault
 #          on a certificate of its own (VAULTWARDEN_WEB_CERT_DIR), as docs/tls.md
 #          says: the same checks, the vault connection with the ML-DSA-87
-#          certificate, the web vault with its own.
+#          certificate, the web vault with its own. Ferrowarden runs with the
+#          cnsa2 profile on the vault class (tests/deploy-check/cnsa2-vault.yml),
+#          so the unlock and the forward go through pure ML-KEM-1024.
 # upgrade  The previous release (UPGRADE_FROM_TAG below) in a second copy:
 #          prepared per ITS README, built, started, a credential seeded and an
 #          agent key made. Then the directory gets this checkout's files (the
@@ -1161,8 +1164,7 @@ check_old_ca_signs() { # file holding the ca.crt from before the upgrade
 # own port is unreachable, and https://vaultwarden negotiates each
 # post-quantum group alone, with a certificate of the expected key that
 # verifies against the published CA, and passes a request and a websocket
-# through to Vaultwarden. Pure MLKEM1024 is not checked: traefik v3.8.0 cannot
-# offer it (docs/tls.md).
+# through to Vaultwarden. MLKEM1024 alone is what the cnsa2 profile offers.
 probe() { # tls-probe.js arguments
     docker run --rm --user "$(id -u):$(id -g)" --network "${PROJECT}_vault-internal" \
         -v "${PROJECT}_internal-ca-public:/ca:ro" -e NODE_EXTRA_CA_CERTS= \
@@ -1208,7 +1210,7 @@ if bad:
         out="$(probe direct "$host")"
         case "$out" in unreachable*) ;; *) fail "Vaultwarden's own port answers on vault-internal as $host:8080 ($out)" ;; esac
     done
-    for group in X25519MLKEM768 SecP384r1MLKEM1024; do
+    for group in X25519MLKEM768 SecP384r1MLKEM1024 MLKEM1024; do
         out="$(probe tls "$group")"
         [ "$out" = "$group $want_key 200" ] \
             || fail "https://vaultwarden offering only $group: expected '$group $want_key 200', got '$out'"
@@ -1223,7 +1225,7 @@ if bad:
     out="$(dc exec -T traefik ls -A /pki | tr -d '\r' | sort | tr '\n' ' ')"
     [ "$out" = "vaultwarden.pem " ] \
         || fail "traefik's /pki holds '$out', not vaultwarden.pem only"
-    ok "Vaultwarden only behind traefik: X25519MLKEM768 and SecP384r1MLKEM1024 with a $want_key certificate, requests and websockets pass; traefik holds no CA key"
+    ok "Vaultwarden only behind traefik: X25519MLKEM768, SecP384r1MLKEM1024 and MLKEM1024 with a $want_key certificate, requests and websockets pass; traefik holds no CA key"
 }
 
 # The web vault answers on its published port, with the certificate a browser
@@ -1339,6 +1341,9 @@ stage_fresh() {
 # says: the web vault gets a certificate of its own (browsers cannot use
 # ML-DSA), and the internal certificate names only what Ferrowarden uses
 # (vaultwarden, and mock-api, which the check's mock API serves with it).
+# Ferrowarden's vault class runs under cnsa2 (tests/deploy-check/cnsa2-vault.yml):
+# check_status (the unlock) and check_forward (the credential's lookup) pass
+# only if Traefik offers pure ML-KEM-1024.
 stage_mldsa() {
     local began=$SECONDS web
     say "== fresh deploy with PKI_ALGORITHM=ml-dsa-87 =="
@@ -1348,7 +1353,8 @@ stage_mldsa() {
         FERROWARDEN_VAULT_CLIENT_ID_FILE=/run/secrets/bw_client_id
         FERROWARDEN_VAULT_CLIENT_SECRET_FILE=/run/secrets/bw_client_secret)
     copy_working_tree "$STACK_DIR"
-    COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")")
+    COMPOSE_FILES=(-f docker-compose.yml -f "$(hostpath "$OVERRIDES/images.yml")" -f "$(hostpath "$OVERRIDES/forward-ca.yml")"
+        -f "$(hostpath "$OVERRIDES/cnsa2-vault.yml")")
     prepare_files
     web="$STACK_DIR/certs/web"
     local web_crt="$WORK/web-$TAG.crt" web_key="$WORK/web-$TAG.key"
