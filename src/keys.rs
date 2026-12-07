@@ -638,9 +638,16 @@ pub fn run_cli_at(
 ///
 /// `store` is the store being written, from a fixed list: it is only a label.
 pub fn write_atomic(store: Store, path: &Path, data: &[u8]) -> io::Result<Durability> {
-    // Create parent directories if they don't exist
+    // Create parent directories if they don't exist. Each one made here is an
+    // entry in its own parent, which has to reach the disk too, or a power
+    // failure can take the new directory, and the store in it, away.
+    let mut new_dirs: Vec<&Path> = Vec::new();
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
+            new_dirs = parent
+                .ancestors()
+                .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+                .collect();
             // data-inventory: helper-keys-write-atomic
             std::fs::create_dir_all(parent)?;
             parent
@@ -665,19 +672,33 @@ pub fn write_atomic(store: Store, path: &Path, data: &[u8]) -> io::Result<Durabi
     // On Windows the rename is a journaled metadata change of NTFS, and a
     // directory cannot be opened as a file to sync it.
     #[cfg(unix)]
-    let durability = match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
-        Ok(()) => Durability::Confirmed,
-        Err(e) => {
-            tracing::warn!(
-                "{}: saved, but its directory could not be synced ({e}): after a power failure the previous version may come back. Give the process read access to {}",
-                path.display(),
-                dir.display()
-            );
-            Durability::Uncertain
+    let durability = {
+        // The file's directory, then the parent of each directory made above,
+        // deepest first, so every new entry on the way to the file is synced.
+        let to_sync = std::iter::once(dir).chain(new_dirs.iter().map(|d| {
+            d.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+        }));
+        let mut durability = Durability::Confirmed;
+        for d in to_sync {
+            if let Err(e) = std::fs::File::open(d).and_then(|f| f.sync_all()) {
+                tracing::warn!(
+                    "{}: saved, but the directory {} could not be synced ({e}): after a power failure the previous version may come back. Give the process read access to it",
+                    path.display(),
+                    d.display()
+                );
+                durability = Durability::Uncertain;
+                break;
+            }
         }
+        durability
     };
     #[cfg(not(unix))]
-    let durability = Durability::Confirmed;
+    let durability = {
+        let _ = &new_dirs;
+        Durability::Confirmed
+    };
     crate::durability::record(store, path, durability);
     Ok(durability)
 }

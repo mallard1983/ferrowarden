@@ -942,3 +942,41 @@ fn a_directory_that_cannot_be_synced_does_not_undo_a_done_write() {
     assert!(!crate::durability::unconfirmed().contains(&"approvers"));
     assert_eq!(count("approvers"), before + 1, "a count never goes back");
 }
+
+/// A directory the save makes is an entry in its parent, and that entry has
+/// to reach the disk as well: here the new `a/b` is made inside a directory
+/// that can be written but not opened, so its entry cannot be synced and the
+/// save is not confirmed, although `a/b` itself syncs.
+#[cfg(unix)]
+#[test]
+fn a_new_directory_whose_parent_cannot_be_synced_is_not_confirmed() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let _serial = crate::durability::test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().join("base");
+    std::fs::create_dir(&place).unwrap();
+    let path = place.join("a").join("b").join("reminders.json");
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let written = write_atomic(Store::Reminders, &path, b"[1]");
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(written.unwrap(), Durability::Uncertain);
+    assert_eq!(std::fs::read(&path).unwrap(), b"[1]");
+
+    // Made in a directory that syncs, the same save is confirmed.
+    let other = dir.path().join("c").join("d").join("reminders.json");
+    assert_eq!(
+        write_atomic(Store::Reminders, &other, b"[2]").unwrap(),
+        Durability::Confirmed
+    );
+    // The first path is not cleared by the second: each file has its entry.
+    assert!(crate::durability::unconfirmed().contains(&"reminders"));
+    assert_eq!(
+        write_atomic(Store::Reminders, &path, b"[3]").unwrap(),
+        Durability::Confirmed
+    );
+    assert!(!crate::durability::unconfirmed().contains(&"reminders"));
+}
