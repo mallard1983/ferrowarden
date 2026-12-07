@@ -27,6 +27,10 @@ All notable changes to this project are documented here. The format is based on 
 - **A saved change survives a power failure.** The agent key file, the approver store, the local accounts, the SSH targets file and the reminder state are written to a temporary file and renamed into place; the directory is now synced after the rename (Unix), so a revoked key or a removed target cannot come back after a crash. A directory the process can write but not read would make every such sync fail, so it now stops the start with a message naming it; give the process read access to it. A sync that fails for another reason is logged, and the change it follows still applies.
 - **The release SBOM lists only the crates the release archives are built from.** cargo-cyclonedx also listed, as `required`, optional dependencies that no enabled feature turns on, the dev-dependencies, and crates for targets no archive is built for: the v0.4.0 SBOM names crates no archive contains, `ring` among them, though no release binary uses `ring`. Each build job of the release workflow now writes the crates its build uses (`cargo tree`, on the runner that builds the target), and `scripts/sbom-prune.py` keeps only the crates in those four lists. The job stops if a crate a build uses would be removed ([docs/cicd.md](docs/cicd.md#release-workflow)). The deploy check's upgrade now starts from v0.4.0.
 
+### Security
+
+- **serde_json 1.0.157** (from 1.0.154), for RUSTSEC-2026-0650: parsing a `Value` from untrusted input could overflow the stack. Ferrowarden parses agent and admin request bodies into `Value`, so a crafted body could crash it. RUSTSEC-2026-0649, about `RawValue`, did not apply: Ferrowarden does not use `RawValue`. The weekly audit reported both (#134). pin-project-lite 0.2.18, which was yanked, is now 0.2.19.
+
 ## [0.4.0] — 2026-12-05
 
 ### Added
