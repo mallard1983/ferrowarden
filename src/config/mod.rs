@@ -2104,7 +2104,9 @@ impl Config {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             match crate::keys::sync_dir_chain(dir) {
-                Ok(()) => {}
+                // What an uncertain save of this start (the KV id key, beside
+                // the key file) left there is on disk now.
+                Ok(()) => crate::durability::confirm_dir(dir),
                 Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err((failed, e)) => {
                     return Err(FerroError::Config(format!(

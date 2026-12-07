@@ -716,7 +716,21 @@ fn walk_dir_chain(dir: &Path, sync: bool) -> Result<(), (std::path::PathBuf, io:
         let d = d.to_path_buf();
         move |e| (d, e)
     };
-    let mut d = std::fs::canonicalize(dir).map_err(named(dir))?;
+    // A store directory that is not there yet is made by the first save,
+    // below its nearest existing ancestor: the chain starts there, so an
+    // ancestor that cannot be opened is found before that save.
+    let existing = dir
+        .ancestors()
+        .map(|a| {
+            if a.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                a
+            }
+        })
+        .find(|a| a.exists())
+        .unwrap_or(Path::new("."));
+    let mut d = std::fs::canonicalize(existing).map_err(named(existing))?;
     let device = std::fs::metadata(&d).map_err(named(&d))?.dev();
     loop {
         std::fs::File::open(&d)

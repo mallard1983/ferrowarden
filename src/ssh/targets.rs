@@ -1188,9 +1188,13 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     // As the start does: a store directory (or one above it) that cannot be
     // opened would stop it, so `check` reports it before an upgrade does.
-    if let Err(e) = config.check_store_dirs_syncable() {
-        eprintln!("ferrowarden ssh-targets: {e}");
-        return 1;
+    // Not for `remove`: a repair of the targets file must not wait on another
+    // store's directory, and its own save says whether it is confirmed.
+    if args.first().map(String::as_str) == Some("check") {
+        if let Err(e) = config.check_store_dirs_syncable() {
+            eprintln!("ferrowarden ssh-targets: {e}");
+            return 1;
+        }
     }
     // `remove` changes the file behind a server's back unless none runs: a
     // running server holds the key file's lock until it exits, so taking it

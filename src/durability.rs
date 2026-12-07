@@ -133,6 +133,24 @@ pub fn record(store: Store, path: &Path, durability: Durability) {
     }
 }
 
+/// A save into `dir` is confirmed after all: the start synced `dir` and the
+/// directories above it ([`crate::config::Config::sync_store_dirs`]), which
+/// puts on disk whatever the uncertain saves there left. Their entries leave
+/// the list; the counts stay, as history.
+#[cfg(any(unix, test))]
+pub fn confirm_dir(dir: &Path) {
+    let canonical = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+    let want = canonical(dir);
+    let mut unconfirmed = UNCONFIRMED.lock().unwrap_or_else(PoisonError::into_inner);
+    unconfirmed.retain(|(_, p)| {
+        let parent = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        canonical(parent) != want
+    });
+}
+
 /// The stores whose last save was uncertain, as [`Store::name`]s.
 pub fn unconfirmed() -> Vec<&'static str> {
     let files = UNCONFIRMED.lock().unwrap_or_else(PoisonError::into_inner);

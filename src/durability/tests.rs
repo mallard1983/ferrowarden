@@ -63,3 +63,39 @@ fn an_uncertain_save_is_said_in_an_answer_and_an_event_and_a_confirmed_one_is_no
     assert_eq!(Confirmed.uncertain_label(), None);
     assert_eq!(Uncertain.uncertain_label(), Some("uncertain"));
 }
+
+#[test]
+fn a_synced_directory_confirms_the_saves_in_it_only() {
+    let _serial = test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path().join("here");
+    let there = dir.path().join("there");
+    std::fs::create_dir(&here).unwrap();
+    std::fs::create_dir(&there).unwrap();
+    let before = failure_counts();
+    record(
+        Store::KvKeys,
+        &here.join("kv_id.key"),
+        Durability::Uncertain,
+    );
+    record(
+        Store::Reminders,
+        &there.join("reminders.json"),
+        Durability::Uncertain,
+    );
+    confirm_dir(&here);
+    let now = unconfirmed();
+    assert!(!now.contains(&"kv_keys"), "{now:?}");
+    assert!(now.contains(&"reminders"), "{now:?}");
+    // The counts are history: confirming does not take them back.
+    let count = |list: &[(&str, u64)], name: &str| list.iter().find(|(n, _)| *n == name).unwrap().1;
+    assert_eq!(
+        count(&failure_counts(), "kv_keys"),
+        count(&before, "kv_keys") + 1
+    );
+    record(
+        Store::Reminders,
+        &there.join("reminders.json"),
+        Durability::Confirmed,
+    );
+}
