@@ -1683,6 +1683,7 @@ pub enum Store {
     Keys,
     Approvers,
     LocalAccounts,
+    SshTargets,
 }
 
 impl Config {
@@ -1871,17 +1872,25 @@ impl Config {
             }
             files.push((Some(store), name.to_string(), path));
         }
-        // The SSH targets file and its lock: the server's own, so a command
-        // that writes one of the stores above is not stopped by it, but no
-        // store may be at its path.
+        // The SSH targets file and its lock: a command that writes one of the
+        // stores above is not stopped by a clash between it and a file that
+        // is neither, but no store may be at its path.
         if let Some(path) = crate::ssh::targets::store_path(
             self.ssh.targets_file.as_deref(),
             self.keys_file.as_deref(),
         ) {
             if let Ok(lock) = crate::keys::lock_path(&path) {
-                files.push((None, "the lock of the SSH targets file".to_string(), lock));
+                files.push((
+                    Some(Store::SshTargets),
+                    "the lock of the SSH targets file".to_string(),
+                    lock,
+                ));
             }
-            files.push((None, "ssh.targets_file".to_string(), path));
+            files.push((
+                Some(Store::SshTargets),
+                "ssh.targets_file".to_string(),
+                path,
+            ));
         }
         if let Some(keys) = self.keys_file.as_deref() {
             let dir = keys

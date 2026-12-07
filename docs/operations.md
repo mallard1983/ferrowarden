@@ -492,6 +492,29 @@ The native vault backend (`vault.backend = "native"`, the default) does not have
 
 Ferrowarden signs in and unlocks before it serves anything, and exits if it cannot (the restart policy then tries again). In the bundled Compose file it starts as soon as the Vaultwarden container has started, so a few restarts on first boot are normal. If it keeps failing, check `docker compose logs vaultwarden traefik` (Ferrowarden reaches Vaultwarden through `traefik`, [tls.md](tls.md#the-terminator-in-front-of-vaultwarden)), that `vault.url` is right, and that `vault.ca_file` (`/ca-public/ca.crt`) exists in the container (run `docker compose up -d` so `internal-certs` populates `internal-ca-public`).
 
+### Ferrowarden exits at startup with "ssh targets: ..."
+
+A target, from the configuration file (`[[ssh.targets]]`) or from the targets file the admin API writes (`ssh_targets.json`), fails its checks, and the error names it. The usual cause is a stricter profile: after `[crypto] ssh` (or `[crypto] profile`) is raised, a pinned host key or a key the new profile does not allow (an Ed25519 pin under `cnsa1`, say) makes the target invalid. Ferrowarden does not start without it, because a target that silently went missing would be worse; and the admin API could not repair it anyway, as the store refuses every change while it holds a target it refuses.
+
+Check before restarting. With the new setting in the configuration, run the check the server runs at start; it reads the same files and changes nothing, so it can run beside the running server:
+
+```sh
+docker compose exec ferrowarden ferrowarden ssh-targets check
+```
+
+It names the first target that fails. Then:
+
+- **A configuration file target:** change it there (its `host_keys`, or its own `profile`), or remove it.
+- **A target the API made:** while the old setting still runs, change the target through the admin API (`PATCH /v1/admin/ssh/targets/NAME`, [api-reference.md](api-reference.md)) so that it passes under the new profile, or delete it. If the server already stopped, remove it offline and add it again afterwards with a key and pins the new profile allows:
+
+  ```sh
+  docker compose run --rm --no-deps ferrowarden ssh-targets remove NAME
+  ```
+
+  The removal takes only that entry out of the file and checks nothing else. It records no event, as the server is not running (like `approver remove`).
+
+Run `ssh-targets check` again until it passes, then start Ferrowarden.
+
 ### "FERROWARDEN_ADMIN_KEY must be set"
 
 Neither `FERROWARDEN_ADMIN_KEY` nor `FERROWARDEN_ADMIN_KEY_FILE` is set. In the Compose files the second is set to `/run/secrets/ferrowarden_admin_key`. Ferrowarden reads that file itself (there is no entrypoint script) and never copies the key into its environment. Check that:

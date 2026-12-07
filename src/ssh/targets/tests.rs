@@ -1317,3 +1317,51 @@ async fn agent_calls_that_fill_their_places_leave_the_admin_ones_free() {
         StoreError::NotFound
     );
 }
+
+fn cli(store: &TargetStore, args: &[&str]) -> (i32, String) {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut err = Vec::new();
+    let code = run_cli_with(&args, store, &mut err);
+    (code, String::from_utf8(err).unwrap())
+}
+
+#[test]
+fn a_target_a_raised_profile_refuses_is_found_by_check_and_removed_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ssh_targets.json");
+    let before = file_store(&dir);
+    before
+        .create(&spec("old", "old.lab", "agent", &ed25519()), Utc::now())
+        .unwrap();
+    before
+        .create(&spec("kept", "kept.lab", "agent", &p384()), Utc::now())
+        .unwrap();
+    assert_eq!(cli(&before, &["check"]).0, 0);
+
+    // `[crypto] ssh` raised to cnsa1: the Ed25519 pin no longer passes. The
+    // store refuses everything, the API's delete included, so the server
+    // cannot start and cannot be used to repair it.
+    let seed = spec("seeded", "seed.lab", "agent", &p384());
+    let after = TargetStore::new(Some(path.clone()), Profile::Cnsa1, &[seed]);
+    let (code, said) = cli(&after, &["check"]);
+    assert_eq!(code, 1);
+    assert!(said.contains("target old"), "{said}");
+    assert!(matches!(
+        after.delete("old"),
+        Err(StoreError::Unavailable(_))
+    ));
+
+    // The offline command removes it without checking the rest, refuses a
+    // name only the configuration file has and one nobody has, and the store
+    // passes again with the other target kept as it was.
+    assert_eq!(cli(&after, &["remove", "seeded"]).0, 1);
+    assert_eq!(cli(&after, &["remove", "nobody"]).0, 1);
+    let (code, said) = cli(&after, &["remove", "old"]);
+    assert_eq!(code, 0, "{said}");
+    let (code, said) = cli(&after, &["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("cnsa1"), "{said}");
+    let names: Vec<String> = after.list().unwrap().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, ["kept", "seeded"]);
+    assert_eq!(cli(&after, &["remove"]).0, 2);
+}

@@ -170,7 +170,7 @@ fn with_kv_flavour(event: SecurityEvent, flavour: Option<&str>) -> SecurityEvent
 /// What the command line asks for. Ferrowarden takes no options: configuration
 /// comes from `ferrowarden.toml` and `FERROWARDEN_*` environment variables.
 /// The subcommands are `healthcheck`, `internal-certs`, `approver`,
-/// `ui-account` and `keys`.
+/// `ui-account`, `keys` and `ssh-targets`.
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
     /// No arguments: run the proxy.
@@ -194,13 +194,18 @@ enum Cli {
     /// keys, to go back to 0.3.x (docs/operations.md). The arguments after
     /// `keys`.
     Keys(Vec<String>),
+    /// `ssh-targets check | remove NAME`: check the SSH targets under the
+    /// configuration as it is now, and remove one the store refuses
+    /// (docs/operations.md). The arguments after `ssh-targets`.
+    SshTargets(Vec<String>),
     /// An argument that is not recognised.
     Unknown(String),
 }
 
 /// Parse the arguments after the program name. The first argument decides.
 /// `healthcheck` and `internal-certs` take no arguments of their own;
-/// `approver`, `ui-account` and `keys` pass the rest to their own parsers.
+/// `approver`, `ui-account`, `keys` and `ssh-targets` pass the rest to their
+/// own parsers.
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
     let mut args = args.into_iter();
     match args.next().as_deref() {
@@ -218,6 +223,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
         Some("approver") => Cli::Approver(args.collect()),
         Some("ui-account") => Cli::UiLocal(args.collect()),
         Some("keys") => Cli::Keys(args.collect()),
+        Some("ssh-targets") => Cli::SshTargets(args.collect()),
         Some(other) => Cli::Unknown(other.to_string()),
     }
 }
@@ -225,7 +231,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
 const USAGE: &str = "\
 Ferrowarden \u{2014} proxy authenticated API calls for agents using named vault credentials.
 
-Usage: ferrowarden [healthcheck | internal-certs | approver ... | ui-account ... | keys ... | --help | --version]
+Usage: ferrowarden [healthcheck | internal-certs | approver ... | ui-account ... | keys ... | ssh-targets ... | --help | --version]
 
 Ferrowarden takes no other options. Configuration comes from ferrowarden.toml
 and FERROWARDEN_* environment variables; see docs/setup.md for the full list.
@@ -279,6 +285,18 @@ Commands:
                                       --rm --no-deps ferrowarden keys
                                       untag-sha256), before going back
                  See docs/operations.md.
+  ssh-targets    Work on the SSH targets with the configuration as it is now:
+                   ssh-targets check        Check every target (the
+                                            configuration file's and the
+                                            targets file's) as the server does
+                                            at start: run it after changing
+                                            [crypto] ssh, before restarting
+                   ssh-targets remove NAME  Remove a target the API made, even
+                                            one the store refuses. Run it with
+                                            Ferrowarden stopped (docker compose
+                                            run --rm --no-deps ferrowarden
+                                            ssh-targets remove NAME)
+                 See docs/operations.md.
 
 Options:
   -h, --help     Print this help and exit
@@ -302,6 +320,7 @@ async fn main() -> anyhow::Result<()> {
         Cli::Approver(args) => std::process::exit(approvers::run_cli(&args)),
         Cli::UiLocal(args) => std::process::exit(ui::local_accounts::run_cli(&args)),
         Cli::Keys(args) => std::process::exit(keys::run_cli(&args)),
+        Cli::SshTargets(args) => std::process::exit(ssh::targets::run_cli(&args)),
         Cli::Unknown(arg) => {
             eprintln!("ferrowarden: unrecognized argument {arg:?}\n\n{USAGE}");
             std::process::exit(2);
@@ -407,7 +426,9 @@ async fn main() -> anyhow::Result<()> {
     // profile refuses, is found now and not at the first run.
     if let Err(e) = state.ssh_targets.check() {
         events.flush().await;
-        return Err(anyhow::anyhow!("ssh targets: {e}"));
+        return Err(anyhow::anyhow!(
+            "ssh targets: {e} (fix the configuration file's targets there; remove a target of the targets file with `ferrowarden ssh-targets remove NAME`, with Ferrowarden stopped: docs/operations.md)"
+        ));
     }
 
     // An approver that is locked stays locked across restarts: say so, so that

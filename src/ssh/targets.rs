@@ -1030,6 +1030,118 @@ impl TargetStore {
     }
 }
 
+impl TargetStore {
+    /// Remove every entry called `name` from the targets file, without
+    /// checking the others: the repair for a file that holds a target the
+    /// store now refuses (a pin or a key the class profile no longer allows,
+    /// after `[crypto] ssh` was raised), which stops the server from starting
+    /// and the admin API from changing anything. Only for `ferrowarden
+    /// ssh-targets remove`, run while the server is stopped. Returns how many
+    /// entries had the name (more than one only after a hand edit).
+    pub fn remove_offline(&self, name: &str) -> Result<usize, StoreError> {
+        self.with_list(|list| {
+            let before = list.len();
+            list.retain(|t| t.name != name);
+            let removed = before - list.len();
+            if removed > 0 {
+                return Ok((Ok(removed), true));
+            }
+            if self.seeds.iter().any(|t| t.name == name) {
+                return Err(Err(StoreError::ReadOnly));
+            }
+            Err(Err(StoreError::NotFound))
+        })
+        .map_err(Self::io_error)?
+    }
+}
+
+/// `ferrowarden ssh-targets check | remove NAME`: check the targets under the
+/// configuration as it is now, before a restart (after raising `[crypto] ssh`,
+/// say), and remove a target the API made that no longer passes. Run inside
+/// the container, with the server stopped for `remove`.
+pub fn run_cli(args: &[String]) -> i32 {
+    let config = match crate::config::Config::load_for_healthcheck() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ferrowarden ssh-targets: cannot load the configuration: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = config.check_store_paths(Some(crate::config::Store::SshTargets)) {
+        eprintln!("ferrowarden ssh-targets: {e}");
+        return 1;
+    }
+    let store = TargetStore::new(
+        store_path(
+            config.ssh.targets_file.as_deref(),
+            config.keys_file.as_deref(),
+        ),
+        config.crypto.ssh(),
+        &config.ssh.targets,
+    );
+    run_cli_with(args, &store, &mut std::io::stderr())
+}
+
+/// [`run_cli`] with the store and the output stream given.
+pub fn run_cli_with(args: &[String], store: &TargetStore, err: &mut dyn io::Write) -> i32 {
+    let usage = "usage: ferrowarden ssh-targets check | remove NAME";
+    let rest: Vec<&str> = args.iter().map(String::as_str).collect();
+    match rest.as_slice() {
+        ["check"] => match store.check() {
+            Ok(()) => {
+                let n = store.list().map(|l| l.len()).unwrap_or(0);
+                let _ = writeln!(
+                    err,
+                    "The SSH targets pass their checks under the {} profile: {n} target(s).",
+                    store.class_profile().name()
+                );
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "ferrowarden ssh-targets: {e}");
+                1
+            }
+        },
+        ["remove", name] => match store.remove_offline(name) {
+            Ok(_) => {
+                let _ = writeln!(
+                    err,
+                    "Removed {}. Run ferrowarden ssh-targets check before starting the server.",
+                    name_for_event(name)
+                );
+                0
+            }
+            Err(StoreError::NotFound) => {
+                let _ = writeln!(
+                    err,
+                    "ferrowarden ssh-targets: the targets file has no target {}",
+                    name_for_event(name)
+                );
+                1
+            }
+            Err(StoreError::ReadOnly) => {
+                let _ = writeln!(
+                    err,
+                    "ferrowarden ssh-targets: {} is in the configuration file ([[ssh.targets]]): change it there",
+                    name_for_event(name)
+                );
+                1
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "ferrowarden ssh-targets: cannot update the store: {e:?}"
+                );
+                1
+            }
+        },
+        _ => {
+            let _ = writeln!(err, "{usage}");
+            2
+        }
+    }
+}
+
 /// Run `f` on the store on a blocking thread: it reads and writes a file under
 /// a file lock, which must not stall an async worker. A lost task (a panic) is
 /// the store being unavailable.
