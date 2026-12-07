@@ -1,0 +1,1126 @@
+//! Targets: every refusal, the file, the lock, and the two sources. All keys
+//! are made at run time.
+
+use super::*;
+
+use russh::keys::ssh_key::private::RsaKeypair;
+use russh::keys::{Algorithm, EcdsaCurve, PrivateKey};
+
+// ── Keys and specs ────────────────────────────────────────────────────────────
+
+fn generate(algorithm: Algorithm) -> PrivateKey {
+    PrivateKey::random(&mut rand::rng(), algorithm).unwrap()
+}
+
+fn ed25519() -> PublicKey {
+    generate(Algorithm::Ed25519).public_key().clone()
+}
+
+fn p384() -> PublicKey {
+    generate(Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP384,
+    })
+    .public_key()
+    .clone()
+}
+
+fn mldsa87() -> PublicKey {
+    generate(Algorithm::MlDsa87P384).public_key().clone()
+}
+
+fn rsa2048() -> PublicKey {
+    PrivateKey::from(RsaKeypair::random(&mut rand::rng(), 2048).unwrap())
+        .public_key()
+        .clone()
+}
+
+/// A pin as an operator pastes it: the key and a comment.
+fn line(key: &PublicKey) -> String {
+    format!("{} root@lab", key.to_openssh().unwrap())
+}
+
+fn fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
+fn spec(name: &str, host: &str, user: &str, pin: &PublicKey) -> TargetSpec {
+    TargetSpec {
+        name: name.to_string(),
+        host: host.to_string(),
+        port: 22,
+        user: user.to_string(),
+        key: "docker1_ssh".to_string(),
+        host_keys: vec![line(pin)],
+        profile: None,
+    }
+}
+
+fn make(spec: &TargetSpec, class: Profile) -> Result<Target, String> {
+    Target::from_spec(spec, class, Source::Api, None)
+}
+
+fn refused(spec: &TargetSpec, class: Profile) -> String {
+    make(spec, class).expect_err("the spec should be refused")
+}
+
+fn memory_store(class: Profile) -> TargetStore {
+    TargetStore::new(None, class, &[])
+}
+
+fn file_store(dir: &tempfile::TempDir) -> TargetStore {
+    TargetStore::new(
+        Some(dir.path().join("ssh_targets.json")),
+        Profile::Compatible,
+        &[],
+    )
+}
+
+fn patch_of(f: impl FnOnce(&mut TargetPatch)) -> TargetPatch {
+    let mut patch = TargetPatch::default();
+    f(&mut patch);
+    patch
+}
+
+// ── Names, hosts, users, key items ────────────────────────────────────────────
+
+#[test]
+fn names_follow_the_rule_of_approver_names() {
+    for good in ["a", "docker1-ro", "Lab_2.x", &"x".repeat(64)] {
+        assert!(valid_name(good), "{good}");
+    }
+    for bad in [
+        "",
+        " ",
+        "a b",
+        "a/b",
+        "a:b",
+        "é",
+        "a\nb",
+        "..",
+        &"x".repeat(65),
+    ] {
+        assert!(!valid_name(bad), "{bad:?}");
+    }
+    assert_eq!(name_for_event("docker1"), "docker1");
+    assert_eq!(name_for_event("a b\n"), "invalid");
+    let key = ed25519();
+    assert!(refused(&spec("a b", "h.lab", "agent", &key), Profile::Compatible).contains("name"));
+}
+
+#[test]
+fn hosts_are_stored_in_one_form() {
+    let key = ed25519();
+    for (given, stored) in [
+        ("Docker1.Lab", "docker1.lab"),
+        ("docker1.lab.", "docker1.lab"),
+        ("localhost", "localhost"),
+        ("10.0.0.5", "10.0.0.5"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("[::1]", "::1"),
+        ("fd00::5", "fd00::5"),
+        ("a-b.c1", "a-b.c1"),
+    ] {
+        let t = make(&spec("t", given, "agent", &key), Profile::Compatible).unwrap();
+        assert_eq!(t.host, stored, "{given}");
+    }
+}
+
+#[test]
+fn what_is_not_a_host_is_refused() {
+    let key = ed25519();
+    let long_label = format!("{}.lab", "x".repeat(64));
+    let long_name = vec!["x".repeat(60); 5].join(".");
+    for bad in [
+        "",
+        " ",
+        " docker1",
+        "docker1 ",
+        "a b",
+        "docker1:22",
+        "agent@docker1",
+        "docker1/x",
+        "ex_ample.lab",
+        "-a.lab",
+        "a-.lab",
+        "a..lab",
+        ".lab",
+        "docker1\n",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "ff02::1",
+        "255.255.255.255",
+        "1.2.3.4.5",
+        "10.0.0",
+        "é.lab",
+        &long_label,
+        &long_name,
+    ] {
+        let why = refused(&spec("t", bad, "agent", &key), Profile::Compatible);
+        assert!(why.contains("host"), "{bad:?}: {why}");
+    }
+}
+
+#[test]
+fn a_port_is_1_to_65535_and_22_by_default() {
+    let key = ed25519();
+    let mut s = spec("t", "h.lab", "agent", &key);
+    s.port = 0;
+    assert!(refused(&s, Profile::Compatible).contains("port"));
+    s.port = 65535;
+    assert_eq!(make(&s, Profile::Compatible).unwrap().port, 65535);
+    let parsed: TargetSpec = serde_json::from_value(serde_json::json!({
+        "name": "t", "host": "h.lab", "user": "agent", "key": "k",
+        "host_keys": [line(&key)],
+    }))
+    .unwrap();
+    assert_eq!(parsed.port, DEFAULT_PORT);
+    assert_eq!(parsed.profile, None);
+}
+
+#[test]
+fn a_user_is_a_plain_login_name_and_never_root() {
+    let key = ed25519();
+    for good in ["agent", "agent-ro", "_svc", "a.b", "A1", &"u".repeat(32)] {
+        assert!(
+            make(&spec("t", "h.lab", good, &key), Profile::Compatible).is_ok(),
+            "{good}"
+        );
+    }
+    for bad in [
+        "",
+        "1agent",
+        "-a",
+        "a b",
+        "a:b",
+        "a@b",
+        "a/b",
+        "é",
+        "a\n",
+        &"u".repeat(33),
+    ] {
+        let why = refused(&spec("t", "h.lab", bad, &key), Profile::Compatible);
+        assert!(why.contains("user"), "{bad:?}: {why}");
+    }
+    for root in ["root", "Root", "ROOT"] {
+        let why = refused(&spec("t", "h.lab", root, &key), Profile::Compatible);
+        assert!(why.contains("never logs in as root"), "{root}: {why}");
+    }
+}
+
+#[test]
+fn the_key_item_is_a_visible_name() {
+    let key = ed25519();
+    for good in ["docker1_ssh", "Docker1 SSH key", &"k".repeat(128)] {
+        let mut s = spec("t", "h.lab", "agent", &key);
+        s.key = good.to_string();
+        assert!(make(&s, Profile::Compatible).is_ok(), "{good}");
+    }
+    for bad in ["", " k", "k ", "k\n", "k\u{0}", &"k".repeat(129)] {
+        let mut s = spec("t", "h.lab", "agent", &key);
+        s.key = bad.to_string();
+        assert!(refused(&s, Profile::Compatible).contains("key"), "{bad:?}");
+    }
+}
+
+// ── Pins ──────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_pin_is_parsed_and_its_comment_dropped() {
+    let key = ed25519();
+    let t = make(&spec("t", "h.lab", "agent", &key), Profile::Compatible).unwrap();
+    assert_eq!(t.pins, vec![key.clone()]);
+    assert_eq!(t.host_key_lines(), vec![key.to_openssh().unwrap()]);
+    assert!(!t.host_key_lines()[0].contains("root@lab"));
+    assert_eq!(t.fingerprints(), vec![fingerprint(&key)]);
+    assert!(t.fingerprints()[0].starts_with("SHA256:"));
+}
+
+#[test]
+fn bad_pin_text_is_refused_without_being_repeated() {
+    let key = ed25519();
+    let private = generate(Algorithm::Ed25519)
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .unwrap()
+        .to_string();
+    let private_body = private.lines().nth(1).unwrap().to_string();
+    let multi = format!(
+        "{}\n{}",
+        key.to_openssh().unwrap(),
+        key.to_openssh().unwrap()
+    );
+    for bad in [
+        "".to_string(),
+        "ssh-ed25519".to_string(),
+        "ssh-ed25519 notbase64!!".to_string(),
+        "ssh-ed25519 AAAA".to_string(),
+        "docker1 ssh-ed25519 AAAA".to_string(),
+        format!("host {}", key.to_openssh().unwrap()),
+        "x".repeat(MAX_PIN_LEN + 1),
+        multi,
+        private,
+    ] {
+        let mut s = spec("t", "h.lab", "agent", &key);
+        s.host_keys = vec![bad];
+        let why = refused(&s, Profile::Compatible);
+        assert!(
+            why.contains("host_keys[0] is not an OpenSSH public key line"),
+            "{why}"
+        );
+        // Nothing of the text comes back: it may have been a private key.
+        assert!(!why.contains(&private_body), "{why}");
+    }
+}
+
+#[test]
+fn at_least_one_pin_and_not_more_than_the_limit_and_no_repeats() {
+    let key = ed25519();
+    let mut s = spec("t", "h.lab", "agent", &key);
+    s.host_keys = vec![];
+    assert!(refused(&s, Profile::Compatible).contains("at least one"));
+
+    s.host_keys = (0..=MAX_PINS).map(|_| line(&ed25519())).collect();
+    assert!(refused(&s, Profile::Compatible).contains("more than"));
+    s.host_keys.truncate(MAX_PINS);
+    assert_eq!(make(&s, Profile::Compatible).unwrap().pins.len(), MAX_PINS);
+
+    // The same key twice, once with a comment and once without.
+    s.host_keys = vec![line(&key), key.to_openssh().unwrap()];
+    let why = refused(&s, Profile::Compatible);
+    assert!(
+        why.contains("repeats") && why.contains(&fingerprint(&key)),
+        "{why}"
+    );
+}
+
+#[test]
+fn more_than_one_pin_of_different_types_is_kept_in_order() {
+    let (a, b) = (ed25519(), p384());
+    let mut s = spec("t", "h.lab", "agent", &a);
+    s.host_keys = vec![line(&a), line(&b)];
+    let t = make(&s, Profile::Compatible).unwrap();
+    assert_eq!(t.pins, vec![a, b]);
+}
+
+// ── Profiles ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn strictness_runs_compatible_cnsa1_cnsa2() {
+    use Profile::*;
+    assert!(strictness(Compatible) < strictness(Cnsa1));
+    assert!(strictness(Cnsa1) < strictness(Cnsa2));
+    for class in [Compatible, Cnsa1, Cnsa2] {
+        assert_eq!(effective_profile(class, None), class);
+        for own in [Compatible, Cnsa1, Cnsa2] {
+            let want = if strictness(own) > strictness(class) {
+                own
+            } else {
+                class
+            };
+            assert_eq!(effective_profile(class, Some(own)), want);
+        }
+    }
+}
+
+#[test]
+fn a_profile_lower_than_the_class_is_refused() {
+    let key = p384();
+    for (class, own) in [
+        (Profile::Cnsa1, Profile::Compatible),
+        (Profile::Cnsa2, Profile::Compatible),
+        (Profile::Cnsa2, Profile::Cnsa1),
+    ] {
+        let mut s = spec("t", "h.lab", "agent", &key);
+        s.profile = Some(own);
+        let why = refused(&s, class);
+        assert!(
+            why.contains(own.name()) && why.contains(class.name()) && why.contains("lower"),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn the_same_or_a_stricter_profile_is_accepted_and_the_effective_one_is_the_stricter() {
+    let key = p384();
+    let mut s = spec("t", "h.lab", "agent", &key);
+    s.profile = Some(Profile::Cnsa1);
+    let t = make(&s, Profile::Compatible).unwrap();
+    assert_eq!(t.profile, Some(Profile::Cnsa1));
+    assert_eq!(t.effective_profile(Profile::Compatible), Profile::Cnsa1);
+    // Equal to the class is fine, and stays as written.
+    let t = make(&s, Profile::Cnsa1).unwrap();
+    assert_eq!(t.effective_profile(Profile::Cnsa1), Profile::Cnsa1);
+    // No profile of its own: the class's.
+    let t = make(&spec("t", "h.lab", "agent", &key), Profile::Cnsa1).unwrap();
+    assert_eq!(t.profile, None);
+    assert_eq!(t.effective_profile(Profile::Cnsa1), Profile::Cnsa1);
+}
+
+#[test]
+fn a_pin_the_effective_profile_does_not_allow_is_refused_with_its_fingerprint() {
+    // cnsa1 allows ECDSA P-384 and RSA of 3072 or 4096 bits.
+    let weak_rsa = rsa2048();
+    let why = refused(&spec("t", "h.lab", "agent", &weak_rsa), Profile::Cnsa1);
+    assert!(
+        why.contains(&fingerprint(&weak_rsa)) && why.contains("cnsa1") && why.contains("2048"),
+        "{why}"
+    );
+    // The same key is fine under compatible.
+    assert!(make(&spec("t", "h.lab", "agent", &weak_rsa), Profile::Compatible).is_ok());
+
+    // cnsa1 refuses Ed25519.
+    let ed = ed25519();
+    let why = refused(&spec("t", "h.lab", "agent", &ed), Profile::Cnsa1);
+    assert!(
+        why.contains(&fingerprint(&ed)) && why.contains("cnsa1"),
+        "{why}"
+    );
+
+    // cnsa2 refuses Ed25519 and P-384, and takes ML-DSA-87.
+    let why = refused(&spec("t", "h.lab", "agent", &ed), Profile::Cnsa2);
+    assert!(
+        why.contains(&fingerprint(&ed)) && why.contains("cnsa2"),
+        "{why}"
+    );
+    let ec = p384();
+    let why = refused(&spec("t", "h.lab", "agent", &ec), Profile::Cnsa2);
+    assert!(
+        why.contains(&fingerprint(&ec)) && why.contains("cnsa2"),
+        "{why}"
+    );
+    assert!(make(&spec("t", "h.lab", "agent", &mldsa87()), Profile::Cnsa2).is_ok());
+    assert!(make(&spec("t", "h.lab", "agent", &p384()), Profile::Cnsa1).is_ok());
+}
+
+#[test]
+fn the_targets_own_profile_applies_to_its_pins() {
+    // The class is compatible, so Ed25519 passes there; asking for cnsa1 for
+    // this one target makes the pin fail.
+    let ed = ed25519();
+    let mut s = spec("t", "h.lab", "agent", &ed);
+    s.profile = Some(Profile::Cnsa1);
+    let why = refused(&s, Profile::Compatible);
+    assert!(
+        why.contains(&fingerprint(&ed)) && why.contains("cnsa1"),
+        "{why}"
+    );
+    s.profile = Some(Profile::Cnsa2);
+    s.host_keys = vec![line(&p384())];
+    assert!(refused(&s, Profile::Compatible).contains("cnsa2"));
+    s.host_keys = vec![line(&mldsa87())];
+    assert!(make(&s, Profile::Compatible).is_ok());
+}
+
+// ── Clashes ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_second_target_with_the_same_name_or_host_and_user_is_refused() {
+    let store = memory_store(Profile::Compatible);
+    let key = ed25519();
+    store
+        .create(
+            &spec("docker1-ro", "docker1.lab", "agent-ro", &key),
+            Utc::now(),
+        )
+        .unwrap();
+
+    // The same name, in any case, on another host.
+    for name in ["docker1-ro", "DOCKER1-RO"] {
+        let e = store
+            .create(&spec(name, "docker2.lab", "agent-ro", &key), Utc::now())
+            .unwrap_err();
+        assert!(
+            matches!(&e, StoreError::Exists(m) if m.contains("docker1-ro")),
+            "{e:?}"
+        );
+    }
+    // The same host and user under another name; the host in any case, the
+    // port not mattering.
+    for host in ["docker1.lab", "DOCKER1.LAB", "docker1.lab."] {
+        let mut s = spec("other", host, "agent-ro", &key);
+        s.port = 2222;
+        let e = store.create(&s, Utc::now()).unwrap_err();
+        assert!(
+            matches!(&e, StoreError::Exists(m) if m.contains("docker1-ro") && m.contains("one target")),
+            "{host}: {e:?}"
+        );
+    }
+    // Another user on that host, or the same user on another host, is fine.
+    store
+        .create(
+            &spec("docker1-rw", "docker1.lab", "agent-rw", &key),
+            Utc::now(),
+        )
+        .unwrap();
+    store
+        .create(
+            &spec("docker2-ro", "docker2.lab", "agent-ro", &key),
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(store.list().unwrap().len(), 3);
+}
+
+// ── The store in memory ───────────────────────────────────────────────────────
+
+#[test]
+fn create_list_get_update_delete() {
+    let store = memory_store(Profile::Compatible);
+    let (a, b) = (ed25519(), p384());
+    let now = Utc::now();
+    let made = store
+        .create(&spec("zeta", "z.lab", "agent", &a), now)
+        .unwrap();
+    store
+        .create(&spec("alpha", "a.lab", "agent", &b), now)
+        .unwrap();
+    assert_eq!(made.source, Source::Api);
+    assert_eq!(made.created_at, Some(now));
+
+    let names: Vec<_> = store.list().unwrap().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, ["alpha", "zeta"], "listed by name");
+    assert_eq!(store.get("zeta").unwrap().host, "z.lab");
+    assert_eq!(store.get("nope"), Err(StoreError::NotFound));
+
+    let patch = patch_of(|p| {
+        p.host = Some("Z2.lab".into());
+        p.port = Some(2200);
+        p.key = Some("other_item".into());
+        p.host_keys = Some(vec![line(&b)]);
+        p.profile = Some(Some(Profile::Cnsa1));
+    });
+    let (before, after) = store.update("zeta", &patch).unwrap();
+    assert_eq!((before.host.as_str(), before.port), ("z.lab", 22));
+    assert_eq!((after.host.as_str(), after.port), ("z2.lab", 2200));
+    assert_eq!(after.user, "agent");
+    assert_eq!(after.created_at, Some(now), "the date of creation stays");
+    assert_eq!(
+        before.changed_fields(&after),
+        ["host", "port", "key", "host_keys", "profile"]
+    );
+    assert_eq!(store.get("zeta").unwrap(), after);
+
+    // A change to a target's own profile can remove it again.
+    let (_, after) = store
+        .update("zeta", &patch_of(|p| p.profile = Some(None)))
+        .unwrap();
+    assert_eq!(after.profile, None);
+
+    let gone = store.delete("zeta").unwrap();
+    assert_eq!(gone.name, "zeta");
+    assert_eq!(store.delete("zeta"), Err(StoreError::NotFound));
+    assert_eq!(store.update("zeta", &patch), Err(StoreError::NotFound));
+    assert_eq!(store.list().unwrap().len(), 1);
+}
+
+#[test]
+fn a_change_is_checked_as_a_new_target_is() {
+    let store = memory_store(Profile::Compatible);
+    let (a, b) = (ed25519(), ed25519());
+    store
+        .create(&spec("one", "one.lab", "agent", &a), Utc::now())
+        .unwrap();
+    store
+        .create(&spec("two", "two.lab", "agent", &b), Utc::now())
+        .unwrap();
+    let before = store.list().unwrap();
+
+    let refusals = [
+        (patch_of(|p| p.user = Some("root".into())), "root"),
+        (patch_of(|p| p.host = Some("bad host".into())), "host"),
+        (patch_of(|p| p.port = Some(0)), "port"),
+        (patch_of(|p| p.host_keys = Some(vec![])), "at least one"),
+        (
+            patch_of(|p| p.host_keys = Some(vec!["x".into()])),
+            "host_keys[0]",
+        ),
+        (patch_of(|p| p.key = Some(String::new())), "key"),
+        (
+            patch_of(|p| p.profile = Some(Some(Profile::Cnsa1))),
+            "cnsa1",
+        ),
+    ];
+    for (patch, word) in refusals {
+        let e = store.update("one", &patch).unwrap_err();
+        assert!(
+            matches!(&e, StoreError::Invalid(m) if m.contains(word)),
+            "{word}: {e:?}"
+        );
+    }
+    // Onto the host and user of another target.
+    let e = store
+        .update("one", &patch_of(|p| p.host = Some("TWO.lab".into())))
+        .unwrap_err();
+    assert!(matches!(e, StoreError::Exists(_)), "{e:?}");
+    // The same values again are not a clash with itself.
+    store
+        .update("one", &patch_of(|p| p.host = Some("one.lab".into())))
+        .unwrap();
+    assert_eq!(store.list().unwrap(), before, "nothing was changed");
+}
+
+#[test]
+fn an_empty_patch_is_empty() {
+    assert!(TargetPatch::default().is_empty());
+    assert!(!patch_of(|p| p.profile = Some(None)).is_empty());
+}
+
+#[test]
+fn the_store_is_full_at_the_limit() {
+    let store = memory_store(Profile::Compatible);
+    let key = ed25519();
+    for i in 0..MAX_TARGETS {
+        store
+            .create(
+                &spec(&format!("t{i}"), &format!("h{i}.lab"), "agent", &key),
+                Utc::now(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store.create(&spec("one-more", "more.lab", "agent", &key), Utc::now()),
+        Err(StoreError::Full)
+    );
+}
+
+// ── The file ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_default_file_is_beside_the_key_file() {
+    assert_eq!(store_path(None, None), None);
+    assert_eq!(
+        store_path(None, Some(Path::new("/data/agent_keys.json"))),
+        Some(PathBuf::from("/data/ssh_targets.json"))
+    );
+    assert_eq!(
+        store_path(None, Some(Path::new("agent_keys.json"))),
+        Some(PathBuf::from("./ssh_targets.json"))
+    );
+    assert_eq!(
+        store_path(
+            Some(Path::new("/x/t.json")),
+            Some(Path::new("/data/k.json"))
+        ),
+        Some(PathBuf::from("/x/t.json"))
+    );
+}
+
+#[test]
+fn targets_survive_a_restart_with_nothing_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (ed25519(), p384());
+    let made_a;
+    let made_b;
+    {
+        let store = file_store(&dir);
+        made_a = store
+            .create(&spec("a", "a.lab", "agent", &a), Utc::now())
+            .unwrap();
+        let mut s = spec("b", "b.lab", "agent", &b);
+        s.port = 2222;
+        s.profile = Some(Profile::Cnsa1);
+        s.host_keys.push(line(&p384()));
+        made_b = store.create(&s, Utc::now()).unwrap();
+    }
+    let again = file_store(&dir);
+    assert_eq!(again.check(), Ok(()));
+    let all = again.list().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], made_a);
+    assert_eq!(all[1], made_b);
+    assert_eq!(all[1].port, 2222);
+    assert_eq!(all[1].profile, Some(Profile::Cnsa1));
+
+    // The file holds what a person can read and nothing else: a JSON array
+    // whose pins have no comment.
+    let text = std::fs::read_to_string(dir.path().join("ssh_targets.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value.as_array().unwrap().len(), 2);
+    assert!(!text.contains("root@lab"));
+    assert_eq!(value[0]["host_keys"][0], a.to_openssh().unwrap());
+    assert!(
+        value[0].get("profile").is_none(),
+        "an unset profile is not written"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_file_is_private_and_nothing_else_is_left_beside_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    store
+        .create(&spec("a", "a.lab", "agent", &ed25519()), Utc::now())
+        .unwrap();
+    store.delete("a").unwrap();
+    store
+        .create(&spec("a", "a.lab", "agent", &ed25519()), Utc::now())
+        .unwrap();
+    let mode = std::fs::metadata(dir.path().join("ssh_targets.json"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    // The store and its lock: the temporary file of each save was renamed
+    // over the store.
+    assert_eq!(names, ["ssh_targets.json", "ssh_targets.json.lock"]);
+}
+
+#[test]
+fn a_refused_call_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let path = dir.path().join("ssh_targets.json");
+    let key = ed25519();
+    store
+        .create(&spec("a", "a.lab", "agent", &key), Utc::now())
+        .unwrap();
+    let written = std::fs::read(&path).unwrap();
+
+    assert!(store
+        .create(&spec("a", "a2.lab", "agent", &key), Utc::now())
+        .is_err());
+    assert!(store
+        .create(&spec("b", "b.lab", "root", &key), Utc::now())
+        .is_err());
+    assert!(store.update("a", &patch_of(|p| p.port = Some(0))).is_err());
+    assert!(store
+        .update("nope", &patch_of(|p| p.port = Some(9)))
+        .is_err());
+    assert!(store.delete("nope").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), written);
+    // Only the store and its lock are there: no half-written file.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_missing_file_is_an_empty_store_and_an_unreadable_one_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    assert_eq!(store.check(), Ok(()));
+    assert_eq!(store.list().unwrap(), vec![]);
+
+    // A directory where the file should be: not "empty", an error.
+    let broken = TargetStore::new(Some(dir.path().to_path_buf()), Profile::Compatible, &[]);
+    assert!(broken.check().is_err());
+    assert!(matches!(broken.list(), Err(StoreError::Unavailable(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_other_users_can_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    store
+        .create(&spec("a", "a.lab", "agent", &ed25519()), Utc::now())
+        .unwrap();
+    let path = dir.path().join("ssh_targets.json");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let e = store.check().unwrap_err();
+    assert!(e.contains("chmod 600"), "{e}");
+    // Readable by others is fine: nothing secret is in it.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(store.check(), Ok(()));
+}
+
+fn write_file(dir: &tempfile::TempDir, text: &str) {
+    let path = dir.path().join("ssh_targets.json");
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn entry(name: &str, host: &str, user: &str, pins: &[String]) -> serde_json::Value {
+    serde_json::json!({
+        "name": name, "host": host, "port": 22, "user": user, "key": "k",
+        "host_keys": pins, "created_at": "2026-12-01T00:00:00Z",
+    })
+}
+
+#[test]
+fn the_file_is_read_as_strictly_as_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let pin = ed25519().to_openssh().unwrap();
+    let mut extra = entry("a", "a.lab", "agent", std::slice::from_ref(&pin));
+    extra["extra"] = serde_json::json!(1);
+    let one = entry("a", "a.lab", "agent", std::slice::from_ref(&pin)).to_string();
+    let duplicate = one.replacen("\"name\":\"a\"", "\"name\":\"a\",\"name\":\"b\"", 1);
+    for (what, text) in [
+        ("an unknown field", serde_json::json!([extra]).to_string()),
+        ("a duplicate key", format!("[{duplicate}]")),
+        ("not an array", one.clone()),
+        ("trailing data", format!("[{one}] x")),
+        ("an empty file", String::new()),
+    ] {
+        write_file(&dir, &text);
+        let e = store.check().unwrap_err();
+        assert!(e.contains("targets file"), "{what}: {e}");
+        assert!(
+            matches!(store.list(), Err(StoreError::Unavailable(_))),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn an_entry_that_fails_the_checks_stops_the_store_and_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let pin = ed25519().to_openssh().unwrap();
+    let pins = std::slice::from_ref(&pin);
+    let good = entry("good", "g.lab", "agent", pins);
+    for (why, bad) in [
+        ("root", entry("bad", "b.lab", "root", pins)),
+        ("host", entry("bad", "b b", "agent", pins)),
+        (
+            "host_keys[0]",
+            entry("bad", "b.lab", "agent", &["junk".to_string()]),
+        ),
+        ("at least one", entry("bad", "b.lab", "agent", &[])),
+        ("exists already", entry("GOOD", "b.lab", "agent", pins)),
+        ("one target", entry("bad", "G.lab", "agent", pins)),
+    ] {
+        write_file(&dir, &serde_json::json!([good, bad]).to_string());
+        let e = store.check().unwrap_err();
+        assert!(
+            e.contains("target bad") || e.contains("target GOOD"),
+            "{why}: {e}"
+        );
+        assert!(e.contains(why), "{why}: {e}");
+        // Nothing can be created over a file that does not pass.
+        let made = store.create(&spec("new", "n.lab", "agent", &ed25519()), Utc::now());
+        assert!(matches!(made, Err(StoreError::Unavailable(_))), "{why}");
+    }
+    // A name that could not be put in an event is not.
+    write_file(
+        &dir,
+        &serde_json::json!([entry("bad name\n", "b.lab", "agent", pins)]).to_string(),
+    );
+    let e = store.check().unwrap_err();
+    assert!(
+        e.contains("target invalid") && !e.contains("bad name"),
+        "{e}"
+    );
+}
+
+#[test]
+fn raising_the_class_profile_makes_old_pins_fail_at_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ssh_targets.json");
+    let ed = ed25519();
+    let rsa = rsa2048();
+    {
+        let store = TargetStore::new(Some(path.clone()), Profile::Compatible, &[]);
+        store
+            .create(&spec("ed", "ed.lab", "agent", &ed), Utc::now())
+            .unwrap();
+    }
+    // Under cnsa1 an Ed25519 pin is not a key the profile allows.
+    let strict = TargetStore::new(Some(path.clone()), Profile::Cnsa1, &[]);
+    let e = strict.check().unwrap_err();
+    assert!(
+        e.contains(&fingerprint(&ed)) && e.contains("cnsa1") && e.contains("target ed"),
+        "{e}"
+    );
+    // And RSA of 2048 bits, which `compatible` allows.
+    std::fs::remove_file(&path).unwrap();
+    {
+        let store = TargetStore::new(Some(path.clone()), Profile::Compatible, &[]);
+        store
+            .create(&spec("rsa", "rsa.lab", "agent", &rsa), Utc::now())
+            .unwrap();
+    }
+    let e = TargetStore::new(Some(path), Profile::Cnsa1, &[])
+        .check()
+        .unwrap_err();
+    assert!(e.contains(&fingerprint(&rsa)) && e.contains("2048"), "{e}");
+}
+
+#[test]
+fn a_hand_edited_file_is_read_in_the_stored_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let key = ed25519();
+    write_file(
+        &dir,
+        &serde_json::json!([entry("a", "A.Lab.", "agent", &[line(&key)])]).to_string(),
+    );
+    let t = store.get("a").unwrap();
+    assert_eq!(t.host, "a.lab");
+    assert_eq!(t.pins, vec![key]);
+    // The next save writes the normalised form.
+    store
+        .create(&spec("b", "b.lab", "agent", &ed25519()), Utc::now())
+        .unwrap();
+    let text = std::fs::read_to_string(dir.path().join("ssh_targets.json")).unwrap();
+    assert!(text.contains("\"a.lab\"") && !text.contains("root@lab"));
+}
+
+#[test]
+fn two_stores_on_one_file_see_each_others_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (file_store(&dir), file_store(&dir));
+    one.create(&spec("a", "a.lab", "agent", &ed25519()), Utc::now())
+        .unwrap();
+    assert_eq!(two.get("a").unwrap().host, "a.lab");
+    // The file is the truth, so a clash with a target the other store made is
+    // seen.
+    let e = two
+        .create(&spec("b", "a.lab", "agent", &ed25519()), Utc::now())
+        .unwrap_err();
+    assert!(matches!(e, StoreError::Exists(_)), "{e:?}");
+    two.delete("a").unwrap();
+    assert_eq!(one.list().unwrap(), vec![]);
+}
+
+#[test]
+fn writers_that_run_together_do_not_lose_each_others_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ssh_targets.json");
+    let key = ed25519();
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            let path = path.clone();
+            let key = key.clone();
+            std::thread::spawn(move || {
+                // A store of its own each, as separate processes would have:
+                // only the file lock keeps them apart.
+                let store = TargetStore::new(Some(path), Profile::Compatible, &[]);
+                for j in 0..5 {
+                    store
+                        .create(
+                            &spec(
+                                &format!("t{i}-{j}"),
+                                &format!("h{i}-{j}.lab"),
+                                "agent",
+                                &key,
+                            ),
+                            Utc::now(),
+                        )
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let store = TargetStore::new(Some(path), Profile::Compatible, &[]);
+    assert_eq!(store.list().unwrap().len(), 40);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_that_is_a_symlink_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.json");
+    std::fs::write(&real, "[]").unwrap();
+    let link = dir.path().join("ssh_targets.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let store = TargetStore::new(Some(link), Profile::Compatible, &[]);
+    assert!(store.check().is_err());
+}
+
+// ── The configuration file's targets ──────────────────────────────────────────
+
+fn seeded(class: Profile, specs: &[TargetSpec]) -> TargetStore {
+    TargetStore::new(None, class, specs)
+}
+
+#[test]
+fn configuration_targets_are_listed_with_their_source_and_cannot_be_changed() {
+    let (a, b) = (ed25519(), ed25519());
+    let store = seeded(
+        Profile::Compatible,
+        &[spec("from-toml", "toml.lab", "agent", &a)],
+    );
+    assert_eq!(store.check(), Ok(()));
+    store
+        .create(&spec("from-api", "api.lab", "agent", &b), Utc::now())
+        .unwrap();
+
+    let all = store.list().unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|t| (t.name.as_str(), t.source))
+            .collect::<Vec<_>>(),
+        [("from-api", Source::Api), ("from-toml", Source::Config)]
+    );
+    assert_eq!(store.get("from-toml").unwrap().created_at, None);
+
+    let patch = patch_of(|p| p.port = Some(2222));
+    assert_eq!(store.update("from-toml", &patch), Err(StoreError::ReadOnly));
+    assert_eq!(store.delete("from-toml"), Err(StoreError::ReadOnly));
+    assert_eq!(store.get("from-toml").unwrap().port, 22);
+    // The API's own can be.
+    store.update("from-api", &patch).unwrap();
+    store.delete("from-api").unwrap();
+}
+
+#[test]
+fn a_target_made_by_the_api_cannot_clash_with_a_configuration_target() {
+    let key = ed25519();
+    let store = seeded(
+        Profile::Compatible,
+        &[spec("one", "one.lab", "agent", &key)],
+    );
+    let e = store
+        .create(&spec("ONE", "other.lab", "agent", &key), Utc::now())
+        .unwrap_err();
+    assert!(matches!(e, StoreError::Exists(_)), "{e:?}");
+    let e = store
+        .create(&spec("two", "One.lab", "agent", &key), Utc::now())
+        .unwrap_err();
+    assert!(matches!(e, StoreError::Exists(_)), "{e:?}");
+    // A change cannot move an API target onto a configuration target's host
+    // and user.
+    store
+        .create(&spec("api", "api.lab", "agent", &key), Utc::now())
+        .unwrap();
+    let e = store
+        .update("api", &patch_of(|p| p.host = Some("one.lab".into())))
+        .unwrap_err();
+    assert!(matches!(e, StoreError::Exists(_)), "{e:?}");
+}
+
+#[test]
+fn a_clash_between_the_file_and_the_configuration_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = ed25519();
+    {
+        let store = file_store(&dir);
+        store
+            .create(&spec("shared", "a.lab", "agent", &key), Utc::now())
+            .unwrap();
+        store
+            .create(&spec("api-only", "b.lab", "agent", &key), Utc::now())
+            .unwrap();
+    }
+    let path = dir.path().join("ssh_targets.json");
+    // The same name in the configuration file.
+    let by_name = TargetStore::new(
+        Some(path.clone()),
+        Profile::Compatible,
+        &[spec("Shared", "c.lab", "agent", &key)],
+    );
+    let e = by_name.check().unwrap_err();
+    assert!(
+        e.contains("target shared") && e.contains("exists already"),
+        "{e}"
+    );
+    // The same host and user.
+    let by_host = TargetStore::new(
+        Some(path),
+        Profile::Compatible,
+        &[spec("fresh", "B.lab", "agent", &key)],
+    );
+    let e = by_host.check().unwrap_err();
+    assert!(e.contains("target api-only") && e.contains("fresh"), "{e}");
+}
+
+#[test]
+fn configuration_targets_are_checked_like_any_other_and_named_by_position() {
+    let key = ed25519();
+    let good = spec("good", "g.lab", "agent", &key);
+    let cases = [
+        (
+            spec("bad", "b.lab", "root", &key),
+            "ssh.targets[1] (bad)",
+            "root",
+        ),
+        (
+            spec("bad", "b b", "agent", &key),
+            "ssh.targets[1] (bad)",
+            "host",
+        ),
+        (
+            spec("good", "other.lab", "agent", &key),
+            "ssh.targets[1] (good)",
+            "exists already",
+        ),
+        (
+            spec("bad", "G.lab", "agent", &key),
+            "ssh.targets[1] (bad)",
+            "one target",
+        ),
+        (
+            spec("b d", "b.lab", "agent", &key),
+            "ssh.targets[1]:",
+            "name",
+        ),
+    ];
+    for (bad, label, why) in cases {
+        let e = check_seeds(&[good.clone(), bad], Profile::Compatible).unwrap_err();
+        assert!(e.contains(label) && e.contains(why), "{e}");
+    }
+    // The class applies to them too.
+    let e = check_seeds(std::slice::from_ref(&good), Profile::Cnsa2).unwrap_err();
+    assert!(
+        e.contains("ssh.targets[0] (good)") && e.contains("cnsa2"),
+        "{e}"
+    );
+    // A store with seeds that fail refuses every use and says why.
+    let store = seeded(Profile::Cnsa2, &[good]);
+    assert!(store.check().unwrap_err().contains("cnsa2"));
+    assert!(matches!(store.list(), Err(StoreError::Unavailable(_))));
+    assert!(matches!(
+        store.create(&spec("n", "n.lab", "agent", &mldsa87()), Utc::now()),
+        Err(StoreError::Unavailable(_))
+    ));
+}
+
+#[test]
+fn the_specs_of_the_configuration_file_are_strict() {
+    let ok = serde_json::json!({
+        "name": "t", "host": "h", "user": "u", "key": "k", "host_keys": ["x"],
+    });
+    assert!(serde_json::from_value::<TargetSpec>(ok.clone()).is_ok());
+    for (field, value) in [
+        ("extra", serde_json::json!(1)),
+        ("profile", serde_json::Value::Null),
+        ("port", serde_json::json!("22")),
+        ("port", serde_json::json!(70000)),
+        ("profile", serde_json::json!("strict")),
+    ] {
+        let mut v = ok.clone();
+        v[field] = value;
+        assert!(serde_json::from_value::<TargetSpec>(v).is_err(), "{field}");
+    }
+    for missing in ["name", "host", "user", "key", "host_keys"] {
+        let mut v = ok.clone();
+        v.as_object_mut().unwrap().remove(missing);
+        assert!(
+            serde_json::from_value::<TargetSpec>(v).is_err(),
+            "{missing}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_blocking_helper_runs_the_call() {
+    let store = std::sync::Arc::new(memory_store(Profile::Compatible));
+    let key = ed25519();
+    let made = blocking(&store, move |s| {
+        s.create(&spec("a", "a.lab", "agent", &key), Utc::now())
+    })
+    .await
+    .unwrap();
+    assert_eq!(made.name, "a");
+    assert_eq!(
+        blocking(&store, |s| s.get("b")).await,
+        Err(StoreError::NotFound)
+    );
+}

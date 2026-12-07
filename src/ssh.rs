@@ -30,6 +30,7 @@
 //! key exchange, so the fallback that profile allows is visible.
 
 mod algorithms;
+pub mod targets;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

@@ -41,6 +41,7 @@ fn cfg(allowed: &str, allow_private: bool) -> Config {
         approval: Default::default(),
         reminders: Default::default(),
         crypto: Default::default(),
+        ssh: Default::default(),
     }
 }
 

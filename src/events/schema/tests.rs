@@ -73,6 +73,9 @@ fn all_actions_are_listed() {
             Action::ApproverRemove => 45,
             Action::ApproverLocked => 46,
             Action::ApproverUnlocked => 47,
+            Action::SshTargetCreate => 48,
+            Action::SshTargetChange => 49,
+            Action::SshTargetDelete => 50,
         }
     }
     for (i, a) in Action::ALL.into_iter().enumerate() {
@@ -276,6 +279,12 @@ fn every_ferro_error_variant_maps_to_a_reason() {
         ),
         (FerroError::Unauthorized, Reason::InvalidKey),
         (FerroError::AgentKeyNotFound, Reason::KeyNotFound),
+        (FerroError::SshTargetNotFound, Reason::SshTargetNotFound),
+        (
+            FerroError::SshTargetConflict("x".into()),
+            Reason::SshTargetConflict,
+        ),
+        (FerroError::SshTargetReadOnly, Reason::SshTargetConflict),
         (
             FerroError::CredentialOutOfScope("x".into()),
             Reason::CredentialOutOfScope,
@@ -403,6 +412,8 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::CredentialChanged, "credential_changed"),
         (Reason::SecondFactorMissing, "second_factor_missing"),
         (Reason::NotAuthorized, "not_authorized"),
+        (Reason::SshTargetNotFound, "ssh_target_not_found"),
+        (Reason::SshTargetConflict, "ssh_target_conflict"),
     ];
     assert_eq!(all.len(), Reason::ALL.len());
     for ((reason, code), listed) in all.into_iter().zip(Reason::ALL) {

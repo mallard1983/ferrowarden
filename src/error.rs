@@ -201,6 +201,17 @@ pub enum FerroError {
     #[error("This key's policy was changed by someone else after it was read. Nothing was saved: read the current policy and save again.")]
     PolicyChanged,
 
+    // SSH targets (docs/design/ssh-v0.5.0.md). Stable codes
+    // `ssh_target_not_found`, `ssh_target_conflict`, `ssh_target_read_only`.
+    #[error("No SSH target has that name")]
+    SshTargetNotFound,
+
+    #[error("SSH target conflict: {0}. Nothing was changed.")]
+    SshTargetConflict(String),
+
+    #[error("That SSH target is defined in the configuration file ([[ssh.targets]]) and cannot be changed through the API. Change it there. Nothing was changed.")]
+    SshTargetReadOnly,
+
     // Config errors
     #[error("Configuration error: {0}")]
     Config(String),
@@ -279,6 +290,9 @@ impl FerroError {
             FerroError::RotationMismatch(_) => Some("rotation_mismatch"),
             FerroError::PolicyChanged => Some("policy_changed"),
             FerroError::CredentialChanged(_) => Some("credential_changed"),
+            FerroError::SshTargetNotFound => Some("ssh_target_not_found"),
+            FerroError::SshTargetConflict(_) => Some("ssh_target_conflict"),
+            FerroError::SshTargetReadOnly => Some("ssh_target_read_only"),
             _ => None,
         }
     }
@@ -297,7 +311,9 @@ impl FerroError {
             FerroError::ForbiddenHeader(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::ResponseTooLarge(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             FerroError::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
-            FerroError::AgentKeyNotFound => (StatusCode::NOT_FOUND, self.to_string()),
+            FerroError::AgentKeyNotFound | FerroError::SshTargetNotFound => {
+                (StatusCode::NOT_FOUND, self.to_string())
+            }
             FerroError::CredentialOutOfScope(_) | FerroError::MethodNotAllowed(_) => {
                 (StatusCode::FORBIDDEN, self.to_string())
             }
@@ -347,7 +363,9 @@ impl FerroError {
             | FerroError::VaultItemReplaced
             | FerroError::VaultPasswordChanged
             | FerroError::RotationMismatch(_)
-            | FerroError::PolicyChanged => (StatusCode::CONFLICT, self.to_string()),
+            | FerroError::PolicyChanged
+            | FerroError::SshTargetConflict(_)
+            | FerroError::SshTargetReadOnly => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),

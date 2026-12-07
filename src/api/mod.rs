@@ -8,6 +8,7 @@ pub mod health;
 pub mod key_service;
 pub mod openapi;
 pub mod rotate_credential;
+pub mod ssh_targets;
 pub mod strict_json;
 pub mod unlock;
 
@@ -66,6 +67,10 @@ enum Op {
     RevokeGrant,
     AdminRotateAbort,
     RunReminders,
+    ListSshTargets,
+    CreateSshTarget,
+    UpdateSshTarget,
+    DeleteSshTarget,
 }
 
 /// One route of the HTTP API.
@@ -84,7 +89,7 @@ pub struct Route {
 /// router from this table, and a unit test compares it with `docs/openapi.yaml`,
 /// so a route cannot be added without being described there.
 #[rustfmt::skip]
-pub const ROUTES: [Route; 26] = [
+pub const ROUTES: [Route; 30] = [
     Route { method: "GET", path: "/health", group: Group::Public, op: Op::Health },
     Route { method: "GET", path: "/v1/openapi.json", group: Group::Agent, op: Op::OpenApi },
     Route { method: "GET", path: "/v1/credentials", group: Group::Agent, op: Op::ListCredentials },
@@ -111,6 +116,10 @@ pub const ROUTES: [Route; 26] = [
     Route { method: "DELETE", path: "/v1/admin/grants/{id}", group: Group::Admin, op: Op::RevokeGrant },
     Route { method: "POST", path: "/v1/admin/credentials/{name}/rotate/abort", group: Group::Admin, op: Op::AdminRotateAbort },
     Route { method: "POST", path: "/v1/admin/reminders/run", group: Group::Admin, op: Op::RunReminders },
+    Route { method: "GET", path: "/v1/admin/ssh/targets", group: Group::Admin, op: Op::ListSshTargets },
+    Route { method: "POST", path: "/v1/admin/ssh/targets", group: Group::Admin, op: Op::CreateSshTarget },
+    Route { method: "PATCH", path: "/v1/admin/ssh/targets/{name}", group: Group::Admin, op: Op::UpdateSshTarget },
+    Route { method: "DELETE", path: "/v1/admin/ssh/targets/{name}", group: Group::Admin, op: Op::DeleteSshTarget },
 ];
 
 /// The axum method filter for a table entry's method.
@@ -154,6 +163,10 @@ fn handler(route: &Route) -> MethodRouter<Arc<AppState>> {
         Op::RevokeGrant => on(f, approval_service::revoke_grant_route),
         Op::AdminRotateAbort => on(f, rotate_credential::admin_abort_route),
         Op::RunReminders => on(f, admin::run_reminders),
+        Op::ListSshTargets => on(f, ssh_targets::list_targets),
+        Op::CreateSshTarget => on(f, ssh_targets::create_target),
+        Op::UpdateSshTarget => on(f, ssh_targets::patch_target),
+        Op::DeleteSshTarget => on(f, ssh_targets::delete_target),
     }
 }
 

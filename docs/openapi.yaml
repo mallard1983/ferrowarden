@@ -1740,6 +1740,186 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /v1/admin/ssh/targets:
+    get:
+      operationId: listSshTargets
+      tags: [admin]
+      summary: List SSH targets
+      description: |
+        Every SSH target, by name: those defined in the configuration file (`[[ssh.targets]]`, `source: config`) and those made through this API (`source: api`). Reading the list is not an event.
+
+        **SSH execution is not available yet.** Targets can be defined and managed; nothing runs on them.
+      security:
+        - adminKey: []
+        - adminBearer: []
+      responses:
+        "200":
+          description: The targets, by name.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SshTarget"
+              examples:
+                targets:
+                  value:
+                    - name: docker1-ro
+                      host: docker1.lab
+                      port: 22
+                      user: agent-ro
+                      key: docker1_ssh_ro
+                      host_keys:
+                        - ssh-ed25519 AAAAExampleNotARealHostKeyExampleNotARealHostKey
+                      host_key_fingerprints:
+                        - SHA256:ExampleNotARealFingerprintExampleNotARealFinger
+                      profile: null
+                      effective_profile: compatible
+                      source: api
+                      created_at: "2026-12-06T12:00:00Z"
+                      key_state: ssh_key
+                      class: read
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createSshTarget
+      tags: [admin]
+      summary: Make an SSH target
+      description: |
+        Makes a target: a name, the host, port and user, the vault item that holds its SSH key, and one or more pinned host keys. A host key is never learned on first use, and no endpoint fetches a server's key: pin the key you checked.
+
+        Refused with `400` (the message says why): a user of `root`, a host that is not a host, a pin that is not an OpenSSH public key line, a `profile` lower than the `ssh` class of `[crypto]`, a pin the effective profile does not allow (the message names its fingerprint and the profile). Refused with `409` `ssh_target_conflict`: a name that is taken (without regard to case), or a host and user that another target has.
+
+        Recorded as an `ssh_target_create` event that names who made it and the pins as fingerprints.
+
+        **SSH execution is not available yet.**
+      security:
+        - adminKey: []
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSshTargetRequest"
+            examples:
+              readOnlyUser:
+                value:
+                  name: docker1-ro
+                  host: docker1.lab
+                  user: agent-ro
+                  key: docker1_ssh_ro
+                  host_keys:
+                    - ssh-ed25519 AAAAExampleNotARealHostKeyExampleNotARealHostKey
+      responses:
+        "201":
+          description: The target was made.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SshTarget"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/SshTargetConflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /v1/admin/ssh/targets/{name}:
+    parameters:
+      - $ref: "#/components/parameters/SshTargetName"
+    patch:
+      operationId: updateSshTarget
+      tags: [admin]
+      summary: Change an SSH target
+      description: |
+        Replaces the fields present in the body (`host`, `port`, `user`, `key`, `host_keys` as a whole list, `profile`); a field that is left out is unchanged. `{}` is rejected, and so is `null`, except that `"profile": null` removes the target's own profile. The result is checked as a new target is. The name cannot change.
+
+        A target defined in the configuration file (`[[ssh.targets]]`) cannot be changed here: `409` `ssh_target_read_only`.
+
+        Recorded as an `ssh_target_change` event with the fields that changed and the target before and after (pins as fingerprints).
+      security:
+        - adminKey: []
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchSshTargetRequest"
+            examples:
+              newPort:
+                value:
+                  port: 2222
+      responses:
+        "200":
+          description: The changed target.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SshTarget"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/SshTargetNotFound"
+        "409":
+          $ref: "#/components/responses/SshTargetConflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteSshTarget
+      tags: [admin]
+      summary: Remove an SSH target
+      description: |
+        Removes a target made through this API. A target defined in the configuration file (`[[ssh.targets]]`) cannot be removed here: `409` `ssh_target_read_only`. Recorded as an `ssh_target_delete` event.
+      security:
+        - adminKey: []
+        - adminBearer: []
+      responses:
+        "200":
+          description: The target was removed.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteSshTargetResponse"
+              examples:
+                deleted:
+                  value:
+                    status: deleted
+                    name: docker1-ro
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/SshTargetNotFound"
+        "409":
+          $ref: "#/components/responses/SshTargetConflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
 components:
   securitySchemes:
     agentKey:
@@ -1796,6 +1976,13 @@ components:
       in: path
       required: true
       description: The id of an agent key, as returned by `createKey` and `listKeys`.
+      schema:
+        type: string
+    SshTargetName:
+      name: name
+      in: path
+      required: true
+      description: The name of an SSH target, as returned by `createSshTarget` and `listSshTargets`.
       schema:
         type: string
   responses:
@@ -1890,6 +2077,35 @@ components:
             internal:
               value:
                 error: Internal server error
+    SshTargetNotFound:
+      description: No SSH target has that name. `code` is `ssh_target_not_found`.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            unknown:
+              value:
+                error: No SSH target has that name
+                code: ssh_target_not_found
+    SshTargetConflict:
+      description: |
+        `ssh_target_conflict`: a target with that name (without regard to case), or with that host and user, exists already. `ssh_target_read_only`: the target is defined in the configuration file (`[[ssh.targets]]`) and cannot be changed or removed through the API. Nothing was changed.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            taken:
+              value:
+                error: "SSH target conflict: a target called docker1-ro exists already. Nothing was changed."
+                code: ssh_target_conflict
   schemas:
     Error:
       type: object
@@ -1927,6 +2143,9 @@ components:
             - credential_create_unfinished
             - policy_changed
             - credential_changed
+            - ssh_target_not_found
+            - ssh_target_conflict
+            - ssh_target_read_only
         approval_id:
           type: string
           description: With `approval_pending`, the id of the approval the human has to decide. Quote it when you ask them.
@@ -2832,6 +3051,137 @@ components:
         status:
           type: string
           const: unlocked
+    SshTarget:
+      type: object
+      description: An SSH target. SSH execution is not available yet; a target can be defined and listed, and nothing runs on it.
+      required: [name, host, port, user, key, host_keys, host_key_fingerprints, profile, effective_profile, source, created_at, key_state, class]
+      properties:
+        name:
+          type: string
+          description: The agent-facing name. 1 to 64 letters, digits, `-`, `_` or `.`.
+        host:
+          type: string
+          description: A host name or an IP address, in lower case without brackets or a trailing dot.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        user:
+          type: string
+          description: The login name on the host. Never `root`.
+        key:
+          type: string
+          description: The name of the vault item that holds the SSH key.
+        host_keys:
+          type: array
+          description: The pinned host keys, OpenSSH one-line form, without comments. A host key is never learned.
+          items:
+            type: string
+        host_key_fingerprints:
+          type: array
+          description: The SHA-256 fingerprints of the pinned keys, in the same order, as `ssh-keygen -lf` prints them.
+          items:
+            type: string
+        profile:
+          type:
+            - string
+            - "null"
+          enum: [compatible, cnsa1, cnsa2, null]
+          description: The target's own crypto profile, or `null` for none.
+        effective_profile:
+          type: string
+          enum: [compatible, cnsa1, cnsa2]
+          description: What the target connects with, the stricter of the `ssh` class of `[crypto]` and `profile`.
+        source:
+          type: string
+          enum: [config, api]
+          description: "`config`: defined in the configuration file (read only here). `api`: made through this API."
+        created_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: When the API made it; `null` for a target of the configuration file.
+        key_state:
+          type: string
+          enum: [ssh_key, not_found, not_ssh_key, ambiguous, reprompt, unusable, unknown]
+          description: What the vault has under `key` right now, without reading the key. `unknown` while the vault is locked.
+        class:
+          type:
+            - string
+            - "null"
+          enum: [read, write, null]
+          description: Whether using the key is free (`read`) or held for approval (`write`, the item has `ferrowarden_approval`). Read from the key item each time, never stored. `null` unless `key_state` is `ssh_key`.
+    CreateSshTargetRequest:
+      type: object
+      additionalProperties: false
+      required: [name, host, user, key, host_keys]
+      properties:
+        name:
+          type: string
+          description: 1 to 64 letters, digits, `-`, `_` or `.`. Unique without regard to case.
+        host:
+          type: string
+          description: A host name or an IP address. Not a URL, not `host:port`.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          default: 22
+        user:
+          type: string
+          description: 1 to 32 letters, digits, `_`, `-` or `.`, starting with a letter or `_`. Never `root`. A host and user belong to one target.
+        key:
+          type: string
+          description: The name of the vault item that holds the SSH key. Not checked when the target is saved.
+        host_keys:
+          type: array
+          minItems: 1
+          maxItems: 16
+          description: Pinned host keys, OpenSSH one-line form (`ssh-ed25519 AAAA...`); a comment is dropped. Each must be a key type the effective profile allows.
+          items:
+            type: string
+        profile:
+          type: string
+          enum: [compatible, cnsa1, cnsa2]
+          description: A profile at least as strict as the `ssh` class of `[crypto]`. Left out, the class's. `null` is rejected.
+    PatchSshTargetRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        host:
+          type: string
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        user:
+          type: string
+        key:
+          type: string
+        host_keys:
+          type: array
+          minItems: 1
+          maxItems: 16
+          description: The whole list of pinned host keys, which replaces the old one.
+          items:
+            type: string
+        profile:
+          type:
+            - string
+            - "null"
+          enum: [compatible, cnsa1, cnsa2, null]
+          description: A profile at least as strict as the `ssh` class of `[crypto]`. `null` removes the target's own profile (the only field for which `null` is accepted).
+    DeleteSshTargetResponse:
+      type: object
+      required: [status, name]
+      properties:
+        status:
+          type: string
+          const: deleted
+        name:
+          type: string
     RevokeKeyResponse:
       type: object
       required: [status, id]
@@ -3047,6 +3397,8 @@ components:
         - credential_changed
         - second_factor_missing
         - not_authorized
+        - ssh_target_not_found
+        - ssh_target_conflict
     SecurityEvent:
       type: object
       description: |
@@ -3122,6 +3474,9 @@ components:
                 - approver_remove
                 - approver_locked
                 - approver_unlocked
+                - ssh_target_create
+                - ssh_target_change
+                - ssh_target_delete
             category:
               type: array
               items:

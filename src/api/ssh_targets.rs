@@ -1,0 +1,408 @@
+//! The admin API for SSH targets (docs/design/ssh-v0.5.0.md, "Targets"):
+//! `GET` and `POST /v1/admin/ssh/targets`, `PATCH` and `DELETE`
+//! `/v1/admin/ssh/targets/{name}`.
+//!
+//! The service functions ([`create`], [`change`], [`delete`], [`list`]) are
+//! separate from the handlers, as the key service is, so that the admin UI
+//! (#19) can call the same code and the same events come out whichever door
+//! the operator used. Every change is one event naming who made it (`by`),
+//! the target, and what changed: pins appear as SHA-256 fingerprints.
+//!
+//! A target holds nothing secret (names, a host, a vault item's name, public
+//! keys). Reading the list is not an event, as reading one key is not.
+//!
+//! SSH execution is not available yet (#17): these calls manage targets and
+//! nothing runs on them.
+
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+use crate::api::admin::authenticate_admin;
+use crate::api::key_service::Caller;
+use crate::api::key_service::Via;
+use crate::api::strict_json::StrictJson;
+use crate::error::{FerroError, FerroResult};
+use crate::events::{emit_rejected, Action};
+use crate::middleware::request_context::RequestContext;
+use crate::ssh::targets::{self, name_for_event, StoreError, Target, TargetPatch, TargetSpec};
+use crate::state::AppState;
+use crate::tls::Profile;
+use crate::vault::ssh_key::{ssh_key_access, KeyClass, SshKeyError};
+
+/// Who `by` names on an event made through the admin API: the holder of the
+/// admin key, which is all the API knows of a caller. It is the name the
+/// approval events use for the same door.
+pub const BY_ADMIN_API: &str = "admin_api";
+
+/// `PATCH /v1/admin/ssh/targets/{name}`: a field that is left out is
+/// unchanged, one that is present replaces the old value. `null` is rejected
+/// for every field but `profile`, where it removes the target's own profile
+/// (the class's applies again): there is no other way to say that.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchTargetRequest {
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub host: Option<String>,
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub port: Option<u16>,
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub user: Option<String>,
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub key: Option<String>,
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub host_keys: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "profile_or_null")]
+    pub profile: Option<Option<Profile>>,
+}
+
+/// `profile`: absent is "unchanged" (`None`), a name is "set it"
+/// (`Some(Some)`), `null` is "remove it" (`Some(None)`).
+fn profile_or_null<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<Profile>>, D::Error> {
+    Option::<Profile>::deserialize(d).map(Some)
+}
+
+impl PatchTargetRequest {
+    fn into_patch(self) -> TargetPatch {
+        TargetPatch {
+            host: self.host,
+            port: self.port,
+            user: self.user,
+            key: self.key,
+            host_keys: self.host_keys,
+            profile: self.profile,
+        }
+    }
+}
+
+// ── What a caller sees ────────────────────────────────────────────────────────
+
+/// What the vault says about a target's key item right now, without reading
+/// the key: `(key_state, class)`. The class is the approval marker of the item
+/// (a write key is held for approval), derived each time and never stored.
+async fn key_status(state: &AppState, key: &str) -> (&'static str, Option<&'static str>) {
+    if state.is_locked().await {
+        return ("unknown", None);
+    }
+    let map = state.credentials.read().await;
+    match ssh_key_access(&map, key) {
+        Ok(access) => (
+            "ssh_key",
+            Some(match access.class() {
+                KeyClass::Read => "read",
+                KeyClass::Write => "write",
+            }),
+        ),
+        Err(SshKeyError::NotFound(_)) => ("not_found", None),
+        Err(SshKeyError::NotSshKey(_)) => ("not_ssh_key", None),
+        Err(SshKeyError::Ambiguous(_)) => ("ambiguous", None),
+        Err(SshKeyError::Reprompt(_)) => ("reprompt", None),
+        Err(_) => ("unusable", None),
+    }
+}
+
+/// The JSON of a target for the API.
+async fn view(state: &AppState, t: &Target) -> Value {
+    let (key_state, class) = key_status(state, &t.key).await;
+    json!({
+        "name": t.name,
+        "host": t.host,
+        "port": t.port,
+        "user": t.user,
+        "key": t.key,
+        "host_keys": t.host_key_lines(),
+        "host_key_fingerprints": t.fingerprints(),
+        "profile": t.profile.map(Profile::name),
+        "effective_profile": t.effective_profile(state.ssh_targets.class_profile()).name(),
+        "source": t.source.name(),
+        "created_at": t.created_at,
+        // Whether the vault has the key item and it is an SSH key, and, if
+        // so, whether using it is read (free) or write (held for approval).
+        // `unknown`: the vault is locked, so nothing is known yet.
+        "key_state": key_state,
+        "class": class,
+    })
+}
+
+/// What an event says about a target: no key, only fingerprints.
+fn event_shape(t: &Target) -> Value {
+    json!({
+        "host": t.host,
+        "port": t.port,
+        "user": t.user,
+        "key": t.key,
+        "host_keys": t.fingerprints(),
+        "profile": t.profile.map(Profile::name),
+    })
+}
+
+/// A store failure as the error a caller gets. The log has the detail of an
+/// unavailable store; the caller does not.
+fn api_error(e: StoreError) -> FerroError {
+    match e {
+        StoreError::Invalid(why) => FerroError::InvalidRequest(why),
+        StoreError::NotFound => FerroError::SshTargetNotFound,
+        StoreError::Exists(why) => FerroError::SshTargetConflict(why),
+        StoreError::ReadOnly => FerroError::SshTargetReadOnly,
+        StoreError::Full => FerroError::InvalidRequest(format!(
+            "there are as many SSH targets as the store holds ({})",
+            targets::MAX_TARGETS
+        )),
+        StoreError::Unavailable(why) => {
+            tracing::error!("SSH targets: {why}");
+            FerroError::Internal(format!("SSH target store: {why}"))
+        }
+    }
+}
+
+// ── The service ───────────────────────────────────────────────────────────────
+
+/// Every target, by name. No event.
+pub async fn list(state: &Arc<AppState>) -> FerroResult<Vec<Value>> {
+    let all = targets::blocking(&state.ssh_targets, |s| s.list())
+        .await
+        .map_err(api_error)?;
+    let mut out = Vec::with_capacity(all.len());
+    for t in &all {
+        out.push(view(state, t).await);
+    }
+    Ok(out)
+}
+
+/// Add a target. Emits `ssh_target_create`.
+pub async fn create(
+    state: &Arc<AppState>,
+    caller: Caller<'_>,
+    by: &str,
+    spec: TargetSpec,
+) -> FerroResult<Value> {
+    let name = spec.name.clone();
+    let made = {
+        let spec = spec.clone();
+        targets::blocking(&state.ssh_targets, move |s| s.create(&spec, Utc::now())).await
+    };
+    match made {
+        Ok(t) => {
+            state.events.emit(
+                caller
+                    .event(Action::SshTargetCreate)
+                    .status(StatusCode::CREATED.as_u16())
+                    .detail_str("by", by)
+                    .detail_str("target", &t.name)
+                    .detail(
+                        "effective_profile",
+                        t.effective_profile(state.ssh_targets.class_profile())
+                            .name(),
+                    )
+                    .detail("after", event_shape(&t)),
+            );
+            Ok(view(state, &t).await)
+        }
+        Err(e) => {
+            let e = api_error(e);
+            state.events.emit(
+                caller
+                    .event(Action::SshTargetCreate)
+                    .failed_with(&e)
+                    .status(e.status_code().as_u16())
+                    .detail_str("by", by)
+                    .detail_str("target", name_for_event(&name)),
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Change a target. Emits `ssh_target_change`, with the fields that changed
+/// and the target before and after.
+pub async fn change(
+    state: &Arc<AppState>,
+    caller: Caller<'_>,
+    by: &str,
+    name: &str,
+    patch: TargetPatch,
+) -> FerroResult<Value> {
+    let result = {
+        let (name, patch) = (name.to_string(), patch.clone());
+        targets::blocking(&state.ssh_targets, move |s| s.update(&name, &patch)).await
+    };
+    match result {
+        Ok((before, after)) => {
+            let changed: Vec<&str> = before.changed_fields(&after);
+            state.events.emit(
+                caller
+                    .event(Action::SshTargetChange)
+                    .status(StatusCode::OK.as_u16())
+                    .detail_str("by", by)
+                    .detail_str("target", &after.name)
+                    .detail("changed", changed)
+                    .detail(
+                        "effective_profile",
+                        after
+                            .effective_profile(state.ssh_targets.class_profile())
+                            .name(),
+                    )
+                    .detail("before", event_shape(&before))
+                    .detail("after", event_shape(&after)),
+            );
+            Ok(view(state, &after).await)
+        }
+        Err(e) => {
+            let e = api_error(e);
+            state.events.emit(
+                caller
+                    .event(Action::SshTargetChange)
+                    .failed_with(&e)
+                    .status(e.status_code().as_u16())
+                    .detail_str("by", by)
+                    .detail_str("target", name_for_event(name)),
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Remove a target; returns its name. Emits `ssh_target_delete`.
+pub async fn delete(
+    state: &Arc<AppState>,
+    caller: Caller<'_>,
+    by: &str,
+    name: &str,
+) -> FerroResult<String> {
+    let result = {
+        let name = name.to_string();
+        targets::blocking(&state.ssh_targets, move |s| s.delete(&name)).await
+    };
+    match result {
+        Ok(t) => {
+            state.events.emit(
+                caller
+                    .event(Action::SshTargetDelete)
+                    .status(StatusCode::OK.as_u16())
+                    .detail_str("by", by)
+                    .detail_str("target", &t.name)
+                    .detail("before", event_shape(&t)),
+            );
+            Ok(t.name)
+        }
+        Err(e) => {
+            let e = api_error(e);
+            state.events.emit(
+                caller
+                    .event(Action::SshTargetDelete)
+                    .failed_with(&e)
+                    .status(e.status_code().as_u16())
+                    .detail_str("by", by)
+                    .detail_str("target", name_for_event(name)),
+            );
+            Err(e)
+        }
+    }
+}
+
+// ── The handlers ──────────────────────────────────────────────────────────────
+
+const ENDPOINT: &str = "/v1/admin/ssh/targets";
+const ENDPOINT_ONE: &str = "/v1/admin/ssh/targets/{name}";
+
+/// GET /v1/admin/ssh/targets
+///
+/// Every SSH target, by name: those of the configuration file and those made
+/// through the API. Admin auth required.
+pub async fn list_targets(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    headers: HeaderMap,
+) -> FerroResult<Json<Vec<Value>>> {
+    authenticate_admin(&state, &ctx, &headers, ENDPOINT)?;
+    Ok(Json(list(&state).await?))
+}
+
+/// POST /v1/admin/ssh/targets
+///
+/// Make a target. Admin auth required.
+pub async fn create_target(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    headers: HeaderMap,
+    body: Result<StrictJson<TargetSpec>, FerroError>,
+) -> FerroResult<(StatusCode, Json<Value>)> {
+    // Authenticate before looking at the body, so an unauthenticated caller
+    // learns nothing from parse errors.
+    authenticate_admin(&state, &ctx, &headers, ENDPOINT)?;
+    let spec = match body {
+        Ok(StrictJson(spec)) => spec,
+        Err(e) => {
+            emit_rejected(&state.events, &ctx, None, ENDPOINT, &e);
+            return Err(e);
+        }
+    };
+    let caller = Caller {
+        ctx: &ctx,
+        via: Via::Api,
+    };
+    let made = create(&state, caller, BY_ADMIN_API, spec).await?;
+    Ok((StatusCode::CREATED, Json(made)))
+}
+
+/// PATCH /v1/admin/ssh/targets/{name}
+///
+/// Replace the fields that are present; the rest are unchanged. `{}` is
+/// rejected. Admin auth required.
+pub async fn patch_target(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    body: Result<StrictJson<PatchTargetRequest>, FerroError>,
+) -> FerroResult<Json<Value>> {
+    authenticate_admin(&state, &ctx, &headers, ENDPOINT_ONE)?;
+    let patch = match body {
+        Ok(StrictJson(req)) => req.into_patch(),
+        Err(e) => {
+            emit_rejected(&state.events, &ctx, None, ENDPOINT_ONE, &e);
+            return Err(e);
+        }
+    };
+    if patch.is_empty() {
+        let e = FerroError::InvalidRequest(
+            "nothing to change: send at least one of host, port, user, key, host_keys, profile"
+                .to_string(),
+        );
+        emit_rejected(&state.events, &ctx, None, ENDPOINT_ONE, &e);
+        return Err(e);
+    }
+    let caller = Caller {
+        ctx: &ctx,
+        via: Via::Api,
+    };
+    Ok(Json(
+        change(&state, caller, BY_ADMIN_API, &name, patch).await?,
+    ))
+}
+
+/// DELETE /v1/admin/ssh/targets/{name}
+///
+/// Remove a target. Admin auth required.
+pub async fn delete_target(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> FerroResult<Json<Value>> {
+    authenticate_admin(&state, &ctx, &headers, ENDPOINT_ONE)?;
+    let caller = Caller {
+        ctx: &ctx,
+        via: Via::Api,
+    };
+    let name = delete(&state, caller, BY_ADMIN_API, &name).await?;
+    Ok(Json(json!({ "status": "deleted", "name": name })))
+}

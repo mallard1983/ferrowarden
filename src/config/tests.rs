@@ -38,6 +38,7 @@ fn base_config(mode: UnlockMode) -> Config {
         approval: Default::default(),
         reminders: Default::default(),
         crypto: Default::default(),
+        ssh: Default::default(),
     }
 }
 
@@ -2547,4 +2548,203 @@ fn an_unknown_crypto_key_or_profile_name_is_an_error() {
             "{bad}: {err}"
         );
     }
+}
+
+// ── [ssh] ─────────────────────────────────────────────────────────────────────
+
+/// A public key line made at run time.
+fn ssh_pin(algorithm: russh::keys::Algorithm) -> String {
+    russh::keys::PrivateKey::random(&mut rand::rng(), algorithm)
+        .unwrap()
+        .public_key()
+        .to_openssh()
+        .unwrap()
+}
+
+fn ssh_target_toml(name: &str, host: &str, user: &str, pin: &str, extra: &str) -> String {
+    format!(
+        "\n[[ssh.targets]]\nname = \"{name}\"\nhost = \"{host}\"\nuser = \"{user}\"\nkey = \"docker1_ssh\"\nhost_keys = [\"{pin} operator@laptop\"]\n{extra}"
+    )
+}
+
+#[test]
+fn there_are_no_ssh_targets_and_the_file_has_no_setting_unless_the_configuration_says_so() {
+    let c = from_toml(MANUAL).unwrap();
+    assert_eq!(c.ssh, SshConfig::default());
+    assert!(c.ssh.targets.is_empty());
+    assert_eq!(c.ssh.targets_file, None);
+}
+
+#[test]
+fn ssh_targets_are_read_from_the_configuration_file() {
+    let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
+    let toml = format!(
+        "{MANUAL}[ssh]\ntargets_file = \"/data/t.json\"\n{}{}",
+        ssh_target_toml("docker1-ro", "docker1.lab", "agent-ro", &ed, ""),
+        ssh_target_toml(
+            "docker1-rw",
+            "docker1.lab",
+            "agent-rw",
+            &ed,
+            "port = 2222\nprofile = \"cnsa1\"\n"
+        ),
+    );
+    let c = from_toml(&toml).unwrap();
+    assert_eq!(c.ssh.targets_file, Some(PathBuf::from("/data/t.json")));
+    assert_eq!(c.ssh.targets.len(), 2);
+    assert_eq!(c.ssh.targets[0].name, "docker1-ro");
+    assert_eq!(c.ssh.targets[0].port, 22, "the default port");
+    assert_eq!(c.ssh.targets[0].profile, None);
+    assert_eq!(c.ssh.targets[1].port, 2222);
+    assert_eq!(c.ssh.targets[1].profile, Some(Profile::Cnsa1));
+    assert_eq!(
+        c.ssh.targets[1].host_keys,
+        vec![format!("{ed} operator@laptop")]
+    );
+}
+
+#[test]
+fn an_unknown_ssh_key_or_target_field_is_an_error() {
+    let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
+    let err = from_toml(&format!("{MANUAL}[ssh]\ntarget_file = \"x\"\n")).unwrap_err();
+    assert!(err.contains("target_file"), "{err}");
+    let toml = format!(
+        "{MANUAL}{}",
+        ssh_target_toml("t", "t.lab", "agent", &ed, "colour = \"red\"\n")
+    );
+    let err = from_toml(&toml).unwrap_err();
+    assert!(err.contains("colour"), "{err}");
+    let toml = format!(
+        "{MANUAL}{}",
+        ssh_target_toml("t", "t.lab", "agent", &ed, "profile = \"fips\"\n")
+    );
+    assert!(from_toml(&toml).is_err());
+}
+
+#[test]
+fn the_ssh_targets_file_moves_with_its_environment_variable() {
+    let c = from_env(&[
+        ("FERROWARDEN_UNLOCK_MODE", "manual"),
+        ("FERROWARDEN_SSH__TARGETS_FILE", "/data/elsewhere.json"),
+    ])
+    .unwrap();
+    assert_eq!(
+        c.ssh.targets_file,
+        Some(PathBuf::from("/data/elsewhere.json"))
+    );
+}
+
+#[test]
+fn startup_checks_the_targets_of_the_configuration_file() {
+    let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
+    let p384 = ssh_pin(russh::keys::Algorithm::Ecdsa {
+        curve: russh::keys::EcdsaCurve::NistP384,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let load = |toml: String| -> FerroResult<Config> {
+        std::fs::write(dir.path().join("ferrowarden.toml"), toml).unwrap();
+        let mut vars = isolated_base_vars();
+        vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+        load_isolated(dir.path(), &vars)
+    };
+
+    // A good one loads.
+    let good = ssh_target_toml("t", "t.lab", "agent", &ed, "");
+    let c = load(good.clone()).unwrap();
+    assert_eq!(c.ssh.targets.len(), 1);
+
+    // Each refusal of the API stops the start, and the message names the entry.
+    for (toml, why) in [
+        (ssh_target_toml("t", "t.lab", "root", &ed, ""), "root"),
+        (ssh_target_toml("t", "bad host", "agent", &ed, ""), "host"),
+        (
+            ssh_target_toml("t", "t.lab", "agent", "junk", ""),
+            "host_keys[0]",
+        ),
+        (
+            ssh_target_toml("t", "t.lab", "agent", &ed, "profile = \"cnsa1\"\n"),
+            "cnsa1",
+        ),
+        (
+            format!("{good}{}", ssh_target_toml("T", "u.lab", "agent", &ed, "")),
+            "exists already",
+        ),
+        (
+            format!("{good}{}", ssh_target_toml("u", "T.lab", "agent", &ed, "")),
+            "one target",
+        ),
+    ] {
+        let err = load(toml).unwrap_err().to_string();
+        assert!(
+            err.contains("ssh.targets[") && err.contains(why),
+            "{why}: {err}"
+        );
+    }
+
+    // The class applies: under cnsa2 an Ed25519 pin is refused and a P-384
+    // one is too; raising the target's profile above the class is fine.
+    let err = load(format!("[crypto]\nssh = \"cnsa1\"\n{good}"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cnsa1") && err.contains("SHA256:"), "{err}");
+    assert!(load(format!(
+        "[crypto]\nssh = \"cnsa1\"\n{}",
+        ssh_target_toml("t", "t.lab", "agent", &p384, "")
+    ))
+    .is_ok());
+    let err = load(format!(
+        "[crypto]\nssh = \"cnsa1\"\n{}",
+        ssh_target_toml("t", "t.lab", "agent", &p384, "profile = \"compatible\"\n")
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("lower"), "{err}");
+}
+
+#[test]
+fn the_ssh_targets_file_is_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    // By default beside the key file, and not in the way of anything.
+    assert!(c.check_store_paths(None).is_ok());
+    assert_eq!(
+        crate::ssh::targets::store_path(c.ssh.targets_file.as_deref(), c.keys_file.as_deref()),
+        Some(at("ssh_targets.json"))
+    );
+    for (name, other) in [
+        ("keys_file", at("agent_keys.json")),
+        ("the lock of keys_file", at("agent_keys.json.lock")),
+        ("the approver store", at("approvers.json")),
+        ("the lock of the approver store", at("approvers.json.lock")),
+        ("the reminder state", at("reminders_state.json")),
+        ("events.file", at("events.jsonl")),
+    ] {
+        let mut c = base_config(UnlockMode::Manual);
+        c.keys_file = Some(at("agent_keys.json"));
+        c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+        c.ssh.targets_file = Some(other);
+        let err = c.check_store_paths(None).unwrap_err().to_string();
+        assert!(
+            (err.contains("ssh.targets_file") || err.contains("SSH targets file"))
+                && err.contains(name),
+            "{name}: {err}"
+        );
+    }
+    // And the other way round: a store set on the default of the targets file.
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.approvers_file = Some(at("ssh_targets.json"));
+    let err = c.check_store_paths(None).unwrap_err().to_string();
+    assert!(
+        err.contains("ssh.targets_file") || err.contains("SSH targets file"),
+        "{err}"
+    );
+    // Without a key file and a setting there is no file (memory only).
+    let c = base_config(UnlockMode::Manual);
+    assert_eq!(
+        crate::ssh::targets::store_path(c.ssh.targets_file.as_deref(), c.keys_file.as_deref()),
+        None
+    );
 }

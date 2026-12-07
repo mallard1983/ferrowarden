@@ -767,6 +767,99 @@ What the last vault sync left out, so that an operator can find it. Admin key re
 
 ---
 
+### SSH targets
+
+SSH targets are the hosts an agent will be able to run commands on, defined by the operator: an agent only ever names one. **SSH execution is not available yet** ([the design](design/ssh-v0.5.0.md), issue #17): today targets can be defined, listed, changed and removed, and nothing runs on them. There is no admin UI page for them yet either.
+
+A target is:
+
+| Field | Meaning |
+|---|---|
+| `name` | The agent-facing name: 1 to 64 letters, digits, `-`, `_` or `.`. Names are unique without regard to case |
+| `host` | A host name or an IP address, stored lower-case without brackets or a trailing dot. Not a URL, not `host:port`, not an unspecified, multicast or broadcast address. Private and loopback addresses are fine: unlike the forward path, this is the operator's own choice of host (the allow-list of `allowed_targets` does not apply) |
+| `port` | 1 to 65535. Default `22` |
+| `user` | The login name on the host: 1 to 32 letters, digits, `_`, `-` or `.`, starting with a letter or `_`. **Never `root`** (refused by name, in any case). A name that is another way to reach uid 0 cannot be known here; `ferrowarden-exec` refuses to run as uid 0 on the host. Each host and user (host compared without case, the port not counting) belongs to one target |
+| `key` | The name of the vault item that holds the target's SSH key ([native-vault.md](native-vault.md#ssh-key-items), [kv-backend.md](kv-backend.md#ssh-keys)). It is not checked when the target is saved: the item may be made later, or the vault may be locked |
+| `host_keys` | One to 16 **pinned host keys**, each an OpenSSH public key line (`ssh-ed25519 AAAA...`, as `ssh-keyscan` prints it without the host, or the content of the host's `/etc/ssh/ssh_host_*_key.pub`); a comment after the key is dropped. A pin is never learned on first use, and there is no endpoint that fetches a server's key: compare the fingerprint with the host's before you pin it (`ssh-keygen -lf`). A connection whose host key is not a pin fails closed |
+| `profile` | Optional: `compatible`, `cnsa1` or `cnsa2`. The target connects with the stricter of this and the `ssh` class of [`[crypto]`](tls.md#crypto-profiles), so it can raise the profile for one host and never lower it: a lower one is refused. Every pin must be a key type the effective profile allows (`cnsa1`: ECDSA P-384, or RSA of 3072 or 4096 bits; `cnsa2`: `ssh-mldsa87-p384`), or the target is refused, naming the pin's SHA-256 fingerprint and the profile |
+
+Whether using the target's key is a **read** (free) or a **write** (held for an approver's yes) is not stored on the target. It is read from the key item when the target is used: an item with `ferrowarden_approval` is a write key ([read-write-credentials.md](read-write-credentials.md)). The listing shows it for information.
+
+**Where targets come from.** Two places, one namespace:
+
+- **The admin API**, below. These targets are kept in a JSON file in the data volume (`ssh.targets_file`, `FERROWARDEN_SSH__TARGETS_FILE`; by default `ssh_targets.json` beside `keys_file`, mode 0600, written atomically and read again on every use; without a key file or a setting, in memory until the next start). Every refusal below applies when the file is read as well, so a file that was edited by hand, or that holds a pin a raised `[crypto] ssh` no longer allows, stops the start and names the target.
+- **`[[ssh.targets]]` in `ferrowarden.toml`**, for whoever deploys from code (Ansible, say):
+
+  ```toml
+  [[ssh.targets]]
+  name      = "docker1-ro"
+  host      = "docker1.lab"
+  user      = "agent-ro"
+  key       = "docker1_ssh_ro"
+  host_keys = ["ssh-ed25519 AAAA... docker1"]
+  # port = 22
+  # profile = "cnsa1"
+  ```
+
+  They are read at start and checked as the API checks a new target; a failure stops the start and names the entry (`ssh.targets[1] (docker1-rw): ...`). They are **read only through the API**: they are listed (`"source": "config"`), and a `PATCH` or `DELETE` of one is `409` `ssh_target_read_only`; change them in the file. A name, or a host and user, that a configuration-file target and an API target both have fails the start, and a `POST` that clashes with a configuration-file target is `409` `ssh_target_conflict`.
+
+All four endpoints need the admin key and are recorded as events (`ssh_target_create`, `ssh_target_change`, `ssh_target_delete`, naming the actor and the pins as fingerprints; [events.md](events.md)). A target's response carries:
+
+```json
+{
+  "name": "docker1-ro",
+  "host": "docker1.lab",
+  "port": 22,
+  "user": "agent-ro",
+  "key": "docker1_ssh_ro",
+  "host_keys": ["ssh-ed25519 AAAA..."],
+  "host_key_fingerprints": ["SHA256:..."],
+  "profile": null,
+  "effective_profile": "compatible",
+  "source": "api",
+  "created_at": "2026-12-06T12:00:00Z",
+  "key_state": "ssh_key",
+  "class": "read"
+}
+```
+
+`profile` is the target's own (`null` when it has none); `effective_profile` is what it connects with. `created_at` is `null` for a configuration-file target. `key_state` says what the vault has under `key` right now, without reading the key: `ssh_key` (an SSH key item; `class` is then `read` or `write`), `not_found`, `not_ssh_key`, `ambiguous` (more than one item has the name), `reprompt` (master password re-prompt is on, so Ferrowarden cannot use it), `unusable`, or `unknown` while the vault is locked. `class` is `null` unless `key_state` is `ssh_key`.
+
+#### `GET /v1/admin/ssh/targets`
+
+Every target, by name: the configuration file's and the API's. Reading the list is not an event.
+
+#### `POST /v1/admin/ssh/targets`
+
+Make a target. The body has `name`, `host`, `user`, `key` and `host_keys` (all required), and `port` and `profile` (optional; `null` is rejected).
+
+**Response `201 Created`** with the target.
+
+| Status | Condition |
+|---|---|
+| `400 Bad Request` | Malformed JSON, a duplicate or unknown field, a wrong type, a missing field; or a value the rules above refuse (a name, host, port, user or key item that is not acceptable, `root`, a pin that is not an OpenSSH public key line, a profile lower than the class, a pin the effective profile does not allow, or the store is full at 256 targets). The message says which and never repeats the text of a pin |
+| `409 Conflict` | `ssh_target_conflict`: a target with that name (without regard to case), or with that host and user, exists, in the configuration file or made through the API. Nothing was saved |
+| `500 Internal Server Error` | The targets file could not be read or written, or is not valid. The message is generic; the log says why |
+
+#### `PATCH /v1/admin/ssh/targets/{name}`
+
+Replace the fields that are present; fields left out are unchanged (`name` cannot change: delete and make the target again). Allowed: `host`, `port`, `user`, `key`, `host_keys` (the whole list) and `profile`. `{}` and `null` are rejected, with one exception: **`"profile": null` removes the target's own profile**, so the class's applies again. The result is checked as a new target is, against the other targets.
+
+**Response `200 OK`** with the target. Errors as for `POST`, and `404` `ssh_target_not_found`; `409` `ssh_target_read_only` for a target of the configuration file.
+
+#### `DELETE /v1/admin/ssh/targets/{name}`
+
+Remove a target.
+
+**Response `200 OK`**
+```json
+{ "status": "deleted", "name": "docker1-ro" }
+```
+
+Errors: `404` `ssh_target_not_found`; `409` `ssh_target_read_only` for a target of the configuration file.
+
+---
+
 ## Placeholder syntax
 
 Placeholders select a value of a **Login** or **Secure note** item in the vault:

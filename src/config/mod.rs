@@ -265,6 +265,27 @@ pub struct Config {
     /// the environment.
     #[serde(default)]
     pub crypto: CryptoConfig,
+
+    /// The SSH client's targets (docs/design/ssh-v0.5.0.md): where the
+    /// targets file is, and the targets the configuration file itself defines.
+    #[serde(default)]
+    pub ssh: SshConfig,
+}
+
+/// `[ssh]`: the SSH targets agents can run commands on. SSH execution is not
+/// available yet (#17); targets can be defined and managed, and nothing runs
+/// on them.
+#[derive(Debug, Deserialize, Clone, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SshConfig {
+    /// The file the targets made through the admin API are kept in. Default:
+    /// `ssh_targets.json` in the directory of `keys_file`; with neither set,
+    /// those targets last until the next start.
+    /// `FERROWARDEN_SSH__TARGETS_FILE`.
+    pub targets_file: Option<PathBuf>,
+    /// Targets defined here, `[[ssh.targets]]`, for a deployment from code.
+    /// The admin API lists them and cannot change or delete them.
+    pub targets: Vec<crate::ssh::targets::TargetSpec>,
 }
 
 /// Which crypto profile each kind of connection uses. `profile` is the
@@ -312,8 +333,6 @@ impl CryptoConfig {
     pub fn syslog(&self) -> crate::tls::Profile {
         self.syslog.unwrap_or(self.profile)
     }
-    // Used by the SSH client's callers, which are built after it (#17).
-    #[allow(dead_code)]
     pub fn ssh(&self) -> crate::tls::Profile {
         self.ssh.unwrap_or(self.profile)
     }
@@ -1851,6 +1870,18 @@ impl Config {
             }
             files.push((Some(store), name.to_string(), path));
         }
+        // The SSH targets file and its lock: the server's own, so a command
+        // that writes one of the stores above is not stopped by it, but no
+        // store may be at its path.
+        if let Some(path) = crate::ssh::targets::store_path(
+            self.ssh.targets_file.as_deref(),
+            self.keys_file.as_deref(),
+        ) {
+            if let Ok(lock) = crate::keys::lock_path(&path) {
+                files.push((None, "the lock of the SSH targets file".to_string(), lock));
+            }
+            files.push((None, "ssh.targets_file".to_string(), path));
+        }
         if let Some(keys) = self.keys_file.as_deref() {
             let dir = keys
                 .parent()
@@ -2023,6 +2054,11 @@ impl Config {
         }
 
         self.check_store_paths(None)?;
+
+        // The targets the configuration file defines must pass every check
+        // that the admin API's do, against the `ssh` crypto profile.
+        crate::ssh::targets::check_seeds(&self.ssh.targets, self.crypto.ssh())
+            .map_err(FerroError::Config)?;
 
         if self.admin_key.len() < 32 {
             return Err(FerroError::Config(

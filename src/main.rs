@@ -346,6 +346,7 @@ async fn main() -> anyhow::Result<()> {
         forward = config.crypto.forward().name(),
         notify = config.crypto.notify().name(),
         syslog = config.crypto.syslog().name(),
+        ssh = config.crypto.ssh().name(),
         "TLS crypto profiles"
     );
 
@@ -401,6 +402,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(
             "No approver is enrolled: approvals through the admin API and notification links need one (ferrowarden approver add NAME, or the admin UI); the admin UI approves without"
         );
+    }
+
+    // The SSH targets (the configuration file's and the targets file's) must
+    // all pass their checks: a target that is silently missing, or a pin the
+    // profile refuses, is found now and not at the first run.
+    if let Err(e) = state.ssh_targets.check() {
+        events.flush().await;
+        return Err(anyhow::anyhow!("ssh targets: {e}"));
     }
 
     // An approver that is locked stays locked across restarts: say so, so that

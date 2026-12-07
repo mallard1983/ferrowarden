@@ -394,6 +394,7 @@ async fn harness(opts: Opts) -> Harness {
         approval: Default::default(),
         reminders: Default::default(),
         crypto: Default::default(),
+        ssh: Default::default(),
     };
     let events = Arc::new(EventLog::buffer_only(1000));
     let mut app = AppState::new(config.clone(), events.clone());

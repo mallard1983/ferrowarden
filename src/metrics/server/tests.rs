@@ -49,6 +49,7 @@ fn config(token: Option<&str>) -> Config {
         approval: Default::default(),
         reminders: Default::default(),
         crypto: Default::default(),
+        ssh: Default::default(),
     }
 }
 
