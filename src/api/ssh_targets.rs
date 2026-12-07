@@ -15,7 +15,7 @@
 //! nothing runs on them.
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -60,6 +60,23 @@ pub struct PatchTargetRequest {
     pub host_keys: Option<Vec<String>>,
     #[serde(default, deserialize_with = "profile_or_null")]
     pub profile: Option<Option<Profile>>,
+    /// Optional: the target's `version` as the caller read it. When present
+    /// and the target is no longer that version, nothing is changed and the
+    /// answer is `409 ssh_target_changed`. Absent: no check. `null` is
+    /// rejected.
+    #[serde(default, deserialize_with = "base_not_null")]
+    pub base: Option<String>,
+}
+
+/// `base`: a string; `null` is an error naming the field, not another way of
+/// leaving the check out.
+fn base_not_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        Some(base) => Ok(Some(base)),
+        None => Err(serde::de::Error::custom(
+            "`base` must be the target's version string, not null",
+        )),
+    }
 }
 
 /// `profile`: absent is "unchanged" (`None`), a name is "set it"
@@ -71,15 +88,16 @@ fn profile_or_null<'de, D: serde::Deserializer<'de>>(
 }
 
 impl PatchTargetRequest {
-    fn into_patch(self) -> TargetPatch {
-        TargetPatch {
+    fn into_patch(self) -> (TargetPatch, Option<String>) {
+        let patch = TargetPatch {
             host: self.host,
             port: self.port,
             user: self.user,
             key: self.key,
             host_keys: self.host_keys,
             profile: self.profile,
-        }
+        };
+        (patch, self.base)
     }
 }
 
@@ -124,6 +142,8 @@ async fn view(state: &AppState, t: &Target) -> Value {
         "effective_profile": t.effective_profile(state.ssh_targets.class_profile()).name(),
         "source": t.source.name(),
         "created_at": t.created_at,
+        // Send it back as `base` to change or delete only this version.
+        "version": t.version(),
         // Whether the vault has the key item and it is an SSH key, and, if
         // so, whether using it is read (free) or write (held for approval).
         // `unknown`: the vault is locked, so nothing is known yet.
@@ -157,6 +177,7 @@ pub(crate) fn api_error(e: StoreError) -> FerroError {
             targets::MAX_TARGETS
         )),
         StoreError::Busy => FerroError::SshTargetsBusy,
+        StoreError::Changed => FerroError::SshTargetChanged,
         StoreError::Unavailable(why) => {
             tracing::error!("SSH targets: {why}");
             FerroError::Internal(format!("SSH target store: {why}"))
@@ -230,10 +251,14 @@ pub async fn change(
     by: &str,
     name: &str,
     patch: TargetPatch,
+    base: Option<String>,
 ) -> FerroResult<Value> {
     let result = {
         let (name, patch) = (name.to_string(), patch.clone());
-        targets::blocking_admin(&state.ssh_targets, move |s| s.update(&name, &patch)).await
+        targets::blocking_admin(&state.ssh_targets, move |s| {
+            s.update_if(&name, &patch, base.as_deref())
+        })
+        .await
     };
     match result {
         Ok((before, after)) => {
@@ -277,10 +302,14 @@ pub async fn delete(
     caller: Caller<'_>,
     by: &str,
     name: &str,
+    base: Option<String>,
 ) -> FerroResult<String> {
     let result = {
         let name = name.to_string();
-        targets::blocking_admin(&state.ssh_targets, move |s| s.delete(&name)).await
+        targets::blocking_admin(&state.ssh_targets, move |s| {
+            s.delete_if(&name, base.as_deref())
+        })
+        .await
     };
     match result {
         Ok(t) => {
@@ -366,7 +395,7 @@ pub async fn patch_target(
     body: Result<StrictJson<PatchTargetRequest>, FerroError>,
 ) -> FerroResult<Json<Value>> {
     authenticate_admin(&state, &ctx, &headers, ENDPOINT_ONE)?;
-    let patch = match body {
+    let (patch, base) = match body {
         Ok(StrictJson(req)) => req.into_patch(),
         Err(e) => {
             emit_rejected(&state.events, &ctx, None, ENDPOINT_ONE, &e);
@@ -386,24 +415,46 @@ pub async fn patch_target(
         via: Via::Api,
     };
     Ok(Json(
-        change(&state, caller, BY_ADMIN_API, &name, patch).await?,
+        change(&state, caller, BY_ADMIN_API, &name, patch, base).await?,
     ))
 }
 
 /// DELETE /v1/admin/ssh/targets/{name}
 ///
-/// Remove a target. Admin auth required.
+/// Remove a target. `?base=VERSION` (optional) removes it only if it is still
+/// that version. Admin auth required.
 pub async fn delete_target(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
     headers: HeaderMap,
     Path(name): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> FerroResult<Json<Value>> {
     authenticate_admin(&state, &ctx, &headers, ENDPOINT_ONE)?;
+    let base = match delete_base(&params) {
+        Ok(base) => base,
+        Err(e) => {
+            emit_rejected(&state.events, &ctx, None, ENDPOINT_ONE, &e);
+            return Err(e);
+        }
+    };
     let caller = Caller {
         ctx: &ctx,
         via: Via::Api,
     };
-    let name = delete(&state, caller, BY_ADMIN_API, &name).await?;
+    let name = delete(&state, caller, BY_ADMIN_API, &name, base).await?;
     Ok(Json(json!({ "status": "deleted", "name": name })))
+}
+
+/// The query of a `DELETE`: nothing, or `base` once. Anything else is a `400`,
+/// as an unknown field of a body is: a misspelt `base` must not mean "no
+/// check".
+fn delete_base(params: &[(String, String)]) -> FerroResult<Option<String>> {
+    match params {
+        [] => Ok(None),
+        [(k, v)] if k == "base" => Ok(Some(v.clone())),
+        _ => Err(FerroError::InvalidRequest(
+            "the only query parameter is base, given once: the target's version".to_string(),
+        )),
+    }
 }

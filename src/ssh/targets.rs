@@ -212,6 +212,27 @@ impl Target {
     }
 
     /// The pins as one-line public keys, without comments.
+    /// A fingerprint of everything the target is (`sha384:` and hex), for
+    /// the API's `version`: a `PATCH` or `DELETE` that sends it back as
+    /// `base` fails when the target changed in the meantime, or was deleted
+    /// and made again under the same name (its `created_at` differs). Not a
+    /// secret: a target holds none.
+    pub fn version(&self) -> String {
+        let canonical = serde_json::json!({
+            "purpose": "ferrowarden.ssh-target.v1",
+            "name": self.name,
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "key": self.key,
+            "host_keys": self.host_key_lines(),
+            "profile": self.profile.map(Profile::name),
+            "source": self.source.name(),
+            "created_at": self.created_at,
+        });
+        crate::digest::Tagged::new(canonical.to_string().as_bytes()).to_string()
+    }
+
     pub fn host_key_lines(&self) -> Vec<String> {
         self.pins
             .iter()
@@ -618,6 +639,10 @@ pub enum StoreError {
     ReadOnly,
     /// The store holds as many targets as it can.
     Full,
+    /// The call named the version of the target it was based on (`base`),
+    /// and the target is no longer that version: changed, or deleted and made
+    /// again. Nothing was changed.
+    Changed,
     /// Too many calls are already waiting on the store (it is stalled or
     /// heavily used): this one was not started, and nothing was changed.
     Busy,
@@ -975,7 +1000,20 @@ impl TargetStore {
     }
 
     /// Change the target called `name`. Returns it as it was and as it is now.
+    /// The tests' shorthand: no `base` check.
+    #[cfg(test)]
     pub fn update(&self, name: &str, patch: &TargetPatch) -> Result<(Target, Target), StoreError> {
+        self.update_if(name, patch, None)
+    }
+
+    /// [`Self::update`], only if the target is still the version `base`
+    /// ([`Target::version`]), checked under the lock. `None`: no check.
+    pub fn update_if(
+        &self,
+        name: &str,
+        patch: &TargetPatch,
+        base: Option<&str>,
+    ) -> Result<(Target, Target), StoreError> {
         self.with_list(|list| {
             let all = match self.resolve(list) {
                 Ok(all) => all,
@@ -986,6 +1024,9 @@ impl TargetStore {
             };
             if before.source == Source::Config {
                 return Err(Err(StoreError::ReadOnly));
+            }
+            if base.is_some_and(|b| b != before.version()) {
+                return Err(Err(StoreError::Changed));
             }
             let spec = patch.apply(before.to_spec());
             let after = match Target::from_spec(&spec, self.class, Source::Api, before.created_at) {
@@ -1008,7 +1049,15 @@ impl TargetStore {
     }
 
     /// Remove the target called `name`; returns it.
+    /// The tests' shorthand: no `base` check.
+    #[cfg(test)]
     pub fn delete(&self, name: &str) -> Result<Target, StoreError> {
+        self.delete_if(name, None)
+    }
+
+    /// [`Self::delete`], only if the target is still the version `base`,
+    /// checked under the lock. `None`: no check.
+    pub fn delete_if(&self, name: &str, base: Option<&str>) -> Result<Target, StoreError> {
         self.with_list(|list| {
             let all = match self.resolve(list) {
                 Ok(all) => all,
@@ -1019,6 +1068,9 @@ impl TargetStore {
             };
             if target.source == Source::Config {
                 return Err(Err(StoreError::ReadOnly));
+            }
+            if base.is_some_and(|b| b != target.version()) {
+                return Err(Err(StoreError::Changed));
             }
             let mut api = api_targets(all);
             api.retain(|t| t.name != name);

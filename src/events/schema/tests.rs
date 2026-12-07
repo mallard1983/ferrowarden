@@ -431,6 +431,7 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::NotAuthorized, "not_authorized"),
         (Reason::SshTargetNotFound, "ssh_target_not_found"),
         (Reason::SshTargetConflict, "ssh_target_conflict"),
+        (Reason::SshTargetChanged, "ssh_target_changed"),
         (Reason::SshNotAvailable, "ssh_not_available"),
         (Reason::SshRefused, "ssh_refused"),
         (Reason::SshFailed, "ssh_failed"),

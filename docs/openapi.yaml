@@ -1926,6 +1926,7 @@ paths:
                       effective_profile: compatible
                       source: api
                       created_at: "2026-12-06T12:00:00Z"
+                      version: "sha384:268752f2f6923b03aebb372076154b2f817818987a959bd861ba71cc1e639625e1caf6cec4ec4b85f62dfd66cae4d1aa"
                       key_state: ssh_key
                       class: read
         "401":
@@ -1996,6 +1997,8 @@ paths:
 
         A target defined in the configuration file (`[[ssh.targets]]`) cannot be changed here: `409` `ssh_target_read_only`.
 
+        `base` (optional) is the target's `version` as you read it. When it is given and the target is no longer that version (changed, or deleted and made again under the same name), nothing is changed and the answer is `409` `ssh_target_changed`. Without it there is no check.
+
         Recorded as an `ssh_target_change` event with the fields that changed and the target before and after (pins as fingerprints).
       security:
         - adminKey: []
@@ -2022,6 +2025,8 @@ paths:
                 $ref: "#/components/schemas/SshTarget"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -2037,10 +2042,17 @@ paths:
       tags: [admin]
       summary: Remove an SSH target
       description: |
-        Removes a target made through this API. A target defined in the configuration file (`[[ssh.targets]]`) cannot be removed here: `409` `ssh_target_read_only`. Recorded as an `ssh_target_delete` event.
+        Removes a target made through this API. A target defined in the configuration file (`[[ssh.targets]]`) cannot be removed here: `409` `ssh_target_read_only`. With `base`, only if the target is still that `version` (`409` `ssh_target_changed` if not). Recorded as an `ssh_target_delete` event.
       security:
         - adminKey: []
         - adminBearer: []
+      parameters:
+        - name: base
+          in: query
+          required: false
+          description: The target's `version` as you read it. The only query parameter, given at most once; anything else is a `400`.
+          schema:
+            type: string
       responses:
         "200":
           description: The target was removed.
@@ -2239,7 +2251,7 @@ components:
                 code: ssh_target_not_found
     SshTargetConflict:
       description: |
-        `ssh_target_conflict`: a target with that name (without regard to case), or with that host and user, exists already. `ssh_target_read_only`: the target is defined in the configuration file (`[[ssh.targets]]`) and cannot be changed or removed through the API. Nothing was changed.
+        `ssh_target_conflict`: a target with that name (without regard to case), or with that host and user, exists already. `ssh_target_read_only`: the target is defined in the configuration file (`[[ssh.targets]]`) and cannot be changed or removed through the API. `ssh_target_changed`: the request's `base` is no longer the target's `version` (it was changed, or deleted and made again). Nothing was changed.
       headers:
         X-Request-Id:
           $ref: "#/components/headers/XRequestId"
@@ -2292,6 +2304,7 @@ components:
             - ssh_target_not_found
             - ssh_target_conflict
             - ssh_target_read_only
+            - ssh_target_changed
             - ssh_targets_busy
             - ssh_not_available
             - ssh_placeholder_in_argv
@@ -3265,7 +3278,7 @@ components:
     SshTarget:
       type: object
       description: An SSH target. SSH execution is not available yet; a target can be defined and listed, and nothing runs on it.
-      required: [name, host, port, user, key, host_keys, host_key_fingerprints, profile, effective_profile, source, created_at, key_state, class]
+      required: [name, host, port, user, key, host_keys, host_key_fingerprints, profile, effective_profile, source, created_at, version, key_state, class]
       properties:
         name:
           type: string
@@ -3313,6 +3326,10 @@ components:
             - "null"
           format: date-time
           description: When the API made it; `null` for a target of the configuration file.
+        version:
+          type: string
+          pattern: "^sha384:[0-9a-f]{96}$"
+          description: A fingerprint of the target as it is; it changes with every change, and a target deleted and made again under the same name has another one. Send it back as `base` to change or delete only this version. Not a secret.
         key_state:
           type: string
           enum: [ssh_key, not_found, not_ssh_key, ambiguous, reprompt, unusable, unknown]
@@ -3384,6 +3401,9 @@ components:
             - "null"
           enum: [compatible, cnsa1, cnsa2, null]
           description: A profile at least as strict as the `ssh` class of `[crypto]`. `null` removes the target's own profile (the only field for which `null` is accepted).
+        base:
+          type: string
+          description: The target's `version` as you read it; nothing is changed (`409` `ssh_target_changed`) if it is no longer that version. Not a change by itself, and `null` is rejected.
     DeleteSshTargetResponse:
       type: object
       required: [status, name]

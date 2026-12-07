@@ -534,6 +534,76 @@ async fn a_target_is_deleted_and_recorded() {
     );
 }
 
+#[tokio::test]
+async fn base_changes_or_deletes_only_the_version_that_was_read() {
+    let (app, state) = app_with_state("");
+    let key = ed25519();
+    let (_, made) = create(&app, &body("t", "t.lab", "agent", &key)).await;
+    let first = made["version"].as_str().unwrap().to_string();
+    assert!(first.starts_with("sha384:"), "{first}");
+    let path = "/v1/admin/ssh/targets/t";
+
+    // The version read: the change is made, and the target has a new one.
+    let change = json!({"port": 2222, "base": first}).to_string();
+    let (s, changed) = admin(&app, "PATCH", path, Some(&change)).await;
+    assert_eq!(s, StatusCode::OK);
+    let second = changed["version"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+    assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["version"], second);
+
+    // The same request again (a retry after a lost answer) is refused, as is
+    // a delete based on the old version; nothing changes.
+    let again = json!({"port": 2200, "base": first}).to_string();
+    let (s, j) = admin(&app, "PATCH", path, Some(&again)).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_changed"))
+    );
+    let stale = format!("{path}?base={first}");
+    let (s, j) = admin(&app, "DELETE", &stale, None).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_changed"))
+    );
+    assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["port"], 2222);
+    for action in ["ssh_target_change", "ssh_target_delete"] {
+        let failed: Vec<_> = events_of(&state, action)
+            .into_iter()
+            .filter(|e| e["event"]["outcome"] == "failure")
+            .collect();
+        assert_eq!(failed.len(), 1, "{action}");
+        assert_eq!(failed[0]["event"]["reason"], "ssh_target_changed");
+    }
+
+    // Deleted and made again under the same name, with the same fields: a
+    // request based on the old target does not touch the new one.
+    let (s, _) = admin(&app, "DELETE", &format!("{path}?base={second}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, remade) = create(&app, &body("t", "t.lab", "agent", &key)).await;
+    let third = remade["version"].as_str().unwrap().to_string();
+    assert_ne!(third, first);
+    let (s, _) = admin(&app, "DELETE", &format!("{path}?base={second}"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = admin(&app, "DELETE", &format!("{path}?base={third}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn base_is_a_string_and_the_only_query_of_a_delete() {
+    let (app, _) = app_with_state("");
+    create(&app, &body("t", "t.lab", "agent", &ed25519())).await;
+    let path = "/v1/admin/ssh/targets/t";
+    for patch in [r#"{"port":2,"base":null}"#, r#"{"base":"sha384:00"}"#] {
+        let (s, _) = admin(&app, "PATCH", path, Some(patch)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{patch}");
+    }
+    for query in ["?bse=x", "?base=a&base=b", "?base=a&x=1"] {
+        let (s, _) = admin(&app, "DELETE", &format!("{path}{query}"), None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{query}");
+    }
+    assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["name"], "t");
+}
+
 // ── The key item ──────────────────────────────────────────────────────────────
 
 #[tokio::test]

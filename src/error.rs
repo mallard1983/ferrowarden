@@ -202,7 +202,8 @@ pub enum FerroError {
     PolicyChanged,
 
     // SSH targets (docs/design/ssh-v0.5.0.md). Stable codes
-    // `ssh_target_not_found`, `ssh_target_conflict`, `ssh_target_read_only`.
+    // `ssh_target_not_found`, `ssh_target_conflict`, `ssh_target_read_only`,
+    // `ssh_target_changed`.
     #[error("No SSH target has that name")]
     SshTargetNotFound,
 
@@ -214,6 +215,9 @@ pub enum FerroError {
 
     #[error("That SSH target is defined in the configuration file ([[ssh.targets]]) and cannot be changed through the API. Change it there. Nothing was changed.")]
     SshTargetReadOnly,
+
+    #[error("The SSH target is no longer the version this change was based on: it was changed, or deleted and made again, after it was read. Nothing was changed: read it again and send the change again.")]
+    SshTargetChanged,
 
     // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
     // `ssh_not_available`, `ssh_placeholder_in_argv`, `ssh_refused` and
@@ -315,6 +319,7 @@ impl FerroError {
             FerroError::SshTargetNotFound => Some("ssh_target_not_found"),
             FerroError::SshTargetConflict(_) => Some("ssh_target_conflict"),
             FerroError::SshTargetReadOnly => Some("ssh_target_read_only"),
+            FerroError::SshTargetChanged => Some("ssh_target_changed"),
             FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
             FerroError::SshNotAvailable => Some("ssh_not_available"),
             FerroError::SshPlaceholderInArgv => Some("ssh_placeholder_in_argv"),
@@ -412,7 +417,8 @@ impl FerroError {
             | FerroError::RotationMismatch(_)
             | FerroError::PolicyChanged
             | FerroError::SshTargetConflict(_)
-            | FerroError::SshTargetReadOnly => (StatusCode::CONFLICT, self.to_string()),
+            | FerroError::SshTargetReadOnly
+            | FerroError::SshTargetChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),

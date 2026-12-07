@@ -889,12 +889,13 @@ All four endpoints need the admin key and are recorded as events (`ssh_target_cr
   "effective_profile": "compatible",
   "source": "api",
   "created_at": "2026-12-06T12:00:00Z",
+  "version": "sha384:3f1c...",
   "key_state": "ssh_key",
   "class": "read"
 }
 ```
 
-`profile` is the target's own (`null` when it has none); `effective_profile` is what it connects with. `created_at` is `null` for a configuration-file target. `key_state` says what the vault has under `key` right now, without reading the key: `ssh_key` (an SSH key item; `class` is then `read` or `write`), `not_found`, `not_ssh_key`, `ambiguous` (more than one item has the name), `reprompt` (master password re-prompt is on, so Ferrowarden cannot use it), `unusable`, or `unknown` while the vault is locked. `class` is `null` unless `key_state` is `ssh_key`.
+`profile` is the target's own (`null` when it has none); `effective_profile` is what it connects with. `created_at` is `null` for a configuration-file target. `version` fingerprints the target as it is (`sha384:` and 96 hex digits; not a secret): it changes with every change, and a target deleted and made again under the same name has another one. Send it back as `base` to change or delete only the target you read. `key_state` says what the vault has under `key` right now, without reading the key: `ssh_key` (an SSH key item; `class` is then `read` or `write`), `not_found`, `not_ssh_key`, `ambiguous` (more than one item has the name), `reprompt` (master password re-prompt is on, so Ferrowarden cannot use it), `unusable`, or `unknown` while the vault is locked. `class` is `null` unless `key_state` is `ssh_key`.
 
 #### `GET /v1/admin/ssh/targets`
 
@@ -916,18 +917,20 @@ Make a target. The body has `name`, `host`, `user`, `key` and `host_keys` (all r
 
 Replace the fields that are present; fields left out are unchanged (`name` cannot change: delete and make the target again). Allowed: `host`, `port`, `user`, `key`, `host_keys` (the whole list) and `profile`. `{}` and `null` are rejected, with one exception: **`"profile": null` removes the target's own profile**, so the class's applies again. The result is checked as a new target is, against the other targets.
 
-**Response `200 OK`** with the target. Errors as for `POST`, and `404` `ssh_target_not_found`; `409` `ssh_target_read_only` for a target of the configuration file.
+**`base`** (optional, a string): the target's `version` as you read it. Under the targets file's lock the target must still be that version, or nothing is changed and the answer is `409` `ssh_target_changed`: read it again and send the change again. Without `base` there is no check. Send it from anything that retries: a retry whose first try was applied, but whose answer was lost, is refused rather than applied to whatever has the name now. `base` alone, with no field to change, is a `400`, and so is `"base": null`.
+
+**Response `200 OK`** with the target. Errors as for `POST`, and `404` `ssh_target_not_found`; `409` `ssh_target_read_only` for a target of the configuration file, `ssh_target_changed` when `base` is not the target's version.
 
 #### `DELETE /v1/admin/ssh/targets/{name}`
 
-Remove a target.
+Remove a target. `?base=VERSION` (optional) removes it only if it is still that `version`, as `base` does for a `PATCH`; it is the only query parameter, given at most once (anything else is a `400`).
 
 **Response `200 OK`**
 ```json
 { "status": "deleted", "name": "docker1-ro" }
 ```
 
-Errors: `404` `ssh_target_not_found`; `409` `ssh_target_read_only` for a target of the configuration file.
+Errors: `400` for another query parameter; `404` `ssh_target_not_found`; `409` `ssh_target_read_only` for a target of the configuration file, `ssh_target_changed` when `base` is not the target's version.
 
 ---
 
