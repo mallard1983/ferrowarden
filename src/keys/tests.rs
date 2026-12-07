@@ -902,12 +902,6 @@ fn a_symlinked_or_hard_linked_key_file_is_refused() {
 #[test]
 fn a_directory_that_cannot_be_synced_does_not_undo_a_done_write() {
     use std::os::unix::fs::PermissionsExt;
-    // As root (or with CAP_DAC_OVERRIDE) mode 0300 does not stop the
-    // directory from being opened and synced, so no save is uncertain.
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } == 0 {
-        return;
-    }
     let _serial = crate::durability::test_lock();
     let count = |name: &str| {
         crate::durability::failure_counts()
@@ -926,6 +920,12 @@ fn a_directory_that_cannot_be_synced_does_not_undo_a_done_write() {
     );
     let before = count("approvers");
     std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // Root, or a process with CAP_DAC_OVERRIDE, opens and syncs the directory
+    // anyway: then no save is uncertain, and there is nothing to test.
+    if std::fs::File::open(&place).is_ok() {
+        std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
     let written = write_atomic(Store::Approvers, &path, b"[2]");
     std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(written.unwrap(), Durability::Uncertain);
@@ -951,16 +951,18 @@ fn a_directory_that_cannot_be_synced_does_not_undo_a_done_write() {
 #[test]
 fn a_new_directory_whose_parent_cannot_be_synced_is_not_confirmed() {
     use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } == 0 {
-        return;
-    }
     let _serial = crate::durability::test_lock();
     let dir = tempfile::tempdir().unwrap();
     let place = dir.path().join("base");
     std::fs::create_dir(&place).unwrap();
     let path = place.join("a").join("b").join("reminders.json");
     std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // Root, or a process with CAP_DAC_OVERRIDE, opens and syncs the directory
+    // anyway: then no save is uncertain, and there is nothing to test.
+    if std::fs::File::open(&place).is_ok() {
+        std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
     let written = write_atomic(Store::Reminders, &path, b"[1]");
     std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(written.unwrap(), Durability::Uncertain);

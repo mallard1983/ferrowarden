@@ -76,9 +76,13 @@ mod unsyncable {
     struct Unsyncable(PathBuf);
 
     impl Unsyncable {
-        fn new(dir: &Path) -> Self {
+        /// `None` when the directory still opens after the change: root, or a
+        /// process with CAP_DAC_OVERRIDE, opens and syncs it anyway, so there
+        /// is no uncertain save to test.
+        fn new(dir: &Path) -> Option<Self> {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-            Self(dir.to_path_buf())
+            let broken = Self(dir.to_path_buf());
+            std::fs::File::open(dir).is_err().then_some(broken)
         }
 
         fn mend(&self) {
@@ -90,14 +94,6 @@ mod unsyncable {
         fn drop(&mut self) {
             self.mend();
         }
-    }
-
-    /// As root (or with CAP_DAC_OVERRIDE) mode 0300 does not stop the
-    /// directory from being opened and synced: the save is confirmed, and
-    /// there is no uncertain save to test.
-    fn runs_as_root() -> bool {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        unsafe { libc::geteuid() == 0 }
     }
 
     fn count(store: &str) -> u64 {
@@ -114,9 +110,6 @@ mod unsyncable {
 
     #[tokio::test]
     async fn a_revoke_whose_directory_cannot_be_synced_is_done_and_says_so() {
-        if runs_as_root() {
-            return;
-        }
         let _serial = test_lock_async().await;
         let dir = tempfile::tempdir().unwrap();
         let place = dir.path().join("keys");
@@ -128,7 +121,9 @@ mod unsyncable {
             .contains(&"agent_keys".to_string()));
         let before = count("agent_keys");
 
-        let broken = Unsyncable::new(&place);
+        let Some(broken) = Unsyncable::new(&place) else {
+            return;
+        };
         let (s, revoked) = admin(&app, "DELETE", &format!("/v1/admin/keys/{id}"), None).await;
         // Not an error: the key is revoked, in memory and in the file.
         assert_eq!(s, StatusCode::OK);
@@ -200,9 +195,6 @@ mod unsyncable {
 
     #[tokio::test]
     async fn an_ssh_target_change_whose_directory_cannot_be_synced_says_so() {
-        if runs_as_root() {
-            return;
-        }
         let _serial = test_lock_async().await;
         let dir = tempfile::tempdir().unwrap();
         let place = dir.path().join("ssh");
@@ -223,7 +215,9 @@ mod unsyncable {
             .await
             .contains(&"ssh_targets".to_string()));
 
-        let broken = Unsyncable::new(&place);
+        let Some(broken) = Unsyncable::new(&place) else {
+            return;
+        };
         let (s, made) = create(&app, &body("b", "b.lab", "agent", &key)).await;
         assert_eq!(s, StatusCode::CREATED);
         assert_eq!(made["durability"], "uncertain");
