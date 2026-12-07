@@ -86,6 +86,13 @@ pub const OUTPUT_WITHHELD: &str =
 pub const BINARY_OUTPUT_WITHHELD: &str =
     "[WITHHELD: the command produced binary output that held something shaped like a credential]";
 
+/// Returned in place of a stream of a run that its time limit cut off, when
+/// the part that is safe to give out could not be settled: the cut would
+/// change how the stream is scrubbed (a JSON body made invalid by it), or the
+/// search for a cut that splits no secret ran past its budget.
+pub const CUT_OUTPUT_WITHHELD: &str =
+    "[WITHHELD: the run was cut off by its time limit, and what it had printed could not be checked for secrets after the cut]";
+
 /// What to run: the command and what to feed it.
 pub struct ExecRequest {
     pub argv: Vec<Vec<u8>>,
@@ -349,19 +356,9 @@ pub async fn run(
         // When the time limit cut the run off, the last bytes read may be the
         // beginning of a secret whose rest never came; it would not match, so
         // those bytes are held back. Everything before them is returned.
-        let held = |bytes: &[u8]| {
-            if timed_out {
-                releasable_len(bytes, secrets)
-            } else {
-                bytes.len()
-            }
-        };
-        let (out_len, err_len) = (held(&raw.stdout), held(&raw.stderr));
-        let held_back = out_len < raw.stdout.len() || err_len < raw.stderr.len();
-        // Scrub the whole of each stream, then cut it. In that order.
-        let (stdout, cut_out) = render(&raw.stdout[..out_len], secrets, opts.cap);
-        let (stderr, cut_err) = render(&raw.stderr[..err_len], secrets, opts.cap);
-        (stdout, stderr, cut_out || cut_err || held_back, false)
+        let (stdout, cut_out) = render_cut_short(&raw.stdout, timed_out, secrets, opts.cap);
+        let (stderr, cut_err) = render_cut_short(&raw.stderr, timed_out, secrets, opts.cap);
+        (stdout, stderr, cut_out || cut_err, false)
     };
     let (exit, ended_cleanly) = match &raw.end {
         Some(end) => (Some(end.exit), end.ended_cleanly),
@@ -564,10 +561,61 @@ async fn close_bounded(writer: &russh::ChannelWriteHalf<russh::client::Msg>, opt
     let _ = tokio::time::timeout(opts.connect_timeout, writer.close()).await;
 }
 
+/// One stream as the agent gets it. When the run was cut short, the end of
+/// the stream is held back as [`releasable_len`] says, and the rest is
+/// scrubbed whole and then cut to `cap` as usual.
+///
+/// The stream is withheld whole instead when the holdback cannot be trusted:
+/// the search for the cut ran past its budget, or the cut changes how the
+/// scrubber reads the stream. A JSON body that loses its closing brace is
+/// scrubbed as text, which does not find a secret in its JSON-escaped form
+/// (`\u007d` for `}`), so the text that is left could hold one.
+fn render_cut_short(
+    bytes: &[u8],
+    timed_out: bool,
+    secrets: &[Secret<'_>],
+    cap: usize,
+) -> (Stream, bool) {
+    if !timed_out {
+        return render(bytes, secrets, cap);
+    }
+    let withheld = || {
+        (
+            Stream {
+                body: CUT_OUTPUT_WITHHELD.to_string(),
+                base64: false,
+            },
+            true,
+        )
+    };
+    let Some(len) = releasable_len(bytes, secrets) else {
+        return withheld();
+    };
+    if len == bytes.len() {
+        return render(bytes, secrets, cap);
+    }
+    if scrub_path(bytes) != scrub_path(&bytes[..len]) {
+        return withheld();
+    }
+    let (stream, _) = render(&bytes[..len], secrets, cap);
+    (stream, true)
+}
+
+/// Which way the scrubber reads a stream: `None` for bytes that are not text,
+/// else whether the text is JSON.
+fn scrub_path(bytes: &[u8]) -> Option<bool> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok())
+}
+
 /// How long the session task has to write what is queued and end by itself
 /// before the socket is shut down under it (never more than the connection
 /// limit).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// The most start positions [`releasable_len`] looks at, over all its passes
+/// (a megabyte's worth: far more than any real output needs, and quick).
+const ROLLBACK_BUDGET: usize = 1 << 20;
 
 /// How much of a stream that the time limit cut off can be given out: all of
 /// it but what might be the beginning of a secret, and but any secret that
@@ -578,26 +626,33 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// first half, the tail is cut there, and what is left ends in half a secret
 /// that the scrubber cannot match. So where a whole secret starts before the
 /// cut and ends after it, the cut moves back to where that secret starts.
-fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> usize {
+///
+/// `None` when the search ran past [`ROLLBACK_BUDGET`]: output that is one
+/// long run of a secret's own repeating text can make the cut step back a few
+/// bytes at a time for the length of the stream, and a cut that was not fully
+/// checked is not given out.
+fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
+    // Made once: they do not change from one pass to the next.
+    let forms: Vec<Zeroizing<String>> = secrets.iter().flat_map(|s| variants(s.value)).collect();
+    let mut budget = ROLLBACK_BUDGET;
     let mut cut = bytes.len() - partial_secret_tail(bytes, secrets);
     loop {
         let mut earliest = cut;
-        for secret in secrets {
-            for form in variants(secret.value) {
-                let needle = form.as_bytes();
-                if needle.is_empty() {
-                    continue;
-                }
-                // A match that crosses the cut starts after `cut - len` and
-                // before `cut`.
-                let first = cut.saturating_sub(needle.len() - 1);
-                if let Some(start) = (first..cut).find(|&s| bytes[s..].starts_with(needle)) {
-                    earliest = earliest.min(start);
-                }
+        for form in &forms {
+            let needle = form.as_bytes();
+            if needle.is_empty() {
+                continue;
+            }
+            // A match that crosses the cut starts after `cut - len` and
+            // before `cut`.
+            let first = cut.saturating_sub(needle.len() - 1);
+            budget = budget.checked_sub((cut - first).max(1))?;
+            if let Some(start) = (first..cut).find(|&s| bytes[s..].starts_with(needle)) {
+                earliest = earliest.min(start);
             }
         }
         if earliest == cut {
-            return cut;
+            return Some(cut);
         }
         // The new cut can itself be crossed by another secret that overlaps
         // the one just left out.

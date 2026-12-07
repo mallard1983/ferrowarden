@@ -756,17 +756,60 @@ fn a_secret_that_starts_with_itself_is_not_given_out_by_halves() {
     // given out, and neither is the whole.
     let stream = b"out abcdabcd";
     assert_eq!(partial_secret_tail(stream, &secrets), 4);
-    assert_eq!(releasable_len(stream, &secrets), 4);
+    assert_eq!(releasable_len(stream, &secrets), Some(4));
     // A secret that was written out before more output is not in the way.
     let later = b"abcdabcd and more";
-    assert_eq!(releasable_len(later, &secrets), later.len());
+    assert_eq!(releasable_len(later, &secrets), Some(later.len()));
     // The tail on its own, with no whole secret before it.
-    assert_eq!(releasable_len(b"out abcd", &secrets), 4);
+    assert_eq!(releasable_len(b"out abcd", &secrets), Some(4));
     // Overlapping secrets: leaving out the first moves the cut into the
     // second, which is left out too.
     let two = [Secret::redacted("xxabcd"), Secret::redacted("cdefgh")];
-    assert_eq!(releasable_len(b"ok xxabcdefg", &two), 3);
-    assert_eq!(releasable_len(b"nothing here", &secrets), 12);
+    assert_eq!(releasable_len(b"ok xxabcdefg", &two), Some(3));
+    assert_eq!(releasable_len(b"nothing here", &secrets), Some(12));
+}
+
+#[test]
+fn a_cut_that_breaks_a_json_body_withholds_the_stream() {
+    // The secret's JSON-escaped form is not what the text scrubber looks for,
+    // and the cut takes the closing brace that made the body JSON.
+    let secret = "}abcde";
+    let secrets = [Secret::redacted(secret)];
+    let body = br#"{"v":"\u007dabcde"}"#;
+    let (stream, cut) = render_cut_short(body, true, &secrets, 1 << 16);
+    assert!(cut);
+    assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
+    // The same body, not cut short, is scrubbed as JSON and keeps no secret.
+    let (stream, cut) = render_cut_short(body, false, &secrets, 1 << 16);
+    assert!(!cut && !stream.body.contains("abcde"), "{}", stream.body);
+    // A run that timed out with nothing to hold back takes the usual path.
+    let plain = b"{\"v\":1}
+";
+    let (stream, cut) = render_cut_short(plain, true, &secrets, 1 << 16);
+    assert!(!cut);
+    assert_eq!(
+        stream.body,
+        "{\"v\":1}
+"
+    );
+}
+
+#[test]
+fn a_secret_that_repeats_through_the_whole_output_is_withheld_quickly() {
+    let secrets = [Secret::redacted("aaaaaaaa")];
+    // 16 MiB of the secret's own text: the cut would step back seven bytes at
+    // a time for the length of it.
+    let bytes = vec![b'a'; 16 << 20];
+    let began = Instant::now();
+    assert_eq!(releasable_len(&bytes, &secrets), None);
+    let (stream, cut) = render_cut_short(&bytes, true, &secrets, 1 << 16);
+    assert!(cut);
+    assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
 }
 
 #[tokio::test]

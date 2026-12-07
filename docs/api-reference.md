@@ -435,7 +435,7 @@ Nothing is fetched and nothing is sent before step 7, and nothing after it is re
 
 When a run is possible, these join them: `409` `ssh_refused` (the wrapper ran nothing: `reason` is `target_busy` or `unsettled`), `403` `ssh_refused` (`protected_container`, `uid0`), and `502` `ssh_failed` (no connection, a host key that is not pinned, a key the server declined, an answer that is not the protocol) or `ssh_refused` for any other reason.
 
-Every request that got past authentication and had a readable body is recorded as one [`ssh_exec` event](events.md): the target, the number of arguments after the program, the credential names, the outcome. Nothing the agent typed in `argv` is recorded, the program included: a literal secret there could not be recognised, so it could not be kept out of the event. Once rules exist the event will name the rule that matched and the program as that rule, which the operator wrote, names it. Never `stdin`, environment values or output. A body that cannot be parsed is a `request_rejected` event, as for a forward.
+Every request that got past authentication and had a readable body is recorded as one [`ssh_exec` event](events.md): the target, the number of arguments after the program, the credential names, the outcome. Nothing the agent typed in `argv` is recorded, the program included: a literal secret there could not be recognised, so scrubbing could not keep it out of the event, and that is why none of it is recorded. Once rules exist the event will name the rule that matched and the program as that rule, which the operator wrote, names it. Never `stdin`, environment values or output. A body that cannot be parsed is a `request_rejected` event, as for a forward.
 
 ---
 

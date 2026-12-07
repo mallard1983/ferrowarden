@@ -168,7 +168,7 @@ pub(crate) fn api_error(e: StoreError) -> FerroError {
 
 /// Every target, by name. No event.
 pub async fn list(state: &Arc<AppState>) -> FerroResult<Vec<Value>> {
-    let all = targets::blocking(&state.ssh_targets, |s| s.list())
+    let all = targets::blocking_admin(&state.ssh_targets, |s| s.list())
         .await
         .map_err(api_error)?;
     let mut out = Vec::with_capacity(all.len());
@@ -188,7 +188,7 @@ pub async fn create(
     let name = spec.name.clone();
     let made = {
         let spec = spec.clone();
-        targets::blocking(&state.ssh_targets, move |s| s.create(&spec, Utc::now())).await
+        targets::blocking_admin(&state.ssh_targets, move |s| s.create(&spec, Utc::now())).await
     };
     match made {
         Ok(t) => {
@@ -233,7 +233,7 @@ pub async fn change(
 ) -> FerroResult<Value> {
     let result = {
         let (name, patch) = (name.to_string(), patch.clone());
-        targets::blocking(&state.ssh_targets, move |s| s.update(&name, &patch)).await
+        targets::blocking_admin(&state.ssh_targets, move |s| s.update(&name, &patch)).await
     };
     match result {
         Ok((before, after)) => {
@@ -280,7 +280,7 @@ pub async fn delete(
 ) -> FerroResult<String> {
     let result = {
         let name = name.to_string();
-        targets::blocking(&state.ssh_targets, move |s| s.delete(&name)).await
+        targets::blocking_admin(&state.ssh_targets, move |s| s.delete(&name)).await
     };
     match result {
         Ok(t) => {

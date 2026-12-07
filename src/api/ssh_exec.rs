@@ -38,8 +38,9 @@
 //! The event holds **no text of argv at all**, the program included. A
 //! literal secret in argv (a bare password, a token split across two
 //! arguments, or a program name that is one) is not something Ferrowarden can
-//! recognise, so no scrubbing could keep it out of the audit log, and a
-//! refused request would put it there too. The event records only `args`, how
+//! recognise, so no scrubbing could keep it out of the audit log: that is why
+//! none of argv is recorded (if it were, a refused request would put such a
+//! secret in the log too). The event records only `args`, how
 //! many arguments followed the program (a number); once rules exist (#19) it
 //! also records the name of the rule that matched and the program as that
 //! rule, which the operator wrote, names it. Agents pass secrets as

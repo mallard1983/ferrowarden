@@ -686,12 +686,16 @@ pub struct TargetStore {
     /// How many calls may be in the store or waiting on it at once (see
     /// [`blocking`]).
     gate: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The same, for the admin API only. Agents reach the store before their
+    /// key's policy has been checked, so they must not be able to use up the
+    /// places the operator needs.
+    admin_gate: std::sync::Arc<tokio::sync::Semaphore>,
     /// How long a call waits for a place before it is refused as busy.
     gate_wait: std::time::Duration,
 }
 
-/// Calls on the store at once, from the API of the agents and of the admin
-/// together. Each is a blocking thread that may wait on the file lock of
+/// Calls on the store at once, from the agents' API and from the admin API,
+/// each with its own [`MAX_CALLS`]. Each is a blocking thread that may wait on the file lock of
 /// another process, and the blocking threads are shared with other stores
 /// (the approvers' among them): without a bound, a stalled file would let any
 /// authenticated caller fill them.
@@ -754,6 +758,7 @@ impl TargetStore {
             local: Mutex::new(()),
             memory: Mutex::new(Vec::new()),
             gate: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
+            admin_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             gate_wait: CALL_WAIT,
         }
     }
@@ -762,6 +767,7 @@ impl TargetStore {
     #[cfg(test)]
     fn with_call_limit(mut self, calls: usize, wait: std::time::Duration) -> Self {
         self.gate = std::sync::Arc::new(tokio::sync::Semaphore::new(calls));
+        self.admin_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(calls));
         self.gate_wait = wait;
         self
     }
@@ -1030,11 +1036,27 @@ pub async fn blocking<T: Send + 'static>(
     store: &std::sync::Arc<TargetStore>,
     f: impl FnOnce(&TargetStore) -> Result<T, StoreError> + Send + 'static,
 ) -> Result<T, StoreError> {
-    let place =
-        match tokio::time::timeout(store.gate_wait, store.gate.clone().acquire_owned()).await {
-            Ok(Ok(place)) => place,
-            _ => return Err(StoreError::Busy),
-        };
+    run_blocking(store, &store.gate, f).await
+}
+
+/// [`blocking`] for the admin API, with places of its own that the agents'
+/// calls cannot use.
+pub async fn blocking_admin<T: Send + 'static>(
+    store: &std::sync::Arc<TargetStore>,
+    f: impl FnOnce(&TargetStore) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    run_blocking(store, &store.admin_gate, f).await
+}
+
+async fn run_blocking<T: Send + 'static>(
+    store: &std::sync::Arc<TargetStore>,
+    gate: &std::sync::Arc<tokio::sync::Semaphore>,
+    f: impl FnOnce(&TargetStore) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    let place = match tokio::time::timeout(store.gate_wait, gate.clone().acquire_owned()).await {
+        Ok(Ok(place)) => place,
+        _ => return Err(StoreError::Busy),
+    };
     let store = store.clone();
     tokio::task::spawn_blocking(move || {
         let _place = place;

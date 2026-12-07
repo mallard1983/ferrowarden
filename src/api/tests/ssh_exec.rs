@@ -574,7 +574,7 @@ async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_che
     let mut many: String = (0..70)
         .map(|i| format!("{{{{vault:item_{i:03}}}}}"))
         .collect();
-    many.push_str("{{vault:forbidden_thing}}");
+    many.push_str("{{vault:zz_forbidden}}");
     let (status, j) = exec_as(
         &s.app,
         &wide,
@@ -582,7 +582,7 @@ async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_che
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
-    assert!(j["error"].as_str().unwrap().contains("forbidden_thing"));
+    assert!(j["error"].as_str().unwrap().contains("zz_forbidden"));
 }
 
 #[tokio::test]

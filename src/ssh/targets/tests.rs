@@ -1255,3 +1255,46 @@ async fn calls_beyond_the_bound_are_refused_quickly_and_not_queued() {
         StoreError::NotFound
     );
 }
+
+// The store's lock is held across the awaits on purpose: that is the stall.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn agent_calls_that_fill_their_places_leave_the_admin_ones_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        file_store(&dir).with_call_limit(2, std::time::Duration::from_millis(100)),
+    );
+    // Both agent places are held by calls that cannot finish.
+    let stall = store.local.lock().unwrap();
+    let agents: Vec<_> = (0..2)
+        .map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move { blocking(&store, |s| s.get("a")).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        blocking(&store, |s| s.get("a")).await.unwrap_err(),
+        StoreError::Busy
+    );
+    // The admin API still has its own places: its call is let in (and then
+    // waits on the lock like the others, so it is released with them).
+    let admin = {
+        let store = store.clone();
+        tokio::spawn(async move { blocking_admin(&store, |s| s.list()).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!admin.is_finished(), "refused as busy instead of let in");
+    drop(stall);
+    assert!(admin.await.unwrap().is_ok());
+    for a in agents {
+        let _ = a.await;
+    }
+    // And with nothing stalled an admin delete is served at once.
+    assert_eq!(
+        blocking_admin(&store, |s| s.delete("zz"))
+            .await
+            .unwrap_err(),
+        StoreError::NotFound
+    );
+}
