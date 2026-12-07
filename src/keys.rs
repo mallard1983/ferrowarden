@@ -698,6 +698,19 @@ pub fn write_atomic(store: Store, path: &Path, data: &[u8]) -> io::Result<Durabi
 /// The error names the directory that failed.
 #[cfg(unix)]
 pub(crate) fn sync_dir_chain(dir: &Path) -> Result<(), (std::path::PathBuf, io::Error)> {
+    walk_dir_chain(dir, true)
+}
+
+/// [`sync_dir_chain`] without the syncs: whether each of those directories
+/// can be opened for reading, which the start checks before it syncs them
+/// ([`crate::config::Config::check_store_dirs_syncable`]).
+#[cfg(unix)]
+pub(crate) fn open_dir_chain(dir: &Path) -> Result<(), (std::path::PathBuf, io::Error)> {
+    walk_dir_chain(dir, false)
+}
+
+#[cfg(unix)]
+fn walk_dir_chain(dir: &Path, sync: bool) -> Result<(), (std::path::PathBuf, io::Error)> {
     use std::os::unix::fs::MetadataExt;
     let named = |d: &Path| {
         let d = d.to_path_buf();
@@ -707,7 +720,7 @@ pub(crate) fn sync_dir_chain(dir: &Path) -> Result<(), (std::path::PathBuf, io::
     let device = std::fs::metadata(&d).map_err(named(&d))?.dev();
     loop {
         std::fs::File::open(&d)
-            .and_then(|f| f.sync_all())
+            .and_then(|f| if sync { f.sync_all() } else { Ok(()) })
             .map_err(named(&d))?;
         let Some(parent) = d.parent() else {
             return Ok(());

@@ -2065,13 +2065,13 @@ impl Config {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            match std::fs::File::open(dir) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
+            match crate::keys::open_dir_chain(dir) {
+                Ok(()) => {}
+                Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err((failed, e)) => {
                     return Err(FerroError::Config(format!(
-                        "the directory of {name} ({}) cannot be opened ({e}): Ferrowarden syncs it at start and after each save so that the save survives a power failure. Give the process read access to it",
-                        dir.display()
+                        "the directory {} (holding {name}, or above it on the same filesystem) cannot be opened ({e}): Ferrowarden syncs a store's directory and those above it, up to the filesystem's mount point, at start and after each save so that the save survives a power failure. Give the process read access to it",
+                        failed.display()
                     )))
                 }
             }

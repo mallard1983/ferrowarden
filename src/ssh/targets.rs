@@ -1186,6 +1186,12 @@ pub fn run_cli(args: &[String]) -> i32 {
         eprintln!("ferrowarden ssh-targets: {e}");
         return 1;
     }
+    // As the start does: a store directory (or one above it) that cannot be
+    // opened would stop it, so `check` reports it before an upgrade does.
+    if let Err(e) = config.check_store_dirs_syncable() {
+        eprintln!("ferrowarden ssh-targets: {e}");
+        return 1;
+    }
     // `remove` changes the file behind a server's back unless none runs: a
     // running server holds the key file's lock until it exits, so taking it
     // here refuses while one does, and keeps one from starting meanwhile.
