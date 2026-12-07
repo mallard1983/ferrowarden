@@ -383,7 +383,9 @@ async fn a_valid_request_is_refused_with_ssh_not_available_and_recorded() {
     );
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["target"], "docker1-ro");
-    assert_eq!(d["argv"], json!(["docker", "login", "--password-stdin"]));
+    assert_eq!(d["program"], "docker");
+    assert_eq!(d["args"], 2);
+    assert!(d.get("argv").is_none(), "the arguments are never recorded");
     assert_eq!(d["timeout_secs"], 30);
     // A refusal ran nothing: none of what a run adds.
     for member in [
@@ -439,92 +441,70 @@ async fn a_locked_vault_changes_nothing_because_nothing_is_read() {
 }
 
 #[tokio::test]
-async fn the_default_timeout_and_a_long_command_are_recorded_cut() {
+async fn the_default_timeout_and_a_long_program_are_recorded_cut() {
     let s = setup().await;
-    let argv: Vec<String> = (0..100)
-        .map(|i| format!("{i}-{}", "y".repeat(300)))
-        .collect();
+    let mut argv: Vec<String> = vec!["p".repeat(300)];
+    argv.extend((0..99).map(|i| format!("{i}-{}", "y".repeat(300))));
     let (status, _) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["timeout_secs"], 120);
-    assert_eq!(d["argv"].as_array().unwrap().len(), 64);
-    assert_eq!(d["argv_truncated"], true);
-    assert!(d["argv"][0].as_str().unwrap().chars().count() <= 256);
+    assert_eq!(d["args"], 99);
+    assert_eq!(d["program"].as_str().unwrap().chars().count(), 128);
+    assert_eq!(d["program_truncated"], true);
+    assert!(!all_events_text(&s.state).contains("yyyy"));
 }
 
-// A literal secret in argv is not something Ferrowarden can know about, but
-// the shapes the HTTP path scrubs from responses are redacted in the event.
+// A literal secret in argv can't be recognised: a bare password, a token in
+// an argument of its own, or one split across two arguments. None of them
+// reaches the event, because the arguments are counted, not recorded.
 #[tokio::test]
-async fn a_credential_shaped_argument_is_redacted_in_the_event() {
+async fn no_argument_reaches_the_event_whatever_it_holds() {
     let s = setup().await;
+    let bare = random_secret();
     let token = random_secret();
     let (status, _) = exec(
         &s,
         json!({
             "target": "docker1-ro",
             "argv": [
-                "curl",
+                "mysql",
+                "--password",
+                bare,
                 "-H",
-                format!("Authorization: Bearer {token}"),
-                format!("https://user:{token}@registry.lab/v2/"),
-                "https://registry.lab/v2/",
+                "Authorization:",
+                format!("Bearer {token}"),
+                "Bearer",
+                token,
             ],
         }),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     let e = one_event(&s.state);
-    let argv = &e["ferrowarden"]["details"]["argv"];
-    assert_eq!(argv[2], "Authorization: Bearer [REDACTED]");
-    assert_eq!(argv[3], "https://[REDACTED]@registry.lab/v2/");
-    // The rest is as sent.
-    assert_eq!(argv[0], "curl");
-    assert_eq!(argv[4], "https://registry.lab/v2/");
-    assert!(e["ferrowarden"]["details"].get("argv_truncated").is_none());
-    assert!(!all_events_text(&s.state).contains(&token));
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["program"], "mysql");
+    assert_eq!(d["args"], 7);
+    let text = all_events_text(&s.state);
+    assert!(!text.contains(&bare));
+    assert!(!text.contains(&token));
+    assert!(!text.contains("--password"));
 }
 
-// The redaction runs before the cut, so a token that straddles the 256
-// character limit does not leave its first half in the event.
+// The program is the one part recorded, so it is scrubbed by the credential
+// patterns, whole and before the cut.
 #[tokio::test]
-async fn a_token_cut_by_the_length_limit_is_redacted_before_the_cut() {
+async fn a_credential_shaped_program_is_redacted_before_the_cut() {
     let s = setup().await;
     let token = random_secret();
-    let arg = format!("Bearer {token}{}", "z".repeat(300));
-    let (status, _) = exec(&s, json!({ "target": "docker1-ro", "argv": ["x", arg] })).await;
+    let program = format!("Bearer {token}{}", "z".repeat(300));
+    let (status, _) = exec(&s, json!({ "target": "docker1-ro", "argv": [program] })).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     let e = one_event(&s.state);
-    assert_eq!(e["ferrowarden"]["details"]["argv"][1], "Bearer [REDACTED]");
+    assert_eq!(e["ferrowarden"]["details"]["program"], "Bearer [REDACTED]");
+    assert_eq!(e["ferrowarden"]["details"]["args"], 0);
     assert!(!all_events_text(&s.state).contains(&token));
-}
-
-// An argument cut to the length limit is as incomplete as an argument left
-// out, so the event says so; one at the limit is whole.
-#[tokio::test]
-async fn an_argument_cut_to_the_length_limit_sets_argv_truncated() {
-    let s = setup().await;
-    let (status, _) = exec(
-        &s,
-        json!({ "target": "docker1-ro", "argv": ["ls", "a".repeat(257)] }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    let d = one_event(&s.state)["ferrowarden"]["details"].clone();
-    assert_eq!(d["argv"][1].as_str().unwrap().len(), 256);
-    assert_eq!(d["argv_truncated"], true);
-
-    let s = setup().await;
-    let (status, _) = exec(
-        &s,
-        json!({ "target": "docker1-ro", "argv": ["ls", "a".repeat(256)] }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    let d = one_event(&s.state)["ferrowarden"]["details"].clone();
-    assert_eq!(d["argv"][1].as_str().unwrap().len(), 256);
-    assert!(d.get("argv_truncated").is_none());
 }
 
 // Many placeholders in stdin: the event lists the key item first, then the

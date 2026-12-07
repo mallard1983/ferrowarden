@@ -434,7 +434,7 @@ Nothing is fetched and nothing is sent before step 7, and nothing after it is re
 
 When a run is possible, these join them: `409` `ssh_refused` (the wrapper ran nothing: `reason` is `target_busy` or `unsettled`), `403` `ssh_refused` (`protected_container`, `uid0`), and `502` `ssh_failed` (no connection, a host key that is not pinned, a key the server declined, an answer that is not the protocol) or `ssh_refused` for any other reason.
 
-Every request that got past authentication and had a readable body is recorded as one [`ssh_exec` event](events.md): the target, the command (`argv`, with credential-shaped values redacted by pattern: a secret of no known shape is not caught), the credential names, the outcome. Never `stdin`, environment values or output. A body that cannot be parsed is a `request_rejected` event, as for a forward.
+Every request that got past authentication and had a readable body is recorded as one [`ssh_exec` event](events.md): the target, the program (`argv[0]`) and the number of arguments, never the arguments themselves (a literal secret in them could not be recognised), the credential names, the outcome. Never `stdin`, environment values or output. A body that cannot be parsed is a `request_rejected` event, as for a forward.
 
 ---
 

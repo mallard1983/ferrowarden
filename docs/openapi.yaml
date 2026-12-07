@@ -822,7 +822,7 @@ paths:
 
         Output is **scrubbed before it is cut**: every credential value substituted into `stdin`, in every form a forward scrubs, and the general credential patterns, are removed from all of each stream, and then each stream is cut to the operator's response limit (`truncated`). A run that produces more than 16 MiB is withheld whole. Output that is not UTF-8 is returned as base64.
 
-        Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. Its `argv` is the command as sent with credential-shaped values redacted by pattern (a secret of no known shape is not caught, so secrets belong in `stdin` placeholders). A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
+        Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. It records the program (`argv[0]`) and the number of arguments, never the arguments themselves: a literal secret in them could not be recognised, so secrets belong in `stdin` placeholders. A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
       security:
         - agentKey: []
       requestBody:

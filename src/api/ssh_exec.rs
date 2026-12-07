@@ -35,13 +35,15 @@
 //! cannot be parsed gets a `request_rejected` event instead, exactly as for
 //! `POST /v1/forward`: there is no command to describe.
 //!
-//! The event's `argv` is the command **as sent**, with credential-shaped
-//! values redacted by the general patterns the HTTP path uses on responses
-//! ([`crate::proxy::scrub::scrub_response_with`]). That is a net, not a
-//! guarantee: a secret that matches no pattern is recorded as it was sent,
-//! which is why agents must pass secrets as `{{vault:...}}` placeholders in
-//! stdin. Placeholders in argv are refused, but a literal secret is not
-//! something Ferrowarden can recognise.
+//! The event does **not** hold the arguments. A literal secret in argv (a
+//! bare password, or a token split across two arguments) is not something
+//! Ferrowarden can recognise, so no scrubbing of the arguments could keep
+//! one out of the audit log, and a refused request would put it there too.
+//! The event records the program (`argv[0]`, scrubbed by the general
+//! credential patterns and cut, like every agent-supplied string in an event, to 128 characters) and the number of
+//! arguments; once rules exist (#19) it also names the rule that matched,
+//! which the operator wrote. Agents pass secrets as `{{vault:...}}`
+//! placeholders in stdin, never in argv.
 
 use axum::{extract::State, http::HeaderMap, Json};
 use serde::{Deserialize, Serialize};
@@ -54,7 +56,8 @@ use zeroize::Zeroizing;
 use crate::api::credentials::authenticate_agent;
 use crate::api::strict_json::StrictJson;
 use crate::error::{FerroError, FerroResult};
-use crate::events::{emit_rejected, truncate, Action, SecurityEvent};
+use crate::events::schema::MAX_FIELD_CHARS;
+use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::proxy::placeholder::{self, Collected, Placeholder};
 use crate::proxy::scrub::scrub_response_with;
@@ -67,10 +70,6 @@ use crate::ssh::targets::{self, name_for_event, Target};
 use crate::state::{AgentKey, AppState};
 
 const ENDPOINT: &str = "/v1/ssh/exec";
-
-/// Most arguments an event records, and the longest of them, in characters.
-const EVENT_ARGV_ITEMS: usize = 64;
-const EVENT_ARG_CHARS: usize = 256;
 
 /// The request.
 #[derive(Deserialize)]
@@ -139,7 +138,10 @@ impl From<ExecOutcome> for ExecResponse {
 struct Audit {
     /// The target as sent (written out through [`name_for_event`]).
     target: String,
-    argv: Vec<String>,
+    /// `argv[0]` as sent, or empty when argv is.
+    program: String,
+    /// How many arguments followed the program.
+    args: usize,
     timeout_secs: Option<u64>,
     /// The target's key item, then the credentials of stdin: names only.
     credentials: Vec<String>,
@@ -165,7 +167,8 @@ pub async fn exec(
 
     let mut audit = Audit {
         target: payload.target.clone(),
-        argv: payload.argv.clone(),
+        program: payload.argv.first().cloned().unwrap_or_default(),
+        args: payload.argv.len().saturating_sub(1),
         ..Audit::default()
     };
     let refused = match admit(&state, &agent, payload, &mut audit).await {
@@ -305,32 +308,20 @@ async fn find_target(state: &Arc<AppState>, name: &str) -> FerroResult<Target> {
 /// The event of a request, before its outcome. Never stdin, never
 /// environment values, never output.
 fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent {
-    // Each argument is scrubbed whole and then cut, so a token is never cut
-    // in two with its first half left in the event. No credential value is
-    // held for this request before it is admitted (nothing is fetched until
-    // then), so only the patterns apply; once a run holds values, they join
-    // the exact-match list here.
-    let mut cut = audit.argv.len() > EVENT_ARGV_ITEMS;
-    let argv: Vec<String> = audit
-        .argv
-        .iter()
-        .take(EVENT_ARGV_ITEMS)
-        .map(|a| {
-            let scrubbed = scrub_response_with(a, &[]);
-            // An argument cut short is as incomplete as one left out.
-            cut |= scrubbed.chars().count() > EVENT_ARG_CHARS;
-            truncate(&scrubbed, EVENT_ARG_CHARS)
-        })
-        .collect();
+    // Only the program, scrubbed whole and then cut, so a token is never
+    // cut in two with its first half left in the event; the arguments are
+    // counted, not recorded (see the module comment).
+    let program = scrub_response_with(&audit.program, &[]);
     let mut event = SecurityEvent::new(Action::SshExec)
         .request(ctx)
         .key(agent)
         .credentials(&audit.credentials)
         .duration(ctx.started.elapsed())
         .detail_str("target", name_for_event(&audit.target))
-        .detail("argv", argv);
-    if cut {
-        event = event.detail("argv_truncated", true);
+        .detail_str("program", &program)
+        .detail("args", audit.args);
+    if program.chars().count() > MAX_FIELD_CHARS {
+        event = event.detail("program_truncated", true);
     }
     if let Some(timeout) = audit.timeout_secs {
         event = event.detail("timeout_secs", timeout);

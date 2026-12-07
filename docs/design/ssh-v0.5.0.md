@@ -290,7 +290,7 @@ The existing flow is reused: the agent's request is held, the notifier sends the
 
 One `ssh_exec` event is written for each request that got past authentication and had a body that could be parsed (an unparseable body is a `request_rejected` event, as for a forward). It holds:
 - the target, the rule and the profile;
-- the argv as sent, with credential-shaped values redacted by pattern. Placeholders are refused there, but a literal secret is not recognisable, so this is a net and not a guarantee: secrets go in stdin;
+- the program (`argv[0]`, scrubbed by the credential patterns) and the number of arguments, **not the arguments**. A literal secret in them (a bare password, or a token split across two arguments) can't be recognised, so no scrubbing could keep it out of the log, and a refused request would record it too. The rule that matched, written by the operator, says what kind of command ran. The exact arguments can go in the encrypted recordings of #35;
 - the names of the credentials used;
 - the exit code, the duration and the number of bytes;
 - the approval attribution (`approval_id`, `grant_id`, `approver`, `via`);

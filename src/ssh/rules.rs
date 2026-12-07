@@ -54,8 +54,8 @@ impl From<Refusal> for FerroError {
 /// `argv` is the command exactly as the agent sent it. A placeholder in it
 /// was refused before this point, but a literal secret an agent typed there
 /// is not recognisable as one, so `argv` may hold one: a rule may match on
-/// it, and anything that records or prints it must scrub it first (the audit
-/// event does, by pattern, which is a net and not a guarantee).
+/// it, but nothing may record or print the arguments (the audit event holds
+/// only the program and how many arguments followed it).
 pub fn match_rule(_target: &Target, _argv: &[String]) -> Result<RuleMatch, Refusal> {
     Err(Refusal::NotAvailable)
 }
