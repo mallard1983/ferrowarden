@@ -47,10 +47,20 @@ tls:
       # offered before. Ferrowarden's crypto profile decides what its own
       # connection uses (TLS 1.3 under every profile).
       minVersion: VersionTLS12
-      # No curvePreferences: Go's defaults offer the post-quantum hybrids
-      # X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024 and prefer
-      # them, then X25519 and the NIST curves. Pure MLKEM1024 (what the cnsa2
-      # profile offers) needs listing here, and Traefik accepts that name
-      # only from the first release with traefik/traefik#14453 (merged
-      # 2026-12-04, not yet released): until then cnsa2 on the vault class
-      # cannot connect (docs/tls.md).
+      # Go's defaults (the post-quantum hybrids first, then X25519 and the
+      # NIST curves) plus pure MLKEM1024, which Go supports but leaves out of
+      # its defaults. MLKEM1024 is what the cnsa2 profile offers, so without it
+      # cnsa2 on the vault class cannot connect (docs/tls.md). Traefik accepts
+      # the name from v3.8.1 (traefik/traefik#14453). Listing curves replaces
+      # Go's defaults, so all of them are here. A client gets the first of these
+      # it sent a key share for: Ferrowarden's compatible profile sends
+      # X25519MLKEM768, cnsa2 MLKEM1024, cnsa1 P-384.
+      curvePreferences:
+        - X25519MLKEM768
+        - SecP256r1MLKEM768
+        - SecP384r1MLKEM1024
+        - MLKEM1024
+        - X25519
+        - CurveP256
+        - CurveP384
+        - CurveP521
