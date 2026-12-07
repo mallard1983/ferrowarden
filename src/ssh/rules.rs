@@ -24,14 +24,21 @@
 use super::targets::Target;
 use crate::error::FerroError;
 
-/// What a matching rule says about a command. Empty until #19: it will carry
-/// the rule's name for the audit, and what the rule asks for (an approval,
-/// a stricter profile, the redaction rules of its output).
+/// What a matching rule says about a command. Until #19 it holds only the
+/// rule's name: it will carry what the audit records of a command and what
+/// the rule asks for (an approval, a stricter profile, the redaction rules of
+/// its output).
+///
+/// The event of a request takes the program from the rule (`program`, as the
+/// operator wrote it), never from the agent's `argv`: an agent can put a
+/// secret there, and nothing of what it typed may reach the log.
 // Never built today, because `match_rule` never matches (#19).
 #[allow(dead_code)]
 #[derive(Debug)]
 pub struct RuleMatch {
     pub rule: String,
+    /// The program as the rule names it.
+    pub program: String,
 }
 
 /// Why a command may not run.
@@ -54,8 +61,9 @@ impl From<Refusal> for FerroError {
 /// `argv` is the command exactly as the agent sent it. A placeholder in it
 /// was refused before this point, but a literal secret an agent typed there
 /// is not recognisable as one, so `argv` may hold one: a rule may match on
-/// it, but nothing may record or print the arguments (the audit event holds
-/// only the program and how many arguments followed it).
+/// it, but nothing may record or print any of it, the program included (the
+/// audit event holds only how many arguments followed the program, and, once
+/// a rule matches, the rule's name and the program as the rule names it).
 pub fn match_rule(_target: &Target, _argv: &[String]) -> Result<RuleMatch, Refusal> {
     Err(Refusal::NotAvailable)
 }

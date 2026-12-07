@@ -168,6 +168,12 @@ russh = { version = "0.66.1", default-features = false, features = ["aws-lc-rs",
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+# The FIFO test of the target store makes one with mkfifo on every unix, and
+# the store's open check (src/keys.rs `open_regular`) takes a different path
+# off Linux, so the test has to build and run there too. Linux has libc above.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # The MCP bridge tests drive the server with rmcp's own client over an
 # in-memory stream (client side is not compiled into the release binary).

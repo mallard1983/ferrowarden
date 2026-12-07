@@ -618,6 +618,9 @@ pub enum StoreError {
     ReadOnly,
     /// The store holds as many targets as it can.
     Full,
+    /// Too many calls are already waiting on the store (it is stalled or
+    /// heavily used): this one was not started, and nothing was changed.
+    Busy,
     /// The store could not be read or written, or holds something that fails
     /// the checks. The message is for the log, not for a client.
     Unavailable(String),
@@ -680,7 +683,22 @@ pub struct TargetStore {
     /// Used when there is no file: tests, and a deployment without a data
     /// volume.
     memory: Mutex<Vec<StoredTarget>>,
+    /// How many calls may be in the store or waiting on it at once (see
+    /// [`blocking`]).
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+    /// How long a call waits for a place before it is refused as busy.
+    gate_wait: std::time::Duration,
 }
+
+/// Calls on the store at once, from the API of the agents and of the admin
+/// together. Each is a blocking thread that may wait on the file lock of
+/// another process, and the blocking threads are shared with other stores
+/// (the approvers' among them): without a bound, a stalled file would let any
+/// authenticated caller fill them.
+const MAX_CALLS: usize = 8;
+
+/// How long a call waits for a place among the [`MAX_CALLS`].
+const CALL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl std::fmt::Debug for TargetStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -735,7 +753,17 @@ impl TargetStore {
             seed_error,
             local: Mutex::new(()),
             memory: Mutex::new(Vec::new()),
+            gate: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
+            gate_wait: CALL_WAIT,
         }
+    }
+
+    /// The same store with its own bound on calls, for the tests.
+    #[cfg(test)]
+    fn with_call_limit(mut self, calls: usize, wait: std::time::Duration) -> Self {
+        self.gate = std::sync::Arc::new(tokio::sync::Semaphore::new(calls));
+        self.gate_wait = wait;
+        self
     }
 
     /// `[crypto] ssh`: the profile no target goes below.
@@ -756,6 +784,25 @@ impl TargetStore {
         &self,
         f: impl FnOnce(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
     ) -> io::Result<R> {
+        self.locked(true, f)
+    }
+
+    /// [`Self::with_list`] for a call that never changes the list. When the
+    /// file is not there, the list is empty and nothing is made: not the
+    /// directory, not the lock file. A deployment that has no targets does
+    /// not need a place it can write for the store to start, or to be asked.
+    fn with_list_read<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
+    ) -> io::Result<R> {
+        self.locked(false, f)
+    }
+
+    fn locked<R>(
+        &self,
+        writing: bool,
+        f: impl FnOnce(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
+    ) -> io::Result<R> {
         let _local = lock_of(&self.local);
         let Some(path) = &self.path else {
             let mut mem = self.memory.lock().unwrap_or_else(|e| e.into_inner());
@@ -766,6 +813,18 @@ impl TargetStore {
         // The sidecar lock file: the store is replaced by a rename, so it
         // cannot be the thing that is locked.
         crate::keys::refuse_aliases(path)?;
+        if !writing
+            && matches!(
+                std::fs::symlink_metadata(path),
+                Err(e) if e.kind() == io::ErrorKind::NotFound
+            )
+        {
+            // Nothing to lock against: a writer makes the file only under its
+            // lock, and a read that came before that saw no targets.
+            return Ok(match f(&mut Vec::new()) {
+                Ok((r, _)) | Err(r) => r,
+            });
+        }
         let lock_path = crate::keys::lock_path(path)?;
         if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             // data-inventory: ssh-targets-file
@@ -849,7 +908,7 @@ impl TargetStore {
         if let Some(e) = &self.seed_error {
             return Err(e.clone());
         }
-        match self.with_list(|list| Err(self.resolve(list).map(|_| ()))) {
+        match self.with_list_read(|list| Err(self.resolve(list).map(|_| ()))) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(StoreError::Unavailable(m))) => Err(m),
             Ok(Err(other)) => Err(format!("{other:?}")),
@@ -860,7 +919,7 @@ impl TargetStore {
     /// Every target, by name.
     pub fn list(&self) -> Result<Vec<Target>, StoreError> {
         let mut all = self
-            .with_list(|list| Err(self.resolve(list)))
+            .with_list_read(|list| Err(self.resolve(list)))
             .map_err(Self::io_error)??;
         all.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(all)
@@ -961,18 +1020,32 @@ impl TargetStore {
 /// Run `f` on the store on a blocking thread: it reads and writes a file under
 /// a file lock, which must not stall an async worker. A lost task (a panic) is
 /// the store being unavailable.
+///
+/// At most [`MAX_CALLS`] run or wait at once. A call that cannot get a place
+/// within [`CALL_WAIT`] is refused as [`StoreError::Busy`] and never started,
+/// so a stalled store cannot pile up blocking threads. The place is kept by the
+/// blocking thread until it is done, not by the caller: a caller that gives up
+/// does not free a place the thread still uses.
 pub async fn blocking<T: Send + 'static>(
     store: &std::sync::Arc<TargetStore>,
     f: impl FnOnce(&TargetStore) -> Result<T, StoreError> + Send + 'static,
 ) -> Result<T, StoreError> {
+    let place =
+        match tokio::time::timeout(store.gate_wait, store.gate.clone().acquire_owned()).await {
+            Ok(Ok(place)) => place,
+            _ => return Err(StoreError::Busy),
+        };
     let store = store.clone();
-    tokio::task::spawn_blocking(move || f(&store))
-        .await
-        .unwrap_or_else(|_| {
-            Err(StoreError::Unavailable(
-                "the store task was lost".to_string(),
-            ))
-        })
+    tokio::task::spawn_blocking(move || {
+        let _place = place;
+        f(&store)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(StoreError::Unavailable(
+            "the store task was lost".to_string(),
+        ))
+    })
 }
 
 #[cfg(test)]

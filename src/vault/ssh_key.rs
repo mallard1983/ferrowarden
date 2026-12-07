@@ -190,6 +190,10 @@ pub async fn ssh_key<V: Vault + ?Sized>(
         Err(FerroError::CredentialNotFound(_)) => {
             return Err(SshKeyError::NoPrivateKey(name.to_string()))
         }
+        // Turned on since the plan was made.
+        Err(FerroError::RepromptRequired(_)) => {
+            return Err(SshKeyError::Reprompt(name.to_string()))
+        }
         Err(e) => return Err(SshKeyError::Vault(e)),
     };
     let access = SshKeyAccess {

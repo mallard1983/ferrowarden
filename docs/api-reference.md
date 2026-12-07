@@ -368,7 +368,7 @@ Forgets one captured session of the calling key. `204 No Content`, or `422` (`un
 
 ### `POST /v1/ssh/exec`
 
-> **This endpoint refuses every request today.** It answers `501 Not Implemented` with the code `ssh_not_available` and runs nothing: no connection is made to the target, no credential is read from the vault, and the vault is not asked for the target's SSH key. SSH execution waits for three things that are part of v0.5.0 ([the design](design/ssh-v0.5.0.md), issue #17): the rule engine, which says what an agent may run (#19), the hard gate, which holds whatever the rules say (#97), and the `ferrowarden-exec` wrapper on the target (#98). There is no setting that turns the refusal off. The request, the response and the audit event below are what those pieces will build on; write against them, but do not expect a command to run. The MCP server and the agent skill do not offer a tool for it yet, for the same reason.
+> **This endpoint refuses every request today.** A request that passes the checks before the rules (the key, the body, the command, the placeholders, the target and the key's policy) is answered `501 Not Implemented` with the code `ssh_not_available`; one that fails an earlier check gets that check's own answer (for example `404` `ssh_target_not_found`). Nothing is run either way: no connection is made to the target, no credential is read from the vault, and the vault is not asked for the target's SSH key. SSH execution waits for three things that are part of v0.5.0 ([the design](design/ssh-v0.5.0.md), issue #17): the rule engine, which says what an agent may run (#19), the hard gate, which holds whatever the rules say (#97), and the `ferrowarden-exec` wrapper on the target (#98). There is no setting that turns the refusal off. The request, the response and the audit event below are what those pieces will build on; write against them, but do not expect a command to run. The MCP server and the agent skill do not offer a tool for it yet, for the same reason.
 
 Run one command on an [SSH target](#ssh-targets) the operator defined, as that target's user, and return its output. No shell is involved: `argv` is the program and its arguments, as `execve` takes them.
 
@@ -389,7 +389,7 @@ Run one command on an [SSH target](#ssh-targets) the operator defined, as that t
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `target` | string | yes | The name of an SSH target. |
-| `argv` | array of strings | yes | The program, then its arguments: at least one element, the first not empty, at most 1,024 elements and 256 KiB in all, no NUL byte. **No `{{vault:...}}` or `{{session:...}}` placeholder may appear in `argv`** (`422`, `ssh_placeholder_in_argv`): the arguments of a command are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`. A secret typed into `argv` literally is not recognised, and is recorded in the `ssh_exec` event except where it has a credential-shaped form that is redacted ([events.md](events.md)). |
+| `argv` | array of strings | yes | The program, then its arguments: at least one element, the first not empty, at most 1,024 elements and 256 KiB in all, no NUL byte. **No `{{vault:...}}` or `{{session:...}}` placeholder may appear in `argv`** (`422`, `ssh_placeholder_in_argv`): the arguments of a command are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`. A secret typed into `argv` literally is not recognised, so it is not scrubbed from the output either; the `ssh_exec` event holds no text of `argv` (not the program either), only how many arguments followed the program ([events.md](events.md)). |
 | `stdin` | string | no | Text for the program's standard input, at most 1 MiB. May hold `{{vault:NAME}}` placeholders, replaced just before it is sent (`{{session:...}}` is refused: sessions belong to HTTP origins). `null` is an error. |
 | `timeout_secs` | integer | no | How long the run may take: 1 to 3,600, default 120. When it passes, the channel is closed, which makes the wrapper end the run's processes, and the response says `timed_out`. |
 
@@ -430,11 +430,12 @@ Nothing is fetched and nothing is sent before step 7, and nothing after it is re
 | `403 Forbidden` | The key's policy does not cover the target's SSH key item or a credential in `stdin` |
 | `404 Not Found` | `ssh_target_not_found` |
 | `422 Unprocessable Entity` | `ssh_placeholder_in_argv`, or a malformed placeholder in `stdin` |
-| `501 Not Implemented` | `ssh_not_available`: every well-formed request, today |
+| `503 Service Unavailable` | `ssh_targets_busy`: too many lookups of the SSH target store were already waiting (a stalled or heavily used store); the request was not started. Retry shortly. The admin endpoints for SSH targets can answer the same |
+| `501 Not Implemented` | `ssh_not_available`: every request that passes the checks above, today (a request that fails an earlier check gets that check's own code) |
 
 When a run is possible, these join them: `409` `ssh_refused` (the wrapper ran nothing: `reason` is `target_busy` or `unsettled`), `403` `ssh_refused` (`protected_container`, `uid0`), and `502` `ssh_failed` (no connection, a host key that is not pinned, a key the server declined, an answer that is not the protocol) or `ssh_refused` for any other reason.
 
-Every request that got past authentication and had a readable body is recorded as one [`ssh_exec` event](events.md): the target, the program (`argv[0]`) and the number of arguments, never the arguments themselves (a literal secret in them could not be recognised), the credential names, the outcome. Never `stdin`, environment values or output. A body that cannot be parsed is a `request_rejected` event, as for a forward.
+Every request that got past authentication and had a readable body is recorded as one [`ssh_exec` event](events.md): the target, the number of arguments after the program, the credential names, the outcome. Nothing the agent typed in `argv` is recorded, the program included: a literal secret there could not be recognised, so it could not be kept out of the event. Once rules exist the event will name the rule that matched and the program as that rule, which the operator wrote, names it. Never `stdin`, environment values or output. A body that cannot be parsed is a `request_rejected` event, as for a forward.
 
 ---
 

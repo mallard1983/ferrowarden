@@ -515,6 +515,12 @@ pub fn ssh_key_text(keys: &Keys<'_>, c: &RawCipher, label: &str) -> FerroResult<
         .as_ref()
         .filter(|_| is_ssh_key(c))
         .ok_or_else(|| not_found(label))?;
+    // The listing refuses an item with re-prompt on, but the caller may hold
+    // a plan from before an operator turned it on and synced. The current
+    // cipher is checked here, before anything of it is decrypted.
+    if c.reprompt != 0 {
+        return Err(FerroError::RepromptRequired(label.to_string()));
+    }
     let key = item_key(keys, c).map_err(unreadable)?;
     let private = ssh
         .private_key

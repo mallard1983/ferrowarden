@@ -6898,12 +6898,21 @@ async fn test_listing_matches_the_seed_data() {
         if !d["unavailable"].as_str().is_some_and(|u| u.contains("SSH")) {
             problems.push(format!("{name}: SSH key item without its reason"));
         }
-        for k in ["placeholders", "fields", "bound_to"] {
-            if d.get(k)
-                .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-            {
-                problems.push(format!("{name}: SSH key item lists `{k}`"));
-            }
+        // The members of the detailed listing are `placeholder` (a string),
+        // `fields` (an object of name to placeholder) and `bound_to` (an
+        // array). An SSH key item offers none of them.
+        if d.get("placeholder").is_some() {
+            problems.push(format!("{name}: SSH key item lists a `placeholder`"));
+        }
+        if d.get("fields")
+            .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+        {
+            problems.push(format!("{name}: SSH key item lists `fields`"));
+        }
+        if d.get("bound_to")
+            .is_some_and(|v| !v.as_array().is_some_and(|a| a.is_empty()))
+        {
+            problems.push(format!("{name}: SSH key item lists `bound_to`"));
         }
     }
     for name in seed_not_offered() {

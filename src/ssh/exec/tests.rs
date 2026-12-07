@@ -94,14 +94,18 @@ struct Seen {
     /// Connections accepted, and channels the client closed.
     connections: AtomicUsize,
     closes: AtomicUsize,
+    /// Connections that have ended, however they ended.
+    ended: AtomicUsize,
+    /// When the first session channel was opened.
+    channel_opened: Mutex<Option<Instant>>,
 }
 
 struct Handler {
     script: Script,
     seen: Arc<Seen>,
     accept_exec: bool,
-    /// How long the exec request waits before it is answered.
-    exec_delay: Duration,
+    /// When set, the exec request is not answered until this is released.
+    hold_exec: Option<Arc<tokio::sync::Notify>>,
     buffer: Vec<u8>,
 }
 
@@ -130,6 +134,11 @@ impl server::Handler for Handler {
         reply: server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.seen
+            .channel_opened
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
         reply.accept().await;
         Ok(())
     }
@@ -141,8 +150,8 @@ impl server::Handler for Handler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.seen.commands.lock().unwrap().push(data.to_vec());
-        if !self.exec_delay.is_zero() {
-            tokio::time::sleep(self.exec_delay).await;
+        if let Some(hold) = &self.hold_exec {
+            hold.notified().await;
         }
         if self.accept_exec {
             session.channel_success(channel)?;
@@ -222,13 +231,13 @@ async fn serve(
     accept_exec: bool,
     script: impl Fn(&Request) -> Reply + Send + Sync + 'static,
 ) -> TestServer {
-    serve_after(accept_exec, Duration::ZERO, script).await
+    serve_holding(accept_exec, None, script).await
 }
 
-/// [`serve`], answering the exec request only after `exec_delay`.
-async fn serve_after(
+/// [`serve`], answering the exec request only when `hold_exec` is notified.
+async fn serve_holding(
     accept_exec: bool,
-    exec_delay: Duration,
+    hold_exec: Option<Arc<tokio::sync::Notify>>,
     script: impl Fn(&Request) -> Reply + Send + Sync + 'static,
 ) -> TestServer {
     let host_key = ed25519();
@@ -267,11 +276,15 @@ async fn serve_after(
                     script: script.clone(),
                     seen: seen.clone(),
                     accept_exec,
-                    exec_delay,
+                    hold_exec: hold_exec.clone(),
                     buffer: Vec::new(),
                 };
                 if let Ok(session) = server::run_stream(config.clone(), stream, handler).await {
-                    tokio::spawn(session);
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let _ = session.await;
+                        seen.ended.fetch_add(1, Ordering::SeqCst);
+                    });
                 }
             }
         }
@@ -288,6 +301,17 @@ async fn serve_after(
 async fn closed(server: &TestServer) -> bool {
     for _ in 0..100 {
         if server.seen.closes.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Wait (a few seconds at most) for `count` connections to have ended.
+async fn ended(server: &TestServer, count: usize) -> bool {
+    for _ in 0..100 {
+        if server.seen.ended.load(Ordering::SeqCst) >= count {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -322,7 +346,7 @@ async fn user_key() -> SshKeyMaterial {
 
 fn opts(cap: usize) -> Options {
     Options {
-        profile: Profile::Compatible,
+        class_profile: Profile::Compatible,
         timeout: Duration::from_secs(20),
         connect_timeout: Duration::from_secs(20),
         ceiling: 1 << 20,
@@ -694,6 +718,156 @@ async fn what_a_timed_out_run_printed_is_returned_but_not_the_start_of_a_secret(
     assert!(!outcome.stdout.body.contains(&secret[..6]));
 }
 
+#[tokio::test]
+async fn a_partial_secret_is_held_back_when_the_wrapper_reports_the_timeout() {
+    let secret = random_secret();
+    let started = format!("started\nkey=ok {}", &secret[..6]);
+    let server = serve(true, move |_| {
+        // The wrapper stopped the command inside the secret and says so.
+        Reply::frames(&[
+            ResponseFrame::stdout(started.as_bytes()),
+            ResponseFrame::End {
+                exit: ExitStatus::Signal(9),
+                timed_out: true,
+                ended_cleanly: true,
+                bind_file_sha384: None,
+            },
+        ])
+    })
+    .await;
+    let secrets = [Secret::redacted(&secret)];
+    let outcome = run_on(
+        &server,
+        command(&["sleep", "1000"], b""),
+        &secrets,
+        &opts(1 << 16),
+    )
+    .await
+    .unwrap();
+    assert!(outcome.timed_out);
+    assert_eq!(outcome.stdout.body, "started\nkey=ok ");
+    assert!(outcome.truncated);
+}
+
+#[test]
+fn a_secret_that_starts_with_itself_is_not_given_out_by_halves() {
+    let secrets = [Secret::redacted("abcdabcd")];
+    // The stream ends in all of it, and in its first half: the half is not
+    // given out, and neither is the whole.
+    let stream = b"out abcdabcd";
+    assert_eq!(partial_secret_tail(stream, &secrets), 4);
+    assert_eq!(releasable_len(stream, &secrets), 4);
+    // A secret that was written out before more output is not in the way.
+    let later = b"abcdabcd and more";
+    assert_eq!(releasable_len(later, &secrets), later.len());
+    // The tail on its own, with no whole secret before it.
+    assert_eq!(releasable_len(b"out abcd", &secrets), 4);
+    // Overlapping secrets: leaving out the first moves the cut into the
+    // second, which is left out too.
+    let two = [Secret::redacted("xxabcd"), Secret::redacted("cdefgh")];
+    assert_eq!(releasable_len(b"ok xxabcdefg", &two), 3);
+    assert_eq!(releasable_len(b"nothing here", &secrets), 12);
+}
+
+#[tokio::test]
+async fn a_timed_out_run_that_ends_in_a_whole_self_overlapping_secret_gives_none_of_it() {
+    let secret = "abcdabcd".to_string();
+    let server = serve(true, |_| {
+        Reply::frames(&[ResponseFrame::stdout(b"started abcdabcd")]).then(Tail::Hang)
+    })
+    .await;
+    let mut options = opts(1 << 16);
+    options.timeout = Duration::from_secs(4);
+    let secrets = [Secret::redacted(&secret)];
+    let outcome = run_on(
+        &server,
+        command(&["sleep", "1000"], b""),
+        &secrets,
+        &options,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.timed_out);
+    assert_eq!(outcome.stdout.body, "started ");
+    assert!(!outcome.stdout.body.contains("abcd"));
+}
+
+#[tokio::test]
+async fn the_connection_is_closed_when_the_run_returns_and_when_the_socket_is_shut() {
+    let server = serve(true, |_| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    run_on(&server, command(&["ls"], b""), &[], &opts(100))
+        .await
+        .unwrap();
+    assert!(ended(&server, 1).await, "the server never saw the end");
+
+    // With no disconnect sent at all, the shutdown alone ends the connection
+    // for the server: the case of a teardown that cannot complete.
+    let o = opts(100);
+    let target = target_for(&server, &server.host_key);
+    let key = user_key().await;
+    let mut connected = connect(&Params {
+        host: &target.host,
+        port: target.port,
+        user: &target.user,
+        key: key.key.clone(),
+        pins: &target.pins,
+        profile: o.class_profile,
+        class: class_of(&key),
+        timeout: o.connect_timeout,
+    })
+    .await
+    .unwrap();
+    connected.shutdown_socket();
+    assert!(ended(&server, 2).await, "the server never saw the EOF");
+    drop(connected);
+}
+
+#[tokio::test]
+async fn bytes_after_a_refusal_are_refused_in_the_same_message_or_the_next() {
+    let refused = || ResponseFrame::Refused {
+        reason: ReasonCode::TargetBusy,
+        message: "busy".into(),
+    };
+    let whole = stream(&[refused()]).len();
+    for piece in [0, whole] {
+        let server = serve(true, move |_| {
+            let mut bytes = stream(&[refused()]);
+            bytes.extend_from_slice(b"more output");
+            Reply {
+                bytes,
+                piece,
+                tail: Tail::Finish,
+            }
+        })
+        .await;
+        let err = run_on(&server, command(&["ls"], b""), &[], &opts(100))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecError::Protocol(FrameError::DataAfterFinal)),
+            "piece {piece}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_is_not_trusted_until_the_stream_has_ended() {
+    let server = serve(true, |_| {
+        Reply::frames(&[ResponseFrame::Refused {
+            reason: ReasonCode::TargetBusy,
+            message: "busy".into(),
+        }])
+        .then(Tail::Hang)
+    })
+    .await;
+    let mut options = opts(100);
+    options.timeout = Duration::from_millis(500);
+    let err = run_on(&server, command(&["ls"], b""), &[], &options)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecError::Timeout { .. }), "{err:?}");
+}
+
 #[test]
 fn the_tail_that_could_begin_a_secret_is_found() {
     let secret = "abcdefghij".to_string();
@@ -718,17 +892,26 @@ fn the_tail_that_could_begin_a_secret_is_found() {
 
 #[tokio::test]
 async fn the_run_limit_starts_when_the_channel_opens_and_covers_the_acknowledgement() {
-    // The wrapper takes longer to acknowledge than the run may last in all.
-    let server = serve_after(true, Duration::from_millis(1500), |_| {
+    // The wrapper never acknowledges (until the test lets it): the run limit
+    // is what ends the wait, and the connection limit is far past it.
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let server = serve_holding(true, Some(hold.clone()), |_| {
         Reply::frames(&[end(ExitStatus::Code(0))])
     })
     .await;
     let mut options = opts(100);
     options.timeout = Duration::from_millis(600);
-    let began = Instant::now();
-    let err = run_on(&server, command(&["ls"], b""), &[], &options)
-        .await
-        .unwrap_err();
+    // The hang guard is separate from the limit under test: the time the key
+    // setup, the connection and the authentication take is not measured, and
+    // a run that ignores its limit fails here and not by waiting for ever.
+    let err = tokio::time::timeout(
+        Duration::from_secs(30),
+        run_on(&server, command(&["ls"], b""), &[], &options),
+    )
+    .await
+    .expect("the run did not return after its time limit")
+    .unwrap_err();
+    let returned = Instant::now();
     assert!(
         matches!(
             err,
@@ -738,8 +921,14 @@ async fn the_run_limit_starts_when_the_channel_opens_and_covers_the_acknowledgem
         ),
         "{err:?}"
     );
-    assert!(began.elapsed() < Duration::from_millis(1400));
+    // Counted from the channel opening, as the limit is. It ended by the run
+    // limit and not by the (20 s) connection limit.
+    let opened = server.seen.channel_opened.lock().unwrap().unwrap();
+    let waited = returned - opened;
+    assert!(waited >= Duration::from_millis(500), "{waited:?}");
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
     assert!(server.seen.requests.lock().unwrap().is_empty());
+    hold.notify_one();
 }
 
 #[tokio::test]
@@ -881,6 +1070,36 @@ async fn a_host_key_that_is_not_pinned_fails_before_anything_is_sent() {
         FerroError::from(err).status_code(),
         axum::http::StatusCode::BAD_GATEWAY
     );
+}
+
+#[tokio::test]
+async fn a_target_that_asks_for_a_stricter_profile_is_never_connected_more_weakly() {
+    let server = serve(true, |_| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    // The class is `compatible` and the target asks for `cnsa2`: the run
+    // connects under the stricter, which does not allow this host key, so it
+    // is refused before a connection is made.
+    let mut target = target_for(&server, &server.host_key);
+    target.profile = Some(Profile::Cnsa2);
+    let err = run(
+        &target,
+        &user_key().await,
+        command(&["ls"], b"stdin that must not leave"),
+        &[],
+        &opts(100),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ExecError::Connect(SshError::PinNotAllowed {
+                profile: "cnsa2",
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(server.seen.connections.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

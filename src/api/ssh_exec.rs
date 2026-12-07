@@ -35,15 +35,15 @@
 //! cannot be parsed gets a `request_rejected` event instead, exactly as for
 //! `POST /v1/forward`: there is no command to describe.
 //!
-//! The event does **not** hold the arguments. A literal secret in argv (a
-//! bare password, or a token split across two arguments) is not something
-//! Ferrowarden can recognise, so no scrubbing of the arguments could keep
-//! one out of the audit log, and a refused request would put it there too.
-//! The event records the program (`argv[0]`, scrubbed by the general
-//! credential patterns and cut, like every agent-supplied string in an event, to 128 characters) and the number of
-//! arguments; once rules exist (#19) it also names the rule that matched,
-//! which the operator wrote. Agents pass secrets as `{{vault:...}}`
-//! placeholders in stdin, never in argv.
+//! The event holds **no text of argv at all**, the program included. A
+//! literal secret in argv (a bare password, a token split across two
+//! arguments, or a program name that is one) is not something Ferrowarden can
+//! recognise, so no scrubbing could keep it out of the audit log, and a
+//! refused request would put it there too. The event records only `args`, how
+//! many arguments followed the program (a number); once rules exist (#19) it
+//! also records the name of the rule that matched and the program as that
+//! rule, which the operator wrote, names it. Agents pass secrets as
+//! `{{vault:...}}` placeholders in stdin, never in argv.
 
 use axum::{extract::State, http::HeaderMap, Json};
 use serde::{Deserialize, Serialize};
@@ -56,11 +56,9 @@ use zeroize::Zeroizing;
 use crate::api::credentials::authenticate_agent;
 use crate::api::strict_json::StrictJson;
 use crate::error::{FerroError, FerroResult};
-use crate::events::schema::MAX_FIELD_CHARS;
 use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::proxy::placeholder::{self, Collected, Placeholder};
-use crate::proxy::scrub::scrub_response_with;
 use crate::ssh::exec::{
     ExecOutcome, DEFAULT_TIMEOUT_SECS, MAX_ARGV, MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
 };
@@ -138,8 +136,6 @@ impl From<ExecOutcome> for ExecResponse {
 struct Audit {
     /// The target as sent (written out through [`name_for_event`]).
     target: String,
-    /// `argv[0]` as sent, or empty when argv is.
-    program: String,
     /// How many arguments followed the program.
     args: usize,
     timeout_secs: Option<u64>,
@@ -167,7 +163,6 @@ pub async fn exec(
 
     let mut audit = Audit {
         target: payload.target.clone(),
-        program: payload.argv.first().cloned().unwrap_or_default(),
         args: payload.argv.len().saturating_sub(1),
         ..Audit::default()
     };
@@ -308,21 +303,15 @@ async fn find_target(state: &Arc<AppState>, name: &str) -> FerroResult<Target> {
 /// The event of a request, before its outcome. Never stdin, never
 /// environment values, never output.
 fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent {
-    // Only the program, scrubbed whole and then cut, so a token is never
-    // cut in two with its first half left in the event; the arguments are
-    // counted, not recorded (see the module comment).
-    let program = scrub_response_with(&audit.program, &[]);
+    // No text of argv: the arguments are counted, and the program is not
+    // recorded either (see the module comment).
     let mut event = SecurityEvent::new(Action::SshExec)
         .request(ctx)
         .key(agent)
         .credentials(&audit.credentials)
         .duration(ctx.started.elapsed())
         .detail_str("target", name_for_event(&audit.target))
-        .detail_str("program", &program)
         .detail("args", audit.args);
-    if program.chars().count() > MAX_FIELD_CHARS {
-        event = event.detail("program_truncated", true);
-    }
     if let Some(timeout) = audit.timeout_secs {
         event = event.detail("timeout_secs", timeout);
     }

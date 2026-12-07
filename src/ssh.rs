@@ -151,6 +151,21 @@ pub struct Params<'a> {
 pub struct Connected {
     pub handle: Handle<Client>,
     pub negotiated: Negotiated,
+    /// A way to close the TCP connection from here. The library's session
+    /// task owns the socket, and a disconnect only queues a message for it: a
+    /// peer that stopped reading can keep that task, and so the socket, open
+    /// after the caller has given up on it. Dropping this shuts the socket
+    /// down as well.
+    closer: SocketCloser,
+}
+
+impl Connected {
+    /// Shut the TCP connection down now, whether or not the session task has
+    /// finished: the task's read then ends, and it closes its own copy of the
+    /// socket. The peer sees the end of the stream.
+    pub fn shutdown_socket(&mut self) {
+        self.closer.shutdown();
+    }
 }
 
 impl fmt::Debug for Connected {
@@ -222,23 +237,18 @@ pub async fn connect(p: &Params<'_>) -> Result<Connected, SshError> {
         })
         .await;
         let attempt = match attempt {
-            Ok(Ok((connected, closer))) => {
-                match &connected {
-                    // The session lives on; the socket is not closed.
-                    Ok(_) => closer.disarm(),
-                    // A failed key exchange ends the task by itself; closing
-                    // is harmless and makes sure.
-                    Err(_) => drop(closer),
-                }
-                Ok(connected)
-            }
+            // A session that lives on keeps its closer (it goes on to the
+            // `Connected`); a failed key exchange ends the task by itself,
+            // and dropping the closer here closes the socket as well, to make
+            // sure.
+            Ok(Ok((connected, closer))) => Ok(connected.map(|handle| (handle, closer))),
             // The socket could not be made.
             Ok(Err(e)) => Ok(Err(e)),
             // Dropping the `closer` with the future shut the socket down.
             Err(elapsed) => Err(elapsed),
         };
-        let mut handle = match attempt {
-            Ok(Ok(handle)) => handle,
+        let (mut handle, closer) = match attempt {
+            Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
                 let state = state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.strict_refused {
@@ -279,13 +289,24 @@ pub async fn connect(p: &Params<'_>) -> Result<Connected, SshError> {
         )
         .await;
         match authenticated {
-            Ok(Ok(())) => return Ok(Connected { handle, negotiated }),
+            Ok(Ok(())) => {
+                return Ok(Connected {
+                    handle,
+                    negotiated,
+                    closer,
+                })
+            }
+            // Where authentication fails the disconnect only queues a
+            // message, and the session task may not get to send it: the
+            // socket is shut down as well, so that it does not stay open.
             Ok(Err(e)) => {
                 close(&handle).await;
+                drop(closer);
                 return Err(e);
             }
             Err(_) => {
                 close(&handle).await;
+                drop(closer);
                 return Err(SshError::Timeout {
                     what: "authentication",
                 });
@@ -294,7 +315,7 @@ pub async fn connect(p: &Params<'_>) -> Result<Connected, SshError> {
     }
 }
 
-/// Shuts the socket down when dropped, unless disarmed. The session task of
+/// Shuts the socket down when dropped, or when asked to. The session task of
 /// the SSH library reads from its own copy of the socket; a shutdown ends that
 /// read, and the task then ends and closes its copy. This is what stops a
 /// peer that sends its identification and then says nothing from keeping
@@ -302,16 +323,16 @@ pub async fn connect(p: &Params<'_>) -> Result<Connected, SshError> {
 struct SocketCloser(Option<std::net::TcpStream>);
 
 impl SocketCloser {
-    fn disarm(mut self) {
-        self.0 = None;
+    fn shutdown(&mut self) {
+        if let Some(socket) = self.0.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
 impl Drop for SocketCloser {
     fn drop(&mut self) {
-        if let Some(socket) = self.0.take() {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
+        self.shutdown();
     }
 }
 

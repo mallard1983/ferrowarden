@@ -156,6 +156,7 @@ pub(crate) fn api_error(e: StoreError) -> FerroError {
             "there are as many SSH targets as the store holds ({})",
             targets::MAX_TARGETS
         )),
+        StoreError::Busy => FerroError::SshTargetsBusy,
         StoreError::Unavailable(why) => {
             tracing::error!("SSH targets: {why}");
             FerroError::Internal(format!("SSH target store: {why}"))

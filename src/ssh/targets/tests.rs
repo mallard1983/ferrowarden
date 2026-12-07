@@ -1192,3 +1192,66 @@ async fn the_blocking_helper_runs_the_call() {
         Err(StoreError::NotFound)
     );
 }
+
+#[test]
+fn reading_a_store_with_no_file_makes_nothing_and_only_a_write_does() {
+    let dir = tempfile::tempdir().unwrap();
+    // The directory of the file is not there either: a deployment with no
+    // targets must not need to be able to make it, to start or to be asked.
+    let place = dir.path().join("not_yet");
+    let path = place.join("ssh_targets.json");
+    let store = TargetStore::new(Some(path.clone()), Profile::Compatible, &[]);
+    assert_eq!(store.check(), Ok(()));
+    assert_eq!(store.list().unwrap(), Vec::new());
+    assert_eq!(store.get("a").unwrap_err(), StoreError::NotFound);
+    assert!(!place.exists(), "a read made the directory or a file in it");
+
+    store
+        .create(&spec("a", "a.lab", "agent", &ed25519()), Utc::now())
+        .unwrap();
+    assert!(path.exists());
+    assert!(place.join("ssh_targets.json.lock").exists());
+    assert_eq!(store.get("a").unwrap().name, "a");
+}
+
+// The store's lock is held across the awaits on purpose: that is the stall.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn calls_beyond_the_bound_are_refused_quickly_and_not_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        file_store(&dir).with_call_limit(2, std::time::Duration::from_millis(100)),
+    );
+    // Hold the store's own lock, as a stalled file would: every call that
+    // starts now waits on it.
+    let held = store.local.lock().unwrap();
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move { blocking(&store, |s| s.list()).await })
+        })
+        .collect();
+    // Let both take their places.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let began = std::time::Instant::now();
+    let refused = blocking(&store, |s| s.get("a")).await;
+    assert_eq!(refused.unwrap_err(), StoreError::Busy);
+    assert!(began.elapsed() < std::time::Duration::from_secs(2));
+    let api = crate::api::ssh_targets::api_error(StoreError::Busy);
+    assert_eq!(
+        api.status_code(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(api.create_code(), Some("ssh_targets_busy"));
+
+    // Released, the two that were in go through, and a new call is served.
+    drop(held);
+    for w in waiting {
+        assert!(w.await.unwrap().is_ok());
+    }
+    assert_eq!(
+        blocking(&store, |s| s.get("a")).await.unwrap_err(),
+        StoreError::NotFound
+    );
+}

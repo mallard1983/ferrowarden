@@ -383,7 +383,7 @@ async fn a_valid_request_is_refused_with_ssh_not_available_and_recorded() {
     );
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["target"], "docker1-ro");
-    assert_eq!(d["program"], "docker");
+    assert!(d.get("program").is_none(), "the program is not recorded");
     assert_eq!(d["args"], 2);
     assert!(d.get("argv").is_none(), "the arguments are never recorded");
     assert_eq!(d["timeout_secs"], 30);
@@ -441,7 +441,7 @@ async fn a_locked_vault_changes_nothing_because_nothing_is_read() {
 }
 
 #[tokio::test]
-async fn the_default_timeout_and_a_long_program_are_recorded_cut() {
+async fn the_default_timeout_is_recorded_and_no_long_argument_is() {
     let s = setup().await;
     let mut argv: Vec<String> = vec!["p".repeat(300)];
     argv.extend((0..99).map(|i| format!("{i}-{}", "y".repeat(300))));
@@ -451,9 +451,9 @@ async fn the_default_timeout_and_a_long_program_are_recorded_cut() {
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["timeout_secs"], 120);
     assert_eq!(d["args"], 99);
-    assert_eq!(d["program"].as_str().unwrap().chars().count(), 128);
-    assert_eq!(d["program_truncated"], true);
-    assert!(!all_events_text(&s.state).contains("yyyy"));
+    assert!(d.get("program").is_none() && d.get("program_truncated").is_none());
+    let text = all_events_text(&s.state);
+    assert!(!text.contains("yyyy") && !text.contains("pppp"));
 }
 
 // A literal secret in argv can't be recognised: a bare password, a token in
@@ -484,7 +484,7 @@ async fn no_argument_reaches_the_event_whatever_it_holds() {
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
-    assert_eq!(d["program"], "mysql");
+    assert!(d.get("program").is_none());
     assert_eq!(d["args"], 7);
     let text = all_events_text(&s.state);
     assert!(!text.contains(&bare));
@@ -492,19 +492,40 @@ async fn no_argument_reaches_the_event_whatever_it_holds() {
     assert!(!text.contains("--password"));
 }
 
-// The program is the one part recorded, so it is scrubbed by the credential
-// patterns, whole and before the cut.
+// The program is no more recordable than the arguments: an agent can type a
+// secret there as easily, and a bare one matches no credential pattern. It
+// reaches no event, on a refused request either.
 #[tokio::test]
-async fn a_credential_shaped_program_is_redacted_before_the_cut() {
-    let s = setup().await;
-    let token = random_secret();
-    let program = format!("Bearer {token}{}", "z".repeat(300));
-    let (status, _) = exec(&s, json!({ "target": "docker1-ro", "argv": [program] })).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    let e = one_event(&s.state);
-    assert_eq!(e["ferrowarden"]["details"]["program"], "Bearer [REDACTED]");
-    assert_eq!(e["ferrowarden"]["details"]["args"], 0);
-    assert!(!all_events_text(&s.state).contains(&token));
+async fn the_program_reaches_no_event_either_whatever_it_holds() {
+    for refuse_early in [false, true] {
+        let s = setup().await;
+        let bare = random_secret();
+        let other = random_secret();
+        // One request that is refused for want of a rule, and one that is
+        // refused before that, for an unknown target.
+        let target = if refuse_early {
+            "no-such-target"
+        } else {
+            "docker1-ro"
+        };
+        let (status, _) = exec(
+            &s,
+            json!({ "target": target, "argv": [bare, "--flag", other] }),
+        )
+        .await;
+        assert!(
+            status == StatusCode::NOT_IMPLEMENTED || status == StatusCode::NOT_FOUND,
+            "{status}"
+        );
+        let e = one_event(&s.state);
+        let d = &e["ferrowarden"]["details"];
+        assert!(d.get("program").is_none() && d.get("program_truncated").is_none());
+        assert_eq!(d["args"], 2);
+        let text = all_events_text(&s.state);
+        assert!(!text.contains(&bare), "{text}");
+        assert!(!text.contains(&other), "{text}");
+        assert!(!text.contains("--flag"), "{text}");
+    }
 }
 
 // Many placeholders in stdin: the event lists the key item first, then the
@@ -545,6 +566,23 @@ async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_che
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
     assert!(j["error"].as_str().unwrap().contains("item_099"));
+
+    // The same with more permitted names before the refused one than the
+    // event can list: the refusal is on a credential past the 64th.
+    let (_, wide) =
+        make_agent_with(&s.app, "wide", r#"["docker1_*","item_*"]"#, r#"["GET"]"#).await;
+    let mut many: String = (0..70)
+        .map(|i| format!("{{{{vault:item_{i:03}}}}}"))
+        .collect();
+    many.push_str("{{vault:forbidden_thing}}");
+    let (status, j) = exec_as(
+        &s.app,
+        &wide,
+        json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": many }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert!(j["error"].as_str().unwrap().contains("forbidden_thing"));
 }
 
 #[tokio::test]

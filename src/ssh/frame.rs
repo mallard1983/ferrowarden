@@ -460,33 +460,35 @@ impl Request {
                 max: limits.max_body as u64,
             });
         }
-        let mut body = Zeroizing::new(Vec::with_capacity(size));
+        // One buffer, wiped on drop: the header, the body length (known from
+        // the size above) and then the fields are written straight into it,
+        // so no body-sized second copy of the stdin is ever made.
+        let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN + 4 + size));
+        out.extend_from_slice(&header(REQUEST_MAGIC));
+        put_u32(&mut out, size)?;
         for a in &self.argv {
-            put_field(&mut body, tag::ARGV, a)?;
+            put_field(&mut out, tag::ARGV, a)?;
         }
         if let Some(cwd) = &self.cwd {
-            put_field(&mut body, tag::CWD, cwd)?;
+            put_field(&mut out, tag::CWD, cwd)?;
         }
         for var in &self.env {
-            body.push(tag::ENV);
-            put_u32(&mut body, 4 + var.name.len() + var.value.len())?;
-            put_u32(&mut body, var.name.len())?;
-            body.extend_from_slice(&var.name);
-            body.extend_from_slice(&var.value);
+            out.push(tag::ENV);
+            put_u32(&mut out, 4 + var.name.len() + var.value.len())?;
+            put_u32(&mut out, var.name.len())?;
+            out.extend_from_slice(&var.name);
+            out.extend_from_slice(&var.value);
         }
         // Stdin is always sent, even empty, so the receiver never has to guess.
-        put_field(&mut body, tag::STDIN, &self.stdin)?;
-        if body.len() > limits.max_body {
-            return Err(FrameError::TooLarge {
-                what: "the request body",
-                len: body.len() as u64,
-                max: limits.max_body as u64,
+        put_field(&mut out, tag::STDIN, &self.stdin)?;
+        // What was written is what the length said; a difference would be a
+        // mistake in `body_len`, and a message that lies about its length is
+        // not sent.
+        if out.len() != HEADER_LEN + 4 + size {
+            return Err(FrameError::Malformed {
+                what: "the request body is not the length worked out for it",
             });
         }
-        let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN + 4 + body.len()));
-        out.extend_from_slice(&header(REQUEST_MAGIC));
-        put_u32(&mut out, body.len())?;
-        out.extend_from_slice(&body);
         Ok(out)
     }
 

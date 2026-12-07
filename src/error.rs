@@ -209,6 +209,9 @@ pub enum FerroError {
     #[error("SSH target conflict: {0}. Nothing was changed.")]
     SshTargetConflict(String),
 
+    #[error("The SSH target store is busy; try again shortly. Nothing was changed.")]
+    SshTargetsBusy,
+
     #[error("That SSH target is defined in the configuration file ([[ssh.targets]]) and cannot be changed through the API. Change it there. Nothing was changed.")]
     SshTargetReadOnly,
 
@@ -312,6 +315,7 @@ impl FerroError {
             FerroError::SshTargetNotFound => Some("ssh_target_not_found"),
             FerroError::SshTargetConflict(_) => Some("ssh_target_conflict"),
             FerroError::SshTargetReadOnly => Some("ssh_target_read_only"),
+            FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
             FerroError::SshNotAvailable => Some("ssh_not_available"),
             FerroError::SshPlaceholderInArgv => Some("ssh_placeholder_in_argv"),
             FerroError::SshRefused { .. } => Some("ssh_refused"),
@@ -325,7 +329,9 @@ impl FerroError {
             FerroError::VaultLocked => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::UnlockFailed(_) => (StatusCode::UNAUTHORIZED, self.to_string()),
             FerroError::CredentialNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
-            FerroError::VaultUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+            FerroError::VaultUnavailable | FerroError::SshTargetsBusy => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+            }
             FerroError::AmbiguousCredential(_) => (StatusCode::CONFLICT, self.to_string()),
             FerroError::CredentialHostNotAllowed { .. } => {
                 (StatusCode::FORBIDDEN, self.to_string())

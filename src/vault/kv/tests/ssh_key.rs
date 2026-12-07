@@ -409,3 +409,43 @@ async fn approval_added_between_listing_and_read_refuses_the_key_and_unchanged_r
         Err(SshKeyError::AccessChanged(_))
     ));
 }
+
+// The served view is what the caller's plan was made from. An ordinary read
+// whose live metadata matches the request but whose served view has since
+// been refreshed to "SSH key only" must be refused: the value may have been
+// formed before that refresh, and an SSH-only item is never sent to a host.
+#[tokio::test]
+async fn an_ordinary_read_is_refused_when_the_served_view_became_ssh_only_but_live_is_ordinary() {
+    let key = generate(Algorithm::Ed25519);
+    let r = rig().await;
+    r.mock.put(
+        "agents/k",
+        json!({ "password": random_secret() }),
+        bound(API),
+    );
+    let r = r.synced().await;
+    let id = r.id("k").await;
+
+    // Marked as an SSH key (the binding stays) and published by a sync.
+    r.mock
+        .bump("agents/k", json!({ "private_key": openssh(&key) }));
+    r.mock.with(|s| {
+        s.secrets.get_mut("agents/k").unwrap().custom = Some(json!({
+            "ferrowarden_kind": "ssh_key", "ferrowarden_uris": API
+        }))
+    });
+    r.vault.sync().await.unwrap();
+    assert_eq!(r.listing().await.map["k"][0].kind, ItemKind::SshKey);
+
+    // The live metadata is ordinary again, with the same binding and no
+    // approval: only the kind of the served view differs from the request.
+    r.mock
+        .with(|s| s.secrets.get_mut("agents/k").unwrap().custom = Some(bound(API)));
+    assert!(matches!(
+        r.vault
+            .inner
+            .check_unchanged(&id, "k", "agents/k", None, false)
+            .await,
+        Err(FerroError::CredentialChanged(_))
+    ));
+}

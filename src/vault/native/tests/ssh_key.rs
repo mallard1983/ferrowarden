@@ -283,3 +283,33 @@ async fn approval_added_between_listing_and_read_refuses_the_key_and_unchanged_r
         KeyClass::Write
     );
 }
+
+#[tokio::test]
+async fn reprompt_turned_on_after_listing_refuses_the_key_before_it_is_decrypted() {
+    let key = generate(Algorithm::Ed25519);
+    let h = with_items(|a| vec![ssh_item("s1", &a.user, "k", &openssh(&key), None)]).await;
+    let planned = h.vault.list_credentials().await.unwrap();
+    assert!(ssh_key(&h.vault, &planned.map, "k").await.is_ok());
+
+    // The operator turns re-prompt on and a sync brings it in; the caller
+    // still holds the plan. The key text is made unreadable as well, so that
+    // an attempt to decrypt it would fail with another error than this one.
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.revision += 1;
+        let item = m.ciphers.iter_mut().find(|c| c["id"] == "s1").unwrap();
+        item["reprompt"] = json!(1);
+        item["sshKey"]["privateKey"] = json!("2.not|decryptable|text");
+    }
+    h.vault.sync().await.unwrap();
+    assert!(matches!(
+        ssh_key(&h.vault, &planned.map, "k").await,
+        Err(SshKeyError::Reprompt(_))
+    ));
+    // A fresh listing refuses the item without reading it.
+    let fresh = h.vault.list_credentials().await.unwrap();
+    assert!(matches!(
+        ssh_key(&h.vault, &fresh.map, "k").await,
+        Err(SshKeyError::Reprompt(_))
+    ));
+}

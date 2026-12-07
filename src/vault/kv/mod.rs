@@ -1184,6 +1184,7 @@ impl Inner {
                 && now.approval_required == served.approval
                 && now.approval_cap == served.cap
                 && now.ssh_key == ssh_key
+                && served.ssh_key == ssh_key
         });
         if let (true, Some(access)) = (unchanged, access) {
             Ok(access)

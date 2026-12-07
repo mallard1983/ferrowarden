@@ -817,6 +817,7 @@ impl From<&FerroError> for Reason {
             FerroError::SshTargetConflict(_) | FerroError::SshTargetReadOnly => {
                 Reason::SshTargetConflict
             }
+            FerroError::SshTargetsBusy => Reason::InternalError,
             FerroError::SshNotAvailable => Reason::SshNotAvailable,
             FerroError::SshPlaceholderInArgv => Reason::InvalidRequest,
             FerroError::SshRefused { .. } => Reason::SshRefused,

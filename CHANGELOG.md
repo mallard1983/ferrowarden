@@ -10,7 +10,7 @@ All notable changes to this project are documented here. The format is based on 
   - an `ssh` class in `[crypto]` (`FERROWARDEN_CRYPTO__SSH`) and the SSH client (russh), offering the lists of the design for each profile, with pinned host keys and no trust on first use, and `ferrowarden_ssh_key_exchanges_total{target_class,kex}` ([docs/cryptography.md](docs/cryptography.md#the-ssh-client));
   - SSH keys from both backends: Bitwarden SSH key items, and KV secrets marked `ferrowarden_kind = ssh_key`. Any `{{vault:...}}` placeholder that names one is refused ([docs/native-vault.md](docs/native-vault.md), [docs/kv-backend.md](docs/kv-backend.md));
   - SSH targets, managed through `/v1/admin/ssh/targets` or `[[ssh.targets]]` in the configuration, with an event for each change ([docs/api-reference.md](docs/api-reference.md));
-  - an `ssh_exec` event for every request past authentication with a body that can be parsed (an unparseable body is a `request_rejected` event, as for a forward), which never holds stdin or output and records the program and the number of arguments, never the arguments ([docs/events.md](docs/events.md)).
+  - an `ssh_exec` event for every request past authentication with a body that can be parsed (an unparseable body is a `request_rejected` event, as for a forward), which never holds stdin or output and records the number of arguments after the program and no text of `argv`, the program included ([docs/events.md](docs/events.md)).
 
 ### Fixed
 

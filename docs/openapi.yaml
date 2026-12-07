@@ -816,13 +816,13 @@ paths:
       tags: [agent]
       summary: Run a command on an SSH target (refused for now)
       description: |
-        **This operation refuses every request today.** It answers `501` with `code` `ssh_not_available` and runs nothing: no connection is made to the target, no credential is read from the vault, and the vault is not asked for the target's SSH key. SSH execution waits for the rule engine (#19), the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
+        **This operation refuses every request today.** A request that passes the checks before the rules (the key, the body, the command, the placeholders, the target and the key's policy) is answered `501` with `code` `ssh_not_available`; one that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run either way: no connection is made to the target, no credential is read from the vault, and the vault is not asked for the target's SSH key. SSH execution waits for the rule engine (#19), the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
 
         When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules (`501` today).
 
         Output is **scrubbed before it is cut**: every credential value substituted into `stdin`, in every form a forward scrubs, and the general credential patterns, are removed from all of each stream, and then each stream is cut to the operator's response limit (`truncated`). A run that produces more than 16 MiB is withheld whole. Output that is not UTF-8 is returned as base64.
 
-        Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. It records the program (`argv[0]`) and the number of arguments, never the arguments themselves: a literal secret in them could not be recognised, so secrets belong in `stdin` placeholders. A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
+        Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. It records the number of arguments after the program and no text of `argv`, the program included: a literal secret there could not be recognised, so secrets belong in `stdin` placeholders. Once rules exist it will name the rule that matched and the program as the operator's rule names it. A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
       security:
         - agentKey: []
       requestBody:
@@ -932,6 +932,21 @@ paths:
                   value:
                     error: "SSH execution is not available yet: it needs the rule engine (#19), the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target."
                     code: ssh_not_available
+        "503":
+          description: |
+            `ssh_targets_busy`: too many lookups of the SSH target store were already waiting (it is stalled, or heavily used), so this request was not started. Nothing was run or sent. Retry shortly.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                busy:
+                  value:
+                    error: "The SSH target store is busy; try again shortly. Nothing was changed."
+                    code: ssh_targets_busy
         "502":
           description: When a run is possible, `ssh_failed` (no connection, a host key that is not pinned, a key the server declined, an answer that is not the protocol), or `ssh_refused` for a reason other than those above.
           headers:
@@ -2277,6 +2292,7 @@ components:
             - ssh_target_not_found
             - ssh_target_conflict
             - ssh_target_read_only
+            - ssh_targets_busy
             - ssh_not_available
             - ssh_placeholder_in_argv
             - ssh_refused
