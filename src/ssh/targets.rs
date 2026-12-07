@@ -715,6 +715,8 @@ impl TargetStore {
     }
 
     /// The file this store uses, if any.
+    // Read by the tests, and by the admin UI's SSH page (#19).
+    #[allow(dead_code)]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }

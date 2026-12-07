@@ -23,8 +23,6 @@ mod reminders;
 mod rotate;
 mod secret_buf;
 mod sessions;
-// The SSH client is built ahead of the endpoint that uses it (#17).
-#[allow(dead_code)]
 mod ssh;
 mod state;
 #[cfg(test)]

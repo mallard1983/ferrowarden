@@ -212,6 +212,25 @@ pub enum FerroError {
     #[error("That SSH target is defined in the configuration file ([[ssh.targets]]) and cannot be changed through the API. Change it there. Nothing was changed.")]
     SshTargetReadOnly,
 
+    // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
+    // `ssh_not_available`, `ssh_placeholder_in_argv`, `ssh_refused` and
+    // `ssh_failed`.
+    #[error("SSH execution is not available yet: it needs the rule engine (#19), the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target.")]
+    SshNotAvailable,
+
+    #[error("A {{{{vault:...}}}} placeholder is not allowed in argv: the arguments of a command are visible to ps, to process auditing and to logs on the target. Put the secret in stdin instead. Nothing was run.")]
+    SshPlaceholderInArgv,
+
+    // The wrapper on the target ran nothing (`ferrowarden-exec` sent a
+    // `refused` frame). `reason` is its fixed code, `message` its text.
+    #[error("The target refused to run the command ({reason}): {message}")]
+    SshRefused { reason: String, message: String },
+
+    // The run could not be made or finished: no connection, a host key that
+    // is not pinned, a user key the server declined, a broken answer.
+    #[error("The SSH run failed: {0}")]
+    SshFailed(String),
+
     // Config errors
     #[error("Configuration error: {0}")]
     Config(String),
@@ -293,6 +312,10 @@ impl FerroError {
             FerroError::SshTargetNotFound => Some("ssh_target_not_found"),
             FerroError::SshTargetConflict(_) => Some("ssh_target_conflict"),
             FerroError::SshTargetReadOnly => Some("ssh_target_read_only"),
+            FerroError::SshNotAvailable => Some("ssh_not_available"),
+            FerroError::SshPlaceholderInArgv => Some("ssh_placeholder_in_argv"),
+            FerroError::SshRefused { .. } => Some("ssh_refused"),
+            FerroError::SshFailed(_) => Some("ssh_failed"),
             _ => None,
         }
     }
@@ -321,7 +344,25 @@ impl FerroError {
             FerroError::InvalidTargetUrl(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::UnknownPlaceholder(_)
             | FerroError::MalformedPlaceholder(_)
+            | FerroError::SshPlaceholderInArgv
             | FerroError::UnknownSession(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
+            // 501: the server does not (yet) do this at all, whatever the
+            // key or the request. Not a 403, which would invite a retry with
+            // another key or another target.
+            FerroError::SshNotAvailable => (StatusCode::NOT_IMPLEMENTED, self.to_string()),
+            FerroError::SshRefused { reason, .. } => (
+                match reason.as_str() {
+                    // The target is busy or not settled: try again later.
+                    "target_busy" | "unsettled" => StatusCode::CONFLICT,
+                    // A rule of the wrapper said no.
+                    "protected_container" | "uid0" => StatusCode::FORBIDDEN,
+                    // Anything else (a request the wrapper could not read
+                    // included) is a failure of the exchange, not of the agent.
+                    _ => StatusCode::BAD_GATEWAY,
+                },
+                self.to_string(),
+            ),
+            FerroError::SshFailed(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             FerroError::SessionHostNotAllowed { .. } => (StatusCode::FORBIDDEN, self.to_string()),
             FerroError::SessionsDisabled => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::ApprovalPending { .. } | FerroError::ApprovalDenied => {
@@ -389,6 +430,9 @@ impl IntoResponse for FerroError {
         }
         if let FerroError::ManagedCollectionUnavailable(problem) = &self {
             body["reason"] = json!(problem.code());
+        }
+        if let FerroError::SshRefused { reason, .. } = &self {
+            body["reason"] = json!(reason);
         }
         if let FerroError::ApprovalPending { id } = &self {
             body["approval_id"] = json!(id);

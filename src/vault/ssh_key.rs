@@ -75,6 +75,8 @@ impl SshKeyAccess {
 
     /// The longest grant for this key, in minutes, under the global maximum
     /// (`0`: every use needs its own approval), like any credential's.
+    // Read by the approval gate of SSH runs (#19).
+    #[allow(dead_code)]
     pub fn max_grant_minutes(&self, global_max: u32) -> u32 {
         self.approval_cap.effective(global_max)
     }
@@ -154,6 +156,10 @@ pub fn ssh_key_access(
 /// credential map `credentials` the caller checked it against. Whether the
 /// use needs approval is [`SshKeyMaterial::access`]; the caller gets that
 /// first with [`ssh_key_access`], before any key is read.
+// Called by the SSH exec path once the rule engine lets a command through
+// (#19); `POST /v1/ssh/exec` refuses every request before that, so nothing
+// outside the tests reads a key yet.
+#[allow(dead_code)]
 pub async fn ssh_key<V: Vault + ?Sized>(
     vault: &V,
     credentials: &CredentialMap,

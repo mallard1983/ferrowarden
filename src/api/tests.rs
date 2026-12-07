@@ -2916,6 +2916,7 @@ mod forward_gaps;
 mod reminders;
 mod rotate;
 mod session_approvals;
+mod ssh_exec;
 mod ssh_keys;
 mod ssh_targets;
 

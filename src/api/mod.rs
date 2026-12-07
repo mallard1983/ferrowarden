@@ -8,6 +8,7 @@ pub mod health;
 pub mod key_service;
 pub mod openapi;
 pub mod rotate_credential;
+pub mod ssh_exec;
 pub mod ssh_targets;
 pub mod strict_json;
 pub mod unlock;
@@ -49,6 +50,7 @@ enum Op {
     RotateCommit,
     RotateAbort,
     Forward,
+    SshExec,
     ListSessions,
     DeleteSession,
     Unlock,
@@ -89,7 +91,7 @@ pub struct Route {
 /// router from this table, and a unit test compares it with `docs/openapi.yaml`,
 /// so a route cannot be added without being described there.
 #[rustfmt::skip]
-pub const ROUTES: [Route; 30] = [
+pub const ROUTES: [Route; 31] = [
     Route { method: "GET", path: "/health", group: Group::Public, op: Op::Health },
     Route { method: "GET", path: "/v1/openapi.json", group: Group::Agent, op: Op::OpenApi },
     Route { method: "GET", path: "/v1/credentials", group: Group::Agent, op: Op::ListCredentials },
@@ -98,6 +100,7 @@ pub const ROUTES: [Route; 30] = [
     Route { method: "POST", path: "/v1/credentials/{name}/rotate/commit", group: Group::Agent, op: Op::RotateCommit },
     Route { method: "POST", path: "/v1/credentials/{name}/rotate/abort", group: Group::Agent, op: Op::RotateAbort },
     Route { method: "POST", path: "/v1/forward", group: Group::Agent, op: Op::Forward },
+    Route { method: "POST", path: "/v1/ssh/exec", group: Group::Agent, op: Op::SshExec },
     Route { method: "GET", path: "/v1/sessions", group: Group::Agent, op: Op::ListSessions },
     Route { method: "DELETE", path: "/v1/sessions/{name}", group: Group::Agent, op: Op::DeleteSession },
     Route { method: "POST", path: "/v1/unlock", group: Group::Admin, op: Op::Unlock },
@@ -145,6 +148,7 @@ fn handler(route: &Route) -> MethodRouter<Arc<AppState>> {
         Op::RotateCommit => on(f, rotate_credential::rotate_commit),
         Op::RotateAbort => on(f, rotate_credential::rotate_abort),
         Op::Forward => on(f, forward::forward),
+        Op::SshExec => on(f, ssh_exec::exec),
         Op::ListSessions => on(f, captured_sessions::list_sessions),
         Op::DeleteSession => on(f, captured_sessions::delete_session),
         Op::Unlock => on(f, unlock::unlock),

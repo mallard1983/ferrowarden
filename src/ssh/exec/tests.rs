@@ -1,0 +1,751 @@
+//! The run path against an in-process SSH server that plays the wrapper: it
+//! reads the request message from the channel and answers with frames. The
+//! keys and every secret are made when a test runs.
+
+use super::*;
+
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{self, Auth, Msg, Session, VerifiedPublicKey};
+use russh::{cipher, kex, Channel, ChannelId, Preferred};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use crate::proxy::placeholder::{self, Collected};
+use crate::proxy::scrub::Secret;
+use crate::proxy::substitute::{Resolved, ResolvedValues};
+use crate::ssh::frame::{ReasonCode, RequestLimits, ResponseWriter};
+use crate::ssh::targets::{Source, TargetSpec};
+use crate::test_values::random_secret;
+use crate::vault::fake::FakeVault;
+use crate::vault::model::{CredentialEntry, CredentialMap};
+use crate::vault::ssh_key::{ssh_key, test_support};
+
+// ── What the fake wrapper does ────────────────────────────────────────────────
+
+/// What happens on the channel once the server has read the whole request.
+enum Tail {
+    /// Send EOF and close, as a wrapper that has finished does.
+    Finish,
+    /// Close without a word more.
+    Close,
+    /// Say nothing more and keep the channel open: a run that does not end.
+    Hang,
+}
+
+struct Reply {
+    bytes: Vec<u8>,
+    /// Send the bytes in pieces of this size (the whole of them if 0).
+    piece: usize,
+    tail: Tail,
+}
+
+impl Reply {
+    fn frames(frames: &[ResponseFrame]) -> Self {
+        Reply {
+            bytes: stream(frames),
+            piece: 0,
+            tail: Tail::Finish,
+        }
+    }
+
+    fn pieces(mut self, piece: usize) -> Self {
+        self.piece = piece;
+        self
+    }
+
+    fn then(mut self, tail: Tail) -> Self {
+        self.tail = tail;
+        self
+    }
+}
+
+/// The bytes of a response stream: the header and the frames.
+fn stream(frames: &[ResponseFrame]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut writer = ResponseWriter::new(&mut bytes);
+    for f in frames {
+        writer.send(f).unwrap();
+    }
+    bytes
+}
+
+fn end(exit: ExitStatus) -> ResponseFrame {
+    ResponseFrame::End {
+        exit,
+        timed_out: false,
+        ended_cleanly: true,
+        bind_file_sha384: None,
+    }
+}
+
+type Script = Arc<dyn Fn(&Request) -> Reply + Send + Sync>;
+
+#[derive(Default)]
+struct Seen {
+    /// The requests the wrapper read, decoded.
+    requests: Mutex<Vec<Request>>,
+    /// The command of each exec request: it must be empty.
+    commands: Mutex<Vec<Vec<u8>>>,
+    /// Connections accepted, and channels the client closed.
+    connections: AtomicUsize,
+    closes: AtomicUsize,
+}
+
+struct Handler {
+    script: Script,
+    seen: Arc<Seen>,
+    accept_exec: bool,
+    buffer: Vec<u8>,
+}
+
+impl server::Handler for Handler {
+    type Error = russh::Error;
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _user: &str,
+        _offer: server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.commands.lock().unwrap().push(data.to_vec());
+        if self.accept_exec {
+            session.channel_success(channel)?;
+        } else {
+            session.channel_failure(channel)?;
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        _channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.buffer.extend_from_slice(data);
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let request = Request::decode(&self.buffer, &RequestLimits::default())
+            .expect("the client sent a request the wrapper can read");
+        let reply = (self.script)(&request);
+        self.seen.requests.lock().unwrap().push(request);
+        let piece = if reply.piece == 0 {
+            reply.bytes.len().max(1)
+        } else {
+            reply.piece
+        };
+        for chunk in reply.bytes.chunks(piece) {
+            session.data(channel, chunk.to_vec())?;
+        }
+        match reply.tail {
+            Tail::Finish => {
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Tail::Close => session.close(channel)?,
+            Tail::Hang => {}
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        _channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.seen.closes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct TestServer {
+    port: u16,
+    host_key: PrivateKey,
+    seen: Arc<Seen>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn ed25519() -> PrivateKey {
+    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
+}
+
+/// A server on 127.0.0.1 that accepts any user key and runs `script`.
+async fn serve(
+    accept_exec: bool,
+    script: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+) -> TestServer {
+    let host_key = ed25519();
+    let mut kex = vec![
+        kex::MLKEM768X25519_SHA256,
+        kex::CURVE25519,
+        kex::ECDH_SHA2_NISTP256,
+    ];
+    kex.push(kex::EXTENSION_SUPPORT_AS_SERVER);
+    kex.push(kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER);
+    let config = Arc::new(server::Config {
+        keys: vec![host_key.clone()],
+        preferred: Preferred {
+            kex: Cow::Owned(kex),
+            cipher: Cow::Owned(vec![
+                cipher::CHACHA20_POLY1305,
+                cipher::AES_128_GCM,
+                cipher::AES_256_GCM,
+            ]),
+            ..Preferred::DEFAULT
+        },
+        auth_rejection_time: Duration::ZERO,
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..server::Config::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Seen::default());
+    let script: Script = Arc::new(script);
+    let task = tokio::spawn({
+        let seen = seen.clone();
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                seen.connections.fetch_add(1, Ordering::SeqCst);
+                let handler = Handler {
+                    script: script.clone(),
+                    seen: seen.clone(),
+                    accept_exec,
+                    buffer: Vec::new(),
+                };
+                if let Ok(session) = server::run_stream(config.clone(), stream, handler).await {
+                    tokio::spawn(session);
+                }
+            }
+        }
+    });
+    TestServer {
+        port,
+        host_key,
+        seen,
+        task,
+    }
+}
+
+/// Wait (a few seconds at most) for the server to have seen a channel close.
+async fn closed(server: &TestServer) -> bool {
+    for _ in 0..100 {
+        if server.seen.closes.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+// ── The client side ───────────────────────────────────────────────────────────
+
+fn target_for(server: &TestServer, pin: &PrivateKey) -> Target {
+    let spec = TargetSpec {
+        name: "lab".into(),
+        host: "127.0.0.1".into(),
+        port: server.port,
+        user: "agent".into(),
+        key: "lab_ssh".into(),
+        host_keys: vec![pin.public_key().to_openssh().unwrap()],
+        profile: None,
+    };
+    Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()
+}
+
+/// The vault's key for the target, read the way a run reads it.
+async fn user_key() -> SshKeyMaterial {
+    let vault = FakeVault::default();
+    let key = ed25519();
+    vault.set_ssh_key("k1", &test_support::openssh(&key), None);
+    let mut map = CredentialMap::new();
+    map.insert("lab_ssh".into(), vec![CredentialEntry::ssh_key("k1")]);
+    ssh_key(&vault, &map, "lab_ssh").await.unwrap()
+}
+
+fn opts(cap: usize) -> Options {
+    Options {
+        profile: Profile::Compatible,
+        timeout: Duration::from_secs(20),
+        connect_timeout: Duration::from_secs(20),
+        ceiling: 1 << 20,
+        cap,
+    }
+}
+
+fn command(args: &[&str], stdin: &[u8]) -> ExecRequest {
+    ExecRequest {
+        argv: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+        stdin: Zeroizing::new(stdin.to_vec()),
+    }
+}
+
+async fn run_on(
+    server: &TestServer,
+    request: ExecRequest,
+    secrets: &[Secret<'_>],
+    options: &Options,
+) -> Result<ExecOutcome, ExecError> {
+    let target = target_for(server, &server.host_key);
+    run(&target, &user_key().await, request, secrets, options).await
+}
+
+// ── The request arrives as sent ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
+    let server = serve(true, |req| {
+        // Echo what the wrapper was given, so the answer proves the request.
+        let mut out = Vec::new();
+        for a in &req.argv {
+            out.extend_from_slice(a);
+            out.push(b'|');
+        }
+        Reply::frames(&[
+            ResponseFrame::stdout(&out),
+            ResponseFrame::stdout(&req.stdin),
+            ResponseFrame::stderr(b"warn"),
+            end(ExitStatus::Code(3)),
+        ])
+        // Three bytes at a time: no frame boundary lines up with a packet.
+        .pieces(3)
+    })
+    .await;
+    let stdin = "line one\nline \u{e9} two\n";
+    let outcome = run_on(
+        &server,
+        command(
+            &["/usr/bin/tool", "--flag", "a b", "caf\u{e9}"],
+            stdin.as_bytes(),
+        ),
+        &[],
+        &opts(1 << 16),
+    )
+    .await
+    .unwrap();
+
+    let seen = server.seen.requests.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].argv,
+        vec![
+            b"/usr/bin/tool".to_vec(),
+            b"--flag".to_vec(),
+            b"a b".to_vec(),
+            "caf\u{e9}".as_bytes().to_vec()
+        ]
+    );
+    assert_eq!(&*seen[0].stdin, stdin.as_bytes());
+    assert!(seen[0].cwd.is_none());
+    assert!(seen[0].env.is_empty());
+    // The command of the exec request is empty: the forced command is what
+    // runs, and nothing the agent sent is on its command line.
+    assert_eq!(
+        *server.seen.commands.lock().unwrap(),
+        vec![Vec::<u8>::new()]
+    );
+
+    assert_eq!(outcome.exit, Some(ExitStatus::Code(3)));
+    assert_eq!(
+        outcome.stdout.body,
+        format!("/usr/bin/tool|--flag|a b|caf\u{e9}|{stdin}")
+    );
+    assert_eq!(outcome.stderr.body, "warn");
+    assert!(!outcome.stdout.base64 && !outcome.truncated && !outcome.timed_out);
+    assert!(outcome.ended_cleanly);
+    assert_eq!(outcome.bytes_out, outcome.stdout.body.len() as u64 + 4);
+    assert!(outcome.bytes_in > stdin.len() as u64);
+    assert!(outcome.negotiated.strict_kex);
+}
+
+#[tokio::test]
+async fn a_signal_is_reported_as_a_signal_and_the_target_class_follows_the_key() {
+    let server = serve(true, |_| {
+        Reply::frames(&[ResponseFrame::End {
+            exit: ExitStatus::Signal(9),
+            timed_out: false,
+            ended_cleanly: false,
+            bind_file_sha384: None,
+        }])
+    })
+    .await;
+    let outcome = run_on(&server, command(&["sleep", "9"], b""), &[], &opts(100))
+        .await
+        .unwrap();
+    assert_eq!(outcome.exit, Some(ExitStatus::Signal(9)));
+    assert!(!outcome.ended_cleanly, "the wrapper's word is passed on");
+    assert!(outcome.stdout.body.is_empty() && !outcome.truncated);
+}
+
+// ── Secrets in stdin, and scrubbing ───────────────────────────────────────────
+
+fn resolved(value: &str, scrub: bool) -> Resolved {
+    Resolved {
+        value: Zeroizing::new(value.to_string()),
+        scrub,
+        card_number: false,
+    }
+}
+
+#[test]
+fn placeholders_in_stdin_are_replaced_and_their_values_listed_for_scrubbing() {
+    let (token, user) = (random_secret(), random_secret());
+    let text = "user={{vault:svc:username}} token={{vault:svc_token}}\n";
+    let mut used = Collected::default();
+    placeholder::collect(text, &mut used).unwrap();
+    let mut values = ResolvedValues::new();
+    for p in &used.vault {
+        let r = if p.label().ends_with("username") {
+            // A user name is not secret, as for a forward.
+            resolved(&user, false)
+        } else {
+            resolved(&token, true)
+        };
+        values.insert(p.clone(), r);
+    }
+    let (bytes, scrub) = substitute_stdin(text, &values);
+    assert_eq!(
+        String::from_utf8(bytes.to_vec()).unwrap(),
+        format!("user={user} token={token}\n")
+    );
+    assert_eq!(scrub.len(), 1);
+    assert_eq!(scrub[0].as_str(), token);
+    assert_eq!(secrets_of(&scrub).len(), 1);
+}
+
+#[tokio::test]
+async fn a_secret_reaches_the_program_and_is_scrubbed_from_what_it_prints_back() {
+    let secret = random_secret();
+    let server = serve(true, |req| {
+        // The program gets the secret on stdin and prints it every way it
+        // can: raw, in base64 and in URL-safe base64.
+        let text = String::from_utf8(req.stdin.to_vec()).unwrap();
+        let value = text.trim().strip_prefix("token=").unwrap().to_string();
+        Reply::frames(&[
+            ResponseFrame::stdout(format!("got {value}\n").as_bytes()),
+            ResponseFrame::stdout(STANDARD.encode(&value).as_bytes()),
+            ResponseFrame::stderr(
+                format!("bad token {value} / {}", URL_SAFE_NO_PAD.encode(&value)).as_bytes(),
+            ),
+            end(ExitStatus::Code(1)),
+        ])
+    })
+    .await;
+
+    let text = "token={{vault:svc_token}}\n";
+    let mut used = Collected::default();
+    placeholder::collect(text, &mut used).unwrap();
+    let mut values = ResolvedValues::new();
+    for p in &used.vault {
+        values.insert(p.clone(), resolved(&secret, true));
+    }
+    let (stdin, scrub) = substitute_stdin(text, &values);
+    let secrets = secrets_of(&scrub);
+    let outcome = run_on(
+        &server,
+        ExecRequest {
+            argv: vec![b"login".to_vec()],
+            stdin,
+        },
+        &secrets,
+        &opts(1 << 16),
+    )
+    .await
+    .unwrap();
+
+    // It arrived, whole.
+    let seen = server.seen.requests.lock().unwrap();
+    assert_eq!(&*seen[0].stdin, format!("token={secret}\n").as_bytes());
+    // And none of its forms comes back.
+    for body in [&outcome.stdout.body, &outcome.stderr.body] {
+        assert!(!body.contains(&secret), "{body}");
+        assert!(!body.contains(&STANDARD.encode(&secret)), "{body}");
+        assert!(!body.contains(&URL_SAFE_NO_PAD.encode(&secret)), "{body}");
+    }
+    assert!(outcome.stdout.body.contains("[REDACTED]"));
+    assert!(outcome.stderr.body.contains("bad token [REDACTED]"));
+}
+
+#[tokio::test]
+async fn output_is_scrubbed_before_it_is_cut_so_a_secret_at_the_cap_is_not_half_shown() {
+    let secret = random_secret();
+    let pad = "p".repeat(40);
+    let (out, echoed) = (format!("{pad}{secret}{pad}"), secret.clone());
+    let server = serve(true, move |_| {
+        Reply::frames(&[
+            ResponseFrame::stdout(out.as_bytes()),
+            ResponseFrame::stderr(out.as_bytes()),
+            end(ExitStatus::Code(0)),
+        ])
+    })
+    .await;
+    // The cap falls five characters into the secret.
+    let cap = pad.len() + 5;
+    let secrets = [Secret::redacted(&echoed)];
+    let outcome = run_on(&server, command(&["cat"], b""), &secrets, &opts(cap))
+        .await
+        .unwrap();
+    assert!(outcome.truncated);
+    for body in [&outcome.stdout.body, &outcome.stderr.body] {
+        assert!(body.len() <= cap, "{} > {cap}", body.len());
+        assert!(body.starts_with(&pad));
+        // Cut first, then scrubbed, this would end in the first five
+        // characters of the secret.
+        assert!(!body.contains(&echoed[..5]), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn output_that_is_not_text_comes_back_as_scrubbed_base64() {
+    let secret = random_secret();
+    let mut raw = vec![0xff, 0xfe, 0x00];
+    raw.extend_from_slice(secret.as_bytes());
+    raw.extend_from_slice(&[0x80, 0x81]);
+    let server = serve(true, move |_| {
+        Reply::frames(&[ResponseFrame::stdout(&raw), end(ExitStatus::Code(0))])
+    })
+    .await;
+    let secrets = [Secret::redacted(&secret)];
+    let outcome = run_on(&server, command(&["dd"], b""), &secrets, &opts(1 << 16))
+        .await
+        .unwrap();
+    assert!(outcome.stdout.base64);
+    assert_eq!(outcome.stdout.encoding(), "base64");
+    let bytes = STANDARD.decode(&outcome.stdout.body).unwrap();
+    assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+    assert_eq!(&bytes[..3], &[0xff, 0xfe, 0x00]);
+    assert!(bytes.ends_with(&[0x80, 0x81]));
+    assert!(!outcome.stderr.base64, "an empty stream is text");
+}
+
+// ── The ceiling, a refusal, the timeout, a broken answer ──────────────────────
+
+#[tokio::test]
+async fn output_over_the_ceiling_is_withheld_whole_and_the_channel_is_closed() {
+    let server = serve(true, |_| {
+        Reply::frames(&[
+            ResponseFrame::stdout(&[b'a'; 80]),
+            ResponseFrame::stderr(&[b'b'; 80]),
+        ])
+        // The wrapper goes on running: only the client can end the channel.
+        .then(Tail::Hang)
+    })
+    .await;
+    let mut options = opts(1 << 16);
+    options.ceiling = 100;
+    let outcome = run_on(&server, command(&["yes"], b""), &[], &options)
+        .await
+        .unwrap();
+    assert!(outcome.withheld && outcome.truncated);
+    assert_eq!(outcome.stdout.body, OUTPUT_WITHHELD);
+    assert_eq!(outcome.stderr.body, OUTPUT_WITHHELD);
+    assert!(outcome.stdout.body.starts_with("[WITHHELD: "));
+    assert_eq!(outcome.exit, None, "the wrapper did not finish");
+    assert!(!outcome.ended_cleanly);
+    assert!(closed(&server).await, "the run's channel was closed");
+}
+
+#[tokio::test]
+async fn a_refused_frame_is_an_error_with_its_reason_and_scrubbed_text() {
+    let secret = random_secret();
+    let message = format!("target busy, try later ({secret})");
+    let server = serve(true, move |_| {
+        Reply::frames(&[ResponseFrame::Refused {
+            reason: ReasonCode::TargetBusy,
+            message: message.clone(),
+        }])
+    })
+    .await;
+    let secrets = [Secret::redacted(&secret)];
+    let err = run_on(&server, command(&["ls"], b""), &secrets, &opts(100))
+        .await
+        .unwrap_err();
+    let ExecError::Refused { reason, message } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(reason, "target_busy");
+    assert!(message.contains("[REDACTED]") && !message.contains(&secret));
+
+    let ferro = FerroError::from(err);
+    assert_eq!(ferro.status_code(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(ferro.create_code(), Some("ssh_refused"));
+}
+
+#[tokio::test]
+async fn a_timeout_closes_the_channel_and_says_so() {
+    let server = serve(true, |_| {
+        Reply::frames(&[ResponseFrame::stdout(b"started\n")]).then(Tail::Hang)
+    })
+    .await;
+    let mut options = opts(1 << 16);
+    options.timeout = Duration::from_millis(400);
+    let began = Instant::now();
+    let outcome = run_on(&server, command(&["sleep", "1000"], b""), &[], &options)
+        .await
+        .unwrap();
+    assert!(outcome.timed_out);
+    assert_eq!(outcome.exit, None);
+    assert!(!outcome.ended_cleanly, "the wrapper never said so");
+    assert!(began.elapsed() < Duration::from_secs(15));
+    // What the run printed before is still the agent's, scrubbed.
+    assert_eq!(outcome.stdout.body, "started\n");
+    // Closing the channel is what makes the wrapper end the run.
+    assert!(closed(&server).await);
+}
+
+#[tokio::test]
+async fn an_answer_that_ends_without_its_final_frame_is_an_error() {
+    for tail in [Tail::Finish, Tail::Close] {
+        let server = serve(true, move |_| {
+            let tail = match tail {
+                Tail::Finish => Tail::Finish,
+                _ => Tail::Close,
+            };
+            Reply::frames(&[ResponseFrame::stdout(b"partial")]).then(tail)
+        })
+        .await;
+        let err = run_on(&server, command(&["ls"], b""), &[], &opts(100))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecError::Protocol(FrameError::MissingFinal)),
+            "{err:?}"
+        );
+        assert_eq!(
+            FerroError::from(err).status_code(),
+            axum::http::StatusCode::BAD_GATEWAY
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_the_protocol_is_an_error() {
+    let server = serve(true, |_| Reply {
+        bytes: b"Welcome to a shell, not to the wrapper\n".to_vec(),
+        piece: 0,
+        tail: Tail::Finish,
+    })
+    .await;
+    let err = run_on(&server, command(&["ls"], b""), &[], &opts(100))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ExecError::Protocol(FrameError::BadMagic { .. })),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_target_that_refuses_the_exec_request_is_not_started() {
+    let server = serve(false, |_| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    let err = run_on(&server, command(&["ls"], b""), &[], &opts(100))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecError::NotStarted), "{err:?}");
+    assert!(server.seen.requests.lock().unwrap().is_empty());
+}
+
+// ── Nothing is sent when the connection cannot be trusted ─────────────────────
+
+#[tokio::test]
+async fn a_host_key_that_is_not_pinned_fails_before_anything_is_sent() {
+    let server = serve(true, |_| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    // The target pins some other key than the one the server holds.
+    let target = target_for(&server, &ed25519());
+    let err = run(
+        &target,
+        &user_key().await,
+        command(&["ls"], b"stdin that must not leave"),
+        &[],
+        &opts(100),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, ExecError::Connect(SshError::HostKeyNotPinned { .. })),
+        "{err:?}"
+    );
+    assert!(server.seen.requests.lock().unwrap().is_empty());
+    assert!(
+        server.seen.commands.lock().unwrap().is_empty(),
+        "no channel was used"
+    );
+    assert_eq!(
+        FerroError::from(err).status_code(),
+        axum::http::StatusCode::BAD_GATEWAY
+    );
+}
+
+#[tokio::test]
+async fn a_request_the_wire_cannot_carry_is_refused_before_any_connection() {
+    let server = serve(true, |_| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    for request in [
+        command(&["ls", "a\0b"], b""),
+        ExecRequest {
+            argv: Vec::new(),
+            stdin: Zeroizing::new(Vec::new()),
+        },
+    ] {
+        let err = run_on(&server, request, &[], &opts(100)).await.unwrap_err();
+        assert!(matches!(err, ExecError::Request(_)), "{err:?}");
+        assert_eq!(
+            FerroError::from(err).status_code(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(server.seen.connections.load(Ordering::SeqCst), 0);
+}
+
+// ── Cutting ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn text_is_cut_on_a_character_boundary() {
+    assert_eq!(cut_text("abc", 3), ("abc", false));
+    assert_eq!(cut_text("abcd", 3), ("abc", true));
+    // `e` with an acute accent is two bytes: a cut in the middle backs up.
+    assert_eq!(cut_text("a\u{e9}b", 2), ("a", true));
+    assert_eq!(cut_text("a\u{e9}b", 3), ("a\u{e9}", true));
+    assert_eq!(cut_text("", 0), ("", false));
+}

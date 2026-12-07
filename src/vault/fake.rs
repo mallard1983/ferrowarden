@@ -36,6 +36,8 @@ pub struct FakeVault {
     /// Values a test arranged, by item id and built-in.
     values: Mutex<HashMap<(String, &'static str), String>>,
     value_reads: AtomicUsize,
+    /// SSH keys read (counted apart from the values: a key is not one).
+    ssh_key_reads: AtomicUsize,
     /// The vault reports itself locked (sync, listing and writes refuse).
     locked: AtomicBool,
     /// What `managed_collection` answers (default: not configured).
@@ -334,6 +336,11 @@ impl FakeVault {
             .cloned()
     }
 
+    /// How many times an SSH key was asked for, found or not.
+    pub fn ssh_key_reads(&self) -> usize {
+        self.ssh_key_reads.load(Ordering::SeqCst)
+    }
+
     /// How many times a value (built-in or field) was asked for, found or not.
     pub fn value_reads(&self) -> usize {
         self.value_reads.load(Ordering::SeqCst)
@@ -414,6 +421,7 @@ impl Vault for FakeVault {
     }
 
     async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<super::ssh_key::SshKeyText> {
+        self.ssh_key_reads.fetch_add(1, Ordering::SeqCst);
         let values = self.values.lock().unwrap();
         let get = |key: &'static str| values.get(&(id.to_string(), key));
         match get("ssh_private") {

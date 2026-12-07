@@ -19,9 +19,6 @@ pub mod model;
 pub mod native;
 pub mod refresh;
 pub mod rotation;
-// Read by the SSH client, which a later step of #17 connects (the SSH
-// modules are allowed to be unused until then).
-#[allow(dead_code)]
 pub mod ssh_key;
 pub mod totp;
 pub mod unlock;

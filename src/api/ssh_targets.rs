@@ -146,7 +146,7 @@ fn event_shape(t: &Target) -> Value {
 
 /// A store failure as the error a caller gets. The log has the detail of an
 /// unavailable store; the caller does not.
-fn api_error(e: StoreError) -> FerroError {
+pub(crate) fn api_error(e: StoreError) -> FerroError {
     match e {
         StoreError::Invalid(why) => FerroError::InvalidRequest(why),
         StoreError::NotFound => FerroError::SshTargetNotFound,

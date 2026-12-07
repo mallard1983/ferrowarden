@@ -79,6 +79,12 @@
 //! caller withholds the output whole instead of cutting it somewhere a secret
 //! could straddle.
 
+// Each end of the protocol uses half of this file: Ferrowarden writes
+// requests and decodes responses, the wrapper (#98) reads requests and writes
+// responses. Whichever half a binary does not use is dead code in that
+// binary, so the lint is off for the file rather than for each item.
+#![allow(dead_code)]
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};

@@ -6,7 +6,7 @@ This page is the narrative reference for the Ferrowarden HTTP API, for people wr
 
 All requests require an authentication header. The header name depends on the endpoint:
 
-- **Agent endpoints** (`GET` and `POST /v1/credentials`, `POST /v1/credentials/{name}/rotate` and its `/commit` and `/abort`, `/v1/forward`, `/v1/sessions`, `/v1/openapi.json`): `X-Agent-Key: <token>`
+- **Agent endpoints** (`GET` and `POST /v1/credentials`, `POST /v1/credentials/{name}/rotate` and its `/commit` and `/abort`, `/v1/forward`, `/v1/ssh/exec`, `/v1/sessions`, `/v1/openapi.json`): `X-Agent-Key: <token>`
 - **Admin endpoints** (`/v1/admin/*`, `/v1/unlock`): `X-Admin-Key: <key>`. `Authorization: Bearer <key>` is accepted instead on **every** admin endpoint (not only `/v1/unlock`), so a proxy that filters `Authorization` headers to protect the admin routes does not protect them.
 
 `GET /health` needs no authentication.
@@ -365,6 +365,78 @@ The calling key's live captured sessions, sorted by name. Never a value. Uses th
 ### `DELETE /v1/sessions/{name}`
 
 Forgets one captured session of the calling key. `204 No Content`, or `422` (`unknown_session`) when the name is absent, expired or another key's. Recorded as `session_delete` with cause `agent`.
+
+### `POST /v1/ssh/exec`
+
+> **This endpoint refuses every request today.** It answers `501 Not Implemented` with the code `ssh_not_available` and runs nothing: no connection is made to the target, no credential is read from the vault, and the vault is not asked for the target's SSH key. SSH execution waits for three things that are part of v0.5.0 ([the design](design/ssh-v0.5.0.md), issue #17): the rule engine, which says what an agent may run (#19), the hard gate, which holds whatever the rules say (#97), and the `ferrowarden-exec` wrapper on the target (#98). There is no setting that turns the refusal off. The request, the response and the audit event below are what those pieces will build on; write against them, but do not expect a command to run. The MCP server and the agent skill do not offer a tool for it yet, for the same reason.
+
+Run one command on an [SSH target](#ssh-targets) the operator defined, as that target's user, and return its output. No shell is involved: `argv` is the program and its arguments, as `execve` takes them.
+
+**Headers**
+- `X-Agent-Key: <token>`, required
+- `Content-Type: application/json`, required
+
+**Request body**
+```json
+{
+  "target": "docker1-ro",
+  "argv": ["docker", "login", "--username", "svc", "--password-stdin", "registry.lab"],
+  "stdin": "{{vault:registry_token}}
+",
+  "timeout_secs": 120
+}
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `target` | string | yes | The name of an SSH target. |
+| `argv` | array of strings | yes | The program, then its arguments: at least one element, the first not empty, at most 1,024 elements and 256 KiB in all, no NUL byte. **No `{{vault:...}}` or `{{session:...}}` placeholder may appear in `argv`** (`422`, `ssh_placeholder_in_argv`): the arguments of a command are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`. |
+| `stdin` | string | no | Text for the program's standard input, at most 1 MiB. May hold `{{vault:NAME}}` placeholders, replaced just before it is sent (`{{session:...}}` is refused: sessions belong to HTTP origins). `null` is an error. |
+| `timeout_secs` | integer | no | How long the run may take: 1 to 3,600, default 120. When it passes, the channel is closed, which makes the wrapper end the run's processes, and the response says `timed_out`. |
+
+**Checks**, in this order. The first thing wrong with a request is its answer, and none of them depends on what the vault holds:
+1. The agent key (`401`), before the body is looked at.
+2. The body: strict JSON, no unknown field (`400`; recorded as `request_rejected`).
+3. The command and the timeout (`400`, `invalid_request`).
+4. No placeholder in `argv` (`422`, `ssh_placeholder_in_argv`), and every placeholder in `stdin` well formed (`422`).
+5. The target exists (`404`, `ssh_target_not_found`).
+6. The agent key's policy allows the credentials involved: the target's SSH key item and every credential in `stdin` (`403`, reason `credential_out_of_scope`, as for a forward; the message for the SSH key names the target, not the vault item).
+7. The rules. **Today this step refuses every command**: `501`, `ssh_not_available`.
+
+Nothing is fetched and nothing is sent before step 7, and nothing after it is reachable.
+
+**Response `200 OK`** (not given today)
+```json
+{
+  "exit_code": 0,
+  "signal": null,
+  "stdout": "Login Succeeded
+",
+  "stderr": "",
+  "stdout_encoding": "utf8",
+  "stderr_encoding": "utf8",
+  "truncated": false,
+  "duration_ms": 412,
+  "timed_out": false,
+  "ended_cleanly": true
+}
+```
+
+`exit_code` is the program's exit code, or `null` when a signal ended it (`signal` is then its number) or nothing is known (a timeout). `stdout` and `stderr` are separate. **Output is scrubbed before it is cut:** every credential value substituted into `stdin`, in every form a forward scrubs (raw, JSON-escaped, URL-encoded, base64), and the general credential patterns, are removed from all of each stream, and only then is each stream cut to `max_response_bytes`; `truncated` says that one was. A cut can therefore never leave the front of a secret that the whole value would have matched. A run that produces more than 16 MiB of output is withheld whole: both streams are the fixed text `[WITHHELD: ...]` and `truncated` is true. Output that is not UTF-8 is returned as base64, and `stdout_encoding` or `stderr_encoding` is `"base64"`. `ended_cleanly` is true only when the wrapper said that every process of the run is gone; it is false for a run ended by the timeout or the output limit.
+
+**Errors**
+| Status | Condition |
+|---|---|
+| `400 Bad Request` | Malformed JSON, a duplicate or unknown field; an empty `argv` or program, too many or too large arguments, a NUL byte, a `timeout_secs` outside 1 to 3,600, a `{{session:...}}` in `stdin` |
+| `401 Unauthorized` | Missing or invalid agent key |
+| `403 Forbidden` | The key's policy does not cover the target's SSH key item or a credential in `stdin` |
+| `404 Not Found` | `ssh_target_not_found` |
+| `422 Unprocessable Entity` | `ssh_placeholder_in_argv`, or a malformed placeholder in `stdin` |
+| `501 Not Implemented` | `ssh_not_available`: every well-formed request, today |
+
+When a run is possible, these join them: `409` `ssh_refused` (the wrapper ran nothing: `reason` is `target_busy` or `unsettled`), `403` `ssh_refused` (`protected_container`, `uid0`), and `502` `ssh_failed` (no connection, a host key that is not pinned, a key the server declined, an answer that is not the protocol) or `ssh_refused` for any other reason.
+
+Every request that got past authentication and had a readable body is recorded as one [`ssh_exec` event](events.md): the target, the command, the credential names, the outcome. Never `stdin`, environment values or output.
 
 ---
 
@@ -769,7 +841,7 @@ What the last vault sync left out, so that an operator can find it. Admin key re
 
 ### SSH targets
 
-SSH targets are the hosts an agent will be able to run commands on, defined by the operator: an agent only ever names one. **SSH execution is not available yet** ([the design](design/ssh-v0.5.0.md), issue #17): today targets can be defined, listed, changed and removed, and nothing runs on them. There is no admin UI page for them yet either.
+SSH targets are the hosts an agent will be able to run commands on, defined by the operator: an agent only ever names one. **SSH execution is not available yet** ([the design](design/ssh-v0.5.0.md), issue #17): today targets can be defined, listed, changed and removed, and nothing runs on them. [`POST /v1/ssh/exec`](#post-v1sshexec) exists and refuses every request. There is no admin UI page for them yet either.
 
 A target is:
 
