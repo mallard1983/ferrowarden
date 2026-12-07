@@ -496,7 +496,7 @@ Ferrowarden signs in and unlocks before it serves anything, and exits if it cann
 
 A target, from the configuration file (`[[ssh.targets]]`) or from the targets file the admin API writes (`ssh_targets.json`), fails its checks, and the error names it. The usual cause is a stricter profile: after `[crypto] ssh` (or `[crypto] profile`) is raised, a pinned host key of a type the new profile does not allow (an Ed25519 pin under `cnsa1`, say) makes the target invalid. Ferrowarden does not start without it, because a target that silently went missing would be worse; and the admin API could not repair it anyway, as the store refuses every change while it holds a target it refuses.
 
-Check before restarting. Put the new setting in the configuration (`ferrowarden.toml`, or `FERROWARDEN_CRYPTO__SSH` in the Compose file or `.env`), then run the check the server runs at start in a new container, which reads the configuration as it is now:
+Check before restarting. Put the new setting in the configuration: `ferrowarden.toml`, or `FERROWARDEN_CRYPTO__SSH` in the `environment:` of the `ferrowarden` service in your Compose file. (A line in `.env` alone does not reach the container: the shipped Compose file does not pass that variable on.) Then run the check the server runs at start in a new container, which reads the configuration as it is now:
 
 ```sh
 docker compose run --rm --no-deps ferrowarden ssh-targets check

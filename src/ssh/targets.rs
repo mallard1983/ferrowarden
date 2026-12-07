@@ -160,6 +160,10 @@ pub struct Target {
     pub source: Source,
     /// When the API made it; `None` for the configuration file's.
     pub created_at: Option<DateTime<Utc>>,
+    /// How many times the API has changed it since it was made (0 for the
+    /// configuration file's). Part of [`Self::version`], so a change that is
+    /// undone later does not bring an old version back.
+    pub revision: u64,
 }
 
 impl Target {
@@ -203,6 +207,7 @@ impl Target {
             profile: spec.profile,
             source,
             created_at,
+            revision: 0,
         })
     }
 
@@ -214,8 +219,9 @@ impl Target {
     /// The pins as one-line public keys, without comments.
     /// A fingerprint of everything the target is (`sha384:` and hex), for
     /// the API's `version`: a `PATCH` or `DELETE` that sends it back as
-    /// `base` fails when the target changed in the meantime, or was deleted
-    /// and made again under the same name (its `created_at` differs). Not a
+    /// `base` fails when the target changed in the meantime (its `revision`
+    /// differs, even if the change was undone), or was deleted and made again
+    /// under the same name (its `created_at` differs). Not a
     /// secret: a target holds none.
     pub fn version(&self) -> String {
         let canonical = serde_json::json!({
@@ -229,6 +235,7 @@ impl Target {
             "profile": self.profile.map(Profile::name),
             "source": self.source.name(),
             "created_at": self.created_at,
+            "revision": self.revision,
         });
         crate::digest::Tagged::new(canonical.to_string().as_bytes()).to_string()
     }
@@ -489,6 +496,9 @@ struct StoredTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<Profile>,
     created_at: DateTime<Utc>,
+    /// Absent in a file written before it existed: 0.
+    #[serde(default)]
+    revision: u64,
 }
 
 impl StoredTarget {
@@ -514,6 +524,7 @@ impl StoredTarget {
             host_keys: target.host_key_lines(),
             profile: target.profile,
             created_at: target.created_at.unwrap_or(now),
+            revision: target.revision,
         }
     }
 }
@@ -915,13 +926,14 @@ impl TargetStore {
                     name_for_event(&stored.name)
                 ))
             };
-            let target = Target::from_spec(
+            let mut target = Target::from_spec(
                 &stored.spec(),
                 self.class,
                 Source::Api,
                 Some(stored.created_at),
             )
             .map_err(bad)?;
+            target.revision = stored.revision;
             // A name, or a host and user, that another target has: whoever
             // edited the file by hand (or a configuration file target added
             // after the API made this one) made an ambiguity, so the store
@@ -1029,9 +1041,17 @@ impl TargetStore {
                 return Err(Err(StoreError::Changed));
             }
             let spec = patch.apply(before.to_spec());
-            let after = match Target::from_spec(&spec, self.class, Source::Api, before.created_at) {
-                Ok(t) => t,
-                Err(why) => return Err(Err(StoreError::Invalid(why))),
+            let mut after =
+                match Target::from_spec(&spec, self.class, Source::Api, before.created_at) {
+                    Ok(t) => t,
+                    Err(why) => return Err(Err(StoreError::Invalid(why))),
+                };
+            // A change that sets every field to what it was is not one: the
+            // version stays, as a retry of it should find it.
+            after.revision = if before.changed_fields(&after).is_empty() {
+                before.revision
+            } else {
+                before.revision.saturating_add(1)
             };
             if let Some(why) = clash(&all, &after, Some(name)) {
                 return Err(Err(StoreError::Exists(why)));

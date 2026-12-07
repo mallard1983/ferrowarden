@@ -2025,8 +2025,6 @@ paths:
                 $ref: "#/components/schemas/SshTarget"
         "400":
           $ref: "#/components/responses/BadRequest"
-        "400":
-          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -2068,6 +2066,8 @@ paths:
                   value:
                     status: deleted
                     name: docker1-ro
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -3377,6 +3377,14 @@ components:
       type: object
       additionalProperties: false
       minProperties: 1
+      description: The body of `updateSshTarget`. At least one target field is required (`base` alone is not enough). A field that is left out is unchanged, and `null` is rejected except for `profile`.
+      anyOf:
+        - required: [host]
+        - required: [port]
+        - required: [user]
+        - required: [key]
+        - required: [host_keys]
+        - required: [profile]
       properties:
         host:
           type: string
@@ -3630,6 +3638,7 @@ components:
         - not_authorized
         - ssh_target_not_found
         - ssh_target_conflict
+        - ssh_target_changed
         - ssh_not_available
         - ssh_refused
         - ssh_failed

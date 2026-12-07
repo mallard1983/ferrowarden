@@ -216,11 +216,20 @@ Then an agent writes `{{vault:'apps/db-admin'}}` for the password, `{{vault:'app
 A KV secret is an SSH key when its `custom_metadata` has `ferrowarden_kind = ssh_key`. Its data holds the private key in OpenSSH format in the key `private_key`, and may hold its public key in `public_key`. SSH execution itself is not available yet: what exists is the reading of the key (`src/vault/ssh_key.rs`).
 
 ```sh
-bao kv put -mount=secret -cas=0 agents/ssh/docker1_ro private_key=@docker1_ro.key public_key=@docker1_ro.pub
-bao kv metadata patch -mount=secret -custom-metadata=ferrowarden_kind=ssh_key agents/ssh/docker1_ro
+P=agents/ssh/docker1_ro
+bao kv metadata get -mount=secret "$P"     # must answer "No value found"
+bao kv metadata put -mount=secret -custom-metadata=ferrowarden_kind=ssh_key "$P"
+bao kv put -mount=secret -cas=0 "$P" private_key=@docker1_ro.key public_key=@docker1_ro.pub
+bao kv metadata get -mount=secret "$P"     # custom_metadata: ferrowarden_kind only
 ```
 
-**Write an SSH key to a new path, never over an existing credential.** `-cas=0` makes the first command create-only: the server refuses it if the path already has data, whoever wrote it, even if it was made after you looked. If it is refused, pick another path; do not drop `-cas=0`. If the second command fails, run it again before anything else: until it succeeds the path is an unmarked secret holding the key, safe only while it has no `ferrowarden_uris`, so check that it still has none (`bao kv metadata get`) before marking it. The example is safe because the path is new and has no `ferrowarden_uris`: between the two commands it is an ordinary secret with no host binding, which no Ferrowarden offers to an agent. Over a credential that has `ferrowarden_uris`, the data would be written first and the marker second, and in between (or for good, if the second command fails) every Ferrowarden, this one included, sees an ordinary bound credential whose value is the private-key text. Writing the marker first does not close that either while older Ferrowarden versions run (below). And KV keeps the credential's earlier versions under the same path. To replace a credential with a key, make the key at a new path, point the target's `key` at it, then delete the old credential.
+**Write an SSH key to a new path, never over an existing credential, and mark it before the key is in it.** The order is what keeps the key from being offered as a credential:
+
+- **The marker comes first.** From the moment the path has data, this Ferrowarden sees an SSH key and nothing else there, whatever `custom_metadata` gains later: a `ferrowarden_uris` that someone adds is not used. Written the other way round (data, then marker), a path that has, or is given, a `ferrowarden_uris` before the marker lands is an ordinary bound credential whose value is the private-key text, and stays one if the marker step fails.
+- **The data write is create-only** (`-cas=0`): the server refuses it if the path already has data, whoever wrote it, even if they wrote it after the first check. If it is refused, stop and pick another path; do not drop `-cas=0`. If someone made the path between the first check and `metadata put`, that command replaced their `custom_metadata` with the marker: their secret is not offered from then on (it fails safe), and the `-cas=0` write is refused when it has data.
+- **The last check** confirms that `custom_metadata` holds the marker and nothing else. With a `ferrowarden_uris` there, an older Ferrowarden would offer the key (below): remove it.
+
+KV also keeps a path's earlier versions, so a credential replaced by a key in place would keep both. To replace a credential with a key, make the key at a new path, point the target's `key` at it, then delete the old credential. Keep write access to the paths that hold SSH keys to the people who make them: a writer who can add `ferrowarden_uris` matters to older Ferrowarden versions.
 
 - **Older Ferrowarden versions do not know the marker.** A Ferrowarden from before this one ignores `ferrowarden_kind`: if such a process can read the secret and the secret has `ferrowarden_uris`, that process serves the private-key text through ordinary `{{vault:...}}` substitution (still under its credential policy, host binding and approval). A secret with no `ferrowarden_uris` is not offered by it at all. Before marking a secret as an SSH key, remove `ferrowarden_uris` from it (or the older process's access to it), and keep it that way through a rollback.
 - **No host binding.** The key is never sent to a host, so `ferrowarden_uris` is not needed (and, if given, is not used). The sync does not read the secret's data at all: the key is read when the SSH client uses it.

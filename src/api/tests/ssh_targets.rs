@@ -589,6 +589,29 @@ async fn base_changes_or_deletes_only_the_version_that_was_read() {
 }
 
 #[tokio::test]
+async fn a_change_that_is_undone_does_not_bring_the_old_version_back() {
+    let (app, _) = app_with_state("");
+    let (_, made) = create(&app, &body("t", "t.lab", "agent", &ed25519())).await;
+    let first = made["version"].as_str().unwrap().to_string();
+    let path = "/v1/admin/ssh/targets/t";
+    for port in [2222, 22] {
+        let change = json!({ "port": port }).to_string();
+        assert_eq!(
+            admin(&app, "PATCH", path, Some(&change)).await.0,
+            StatusCode::OK
+        );
+    }
+    let (_, list) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(list[0]["port"], 22);
+    assert_ne!(list[0]["version"], first);
+    let (s, j) = admin(&app, "DELETE", &format!("{path}?base={first}"), None).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_changed"))
+    );
+}
+
+#[tokio::test]
 async fn base_is_a_string_and_the_only_query_of_a_delete() {
     let (app, _) = app_with_state("");
     create(&app, &body("t", "t.lab", "agent", &ed25519())).await;

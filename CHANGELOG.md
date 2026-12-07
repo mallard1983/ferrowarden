@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Upgrading
 
+- **KV backend: the metadata key `ferrowarden_kind` now has a meaning.** A secret whose `custom_metadata` has it is no longer an ordinary credential: with `ssh_key` it becomes an SSH key, which is never substituted into a request, and with any other value it is `malformed_metadata` and is not offered at all ([docs/kv-backend.md](docs/kv-backend.md#ssh-keys)). Before upgrading, check that none of your bound secrets has a metadata key of that name (matched trimmed and in any letter case), and rename it on any that does. After the upgrade, `GET /v1/admin/vault/excluded` names a secret the sync left out as `malformed_metadata` ([docs/api-reference.md](docs/api-reference.md)).
 - **A new file path is reserved.** The SSH targets store defaults to `ssh_targets.json` beside `keys_file` (`ssh_targets_store.json` if the key file itself has that name), with a `.lock` sidecar. Neither file, nor the directory, is created until a target is saved (a read, or a change that is refused, such as deleting a target that does not exist, makes nothing), but the start refuses a configuration in which another file Ferrowarden writes, such as the event log, already has one of those paths, rather than overwrite it. Such a deployment sets `ssh.targets_file` (`FERROWARDEN_SSH__TARGETS_FILE`) to another path before upgrading ([docs/setup.md](docs/setup.md)).
 
 ### Fixed
