@@ -291,6 +291,9 @@ pub struct CryptoConfig {
     /// The syslog-over-TLS event sink.
     #[serde(default)]
     pub syslog: Option<crate::tls::Profile>,
+    /// The SSH client's connections to targets (src/ssh, docs/design/ssh-v0.5.0.md).
+    #[serde(default)]
+    pub ssh: Option<crate::tls::Profile>,
 }
 
 impl CryptoConfig {
@@ -308,6 +311,11 @@ impl CryptoConfig {
     }
     pub fn syslog(&self) -> crate::tls::Profile {
         self.syslog.unwrap_or(self.profile)
+    }
+    // Used by the SSH client's callers, which are built after it (#17).
+    #[allow(dead_code)]
+    pub fn ssh(&self) -> crate::tls::Profile {
+        self.ssh.unwrap_or(self.profile)
     }
 }
 

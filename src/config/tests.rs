@@ -2451,6 +2451,7 @@ fn every_class_is_compatible_unless_the_crypto_section_says_otherwise() {
         c.forward(),
         c.notify(),
         c.syslog(),
+        c.ssh(),
     ] {
         assert_eq!(profile, Profile::Compatible);
     }
@@ -2468,6 +2469,7 @@ fn the_crypto_profile_applies_to_every_class() {
         c.forward(),
         c.notify(),
         c.syslog(),
+        c.ssh(),
     ] {
         assert_eq!(profile, Profile::Cnsa2);
     }
@@ -2479,6 +2481,17 @@ fn the_crypto_profile_applies_to_every_class() {
     .unwrap()
     .crypto;
     assert_eq!(c.listeners(), Profile::Cnsa1);
+    assert_eq!(c.forward(), Profile::Cnsa1);
+    assert_eq!(c.ssh(), Profile::Cnsa1);
+    // A class of its own, from the environment too.
+    let c = from_env(&[
+        ("FERROWARDEN_UNLOCK_MODE", "manual"),
+        ("FERROWARDEN_CRYPTO__PROFILE", "cnsa1"),
+        ("FERROWARDEN_CRYPTO__SSH", "cnsa2"),
+    ])
+    .unwrap()
+    .crypto;
+    assert_eq!(c.ssh(), Profile::Cnsa2);
     assert_eq!(c.forward(), Profile::Cnsa1);
 }
 
@@ -2494,6 +2507,7 @@ fn a_class_override_wins_over_the_profile_for_that_class_only() {
     assert_eq!(c.listeners(), Profile::Cnsa2);
     assert_eq!(c.notify(), Profile::Cnsa2);
     assert_eq!(c.syslog(), Profile::Cnsa2);
+    assert_eq!(c.ssh(), Profile::Cnsa2);
 
     // An override without a profile leaves the other classes compatible.
     let c = from_toml(&format!("{MANUAL}[crypto]\nlisteners = \"cnsa2\"\n"))
@@ -2501,6 +2515,13 @@ fn a_class_override_wins_over_the_profile_for_that_class_only() {
         .crypto;
     assert_eq!(c.listeners(), Profile::Cnsa2);
     assert_eq!(c.vault(), Profile::Compatible);
+
+    // The SSH class follows `profile`, or is set on its own.
+    let c = from_toml(&format!("{MANUAL}[crypto]\nssh = \"cnsa1\"\n"))
+        .unwrap()
+        .crypto;
+    assert_eq!(c.ssh(), Profile::Cnsa1);
+    assert_eq!(c.forward(), Profile::Compatible);
 }
 
 #[test]
@@ -2509,6 +2530,11 @@ fn an_unknown_crypto_key_or_profile_name_is_an_error() {
     assert!(err.contains("profil"), "{err}");
     let err = from_toml(&format!("{MANUAL}[crypto]\nsyslogg = \"cnsa2\"\n")).unwrap_err();
     assert!(err.contains("syslogg"), "{err}");
+    let err = from_toml(&format!("{MANUAL}[crypto]\nssh = \"fips\"\n")).unwrap_err();
+    assert!(
+        err.contains("unknown variant") || err.contains("ssh"),
+        "{err}"
+    );
     for bad in ["CNSA2", "cnsa3", "", "fips"] {
         let err = from_toml(&format!("{MANUAL}[crypto]\nprofile = \"{bad}\"\n")).unwrap_err();
         assert!(

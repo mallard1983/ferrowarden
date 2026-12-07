@@ -583,9 +583,10 @@ vault     = "compatible"  # Vaultwarden, the KV store, and the admin UI's sign-i
 forward   = "compatible"  # forward targets (what agents call)
 notify    = "compatible"  # Gotify, ntfy, the webhook
 syslog    = "compatible"  # syslog over TLS
+ssh       = "compatible"  # SSH connections to targets (the SSH client, [design](design/ssh-v0.5.0.md#cryptography-algorithms-and-the-crypto-profile))
 ```
 
-In the environment: `FERROWARDEN_CRYPTO__PROFILE`, `FERROWARDEN_CRYPTO__LISTENERS`, `FERROWARDEN_CRYPTO__VAULT`, `FERROWARDEN_CRYPTO__FORWARD`, `FERROWARDEN_CRYPTO__NOTIFY` and `FERROWARDEN_CRYPTO__SYSLOG`. An unknown key in `[crypto]` or an unknown profile name stops the start with an error.
+In the environment: `FERROWARDEN_CRYPTO__PROFILE`, `FERROWARDEN_CRYPTO__LISTENERS`, `FERROWARDEN_CRYPTO__VAULT`, `FERROWARDEN_CRYPTO__FORWARD`, `FERROWARDEN_CRYPTO__NOTIFY`, `FERROWARDEN_CRYPTO__SYSLOG` and `FERROWARDEN_CRYPTO__SSH`. An unknown key in `[crypto]` or an unknown profile name stops the start with an error.
 
 A strict profile on one class refuses what that class talks to. `cnsa1` on `forward` refuses a target that offers no P-384 or no AES-256-GCM with SHA-384; `cnsa2` on `forward` or `vault` refuses any server that does not offer TLS 1.3 with ML-KEM-1024. **Vaultwarden itself offers no ML-KEM** (1.37.5; its TLS runs on `ring`), so the shipped stack puts Traefik in front of it ([The terminator in front of Vaultwarden](#the-terminator-in-front-of-vaultwarden)): under `compatible` the connection gets `X25519MLKEM768`, and under `cnsa1` P-384. **`cnsa2` on `vault` cannot reach it yet**: Traefik 3.8.0 cannot offer pure ML-KEM-1024 ([traefik/traefik#14453](https://github.com/traefik/traefik/pull/14453) adds it: merged upstream on 2026-12-04, not yet released). Keep `vault` at `compatible` or `cnsa1` with the Vaultwarden backend until a Traefik release with that change is pinned. A Vaultwarden you run without the terminator (an older Compose file, or your own) gives classical X25519 under `compatible`. Start with the classes you control (`listeners`), and raise the others one at a time. A class you leave unset follows `profile`, so raising `profile` raises every class you have not set.
 
