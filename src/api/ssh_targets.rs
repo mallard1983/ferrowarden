@@ -22,6 +22,7 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::api::admin::authenticate_admin;
@@ -29,9 +30,11 @@ use crate::api::key_service::Caller;
 use crate::api::key_service::Via;
 use crate::api::strict_json::StrictJson;
 use crate::error::{FerroError, FerroResult};
-use crate::events::{emit_rejected, Action};
+use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
-use crate::ssh::targets::{self, name_for_event, StoreError, Target, TargetPatch, TargetSpec};
+use crate::ssh::targets::{
+    self, name_for_event, StoreError, Target, TargetPatch, TargetSpec, TargetStore,
+};
 use crate::state::AppState;
 use crate::tls::Profile;
 use crate::vault::ssh_key::{ssh_key_access, KeyClass, SshKeyError};
@@ -167,6 +170,17 @@ fn event_shape(t: &Target) -> Value {
 /// A store failure as the error a caller gets. The log has the detail of an
 /// unavailable store; the caller does not.
 pub(crate) fn api_error(e: StoreError) -> FerroError {
+    log_unavailable(&e);
+    to_ferro(e)
+}
+
+fn log_unavailable(e: &StoreError) {
+    if let StoreError::Unavailable(why) = e {
+        tracing::error!("SSH targets: {why}");
+    }
+}
+
+fn to_ferro(e: StoreError) -> FerroError {
     match e {
         StoreError::Invalid(why) => FerroError::InvalidRequest(why),
         StoreError::NotFound => FerroError::SshTargetNotFound,
@@ -178,10 +192,7 @@ pub(crate) fn api_error(e: StoreError) -> FerroError {
         )),
         StoreError::Busy => FerroError::SshTargetsBusy,
         StoreError::Changed => FerroError::SshTargetChanged,
-        StoreError::Unavailable(why) => {
-            tracing::error!("SSH targets: {why}");
-            FerroError::Internal(format!("SSH target store: {why}"))
-        }
+        StoreError::Unavailable(why) => FerroError::Internal(format!("SSH target store: {why}")),
     }
 }
 
@@ -199,6 +210,57 @@ pub async fn list(state: &Arc<AppState>) -> FerroResult<Vec<Value>> {
     Ok(out)
 }
 
+/// Run `op`, a change, on the store, and record its event in the same
+/// blocking task, success or failure. The task runs to its end even if the
+/// request that started it is cancelled (the client went away): a change
+/// that is committed is then still recorded, which it would not be if the
+/// handler, which is what gets cancelled, wrote the event. `event` is the
+/// event as far as the request knows it; `name` is the target asked for;
+/// `success` completes the event from what `op` returned. A call that never
+/// reached the store (too many waiting, or the task lost) is recorded here.
+async fn change_and_record<T: Send + 'static>(
+    state: &Arc<AppState>,
+    event: SecurityEvent,
+    name: &str,
+    op: impl FnOnce(&TargetStore) -> Result<T, StoreError> + Send + 'static,
+    success: impl FnOnce(SecurityEvent, &T, Profile) -> SecurityEvent + Send + 'static,
+) -> FerroResult<T> {
+    let recorded = Arc::new(AtomicBool::new(false));
+    let result = {
+        let (events, recorded, event) = (state.events.clone(), recorded.clone(), event.clone());
+        let name = name.to_string();
+        targets::blocking_admin(&state.ssh_targets, move |s| {
+            let result = op(s);
+            match &result {
+                Ok(value) => events.emit(success(event, value, s.class_profile())),
+                Err(e) => {
+                    log_unavailable(e);
+                    events.emit(failure(event, &to_ferro(e.clone()), &name));
+                }
+            }
+            recorded.store(true, Ordering::SeqCst);
+            result
+        })
+        .await
+    };
+    result.map_err(|e| {
+        if recorded.load(Ordering::SeqCst) {
+            to_ferro(e)
+        } else {
+            let e = api_error(e);
+            state.events.emit(failure(event, &e, name));
+            e
+        }
+    })
+}
+
+fn failure(event: SecurityEvent, e: &FerroError, name: &str) -> SecurityEvent {
+    event
+        .failed_with(e)
+        .status(e.status_code().as_u16())
+        .detail_str("target", name_for_event(name))
+}
+
 /// Add a target. Emits `ssh_target_create`.
 pub async fn create(
     state: &Arc<AppState>,
@@ -206,41 +268,23 @@ pub async fn create(
     by: &str,
     spec: TargetSpec,
 ) -> FerroResult<Value> {
+    let event = caller.event(Action::SshTargetCreate).detail_str("by", by);
     let name = spec.name.clone();
-    let made = {
-        let spec = spec.clone();
-        targets::blocking_admin(&state.ssh_targets, move |s| s.create(&spec, Utc::now())).await
-    };
-    match made {
-        Ok(t) => {
-            state.events.emit(
-                caller
-                    .event(Action::SshTargetCreate)
-                    .status(StatusCode::CREATED.as_u16())
-                    .detail_str("by", by)
-                    .detail_str("target", &t.name)
-                    .detail(
-                        "effective_profile",
-                        t.effective_profile(state.ssh_targets.class_profile())
-                            .name(),
-                    )
-                    .detail("after", event_shape(&t)),
-            );
-            Ok(view(state, &t).await)
-        }
-        Err(e) => {
-            let e = api_error(e);
-            state.events.emit(
-                caller
-                    .event(Action::SshTargetCreate)
-                    .failed_with(&e)
-                    .status(e.status_code().as_u16())
-                    .detail_str("by", by)
-                    .detail_str("target", name_for_event(&name)),
-            );
-            Err(e)
-        }
-    }
+    let made = change_and_record(
+        state,
+        event,
+        &name,
+        move |s| s.create(&spec, Utc::now()),
+        |event, t: &Target, class| {
+            event
+                .status(StatusCode::CREATED.as_u16())
+                .detail_str("target", &t.name)
+                .detail("effective_profile", t.effective_profile(class).name())
+                .detail("after", event_shape(t))
+        },
+    )
+    .await?;
+    Ok(view(state, &made).await)
 }
 
 /// Change a target. Emits `ssh_target_change`, with the fields that changed
@@ -253,47 +297,25 @@ pub async fn change(
     patch: TargetPatch,
     base: Option<String>,
 ) -> FerroResult<Value> {
-    let result = {
-        let (name, patch) = (name.to_string(), patch.clone());
-        targets::blocking_admin(&state.ssh_targets, move |s| {
-            s.update_if(&name, &patch, base.as_deref())
-        })
-        .await
-    };
-    match result {
-        Ok((before, after)) => {
-            let changed: Vec<&str> = before.changed_fields(&after);
-            state.events.emit(
-                caller
-                    .event(Action::SshTargetChange)
-                    .status(StatusCode::OK.as_u16())
-                    .detail_str("by", by)
-                    .detail_str("target", &after.name)
-                    .detail("changed", changed)
-                    .detail(
-                        "effective_profile",
-                        after
-                            .effective_profile(state.ssh_targets.class_profile())
-                            .name(),
-                    )
-                    .detail("before", event_shape(&before))
-                    .detail("after", event_shape(&after)),
-            );
-            Ok(view(state, &after).await)
-        }
-        Err(e) => {
-            let e = api_error(e);
-            state.events.emit(
-                caller
-                    .event(Action::SshTargetChange)
-                    .failed_with(&e)
-                    .status(e.status_code().as_u16())
-                    .detail_str("by", by)
-                    .detail_str("target", name_for_event(name)),
-            );
-            Err(e)
-        }
-    }
+    let event = caller.event(Action::SshTargetChange).detail_str("by", by);
+    let target = name.to_string();
+    let (_, after) = change_and_record(
+        state,
+        event,
+        name,
+        move |s| s.update_if(&target, &patch, base.as_deref()),
+        |event, (before, after): &(Target, Target), class| {
+            event
+                .status(StatusCode::OK.as_u16())
+                .detail_str("target", &after.name)
+                .detail("changed", before.changed_fields(after))
+                .detail("effective_profile", after.effective_profile(class).name())
+                .detail("before", event_shape(before))
+                .detail("after", event_shape(after))
+        },
+    )
+    .await?;
+    Ok(view(state, &after).await)
 }
 
 /// Remove a target; returns its name. Emits `ssh_target_delete`.
@@ -304,38 +326,22 @@ pub async fn delete(
     name: &str,
     base: Option<String>,
 ) -> FerroResult<String> {
-    let result = {
-        let name = name.to_string();
-        targets::blocking_admin(&state.ssh_targets, move |s| {
-            s.delete_if(&name, base.as_deref())
-        })
-        .await
-    };
-    match result {
-        Ok(t) => {
-            state.events.emit(
-                caller
-                    .event(Action::SshTargetDelete)
-                    .status(StatusCode::OK.as_u16())
-                    .detail_str("by", by)
-                    .detail_str("target", &t.name)
-                    .detail("before", event_shape(&t)),
-            );
-            Ok(t.name)
-        }
-        Err(e) => {
-            let e = api_error(e);
-            state.events.emit(
-                caller
-                    .event(Action::SshTargetDelete)
-                    .failed_with(&e)
-                    .status(e.status_code().as_u16())
-                    .detail_str("by", by)
-                    .detail_str("target", name_for_event(name)),
-            );
-            Err(e)
-        }
-    }
+    let event = caller.event(Action::SshTargetDelete).detail_str("by", by);
+    let target = name.to_string();
+    let gone = change_and_record(
+        state,
+        event,
+        name,
+        move |s| s.delete_if(&target, base.as_deref()),
+        |event, t: &Target, _| {
+            event
+                .status(StatusCode::OK.as_u16())
+                .detail_str("target", &t.name)
+                .detail("before", event_shape(t))
+        },
+    )
+    .await?;
+    Ok(gone.name)
 }
 
 // ── The handlers ──────────────────────────────────────────────────────────────

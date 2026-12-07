@@ -637,7 +637,7 @@ fn save(path: &Path, list: &[StoredTarget]) -> io::Result<()> {
 // ── The store ─────────────────────────────────────────────────────────────────
 
 /// Why a store call did not do what was asked.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
     /// The target is not acceptable: a sentence for the operator.
     Invalid(String),
@@ -806,6 +806,13 @@ impl TargetStore {
         self.admin_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(calls));
         self.gate_wait = wait;
         self
+    }
+
+    /// Hold the store as a stalled file would: every call waits until the
+    /// guard is dropped. For the tests of what happens meanwhile.
+    #[cfg(test)]
+    pub(crate) fn stall(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock_of(&self.local)
     }
 
     /// `[crypto] ssh`: the profile no target goes below.

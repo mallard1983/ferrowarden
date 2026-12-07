@@ -600,8 +600,11 @@ pub fn run_cli_at(
 /// Replace the file at `path` with `data`, atomically: the data goes to a
 /// fresh, randomly named, owner-only temporary file next to it (created
 /// exclusively, so an existing entry or symlink is never opened), is synced,
-/// and is renamed over `path`. Shared by the key store and the reminders'
-/// state file ([`crate::reminders`]).
+/// and is renamed over `path`. Then the directory is synced (Unix), so the
+/// rename itself survives a power failure: without it, a change the caller
+/// was told is saved (a revoked key, a removed target) could come back at the
+/// next start. Shared by the key store, the approver store, the SSH targets
+/// store and the reminders' state file ([`crate::reminders`]).
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     // Create parent directories if they don't exist
     let dir = match path.parent() {
@@ -625,8 +628,13 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let result = write_private(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return result;
     }
-    result
+    // On Windows the rename is a journaled metadata change of NTFS, and a
+    // directory cannot be opened as a file to sync it.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// Create a new file readable only by the owner (0600 on Unix), write it and

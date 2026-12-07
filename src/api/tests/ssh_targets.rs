@@ -627,6 +627,40 @@ async fn base_is_a_string_and_the_only_query_of_a_delete() {
     assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["name"], "t");
 }
 
+// The store is held across the awaits on purpose: that is the stall.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_whose_request_is_cancelled_is_still_recorded() {
+    let (app, state) = app_with_state("");
+    let held = state.ssh_targets.stall();
+    let request = {
+        let app = app.clone();
+        let b = body("t", "t.lab", "agent", &ed25519());
+        tokio::spawn(async move { create(&app, &b).await })
+    };
+    // The request reaches the store and waits there; then it is cancelled,
+    // as when the client goes away.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(events_of(&state, "ssh_target_create").is_empty());
+
+    // The store task still runs to its end, and it records what it did.
+    drop(held);
+    let mut recorded = Vec::new();
+    for _ in 0..50 {
+        recorded = events_of(&state, "ssh_target_create");
+        if !recorded.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["event"]["outcome"], "success");
+    assert_eq!(details(&recorded[0])["target"], "t");
+    assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["name"], "t");
+}
+
 // ── The key item ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
