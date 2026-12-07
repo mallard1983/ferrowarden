@@ -1972,8 +1972,8 @@ components:
           $ref: "#/components/schemas/CredentialName"
         type:
           type: string
-          enum: [login, secure_note, card]
-          description: The kind of vault item. Absent when the name is ambiguous. A `card` is only ever listed when the operator switched cards on at startup (`vault.allow_cards`), and only when it is bound to hosts with a `ferrowarden_uris` field.
+          enum: [login, secure_note, card, ssh_key]
+          description: "The kind of vault item. Absent when the name is ambiguous. An `ssh_key` is listed with `unavailable` and no placeholder: it is only used by an SSH target, never in a `{{vault:...}}` placeholder (such a request is refused with `403`). A `card` is only ever listed when the operator switched cards on at startup (`vault.allow_cards`), and only when it is bound to hosts with a `ferrowarden_uris` field."
         card:
           type: object
           description: For a card only. The placeholders of the values the card holds, keyed by `number`, `code`, `exp_month`, `exp_year`, `cardholder` and `brand`. Never a value, not even the last digits. The bare password placeholder is not valid for a card.

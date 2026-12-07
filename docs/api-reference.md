@@ -31,7 +31,7 @@ Responses are JSON. Errors follow a consistent shape:
 
 ### `GET /v1/credentials`
 
-List the credentials available in the vault — Login and Secure note items. This is the only way for an agent to discover what credentials exist. It never includes a value.
+List the credentials available in the vault — Login and Secure note items. This is the only way for an agent to discover what credentials exist. It never includes a value. An SSH key item (an operator's key for an SSH target) is listed with `"type": "ssh_key"` and an `unavailable` reason and no placeholder: it is never usable in a `{{vault:...}}` placeholder, and a request that names it is refused with `403`.
 
 **Headers**
 - `X-Agent-Key: <token>` — required

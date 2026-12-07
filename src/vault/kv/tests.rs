@@ -6,6 +6,7 @@ mod gaps;
 pub(crate) mod mock;
 mod review;
 mod service;
+mod ssh_key;
 mod write;
 
 use std::sync::{Arc, Mutex};

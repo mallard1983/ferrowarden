@@ -119,6 +119,11 @@ impl HostRules {
     }
 }
 
+/// Why an SSH key item is refused as a placeholder. Also the reason the
+/// credential listing gives for it.
+pub const SSH_KEY_NOT_A_PLACEHOLDER: &str =
+    "an SSH key is only used by an SSH target, never as a {{vault:...}} placeholder";
+
 /// What to fetch for a validated placeholder.
 #[derive(Debug)]
 enum Fetch {
@@ -333,6 +338,17 @@ pub fn check_credentials(
         };
         if entry.reprompt {
             return Err(FerroError::RepromptRequired(p.item.clone()));
+        }
+        // An SSH key is for the SSH client only. No selector of it is ever
+        // valid, notes and custom fields included, and the refusal comes
+        // before `plan` looks at any of them, so it holds whatever else the
+        // item holds, and before any value is fetched.
+        if entry.kind == ItemKind::SshKey {
+            return Err(FerroError::CredentialHostNotAllowed {
+                name: p.label(),
+                host: target.host_str().unwrap_or_default().to_string(),
+                reason: SSH_KEY_NOT_A_PLACEHOLDER.to_string(),
+            });
         }
         let (fetch, scrub) = plan(p, entry)?;
         let card = entry.kind == ItemKind::Card;

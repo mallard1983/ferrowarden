@@ -101,6 +101,16 @@ impl FakeVault {
             .insert((id.to_string(), "password"), value.to_string());
     }
 
+    /// Arrange the SSH key of item `id`: its private key text and, when the
+    /// item stores one, its public key (test values).
+    pub fn set_ssh_key(&self, id: &str, private: &str, public: Option<&str>) {
+        let mut values = self.values.lock().unwrap();
+        values.insert((id.to_string(), "ssh_private"), private.to_string());
+        if let Some(public) = public {
+            values.insert((id.to_string(), "ssh_public"), public.to_string());
+        }
+    }
+
     /// Arrange one built-in value of item `id` (`number`, `code`, `notes`...),
     /// a test value.
     pub fn set_value(&self, id: &str, key: &'static str, value: &str) {
@@ -401,6 +411,18 @@ impl Vault for FakeVault {
             map: self.items.lock().unwrap().clone(),
             ..Listing::default()
         })
+    }
+
+    async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<super::ssh_key::SshKeyText> {
+        let values = self.values.lock().unwrap();
+        let get = |key: &'static str| values.get(&(id.to_string(), key));
+        match get("ssh_private") {
+            Some(private) => Ok(super::ssh_key::SshKeyText {
+                private: Zeroizing::new(private.clone()),
+                public: get("ssh_public").cloned(),
+            }),
+            None => Err(FerroError::CredentialNotFound(label.to_string())),
+        }
     }
 
     async fn get_value(&self, which: Builtin, id: &str, _: &str) -> FerroResult<Zeroizing<String>> {

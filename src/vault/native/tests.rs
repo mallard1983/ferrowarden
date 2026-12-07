@@ -1435,8 +1435,8 @@ async fn a_vault_written_by_the_web_vault_matches_the_bitwarden_cli() {
     .unwrap();
     let listing = v.list_credentials().await.unwrap();
     // Nothing is excluded as unreadable. The one card is counted and left out
-    // because cards are off by default; the identity and the SSH key are not
-    // supported kinds and are not counted.
+    // because cards are off by default; the identity is not a supported kind
+    // and is not counted. The SSH key is offered, for the SSH client only.
     let cards: Vec<&str> = exp["not_offered_kinds"]
         .as_array()
         .unwrap()
@@ -1451,13 +1451,14 @@ async fn a_vault_written_by_the_web_vault_matches_the_bitwarden_cli() {
     assert_eq!(report.ids, cards);
     assert_eq!(listing.excluded_count, 1);
 
-    // Exactly the logins and notes are offered: not the card, identity or
-    // SSH key, not the trashed or archived item.
+    // Exactly the logins and notes are offered, and the SSH key: not the
+    // card or identity, not the trashed or archived item.
     let offered = exp["offered"].as_array().unwrap();
     let mut want: Vec<&str> = offered
         .iter()
         .map(|o| o["name"].as_str().unwrap())
         .collect();
+    want.push("wv_ssh");
     want.sort_unstable();
     let got: Vec<&str> = listing.map.keys().map(String::as_str).collect();
     assert_eq!(got, want);
@@ -1465,6 +1466,7 @@ async fn a_vault_written_by_the_web_vault_matches_the_bitwarden_cli() {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|o| o["type"] != 5)
         .chain(exp["skipped"].as_array().unwrap())
         .map(|o| o["id"].as_str().unwrap());
     for id in other_ids {
@@ -2029,6 +2031,7 @@ async fn the_sync_reads_collections_and_collection_ids_of_the_real_shape() {
 mod cards;
 mod gaps;
 mod rotation;
+mod ssh_key;
 
 /// Vaultwarden's stale-write predicate (1.35 to 1.37): a write naming
 /// `named` is refused only when the item's `current` revision is more than

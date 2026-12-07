@@ -247,8 +247,22 @@ pub struct RawCipher {
     /// The card of a type 3 item (ciphertext only).
     #[serde(default)]
     pub card: Option<RawCard>,
+    /// The SSH key of a type 5 item (ciphertext only).
+    #[serde(rename = "sshKey", default)]
+    pub ssh_key: Option<RawSshKey>,
     #[serde(default)]
     pub fields: Option<Vec<RawField>>,
+}
+
+/// The ciphertext of an SSH key item's values. The server also sends
+/// `keyFingerprint`; it is not read (the public key is what is checked
+/// against the private one).
+#[derive(Deserialize, Clone)]
+pub struct RawSshKey {
+    #[serde(rename = "privateKey", default)]
+    pub private_key: Option<String>,
+    #[serde(rename = "publicKey", default)]
+    pub public_key: Option<String>,
 }
 
 /// The ciphertext of a card item's values.

@@ -90,6 +90,17 @@ pub const KEY_USERNAME: &str = "username";
 pub const KEY_TOTP: &str = "totp";
 pub const KEY_NOTES: &str = "notes";
 
+/// The `custom_metadata` key that says what kind of secret this is. The one
+/// value is [`KIND_SSH_KEY`]: the secret holds an SSH private key for the SSH
+/// client (docs/kv-backend.md, "SSH keys"). Without the key a secret is an
+/// ordinary credential, whatever its data holds.
+pub const KIND_FIELD: &str = "ferrowarden_kind";
+pub const KIND_SSH_KEY: &str = "ssh_key";
+/// The data keys of an SSH key secret: the private key in OpenSSH format, and
+/// optionally its public key (checked against the private one).
+pub const KEY_SSH_PRIVATE: &str = "private_key";
+pub const KEY_SSH_PUBLIC: &str = "public_key";
+
 /// The key that makes secret ids unguessable: 32 bytes from the operating
 /// system's random generator, wiped when dropped, never printed.
 ///
@@ -226,6 +237,9 @@ pub struct Reserved {
     pub approval_invalid: bool,
     /// `ferrowarden_approval_max_minutes`: the longest grant for the secret.
     pub approval_cap: ApprovalCap,
+    /// `ferrowarden_kind = ssh_key`: an SSH key, kept for the SSH client and
+    /// never a placeholder. It needs no host binding.
+    pub ssh_key: bool,
     pub rotate_days: FieldValue,
     pub rotate_date: FieldValue,
 }
@@ -234,6 +248,8 @@ pub struct Reserved {
 ///
 /// - `ferrowarden_uris` is matched by its exact name: without it the secret is
 ///   not offered, so a misspelling can only make it unavailable.
+/// - `ferrowarden_kind` is matched trimmed and in any letter case too, and
+///   its only value is `ssh_key`.
 /// - The approval and reminder keys are matched trimmed and in any letter
 ///   case, like the Vaultwarden fields, so a mistyped capital cannot silently
 ///   drop the approval requirement. A key that is there twice (in two
@@ -265,6 +281,14 @@ pub fn read_custom_metadata(
             }
         } else if is_approval_max_field_name(key) {
             out.approval_cap = out.approval_cap.again(value);
+        } else if key.trim().eq_ignore_ascii_case(KIND_FIELD) {
+            // The one kind there is. Any other value is not understood, and a
+            // secret that says what it is must not be offered as something
+            // else, so it is left out like any other malformed metadata.
+            if !value.trim().eq_ignore_ascii_case(KIND_SSH_KEY) {
+                return Err(reason::MALFORMED_METADATA);
+            }
+            out.ssh_key = true;
         } else if is_rotate_days_field_name(key) {
             out.rotate_days = reminder(&out.rotate_days, value);
         } else if is_rotate_date_field_name(key) {
@@ -896,7 +920,11 @@ pub fn build_entry(
     );
     CredentialEntry {
         id: id.to_string(),
-        kind: ItemKind::Login,
+        kind: if reserved.ssh_key {
+            ItemKind::SshKey
+        } else {
+            ItemKind::Login
+        },
         uris: reserved.uris.clone(),
         has_username: mapping.username,
         has_password: mapping.password.is_some(),

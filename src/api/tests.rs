@@ -2915,6 +2915,7 @@ mod forward_gaps;
 mod reminders;
 mod rotate;
 mod session_approvals;
+mod ssh_keys;
 
 #[tokio::test]
 async fn patch_with_a_base_is_refused_when_the_policy_changed_and_without_one_still_works() {

@@ -23,7 +23,7 @@ use crate::vault::CredentialMap;
 #[derive(Debug, Serialize, PartialEq)]
 pub struct CredentialDetail {
     pub name: String,
-    /// "login", "secure_note" or "card"; omitted when the name is ambiguous.
+    /// "login", "secure_note", "card" or "ssh_key"; omitted when the name is ambiguous.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<&'static str>,
     /// Placeholder for the password.
@@ -132,6 +132,12 @@ fn detail(name: &str, entries: &[CredentialEntry], today: chrono::NaiveDate) -> 
         }
     };
     d.kind = Some(entry.kind.as_str());
+    if entry.kind == ItemKind::SshKey {
+        // Listed so that an agent can see the name and why it is no use to
+        // it: no placeholder, no field, no host, whatever the item holds.
+        d.unavailable = Some(crate::proxy::substitute::SSH_KEY_NOT_A_PLACEHOLDER.to_string());
+        return d;
+    }
     d.bound_to = entry.uris.clone();
     if let Some(due) = entry.due {
         // The current date, not the last daily check's.

@@ -67,6 +67,7 @@ fn login(k: &SymKey) -> RawCipher {
         view_password: None,
         collection_ids: Vec::new(),
         card: None,
+        ssh_key: None,
         login: Some(RawLogin {
             username: e(k, "USER"),
             password: e(k, pass()),
@@ -210,7 +211,7 @@ fn secure_notes_and_presence_flags() {
 #[test]
 fn unsupported_kinds_are_not_candidates() {
     let v = vault();
-    for t in [0u32, 4, 5, 6, 99, 100_000] {
+    for t in [0u32, 4, 6, 99, 100_000] {
         let c = RawCipher {
             item_type: t,
             ..login(&v.user)
@@ -226,6 +227,14 @@ fn unsupported_kinds_are_not_candidates() {
     };
     assert!(is_supported_kind(&card));
     assert!(is_card(&card));
+    // So is an SSH key, which only the SSH client reads.
+    let ssh = RawCipher {
+        item_type: 5,
+        ..login(&v.user)
+    };
+    assert!(is_supported_kind(&ssh));
+    assert!(is_ssh_key(&ssh));
+    assert!(!is_card(&ssh));
 }
 
 #[test]

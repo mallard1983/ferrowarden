@@ -19,6 +19,10 @@ pub mod model;
 pub mod native;
 pub mod refresh;
 pub mod rotation;
+// Read by the SSH client, which a later step of #17 connects (the SSH
+// modules are allowed to be unused until then).
+#[allow(dead_code)]
+pub mod ssh_key;
 pub mod totp;
 pub mod unlock;
 
@@ -112,6 +116,13 @@ pub trait Vault: Send + Sync {
     /// login username or password they point at.
     async fn get_field(&self, id: &str, field: &str, label: &str)
         -> FerroResult<Zeroizing<String>>;
+
+    /// The SSH key of item `id` (an SSH key item: see
+    /// [`ssh_key`]), read now: the private key in OpenSSH format and the
+    /// public key the item stores with it. For the SSH client only, through
+    /// [`ssh_key::ssh_key`]: it is not a placeholder value. `CredentialNotFound`
+    /// when the item is not an SSH key or holds none.
+    async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<ssh_key::SshKeyText>;
 
     /// Where `vault.managed.collection` stands as of the last sync: off,
     /// writable, or unavailable with the reason. `Err(VaultLocked)` when the
@@ -281,6 +292,10 @@ impl Vault for ActiveVault {
         label: &str,
     ) -> FerroResult<Zeroizing<String>> {
         delegate!(self, v => Vault::get_field(v, id, field, label).await)
+    }
+
+    async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<ssh_key::SshKeyText> {
+        delegate!(self, v => Vault::get_ssh_key(v, id, label).await)
     }
 
     async fn managed_collection(&self) -> FerroResult<ManagedState> {

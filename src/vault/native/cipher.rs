@@ -8,6 +8,8 @@
 //!   `ferrowarden_uris` and `ferrowarden_approval` fields. Which secrets exist (password, username, TOTP,
 //!   notes) is read from the presence of the ciphertext; the secrets
 //!   themselves are not touched.
+//! - [`ssh_key_text`] reads the SSH key of a type 5 item, for the SSH client
+//!   only.
 //! - [`builtin_value`] and [`field_value`] run per request. They decrypt one
 //!   value into a [`Zeroizing`] string and return it; nothing is cached.
 //!
@@ -37,6 +39,7 @@ use crate::vault::rotation::{
     is_rotate_days_field_name, is_rotation_reminder_field_name, last_change_date, parse_timestamp,
     resolve, FieldValue,
 };
+use crate::vault::ssh_key::SshKeyText;
 use crate::vault::totp;
 
 /// Every key needed to read the vault. Wiped on drop; never printed.
@@ -112,13 +115,19 @@ pub fn is_password_hidden(c: &RawCipher) -> bool {
     c.view_password == Some(false)
 }
 
-/// Items of the kinds Ferrowarden can read: login, secure note and card (a
-/// card is only kept when `vault.allow_cards` is on: see `build_all`).
+/// Items of the kinds Ferrowarden can read: login, secure note, card (a
+/// card is only kept when `vault.allow_cards` is on: see `build_all`) and
+/// SSH key (read only by the SSH client: see [`ssh_key_text`]).
 pub fn is_supported_kind(c: &RawCipher) -> bool {
     u8::try_from(c.item_type)
         .ok()
         .and_then(ItemKind::from_type)
         .is_some()
+}
+
+/// Is this an SSH key item (type 5)?
+pub fn is_ssh_key(c: &RawCipher) -> bool {
+    c.item_type == 5
 }
 
 /// Is this a card item (type 3)?
@@ -272,7 +281,11 @@ pub fn build_metadata(
     // bindings, so they are not even decrypted.
     // A card has no login: whatever a server sent in `login` for one is not
     // read, so a card's bindings are only ever its `ferrowarden_uris`.
-    let login = c.login.as_ref().filter(|_| kind != ItemKind::Card);
+    // An SSH key has none either.
+    let login = c
+        .login
+        .as_ref()
+        .filter(|_| !matches!(kind, ItemKind::Card | ItemKind::SshKey));
     // An explicit `ferrowarden_uris` override replaces them, so they are not
     // even decrypted then (an unreadable old URI must not hide the item).
     let mut login_uris = Vec::new();
@@ -406,6 +419,11 @@ pub fn builtin_value(
     unix_time: u64,
     label: &str,
 ) -> FerroResult<Zeroizing<String>> {
+    // An SSH key item has no value that can be a placeholder, its notes
+    // included: the same answer as for a value the item does not have.
+    if is_ssh_key(c) {
+        return Err(not_found(label));
+    }
     let key = item_key(keys, c).map_err(unreadable)?;
     if which == Builtin::Next {
         return next_value(&key, c, label);
@@ -487,6 +505,30 @@ fn next_value(key: &SymKey, c: &RawCipher, label: &str) -> FerroResult<Zeroizing
     }
 }
 
+/// The SSH key of a type 5 item: the private key decrypted into a wiped
+/// string, and the public key (not secret) when the item has one. Decrypted
+/// now, returned, not kept. Not a placeholder value: the only reader is
+/// [`crate::vault::ssh_key::ssh_key`].
+pub fn ssh_key_text(keys: &Keys<'_>, c: &RawCipher, label: &str) -> FerroResult<SshKeyText> {
+    let ssh = c
+        .ssh_key
+        .as_ref()
+        .filter(|_| is_ssh_key(c))
+        .ok_or_else(|| not_found(label))?;
+    let key = item_key(keys, c).map_err(unreadable)?;
+    let private = ssh
+        .private_key
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| not_found(label))?;
+    let private = dec_value(&key, private)?;
+    let public = match ssh.public_key.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(dec_value(&key, s)?.as_str().to_string()),
+        None => None,
+    };
+    Ok(SshKeyText { private, public })
+}
+
 /// One custom field's value, by name. Linked fields resolve to the login
 /// username or password. More than one field with the name is ambiguous.
 pub fn field_value(
@@ -495,6 +537,10 @@ pub fn field_value(
     field: &str,
     label: &str,
 ) -> FerroResult<Zeroizing<String>> {
+    // Nor are an SSH key item's custom fields (see `builtin_value`).
+    if is_ssh_key(c) {
+        return Err(not_found(label));
+    }
     let key = item_key(keys, c).map_err(unreadable)?;
     let mut matches: Vec<&RawField> = Vec::new();
     for f in c.fields.as_deref().unwrap_or_default() {

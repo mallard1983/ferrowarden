@@ -53,6 +53,7 @@ use super::model::{
     Builtin, CredentialMap, ExcludedItem, ExclusionReport, Listing, ManagedCollection,
     ManagedState, NewLogin, VaultStatus,
 };
+use super::ssh_key::SshKeyText;
 use super::{totp, Vault};
 use crate::config::{Config, KvAuth, KvConfig};
 use crate::error::{FerroError, FerroResult};
@@ -127,6 +128,9 @@ struct Served {
     uris: Vec<String>,
     approval: bool,
     cap: crate::vault::model::ApprovalCap,
+    /// The secret is an SSH key (`ferrowarden_kind`): only the SSH client
+    /// reads it, and no other read may.
+    ssh_key: bool,
 }
 
 enum State {
@@ -938,13 +942,18 @@ impl Inner {
                     continue;
                 }
             };
-            // Bound to no host: never offered, and its data is not read.
-            if reserved.uris.is_empty() {
+            // Bound to no host: never offered, and its data is not read. An
+            // SSH key is bound to nothing: it is never sent to a host.
+            if reserved.uris.is_empty() && !reserved.ssh_key {
                 out.report.add_named(reason::NO_BINDING, &id, &name);
                 continue;
             }
             let mapping = match cache.get(&name).filter(|c| is_current(c, &metadata)) {
                 Some(c) => c.mapping.clone(),
+                // An SSH key's data is not read at all at a sync: it has no
+                // values to offer, and the key is read when the SSH client
+                // uses it.
+                None if reserved.ssh_key => Mapping::default(),
                 None => match self.read_mapping(path).await {
                     Ok(m) => m,
                     Err(Skip::Gone) => {
@@ -1005,13 +1014,35 @@ impl Inner {
 
     // ── Values ────────────────────────────────────────────────────────────────
 
-    /// One secret's data, read now, for one request.
+    /// One secret's data, read now, for one request. An SSH key secret is
+    /// not readable this way: it is `CredentialNotFound`, like a value the
+    /// secret does not have.
     async fn read_values(&self, id: &str, label: &str) -> FerroResult<BTreeMap<String, Value>> {
-        let name = match &*self.state.read().await {
+        self.read_values_as(id, label, false).await
+    }
+
+    /// [`read_values`](Self::read_values) for a secret that is an SSH key
+    /// (`ssh_key`) or is not: the other kind is `CredentialNotFound`, before
+    /// anything is read.
+    async fn read_values_as(
+        &self,
+        id: &str,
+        label: &str,
+        ssh_key: bool,
+    ) -> FerroResult<BTreeMap<String, Value>> {
+        let (name, served_ssh) = match &*self.state.read().await {
             State::Locked => return Err(FerroError::VaultLocked),
-            State::Unlocked(u) => u.paths.get(id).cloned(),
+            State::Unlocked(u) => (
+                u.paths.get(id).cloned(),
+                u.served.get(id).map(|s| s.ssh_key),
+            ),
+        };
+        // An SSH key is read only as one, and nothing else is: asked the
+        // other way, the secret is not read at all.
+        if served_ssh != Some(ssh_key) {
+            return Err(FerroError::CredentialNotFound(label.to_string()));
         }
-        .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        let name = name.ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
         let path = format!("{}{name}", self.prefix);
         let mount = self.mount.as_str();
         let body = match self
@@ -1112,6 +1143,7 @@ impl Inner {
             uris == served.uris
                 && now.approval_required == served.approval
                 && now.approval_cap == served.cap
+                && now.ssh_key == served.ssh_key
         });
         if unchanged {
             Ok(())
@@ -1387,6 +1419,7 @@ impl Vault for KvVault {
                         uris,
                         approval: e.approval_required,
                         cap: e.approval_cap,
+                        ssh_key: e.kind == crate::vault::model::ItemKind::SshKey,
                     },
                 )
             })
@@ -1472,6 +1505,22 @@ impl Vault for KvVault {
             Some(Value::Text(text)) => Ok(text),
             _ => Err(not_found()),
         }
+    }
+
+    async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<SshKeyText> {
+        let not_found = || FerroError::CredentialNotFound(label.to_string());
+        let mut values = self.inner.read_values_as(id, label, true).await?;
+        let private = match values.remove(map::KEY_SSH_PRIVATE) {
+            Some(Value::Text(text)) if !text.trim().is_empty() => text,
+            _ => return Err(not_found()),
+        };
+        // Not a secret, but kept as it was read: a value that is not text is
+        // none.
+        let public = match values.remove(map::KEY_SSH_PUBLIC) {
+            Some(Value::Text(text)) => Some(text.as_str().to_string()),
+            _ => None,
+        };
+        Ok(SshKeyText { private, public })
     }
 
     async fn managed_collection(&self) -> FerroResult<ManagedState> {
