@@ -519,7 +519,7 @@ It names the first target that fails. Then:
   docker compose run --rm --no-deps ferrowarden ssh-targets remove NAME
   ```
 
-  The removal takes only that entry out of the file and checks nothing else. It records no event, as the server is not running (like `approver remove`).
+  It refuses while a server runs: it takes the key file's lock, which a running server holds until it exits (and while the command holds it, no server can start). The removal takes only that entry out of the file and checks nothing else. It records no event, as the server is not running (like `approver remove`).
 
 Run `ssh-targets check` again until it passes, then start Ferrowarden.
 

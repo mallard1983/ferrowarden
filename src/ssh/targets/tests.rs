@@ -1365,3 +1365,19 @@ fn a_target_a_raised_profile_refuses_is_found_by_check_and_removed_offline() {
     assert_eq!(names, ["kept", "seeded"]);
     assert_eq!(cli(&after, &["remove"]).0, 2);
 }
+
+#[test]
+fn remove_is_refused_while_a_server_holds_the_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("agent_keys.json");
+    // What a running server holds until it exits.
+    let server = crate::keys::lock(&keys).unwrap();
+    let e = server_stopped(Some(&keys)).unwrap_err();
+    assert!(e.contains("Ferrowarden is running"), "{e}");
+    drop(server);
+    let held = server_stopped(Some(&keys)).unwrap();
+    // And while the command holds it, a server cannot start.
+    assert!(crate::keys::lock(&keys).is_err());
+    drop(held);
+    assert!(server_stopped(None).unwrap_err().contains("keys_file"));
+}

@@ -295,7 +295,9 @@ Commands:
                                             one the store refuses. Run it with
                                             Ferrowarden stopped (docker compose
                                             run --rm --no-deps ferrowarden
-                                            ssh-targets remove NAME)
+                                            ssh-targets remove NAME); it
+                                            refuses while a server holds the
+                                            key file
                  See docs/operations.md.
 
 Options:

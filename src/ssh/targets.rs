@@ -1143,6 +1143,20 @@ pub fn run_cli(args: &[String]) -> i32 {
         eprintln!("ferrowarden ssh-targets: {e}");
         return 1;
     }
+    // `remove` changes the file behind a server's back unless none runs: a
+    // running server holds the key file's lock until it exits, so taking it
+    // here refuses while one does, and keeps one from starting meanwhile.
+    let _server_lock = if args.first().map(String::as_str) == Some("remove") {
+        match server_stopped(config.keys_file.as_deref()) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                eprintln!("ferrowarden ssh-targets: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let store = TargetStore::new(
         store_path(
             config.ssh.targets_file.as_deref(),
@@ -1152,6 +1166,19 @@ pub fn run_cli(args: &[String]) -> i32 {
         &config.ssh.targets,
     );
     run_cli_with(args, &store, &mut std::io::stderr())
+}
+
+/// The key file's lock, which a running server holds: proof that no server
+/// using this key file (and so this targets file) runs while it is held.
+/// Without a key file there is no such lock to check, and `remove` is refused.
+pub fn server_stopped(keys_file: Option<&Path>) -> Result<crate::keys::KeyFileLock, String> {
+    let Some(keys) = keys_file else {
+        return Err(
+            "remove needs keys_file: a running server holds the key file's lock, which is how this command knows none runs. Without keys_file, stop Ferrowarden and remove the entry from the targets file by hand"
+                .to_string(),
+        );
+    };
+    crate::keys::lock(keys).map_err(|e| e.to_string())
 }
 
 /// [`run_cli`] with the store and the output stream given.
