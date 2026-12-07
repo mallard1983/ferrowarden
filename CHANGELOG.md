@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Added
+
+- **The groundwork of the SSH client** (#17, part of #20). The endpoint, `POST /v1/ssh/exec`, is in the API but refuses every request with `ssh_not_available` (501) until the rules (#19), the hard gate (#97) and `ferrowarden-exec` (#98) are in: no setting turns it on, and nothing connects to a host. What is built:
+  - an `ssh` class in `[crypto]` (`FERROWARDEN_CRYPTO__SSH`) and the SSH client (russh), offering the lists of the design for each profile, with pinned host keys and no trust on first use, and `ferrowarden_ssh_key_exchanges_total{target_class,kex}` ([docs/cryptography.md](docs/cryptography.md#the-ssh-client));
+  - SSH keys from both backends: Bitwarden SSH key items, and KV secrets marked `ferrowarden_kind = ssh_key`. Any `{{vault:...}}` placeholder that names one is refused ([docs/native-vault.md](docs/native-vault.md), [docs/kv-backend.md](docs/kv-backend.md));
+  - SSH targets, managed through `/v1/admin/ssh/targets` or `[[ssh.targets]]` in the configuration, with an event for each change ([docs/api-reference.md](docs/api-reference.md));
+  - an `ssh_exec` event for every request past authentication, which never holds stdin or output ([docs/events.md](docs/events.md)).
+
 ### Fixed
 
 - **The release SBOM lists only the crates the release archives are built from.** cargo-cyclonedx also listed, as `required`, optional dependencies that no enabled feature turns on, the dev-dependencies, and crates for targets no archive is built for: the v0.4.0 SBOM names crates no archive contains, `ring` among them, though no release binary uses `ring`. Each build job of the release workflow now writes the crates its build uses (`cargo tree`, on the runner that builds the target), and `scripts/sbom-prune.py` keeps only the crates in those four lists. The job stops if a crate a build uses would be removed ([docs/cicd.md](docs/cicd.md#release-workflow)). The deploy check's upgrade now starts from v0.4.0.
