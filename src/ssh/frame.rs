@@ -1,0 +1,1168 @@
+//! The framed protocol between Ferrowarden and `ferrowarden-exec`, the
+//! forced-command wrapper on every SSH target (docs/design/ssh-v0.5.0.md,
+//! "Getting secrets to the far side" and "Output"; the wrapper itself is #98).
+//!
+//! Ferrowarden opens an exec channel, writes ONE request message to the
+//! channel's stdin, and reads response frames from the channel's stdout.
+//!
+//! This file depends on `std`, `zeroize` and `thiserror` only, and on nothing
+//! else in this crate, so the wrapper binary can `#[path]`-include the very
+//! same module and the two ends can never drift apart. The blocking functions
+//! ([`read_request`], [`ResponseReader`], [`ResponseWriter`]) are for the
+//! wrapper and for tests; [`ResponseDecoder`] is a push parser that async code
+//! feeds with whatever bytes arrive, with no runtime dependency.
+//!
+//! # Wire format (version 1)
+//!
+//! All integers are big-endian. Each direction starts with a 6-byte header:
+//!
+//! ```text
+//! magic   4 bytes   "FWXQ" for the request (Ferrowarden -> wrapper)
+//!                   "FWXR" for the response (wrapper -> Ferrowarden)
+//! version u16       1
+//! ```
+//!
+//! A different magic (including a request read as a response) or any other
+//! version is refused; there is no negotiation. A new version means a new
+//! number.
+//!
+//! **Request**: the header, then `body_len: u32`, then `body_len` bytes of
+//! *fields*. Nothing follows the body. A field is
+//! `tag: u8, len: u32, value: len bytes`. Fields:
+//!
+//! | tag  | name  | times  | value |
+//! |------|-------|--------|-------|
+//! | 0x01 | argv  | 1 or more, in order | one argument, no NUL bytes; the first is the program and is not empty |
+//! | 0x02 | cwd   | 0 or 1 | a non-empty path, no NUL bytes |
+//! | 0x03 | env   | any    | `name_len: u32, name, value`: the name is non-empty with no `=` or NUL; the value has no NUL |
+//! | 0x04 | stdin | 0 or 1 | the bytes for the program's stdin (empty when absent) |
+//!
+//! **Response**: the header, then frames until exactly one *final* frame.
+//! A frame is `type: u8, len: u32, payload: len bytes`:
+//!
+//! | type | name   | payload |
+//! |------|--------|---------|
+//! | 0x01 | stdout | 1 to [`MAX_CHUNK`] bytes of output |
+//! | 0x02 | stderr | the same, for stderr |
+//! | 0x03 | end    | *fields*; FINAL. The run happened |
+//! | 0x04 | refused| *fields*; FINAL. The wrapper ran nothing |
+//!
+//! End fields: `0x01 exit` (`kind: u8` where 0 is an exit code and 1 a signal
+//! number, then `value: u8`; a signal is never 0), `0x02 timed_out` (u8, 0 or
+//! 1), `0x03 ended_cleanly` (u8, 0 or 1), and `0x04 bind_file_sha384` (48
+//! bytes, only when the request asked for a bind file). The first three are
+//! required. Refused fields: `0x01 reason` (UTF-8, 1 to 1024 bytes) and
+//! `0x02 message` (UTF-8, at most 4096 bytes); both are required.
+//!
+//! Nothing may follow a final frame; the stream must end (EOF) there.
+//!
+//! # How the protocol grows
+//!
+//! Every tag and frame type carries its own answer to "what if the reader does
+//! not know this?": **the top bit (0x80) set means optional**. A reader skips
+//! an unknown optional field or frame (its length still has to be valid) and
+//! refuses an unknown required one. So a new thing the wrapper must honour (a
+//! ticket for helpers, a bind-file path and its expected SHA-384, a git key)
+//! gets a required tag, and an older wrapper refuses the whole request rather
+//! than run it without the check. Something that is only advice gets an
+//! optional tag. Tags 0x05 to 0x0f in a request are reserved for those later
+//! fields; until one is defined here it is an unknown required tag and is
+//! refused. Anything that changes what a known tag means needs a new version.
+//!
+//! # Limits
+//!
+//! Every length is checked against its limit before a byte of payload is read
+//! or allocated, so a hostile peer cannot make either side reserve memory by
+//! declaring a huge length. Stdout and stderr together are counted against a
+//! ceiling the caller sets ([`DEFAULT_OUTPUT_CEILING`], the design's 16 MiB);
+//! passing it ends decoding with [`FrameError::OutputOverCeiling`], so the
+//! caller withholds the output whole instead of cutting it somewhere a secret
+//! could straddle.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::{self, Read, Write};
+
+use zeroize::Zeroizing;
+
+/// First four bytes of a request.
+pub const REQUEST_MAGIC: [u8; 4] = *b"FWXQ";
+/// First four bytes of a response.
+pub const RESPONSE_MAGIC: [u8; 4] = *b"FWXR";
+/// The only protocol version this code speaks.
+pub const VERSION: u16 = 1;
+/// Magic plus version.
+pub const HEADER_LEN: usize = 6;
+
+/// Largest stdout or stderr frame payload.
+pub const MAX_CHUNK: usize = 1024 * 1024;
+/// Largest request body unless the caller sets another.
+pub const DEFAULT_MAX_REQUEST: usize = 8 * 1024 * 1024;
+/// Most argv elements.
+pub const DEFAULT_MAX_ARGV: usize = 1024;
+/// Most environment entries.
+pub const DEFAULT_MAX_ENV: usize = 1024;
+/// Stdout plus stderr a run may produce: the design's hard ceiling.
+pub const DEFAULT_OUTPUT_CEILING: u64 = 16 * 1024 * 1024;
+/// Longest `reason` of a refusal.
+pub const MAX_REASON: usize = 1024;
+/// Longest `message` of a refusal.
+pub const MAX_MESSAGE: usize = 4096;
+/// Largest payload of an end frame (it holds a few small fields).
+const MAX_END_PAYLOAD: usize = 256;
+/// Largest payload of a refusal frame.
+const MAX_REFUSED_PAYLOAD: usize = MAX_REASON + MAX_MESSAGE + 16;
+/// Length of a SHA-384 digest.
+pub const SHA384_LEN: usize = 48;
+
+/// Field tags: request fields, then end fields, then refusal fields. The
+/// numbering restarts for each message kind.
+mod tag {
+    pub const ARGV: u8 = 0x01;
+    pub const CWD: u8 = 0x02;
+    pub const ENV: u8 = 0x03;
+    pub const STDIN: u8 = 0x04;
+    pub const EXIT: u8 = 0x01;
+    pub const TIMED_OUT: u8 = 0x02;
+    pub const ENDED_CLEANLY: u8 = 0x03;
+    pub const BIND_SHA384: u8 = 0x04;
+    pub const REASON: u8 = 0x01;
+    pub const MESSAGE: u8 = 0x02;
+}
+
+/// Response frame types.
+mod ftype {
+    pub const STDOUT: u8 = 0x01;
+    pub const STDERR: u8 = 0x02;
+    pub const END: u8 = 0x03;
+    pub const REFUSED: u8 = 0x04;
+}
+
+/// A tag or frame type with the top bit set may be skipped when unknown.
+fn is_optional(tag: u8) -> bool {
+    tag & 0x80 != 0
+}
+
+/// Why a message was refused or could not be read or written. A message never
+/// holds a secret: only lengths, tags and field names.
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("bad magic {found:02x?}: this is not a Ferrowarden exec message")]
+    BadMagic { found: [u8; 4] },
+    #[error("unsupported protocol version {found}; this build speaks {VERSION}")]
+    UnsupportedVersion { found: u16 },
+    #[error("the stream ended early: {what} is missing {missing} more bytes")]
+    Truncated { what: &'static str, missing: usize },
+    #[error("{what} is {len} bytes, over the limit of {max}")]
+    TooLarge {
+        what: &'static str,
+        len: u64,
+        max: u64,
+    },
+    #[error("unknown required request field tag {tag:#04x}")]
+    UnknownRequiredTag { tag: u8 },
+    #[error("unknown required frame type {kind:#04x}")]
+    UnknownFrameType { kind: u8 },
+    #[error("field {tag:#04x} appears more than once")]
+    DuplicateField { tag: u8 },
+    #[error("required {what} is missing")]
+    MissingField { what: &'static str },
+    #[error("a request needs at least one argv element, the program")]
+    EmptyArgv,
+    #[error("too many {what}: {count}, at most {max}")]
+    TooMany {
+        what: &'static str,
+        count: usize,
+        max: usize,
+    },
+    #[error("{what} holds a NUL byte, which a program cannot receive")]
+    Nul { what: &'static str },
+    #[error("environment entry {index} has a name that is empty or holds '=' or NUL")]
+    BadEnvName { index: usize },
+    #[error("malformed {what}")]
+    Malformed { what: &'static str },
+    #[error("{what} is not valid UTF-8")]
+    NotUtf8 { what: &'static str },
+    #[error("an empty output frame")]
+    EmptyOutputFrame,
+    #[error("data after the final frame")]
+    DataAfterFinal,
+    #[error("the stream ended without a final frame")]
+    MissingFinal,
+    #[error("a frame was sent after the final frame")]
+    SecondFinal,
+    #[error("stdout and stderr passed the ceiling of {ceiling} bytes")]
+    OutputOverCeiling { ceiling: u64 },
+    #[error("the decoder already failed; its stream cannot be used")]
+    DecoderFailed,
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl FrameError {
+    /// True when the run produced more output than the ceiling allows, which
+    /// the caller reports as withheld output, not as a broken protocol.
+    pub fn is_over_ceiling(&self) -> bool {
+        matches!(self, FrameError::OutputOverCeiling { .. })
+    }
+}
+
+// ----------------------------------------------------------------------
+// Small readers and writers shared by both directions
+// ----------------------------------------------------------------------
+
+fn put_u32(out: &mut Vec<u8>, n: usize) -> Result<(), FrameError> {
+    let n32 = u32::try_from(n).map_err(|_| FrameError::TooLarge {
+        what: "a length",
+        len: n as u64,
+        max: u64::from(u32::MAX),
+    })?;
+    out.extend_from_slice(&n32.to_be_bytes());
+    Ok(())
+}
+
+fn put_field(out: &mut Vec<u8>, tag: u8, value: &[u8]) -> Result<(), FrameError> {
+    out.push(tag);
+    put_u32(out, value.len())?;
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+/// Reads exactly `buf.len()` bytes, or says how many were missing at EOF.
+fn read_full<R: Read>(r: &mut R, buf: &mut [u8], what: &'static str) -> Result<(), FrameError> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => {
+                return Err(FrameError::Truncated {
+                    what,
+                    missing: buf.len() - got,
+                });
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn check_header(bytes: &[u8], magic: [u8; 4]) -> Result<(), FrameError> {
+    let found = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if found != magic {
+        return Err(FrameError::BadMagic { found });
+    }
+    let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+    if version != VERSION {
+        return Err(FrameError::UnsupportedVersion { found: version });
+    }
+    Ok(())
+}
+
+fn header(magic: [u8; 4]) -> [u8; HEADER_LEN] {
+    let v = VERSION.to_be_bytes();
+    [magic[0], magic[1], magic[2], magic[3], v[0], v[1]]
+}
+
+/// Walks `tag, len, value` fields in a body whose total length is already
+/// known and bounded. A field that runs past the body is malformed.
+struct Fields<'a> {
+    rest: &'a [u8],
+    what: &'static str,
+}
+
+impl<'a> Fields<'a> {
+    fn next_field(&mut self) -> Result<Option<(u8, &'a [u8])>, FrameError> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        if self.rest.len() < 5 {
+            return Err(FrameError::Malformed { what: self.what });
+        }
+        let tag = self.rest[0];
+        let len =
+            u32::from_be_bytes([self.rest[1], self.rest[2], self.rest[3], self.rest[4]]) as usize;
+        let body = &self.rest[5..];
+        if len > body.len() {
+            return Err(FrameError::Malformed { what: self.what });
+        }
+        let (value, rest) = body.split_at(len);
+        self.rest = rest;
+        Ok(Some((tag, value)))
+    }
+}
+
+// ----------------------------------------------------------------------
+// Request
+// ----------------------------------------------------------------------
+
+/// What the receiver of a request will accept. The defaults suit both ends;
+/// the wrapper may choose tighter ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestLimits {
+    pub max_body: usize,
+    pub max_argv: usize,
+    pub max_env: usize,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self {
+            max_body: DEFAULT_MAX_REQUEST,
+            max_argv: DEFAULT_MAX_ARGV,
+            max_env: DEFAULT_MAX_ENV,
+        }
+    }
+}
+
+/// One environment variable. The value may be a secret, so it is wiped when
+/// dropped and never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EnvVar {
+    pub name: Vec<u8>,
+    pub value: Zeroizing<Vec<u8>>,
+}
+
+impl EnvVar {
+    pub fn new(name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self {
+        Self {
+            name: name.into(),
+            value: Zeroizing::new(value.into()),
+        }
+    }
+}
+
+impl fmt::Debug for EnvVar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}=<{} bytes redacted>",
+            String::from_utf8_lossy(&self.name),
+            self.value.len()
+        )
+    }
+}
+
+/// The one message Ferrowarden sends: what to run and what to give it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The program and its arguments; never holds a secret (the design keeps
+    /// them out of argv because `ps` and audit logs show it).
+    pub argv: Vec<Vec<u8>>,
+    pub cwd: Option<Vec<u8>>,
+    pub env: Vec<EnvVar>,
+    pub stdin: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for Request {
+    /// Env values and stdin may be secrets: only their lengths are shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let argv: Vec<_> = self
+            .argv
+            .iter()
+            .map(|a| String::from_utf8_lossy(a))
+            .collect();
+        f.debug_struct("Request")
+            .field("argv", &argv)
+            .field(
+                "cwd",
+                &self.cwd.as_ref().map(|c| String::from_utf8_lossy(c)),
+            )
+            .field("env", &self.env)
+            .field("stdin_len", &self.stdin.len())
+            .finish()
+    }
+}
+
+fn validate_env_name(name: &[u8], index: usize) -> Result<(), FrameError> {
+    if name.is_empty() || name.contains(&b'=') || name.contains(&0) {
+        return Err(FrameError::BadEnvName { index });
+    }
+    Ok(())
+}
+
+impl Request {
+    /// Checks everything the wire format requires. Encoding and decoding both
+    /// run it, so a request that exists in memory and passes is one the other
+    /// end accepts (limits aside).
+    pub fn validate(&self, limits: &RequestLimits) -> Result<(), FrameError> {
+        if self.argv.is_empty() {
+            return Err(FrameError::EmptyArgv);
+        }
+        if self.argv.len() > limits.max_argv {
+            return Err(FrameError::TooMany {
+                what: "argv elements",
+                count: self.argv.len(),
+                max: limits.max_argv,
+            });
+        }
+        if self.argv[0].is_empty() {
+            return Err(FrameError::Malformed {
+                what: "argv[0], the program, is empty",
+            });
+        }
+        if self.argv.iter().any(|a| a.contains(&0)) {
+            return Err(FrameError::Nul {
+                what: "an argv element",
+            });
+        }
+        if let Some(cwd) = &self.cwd {
+            if cwd.is_empty() {
+                return Err(FrameError::Malformed {
+                    what: "cwd is empty",
+                });
+            }
+            if cwd.contains(&0) {
+                return Err(FrameError::Nul { what: "cwd" });
+            }
+        }
+        if self.env.len() > limits.max_env {
+            return Err(FrameError::TooMany {
+                what: "environment entries",
+                count: self.env.len(),
+                max: limits.max_env,
+            });
+        }
+        for (i, var) in self.env.iter().enumerate() {
+            validate_env_name(&var.name, i)?;
+            if var.value.contains(&0) {
+                return Err(FrameError::Nul {
+                    what: "an environment value",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The whole message, header and body, with the default limits.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, FrameError> {
+        self.encode_with(&RequestLimits::default())
+    }
+
+    /// The whole message, in a buffer that is wiped when dropped.
+    pub fn encode_with(&self, limits: &RequestLimits) -> Result<Zeroizing<Vec<u8>>, FrameError> {
+        self.validate(limits)?;
+        let mut body = Zeroizing::new(Vec::new());
+        for a in &self.argv {
+            put_field(&mut body, tag::ARGV, a)?;
+        }
+        if let Some(cwd) = &self.cwd {
+            put_field(&mut body, tag::CWD, cwd)?;
+        }
+        for var in &self.env {
+            body.push(tag::ENV);
+            put_u32(&mut body, 4 + var.name.len() + var.value.len())?;
+            put_u32(&mut body, var.name.len())?;
+            body.extend_from_slice(&var.name);
+            body.extend_from_slice(&var.value);
+        }
+        // Stdin is always sent, even empty, so the receiver never has to guess.
+        put_field(&mut body, tag::STDIN, &self.stdin)?;
+        if body.len() > limits.max_body {
+            return Err(FrameError::TooLarge {
+                what: "the request body",
+                len: body.len() as u64,
+                max: limits.max_body as u64,
+            });
+        }
+        let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN + 4 + body.len()));
+        out.extend_from_slice(&header(REQUEST_MAGIC));
+        put_u32(&mut out, body.len())?;
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Parses a whole message held in memory. Bytes after it are an error.
+    pub fn decode(bytes: &[u8], limits: &RequestLimits) -> Result<Request, FrameError> {
+        let mut cursor = bytes;
+        let req = read_request(&mut cursor, limits)?;
+        if !cursor.is_empty() {
+            return Err(FrameError::Malformed {
+                what: "request: bytes after the body",
+            });
+        }
+        Ok(req)
+    }
+
+    fn from_body(body: &[u8], limits: &RequestLimits) -> Result<Request, FrameError> {
+        let mut argv: Vec<Vec<u8>> = Vec::new();
+        let mut cwd = None;
+        let mut env: Vec<EnvVar> = Vec::new();
+        let mut stdin = None;
+        let mut fields = Fields {
+            rest: body,
+            what: "request field",
+        };
+        while let Some((t, value)) = fields.next_field()? {
+            match t {
+                tag::ARGV => {
+                    // Checked while reading, so a flood of tiny elements is
+                    // stopped at the limit, not after the copy.
+                    if argv.len() >= limits.max_argv {
+                        return Err(FrameError::TooMany {
+                            what: "argv elements",
+                            count: argv.len() + 1,
+                            max: limits.max_argv,
+                        });
+                    }
+                    argv.push(value.to_vec());
+                }
+                tag::CWD => {
+                    if cwd.replace(value.to_vec()).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
+                tag::ENV => {
+                    if env.len() >= limits.max_env {
+                        return Err(FrameError::TooMany {
+                            what: "environment entries",
+                            count: env.len() + 1,
+                            max: limits.max_env,
+                        });
+                    }
+                    if value.len() < 4 {
+                        return Err(FrameError::Malformed {
+                            what: "environment entry",
+                        });
+                    }
+                    let name_len =
+                        u32::from_be_bytes([value[0], value[1], value[2], value[3]]) as usize;
+                    let rest = &value[4..];
+                    if name_len > rest.len() {
+                        return Err(FrameError::Malformed {
+                            what: "environment entry",
+                        });
+                    }
+                    let (name, val) = rest.split_at(name_len);
+                    env.push(EnvVar::new(name, val));
+                }
+                tag::STDIN => {
+                    if stdin.replace(Zeroizing::new(value.to_vec())).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
+                t if is_optional(t) => {} // A newer sender's advice: safe to ignore.
+                t => return Err(FrameError::UnknownRequiredTag { tag: t }),
+            }
+        }
+        let req = Request {
+            argv,
+            cwd,
+            env,
+            stdin: stdin.unwrap_or_default(),
+        };
+        req.validate(limits)?;
+        Ok(req)
+    }
+}
+
+/// Reads one request from a blocking stream (the wrapper's stdin). It reads
+/// exactly the message and nothing after it. The body length is checked
+/// before the body is allocated.
+pub fn read_request<R: Read>(r: &mut R, limits: &RequestLimits) -> Result<Request, FrameError> {
+    let mut head = [0u8; HEADER_LEN + 4];
+    read_full(r, &mut head, "the request header")?;
+    check_header(&head, REQUEST_MAGIC)?;
+    let len = u32::from_be_bytes([head[6], head[7], head[8], head[9]]) as usize;
+    if len > limits.max_body {
+        return Err(FrameError::TooLarge {
+            what: "the request body",
+            len: len as u64,
+            max: limits.max_body as u64,
+        });
+    }
+    let mut body = Zeroizing::new(vec![0u8; len]);
+    read_full(r, &mut body, "the request body")?;
+    Request::from_body(&body, limits)
+}
+
+/// Writes one request to a blocking stream.
+pub fn write_request<W: Write>(w: &mut W, req: &Request) -> Result<(), FrameError> {
+    let bytes = req.encode()?;
+    w.write_all(&bytes)?;
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// Response
+// ----------------------------------------------------------------------
+
+/// How the program ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitStatus {
+    Code(u8),
+    /// Killed by this signal number (never 0).
+    Signal(u8),
+}
+
+/// Why the wrapper ran nothing. The fixed set is what Ferrowarden acts on;
+/// anything else a newer wrapper says arrives as `Other`, free text of at most
+/// [`MAX_REASON`] bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReasonCode {
+    /// The run user's state is not settled (a leftover from an earlier run).
+    Unsettled,
+    /// Another run of this user is in progress.
+    TargetBusy,
+    /// The command would enter a protected container.
+    ProtectedContainer,
+    /// The run user is uid 0.
+    Uid0,
+    /// The request was malformed or over a wrapper limit.
+    BadRequest,
+    Other(String),
+}
+
+impl ReasonCode {
+    pub fn as_str(&self) -> &str {
+        match self {
+            ReasonCode::Unsettled => "unsettled",
+            ReasonCode::TargetBusy => "target_busy",
+            ReasonCode::ProtectedContainer => "protected_container",
+            ReasonCode::Uid0 => "uid0",
+            ReasonCode::BadRequest => "bad_request",
+            ReasonCode::Other(s) => s,
+        }
+    }
+
+    fn from_wire(s: &str) -> ReasonCode {
+        match s {
+            "unsettled" => ReasonCode::Unsettled,
+            "target_busy" => ReasonCode::TargetBusy,
+            "protected_container" => ReasonCode::ProtectedContainer,
+            "uid0" => ReasonCode::Uid0,
+            "bad_request" => ReasonCode::BadRequest,
+            other => ReasonCode::Other(other.to_string()),
+        }
+    }
+}
+
+/// One frame of the response.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ResponseFrame {
+    Stdout(Zeroizing<Vec<u8>>),
+    Stderr(Zeroizing<Vec<u8>>),
+    /// FINAL: the run is over.
+    End {
+        exit: ExitStatus,
+        timed_out: bool,
+        /// Every process the run started is gone, and nothing was left to sweep.
+        ended_cleanly: bool,
+        /// The SHA-384 of the bind file the wrapper checked, when one was asked for.
+        bind_file_sha384: Option<[u8; SHA384_LEN]>,
+    },
+    /// FINAL: the wrapper ran nothing.
+    Refused {
+        reason: ReasonCode,
+        message: String,
+    },
+}
+
+impl ResponseFrame {
+    /// A convenience for building output frames.
+    pub fn stdout(bytes: &[u8]) -> Self {
+        ResponseFrame::Stdout(Zeroizing::new(bytes.to_vec()))
+    }
+
+    pub fn stderr(bytes: &[u8]) -> Self {
+        ResponseFrame::Stderr(Zeroizing::new(bytes.to_vec()))
+    }
+
+    /// True for the two frames nothing may follow.
+    pub fn is_final(&self) -> bool {
+        matches!(
+            self,
+            ResponseFrame::End { .. } | ResponseFrame::Refused { .. }
+        )
+    }
+}
+
+impl fmt::Debug for ResponseFrame {
+    /// Output may hold secrets the run printed: only its length is shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResponseFrame::Stdout(b) => write!(f, "Stdout(<{} bytes redacted>)", b.len()),
+            ResponseFrame::Stderr(b) => write!(f, "Stderr(<{} bytes redacted>)", b.len()),
+            ResponseFrame::End {
+                exit,
+                timed_out,
+                ended_cleanly,
+                bind_file_sha384,
+            } => f
+                .debug_struct("End")
+                .field("exit", exit)
+                .field("timed_out", timed_out)
+                .field("ended_cleanly", ended_cleanly)
+                .field("bind_file_sha384", bind_file_sha384)
+                .finish(),
+            ResponseFrame::Refused { reason, message } => f
+                .debug_struct("Refused")
+                .field("reason", reason)
+                .field("message", message)
+                .finish(),
+        }
+    }
+}
+
+fn put_frame(out: &mut Vec<u8>, kind: u8, payload: &[u8]) -> Result<(), FrameError> {
+    out.push(kind);
+    put_u32(out, payload.len())?;
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+/// Appends one frame (no stream header) to `out`.
+pub fn encode_frame(frame: &ResponseFrame, out: &mut Vec<u8>) -> Result<(), FrameError> {
+    match frame {
+        ResponseFrame::Stdout(b) | ResponseFrame::Stderr(b) => {
+            if b.is_empty() {
+                return Err(FrameError::EmptyOutputFrame);
+            }
+            if b.len() > MAX_CHUNK {
+                return Err(FrameError::TooLarge {
+                    what: "an output frame",
+                    len: b.len() as u64,
+                    max: MAX_CHUNK as u64,
+                });
+            }
+            let kind = if matches!(frame, ResponseFrame::Stdout(_)) {
+                ftype::STDOUT
+            } else {
+                ftype::STDERR
+            };
+            put_frame(out, kind, b)
+        }
+        ResponseFrame::End {
+            exit,
+            timed_out,
+            ended_cleanly,
+            bind_file_sha384,
+        } => {
+            let (kind, value) = match exit {
+                ExitStatus::Code(c) => (0u8, *c),
+                ExitStatus::Signal(0) => {
+                    return Err(FrameError::Malformed {
+                        what: "exit: signal 0",
+                    });
+                }
+                ExitStatus::Signal(s) => (1u8, *s),
+            };
+            let mut p = Vec::new();
+            put_field(&mut p, tag::EXIT, &[kind, value])?;
+            put_field(&mut p, tag::TIMED_OUT, &[u8::from(*timed_out)])?;
+            put_field(&mut p, tag::ENDED_CLEANLY, &[u8::from(*ended_cleanly)])?;
+            if let Some(h) = bind_file_sha384 {
+                put_field(&mut p, tag::BIND_SHA384, h)?;
+            }
+            put_frame(out, ftype::END, &p)
+        }
+        ResponseFrame::Refused { reason, message } => {
+            let r = reason.as_str();
+            if r.is_empty() || r.len() > MAX_REASON {
+                return Err(FrameError::TooLarge {
+                    what: "a refusal reason",
+                    len: r.len() as u64,
+                    max: MAX_REASON as u64,
+                });
+            }
+            if message.len() > MAX_MESSAGE {
+                return Err(FrameError::TooLarge {
+                    what: "a refusal message",
+                    len: message.len() as u64,
+                    max: MAX_MESSAGE as u64,
+                });
+            }
+            let mut p = Vec::new();
+            put_field(&mut p, tag::REASON, r.as_bytes())?;
+            put_field(&mut p, tag::MESSAGE, message.as_bytes())?;
+            put_frame(out, ftype::REFUSED, &p)
+        }
+    }
+}
+
+fn parse_bool(v: &[u8]) -> Result<bool, FrameError> {
+    match v {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => Err(FrameError::Malformed {
+            what: "end frame flag",
+        }),
+    }
+}
+
+fn once<T>(slot: &mut Option<T>, value: T, tag: u8) -> Result<(), FrameError> {
+    if slot.replace(value).is_some() {
+        return Err(FrameError::DuplicateField { tag });
+    }
+    Ok(())
+}
+
+fn parse_end(payload: &[u8]) -> Result<ResponseFrame, FrameError> {
+    let mut exit = None;
+    let mut timed_out = None;
+    let mut ended_cleanly = None;
+    let mut sha = None;
+    let mut fields = Fields {
+        rest: payload,
+        what: "end frame",
+    };
+    while let Some((t, v)) = fields.next_field()? {
+        match t {
+            tag::EXIT => {
+                let status = match v {
+                    [0, c] => ExitStatus::Code(*c),
+                    [1, s] if *s != 0 => ExitStatus::Signal(*s),
+                    _ => {
+                        return Err(FrameError::Malformed {
+                            what: "end frame exit",
+                        });
+                    }
+                };
+                once(&mut exit, status, t)?;
+            }
+            tag::TIMED_OUT => once(&mut timed_out, parse_bool(v)?, t)?,
+            tag::ENDED_CLEANLY => once(&mut ended_cleanly, parse_bool(v)?, t)?,
+            tag::BIND_SHA384 => {
+                let h: [u8; SHA384_LEN] = v.try_into().map_err(|_| FrameError::Malformed {
+                    what: "end frame bind file hash",
+                })?;
+                once(&mut sha, h, t)?;
+            }
+            t if is_optional(t) => {}
+            t => return Err(FrameError::UnknownRequiredTag { tag: t }),
+        }
+    }
+    Ok(ResponseFrame::End {
+        exit: exit.ok_or(FrameError::MissingField {
+            what: "end frame exit",
+        })?,
+        timed_out: timed_out.ok_or(FrameError::MissingField {
+            what: "end frame timed_out",
+        })?,
+        ended_cleanly: ended_cleanly.ok_or(FrameError::MissingField {
+            what: "end frame ended_cleanly",
+        })?,
+        bind_file_sha384: sha,
+    })
+}
+
+fn parse_refused(payload: &[u8]) -> Result<ResponseFrame, FrameError> {
+    let mut reason = None;
+    let mut message = None;
+    let mut fields = Fields {
+        rest: payload,
+        what: "refusal frame",
+    };
+    while let Some((t, v)) = fields.next_field()? {
+        match t {
+            tag::REASON => {
+                if v.is_empty() || v.len() > MAX_REASON {
+                    return Err(FrameError::TooLarge {
+                        what: "a refusal reason",
+                        len: v.len() as u64,
+                        max: MAX_REASON as u64,
+                    });
+                }
+                let s = std::str::from_utf8(v).map_err(|_| FrameError::NotUtf8 {
+                    what: "the refusal reason",
+                })?;
+                once(&mut reason, ReasonCode::from_wire(s), t)?;
+            }
+            tag::MESSAGE => {
+                if v.len() > MAX_MESSAGE {
+                    return Err(FrameError::TooLarge {
+                        what: "a refusal message",
+                        len: v.len() as u64,
+                        max: MAX_MESSAGE as u64,
+                    });
+                }
+                let s = std::str::from_utf8(v).map_err(|_| FrameError::NotUtf8 {
+                    what: "the refusal message",
+                })?;
+                once(&mut message, s.to_string(), t)?;
+            }
+            t if is_optional(t) => {}
+            t => return Err(FrameError::UnknownRequiredTag { tag: t }),
+        }
+    }
+    Ok(ResponseFrame::Refused {
+        reason: reason.ok_or(FrameError::MissingField {
+            what: "refusal reason",
+        })?,
+        message: message.ok_or(FrameError::MissingField {
+            what: "refusal message",
+        })?,
+    })
+}
+
+/// A push parser for the response stream. Feed it whatever bytes arrive, in
+/// any piece sizes; it returns the frames that became complete. It holds at
+/// most one incomplete frame (and at most what the caller pushed in one call).
+///
+/// After any error it is finished: every later call says so, so a caller that
+/// ignores one error cannot go on to trust the rest of the stream.
+pub struct ResponseDecoder {
+    buf: Zeroizing<Vec<u8>>,
+    header_seen: bool,
+    done: bool,
+    failed: bool,
+    output_total: u64,
+    ceiling: u64,
+}
+
+impl ResponseDecoder {
+    pub fn new(output_ceiling: u64) -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::new()),
+            header_seen: false,
+            done: false,
+            failed: false,
+            output_total: 0,
+            ceiling: output_ceiling,
+        }
+    }
+
+    /// Stdout and stderr bytes accepted so far.
+    pub fn output_total(&self) -> u64 {
+        self.output_total
+    }
+
+    /// True once the final frame has been returned.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Adds received bytes and returns the frames they completed.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<ResponseFrame>, FrameError> {
+        if self.failed {
+            return Err(FrameError::DecoderFailed);
+        }
+        let result = self.push_inner(bytes);
+        if result.is_err() {
+            self.failed = true;
+            // Nothing in the buffer is wanted any more.
+            self.buf = Zeroizing::new(Vec::new());
+        }
+        result
+    }
+
+    fn push_inner(&mut self, bytes: &[u8]) -> Result<Vec<ResponseFrame>, FrameError> {
+        if self.done {
+            return if bytes.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Err(FrameError::DataAfterFinal)
+            };
+        }
+        self.buf.extend_from_slice(bytes);
+        let mut frames = Vec::new();
+        let mut pos = 0usize;
+        if !self.header_seen {
+            if self.buf.len() < HEADER_LEN {
+                return Ok(frames);
+            }
+            check_header(&self.buf[..HEADER_LEN], RESPONSE_MAGIC)?;
+            self.header_seen = true;
+            pos = HEADER_LEN;
+        }
+        loop {
+            let avail = &self.buf[pos..];
+            if avail.len() < 5 {
+                break;
+            }
+            let kind = avail[0];
+            let len = u32::from_be_bytes([avail[1], avail[2], avail[3], avail[4]]) as usize;
+            // Everything about the frame that can be refused from its header
+            // is refused here, before its payload is waited for or kept.
+            let max = match kind {
+                ftype::STDOUT | ftype::STDERR => {
+                    if len == 0 {
+                        return Err(FrameError::EmptyOutputFrame);
+                    }
+                    let total = self.output_total.saturating_add(len as u64);
+                    if len <= MAX_CHUNK && total > self.ceiling {
+                        return Err(FrameError::OutputOverCeiling {
+                            ceiling: self.ceiling,
+                        });
+                    }
+                    MAX_CHUNK
+                }
+                ftype::END => MAX_END_PAYLOAD,
+                ftype::REFUSED => MAX_REFUSED_PAYLOAD,
+                k if is_optional(k) => MAX_CHUNK,
+                k => return Err(FrameError::UnknownFrameType { kind: k }),
+            };
+            if len > max {
+                return Err(FrameError::TooLarge {
+                    what: "a frame payload",
+                    len: len as u64,
+                    max: max as u64,
+                });
+            }
+            if avail.len() < 5 + len {
+                break;
+            }
+            let payload = &avail[5..5 + len];
+            let frame = match kind {
+                ftype::STDOUT => {
+                    self.output_total += len as u64;
+                    Some(ResponseFrame::Stdout(Zeroizing::new(payload.to_vec())))
+                }
+                ftype::STDERR => {
+                    self.output_total += len as u64;
+                    Some(ResponseFrame::Stderr(Zeroizing::new(payload.to_vec())))
+                }
+                ftype::END => Some(parse_end(payload)?),
+                ftype::REFUSED => Some(parse_refused(payload)?),
+                _ => None, // An unknown optional frame: skipped.
+            };
+            pos += 5 + len;
+            if let Some(frame) = frame {
+                let last = frame.is_final();
+                frames.push(frame);
+                if last {
+                    if pos != self.buf.len() {
+                        return Err(FrameError::DataAfterFinal);
+                    }
+                    self.done = true;
+                    break;
+                }
+            }
+        }
+        self.buf.drain(..pos);
+        Ok(frames)
+    }
+
+    /// Call when the stream has ended. Succeeds only if the final frame came.
+    pub fn finish(&self) -> Result<(), FrameError> {
+        if self.failed {
+            return Err(FrameError::DecoderFailed);
+        }
+        if self.done {
+            return Ok(());
+        }
+        if !self.header_seen {
+            return Err(FrameError::Truncated {
+                what: "the response header",
+                missing: HEADER_LEN - self.buf.len(),
+            });
+        }
+        let b = &self.buf[..];
+        if b.is_empty() {
+            return Err(FrameError::MissingFinal);
+        }
+        let missing = if b.len() < 5 {
+            5 - b.len()
+        } else {
+            let len = u32::from_be_bytes([b[1], b[2], b[3], b[4]]) as usize;
+            (5 + len).saturating_sub(b.len())
+        };
+        Err(FrameError::Truncated {
+            what: "a response frame",
+            missing,
+        })
+    }
+}
+
+/// Reads response frames from a blocking stream: the client side in tests,
+/// and anything else that has a `Read`. It is [`ResponseDecoder`] driven by
+/// reads, so the two cannot disagree.
+pub struct ResponseReader<R: Read> {
+    inner: R,
+    decoder: ResponseDecoder,
+    ready: VecDeque<ResponseFrame>,
+    ended: bool,
+}
+
+impl<R: Read> ResponseReader<R> {
+    pub fn new(inner: R, output_ceiling: u64) -> Self {
+        Self {
+            inner,
+            decoder: ResponseDecoder::new(output_ceiling),
+            ready: VecDeque::new(),
+            ended: false,
+        }
+    }
+
+    /// The next frame, or `None` after the final frame once the stream has
+    /// ended cleanly. A stream that ends before the final frame, or carries
+    /// data after it, is an error.
+    pub fn next_frame(&mut self) -> Result<Option<ResponseFrame>, FrameError> {
+        loop {
+            if let Some(f) = self.ready.pop_front() {
+                return Ok(Some(f));
+            }
+            if self.ended {
+                return Ok(None);
+            }
+            let mut chunk = Zeroizing::new([0u8; 8192]);
+            let n = match self.inner.read(&mut chunk[..]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if n == 0 {
+                self.decoder.finish()?;
+                self.ended = true;
+                continue;
+            }
+            self.ready.extend(self.decoder.push(&chunk[..n])?);
+        }
+    }
+}
+
+/// Writes the response stream from the wrapper's side, and refuses what the
+/// protocol forbids: a frame after the final one, or an oversized chunk.
+pub struct ResponseWriter<W: Write> {
+    inner: W,
+    started: bool,
+    finished: bool,
+}
+
+impl<W: Write> ResponseWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            started: false,
+            finished: false,
+        }
+    }
+
+    /// Sends one frame, writing the stream header first if needed.
+    pub fn send(&mut self, frame: &ResponseFrame) -> Result<(), FrameError> {
+        if self.finished {
+            return Err(FrameError::SecondFinal);
+        }
+        let mut out = Zeroizing::new(Vec::new());
+        if !self.started {
+            out.extend_from_slice(&header(RESPONSE_MAGIC));
+        }
+        encode_frame(frame, &mut out)?;
+        self.inner.write_all(&out)?;
+        self.started = true;
+        self.finished = frame.is_final();
+        Ok(())
+    }
+
+    /// Sends output of any size as frames of at most [`MAX_CHUNK`]. Empty
+    /// output sends nothing.
+    pub fn send_output(&mut self, stderr: bool, bytes: &[u8]) -> Result<(), FrameError> {
+        for chunk in bytes.chunks(MAX_CHUNK) {
+            let frame = if stderr {
+                ResponseFrame::stderr(chunk)
+            } else {
+                ResponseFrame::stdout(chunk)
+            };
+            self.send(&frame)?;
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), FrameError> {
+        self.inner.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
