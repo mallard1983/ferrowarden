@@ -218,7 +218,7 @@ pub fn is_legacy_hash(token_hash: &str) -> bool {
 /// is an error: treating an unreadable store as empty would start the server
 /// without the persisted agent keys.
 pub fn load(path: &Path) -> io::Result<Vec<StoredKey>> {
-    let raw = match std::fs::read(path) {
+    let raw = match read_regular(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
@@ -315,7 +315,7 @@ pub fn untag_sha256(path: &Path) -> io::Result<Untagged> {
         ));
     }
     let _lock = lock(path)?;
-    let raw = std::fs::read(path).map_err(|e| {
+    let raw = read_regular(path).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("key file {}: cannot read: {e}", path.display()),
@@ -381,6 +381,55 @@ pub fn lock_path(path: &Path) -> io::Result<std::path::PathBuf> {
         .unwrap_or(Path::new("."));
     let dir = crate::approvers::resolved(dir).unwrap_or_else(|| dir.to_path_buf());
     Ok(dir.join(lock_name))
+}
+
+/// Open the store at `path` for reading, only if it is a regular file.
+///
+/// A plain `File::open` (or `std::fs::read`) on a FIFO with no writer never
+/// returns, and the stores read their file while holding a lock, so a FIFO
+/// planted at the path would hang every operation on the store with no error.
+/// On Linux the file is opened with `O_NONBLOCK`, which makes that open return
+/// at once and has no effect on reads of a regular file, and the type is
+/// checked on the open handle, so a swap between a check and the open cannot
+/// get past it. Anything that is not a regular file is `InvalidData`. A file
+/// that is not there is `NotFound`, as `File::open` reports it.
+pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    // This only reads: it is listed because the scan of the inventory counts
+    // every open with options, and these are the stores it opens.
+    // data-inventory: agent-keys-file, approvers-file, ui-accounts-file, ssh-targets-file
+    let mut opts = std::fs::File::options();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    // Where the flag is not available (`libc` is a Linux-only dependency),
+    // the type is checked before the open as well; the check on the handle
+    // below stays, and only a swap in between could still block.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file (a directory, FIFO, socket or device)",
+        ));
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file (a directory, FIFO, socket or device)",
+        ));
+    }
+    Ok(file)
+}
+
+/// The whole of the store at `path`, read through [`open_regular`].
+pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    open_regular(path)?.read_to_end(&mut raw)?;
+    Ok(raw)
 }
 
 /// Refuse a store at `path` that is a symlink, or (Unix) a file with more
@@ -551,8 +600,20 @@ pub fn run_cli_at(
 /// Replace the file at `path` with `data`, atomically: the data goes to a
 /// fresh, randomly named, owner-only temporary file next to it (created
 /// exclusively, so an existing entry or symlink is never opened), is synced,
-/// and is renamed over `path`. Shared by the key store and the reminders'
-/// state file ([`crate::reminders`]).
+/// and is renamed over `path`. Then the directory is synced (Unix), so the
+/// rename itself survives a power failure: without it, a change the caller
+/// was told is saved (a revoked key, a removed target) could come back at the
+/// next start. Shared by the key store, the approver store, the SSH targets
+/// store and the reminders' state file ([`crate::reminders`]).
+///
+/// Once the rename is done the new file is what every reader sees, so the
+/// write has happened: a failed directory sync after it is logged, not
+/// returned. Returning it would tell the caller nothing changed when the
+/// file did, and a caller that then skips its own step (taking a revoked key
+/// out of memory) would leave the two disagreeing. The lasting cause, a
+/// directory the process cannot open, stops the start instead
+/// ([`crate::config::Config::check_store_dirs_syncable`]), so what is left
+/// here is an I/O error of the moment.
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     // Create parent directories if they don't exist
     let dir = match path.parent() {
@@ -576,8 +637,19 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let result = write_private(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return result;
     }
-    result
+    // On Windows the rename is a journaled metadata change of NTFS, and a
+    // directory cannot be opened as a file to sync it.
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::warn!(
+            "{}: saved, but its directory could not be synced ({e}): after a power failure the previous version may come back. Give the process read access to {}",
+            path.display(),
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// Create a new file readable only by the owner (0600 on Unix), write it and

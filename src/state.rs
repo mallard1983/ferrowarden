@@ -102,6 +102,10 @@ pub struct AppState {
     /// or a notification link needs, and the lockout of wrong codes
     /// (docs/read-write-credentials.md).
     pub approvers: Arc<crate::approvers::ApproverStore>,
+    /// The SSH targets agents can name (docs/design/ssh-v0.5.0.md): those of
+    /// the configuration file and those made through the admin API. SSH
+    /// execution is not available yet, so nothing uses them but the admin API.
+    pub ssh_targets: Arc<crate::ssh::targets::TargetStore>,
     pub approver_lockouts: Arc<std::sync::Mutex<crate::ui::lockout::Lockouts>>,
 
     /// Serializes creating credentials past the approval: the name check, the
@@ -168,6 +172,14 @@ impl AppState {
             config.approvers_file.as_deref(),
             config.keys_file.as_deref(),
         ));
+        let ssh_targets = crate::ssh::targets::TargetStore::new(
+            crate::ssh::targets::store_path(
+                config.ssh.targets_file.as_deref(),
+                config.keys_file.as_deref(),
+            ),
+            config.crypto.ssh(),
+            &config.ssh.targets,
+        );
         Self {
             config,
             vault,
@@ -184,6 +196,7 @@ impl AppState {
             sessions: Arc::new(SessionStore::default()),
             approvals: Arc::new(ApprovalStore::default()),
             approvers: Arc::new(approvers),
+            ssh_targets: Arc::new(ssh_targets),
             approver_lockouts: Arc::new(std::sync::Mutex::new(crate::ui::lockout::Lockouts::new())),
             create_lock: Arc::new(tokio::sync::Mutex::new(())),
             reminders: Arc::new(crate::reminders::Runner::new(config_keys_file.as_deref())),

@@ -810,6 +810,152 @@ paths:
                 $ref: "#/components/schemas/Error"
         "503":
           $ref: "#/components/responses/VaultLocked"
+  /v1/ssh/exec:
+    post:
+      operationId: sshExec
+      tags: [agent]
+      summary: Run a command on an SSH target (refused for now)
+      description: |
+        **This operation refuses every request today.** A request that passes the checks before the rules (the key, the body, the command, the placeholders, the target and the key's policy) is answered `501` with `code` `ssh_not_available`; one that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run either way: no connection is made to the target, no credential is read from the vault, and the vault is not asked for the target's SSH key. SSH execution waits for the rule engine (#19), the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
+
+        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules (`501` today).
+
+        Output is **scrubbed before it is cut**: every credential value substituted into `stdin`, in every form a forward scrubs, and the general credential patterns, are removed from all of each stream, and then each stream is cut to the operator's response limit (`truncated`). A run that produces more than 16 MiB is withheld whole. Output that is not UTF-8 is returned as base64.
+
+        Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. It records the number of arguments after the program and no text of `argv`, the program included: a literal secret there could not be recognised, so secrets belong in `stdin` placeholders. Once rules exist it will name the rule that matched and the program as the operator's rule names it. A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
+      security:
+        - agentKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SshExecPayload"
+            examples:
+              dockerLogin:
+                summary: Log in to a registry, the token on stdin
+                value:
+                  target: docker1-ro
+                  argv: [docker, login, --username, svc, --password-stdin, registry.lab]
+                  stdin: "{{vault:registry_token}}\n"
+                  timeout_secs: 120
+      responses:
+        "200":
+          description: The command ran. Not given today.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SshExecResponse"
+              examples:
+                ok:
+                  value:
+                    exit_code: 0
+                    signal: null
+                    stdout: "Login Succeeded\n"
+                    stderr: ""
+                    stdout_encoding: utf8
+                    stderr_encoding: utf8
+                    truncated: false
+                    duration_ms: 412
+                    timed_out: false
+                    ended_cleanly: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            The agent key's policy does not cover a credential of the request: the target's SSH key item (the message names the target, not the vault item) or one in `stdin`. The answer is the same whether or not the credential exists. When a run is possible, `ssh_refused` with `reason` `protected_container` or `uid0` also answers `403`: the wrapper on the target ran nothing.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                outOfScope:
+                  value:
+                    error: Credential the key of SSH target docker1-ro is not available to this agent key
+        "404":
+          $ref: "#/components/responses/SshTargetNotFound"
+        "409":
+          description: |
+            When a run is possible, `ssh_refused` with `reason` `target_busy` or `unsettled`: the wrapper on the target ran nothing, try again later.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: |
+            `ssh_placeholder_in_argv`: a `{{vault:...}}` or `{{session:...}}` is in `argv`. Or a placeholder in `stdin` is malformed.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                inArgv:
+                  value:
+                    error: "A {{vault:...}} placeholder is not allowed in argv: the arguments of a command are visible to ps, to process auditing and to logs on the target. Put the secret in stdin instead. Nothing was run."
+                    code: ssh_placeholder_in_argv
+        "429":
+          description: The per-IP agent rate limit was exceeded (a plain-text body, with a `Retry-After` header).
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: Rate limit exceeded. See the Retry-After header.
+        "501":
+          description: |
+            `ssh_not_available`: SSH execution is not available yet. This is the answer to every well-formed request from a known target that the key's policy covers, and nothing was run or sent. It does not depend on the key or the request: retrying or changing the command does not help.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                notAvailable:
+                  value:
+                    error: "SSH execution is not available yet: it needs the rule engine (#19), the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target."
+                    code: ssh_not_available
+        "503":
+          description: |
+            `ssh_targets_busy`: too many lookups of the SSH target store were already waiting (it is stalled, or heavily used), so this request was not started. Nothing was run or sent. Retry shortly.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                busy:
+                  value:
+                    error: "The SSH target store is busy; try again shortly. Nothing was changed."
+                    code: ssh_targets_busy
+        "502":
+          description: When a run is possible, `ssh_failed` (no connection, a host key that is not pinned, a key the server declined, an answer that is not the protocol), or `ssh_refused` for a reason other than those above.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /v1/sessions:
     get:
       operationId: listSessions
@@ -1740,6 +1886,198 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /v1/admin/ssh/targets:
+    get:
+      operationId: listSshTargets
+      tags: [admin]
+      summary: List SSH targets
+      description: |
+        Every SSH target, by name: those defined in the configuration file (`[[ssh.targets]]`, `source: config`) and those made through this API (`source: api`). Reading the list is not an event.
+
+        **SSH execution is not available yet.** Targets can be defined and managed; nothing runs on them.
+      security:
+        - adminKey: []
+        - adminBearer: []
+      responses:
+        "200":
+          description: The targets, by name.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SshTarget"
+              examples:
+                targets:
+                  value:
+                    - name: docker1-ro
+                      host: docker1.lab
+                      port: 22
+                      user: agent-ro
+                      key: docker1_ssh_ro
+                      host_keys:
+                        - ssh-ed25519 AAAAExampleNotARealHostKeyExampleNotARealHostKey
+                      host_key_fingerprints:
+                        - SHA256:ExampleNotARealFingerprintExampleNotARealFinger
+                      profile: null
+                      effective_profile: compatible
+                      source: api
+                      created_at: "2026-12-06T12:00:00Z"
+                      version: "sha384:268752f2f6923b03aebb372076154b2f817818987a959bd861ba71cc1e639625e1caf6cec4ec4b85f62dfd66cae4d1aa"
+                      key_state: ssh_key
+                      class: read
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createSshTarget
+      tags: [admin]
+      summary: Make an SSH target
+      description: |
+        Makes a target: a name, the host, port and user, the vault item that holds its SSH key, and one or more pinned host keys. A host key is never learned on first use, and no endpoint fetches a server's key: pin the key you checked.
+
+        Refused with `400` (the message says why): a user of `root`, a host that is not a host, a pin that is not an OpenSSH public key line, a `profile` lower than the `ssh` class of `[crypto]`, a pin the effective profile does not allow (the message names its fingerprint and the profile). Refused with `409` `ssh_target_conflict`: a name that is taken (without regard to case), or a host and user that another target has.
+
+        Recorded as an `ssh_target_create` event that names who made it and the pins as fingerprints.
+
+        **SSH execution is not available yet.**
+      security:
+        - adminKey: []
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSshTargetRequest"
+            examples:
+              readOnlyUser:
+                value:
+                  name: docker1-ro
+                  host: docker1.lab
+                  user: agent-ro
+                  key: docker1_ssh_ro
+                  host_keys:
+                    - ssh-ed25519 AAAAExampleNotARealHostKeyExampleNotARealHostKey
+      responses:
+        "201":
+          description: The target was made.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SshTarget"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/SshTargetConflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /v1/admin/ssh/targets/{name}:
+    parameters:
+      - $ref: "#/components/parameters/SshTargetName"
+    patch:
+      operationId: updateSshTarget
+      tags: [admin]
+      summary: Change an SSH target
+      description: |
+        Replaces the fields present in the body (`host`, `port`, `user`, `key`, `host_keys` as a whole list, `profile`); a field that is left out is unchanged. `{}` is rejected, and so is `null`, except that `"profile": null` removes the target's own profile. The result is checked as a new target is. The name cannot change.
+
+        A target defined in the configuration file (`[[ssh.targets]]`) cannot be changed here: `409` `ssh_target_read_only`.
+
+        `base` (optional) is the target's `version` as you read it. When it is given and the target is no longer that version (changed, or deleted and made again under the same name), nothing is changed and the answer is `409` `ssh_target_changed`. Without it there is no check.
+
+        Recorded as an `ssh_target_change` event with the fields that changed and the target before and after (pins as fingerprints).
+      security:
+        - adminKey: []
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchSshTargetRequest"
+            examples:
+              newPort:
+                value:
+                  port: 2222
+      responses:
+        "200":
+          description: The changed target.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SshTarget"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/SshTargetNotFound"
+        "409":
+          $ref: "#/components/responses/SshTargetConflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteSshTarget
+      tags: [admin]
+      summary: Remove an SSH target
+      description: |
+        Removes a target made through this API. A target defined in the configuration file (`[[ssh.targets]]`) cannot be removed here: `409` `ssh_target_read_only`. With `base`, only if the target is still that `version` (`409` `ssh_target_changed` if not). Recorded as an `ssh_target_delete` event.
+      security:
+        - adminKey: []
+        - adminBearer: []
+      parameters:
+        - name: base
+          in: query
+          required: false
+          description: The target's `version` as you read it. The only query parameter, given at most once; anything else is a `400`.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The target was removed.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteSshTargetResponse"
+              examples:
+                deleted:
+                  value:
+                    status: deleted
+                    name: docker1-ro
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/SshTargetNotFound"
+        "409":
+          $ref: "#/components/responses/SshTargetConflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
 components:
   securitySchemes:
     agentKey:
@@ -1796,6 +2134,13 @@ components:
       in: path
       required: true
       description: The id of an agent key, as returned by `createKey` and `listKeys`.
+      schema:
+        type: string
+    SshTargetName:
+      name: name
+      in: path
+      required: true
+      description: The name of an SSH target, as returned by `createSshTarget` and `listSshTargets`.
       schema:
         type: string
   responses:
@@ -1890,6 +2235,35 @@ components:
             internal:
               value:
                 error: Internal server error
+    SshTargetNotFound:
+      description: No SSH target has that name. `code` is `ssh_target_not_found`.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            unknown:
+              value:
+                error: No SSH target has that name
+                code: ssh_target_not_found
+    SshTargetConflict:
+      description: |
+        `ssh_target_conflict`: a target with that name (without regard to case), or with that host and user, exists already. `ssh_target_read_only`: the target is defined in the configuration file (`[[ssh.targets]]`) and cannot be changed or removed through the API. `ssh_target_changed`: the request's `base` is no longer the target's `version` (it was changed, or deleted and made again). Nothing was changed.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            taken:
+              value:
+                error: "SSH target conflict: a target called docker1-ro exists already. Nothing was changed."
+                code: ssh_target_conflict
   schemas:
     Error:
       type: object
@@ -1927,13 +2301,21 @@ components:
             - credential_create_unfinished
             - policy_changed
             - credential_changed
+            - ssh_target_not_found
+            - ssh_target_conflict
+            - ssh_target_read_only
+            - ssh_target_changed
+            - ssh_targets_busy
+            - ssh_not_available
+            - ssh_placeholder_in_argv
+            - ssh_refused
+            - ssh_failed
         approval_id:
           type: string
           description: With `approval_pending`, the id of the approval the human has to decide. Quote it when you ask them.
         reason:
           type: string
-          description: With `managed_collection_unavailable`, why the managed collection cannot be written to.
-          enum: [not_found, read_only, hides_passwords, ambiguous_name, no_organization_key]
+          description: With `managed_collection_unavailable`, why the managed collection cannot be written to (`not_found`, `read_only`, `hides_passwords`, `ambiguous_name` or `no_organization_key`). With `ssh_refused`, the code the wrapper on the target gave for running nothing (`unsettled`, `target_busy`, `protected_container`, `uid0`, `bad_request`, or text of its own).
     OpenApiDocument:
       type: object
       description: An OpenAPI 3.1 document.
@@ -1972,8 +2354,8 @@ components:
           $ref: "#/components/schemas/CredentialName"
         type:
           type: string
-          enum: [login, secure_note, card]
-          description: The kind of vault item. Absent when the name is ambiguous. A `card` is only ever listed when the operator switched cards on at startup (`vault.allow_cards`), and only when it is bound to hosts with a `ferrowarden_uris` field.
+          enum: [login, secure_note, card, ssh_key]
+          description: "The kind of vault item. Absent when the name is ambiguous. An `ssh_key` is listed with `unavailable` and no placeholder: it is only used by an SSH target, never in a `{{vault:...}}` placeholder (such a request is refused with `403`). A `card` is only ever listed when the operator switched cards on at startup (`vault.allow_cards`), and only when it is bound to hosts with a `ferrowarden_uris` field."
         card:
           type: object
           description: For a card only. The placeholders of the values the card holds, keyed by `number`, `code`, `exp_month`, `exp_year`, `cardholder` and `brand`. Never a value, not even the last digits. The bare password placeholder is not valid for a card.
@@ -2032,6 +2414,67 @@ components:
         unavailable:
           type: string
           description: Present when the item cannot be used at all (for example, two vault items share the name, or master password re-prompt is enabled), with the reason.
+    SshExecPayload:
+      type: object
+      description: The body of `sshExec`.
+      additionalProperties: false
+      required: [target, argv]
+      properties:
+        target:
+          type: string
+          description: The name of an SSH target.
+        argv:
+          type: array
+          minItems: 1
+          maxItems: 1024
+          description: The program, then its arguments, as `execve` takes them (no shell). The first is not empty, no element holds a NUL byte, and all together are at most 256 KiB. A `{{vault:...}}` or `{{session:...}}` placeholder in any element is refused (`422`).
+          items:
+            type: string
+        stdin:
+          type: string
+          maxLength: 1048576
+          description: Text for the program's standard input, at most 1 MiB. May hold `{{vault:NAME}}` placeholders, replaced just before it is sent. `null` is rejected.
+        timeout_secs:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          default: 120
+          description: How long the run may take. When it passes the channel is closed, which makes the wrapper end the run's processes, and the answer says `timed_out`.
+    SshExecResponse:
+      type: object
+      description: The outcome of a run. Output is scrubbed of every credential value that went into the run and then cut to the operator's response limit.
+      required: [exit_code, signal, stdout, stderr, stdout_encoding, stderr_encoding, truncated, duration_ms, timed_out, ended_cleanly]
+      properties:
+        exit_code:
+          type: [integer, "null"]
+          minimum: 0
+          maximum: 255
+          description: The program's exit code. `null` when a signal ended it (see `signal`) or nothing is known (a timeout, or output withheld).
+        signal:
+          type: [integer, "null"]
+          description: The number of the signal that ended the program, if one did.
+        stdout:
+          type: string
+        stderr:
+          type: string
+        stdout_encoding:
+          type: string
+          enum: [utf8, base64]
+          description: "`base64` when the output was not UTF-8."
+        stderr_encoding:
+          type: string
+          enum: [utf8, base64]
+        truncated:
+          type: boolean
+          description: "Either stream was cut to the response limit (after scrubbing), or the output passed the 16 MiB ceiling and both streams are the fixed text `[WITHHELD: ...]`."
+        duration_ms:
+          type: integer
+          minimum: 0
+        timed_out:
+          type: boolean
+        ended_cleanly:
+          type: boolean
+          description: The wrapper said that every process of the run is gone and nothing was left to sweep. False for a run ended by the timeout or the output ceiling.
     ForwardPayload:
       type: object
       description: The body of `forwardRequest`.
@@ -2832,6 +3275,152 @@ components:
         status:
           type: string
           const: unlocked
+    SshTarget:
+      type: object
+      description: An SSH target. SSH execution is not available yet; a target can be defined and listed, and nothing runs on it.
+      required: [name, host, port, user, key, host_keys, host_key_fingerprints, profile, effective_profile, source, created_at, version, key_state, class]
+      properties:
+        name:
+          type: string
+          description: The agent-facing name. 1 to 64 letters, digits, `-`, `_` or `.`.
+        host:
+          type: string
+          description: A host name or an IP address, in lower case without brackets or a trailing dot.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        user:
+          type: string
+          description: The login name on the host. Never `root`.
+        key:
+          type: string
+          description: The name of the vault item that holds the SSH key.
+        host_keys:
+          type: array
+          description: The pinned host keys, OpenSSH one-line form, without comments. A host key is never learned.
+          items:
+            type: string
+        host_key_fingerprints:
+          type: array
+          description: The SHA-256 fingerprints of the pinned keys, in the same order, as `ssh-keygen -lf` prints them.
+          items:
+            type: string
+        profile:
+          type:
+            - string
+            - "null"
+          enum: [compatible, cnsa1, cnsa2, null]
+          description: The target's own crypto profile, or `null` for none.
+        effective_profile:
+          type: string
+          enum: [compatible, cnsa1, cnsa2]
+          description: What the target connects with, the stricter of the `ssh` class of `[crypto]` and `profile`.
+        source:
+          type: string
+          enum: [config, api]
+          description: "`config`: defined in the configuration file (read only here). `api`: made through this API."
+        created_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: When the API made it; `null` for a target of the configuration file.
+        version:
+          type: string
+          pattern: "^sha384:[0-9a-f]{96}$"
+          description: A fingerprint of the target as it is; it changes with every change, and a target deleted and made again under the same name has another one. Send it back as `base` to change or delete only this version. Not a secret.
+        key_state:
+          type: string
+          enum: [ssh_key, not_found, not_ssh_key, ambiguous, reprompt, unusable, unknown]
+          description: What the vault has under `key` right now, without reading the key. `unknown` while the vault is locked.
+        class:
+          type:
+            - string
+            - "null"
+          enum: [read, write, null]
+          description: Whether using the key is free (`read`) or held for approval (`write`, the item has `ferrowarden_approval`). Read from the key item each time, never stored. `null` unless `key_state` is `ssh_key`.
+    CreateSshTargetRequest:
+      type: object
+      additionalProperties: false
+      required: [name, host, user, key, host_keys]
+      properties:
+        name:
+          type: string
+          description: 1 to 64 letters, digits, `-`, `_` or `.`. Unique without regard to case.
+        host:
+          type: string
+          description: A host name or an IP address. Not a URL, not `host:port`.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          default: 22
+        user:
+          type: string
+          description: 1 to 32 letters, digits, `_`, `-` or `.`, starting with a letter or `_`. Never `root`. A host and user belong to one target.
+        key:
+          type: string
+          description: The name of the vault item that holds the SSH key. Not checked when the target is saved.
+        host_keys:
+          type: array
+          minItems: 1
+          maxItems: 16
+          description: Pinned host keys, OpenSSH one-line form (`ssh-ed25519 AAAA...`); a comment is dropped. Each must be a key type the effective profile allows.
+          items:
+            type: string
+        profile:
+          type: string
+          enum: [compatible, cnsa1, cnsa2]
+          description: A profile at least as strict as the `ssh` class of `[crypto]`. Left out, the class's. `null` is rejected.
+    PatchSshTargetRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: The body of `updateSshTarget`. At least one target field is required (`base` alone is not enough). A field that is left out is unchanged, and `null` is rejected except for `profile`.
+      anyOf:
+        - required: [host]
+        - required: [port]
+        - required: [user]
+        - required: [key]
+        - required: [host_keys]
+        - required: [profile]
+      properties:
+        host:
+          type: string
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        user:
+          type: string
+        key:
+          type: string
+        host_keys:
+          type: array
+          minItems: 1
+          maxItems: 16
+          description: The whole list of pinned host keys, which replaces the old one.
+          items:
+            type: string
+        profile:
+          type:
+            - string
+            - "null"
+          enum: [compatible, cnsa1, cnsa2, null]
+          description: A profile at least as strict as the `ssh` class of `[crypto]`. `null` removes the target's own profile (the only field for which `null` is accepted).
+        base:
+          type: string
+          description: The target's `version` as you read it; nothing is changed (`409` `ssh_target_changed`) if it is no longer that version. Not a change by itself, and `null` is rejected.
+    DeleteSshTargetResponse:
+      type: object
+      required: [status, name]
+      properties:
+        status:
+          type: string
+          const: deleted
+        name:
+          type: string
     RevokeKeyResponse:
       type: object
       required: [status, id]
@@ -3047,6 +3636,12 @@ components:
         - credential_changed
         - second_factor_missing
         - not_authorized
+        - ssh_target_not_found
+        - ssh_target_conflict
+        - ssh_target_changed
+        - ssh_not_available
+        - ssh_refused
+        - ssh_failed
     SecurityEvent:
       type: object
       description: |
@@ -3122,11 +3717,15 @@ components:
                 - approver_remove
                 - approver_locked
                 - approver_unlocked
+                - ssh_target_create
+                - ssh_target_change
+                - ssh_target_delete
+                - ssh_exec
             category:
               type: array
               items:
                 type: string
-                enum: [web, authentication, network, iam, configuration]
+                enum: [web, authentication, network, iam, configuration, process]
             type:
               type: array
               items:

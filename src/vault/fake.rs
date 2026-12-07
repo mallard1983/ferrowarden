@@ -36,6 +36,8 @@ pub struct FakeVault {
     /// Values a test arranged, by item id and built-in.
     values: Mutex<HashMap<(String, &'static str), String>>,
     value_reads: AtomicUsize,
+    /// SSH keys read (counted apart from the values: a key is not one).
+    ssh_key_reads: AtomicUsize,
     /// The vault reports itself locked (sync, listing and writes refuse).
     locked: AtomicBool,
     /// What `managed_collection` answers (default: not configured).
@@ -99,6 +101,16 @@ impl FakeVault {
             .lock()
             .unwrap()
             .insert((id.to_string(), "password"), value.to_string());
+    }
+
+    /// Arrange the SSH key of item `id`: its private key text and, when the
+    /// item stores one, its public key (test values).
+    pub fn set_ssh_key(&self, id: &str, private: &str, public: Option<&str>) {
+        let mut values = self.values.lock().unwrap();
+        values.insert((id.to_string(), "ssh_private"), private.to_string());
+        if let Some(public) = public {
+            values.insert((id.to_string(), "ssh_public"), public.to_string());
+        }
     }
 
     /// Arrange one built-in value of item `id` (`number`, `code`, `notes`...),
@@ -324,6 +336,11 @@ impl FakeVault {
             .cloned()
     }
 
+    /// How many times an SSH key was asked for, found or not.
+    pub fn ssh_key_reads(&self) -> usize {
+        self.ssh_key_reads.load(Ordering::SeqCst)
+    }
+
     /// How many times a value (built-in or field) was asked for, found or not.
     pub fn value_reads(&self) -> usize {
         self.value_reads.load(Ordering::SeqCst)
@@ -401,6 +418,33 @@ impl Vault for FakeVault {
             map: self.items.lock().unwrap().clone(),
             ..Listing::default()
         })
+    }
+
+    async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<super::ssh_key::SshKeyText> {
+        self.ssh_key_reads.fetch_add(1, Ordering::SeqCst);
+        // What the fake lists is what it serves: the approval setting comes
+        // from the item's entry as it is now, like a real backend's read.
+        let (approval_required, approval_cap) = self
+            .items
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .find(|e| e.id == id)
+            .map_or((false, super::model::ApprovalCap::Absent), |e| {
+                (e.approval_required, e.approval_cap)
+            });
+        let values = self.values.lock().unwrap();
+        let get = |key: &'static str| values.get(&(id.to_string(), key));
+        match get("ssh_private") {
+            Some(private) => Ok(super::ssh_key::SshKeyText {
+                private: Zeroizing::new(private.clone()),
+                public: get("ssh_public").cloned(),
+                approval_required,
+                approval_cap,
+            }),
+            None => Err(FerroError::CredentialNotFound(label.to_string())),
+        }
     }
 
     async fn get_value(&self, which: Builtin, id: &str, _: &str) -> FerroResult<Zeroizing<String>> {

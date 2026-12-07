@@ -657,12 +657,19 @@ impl ApproverStore {
 pub(crate) fn read_private(path: &Path, what: &str) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let cannot = |e: io::Error| {
+        // Only the kind is shown (no operating system detail), except for
+        // "not a regular file", which is worded for the reader.
+        let why = if e.kind() == io::ErrorKind::InvalidData {
+            e.to_string()
+        } else {
+            e.kind().to_string()
+        };
         io::Error::new(
             e.kind(),
-            format!("{what} {}: cannot read: {}", path.display(), e.kind()),
+            format!("{what} {}: cannot read: {why}", path.display()),
         )
     };
-    let mut file = std::fs::File::open(path).map_err(|e| {
+    let mut file = crate::keys::open_regular(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             e
         } else {

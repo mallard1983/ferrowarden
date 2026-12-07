@@ -541,7 +541,10 @@ async fn only_a_login_with_a_password_and_no_reprompt_that_is_unique_can_be_rota
     fake(&s.state).edit_item(&note, |e| {
         e.kind = crate::vault::model::ItemKind::SecureNote
     });
-    for name in ["agent_reprompt", "agent_nopass", "agent_note"] {
+    // An SSH key is no login, even one that (wrongly) shows a password.
+    let ssh = fake(&s.state).add_managed_item("agent_ssh", &[], old());
+    fake(&s.state).edit_item(&ssh, |e| e.kind = crate::vault::model::ItemKind::SshKey);
+    for name in ["agent_reprompt", "agent_nopass", "agent_note", "agent_ssh"] {
         for tail in ["", "/commit", "/abort"] {
             let (st, resp) = s.post(&token, &path(name, tail), None).await;
             assert_eq!(

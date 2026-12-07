@@ -73,6 +73,10 @@ fn all_actions_are_listed() {
             Action::ApproverRemove => 45,
             Action::ApproverLocked => 46,
             Action::ApproverUnlocked => 47,
+            Action::SshTargetCreate => 48,
+            Action::SshTargetChange => 49,
+            Action::SshTargetDelete => 50,
+            Action::SshExec => 51,
         }
     }
     for (i, a) in Action::ALL.into_iter().enumerate() {
@@ -183,6 +187,7 @@ fn ecs_category_and_type_follow_the_action_table() {
         (Action::RotationOverdue, "iam", vec!["info"]),
         (Action::RotationPending, "iam", vec!["info"]),
         (Action::RotationCheck, "iam", vec!["info"]),
+        (Action::SshExec, "process", vec!["access"]),
     ];
     for (action, category, types) in cases {
         let e = SecurityEvent::new(action);
@@ -198,6 +203,11 @@ fn ecs_category_and_type_follow_the_action_table() {
         .outcome(Outcome::Failure)
         .reason(Reason::UpstreamError);
     assert_eq!(upstream.event.types, vec!["access"]);
+    // An SSH command refused by the rules is a denial, like a blocked forward.
+    let refused = SecurityEvent::new(Action::SshExec)
+        .outcome(Outcome::Failure)
+        .reason(Reason::SshNotAvailable);
+    assert_eq!(refused.event.types, vec!["access", "denied"]);
 }
 
 #[test]
@@ -276,6 +286,22 @@ fn every_ferro_error_variant_maps_to_a_reason() {
         ),
         (FerroError::Unauthorized, Reason::InvalidKey),
         (FerroError::AgentKeyNotFound, Reason::KeyNotFound),
+        (FerroError::SshTargetNotFound, Reason::SshTargetNotFound),
+        (
+            FerroError::SshTargetConflict("x".into()),
+            Reason::SshTargetConflict,
+        ),
+        (FerroError::SshTargetReadOnly, Reason::SshTargetConflict),
+        (FerroError::SshNotAvailable, Reason::SshNotAvailable),
+        (FerroError::SshPlaceholderInArgv, Reason::InvalidRequest),
+        (
+            FerroError::SshRefused {
+                reason: "target_busy".into(),
+                message: "x".into(),
+            },
+            Reason::SshRefused,
+        ),
+        (FerroError::SshFailed("x".into()), Reason::SshFailed),
         (
             FerroError::CredentialOutOfScope("x".into()),
             Reason::CredentialOutOfScope,
@@ -403,6 +429,12 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::CredentialChanged, "credential_changed"),
         (Reason::SecondFactorMissing, "second_factor_missing"),
         (Reason::NotAuthorized, "not_authorized"),
+        (Reason::SshTargetNotFound, "ssh_target_not_found"),
+        (Reason::SshTargetConflict, "ssh_target_conflict"),
+        (Reason::SshTargetChanged, "ssh_target_changed"),
+        (Reason::SshNotAvailable, "ssh_not_available"),
+        (Reason::SshRefused, "ssh_refused"),
+        (Reason::SshFailed, "ssh_failed"),
     ];
     assert_eq!(all.len(), Reason::ALL.len());
     for ((reason, code), listed) in all.into_iter().zip(Reason::ALL) {

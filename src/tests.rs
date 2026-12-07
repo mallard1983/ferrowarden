@@ -388,6 +388,17 @@ fn ui_account_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
 }
 
 #[test]
+fn ssh_targets_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
+    assert_eq!(
+        parse(&["ssh-targets", "remove", "docker1"]),
+        Cli::SshTargets(vec!["remove".into(), "docker1".into()])
+    );
+    assert_eq!(parse(&["ssh-targets"]), Cli::SshTargets(vec![]));
+    assert!(USAGE.contains("ssh-targets check"));
+    assert!(USAGE.contains("ssh-targets remove NAME"));
+}
+
+#[test]
 fn keys_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
     assert_eq!(
         parse(&["keys", "untag-sha256"]),

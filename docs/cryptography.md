@@ -247,10 +247,10 @@ Every row Ferrowarden can change is CNSA 2.0 or can be set to it, with three exc
 
 ### The SSH client
 
-- **Owner:** Ferrowarden (#20, planned for v0.5.0), and the SSH servers it will connect to.
-- **Algorithm:** chosen in the design note ([ssh-v0.5.0.md](design/ssh-v0.5.0.md#cryptography-algorithms-and-the-crypto-profile)), for the client russh 0.66.0. An `ssh` class in `[crypto]` sets the profile. `compatible` prefers the `mlkem768x25519-sha256` hybrid, then `sntrup761x25519-sha512` (and its `@openssh.com` name for OpenSSH 9.0 to 9.8), then classical X25519 and ECDH; `cnsa1` is RFC 9212 (ECDH and ECDSA on P-384, AES-256-GCM); `cnsa2` is `mlkem1024nistp384-sha384` with `ssh-mldsa87-p384` host keys. No finite-field Diffie-Hellman, DSA, SHA-1 exchange or MAC, or non-AEAD cipher is built in; `ssh-rsa` signatures are built in with RSA support but never offered or used.
-- **Exposure and what limits it:** none today; Ferrowarden has no SSH client yet. Once it has one, `cnsa2` uses CNSA 2.0 algorithms in a hybrid with P-384, not the pure `mlkem1024-sha384` and ML-DSA-87 of the draft CNSA 2.0 profile for SSH, which neither russh nor OpenSSH implements. Stock OpenSSH has neither hybrid, so `cnsa2` reaches only servers that do. The key exchange and the signatures come from RustCrypto crates (`ml-kem`, `p384`, `ml-dsa` through `ssh-key`, the dalek crates), not aws-lc-rs, which supplies only the ciphers: the client shares the profile setting with TLS, not the backend.
-- **Path forward:** build the client as designed, with its rows added to the table above and its crates to the versions table; route the key exchange through aws-lc-rs if russh supports it; offer the pure methods when a library and the servers have them and the draft profile is settled.
+- **Owner:** Ferrowarden (#20, for v0.5.0), and the SSH servers it connects to. The client is built (#17), but `POST /v1/ssh/exec` refuses every request until the rules (#19), the hard gate (#97) and `ferrowarden-exec` (#98) are in, so no release connects to a host yet.
+- **Algorithm:** chosen in the design note ([ssh-v0.5.0.md](design/ssh-v0.5.0.md#cryptography-algorithms-and-the-crypto-profile)), for the client russh 0.66.0; Ferrowarden builds russh 0.66.1 with only the features those lists need. An `ssh` class in `[crypto]` sets the profile. `compatible` prefers the `mlkem768x25519-sha256` hybrid, then `sntrup761x25519-sha512` (and its `@openssh.com` name for OpenSSH 9.6 to 9.8; under `compatible` an OpenSSH before 9.6 is refused, since it has no strict key exchange), then classical X25519 and ECDH; `cnsa1` is RFC 9212 (ECDH and ECDSA on P-384, AES-256-GCM); `cnsa2` is `mlkem1024nistp384-sha384` with `ssh-mldsa87-p384` host keys. No finite-field Diffie-Hellman, DSA, SHA-1 exchange or MAC, or non-AEAD cipher is built in; `ssh-rsa` signatures are built in with RSA support but never offered or used.
+- **Exposure and what limits it:** none today: nothing reaches a host until the endpoint runs commands. Host keys are pinned and never trusted on first use, and the client offers only the pinned keys' algorithms. `cnsa2` uses CNSA 2.0 algorithms in a hybrid with P-384, not the pure `mlkem1024-sha384` and ML-DSA-87 of the draft CNSA 2.0 profile for SSH, which neither russh nor OpenSSH implements. Stock OpenSSH has neither hybrid, so `cnsa2` reaches only servers that do. The key exchange and the signatures come from RustCrypto crates (`ml-kem`, `p384`, `ml-dsa` through `ssh-key`, the dalek crates), not aws-lc-rs, which supplies only the ciphers: the client shares the profile setting with TLS, not the backend.
+- **Path forward:** turn the endpoint on with #19, #97 and #98; route the key exchange through aws-lc-rs if russh supports it; offer the pure methods when a library and the servers have them and the draft profile is settled.
 - **Trigger for change:** russh or OpenSSH implementing `mlkem1024-sha384` and pure ML-DSA-87 host keys, or the CNSA 2.0 SSH profile becoming an RFC.
 
 ## Release integrity
@@ -322,3 +322,12 @@ Taken from `Cargo.lock` of this revision. A release's SBOM ([verifying-releases.
 | `rcgen` | 0.14.10 | Making certificates |
 | `reqwest` | 0.12.28 | HTTP client (rustls, `aws-lc-rs`) |
 | `axum-server` | 0.9.2 | TLS listeners |
+| `russh` | 0.66.1 | SSH client (#17): protocol, AEAD ciphers through `aws-lc-rs` |
+| `ssh-key` | 0.7.0-rc.13 | SSH key formats and signatures, ML-DSA included |
+| `ml-kem` | 0.3.4 | ML-KEM in SSH key exchange |
+| `ml-dsa` | 0.1.2 | ML-DSA host and user keys in SSH |
+| `sntrup-kem` | 0.1.0-rc.0 | NTRU Prime in SSH key exchange |
+| `p384` | 0.14.0 | ECDH and ECDSA on P-384 in SSH |
+| `p256` | 0.14.0 | ECDH and ECDSA on P-256 in SSH |
+| `curve25519-dalek` | 5.1.0 | X25519 in SSH key exchange |
+| `ed25519-dalek` | 3.0.0 | Ed25519 SSH keys |

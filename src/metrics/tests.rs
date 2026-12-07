@@ -38,6 +38,10 @@ fn snapshot() -> Snapshot {
             (crate::tls::Class::Forward, "1.3", "X25519", 2),
             (crate::tls::Class::Listeners, "1.3", "X25519MLKEM768", 9),
         ],
+        ssh_key_exchanges: vec![
+            (crate::ssh::TargetClass::Read, "mlkem768x25519-sha256", 4),
+            (crate::ssh::TargetClass::Write, "curve25519-sha256", 1),
+        ],
         approvals_pending: 2,
         approval_grants: 1,
         rotation: crate::reminders::Counts {
@@ -171,6 +175,7 @@ fn every_family_is_registered_with_the_right_type() {
         ("ferrowarden_events_dropped", "counter"),
         ("ferrowarden_event_sink_failures", "counter"),
         ("ferrowarden_tls_key_exchanges", "counter"),
+        ("ferrowarden_ssh_key_exchanges", "counter"),
         ("ferrowarden_metrics_events_dropped", "counter"),
         ("ferrowarden_notifications", "counter"),
         ("ferrowarden_ui_sessions", "gauge"),
@@ -238,6 +243,10 @@ fn series_carry_exactly_the_documented_labels() {
     assert_eq!(
         labels("ferrowarden_tls_key_exchanges_total"),
         ["class", "group", "version"]
+    );
+    assert_eq!(
+        labels("ferrowarden_ssh_key_exchanges_total"),
+        ["kex", "target_class"]
     );
     assert!(labels("ferrowarden_agent_keys").is_empty());
     assert_eq!(
@@ -326,6 +335,13 @@ fn scrape_time_values_come_from_the_snapshot() {
         ),
     ] {
         let name = format!("ferrowarden_tls_key_exchanges_total{{{series}}}");
+        assert_eq!(value(&text, &name), Some(want), "{series}");
+    }
+    for (series, want) in [
+        ("target_class=\"read\",kex=\"mlkem768x25519-sha256\"", 4.0),
+        ("target_class=\"write\",kex=\"curve25519-sha256\"", 1.0),
+    ] {
+        let name = format!("ferrowarden_ssh_key_exchanges_total{{{series}}}");
         assert_eq!(value(&text, &name), Some(want), "{series}");
     }
     for (series, want) in [

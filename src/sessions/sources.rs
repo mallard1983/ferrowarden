@@ -30,6 +30,7 @@ use crate::approvals::{Reasons, SessionVia};
 use crate::policy::KeyPolicy;
 use crate::proxy::substitute::{credential_allows, HostRules};
 use crate::state::AppState;
+use crate::vault::model::ItemKind;
 use crate::vault::CredentialMap;
 
 /// One approval-required item of the request that captured a session.
@@ -68,6 +69,7 @@ pub fn bound_usable(
     match credentials.get(&bound.item).map(Vec::as_slice) {
         Some([one]) if one.id == bound.item_id => {
             !one.reprompt
+                && one.kind != ItemKind::SshKey
                 && policy.allows_credential(&bound.item)
                 && (!rules.enforce_hosts || credential_allows(&one.uris, target).is_ok())
         }
@@ -136,6 +138,7 @@ pub fn inherit(
             }
         };
         let usable = !entry.reprompt
+            && entry.kind != ItemKind::SshKey
             && policy.allows_credential(item)
             && (!rules.enforce_hosts || credential_allows(&entry.uris, target).is_ok());
         if !usable {

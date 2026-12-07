@@ -46,6 +46,7 @@ use super::model::{
     Builtin, CredentialMap, ExcludedItem, ExclusionReport, Listing, ManagedProblem, ManagedState,
     NewLogin, VaultStatus,
 };
+use super::ssh_key::SshKeyText;
 use super::Vault;
 use crate::config::Config;
 use crate::error::{FerroError, FerroResult};
@@ -885,6 +886,18 @@ impl Vault for NativeVault {
             .get(id)
             .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
         cipher::builtin_value(&u.ring.view(), c, value, unix_now(), label)
+    }
+
+    async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<SshKeyText> {
+        let guard = self.state.read().await;
+        let State::Unlocked(u) = &*guard else {
+            return Err(FerroError::VaultLocked);
+        };
+        let c = u
+            .ciphers
+            .get(id)
+            .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        cipher::ssh_key_text(&u.ring.view(), c, label)
     }
 
     async fn get_field(

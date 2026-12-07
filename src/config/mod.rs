@@ -265,6 +265,28 @@ pub struct Config {
     /// the environment.
     #[serde(default)]
     pub crypto: CryptoConfig,
+
+    /// The SSH client's targets (docs/design/ssh-v0.5.0.md): where the
+    /// targets file is, and the targets the configuration file itself defines.
+    #[serde(default)]
+    pub ssh: SshConfig,
+}
+
+/// `[ssh]`: the SSH targets agents can run commands on. SSH execution is not
+/// available yet (#17); targets can be defined and managed, and nothing runs
+/// on them.
+#[derive(Debug, Deserialize, Clone, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SshConfig {
+    /// The file the targets made through the admin API are kept in. Default:
+    /// `ssh_targets.json` in the directory of `keys_file` (`ssh_targets_store.json`
+    /// if the key file is itself called `ssh_targets.json`); with neither set,
+    /// those targets last until the next start.
+    /// `FERROWARDEN_SSH__TARGETS_FILE`.
+    pub targets_file: Option<PathBuf>,
+    /// Targets defined here, `[[ssh.targets]]`, for a deployment from code.
+    /// The admin API lists them and cannot change or delete them.
+    pub targets: Vec<crate::ssh::targets::TargetSpec>,
 }
 
 /// Which crypto profile each kind of connection uses. `profile` is the
@@ -291,6 +313,9 @@ pub struct CryptoConfig {
     /// The syslog-over-TLS event sink.
     #[serde(default)]
     pub syslog: Option<crate::tls::Profile>,
+    /// The SSH client's connections to targets (src/ssh, docs/design/ssh-v0.5.0.md).
+    #[serde(default)]
+    pub ssh: Option<crate::tls::Profile>,
 }
 
 impl CryptoConfig {
@@ -308,6 +333,9 @@ impl CryptoConfig {
     }
     pub fn syslog(&self) -> crate::tls::Profile {
         self.syslog.unwrap_or(self.profile)
+    }
+    pub fn ssh(&self) -> crate::tls::Profile {
+        self.ssh.unwrap_or(self.profile)
     }
 }
 
@@ -1655,6 +1683,7 @@ pub enum Store {
     Keys,
     Approvers,
     LocalAccounts,
+    SshTargets,
 }
 
 impl Config {
@@ -1843,6 +1872,26 @@ impl Config {
             }
             files.push((Some(store), name.to_string(), path));
         }
+        // The SSH targets file and its lock: a command that writes one of the
+        // stores above is not stopped by a clash between it and a file that
+        // is neither, but no store may be at its path.
+        if let Some(path) = crate::ssh::targets::store_path(
+            self.ssh.targets_file.as_deref(),
+            self.keys_file.as_deref(),
+        ) {
+            if let Ok(lock) = crate::keys::lock_path(&path) {
+                files.push((
+                    Some(Store::SshTargets),
+                    "the lock of the SSH targets file".to_string(),
+                    lock,
+                ));
+            }
+            files.push((
+                Some(Store::SshTargets),
+                "ssh.targets_file".to_string(),
+                path,
+            ));
+        }
         if let Some(keys) = self.keys_file.as_deref() {
             let dir = keys
                 .parent()
@@ -1995,6 +2044,38 @@ impl Config {
         Ok(())
     }
 
+    /// Every store is saved by a rename and then a sync of its directory
+    /// ([`crate::keys::write_atomic`]), which needs the directory to be
+    /// openable for reading. A directory the process can write but not read
+    /// would let the rename through and fail the sync, every time: each save
+    /// would then hold only until the next power failure (a revoked key could
+    /// come back). So such a directory stops the start. A directory that is
+    /// not there yet is made, readable, at the first save. Unix only: Windows
+    /// does not sync directories.
+    pub fn check_store_dirs_syncable(&self) -> FerroResult<()> {
+        #[cfg(unix)]
+        for (store, name, path) in self.written_files() {
+            if store.is_none() {
+                continue;
+            }
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            match std::fs::File::open(dir) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(FerroError::Config(format!(
+                        "the directory of {name} ({}) cannot be opened ({e}): Ferrowarden syncs it after each save so that the save survives a power failure. Give the process read access to it",
+                        dir.display()
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> FerroResult<()> {
         if self.vault.backend == VaultBackend::Kv {
             if self.unlock_mode == UnlockMode::Manual {
@@ -2015,6 +2096,12 @@ impl Config {
         }
 
         self.check_store_paths(None)?;
+        self.check_store_dirs_syncable()?;
+
+        // The targets the configuration file defines must pass every check
+        // that the admin API's do, against the `ssh` crypto profile.
+        crate::ssh::targets::check_seeds(&self.ssh.targets, self.crypto.ssh())
+            .map_err(FerroError::Config)?;
 
         if self.admin_key.len() < 32 {
             return Err(FerroError::Config(

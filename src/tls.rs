@@ -54,10 +54,10 @@ use rustls::{
     RootCertStore, ServerConfig, SupportedCipherSuite, SupportedProtocolVersion, Tls12CipherSuite,
     Tls13CipherSuite,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A crypto profile: see the module documentation for what each one allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     /// Post-quantum hybrid key exchange preferred, classical accepted.

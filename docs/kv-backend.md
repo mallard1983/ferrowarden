@@ -190,6 +190,7 @@ Details of the table:
 | `ferrowarden_uris` | **Host binding**, as a space-separated list of URIs. **Required:** a secret without it (or with an empty one: no entry after splitting at white space) is not offered and is counted as `no_binding`. Only the first 64 entries are kept, the rest silently dropped. An entry that is not a valid URI is kept and matches no target, so a secret whose only entry is junk is offered but unusable. The name is matched exactly |
 | `ferrowarden_approval_max_minutes` | The longest **grant** for the credential, in minutes: a whole number from `0` to `approval.max_grant_minutes` ([approvals.md](approvals.md#write-credentials-sessions-and-the-cap-on-a-grant)). `0` means every use needs its own approval (no grant). An unreadable or out-of-range value, or the key given twice, counts as `0` and is reported as `approval_max_minutes_invalid`. It does not make a secret need approval on its own: it limits a grant only when something else requires approval, either `ferrowarden_approval` or a key's `approval` pattern that matches the secret (a key's policy is checked at the request, so the cap applies then). A secret that sets the cap but has no `ferrowarden_approval` is reported at sync as `approval_max_minutes_without_approval`: that is a warning that the item itself asks for no approval, not a statement that the cap is ignored, and a key's `approval` pattern still makes the cap bind. The name matches in any letter case |
 | `ferrowarden_approval` | `required`: a human has to approve a request that uses the credential. What an approval allows is the same as for a Vaultwarden item: a **grant** to the agent key for that origin, for the minutes the approver chose ([grants](approvals.md#grants)). Any other value, an empty one included, also means required (so a typo can only make a credential stricter) and is reported as `approval_field_invalid`. The name matches in any letter case |
+| `ferrowarden_kind` | `ssh_key`: the secret holds an SSH private key for the SSH client ([below](#ssh-keys)). The only value; any other makes the secret `malformed_metadata`. Matched trimmed and in any letter case. Without it a secret is an ordinary credential, whatever its data holds |
 | `ferrowarden_created_by` | The name of the agent key that created the secret (only written by a create, [below](#creating-and-rotating-credentials)). Informational |
 | `ferrowarden_rotate_days`, `ferrowarden_rotate_date` | [Rotation reminders](managed-credentials.md#rotation-reminders). "Last change" is the `created_time` of the **current version**. An invalid value is reported (`rotation_field_invalid`) and the secret is not tracked by that key |
 
@@ -210,6 +211,33 @@ Then an agent writes `{{vault:'apps/db-admin'}}` for the password, `{{vault:'app
 
 **Which values exist is learned from the data's key names.** KV cannot list a secret's keys without reading the secret, and the listing, the placeholder checks and the agent's `detail` view need to know which values a credential has (`has_username`, `has_password`, `has_totp`, `has_notes` and the fields). So the sync reads the data of each **bound** secret **only to learn its key names and whether each holds text**, and drops the values at once: they go through the parser, are never stored, and appear in no log, event or error. An unchanged secret (the same version) is not read again at the next sync. The alternative is a `ferrowarden_keys` metadata key listing the data keys. It needs no read of any value, but it is one more thing every operator has to write and keep in step with the data, and it can lie. The original design had the sync read no secret values; this is the one deviation from it, and it is why `read` on the data path is needed at sync as well as per request. A secret without `ferrowarden_uris` is never read.
 
+### SSH keys
+
+A KV secret is an SSH key when its `custom_metadata` has `ferrowarden_kind = ssh_key`. Its data holds the private key in OpenSSH format in the key `private_key`, and may hold its public key in `public_key`. SSH execution itself is not available yet: what exists is the reading of the key (`src/vault/ssh_key.rs`).
+
+```sh
+P=agents/ssh/docker1_ro
+bao kv metadata get -mount=secret "$P"     # must answer "No value found"
+bao kv metadata put -mount=secret -custom-metadata=ferrowarden_kind=ssh_key "$P"
+bao kv put -mount=secret -cas=0 "$P" private_key=@docker1_ro.key public_key=@docker1_ro.pub
+bao kv metadata get -mount=secret "$P"     # custom_metadata: ferrowarden_kind only
+```
+
+**Write an SSH key to a new path, never over an existing credential, and mark it before the key is in it.** The order is what keeps the key from being offered as a credential:
+
+- **The marker comes first.** From the moment the path has data, this Ferrowarden sees an SSH key and nothing else there, whatever `custom_metadata` gains later: a `ferrowarden_uris` that someone adds is not used. Written the other way round (data, then marker), a path that has, or is given, a `ferrowarden_uris` before the marker lands is an ordinary bound credential whose value is the private-key text, and stays one if the marker step fails.
+- **The data write is create-only** (`-cas=0`): the server refuses it if the path already has data, whoever wrote it, even if they wrote it after the first check. If it is refused, stop and pick another path; do not drop `-cas=0`. A refusal means someone else wrote the path, and by then `metadata put` has replaced its `custom_metadata` with the marker, so their secret is now an SSH key and not offered as a credential: the steps changed something that is not yours. That is why the next point is not optional.
+- **The keys get a folder no one else writes.** Keep SSH keys under their own prefix (`agents/ssh/` here) and give write access to it (`create`, `update` on `<mount>/data/agents/ssh/*` and `<mount>/metadata/agents/ssh/*`) only to the person or tool that provisions keys. Not Ferrowarden's own token: keep the prefix outside `vault.kv.managed_prefix`, the one folder where agents create credentials. With no other writer there, no one can make a path in it between the steps, and the checks above only confirm what the policy already ensures.
+- **The last check** confirms that `custom_metadata` holds the marker and nothing else. With a `ferrowarden_uris` there, an older Ferrowarden would offer the key (below): remove it.
+
+KV also keeps a path's earlier versions, so a credential replaced by a key in place would keep both. To replace a credential with a key, make the key at a new path, point the target's `key` at it, then delete the old credential.
+
+- **Older Ferrowarden versions do not know the marker.** A Ferrowarden from before this one ignores `ferrowarden_kind`: if such a process can read the secret and the secret has `ferrowarden_uris`, that process serves the private-key text through ordinary `{{vault:...}}` substitution (still under its credential policy, host binding and approval). A secret with no `ferrowarden_uris` is not offered by it at all. Before marking a secret as an SSH key, remove `ferrowarden_uris` from it (or the older process's access to it), and keep it that way through a rollback.
+- **No host binding.** The key is never sent to a host, so `ferrowarden_uris` is not needed (and, if given, is not used). The sync does not read the secret's data at all: the key is read when the SSH client uses it.
+- **Never a value an agent or an HTTP request can reach.** The credential is listed with `type: "ssh_key"` and `unavailable`, and a placeholder that names it, in any selector, is refused with `403` before anything is read. The backend does not read its other keys as values or fields, and it is not rotated. Its other data keys are ignored.
+- **Read and write keys.** `ferrowarden_approval` and `ferrowarden_approval_max_minutes` in `custom_metadata` mean what they mean for any secret: a secret with `ferrowarden_approval` is a write key.
+- **The same checks as for any read.** The key is read with the binding and approval as the sync saw them: a secret whose `custom_metadata` changed since (the marker included) is refused. The kind is checked against what the read asked for, at the end of the read: an ordinary read of a secret that has become an SSH key since the listing is refused, and so is an SSH read of one that has stopped being a key, so private-key text cannot reach the ordinary field reader by a race with a sync. The SSH client also gets the approval setting from the metadata of that same read; if it differs from what the caller planned with (approval added, or the grant cap changed since it listed), the read is refused and the caller must list and plan again. A passphrase-protected key, text that is not an OpenSSH private key and a `public_key` that is not the private key's are refused with an error that names the secret.
+
 ### Secrets that are left out
 
 A sync leaves out, and counts by reason in the `vault_sync` event (`excluded`, `excluded_reasons`, `excluded_ids`), a secret that:
@@ -217,8 +245,8 @@ A sync leaves out, and counts by reason in the `vault_sync` event (`excluded`, `
 | Reason | Why |
 |---|---|
 | `deleted` | its current version is deleted (its deletion time has passed) or destroyed |
-| `no_binding` | has no `ferrowarden_uris`, or an empty one (no entry after splitting at white space). Entries that are not URIs do not make it `no_binding`: such a secret is offered and matches no target |
-| `malformed_metadata` | its metadata is not the documented shape, or its `custom_metadata` is beyond KV's own limits (64 keys, 128-byte keys, 512-byte values) |
+| `no_binding` | has no `ferrowarden_uris`, or an empty one (an SSH key needs none) (no entry after splitting at white space). Entries that are not URIs do not make it `no_binding`: such a secret is offered and matches no target |
+| `malformed_metadata` | its metadata is not the documented shape, its `custom_metadata` is beyond KV's own limits (64 keys, 128-byte keys, 512-byte values), or its `ferrowarden_kind` is not `ssh_key` |
 | `malformed_data` | its data is not a map of keys (too many keys, a repeated key) |
 | `unreadable` | the token may list it but not read its metadata or data (a policy narrower than the prefix) |
 | `invalid_path` | its name has an empty part, a `.` or `..` part, a control character, or is too long |

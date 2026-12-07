@@ -162,9 +162,16 @@ rustls-webpki = { version = "0.103.17", default-features = false, features = ["a
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # Calendar arithmetic for certificate validity (already in the tree through rcgen).
 time = { version = "0.3", default-features = false }
+russh = { version = "0.66.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "kex-sntrup", "key-ecdsa", "key-mldsa", "key-rsa"] }
 
 # Process hardening of the native vault backend (PR_SET_DUMPABLE, RLIMIT_CORE).
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+# The FIFO test of the target store makes one with mkfifo on every unix, and
+# the store's open check (src/keys.rs `open_regular`) takes a different path
+# off Linux, so the test has to build and run there too. Linux has libc above.
+[target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 
 [dev-dependencies]

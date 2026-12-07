@@ -198,7 +198,8 @@ The type number decides the algorithm; nothing is guessed from the shape of the 
 | Login (1) | yes | username, password, TOTP, notes, custom fields |
 | Secure note (2) | yes | notes, custom fields, bindings through `ferrowarden_uris` |
 | Card (3) | only with `vault.allow_cards` and a `ferrowarden_uris` binding | number, code, expiry, cardholder, brand, notes, custom fields; [every use needs approval](approvals.md#cards-every-use) |
-| Identity (4), SSH key (5) | no | parsed enough to know they exist |
+| SSH key (5) | yes, **for the SSH client only** | the private key (OpenSSH format), the public key and the fingerprint are ciphertext in `sshKey`. See [SSH key items](#ssh-key-items). Never a `{{vault:...}}` placeholder |
+| Identity (4) | no | parsed enough to know they exist |
 | In the trash (`deletedDate`) | no | |
 | Archived (`archivedDate`) | no | |
 | Organisation items, with or without a per-item key | yes | except items whose collection hides passwords from the account (`viewPassword = false`): left out unless `vault.allow_hidden_passwords` is on, see below |
@@ -233,6 +234,15 @@ The native backend implements the protocol itself, so the Vaultwarden release ma
 | 1.36.0 (previous minor) | Argon2id, 64 MiB, 3 iterations, parallelism 4 |
 
 The statement of support is: the current and the previous minor release. A newer Vaultwarden that changes the formats is first run against the stack, and the web-vault capture is recaptured.
+
+## SSH key items
+
+A Bitwarden SSH key item (type 5) holds an OpenSSH private key for the SSH client of v0.5.0 (docs/design/ssh-v0.5.0.md). SSH execution itself is not available yet: what exists is the reading of the key.
+
+- **Where the key is.** The sync carries `sshKey.privateKey`, `sshKey.publicKey` and `sshKey.keyFingerprint` as EncStrings. Like a card's values, the private key is decrypted only when something reads it (`src/vault/ssh_key.rs`), into a wiped string, parsed with the `ssh-key` crate and dropped when the SSH client is done with it. The sync decrypts nothing of it. Ferrowarden reads the keys of the formats Ferrowarden's SSH client can use (Ed25519, ECDSA, RSA, `ssh-mldsa87-p384` and `ssh-mldsa44-ed25519`) when they are in OpenSSH format, which is what Bitwarden clients store. The web vault's own key (Ed25519, in `testdata/webvault`) is read in a test.
+- **What is refused, with an error that names the item.** A key with a passphrase (Ferrowarden holds no passphrases: store the key without one), text that is not an OpenSSH private key, and a stored public key that is not the private key's (the comment is ignored). `keyFingerprint` is not read.
+- **Read and write keys.** The item's custom fields `ferrowarden_approval` and `ferrowarden_approval_max_minutes` mean what they mean on any item ([approvals.md](approvals.md), [read-write-credentials.md](read-write-credentials.md)): an item with `ferrowarden_approval` is a write key, one without is a read key. The SSH client plans on that classification from the credential map, before it reads the key; the read then takes the classification from the item as it is fetched with the key, and refuses (the caller lists and plans again) if it differs from the plan, so a map older than a sync cannot hide a new approval requirement. Approval itself still applies to each use of the key. Master password re-prompt makes the item unavailable.
+- **Never a value an agent or an HTTP request can reach.** The agent's detailed listing shows the item with `type: "ssh_key"` and `unavailable`, with no placeholder, field or host. A request that names it in a placeholder, in any selector (the password, notes or a custom field), is refused with `403` before any value is read, and the native backend refuses to read its notes or custom fields at all. It is never rotated and never offered to a session. The key is not in any event or log line, and it is not scrubbed from responses because it never reaches a request.
 
 ## A vault written by the web vault
 

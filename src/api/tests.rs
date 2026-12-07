@@ -76,6 +76,7 @@ fn build_configured(
         approval: Default::default(),
         reminders: Default::default(),
         crypto: Default::default(),
+        ssh: Default::default(),
     };
     tweak(&mut cfg);
     let state = Arc::new(AppState::new(cfg, Arc::new(EventLog::buffer_only(100))));
@@ -2915,6 +2916,9 @@ mod forward_gaps;
 mod reminders;
 mod rotate;
 mod session_approvals;
+mod ssh_exec;
+mod ssh_keys;
+mod ssh_targets;
 
 #[tokio::test]
 async fn patch_with_a_base_is_refused_when_the_policy_changed_and_without_one_still_works() {

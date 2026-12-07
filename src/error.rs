@@ -201,6 +201,43 @@ pub enum FerroError {
     #[error("This key's policy was changed by someone else after it was read. Nothing was saved: read the current policy and save again.")]
     PolicyChanged,
 
+    // SSH targets (docs/design/ssh-v0.5.0.md). Stable codes
+    // `ssh_target_not_found`, `ssh_target_conflict`, `ssh_target_read_only`,
+    // `ssh_target_changed`.
+    #[error("No SSH target has that name")]
+    SshTargetNotFound,
+
+    #[error("SSH target conflict: {0}. Nothing was changed.")]
+    SshTargetConflict(String),
+
+    #[error("The SSH target store is busy; try again shortly. Nothing was changed.")]
+    SshTargetsBusy,
+
+    #[error("That SSH target is defined in the configuration file ([[ssh.targets]]) and cannot be changed through the API. Change it there. Nothing was changed.")]
+    SshTargetReadOnly,
+
+    #[error("The SSH target is no longer the version this change was based on: it was changed, or deleted and made again, after it was read. Nothing was changed: read it again and send the change again.")]
+    SshTargetChanged,
+
+    // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
+    // `ssh_not_available`, `ssh_placeholder_in_argv`, `ssh_refused` and
+    // `ssh_failed`.
+    #[error("SSH execution is not available yet: it needs the rule engine (#19), the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target.")]
+    SshNotAvailable,
+
+    #[error("A {{{{vault:...}}}} placeholder is not allowed in argv: the arguments of a command are visible to ps, to process auditing and to logs on the target. Put the secret in stdin instead. Nothing was run.")]
+    SshPlaceholderInArgv,
+
+    // The wrapper on the target ran nothing (`ferrowarden-exec` sent a
+    // `refused` frame). `reason` is its fixed code, `message` its text.
+    #[error("The target refused to run the command ({reason}): {message}")]
+    SshRefused { reason: String, message: String },
+
+    // The run could not be made or finished: no connection, a host key that
+    // is not pinned, a user key the server declined, a broken answer.
+    #[error("The SSH run failed: {0}")]
+    SshFailed(String),
+
     // Config errors
     #[error("Configuration error: {0}")]
     Config(String),
@@ -279,6 +316,15 @@ impl FerroError {
             FerroError::RotationMismatch(_) => Some("rotation_mismatch"),
             FerroError::PolicyChanged => Some("policy_changed"),
             FerroError::CredentialChanged(_) => Some("credential_changed"),
+            FerroError::SshTargetNotFound => Some("ssh_target_not_found"),
+            FerroError::SshTargetConflict(_) => Some("ssh_target_conflict"),
+            FerroError::SshTargetReadOnly => Some("ssh_target_read_only"),
+            FerroError::SshTargetChanged => Some("ssh_target_changed"),
+            FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
+            FerroError::SshNotAvailable => Some("ssh_not_available"),
+            FerroError::SshPlaceholderInArgv => Some("ssh_placeholder_in_argv"),
+            FerroError::SshRefused { .. } => Some("ssh_refused"),
+            FerroError::SshFailed(_) => Some("ssh_failed"),
             _ => None,
         }
     }
@@ -288,7 +334,9 @@ impl FerroError {
             FerroError::VaultLocked => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::UnlockFailed(_) => (StatusCode::UNAUTHORIZED, self.to_string()),
             FerroError::CredentialNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
-            FerroError::VaultUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+            FerroError::VaultUnavailable | FerroError::SshTargetsBusy => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+            }
             FerroError::AmbiguousCredential(_) => (StatusCode::CONFLICT, self.to_string()),
             FerroError::CredentialHostNotAllowed { .. } => {
                 (StatusCode::FORBIDDEN, self.to_string())
@@ -297,7 +345,9 @@ impl FerroError {
             FerroError::ForbiddenHeader(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::ResponseTooLarge(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             FerroError::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
-            FerroError::AgentKeyNotFound => (StatusCode::NOT_FOUND, self.to_string()),
+            FerroError::AgentKeyNotFound | FerroError::SshTargetNotFound => {
+                (StatusCode::NOT_FOUND, self.to_string())
+            }
             FerroError::CredentialOutOfScope(_) | FerroError::MethodNotAllowed(_) => {
                 (StatusCode::FORBIDDEN, self.to_string())
             }
@@ -305,7 +355,25 @@ impl FerroError {
             FerroError::InvalidTargetUrl(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::UnknownPlaceholder(_)
             | FerroError::MalformedPlaceholder(_)
+            | FerroError::SshPlaceholderInArgv
             | FerroError::UnknownSession(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
+            // 501: the server does not (yet) do this at all, whatever the
+            // key or the request. Not a 403, which would invite a retry with
+            // another key or another target.
+            FerroError::SshNotAvailable => (StatusCode::NOT_IMPLEMENTED, self.to_string()),
+            FerroError::SshRefused { reason, .. } => (
+                match reason.as_str() {
+                    // The target is busy or not settled: try again later.
+                    "target_busy" | "unsettled" => StatusCode::CONFLICT,
+                    // A rule of the wrapper said no.
+                    "protected_container" | "uid0" => StatusCode::FORBIDDEN,
+                    // Anything else (a request the wrapper could not read
+                    // included) is a failure of the exchange, not of the agent.
+                    _ => StatusCode::BAD_GATEWAY,
+                },
+                self.to_string(),
+            ),
+            FerroError::SshFailed(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             FerroError::SessionHostNotAllowed { .. } => (StatusCode::FORBIDDEN, self.to_string()),
             FerroError::SessionsDisabled => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::ApprovalPending { .. } | FerroError::ApprovalDenied => {
@@ -347,7 +415,10 @@ impl FerroError {
             | FerroError::VaultItemReplaced
             | FerroError::VaultPasswordChanged
             | FerroError::RotationMismatch(_)
-            | FerroError::PolicyChanged => (StatusCode::CONFLICT, self.to_string()),
+            | FerroError::PolicyChanged
+            | FerroError::SshTargetConflict(_)
+            | FerroError::SshTargetReadOnly
+            | FerroError::SshTargetChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
@@ -371,6 +442,9 @@ impl IntoResponse for FerroError {
         }
         if let FerroError::ManagedCollectionUnavailable(problem) = &self {
             body["reason"] = json!(problem.code());
+        }
+        if let FerroError::SshRefused { reason, .. } = &self {
+            body["reason"] = json!(reason);
         }
         if let FerroError::ApprovalPending { id } = &self {
             body["approval_id"] = json!(id);

@@ -83,6 +83,7 @@ fn the_agent_view_has_no_trace_of_the_admin_api() {
         "POST /v1/credentials/{name}/rotate/commit",
         "POST /v1/credentials/{name}/rotate/abort",
         "POST /v1/forward",
+        "POST /v1/ssh/exec",
         "GET /v1/sessions",
         "DELETE /v1/sessions/{name}",
         "GET /v1/openapi.json",

@@ -4160,7 +4160,8 @@ async fn test_openapi_endpoint_serves_the_right_view_to_each_key() {
             "/v1/forward",
             "/v1/openapi.json",
             "/v1/sessions",
-            "/v1/sessions/{name}"
+            "/v1/sessions/{name}",
+            "/v1/ssh/exec"
         ]
     );
     let text = serde_json::to_string(&agent).unwrap().to_lowercase();
@@ -6499,6 +6500,20 @@ fn seed_items() -> Vec<SeedItem> {
 /// Names the seeders write that must not be offered: the item types
 /// Ferrowarden does not offer, and the item whose collection hides its
 /// password from the account.
+/// The seeded SSH key items, which the native backend lists as `ssh_key`
+/// (never as a placeholder). The KV seed has none.
+fn seed_ssh_keys() -> Vec<String> {
+    if backend() == Backend::Kv {
+        return Vec::new();
+    }
+    seed_files()
+        .0
+        .iter()
+        .filter(|i| i["type"] == "ssh")
+        .map(|i| i["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
 fn seed_not_offered() -> Vec<String> {
     if backend() == Backend::Kv {
         return kv_not_offered();
@@ -6509,7 +6524,7 @@ fn seed_not_offered() -> Vec<String> {
         .filter(|i| {
             !matches!(
                 i["type"].as_str().unwrap_or("login"),
-                "login" | "secure_note"
+                "login" | "secure_note" | "ssh"
             )
         })
         .map(|i| i["name"].as_str().unwrap().to_string())
@@ -6807,8 +6822,9 @@ impl TestEnv {
 /// fixtures define. Per item: its name, kind, the placeholder of each value it
 /// holds, its custom fields (and why one is unavailable), its host bindings
 /// and, for a re-prompt item, the reason it cannot be used. Items the
-/// seeders write but Ferrowarden does not offer (card, identity, SSH key, the
-/// hidden-password item) are absent. Differences are reported by item name and
+/// seeders write but Ferrowarden does not offer (card, identity, the
+/// hidden-password item) are absent; an SSH key item is listed only as
+/// `ssh_key`, with the reason it is no placeholder. Differences are reported by item name and
 /// key, never by value.
 #[tokio::test]
 async fn test_listing_matches_the_seed_data() {
@@ -6850,6 +6866,7 @@ async fn test_listing_matches_the_seed_data() {
     }
     let wanted: std::collections::BTreeSet<&str> =
         expected.iter().map(|i| i.name.as_str()).collect();
+    let ssh_keys = seed_ssh_keys();
     for name in actual.keys() {
         // Credentials the create tests made (docs/managed-credentials.md) stay
         // in the vault: they are not seed data, and the tests may run before
@@ -6859,8 +6876,43 @@ async fn test_listing_matches_the_seed_data() {
         {
             continue;
         }
-        if !wanted.contains(name.as_str()) {
+        if !wanted.contains(name.as_str()) && !ssh_keys.contains(name) {
             problems.push(format!("{name}: offered, but not in the seed data"));
+        }
+    }
+    // An SSH key item is listed, so an agent can see why the name is no use,
+    // but only as `ssh_key` with the reason: no placeholder, field or binding.
+    for name in &ssh_keys {
+        let Some(d) = detailed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name.as_str())
+        else {
+            problems.push(format!("{name}: SSH key item missing from the listing"));
+            continue;
+        };
+        if d["type"] != "ssh_key" {
+            problems.push(format!("{name}: SSH key item not listed as ssh_key"));
+        }
+        if !d["unavailable"].as_str().is_some_and(|u| u.contains("SSH")) {
+            problems.push(format!("{name}: SSH key item without its reason"));
+        }
+        // The members of the detailed listing are `placeholder` (a string),
+        // `fields` (an object of name to placeholder) and `bound_to` (an
+        // array). An SSH key item offers none of them.
+        if d.get("placeholder").is_some() {
+            problems.push(format!("{name}: SSH key item lists a `placeholder`"));
+        }
+        if d.get("fields")
+            .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+        {
+            problems.push(format!("{name}: SSH key item lists `fields`"));
+        }
+        if d.get("bound_to")
+            .is_some_and(|v| !v.as_array().is_some_and(|a| a.is_empty()))
+        {
+            problems.push(format!("{name}: SSH key item lists `bound_to`"));
         }
     }
     for name in seed_not_offered() {
@@ -7220,7 +7272,13 @@ async fn test_every_offered_placeholder_delivers_the_seeded_value() {
             "{{vault:test_card:number}}",
             vec![422],
         ),
-        ("SSH key is not offered", "{{vault:fx_ssh}}", vec![422]),
+        // Native lists the SSH key and refuses it as a placeholder (403); KV
+        // has no such secret, so the name is unknown there (422).
+        (
+            "SSH key is never a placeholder",
+            "{{vault:fx_ssh}}",
+            vec![if backend() == Backend::Kv { 422 } else { 403 }],
+        ),
         (
             "identity is not offered",
             "{{vault:fx_identity:notes}}",

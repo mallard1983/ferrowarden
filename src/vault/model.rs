@@ -181,6 +181,11 @@ pub enum ItemKind {
     /// A payment card. Only ever read when `vault.allow_cards` is on, and
     /// every use of one needs a human's approval (docs/approvals.md).
     Card,
+    /// An SSH private key (a Bitwarden SSH key item, or a KV secret marked
+    /// `ferrowarden_kind = ssh_key`). It is kept for the SSH client and for
+    /// nothing else: it is never a `{{vault:NAME}}` placeholder, in a
+    /// forward, an MCP call or a session (see [`crate::vault::ssh_key`]).
+    SshKey,
 }
 
 impl ItemKind {
@@ -189,18 +194,22 @@ impl ItemKind {
             ItemKind::Login => "login",
             ItemKind::SecureNote => "secure_note",
             ItemKind::Card => "card",
+            ItemKind::SshKey => "ssh_key",
         }
     }
 
-    /// Bitwarden's item type number: 1 login, 2 secure note, 3 card.
-    /// Identities (4), SSH keys (5) and anything newer are not offered. That
-    /// a card is *recognised* does not make it usable: the native backend
-    /// leaves cards out unless `vault.allow_cards` is on.
+    /// Bitwarden's item type number: 1 login, 2 secure note, 3 card, 5 SSH
+    /// key. Identities (4) and anything newer are not offered. That a card is
+    /// *recognised* does not make it usable: the native backend leaves cards
+    /// out unless `vault.allow_cards` is on. An SSH key is recognised so that
+    /// the SSH client can read it, and is refused everywhere a value could
+    /// reach an agent or an HTTP request.
     pub fn from_type(item_type: u8) -> Option<Self> {
         match item_type {
             1 => Some(ItemKind::Login),
             2 => Some(ItemKind::SecureNote),
             3 => Some(ItemKind::Card),
+            5 => Some(ItemKind::SshKey),
             _ => None,
         }
     }
@@ -439,6 +448,15 @@ impl CredentialEntry {
             cardholder: true,
             brand: true,
         };
+        entry
+    }
+
+    /// An SSH key item with no other value (used by tests).
+    #[cfg(test)]
+    pub fn ssh_key(id: &str) -> Self {
+        let mut entry = Self::login(id, &[]);
+        entry.kind = ItemKind::SshKey;
+        entry.has_password = false;
         entry
     }
 

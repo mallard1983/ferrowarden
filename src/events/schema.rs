@@ -93,12 +93,16 @@ pub enum Action {
     ApproverRemove,
     ApproverLocked,
     ApproverUnlocked,
+    SshTargetCreate,
+    SshTargetChange,
+    SshTargetDelete,
+    SshExec,
 }
 
 impl Action {
     /// Every action, in the order the audit view lists them. Keep in step
     /// with the enum: the `all_actions_are_listed` test counts the variants.
-    pub const ALL: [Action; 48] = [
+    pub const ALL: [Action; 52] = [
         Action::Forward,
         Action::CredentialsList,
         Action::AgentAuth,
@@ -147,6 +151,10 @@ impl Action {
         Action::ApproverRemove,
         Action::ApproverLocked,
         Action::ApproverUnlocked,
+        Action::SshTargetCreate,
+        Action::SshTargetChange,
+        Action::SshTargetDelete,
+        Action::SshExec,
     ];
 
     /// The action whose wire name (`as_str`) is `name`.
@@ -204,12 +212,17 @@ impl Action {
             Action::ApproverRemove => "approver_remove",
             Action::ApproverLocked => "approver_locked",
             Action::ApproverUnlocked => "approver_unlocked",
+            Action::SshTargetCreate => "ssh_target_create",
+            Action::SshTargetChange => "ssh_target_change",
+            Action::SshTargetDelete => "ssh_target_delete",
+            Action::SshExec => "ssh_exec",
         }
     }
 
     /// ECS `event.category`.
     fn category(self) -> &'static str {
         match self {
+            Action::SshExec => "process",
             Action::Forward
             | Action::CredentialsList
             | Action::RequestRejected
@@ -251,7 +264,10 @@ impl Action {
             | Action::ApproverEnrol
             | Action::ApproverRemove
             | Action::ApproverLocked
-            | Action::ApproverUnlocked => "iam",
+            | Action::ApproverUnlocked
+            | Action::SshTargetCreate
+            | Action::SshTargetChange
+            | Action::SshTargetDelete => "iam",
             Action::VaultLock
             | Action::VaultSync
             | Action::Startup
@@ -323,6 +339,10 @@ impl Action {
             Action::ApproverRemove => "approver removal",
             Action::ApproverLocked => "approver lock",
             Action::ApproverUnlocked => "approver unlock",
+            Action::SshTargetCreate => "SSH target creation",
+            Action::SshTargetChange => "SSH target change",
+            Action::SshTargetDelete => "SSH target removal",
+            Action::SshExec => "SSH command",
         }
     }
 
@@ -377,6 +397,10 @@ impl Action {
             Action::ApproverRemove => "approver removed",
             Action::ApproverLocked => "approver locked after repeated wrong codes",
             Action::ApproverUnlocked => "approver unlocked",
+            Action::SshTargetCreate => "SSH target created",
+            Action::SshTargetChange => "SSH target changed",
+            Action::SshTargetDelete => "SSH target removed",
+            Action::SshExec => "SSH command ran",
         }
     }
 }
@@ -469,12 +493,18 @@ pub enum Reason {
     CredentialChanged,
     SecondFactorMissing,
     NotAuthorized,
+    SshTargetNotFound,
+    SshTargetConflict,
+    SshTargetChanged,
+    SshNotAvailable,
+    SshRefused,
+    SshFailed,
 }
 
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 58] = [
+    pub const ALL: [Reason; 64] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -533,6 +563,12 @@ impl Reason {
         Reason::CredentialChanged,
         Reason::SecondFactorMissing,
         Reason::NotAuthorized,
+        Reason::SshTargetNotFound,
+        Reason::SshTargetConflict,
+        Reason::SshTargetChanged,
+        Reason::SshNotAvailable,
+        Reason::SshRefused,
+        Reason::SshFailed,
     ];
 
     /// The wire code (`event.reason`), the same text serde writes.
@@ -596,6 +632,12 @@ impl Reason {
             Reason::CredentialChanged => "credential_changed",
             Reason::SecondFactorMissing => "second_factor_missing",
             Reason::NotAuthorized => "not_authorized",
+            Reason::SshTargetNotFound => "ssh_target_not_found",
+            Reason::SshTargetConflict => "ssh_target_conflict",
+            Reason::SshTargetChanged => "ssh_target_changed",
+            Reason::SshNotAvailable => "ssh_not_available",
+            Reason::SshRefused => "ssh_refused",
+            Reason::SshFailed => "ssh_failed",
         }
     }
 
@@ -634,6 +676,8 @@ impl Reason {
                 | Reason::CredentialNotManaged
                 | Reason::SecondFactorMissing
                 | Reason::NotAuthorized
+                | Reason::SshNotAvailable
+                | Reason::SshRefused
         )
     }
 
@@ -702,6 +746,18 @@ impl Reason {
             }
             Reason::SecondFactorMissing => "the sign-in completed without the required second factor",
             Reason::NotAuthorized => "the account may not administer Ferrowarden",
+            Reason::SshTargetNotFound => "no SSH target has that name",
+            Reason::SshTargetConflict => {
+                "the SSH target clashes with another one, or comes from the configuration file and cannot be changed here"
+            }
+            Reason::SshTargetChanged => {
+                "the SSH target changed, or was deleted and made again, after the change was based on it"
+            }
+            Reason::SshNotAvailable => {
+                "SSH execution is not available yet (it needs the rule engine, the hard gate and the exec wrapper)"
+            }
+            Reason::SshRefused => "the wrapper on the target ran nothing",
+            Reason::SshFailed => "the SSH run could not be made or finished",
         }
     }
 }
@@ -763,6 +819,16 @@ impl From<&FerroError> for Reason {
             FerroError::RotationMismatch(_) => Reason::RotationMismatch,
             FerroError::PolicyChanged => Reason::PolicyChanged,
             FerroError::CredentialChanged(_) => Reason::CredentialChanged,
+            FerroError::SshTargetNotFound => Reason::SshTargetNotFound,
+            FerroError::SshTargetChanged => Reason::SshTargetChanged,
+            FerroError::SshTargetConflict(_) | FerroError::SshTargetReadOnly => {
+                Reason::SshTargetConflict
+            }
+            FerroError::SshTargetsBusy => Reason::InternalError,
+            FerroError::SshNotAvailable => Reason::SshNotAvailable,
+            FerroError::SshPlaceholderInArgv => Reason::InvalidRequest,
+            FerroError::SshRefused { .. } => Reason::SshRefused,
+            FerroError::SshFailed(_) => Reason::SshFailed,
             FerroError::Config(_) => Reason::InternalError,
             FerroError::UnlockEndpointDisabled => Reason::InvalidRequest,
             FerroError::InvalidRequest(_) => Reason::InvalidRequest,
@@ -956,7 +1022,7 @@ impl SecurityEvent {
         let action = self.event.action;
         let denied = self.event.reason.is_some_and(Reason::is_denial);
         self.event.types = match action {
-            Action::Forward => {
+            Action::Forward | Action::SshExec => {
                 if denied {
                     vec!["access", "denied"]
                 } else {
@@ -972,13 +1038,16 @@ impl SecurityEvent {
             Action::KeyPolicyChange
             | Action::ApprovalGranted
             | Action::ApproverLocked
-            | Action::ApproverUnlocked => {
+            | Action::ApproverUnlocked
+            | Action::SshTargetChange => {
                 vec!["change"]
             }
             Action::ApprovalRequested => vec!["info"],
             Action::ApprovalDenied => vec!["denied"],
             Action::ApprovalExpired | Action::GrantExpired => vec!["end"],
-            Action::GrantRevoked | Action::ApproverRemove => vec!["deletion"],
+            Action::GrantRevoked | Action::ApproverRemove | Action::SshTargetDelete => {
+                vec!["deletion"]
+            }
             Action::AgentAuth | Action::AdminAuth | Action::MetricsAuth | Action::VaultUnlock => {
                 vec!["start"]
             }
@@ -995,7 +1064,8 @@ impl SecurityEvent {
             Action::KeyCreate
             | Action::SessionCapture
             | Action::CredentialCreate
-            | Action::ApproverEnrol => {
+            | Action::ApproverEnrol
+            | Action::SshTargetCreate => {
                 vec!["creation"]
             }
             Action::CredentialRotateStart

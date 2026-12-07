@@ -890,3 +890,23 @@ fn a_symlinked_or_hard_linked_key_file_is_refused() {
     std::fs::remove_file(&hard).unwrap();
     assert!(lock(&real).is_ok());
 }
+
+/// The rename is what makes a write happen: when the directory cannot be
+/// synced afterwards (here it cannot be opened: write and search permission,
+/// no read), the write still counts as done, so a caller that goes on to
+/// update its memory (a revoked key) keeps it in step with the file.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_synced_does_not_undo_a_done_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().join("keys");
+    std::fs::create_dir(&place).unwrap();
+    let path = place.join("agent_keys.json");
+    write_atomic(&path, b"[1]").unwrap();
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let written = write_atomic(&path, b"[2]");
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(written.is_ok(), "{written:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"[2]");
+}

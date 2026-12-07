@@ -123,6 +123,14 @@ struct SinkLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct SshLabels {
+    /// `read` or `write`: a fixed set, never a host or a target name.
+    target_class: &'static str,
+    /// The key exchange: one the SSH profiles offer, or `other`.
+    kex: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct TlsLabels {
     /// The connection class (`listeners`, `vault`, `forward`, `notify`,
     /// `syslog`): a fixed set, never a host.
@@ -236,6 +244,7 @@ pub struct Metrics {
     events_dropped: Counter,
     event_sink_failures: Family<SinkLabels, Counter>,
     tls_key_exchanges: Family<TlsLabels, Counter>,
+    ssh_key_exchanges: Family<SshLabels, Counter>,
     metrics_dropped: Counter,
     notifications: Family<NotifyLabels, Counter>,
     ui_sessions: Gauge,
@@ -292,6 +301,7 @@ impl Metrics {
             events_dropped: Counter::default(),
             event_sink_failures: Family::default(),
             tls_key_exchanges: Family::default(),
+            ssh_key_exchanges: Family::default(),
             metrics_dropped: Counter::default(),
             notifications: Family::default(),
             ui_sessions: Gauge::default(),
@@ -378,6 +388,11 @@ impl Metrics {
             "tls_key_exchanges",
             "TLS key exchanges completed, inbound and outbound, by connection class, TLS version and key-exchange group",
             m.tls_key_exchanges.clone(),
+        );
+        registry.register(
+            "ssh_key_exchanges",
+            "SSH key exchanges completed with targets, by target class (read or write) and key-exchange algorithm",
+            m.ssh_key_exchanges.clone(),
         );
         registry.register(
             "metrics_events_dropped",
@@ -564,6 +579,15 @@ impl Metrics {
                 .inner()
                 .store(*n, Ordering::Relaxed);
         }
+        for (class, kex, n) in &s.ssh_key_exchanges {
+            self.ssh_key_exchanges
+                .get_or_create(&SshLabels {
+                    target_class: class.name(),
+                    kex,
+                })
+                .inner()
+                .store(*n, Ordering::Relaxed);
+        }
         let set_notifications = |sender: &'static str, result: &'static str, value: u64| {
             self.notifications
                 .get_or_create(&NotifyLabels { sender, result })
@@ -598,6 +622,8 @@ pub struct Snapshot {
     pub sink_failures: Vec<(&'static str, u64)>,
     /// TLS key exchanges since start, by class, version and group.
     pub tls_key_exchanges: Vec<(crate::tls::Class, &'static str, &'static str, u64)>,
+    /// SSH key exchanges since start, by target class and key exchange.
+    pub ssh_key_exchanges: Vec<(crate::ssh::TargetClass, &'static str, u64)>,
     pub notify: crate::notify::Snapshot,
     pub ui_sessions: usize,
     /// Live captured sessions, all keys together.
@@ -633,6 +659,7 @@ impl Snapshot {
             events_dropped: state.events.dropped_total(),
             sink_failures: state.events.sink_failures(),
             tls_key_exchanges: crate::tls::key_exchange_counts(),
+            ssh_key_exchanges: crate::ssh::key_exchange_counts(),
             notify: state.notify.snapshot(),
             ui_sessions: ui_sessions.unwrap_or(0),
             sessions_active: state.sessions.active(chrono::Utc::now()),

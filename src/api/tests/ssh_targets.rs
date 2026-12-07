@@ -1,0 +1,868 @@
+//! `/v1/admin/ssh/targets` through the real router: who may call it, the
+//! happy paths, every refusal with its status and code, the events (one for
+//! each change, naming who made it, with fingerprints and never a key), the
+//! targets of the configuration file, and the file in the data volume.
+
+use super::*;
+use crate::config::SshConfig;
+use crate::ssh::targets::TargetSpec;
+use crate::tls::Profile;
+use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey};
+
+const LIST: &str = "/v1/admin/ssh/targets";
+
+fn key_of(algorithm: Algorithm) -> PublicKey {
+    PrivateKey::random(&mut rand::rng(), algorithm)
+        .unwrap()
+        .public_key()
+        .clone()
+}
+
+fn ed25519() -> PublicKey {
+    key_of(Algorithm::Ed25519)
+}
+
+fn p384() -> PublicKey {
+    key_of(Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP384,
+    })
+}
+
+/// A pin the way an operator pastes it, with a comment.
+fn line(key: &PublicKey) -> String {
+    format!("{} operator@laptop", key.to_openssh().unwrap())
+}
+
+fn fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
+fn body(name: &str, host: &str, user: &str, pin: &PublicKey) -> serde_json::Value {
+    json!({
+        "name": name,
+        "host": host,
+        "user": user,
+        "key": "docker1_ssh",
+        "host_keys": [line(pin)],
+    })
+}
+
+async fn create(app: &Router, b: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+    admin(app, "POST", LIST, Some(&b.to_string())).await
+}
+
+fn details(event: &serde_json::Value) -> &serde_json::Value {
+    &event["ferrowarden"]["details"]
+}
+
+// ── Who may call ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn every_route_needs_the_admin_key_before_it_looks_at_the_body() {
+    let (app, state) = app_with_state("");
+    let key = ed25519();
+    let valid = body("t", "t.lab", "agent", &key).to_string();
+    for (method, path, payload) in [
+        ("GET", LIST, None),
+        ("POST", LIST, Some(valid.as_str())),
+        ("POST", LIST, Some("{not json")),
+        ("PATCH", "/v1/admin/ssh/targets/t", Some(r#"{"port":2}"#)),
+        ("DELETE", "/v1/admin/ssh/targets/t", None),
+    ] {
+        let (status, _, j) = call(&app, method, path, &[], payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(j["error"], "Missing or invalid agent API key");
+        let (status, _, _) = call(&app, method, path, &[("x-admin-key", "wrong")], payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    // Nothing was made, and no change event was recorded.
+    assert_eq!(admin(&app, "GET", LIST, None).await.1, json!([]));
+    for action in [
+        "ssh_target_create",
+        "ssh_target_change",
+        "ssh_target_delete",
+    ] {
+        assert!(events_of(&state, action).is_empty(), "{action}");
+    }
+    assert!(!events_of(&state, "admin_auth").is_empty());
+}
+
+#[tokio::test]
+async fn admin_and_agent_answers_are_not_for_a_shared_cache_to_keep() {
+    let app = app("");
+    for (path, headers) in [
+        (LIST, &ADMIN[..]),
+        ("/v1/admin/keys", &ADMIN[..]),
+        // Refused, but the refusal is not stored either.
+        (LIST, &[][..]),
+    ] {
+        let (_, h, _) = call(&app, "GET", path, headers, None).await;
+        assert_eq!(h["cache-control"], "no-store", "{path}");
+    }
+}
+
+// ── Create and list ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_target_is_made_listed_and_recorded() {
+    let (app, state) = app_with_state("");
+    let key = ed25519();
+    let (status, made) = create(&app, &body("docker1-ro", "Docker1.Lab", "agent-ro", &key)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["name"], "docker1-ro");
+    assert_eq!(made["host"], "docker1.lab", "stored in one form");
+    assert_eq!(made["port"], 22, "the default");
+    assert_eq!(made["user"], "agent-ro");
+    assert_eq!(made["key"], "docker1_ssh");
+    assert_eq!(made["host_keys"], json!([key.to_openssh().unwrap()]));
+    assert_eq!(made["host_key_fingerprints"], json!([fingerprint(&key)]));
+    assert_eq!(made["profile"], serde_json::Value::Null);
+    assert_eq!(made["effective_profile"], "compatible");
+    assert_eq!(made["source"], "api");
+    assert!(made["created_at"].is_string());
+    // The vault is locked, so nothing is known of the key item.
+    assert_eq!(made["key_state"], "unknown");
+    assert_eq!(made["class"], serde_json::Value::Null);
+
+    let (status, list) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "docker1-ro");
+
+    let events = events_of(&state, "ssh_target_create");
+    assert_eq!(events.len(), 1, "one event for the change");
+    let e = &events[0];
+    assert_eq!(e["event"]["outcome"], "success");
+    assert_eq!(e["event"]["category"], json!(["iam"]));
+    assert_eq!(e["event"]["type"], json!(["creation"]));
+    assert_eq!(e["http"]["response"]["status_code"], 201);
+    let d = details(e);
+    assert_eq!(d["via"], "api");
+    assert_eq!(d["by"], "admin_api");
+    assert_eq!(d["target"], "docker1-ro");
+    assert_eq!(d["effective_profile"], "compatible");
+    assert_eq!(d["after"]["host"], "docker1.lab");
+    assert_eq!(d["after"]["user"], "agent-ro");
+    assert_eq!(d["after"]["key"], "docker1_ssh");
+    assert_eq!(d["after"]["host_keys"], json!([fingerprint(&key)]));
+    assert!(e["ferrowarden"]["request_id"].is_string());
+    // A fingerprint, never the key.
+    let text = all_events_text(&state);
+    assert!(!text.contains(key.to_openssh().unwrap().split(' ').nth(1).unwrap()));
+    assert!(!text.contains("operator@laptop"));
+}
+
+#[tokio::test]
+async fn the_list_is_by_name_and_reading_it_is_not_an_event() {
+    let (app, state) = app_with_state("");
+    for (name, host) in [("b", "b.lab"), ("a", "a.lab"), ("c", "c.lab")] {
+        let (s, _) = create(&app, &body(name, host, "agent", &ed25519())).await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+    let before = state.events.recent(1000).len();
+    let (_, list) = admin(&app, "GET", LIST, None).await;
+    let names: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "b", "c"]);
+    assert_eq!(state.events.recent(1000).len(), before);
+}
+
+#[tokio::test]
+async fn a_port_and_a_profile_and_more_than_one_pin_are_taken() {
+    let (app, state) = app_with_state("");
+    let (a, b) = (p384(), p384());
+    let mut payload = body("t", "t.lab", "agent", &a);
+    payload["port"] = json!(2222);
+    payload["profile"] = json!("cnsa1");
+    payload["host_keys"] = json!([line(&a), line(&b)]);
+    let (status, made) = create(&app, &payload).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["port"], 2222);
+    assert_eq!(made["profile"], "cnsa1");
+    assert_eq!(made["effective_profile"], "cnsa1");
+    assert_eq!(made["host_keys"].as_array().unwrap().len(), 2);
+    let e = &events_of(&state, "ssh_target_create")[0];
+    assert_eq!(details(e)["after"]["profile"], "cnsa1");
+    assert_eq!(details(e)["effective_profile"], "cnsa1");
+}
+
+// ── Refusals ──────────────────────────────────────────────────────────────────
+
+/// A refused create: the status and code, and a failure event naming the
+/// target and no key.
+async fn refused_create(
+    app: &Router,
+    state: &AppState,
+    b: &serde_json::Value,
+    status: StatusCode,
+) -> serde_json::Value {
+    let before = events_of(state, "ssh_target_create").len();
+    let (s, j) = create(app, b).await;
+    assert_eq!(s, status, "{j}");
+    let events = events_of(state, "ssh_target_create");
+    assert_eq!(events.len(), before + 1, "a failure is recorded too");
+    let e = &events[0];
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert_eq!(details(e)["by"], "admin_api");
+    assert_eq!(e["http"]["response"]["status_code"], status.as_u16());
+    j
+}
+
+#[tokio::test]
+async fn what_the_rules_refuse_is_a_400_that_says_why() {
+    let (app, state) = app_with_state("");
+    let key = ed25519();
+    let mut cases: Vec<(serde_json::Value, &str)> = vec![
+        (body("t", "t.lab", "root", &key), "never logs in as root"),
+        (body("t", "t.lab", "a b", &key), "user"),
+        (body("a b", "t.lab", "agent", &key), "name"),
+        (body("t", "bad host", "agent", &key), "host"),
+        (body("t", "0.0.0.0", "agent", &key), "host"),
+    ];
+    let mut bad = body("t", "t.lab", "agent", &key);
+    bad["port"] = json!(0);
+    cases.push((bad, "port"));
+    let mut bad = body("t", "t.lab", "agent", &key);
+    bad["host_keys"] = json!(["not a key"]);
+    cases.push((bad, "host_keys[0] is not an OpenSSH public key line"));
+    let mut bad = body("t", "t.lab", "agent", &key);
+    bad["host_keys"] = json!([]);
+    cases.push((bad, "at least one"));
+    let mut bad = body("t", "t.lab", "agent", &key);
+    bad["key"] = json!("");
+    cases.push((bad, "key"));
+    for (payload, why) in cases {
+        let j = refused_create(&app, &state, &payload, StatusCode::BAD_REQUEST).await;
+        assert!(j["error"].as_str().unwrap().contains(why), "{why}: {j}");
+        assert!(j.get("code").is_none());
+    }
+    assert_eq!(admin(&app, "GET", LIST, None).await.1, json!([]));
+    // A name that is not one is not put in the event.
+    let events = events_of(&state, "ssh_target_create");
+    assert!(events.iter().any(|e| details(e)["target"] == "invalid"));
+    assert!(!all_events_text(&state).contains("a b"));
+}
+
+#[tokio::test]
+async fn a_pin_the_profile_does_not_allow_is_refused_with_its_fingerprint_and_the_profile() {
+    let (app, state) = app_with_state("");
+    let ed = ed25519();
+    // The target asks for cnsa1 on a compatible class: an Ed25519 pin fails.
+    let mut payload = body("t", "t.lab", "agent", &ed);
+    payload["profile"] = json!("cnsa1");
+    let j = refused_create(&app, &state, &payload, StatusCode::BAD_REQUEST).await;
+    let msg = j["error"].as_str().unwrap();
+    assert!(
+        msg.contains(&fingerprint(&ed)) && msg.contains("cnsa1"),
+        "{msg}"
+    );
+
+    // The class is cnsa1: the same pin fails without the target saying so.
+    let (app, state) = build_configured("", 1000, None, |c| {
+        c.crypto.ssh = Some(Profile::Cnsa1);
+    });
+    let j = refused_create(
+        &app,
+        &state,
+        &body("t", "t.lab", "agent", &ed),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let msg = j["error"].as_str().unwrap();
+    assert!(
+        msg.contains(&fingerprint(&ed)) && msg.contains("cnsa1"),
+        "{msg}"
+    );
+    // And a P-384 pin passes.
+    let (s, made) = create(&app, &body("t", "t.lab", "agent", &p384())).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    assert_eq!(made["effective_profile"], "cnsa1");
+}
+
+#[tokio::test]
+async fn a_profile_lower_than_the_class_is_refused() {
+    let (app, state) = build_configured("", 1000, None, |c| {
+        c.crypto.ssh = Some(Profile::Cnsa1);
+    });
+    let mut payload = body("t", "t.lab", "agent", &p384());
+    payload["profile"] = json!("compatible");
+    let j = refused_create(&app, &state, &payload, StatusCode::BAD_REQUEST).await;
+    let msg = j["error"].as_str().unwrap();
+    assert!(
+        msg.contains("lower") && msg.contains("compatible") && msg.contains("cnsa1"),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_target_with_the_same_name_or_host_and_user_is_a_409() {
+    let (app, state) = app_with_state("");
+    let (a, b) = (ed25519(), ed25519());
+    assert_eq!(
+        create(&app, &body("one", "one.lab", "agent", &a)).await.0,
+        StatusCode::CREATED
+    );
+    let j = refused_create(
+        &app,
+        &state,
+        &body("ONE", "two.lab", "agent", &b),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(j["code"], "ssh_target_conflict");
+    assert!(j["error"].as_str().unwrap().contains("exists already"));
+    let j = refused_create(
+        &app,
+        &state,
+        &body("two", "ONE.lab", "agent", &b),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(j["code"], "ssh_target_conflict");
+    assert!(j["error"].as_str().unwrap().contains("one target"));
+    let e = &events_of(&state, "ssh_target_create")[0];
+    assert_eq!(e["event"]["reason"], "ssh_target_conflict");
+    assert_eq!(
+        admin(&app, "GET", LIST, None)
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_body_is_strict_json() {
+    let (app, state) = app_with_state("");
+    let key = ed25519();
+    let valid = body("t", "t.lab", "agent", &key);
+    let mut with_extra = valid.clone();
+    with_extra["extra"] = json!(1);
+    let mut null_profile = valid.clone();
+    null_profile["profile"] = json!(null);
+    let mut wrong_port = valid.clone();
+    wrong_port["port"] = json!("22");
+    let mut big_port = valid.clone();
+    big_port["port"] = json!(70000);
+    let mut unknown_profile = valid.clone();
+    unknown_profile["profile"] = json!("strict");
+    let duplicate = valid.to_string().replacen("{", "{\"name\":\"x\",", 1);
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("host_keys");
+    for (what, text) in [
+        ("an unknown field", with_extra.to_string()),
+        ("a null profile", null_profile.to_string()),
+        ("a port as text", wrong_port.to_string()),
+        ("a port out of range", big_port.to_string()),
+        ("an unknown profile", unknown_profile.to_string()),
+        ("a duplicate key", duplicate),
+        ("a missing field", missing.to_string()),
+        ("not an object", "[]".to_string()),
+        ("not JSON", "{".to_string()),
+    ] {
+        let (s, j) = admin(&app, "POST", LIST, Some(&text)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {j}");
+    }
+    assert_eq!(admin(&app, "GET", LIST, None).await.1, json!([]));
+    assert!(!events_of(&state, "request_rejected").is_empty());
+}
+
+// ── Change ────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_change_replaces_only_the_fields_sent_and_is_recorded() {
+    let (app, state) = app_with_state("");
+    let (a, b) = (ed25519(), p384());
+    create(&app, &body("t", "t.lab", "agent", &a)).await;
+    let path = "/v1/admin/ssh/targets/t";
+
+    let patch =
+        json!({"host": "T2.lab", "port": 2200, "host_keys": [line(&b)], "profile": "cnsa1"});
+    let (s, j) = admin(&app, "PATCH", path, Some(&patch.to_string())).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["host"], "t2.lab");
+    assert_eq!(j["port"], 2200);
+    assert_eq!(j["user"], "agent", "unchanged");
+    assert_eq!(j["key"], "docker1_ssh", "unchanged");
+    assert_eq!(j["host_keys"], json!([b.to_openssh().unwrap()]));
+    assert_eq!(j["profile"], "cnsa1");
+    assert_eq!(j["source"], "api");
+
+    let events = events_of(&state, "ssh_target_change");
+    assert_eq!(events.len(), 1);
+    let e = &events[0];
+    assert_eq!(e["event"]["type"], json!(["change"]));
+    let d = details(e);
+    assert_eq!(d["by"], "admin_api");
+    assert_eq!(d["via"], "api");
+    assert_eq!(d["target"], "t");
+    assert_eq!(
+        d["changed"],
+        json!(["host", "port", "host_keys", "profile"])
+    );
+    assert_eq!(d["before"]["host"], "t.lab");
+    assert_eq!(d["before"]["host_keys"], json!([fingerprint(&a)]));
+    assert_eq!(d["after"]["host"], "t2.lab");
+    assert_eq!(d["after"]["host_keys"], json!([fingerprint(&b)]));
+    assert_eq!(d["after"]["profile"], "cnsa1");
+    assert_eq!(d["effective_profile"], "cnsa1");
+
+    // `null` for the profile removes it; it is the one field where it means
+    // something.
+    let (s, j) = admin(&app, "PATCH", path, Some(r#"{"profile":null}"#)).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["profile"], serde_json::Value::Null);
+    assert_eq!(j["port"], 2200);
+    let e = &events_of(&state, "ssh_target_change")[0];
+    assert_eq!(details(e)["changed"], json!(["profile"]));
+}
+
+#[tokio::test]
+async fn a_change_that_is_refused_is_recorded_and_changes_nothing() {
+    let (app, state) = app_with_state("");
+    let (a, b) = (ed25519(), ed25519());
+    create(&app, &body("one", "one.lab", "agent", &a)).await;
+    create(&app, &body("two", "two.lab", "agent", &b)).await;
+    let before = admin(&app, "GET", LIST, None).await.1;
+    let path = "/v1/admin/ssh/targets/one";
+
+    for (patch, status, why) in [
+        (json!({"user": "root"}), 400, "root"),
+        (json!({"port": 0}), 400, "port"),
+        (json!({"host_keys": ["x"]}), 400, "host_keys[0]"),
+        (json!({"profile": "cnsa2"}), 400, "cnsa2"),
+        (json!({"host": "two.lab"}), 409, "one target"),
+    ] {
+        let (s, j) = admin(&app, "PATCH", path, Some(&patch.to_string())).await;
+        assert_eq!(s.as_u16(), status, "{patch}: {j}");
+        assert!(j["error"].as_str().unwrap().contains(why), "{patch}: {j}");
+    }
+    assert_eq!(admin(&app, "GET", LIST, None).await.1, before);
+    let events = events_of(&state, "ssh_target_change");
+    assert_eq!(events.len(), 5);
+    assert!(events.iter().all(|e| e["event"]["outcome"] == "failure"));
+    assert!(events.iter().all(|e| details(e)["target"] == "one"));
+}
+
+#[tokio::test]
+async fn a_change_body_is_strict_and_must_change_something() {
+    let (app, state) = app_with_state("");
+    create(&app, &body("t", "t.lab", "agent", &ed25519())).await;
+    let path = "/v1/admin/ssh/targets/t";
+    for (what, text) in [
+        ("empty", "{}"),
+        ("an unknown field", r#"{"name":"u"}"#),
+        ("null host", r#"{"host":null}"#),
+        ("null port", r#"{"port":null}"#),
+        ("null host_keys", r#"{"host_keys":null}"#),
+        ("a port as text", r#"{"port":"1"}"#),
+        ("a duplicate key", r#"{"port":1,"port":2}"#),
+        ("not an object", "[]"),
+    ] {
+        let (s, j) = admin(&app, "PATCH", path, Some(text)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {j}");
+    }
+    let (_, j) = admin(&app, "PATCH", path, Some("{}")).await;
+    assert!(j["error"].as_str().unwrap().contains("nothing to change"));
+    assert!(events_of(&state, "ssh_target_change").is_empty());
+    assert!(!events_of(&state, "request_rejected").is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_target_is_a_404_and_the_name_in_the_event_is_safe() {
+    let (app, state) = app_with_state("");
+    let (s, j) = admin(
+        &app,
+        "PATCH",
+        "/v1/admin/ssh/targets/nope",
+        Some(r#"{"port":2}"#),
+    )
+    .await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("ssh_target_not_found"))
+    );
+    let (s, j) = admin(&app, "DELETE", "/v1/admin/ssh/targets/nope", None).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("ssh_target_not_found"))
+    );
+    // Whatever was typed in the path, only a valid name reaches an event.
+    let (s, _) = admin(&app, "DELETE", "/v1/admin/ssh/targets/bad%20name%0A", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let events = events_of(&state, "ssh_target_delete");
+    assert_eq!(events.len(), 2);
+    assert_eq!(details(&events[0])["target"], "invalid");
+    assert_eq!(details(&events[1])["target"], "nope");
+    assert_eq!(events[0]["event"]["reason"], "ssh_target_not_found");
+    assert!(!all_events_text(&state).contains("bad name"));
+}
+
+// ── Delete ────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_target_is_deleted_and_recorded() {
+    let (app, state) = app_with_state("");
+    let key = ed25519();
+    create(&app, &body("t", "t.lab", "agent", &key)).await;
+    let (s, j) = admin(&app, "DELETE", "/v1/admin/ssh/targets/t", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j, json!({"status": "deleted", "name": "t"}));
+    assert_eq!(admin(&app, "GET", LIST, None).await.1, json!([]));
+    let events = events_of(&state, "ssh_target_delete");
+    assert_eq!(events.len(), 1);
+    let e = &events[0];
+    assert_eq!(e["event"]["type"], json!(["deletion"]));
+    assert_eq!(details(e)["by"], "admin_api");
+    assert_eq!(details(e)["target"], "t");
+    assert_eq!(
+        details(e)["before"]["host_keys"],
+        json!([fingerprint(&key)])
+    );
+    // The name and the host and user are free again.
+    assert_eq!(
+        create(&app, &body("t", "t.lab", "agent", &ed25519()))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn base_changes_or_deletes_only_the_version_that_was_read() {
+    let (app, state) = app_with_state("");
+    let key = ed25519();
+    let (_, made) = create(&app, &body("t", "t.lab", "agent", &key)).await;
+    let first = made["version"].as_str().unwrap().to_string();
+    assert!(first.starts_with("sha384:"), "{first}");
+    let path = "/v1/admin/ssh/targets/t";
+
+    // The version read: the change is made, and the target has a new one.
+    let change = json!({"port": 2222, "base": first}).to_string();
+    let (s, changed) = admin(&app, "PATCH", path, Some(&change)).await;
+    assert_eq!(s, StatusCode::OK);
+    let second = changed["version"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+    assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["version"], second);
+
+    // The same request again (a retry after a lost answer) is refused, as is
+    // a delete based on the old version; nothing changes.
+    let again = json!({"port": 2200, "base": first}).to_string();
+    let (s, j) = admin(&app, "PATCH", path, Some(&again)).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_changed"))
+    );
+    let stale = format!("{path}?base={first}");
+    let (s, j) = admin(&app, "DELETE", &stale, None).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_changed"))
+    );
+    assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["port"], 2222);
+    for action in ["ssh_target_change", "ssh_target_delete"] {
+        let failed: Vec<_> = events_of(&state, action)
+            .into_iter()
+            .filter(|e| e["event"]["outcome"] == "failure")
+            .collect();
+        assert_eq!(failed.len(), 1, "{action}");
+        assert_eq!(failed[0]["event"]["reason"], "ssh_target_changed");
+    }
+
+    // Deleted and made again under the same name, with the same fields: a
+    // request based on the old target does not touch the new one.
+    let (s, _) = admin(&app, "DELETE", &format!("{path}?base={second}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, remade) = create(&app, &body("t", "t.lab", "agent", &key)).await;
+    let third = remade["version"].as_str().unwrap().to_string();
+    assert_ne!(third, first);
+    let (s, _) = admin(&app, "DELETE", &format!("{path}?base={second}"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = admin(&app, "DELETE", &format!("{path}?base={third}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_change_that_is_undone_does_not_bring_the_old_version_back() {
+    let (app, _) = app_with_state("");
+    let (_, made) = create(&app, &body("t", "t.lab", "agent", &ed25519())).await;
+    let first = made["version"].as_str().unwrap().to_string();
+    let path = "/v1/admin/ssh/targets/t";
+    for port in [2222, 22] {
+        let change = json!({ "port": port }).to_string();
+        assert_eq!(
+            admin(&app, "PATCH", path, Some(&change)).await.0,
+            StatusCode::OK
+        );
+    }
+    let (_, list) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(list[0]["port"], 22);
+    assert_ne!(list[0]["version"], first);
+    let (s, j) = admin(&app, "DELETE", &format!("{path}?base={first}"), None).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_changed"))
+    );
+}
+
+#[tokio::test]
+async fn base_is_a_string_and_the_only_query_of_a_delete() {
+    let (app, _) = app_with_state("");
+    create(&app, &body("t", "t.lab", "agent", &ed25519())).await;
+    let path = "/v1/admin/ssh/targets/t";
+    for patch in [r#"{"port":2,"base":null}"#, r#"{"base":"sha384:00"}"#] {
+        let (s, _) = admin(&app, "PATCH", path, Some(patch)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{patch}");
+    }
+    for query in ["?bse=x", "?base=a&base=b", "?base=a&x=1"] {
+        let (s, _) = admin(&app, "DELETE", &format!("{path}{query}"), None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{query}");
+    }
+    assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["name"], "t");
+}
+
+// The store is held across the awaits on purpose: that is the stall.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_whose_request_is_cancelled_is_still_recorded() {
+    let (app, state) = app_with_state("");
+    let held = state.ssh_targets.stall();
+    let request = {
+        let app = app.clone();
+        let b = body("t", "t.lab", "agent", &ed25519());
+        tokio::spawn(async move { create(&app, &b).await })
+    };
+    // The request reaches the store's blocking task and waits there on the
+    // held store; then it is cancelled, as when the client goes away.
+    for _ in 0..200 {
+        if state.ssh_targets.admin_calls_in() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        state.ssh_targets.admin_calls_in(),
+        1,
+        "the request never reached the store"
+    );
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(events_of(&state, "ssh_target_create").is_empty());
+
+    // The store task still runs to its end, and it records what it did.
+    drop(held);
+    let mut recorded = Vec::new();
+    for _ in 0..50 {
+        recorded = events_of(&state, "ssh_target_create");
+        if !recorded.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["event"]["outcome"], "success");
+    assert_eq!(details(&recorded[0])["target"], "t");
+    assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["name"], "t");
+}
+
+// ── The key item ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_class_is_read_from_the_key_item_when_it_is_asked_for() {
+    use crate::vault::model::{ApprovalCap, CredentialEntry};
+    let (app, state) = app_with_state("");
+    let mut payload = body("ro", "ro.lab", "agent-ro", &ed25519());
+    payload["key"] = json!("ro_key");
+    create(&app, &payload).await;
+    for (name, host, key) in [
+        ("rw", "rw.lab", "rw_key"),
+        ("gone", "gone.lab", "missing_key"),
+        ("login", "login.lab", "a_login"),
+        ("two", "two.lab", "dup_key"),
+    ] {
+        let mut payload = body(name, host, "agent", &ed25519());
+        payload["key"] = json!(key);
+        create(&app, &payload).await;
+    }
+    {
+        let mut creds = state.credentials.write().await;
+        creds.insert("ro_key".into(), vec![CredentialEntry::ssh_key("k1")]);
+        let mut rw = CredentialEntry::ssh_key("k2");
+        rw.approval_required = true;
+        rw.approval_cap = ApprovalCap::Absent;
+        creds.insert("rw_key".into(), vec![rw]);
+        creds.insert("a_login".into(), vec![CredentialEntry::login("l1", &[])]);
+        creds.insert(
+            "dup_key".into(),
+            vec![
+                CredentialEntry::ssh_key("d1"),
+                CredentialEntry::ssh_key("d2"),
+            ],
+        );
+    }
+
+    // Locked: nothing is known.
+    let (_, list) = admin(&app, "GET", LIST, None).await;
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["key_state"] == "unknown" && t["class"].is_null()));
+
+    state.set_unlocked().await;
+    let (_, list) = admin(&app, "GET", LIST, None).await;
+    let of = |name: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        (of("ro")["key_state"].clone(), of("ro")["class"].clone()),
+        (json!("ssh_key"), json!("read"))
+    );
+    assert_eq!(
+        (of("rw")["key_state"].clone(), of("rw")["class"].clone()),
+        (json!("ssh_key"), json!("write"))
+    );
+    assert_eq!(
+        (of("gone")["key_state"].clone(), of("gone")["class"].clone()),
+        (json!("not_found"), json!(null))
+    );
+    assert_eq!(
+        (
+            of("login")["key_state"].clone(),
+            of("login")["class"].clone()
+        ),
+        (json!("not_ssh_key"), json!(null))
+    );
+    assert_eq!(
+        (of("two")["key_state"].clone(), of("two")["class"].clone()),
+        (json!("ambiguous"), json!(null))
+    );
+}
+
+// ── The configuration file's targets ──────────────────────────────────────────
+
+fn configured(key: &PublicKey) -> impl FnOnce(&mut Config) {
+    let spec = TargetSpec {
+        name: "from-toml".into(),
+        host: "toml.lab".into(),
+        port: 22,
+        user: "agent".into(),
+        key: "toml_key".into(),
+        host_keys: vec![line(key)],
+        profile: None,
+    };
+    move |c: &mut Config| {
+        c.ssh = SshConfig {
+            targets_file: None,
+            targets: vec![spec],
+        };
+    }
+}
+
+#[tokio::test]
+async fn targets_of_the_configuration_file_are_listed_and_cannot_be_changed() {
+    let key = ed25519();
+    let (app, state) = build_configured("", 1000, None, configured(&key));
+    let (s, list) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list[0]["name"], "from-toml");
+    assert_eq!(list[0]["source"], "config");
+    assert_eq!(list[0]["created_at"], serde_json::Value::Null);
+    assert_eq!(list[0]["host_key_fingerprints"], json!([fingerprint(&key)]));
+
+    let path = "/v1/admin/ssh/targets/from-toml";
+    let (s, j) = admin(&app, "PATCH", path, Some(r#"{"port":2}"#)).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_read_only"))
+    );
+    assert!(j["error"].as_str().unwrap().contains("[[ssh.targets]]"));
+    let (s, j) = admin(&app, "DELETE", path, None).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_read_only"))
+    );
+    assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["port"], 22);
+    for action in ["ssh_target_change", "ssh_target_delete"] {
+        let e = &events_of(&state, action)[0];
+        assert_eq!(e["event"]["outcome"], "failure");
+        assert_eq!(e["event"]["reason"], "ssh_target_conflict");
+        assert_eq!(e["http"]["response"]["status_code"], 409);
+    }
+
+    // A create that clashes with one is a 409 too; another is fine.
+    let (s, j) = create(&app, &body("from-toml", "x.lab", "agent", &ed25519())).await;
+    assert_eq!(
+        (s, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_conflict"))
+    );
+    let (s, _) = create(&app, &body("api", "toml.lab", "agent", &ed25519())).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = create(&app, &body("api", "api.lab", "agent", &ed25519())).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, list) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+}
+
+// ── The file ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn targets_are_kept_beside_the_key_file_and_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("agent_keys.json");
+    let key = ed25519();
+    {
+        let (app, _state) = build_with("", 1000, Some(keys.clone()));
+        let (s, _) = create(&app, &body("t", "t.lab", "agent", &key)).await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+    let file = dir.path().join("ssh_targets.json");
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(written[0]["name"], "t");
+    assert_eq!(written[0]["host_keys"], json!([key.to_openssh().unwrap()]));
+
+    // A new process (a new state) with the same files has the target.
+    let (app, state) = build_with("", 1000, Some(keys));
+    assert_eq!(state.ssh_targets.check(), Ok(()));
+    let (_, list) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(list[0]["name"], "t");
+    let (s, _) = admin(&app, "DELETE", "/v1/admin/ssh/targets/t", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(written, json!([]));
+}
+
+#[tokio::test]
+async fn a_store_that_cannot_be_read_is_a_500_that_says_nothing_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = dir.path().to_path_buf();
+    let (app, state) = build_configured("", 1000, None, |c| {
+        c.ssh.targets_file = Some(broken);
+    });
+    for (method, path, payload) in [
+        ("GET", LIST, None),
+        (
+            "POST",
+            LIST,
+            Some(body("t", "t.lab", "agent", &ed25519()).to_string()),
+        ),
+    ] {
+        let (s, j) = admin(&app, method, path, payload.as_deref()).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{method}");
+        assert_eq!(j["error"], "Internal server error");
+    }
+    assert!(state.ssh_targets.check().is_err());
+}

@@ -8,6 +8,8 @@ pub mod health;
 pub mod key_service;
 pub mod openapi;
 pub mod rotate_credential;
+pub mod ssh_exec;
+pub mod ssh_targets;
 pub mod strict_json;
 pub mod unlock;
 
@@ -48,6 +50,7 @@ enum Op {
     RotateCommit,
     RotateAbort,
     Forward,
+    SshExec,
     ListSessions,
     DeleteSession,
     Unlock,
@@ -66,6 +69,10 @@ enum Op {
     RevokeGrant,
     AdminRotateAbort,
     RunReminders,
+    ListSshTargets,
+    CreateSshTarget,
+    UpdateSshTarget,
+    DeleteSshTarget,
 }
 
 /// One route of the HTTP API.
@@ -84,7 +91,7 @@ pub struct Route {
 /// router from this table, and a unit test compares it with `docs/openapi.yaml`,
 /// so a route cannot be added without being described there.
 #[rustfmt::skip]
-pub const ROUTES: [Route; 26] = [
+pub const ROUTES: [Route; 31] = [
     Route { method: "GET", path: "/health", group: Group::Public, op: Op::Health },
     Route { method: "GET", path: "/v1/openapi.json", group: Group::Agent, op: Op::OpenApi },
     Route { method: "GET", path: "/v1/credentials", group: Group::Agent, op: Op::ListCredentials },
@@ -93,6 +100,7 @@ pub const ROUTES: [Route; 26] = [
     Route { method: "POST", path: "/v1/credentials/{name}/rotate/commit", group: Group::Agent, op: Op::RotateCommit },
     Route { method: "POST", path: "/v1/credentials/{name}/rotate/abort", group: Group::Agent, op: Op::RotateAbort },
     Route { method: "POST", path: "/v1/forward", group: Group::Agent, op: Op::Forward },
+    Route { method: "POST", path: "/v1/ssh/exec", group: Group::Agent, op: Op::SshExec },
     Route { method: "GET", path: "/v1/sessions", group: Group::Agent, op: Op::ListSessions },
     Route { method: "DELETE", path: "/v1/sessions/{name}", group: Group::Agent, op: Op::DeleteSession },
     Route { method: "POST", path: "/v1/unlock", group: Group::Admin, op: Op::Unlock },
@@ -111,6 +119,10 @@ pub const ROUTES: [Route; 26] = [
     Route { method: "DELETE", path: "/v1/admin/grants/{id}", group: Group::Admin, op: Op::RevokeGrant },
     Route { method: "POST", path: "/v1/admin/credentials/{name}/rotate/abort", group: Group::Admin, op: Op::AdminRotateAbort },
     Route { method: "POST", path: "/v1/admin/reminders/run", group: Group::Admin, op: Op::RunReminders },
+    Route { method: "GET", path: "/v1/admin/ssh/targets", group: Group::Admin, op: Op::ListSshTargets },
+    Route { method: "POST", path: "/v1/admin/ssh/targets", group: Group::Admin, op: Op::CreateSshTarget },
+    Route { method: "PATCH", path: "/v1/admin/ssh/targets/{name}", group: Group::Admin, op: Op::UpdateSshTarget },
+    Route { method: "DELETE", path: "/v1/admin/ssh/targets/{name}", group: Group::Admin, op: Op::DeleteSshTarget },
 ];
 
 /// The axum method filter for a table entry's method.
@@ -136,6 +148,7 @@ fn handler(route: &Route) -> MethodRouter<Arc<AppState>> {
         Op::RotateCommit => on(f, rotate_credential::rotate_commit),
         Op::RotateAbort => on(f, rotate_credential::rotate_abort),
         Op::Forward => on(f, forward::forward),
+        Op::SshExec => on(f, ssh_exec::exec),
         Op::ListSessions => on(f, captured_sessions::list_sessions),
         Op::DeleteSession => on(f, captured_sessions::delete_session),
         Op::Unlock => on(f, unlock::unlock),
@@ -154,6 +167,10 @@ fn handler(route: &Route) -> MethodRouter<Arc<AppState>> {
         Op::RevokeGrant => on(f, approval_service::revoke_grant_route),
         Op::AdminRotateAbort => on(f, rotate_credential::admin_abort_route),
         Op::RunReminders => on(f, admin::run_reminders),
+        Op::ListSshTargets => on(f, ssh_targets::list_targets),
+        Op::CreateSshTarget => on(f, ssh_targets::create_target),
+        Op::UpdateSshTarget => on(f, ssh_targets::patch_target),
+        Op::DeleteSshTarget => on(f, ssh_targets::delete_target),
     }
 }
 
@@ -164,6 +181,19 @@ fn group_router(group: Group) -> Router<Arc<AppState>> {
         .iter()
         .filter(|r| r.group == group)
         .fold(Router::new(), |router, r| router.route(r.path, handler(r)))
+}
+
+/// Adds `Cache-Control: no-store` to a response that has no `Cache-Control`.
+async fn no_store(
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    response
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -222,7 +252,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(rate_limit))
         .layer(Extension(admin_limiter));
 
-    let api = agent_routes.merge(admin_routes);
+    // Nothing an API route answers may be stored by a cache between Ferrowarden
+    // and its caller: the answers hold key names, credential names and hosts,
+    // and a shared cache would hand them to a caller that never
+    // authenticated. A route that sets its own `Cache-Control` keeps it.
+    let api = agent_routes
+        .merge(admin_routes)
+        .layer(middleware::from_fn(no_store));
 
     // Health check: public, no auth, no rate limit, never prefixed.
     // Used by Docker healthcheck and reverse proxies.

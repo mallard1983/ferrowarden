@@ -36,6 +36,7 @@ fn test_config() -> Config {
         approval: Default::default(),
         reminders: Default::default(),
         crypto: Default::default(),
+        ssh: Default::default(),
     }
 }
 
