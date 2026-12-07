@@ -31,6 +31,7 @@ use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::durability::Durability;
 use crate::error::FerroError;
 use crate::events::{Action, SecurityEvent};
 use crate::state::AppState;
@@ -289,15 +290,16 @@ impl Store {
     }
 
     /// Record that the check of `date` completed. A store without a path
-    /// keeps nothing.
-    pub fn save(&self, date: NaiveDate) -> std::io::Result<()> {
+    /// keeps nothing. The [`Durability`] says whether the file is confirmed on
+    /// disk.
+    pub fn save(&self, date: NaiveDate) -> std::io::Result<Durability> {
         let Some(path) = &self.path else {
-            return Ok(());
+            return Ok(Durability::Confirmed);
         };
         let json = serde_json::to_vec(&StateFile { last_check: date })
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         // data-inventory: reminders-state-file
-        crate::keys::write_atomic(path, &json)
+        crate::keys::write_atomic(crate::durability::Store::Reminders, path, &json)
     }
 }
 
@@ -432,11 +434,21 @@ impl Runner {
         // reminders, where the other order would lose them. Remembered in
         // memory too, whether or not the file can be written.
         *remembered = Some((*remembered).map_or(today, |d| d.max(today)));
-        if let Err(e) = self.store.save(today) {
-            tracing::warn!(
+        // An unconfirmed save is counted and listed by `crate::durability`:
+        // the check has no answer to a person to say it in, and the worst a
+        // lost date does is repeat a day's reminders.
+        match self.store.save(today) {
+            Ok(durability) => {
+                if durability.is_uncertain() {
+                    tracing::warn!(
+                        "The rotation check ran, and its date is recorded, but the file is not confirmed on disk; after a power failure the next start may repeat the check"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(
                 error = %e,
                 "The rotation check ran, but its date could not be recorded; the next start may repeat it"
-            );
+            ),
         }
         Ok(Summary {
             date: today,

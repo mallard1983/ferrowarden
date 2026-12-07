@@ -961,6 +961,7 @@ pub(super) async fn status_page(
             rotation,
             // What Ferrowarden loaded at startup, not the file now: a bundle
             // renewed since is not trusted until a restart.
+            stores_unconfirmed: crate::durability::unconfirmed(),
             ca_renewal_due: crate::pki::startup_ca_status()
                 .filter(|c| c.renewal_due)
                 .and_then(|c| c.latest_not_after_rfc3339())

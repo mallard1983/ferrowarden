@@ -39,6 +39,7 @@ use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 use crate::approvers::{base32_encode, matching_step, valid_code_shape};
+use crate::durability::{Durability, Store};
 use crate::ui::kv_login::valid_username;
 
 /// Argon2id memory in KiB (64 MiB), iterations and lanes.
@@ -150,6 +151,8 @@ impl std::fmt::Debug for StoredAccount {
 /// secret) for an authenticator app. No `Debug`.
 pub struct Enrolment {
     pub uri: Zeroizing<String>,
+    /// Whether the account store's save is confirmed on disk.
+    pub durability: Durability,
 }
 
 /// Why an account could not be added.
@@ -276,17 +279,31 @@ impl LocalAccounts {
 
     /// Run `f` on the list with the file locked against other processes and
     /// threads. The list is saved afterwards when `f` returns `Ok(true)`.
-    /// Mirrors the approver store.
+    /// Mirrors the approver store. For a call whose caller has nothing to say
+    /// about the save; the save is counted and listed as unconfirmed all the
+    /// same ([`crate::durability`]).
     fn with_list<R>(
         &self,
         f: impl FnOnce(&mut Vec<StoredAccount>) -> Result<(R, bool), R>,
     ) -> io::Result<R> {
+        self.with_list_saved(f).map(|(r, _)| r)
+    }
+
+    /// [`with_list`](Self::with_list) with the [`Durability`] of the save
+    /// (`Confirmed` when nothing was saved).
+    fn with_list_saved<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<StoredAccount>) -> Result<(R, bool), R>,
+    ) -> io::Result<(R, Durability)> {
         let _local = lock_of(&self.local);
         let Some(path) = &self.path else {
             let mut mem = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-            return Ok(match f(&mut mem) {
-                Ok((r, _)) | Err(r) => r,
-            });
+            return Ok((
+                match f(&mut mem) {
+                    Ok((r, _)) | Err(r) => r,
+                },
+                Durability::Confirmed,
+            ));
         };
         // The sidecar lock file: the store itself is replaced by a rename, so
         // it cannot be the thing that is locked.
@@ -310,12 +327,14 @@ impl LocalAccounts {
         let mut list = load(path)?;
         match f(&mut list) {
             Ok((r, changed)) => {
-                if changed {
-                    save(path, &list)?;
-                }
-                Ok(r)
+                let durability = if changed {
+                    save(path, &list)?
+                } else {
+                    Durability::Confirmed
+                };
+                Ok((r, durability))
             }
-            Err(r) => Ok(r),
+            Err(r) => Ok((r, Durability::Confirmed)),
         }
     }
 
@@ -363,8 +382,8 @@ impl LocalAccounts {
         let secret = Zeroizing::new(base32_encode(&*raw));
         // Before the lock: the file is not held for the length of a hash.
         let hash = hash_password(password).ok_or(AddError::Unavailable)?;
-        let result = self
-            .with_list(|list| {
+        let (result, durability) = self
+            .with_list_saved(|list| {
                 if list.iter().any(|a| a.name.eq_ignore_ascii_case(name)) {
                     return Err(Err(AddError::Exists));
                 }
@@ -384,17 +403,26 @@ impl LocalAccounts {
         result?;
         Ok(Enrolment {
             uri: Zeroizing::new(otpauth_uri(name, &secret)),
+            durability,
         })
     }
 
-    /// Remove `name`. `Ok(false)` if there is no such account.
-    pub fn remove(&self, name: &str) -> io::Result<bool> {
-        self.with_list(|list| {
+    /// Remove `name`. `Ok(false)` if there is no such account. With the
+    /// [`Durability`] of the save.
+    pub fn remove_saved(&self, name: &str) -> io::Result<(bool, Durability)> {
+        self.with_list_saved(|list| {
             let before = list.len();
             list.retain(|a| a.name != name);
             let removed = list.len() != before;
             Ok((removed, removed))
         })
+    }
+
+    /// [`remove_saved`](Self::remove_saved) for the tests that do not look at
+    /// the durability.
+    #[cfg(test)]
+    pub fn remove(&self, name: &str) -> io::Result<bool> {
+        self.remove_saved(name).map(|(removed, _)| removed)
     }
 
     /// Does the password match the account `name`? The same work whether or
@@ -506,13 +534,13 @@ fn load(path: &Path) -> io::Result<Vec<StoredAccount>> {
 }
 
 /// Write the store atomically, mode 0600.
-fn save(path: &Path, list: &[StoredAccount]) -> io::Result<()> {
+fn save(path: &Path, list: &[StoredAccount]) -> io::Result<Durability> {
     let json = Zeroizing::new(
         serde_json::to_string_pretty(list)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
     );
     // data-inventory: ui-accounts-file
-    crate::keys::write_atomic(path, json.as_bytes())
+    crate::keys::write_atomic(Store::UiAccounts, path, json.as_bytes())
 }
 
 // ── The command line ──────────────────────────────────────────────────────────
@@ -616,6 +644,7 @@ pub fn run_cli_at(
             match store.add(name, &password, Utc::now()) {
                 Ok(enrolment) => {
                     drop(password);
+                    warn_unconfirmed(enrolment.durability, err);
                     let shown = writeln!(out, "{}", *enrolment.uri).and_then(|()| out.flush());
                     if shown.is_err() {
                         let _ = writeln!(
@@ -659,13 +688,14 @@ pub fn run_cli_at(
                 1
             }
         },
-        ["remove", name] => match store.remove(name) {
-            Ok(true) => {
+        ["remove", name] => match store.remove_saved(name) {
+            Ok((true, durability)) => {
                 let _ = writeln!(err, "Removed {name}.");
+                warn_unconfirmed(durability, err);
                 note_off(err);
                 0
             }
-            Ok(false) => {
+            Ok((false, _)) => {
                 let _ = writeln!(err, "ferrowarden ui-account: there is no account {name}");
                 1
             }
@@ -682,6 +712,17 @@ pub fn run_cli_at(
             let _ = writeln!(err, "{usage}");
             2
         }
+    }
+}
+
+/// Tell the person at the command line that a change is made but not
+/// confirmed on disk.
+fn warn_unconfirmed(durability: Durability, err: &mut dyn io::Write) {
+    if durability.is_uncertain() {
+        let _ = writeln!(
+            err,
+            "ferrowarden ui-account: the store is written, but its directory could not be synced: after a power failure the previous store may come back. Check the disk, and check this change is still there after the restart."
+        );
     }
 }
 

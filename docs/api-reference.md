@@ -443,6 +443,8 @@ Every request that got past authentication and had a readable body is recorded a
 
 Admin endpoints require `X-Admin-Key: <key>` where the key matches `FERROWARDEN_ADMIN_KEY`; `Authorization: Bearer <key>` is accepted in its place on every admin endpoint.
 
+**A save that is not confirmed on disk.** A change to a store (the agent keys, the SSH targets) is written to a temporary file, renamed into place and then its directory is synced, so that the rename survives a power failure. If only that last sync fails (a disk that starts failing while the server runs), the change **is in effect**, in memory and in the file, and the answer is still a success: an error would be untrue, and a retry would act on a state that already changed. The answer then carries `"durability": "uncertain"` as one more field, and only then (it is absent when the save is confirmed). It means: after a power failure the previous version of the file may come back, a revoked key returning among others. Check the disk, and after a restart check that the change is still there. The same fields are on `POST /v1/admin/keys`, `PATCH /v1/admin/keys/{id}`, `DELETE /v1/admin/keys/{id}` and the three changing SSH target endpoints; the change's [event](events.md#a-save-that-is-not-confirmed) has the detail `durability: "uncertain"`, `GET /v1/admin/status` lists the store in `stores_unconfirmed` until a later save of it is confirmed, and `ferrowarden_store_sync_failures_total{store}` counts it ([metrics.md](metrics.md)).
+
 ### `POST /v1/unlock`
 
 Unlock the vault by supplying the master password. Only valid when `unlock_mode = manual`.
@@ -538,7 +540,7 @@ Create a new agent API key with an explicit policy.
 }
 ```
 
-The `token` is shown exactly once. It cannot be retrieved after this response. Policies are always returned as arrays (never `null`); an unrestricted field is `["*"]`.
+The `token` is shown exactly once. It cannot be retrieved after this response. Policies are always returned as arrays (never `null`); an unrestricted field is `["*"]`. `"durability": "uncertain"` is added only when the key file's save is [not confirmed on disk](#admin-endpoints).
 
 **Errors**
 | Status | Condition |
@@ -583,7 +585,7 @@ Change a key's policy. The new policy applies to the very next request made with
 - To lift a restriction, send `["*"]`.
 - **`base`** (optional, a string): the `policy_version` of the key as you read it (listing, creation or a previous `PATCH`). Under the key-file lock the stored policy must still have that version, or nothing is saved and the answer is `409` `policy_changed`: read the key again, review it and send the change again. Without `base` there is no check and the body replaces what is stored, as before (`"base": null` is a `400`, not "no check"; `base` alone, with no policy field, is a `400` too); send it when more than one operator or script edits policies. It is a fingerprint of the saved policy (not a secret, `sha384:` and 96 hex digits) and changes with every policy change. A `base` read from release 0.3.x (64 hex digits, a SHA-256) is still accepted for the same policy.
 
-**Response `200 OK`**: the updated key, as in the listing, with its new `policy_version`.
+**Response `200 OK`**: the updated key, as in the listing, with its new `policy_version`, and `"durability": "uncertain"` only when the key file's save is [not confirmed on disk](#admin-endpoints).
 
 **Errors**
 | Status | Condition |
@@ -682,6 +684,8 @@ Revoke an agent key. The token is immediately removed from in-memory state and, 
 ```json
 { "status": "revoked", "id": "550e8400-e29b-41d4-a716-446655440000" }
 ```
+
+When the key file's save is [not confirmed on disk](#admin-endpoints) the answer has one more field, `"durability": "uncertain"`: the key is revoked now, but after a power failure it may come back. Check the disk, and check after a restart that the key is still gone.
 
 **Errors**
 | Status | Condition |
@@ -807,9 +811,12 @@ Current operational status.
     "id": "6c0d7f0e-52d0-4b5b-8a39-0e8a7f6d5c4b",
     "name": "Ferrowarden managed",
     "items": 3
-  }
+  },
+  "stores_unconfirmed": []
 }
 ```
+
+`stores_unconfirmed` lists the stores whose **last** save is [not confirmed on disk](#admin-endpoints): `agent_keys`, `approvers`, `ui_accounts`, `ssh_targets`, `reminders` or `kv_keys`. It is `[]` when every store's last save is confirmed, which is the normal state. The next confirmed save of a store takes it off the list; a restart empties it. The admin UI's status page shows the same as a warning ([operations.md](operations.md#a-save-that-is-not-confirmed-on-disk)).
 
 `managed_collection` says whether `vault.managed.collection` is set (`configured`) and whether it can be written to now (`usable`), with its `name`, `id` and the number of readable `items` in it when it can. When it cannot, `setting` is what the operator configured and `reason` says why (`not_found`, `read_only`, `hides_passwords`, `ambiguous_name`, `no_organization_key`, or `vault_locked`), with a `message`. No secrets. See [managed-credentials.md](managed-credentials.md).
 
@@ -905,7 +912,7 @@ Every target, by name: the configuration file's and the API's. Reading the list 
 
 Make a target. The body has `name`, `host`, `user`, `key` and `host_keys` (all required), and `port` and `profile` (optional; `null` is rejected).
 
-**Response `201 Created`** with the target.
+**Response `201 Created`** with the target, and `"durability": "uncertain"` only when the targets file's save is [not confirmed on disk](#admin-endpoints).
 
 | Status | Condition |
 |---|---|
@@ -919,7 +926,7 @@ Replace the fields that are present; fields left out are unchanged (`name` canno
 
 **`base`** (optional, a string): the target's `version` as you read it. Under the targets file's lock the target must still be that version, or nothing is changed and the answer is `409` `ssh_target_changed`: read it again and send the change again. Without `base` there is no check. Send it from anything that retries: a retry whose first try was applied, but whose answer was lost, is refused rather than applied to whatever has the name now. `base` alone, with no field to change, is a `400`, and so is `"base": null`.
 
-**Response `200 OK`** with the target. Errors as for `POST`, and `404` `ssh_target_not_found`; `409` `ssh_target_read_only` for a target of the configuration file, `ssh_target_changed` when `base` is not the target's version.
+**Response `200 OK`** with the target (and `"durability": "uncertain"` only when the save is [not confirmed on disk](#admin-endpoints)). Errors as for `POST`, and `404` `ssh_target_not_found`; `409` `ssh_target_read_only` for a target of the configuration file, `ssh_target_changed` when `base` is not the target's version.
 
 #### `DELETE /v1/admin/ssh/targets/{name}`
 
@@ -929,6 +936,8 @@ Remove a target. `?base=VERSION` (optional) removes it only if it is still that 
 ```json
 { "status": "deleted", "name": "docker1-ro" }
 ```
+
+With `"durability": "uncertain"` as one more field when the targets file's save is [not confirmed on disk](#admin-endpoints): the target is gone now, but may come back after a power failure.
 
 Errors: `400` for another query parameter; `404` `ssh_target_not_found`; `409` `ssh_target_read_only` for a target of the configuration file, `ssh_target_changed` when `base` is not the target's version.
 

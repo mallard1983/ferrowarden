@@ -64,6 +64,7 @@ use chrono::{DateTime, Utc};
 use russh::keys::{HashAlg, PublicKey};
 use serde::{Deserialize, Serialize};
 
+use crate::durability::{Durability, Store};
 use crate::net::host_key;
 use crate::tls::Profile;
 
@@ -627,11 +628,11 @@ fn load(path: &Path) -> io::Result<Vec<StoredTarget>> {
 }
 
 /// Write the file atomically, mode 0600.
-fn save(path: &Path, list: &[StoredTarget]) -> io::Result<()> {
+fn save(path: &Path, list: &[StoredTarget]) -> io::Result<Durability> {
     let json = serde_json::to_string_pretty(list)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // data-inventory: ssh-targets-file
-    crate::keys::write_atomic(path, json.as_bytes())
+    crate::keys::write_atomic(Store::SshTargets, path, json.as_bytes())
 }
 
 // ── The store ─────────────────────────────────────────────────────────────────
@@ -836,7 +837,8 @@ impl TargetStore {
     }
 
     /// Run `f` on the list with the file locked against other processes and
-    /// threads. The list is saved afterwards when `f` returns `Ok(true)`.
+    /// threads. The list is saved afterwards when `f` returns `Ok(true)`; the
+    /// [`Durability`] is that save's (`Confirmed` when nothing was saved).
     ///
     /// While the file is not there, `f` first runs on an empty list with no
     /// lock. A call that would change nothing then (an unknown target, a
@@ -846,7 +848,7 @@ impl TargetStore {
     fn with_list<R>(
         &self,
         f: impl FnMut(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
-    ) -> io::Result<R> {
+    ) -> io::Result<(R, Durability)> {
         self.locked(true, f)
     }
 
@@ -858,20 +860,24 @@ impl TargetStore {
         &self,
         f: impl FnMut(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
     ) -> io::Result<R> {
-        self.locked(false, f)
+        // A read saves nothing, so there is no durability to report.
+        self.locked(false, f).map(|(r, _)| r)
     }
 
     fn locked<R>(
         &self,
         writing: bool,
         mut f: impl FnMut(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
-    ) -> io::Result<R> {
+    ) -> io::Result<(R, Durability)> {
         let _local = lock_of(&self.local);
         let Some(path) = &self.path else {
             let mut mem = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-            return Ok(match f(&mut mem) {
-                Ok((r, _)) | Err(r) => r,
-            });
+            return Ok((
+                match f(&mut mem) {
+                    Ok((r, _)) | Err(r) => r,
+                },
+                Durability::Confirmed,
+            ));
         };
         // The sidecar lock file: the store is replaced by a rename, so it
         // cannot be the thing that is locked.
@@ -883,8 +889,8 @@ impl TargetStore {
             // Nothing to lock against: a writer makes the file only under its
             // lock, and a call that came before that saw no targets.
             match f(&mut Vec::new()) {
-                Ok((r, false)) | Err(r) => return Ok(r),
-                Ok((r, true)) if !writing => return Ok(r),
+                Ok((r, false)) | Err(r) => return Ok((r, Durability::Confirmed)),
+                Ok((r, true)) if !writing => return Ok((r, Durability::Confirmed)),
                 // A change to save: done again below, under the lock.
                 Ok((_, true)) => {}
             }
@@ -908,12 +914,14 @@ impl TargetStore {
         let mut list = load(path)?;
         match f(&mut list) {
             Ok((r, changed)) => {
-                if changed {
-                    save(path, &list)?;
-                }
-                Ok(r)
+                let durability = if changed {
+                    save(path, &list)?
+                } else {
+                    Durability::Confirmed
+                };
+                Ok((r, durability))
             }
-            Err(r) => Ok(r),
+            Err(r) => Ok((r, Durability::Confirmed)),
         }
     }
 
@@ -1000,8 +1008,13 @@ impl TargetStore {
 
     /// Add a target. (The three changing calls hand their result out of the
     /// locked section boxed: a target is large, and `with_list` returns the
-    /// closure's result in both its arms.)
-    pub fn create(&self, spec: &TargetSpec, now: DateTime<Utc>) -> Result<Target, StoreError> {
+    /// closure's result in both its arms.) The [`Durability`] is that of the
+    /// save.
+    pub fn create_saved(
+        &self,
+        spec: &TargetSpec,
+        now: DateTime<Utc>,
+    ) -> Result<(Target, Durability), StoreError> {
         self.with_list(|list| {
             let all = match self.resolve(list) {
                 Ok(all) => all,
@@ -1022,25 +1035,33 @@ impl TargetStore {
             *list = stored_of(&api, now);
             Ok((Ok(Box::new(target)), true))
         })
-        .map_err(Self::io_error)?
-        .map(|made| *made)
+        .map_err(Self::io_error)
+        .and_then(|(made, durability)| made.map(|made| (*made, durability)))
+    }
+
+    /// [`Self::create_saved`], for the tests that do not look at the
+    /// durability.
+    #[cfg(test)]
+    pub fn create(&self, spec: &TargetSpec, now: DateTime<Utc>) -> Result<Target, StoreError> {
+        self.create_saved(spec, now).map(|(target, _)| target)
     }
 
     /// Change the target called `name`. Returns it as it was and as it is now.
     /// The tests' shorthand: no `base` check.
     #[cfg(test)]
     pub fn update(&self, name: &str, patch: &TargetPatch) -> Result<(Target, Target), StoreError> {
-        self.update_if(name, patch, None)
+        self.update_if(name, patch, None).map(|(change, _)| change)
     }
 
     /// [`Self::update`], only if the target is still the version `base`
-    /// ([`Target::version`]), checked under the lock. `None`: no check.
+    /// ([`Target::version`]), checked under the lock. `None`: no check. With
+    /// the [`Durability`] of the save.
     pub fn update_if(
         &self,
         name: &str,
         patch: &TargetPatch,
         base: Option<&str>,
-    ) -> Result<(Target, Target), StoreError> {
+    ) -> Result<((Target, Target), Durability), StoreError> {
         self.with_list(|list| {
             let all = match self.resolve(list) {
                 Ok(all) => all,
@@ -1079,20 +1100,25 @@ impl TargetStore {
             *list = stored_of(&api, Utc::now());
             Ok((Ok(Box::new((before, after))), true))
         })
-        .map_err(Self::io_error)?
-        .map(|made| *made)
+        .map_err(Self::io_error)
+        .and_then(|(made, durability)| made.map(|made| (*made, durability)))
     }
 
     /// Remove the target called `name`; returns it.
     /// The tests' shorthand: no `base` check.
     #[cfg(test)]
     pub fn delete(&self, name: &str) -> Result<Target, StoreError> {
-        self.delete_if(name, None)
+        self.delete_if(name, None).map(|(target, _)| target)
     }
 
     /// [`Self::delete`], only if the target is still the version `base`,
-    /// checked under the lock. `None`: no check.
-    pub fn delete_if(&self, name: &str, base: Option<&str>) -> Result<Target, StoreError> {
+    /// checked under the lock. `None`: no check. With the [`Durability`] of the
+    /// save.
+    pub fn delete_if(
+        &self,
+        name: &str,
+        base: Option<&str>,
+    ) -> Result<(Target, Durability), StoreError> {
         self.with_list(|list| {
             let all = match self.resolve(list) {
                 Ok(all) => all,
@@ -1112,8 +1138,8 @@ impl TargetStore {
             *list = stored_of(&api, Utc::now());
             Ok((Ok(Box::new(target)), true))
         })
-        .map_err(Self::io_error)?
-        .map(|made| *made)
+        .map_err(Self::io_error)
+        .and_then(|(made, durability)| made.map(|made| (*made, durability)))
     }
 }
 
@@ -1124,8 +1150,9 @@ impl TargetStore {
     /// after `[crypto] ssh` was raised), which stops the server from starting
     /// and the admin API from changing anything. Only for `ferrowarden
     /// ssh-targets remove`, run while the server is stopped. Returns how many
-    /// entries had the name (more than one only after a hand edit).
-    pub fn remove_offline(&self, name: &str) -> Result<usize, StoreError> {
+    /// entries had the name (more than one only after a hand edit), and the
+    /// [`Durability`] of the save.
+    pub fn remove_offline(&self, name: &str) -> Result<(usize, Durability), StoreError> {
         self.with_list(|list| {
             let before = list.len();
             list.retain(|t| t.name != name);
@@ -1138,7 +1165,8 @@ impl TargetStore {
             }
             Err(Err(StoreError::NotFound))
         })
-        .map_err(Self::io_error)?
+        .map_err(Self::io_error)
+        .and_then(|(removed, durability)| removed.map(|removed| (removed, durability)))
     }
 }
 
@@ -1217,12 +1245,18 @@ pub fn run_cli_with(args: &[String], store: &TargetStore, err: &mut dyn io::Writ
             }
         },
         ["remove", name] => match store.remove_offline(name) {
-            Ok(_) => {
+            Ok((_, durability)) => {
                 let _ = writeln!(
                     err,
                     "Removed {}. Run ferrowarden ssh-targets check before starting the server.",
                     name_for_event(name)
                 );
+                if durability.is_uncertain() {
+                    let _ = writeln!(
+                        err,
+                        "ferrowarden ssh-targets: the file is written, but its directory could not be synced: after a power failure the target may come back. Check the disk, and check the target is still gone after the restart."
+                    );
+                }
                 0
             }
             Err(StoreError::NotFound) => {

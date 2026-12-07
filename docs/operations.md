@@ -449,11 +449,25 @@ curl https://<ferrowarden-host>:3000/v1/admin/status \
   "vault_backend": "native",
   "credential_count": 12,
   "agent_key_count": 2,
-  "managed_collection": { "configured": false, "usable": false }
+  "managed_collection": { "configured": false, "usable": false },
+  "stores_unconfirmed": []
 }
 ```
 
-`managed_collection` says whether agents can create credentials ([managed-credentials.md](managed-credentials.md)): with a collection set it has its `name`, `id` and `usable`, or the `reason` it cannot be written to.
+`managed_collection` says whether agents can create credentials ([managed-credentials.md](managed-credentials.md)): with a collection set it has its `name`, `id` and `usable`, or the `reason` it cannot be written to. `stores_unconfirmed` is normally empty; see the next section.
+
+### A save that is not confirmed on disk
+
+Ferrowarden saves a store (the agent keys, the approvers, the local accounts, the SSH targets, the reminders' date, the KV id key) by writing a temporary file, renaming it over the store and, on Unix, syncing the directory so that the rename survives a power failure. The start refuses a store directory it cannot sync. If the disk starts failing **while the server runs**, only that last sync may fail. The change is then in effect (a revoked key is revoked now, in memory and in the file), so the save is not reported as an error, but after a power failure the **previous version of the file may come back**: a revoked agent key returning is the case that matters.
+
+You are told in four places:
+
+- the admin API answer of the change carries `"durability": "uncertain"` ([api-reference.md](api-reference.md#admin-endpoints)), and the change's [event](events.md#a-save-that-is-not-confirmed) has the detail `durability: "uncertain"` (absent when the save is confirmed);
+- `GET /v1/admin/status` lists the store in `stores_unconfirmed`, and the admin UI's status page shows an **Unconfirmed saves** warning, until the next save of that store is confirmed (a restart empties the list);
+- `ferrowarden_store_sync_failures_total{store}` counts every such save ([metrics.md](metrics.md)): alert on `increase(...[5m]) > 0`;
+- the log has a warning naming the file.
+
+What to do: check the disk and the volume (`dmesg`, the SMART status, free space, a read-only remount). Once the disk is healthy, a later save of the store confirms it: any change to it, such as a policy change that does nothing new, or the next key you create. **After the next restart, check that the change is still there**: that a key you revoked is not in `GET /v1/admin/keys`, and a target you removed is not in `GET /v1/admin/ssh/targets`. If it came back, make the change again. Changes made with `ferrowarden approver`, `ui-account`, `keys untag-sha256` or `ssh-targets remove` inside the container say so on standard error instead, since they run as a separate process.
 
 A `locked: true` response means all proxy requests are failing. Unlock the vault (manual mode) or check the startup logs for why the file-mode unlock failed.
 

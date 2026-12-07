@@ -1430,6 +1430,8 @@ paths:
                       id: 6c0d7f0e-52d0-4b5b-8a39-0e8a7f6d5c4b
                       name: Ferrowarden managed
                       items: 3
+                    cards_enabled: false
+                    stores_unconfirmed: []
                 kvBackend:
                   summary: With the KV backend
                   value:
@@ -1441,6 +1443,7 @@ paths:
                       configured: false
                       usable: false
                     cards_enabled: false
+                    stores_unconfirmed: []
                     kv:
                       mount: secret
                       auth: approle
@@ -2859,6 +2862,8 @@ components:
           $ref: "#/components/schemas/CreatePatterns"
         rotate:
           $ref: "#/components/schemas/RotatePatterns"
+        durability:
+          $ref: "#/components/schemas/Durability"
     KeySummary:
       type: object
       required: [id, name, created_at, credentials, methods, approval, create, rotate, policy_version]
@@ -2884,6 +2889,8 @@ components:
         policy_version:
           type: string
           description: A fingerprint of the saved policy, `sha384:` and 96 lowercase hex digits. It changes with every policy change. Send it as `base` in `updateKeyPolicy` to refuse the change if the policy moved on.
+        durability:
+          $ref: "#/components/schemas/Durability"
     PatchKeyRequest:
       type: object
       additionalProperties: false
@@ -3340,6 +3347,8 @@ components:
             - "null"
           enum: [read, write, null]
           description: Whether using the key is free (`read`) or held for approval (`write`, the item has `ferrowarden_approval`). Read from the key item each time, never stored. `null` unless `key_state` is `ssh_key`.
+        durability:
+          $ref: "#/components/schemas/Durability"
     CreateSshTargetRequest:
       type: object
       additionalProperties: false
@@ -3421,6 +3430,8 @@ components:
           const: deleted
         name:
           type: string
+        durability:
+          $ref: "#/components/schemas/Durability"
     RevokeKeyResponse:
       type: object
       required: [status, id]
@@ -3431,9 +3442,15 @@ components:
         id:
           type: string
           description: The id of the revoked key.
+        durability:
+          $ref: "#/components/schemas/Durability"
+    Durability:
+      type: string
+      const: uncertain
+      description: "Present only when the change's save is not confirmed on disk, with the value `uncertain`. The change is in effect (in memory and in the file), but the sync of the file's directory failed, so after a power failure the previous version may come back (a revoked key returning, for one). Check the disk, and after a restart check that the change is still there. Absent when the save is confirmed, which is the normal case. The change's event has the same detail (`durability`), `GET /v1/admin/status` lists the store in `stores_unconfirmed`, and `ferrowarden_store_sync_failures_total` counts it."
     Status:
       type: object
-      required: [locked, vault_backend, credential_count, agent_key_count, managed_collection, cards_enabled]
+      required: [locked, vault_backend, credential_count, agent_key_count, managed_collection, cards_enabled, stores_unconfirmed]
       description: Operational status.
       properties:
         managed_collection:
@@ -3504,6 +3521,12 @@ components:
         cards_enabled:
           type: boolean
           description: "`vault.allow_cards`, read at startup only. `false` (the default): cards are never offered to agents and no card value is read. `true`: agents can use cards, each use with a human's approval of that exact request."
+        stores_unconfirmed:
+          type: array
+          items:
+            type: string
+            enum: [agent_keys, approvers, ui_accounts, ssh_targets, reminders, kv_keys]
+          description: "The stores whose last save is not confirmed on disk: the file was renamed into place but the sync of its directory failed, so after a power failure the previous version may come back. Empty in the normal state. A later confirmed save of a store takes it off the list, and a restart empties it. See `Durability`."
     ExcludedItem:
       type: object
       required: [id, reason]

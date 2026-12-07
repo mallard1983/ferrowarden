@@ -185,11 +185,13 @@ pub async fn approvers_post(
     match enrolled {
         Ok(enrolled) => {
             ui.app.events.emit(
-                SecurityEvent::new(Action::ApproverEnrol)
-                    .request(&ctx)
-                    .detail("via", "ui")
-                    .detail_str("approver", &enrolled.name)
-                    .detail_str("by", &account(&ui, &view).await),
+                enrolled.durability.on_event(
+                    SecurityEvent::new(Action::ApproverEnrol)
+                        .request(&ctx)
+                        .detail("via", "ui")
+                        .detail_str("approver", &enrolled.name)
+                        .detail_str("by", &account(&ui, &view).await),
+                ),
             );
             render(&ui, &view, StatusCode::OK, None, None, Some(&enrolled)).await
         }
@@ -251,21 +253,23 @@ pub async fn approver_remove_post(
         return not_found(&ui, &view).await;
     }
     let wanted = name.clone();
-    let removed = crate::approvers::blocking(&ui.app.approvers, move |s| s.remove(&wanted))
+    let removed = crate::approvers::blocking(&ui.app.approvers, move |s| s.remove_saved(&wanted))
         .await
         .unwrap_or_else(|| Err(std::io::Error::other("task lost")));
     match removed {
-        Ok(true) => {
+        Ok((true, durability)) => {
             ui.app.events.emit(
-                SecurityEvent::new(Action::ApproverRemove)
-                    .request(&ctx)
-                    .detail("via", "ui")
-                    .detail_str("approver", &name)
-                    .detail_str("by", &account(&ui, &view).await),
+                durability.on_event(
+                    SecurityEvent::new(Action::ApproverRemove)
+                        .request(&ctx)
+                        .detail("via", "ui")
+                        .detail_str("approver", &name)
+                        .detail_str("by", &account(&ui, &view).await),
+                ),
             );
             Reply::redirect("/ui/approvers?m=removed")
         }
-        Ok(false) => not_found(&ui, &view).await,
+        Ok((false, _)) => not_found(&ui, &view).await,
         Err(_) => {
             ui.message_in(
                 &view,
@@ -309,22 +313,24 @@ pub async fn approver_unlock_post(
         return not_found(&ui, &view).await;
     }
     let wanted = name.clone();
-    let unlocked = crate::approvers::blocking(&ui.app.approvers, move |s| s.unlock(&wanted))
+    let unlocked = crate::approvers::blocking(&ui.app.approvers, move |s| s.unlock_saved(&wanted))
         .await
         .unwrap_or_else(|| Err(std::io::Error::other("task lost")));
     match unlocked {
-        Ok(Some(was_locked)) => {
+        Ok((Some(was_locked), durability)) => {
             ui.app.events.emit(
-                SecurityEvent::new(Action::ApproverUnlocked)
-                    .request(&ctx)
-                    .detail("via", "ui")
-                    .detail_str("approver", &name)
-                    .detail("was_locked", was_locked)
-                    .detail_str("by", &account(&ui, &view).await),
+                durability.on_event(
+                    SecurityEvent::new(Action::ApproverUnlocked)
+                        .request(&ctx)
+                        .detail("via", "ui")
+                        .detail_str("approver", &name)
+                        .detail("was_locked", was_locked)
+                        .detail_str("by", &account(&ui, &view).await),
+                ),
             );
             Reply::redirect("/ui/approvers?m=unlocked")
         }
-        Ok(None) => not_found(&ui, &view).await,
+        Ok((None, _)) => not_found(&ui, &view).await,
         Err(_) => {
             ui.message_in(
                 &view,

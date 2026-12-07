@@ -7,6 +7,7 @@ mod create;
 mod digest;
 #[cfg(test)]
 mod docs_tests;
+mod durability;
 mod error;
 mod events;
 mod generate;

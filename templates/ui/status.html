@@ -30,6 +30,10 @@
 <dt>Internal CA</dt>
 <dd><span class="badge bad">Ends {{ ends }}</span> The newest CA in <code>vault.ca_file</code> ends within a year and has not been renewed. If the CA is the generated one, check that <code>internal-certs</code> runs; if it is your own, renew it and update the configured bundle (<code>docs/tls.md</code>).</dd>
 {% endif %}
+{% if !stores_unconfirmed.is_empty() %}
+<dt>Unconfirmed saves</dt>
+<dd><span class="badge bad">Not confirmed on disk</span> The last save of {% for store in stores_unconfirmed %}<code>{{ store }}</code>{% if !loop.last %}, {% endif %}{% endfor %} was written, but its directory could not be synced. The change is in effect now, but after a power failure the previous version may come back (a revoked agent key, for one). Check the disk; after a restart, check that the change is still there. The next save that is confirmed clears this.</dd>
+{% endif %}
 <dt>Security events dropped</dt>
 <dd>{{ events_dropped }}</dd>
 <dt>Session expires</dt>

@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::api::credentials::{visible_details, CredentialDetail};
 use crate::api::forward::check_only;
 use crate::approvals::{self, ApprovalNeed, ClearCause, Reasons};
+use crate::durability::Durability;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{Action, Outcome, Reason, SecurityEvent};
 use crate::keys::{hash_token, load, save, StoredKey};
@@ -87,6 +88,11 @@ pub struct CreateKeyResponse {
     pub create: Vec<String>,
     /// Credential name patterns the key may rotate in the managed collection.
     pub rotate: Vec<String>,
+    /// `"uncertain"` when the key file's save is not confirmed on disk (the
+    /// key works, but after a power failure it may be gone); left out when it
+    /// is confirmed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub durability: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -150,6 +156,8 @@ pub struct PolicyChange {
     pub name: String,
     pub before: KeyPolicy,
     pub after: KeyPolicy,
+    /// Whether the key file's save is confirmed on disk.
+    pub durability: Durability,
 }
 
 /// The answer of a policy preview.
@@ -245,18 +253,20 @@ pub async fn create_key(
     match create_key_inner(state, name, credentials, methods, approval, create, rotate).await {
         Ok(created) => {
             // The token itself never leaves the response: only id + name.
-            state.events.emit(
-                caller
-                    .event(Action::KeyCreate)
-                    .status(StatusCode::CREATED.as_u16())
-                    .detail("key_id", created.id.as_str())
-                    .detail_str("key_name", &created.name)
-                    .detail("credentials", created.credentials.clone())
-                    .detail("methods", created.methods.clone())
-                    .detail("approval", created.approval.clone())
-                    .detail("create", created.create.clone())
-                    .detail("rotate", created.rotate.clone()),
-            );
+            let event = caller
+                .event(Action::KeyCreate)
+                .status(StatusCode::CREATED.as_u16())
+                .detail("key_id", created.id.as_str())
+                .detail_str("key_name", &created.name)
+                .detail("credentials", created.credentials.clone())
+                .detail("methods", created.methods.clone())
+                .detail("approval", created.approval.clone())
+                .detail("create", created.create.clone())
+                .detail("rotate", created.rotate.clone());
+            state.events.emit(match created.durability {
+                Some(label) => event.detail_str("durability", label),
+                None => event,
+            });
             Ok(created)
         }
         Err(e) => {
@@ -300,6 +310,7 @@ async fn create_key_inner(
 
     // Persist first. If the write fails, the key is never activated, so the
     // caller is not left with an error response for a token that still works.
+    let mut durability = Durability::Confirmed;
     if let Some(ref path) = state.config.keys_file {
         let mut stored = load(path)
             .map_err(|e| FerroError::Internal(format!("Failed to read key file: {e}")))?;
@@ -310,7 +321,7 @@ async fn create_key_inner(
             now,
             &policy,
         ));
-        save(path, &stored)
+        durability = save(path, &stored)
             .map_err(|e| FerroError::Internal(format!("Failed to write key file: {e}")))?;
     }
 
@@ -338,6 +349,7 @@ async fn create_key_inner(
         approval: policy.approval,
         create: policy.create,
         rotate: policy.rotate,
+        durability: durability.uncertain_label(),
     })
 }
 
@@ -371,22 +383,26 @@ pub async fn get_key(state: &Arc<AppState>, id: &str) -> FerroResult<KeySummary>
 
 // ── Revoke ────────────────────────────────────────────────────────────────────
 
-/// Revoke the key; returns its name. Emits `key_revoke`.
+/// Revoke the key; returns its name and whether the key file's save is
+/// confirmed on disk (when it is not, the key is revoked now, but may come
+/// back after a power failure). Emits `key_revoke`.
 pub async fn revoke_key(
     state: &Arc<AppState>,
     caller: Caller<'_>,
     id: &str,
-) -> FerroResult<String> {
+) -> FerroResult<(String, Durability)> {
     match revoke_key_inner(state, id).await {
-        Ok(name) => {
+        Ok((name, durability)) => {
             state.events.emit(
-                caller
-                    .event(Action::KeyRevoke)
-                    .status(200)
-                    .detail_str("key_id", id)
-                    .detail_str("key_name", &name),
+                durability.on_event(
+                    caller
+                        .event(Action::KeyRevoke)
+                        .status(200)
+                        .detail_str("key_id", id)
+                        .detail_str("key_name", &name),
+                ),
             );
-            Ok(name)
+            Ok((name, durability))
         }
         Err(e) => {
             state.events.emit(
@@ -402,7 +418,7 @@ pub async fn revoke_key(
     }
 }
 
-async fn revoke_key_inner(state: &Arc<AppState>, id: &str) -> FerroResult<String> {
+async fn revoke_key_inner(state: &Arc<AppState>, id: &str) -> FerroResult<(String, Durability)> {
     let _guard = state.keys_file_lock.lock().await;
 
     let name = state
@@ -416,11 +432,12 @@ async fn revoke_key_inner(state: &Arc<AppState>, id: &str) -> FerroResult<String
 
     // Rewrite the key file without the revoked entry first, so a failed write
     // is reported before the in-memory state diverges from disk.
+    let mut durability = Durability::Confirmed;
     if let Some(ref path) = state.config.keys_file {
         let stored = load(path)
             .map_err(|e| FerroError::Internal(format!("Failed to read key file: {e}")))?;
         let remaining: Vec<_> = stored.into_iter().filter(|k| k.id != id).collect();
-        save(path, &remaining)
+        durability = save(path, &remaining)
             .map_err(|e| FerroError::Internal(format!("Failed to write key file: {e}")))?;
     }
 
@@ -433,7 +450,7 @@ async fn revoke_key_inner(state: &Arc<AppState>, id: &str) -> FerroResult<String
 
     tracing::info!(agent_id = %id, "Agent key revoked");
 
-    Ok(name)
+    Ok((name, durability))
 }
 
 // ── Patch ─────────────────────────────────────────────────────────────────────
@@ -466,13 +483,15 @@ pub async fn patch_key(
     {
         Ok(change) => {
             state.events.emit(
-                caller
-                    .event(Action::KeyPolicyChange)
-                    .status(200)
-                    .detail_str("key_id", id)
-                    .detail_str("key_name", &change.name)
-                    .detail("before", change.before.to_json())
-                    .detail("after", change.after.to_json()),
+                change.durability.on_event(
+                    caller
+                        .event(Action::KeyPolicyChange)
+                        .status(200)
+                        .detail_str("key_id", id)
+                        .detail_str("key_name", &change.name)
+                        .detail("before", change.before.to_json())
+                        .detail("after", change.after.to_json()),
+                ),
             );
             Ok(change)
         }
@@ -545,6 +564,7 @@ async fn patch_key_inner(
 
     // Persist first, so a failed write leaves memory and disk consistent. The
     // entry is saved with all five lists explicit.
+    let mut durability = Durability::Confirmed;
     if let Some(ref path) = state.config.keys_file {
         let mut stored = load(path)
             .map_err(|e| FerroError::Internal(format!("Failed to read key file: {e}")))?;
@@ -558,7 +578,7 @@ async fn patch_key_inner(
                 FerroError::Internal("Agent key is loaded but missing from the key file".into())
             })?;
         entry.set_policy(&after);
-        save(path, &stored)
+        durability = save(path, &stored)
             .map_err(|e| FerroError::Internal(format!("Failed to write key file: {e}")))?;
     }
 
@@ -583,6 +603,7 @@ async fn patch_key_inner(
         name,
         before,
         after,
+        durability,
     })
 }
 

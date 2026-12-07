@@ -56,7 +56,7 @@ fn a_key_file_written_by_release_0_3_loads_and_is_saved_tagged() {
     let keys = load(&path).unwrap();
     assert_eq!(keys[0].token_hash, legacy_hash_token("old-token"));
     // The next save writes it tagged, and it loads the same again.
-    save(&path, &keys).unwrap();
+    let _ = save(&path, &keys).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     let tagged_line = format!("\"token_hash\": \"sha256:{bare}\"");
     assert!(text.contains(&tagged_line), "{text}");
@@ -136,7 +136,7 @@ fn save_and_load_roundtrip() {
         },
     ];
 
-    save(&path, &keys).unwrap();
+    let _ = save(&path, &keys).unwrap();
     let loaded = load(&path).unwrap();
 
     assert_eq!(loaded.len(), 2);
@@ -150,7 +150,7 @@ fn save_is_atomic_tmp_file_cleaned_up() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("keys.json");
 
-    save(&path, &[]).unwrap();
+    let _ = save(&path, &[]).unwrap();
 
     assert!(path.exists(), "key file should exist after save");
     let entries = std::fs::read_dir(dir.path()).unwrap().count();
@@ -161,8 +161,8 @@ fn save_is_atomic_tmp_file_cleaned_up() {
 fn a_key_file_named_tmp_survives_save() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("keys.tmp");
-    save(&path, &[]).unwrap();
-    save(&path, &[]).unwrap();
+    let _ = save(&path, &[]).unwrap();
+    let _ = save(&path, &[]).unwrap();
     assert!(load(&path).unwrap().is_empty());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
@@ -212,9 +212,9 @@ fn save_overwrites_existing_file() {
         create: None,
         rotate: None,
     }];
-    save(&path, &v1).unwrap();
+    let _ = save(&path, &v1).unwrap();
 
-    save(&path, &[]).unwrap();
+    let _ = save(&path, &[]).unwrap();
     let loaded = load(&path).unwrap();
     assert!(
         loaded.is_empty(),
@@ -385,7 +385,7 @@ fn policy_roundtrips_and_is_always_written_explicitly() {
         Utc::now(),
         &policy,
     )];
-    save(&path, &keys).unwrap();
+    let _ = save(&path, &keys).unwrap();
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(
         raw.contains("\"credentials\"") && raw.contains("\"methods\""),
@@ -457,7 +457,7 @@ fn approval_roundtrips_and_a_changed_policy_writes_it() {
     )
     .unwrap();
     let mut key = StoredKey::new("i".into(), "n".into(), hash_token("t"), Utc::now(), &policy);
-    save(&path, std::slice::from_ref(&key)).unwrap();
+    let _ = save(&path, std::slice::from_ref(&key)).unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("\"approval\""));
@@ -533,7 +533,7 @@ fn create_roundtrips_and_a_changed_policy_writes_it() {
     )
     .unwrap();
     let mut key = StoredKey::new("i".into(), "n".into(), hash_token("t"), Utc::now(), &policy);
-    save(&path, std::slice::from_ref(&key)).unwrap();
+    let _ = save(&path, std::slice::from_ref(&key)).unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("\"create\""));
@@ -608,7 +608,7 @@ fn rotate_roundtrips_and_a_changed_policy_writes_it() {
     )
     .unwrap();
     let mut key = StoredKey::new("i".into(), "n".into(), hash_token("t"), Utc::now(), &policy);
-    save(&path, std::slice::from_ref(&key)).unwrap();
+    let _ = save(&path, std::slice::from_ref(&key)).unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("\"rotate\""));
@@ -624,7 +624,7 @@ fn rotate_roundtrips_and_a_changed_policy_writes_it() {
 #[test]
 fn a_path_without_a_file_name_is_refused_and_touches_nothing() {
     // `..` names no file.
-    let err = write_atomic(Path::new(".."), b"data").unwrap_err();
+    let err = write_atomic(Store::AgentKeys, Path::new(".."), b"data").unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
 
@@ -633,10 +633,10 @@ fn a_bare_file_name_is_written_in_the_current_directory() {
     // No parent to create: the temporary file goes next to it, in ".". A name
     // of this test's own, removed afterwards.
     let name = format!("fw-test-write-atomic-{}", uuid::Uuid::new_v4().simple());
-    let wrote = write_atomic(Path::new(&name), b"data");
+    let wrote = write_atomic(Store::AgentKeys, Path::new(&name), b"data");
     let read = std::fs::read(&name);
     let _ = std::fs::remove_file(&name);
-    wrote.unwrap();
+    assert_eq!(wrote.unwrap(), Durability::Confirmed);
     assert_eq!(read.unwrap(), b"data");
 }
 
@@ -666,7 +666,7 @@ fn a_key_file_with_an_old_and_a_new_key(path: &Path) -> String {
         at,
         &policy,
     );
-    save(path, &[old, new]).unwrap();
+    let _ = save(path, &[old, new]).unwrap();
     legacy_hash_token("old-token")
         .strip_prefix("sha256:")
         .unwrap()
@@ -685,7 +685,8 @@ fn untag_sha256_writes_the_old_keys_as_0_3_wrote_them_and_keeps_the_rest() {
         Untagged {
             keys: 2,
             sha256: 1,
-            written: true
+            written: true,
+            durability: Durability::Confirmed
         }
     );
 
@@ -894,19 +895,44 @@ fn a_symlinked_or_hard_linked_key_file_is_refused() {
 /// The rename is what makes a write happen: when the directory cannot be
 /// synced afterwards (here it cannot be opened: write and search permission,
 /// no read), the write still counts as done, so a caller that goes on to
-/// update its memory (a revoked key) keeps it in step with the file.
+/// update its memory (a revoked key) keeps it in step with the file. The save
+/// says it is not confirmed, is counted and listed, and the next confirmed
+/// save of the store takes it off the list.
 #[cfg(unix)]
 #[test]
 fn a_directory_that_cannot_be_synced_does_not_undo_a_done_write() {
     use std::os::unix::fs::PermissionsExt;
+    let _serial = crate::durability::test_lock();
+    let count = |name: &str| {
+        crate::durability::failure_counts()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap()
+            .1
+    };
     let dir = tempfile::tempdir().unwrap();
     let place = dir.path().join("keys");
     std::fs::create_dir(&place).unwrap();
-    let path = place.join("agent_keys.json");
-    write_atomic(&path, b"[1]").unwrap();
+    let path = place.join("approvers.json");
+    assert_eq!(
+        write_atomic(Store::Approvers, &path, b"[1]").unwrap(),
+        Durability::Confirmed
+    );
+    let before = count("approvers");
     std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o300)).unwrap();
-    let written = write_atomic(&path, b"[2]");
+    let written = write_atomic(Store::Approvers, &path, b"[2]");
     std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(written.is_ok(), "{written:?}");
+    assert_eq!(written.unwrap(), Durability::Uncertain);
     assert_eq!(std::fs::read(&path).unwrap(), b"[2]");
+    assert_eq!(count("approvers"), before + 1);
+    assert!(crate::durability::unconfirmed().contains(&"approvers"));
+    // Another store is not touched.
+    assert!(!crate::durability::unconfirmed().contains(&"reminders"));
+
+    assert_eq!(
+        write_atomic(Store::Approvers, &path, b"[3]").unwrap(),
+        Durability::Confirmed
+    );
+    assert!(!crate::durability::unconfirmed().contains(&"approvers"));
+    assert_eq!(count("approvers"), before + 1, "a count never goes back");
 }

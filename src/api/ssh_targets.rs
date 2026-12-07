@@ -29,6 +29,7 @@ use crate::api::admin::authenticate_admin;
 use crate::api::key_service::Caller;
 use crate::api::key_service::Via;
 use crate::api::strict_json::StrictJson;
+use crate::durability::Durability;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
@@ -216,15 +217,17 @@ pub async fn list(state: &Arc<AppState>) -> FerroResult<Vec<Value>> {
 /// that is committed is then still recorded, which it would not be if the
 /// handler, which is what gets cancelled, wrote the event. `event` is the
 /// event as far as the request knows it; `name` is the target asked for;
-/// `success` completes the event from what `op` returned. A call that never
+/// `success` completes the event from what `op` returned; the event gets
+/// `durability: "uncertain"` when the save was not confirmed on disk, and the
+/// caller gets the [`Durability`] to say so in its answer. A call that never
 /// reached the store (too many waiting, or the task lost) is recorded here.
 async fn change_and_record<T: Send + 'static>(
     state: &Arc<AppState>,
     event: SecurityEvent,
     name: &str,
-    op: impl FnOnce(&TargetStore) -> Result<T, StoreError> + Send + 'static,
+    op: impl FnOnce(&TargetStore) -> Result<(T, Durability), StoreError> + Send + 'static,
     success: impl FnOnce(SecurityEvent, &T, Profile) -> SecurityEvent + Send + 'static,
-) -> FerroResult<T> {
+) -> FerroResult<(T, Durability)> {
     let recorded = Arc::new(AtomicBool::new(false));
     let result = {
         let (events, recorded, event) = (state.events.clone(), recorded.clone(), event.clone());
@@ -232,7 +235,9 @@ async fn change_and_record<T: Send + 'static>(
         targets::blocking_admin(&state.ssh_targets, move |s| {
             let result = op(s);
             match &result {
-                Ok(value) => events.emit(success(event, value, s.class_profile())),
+                Ok((value, durability)) => {
+                    events.emit(durability.on_event(success(event, value, s.class_profile())))
+                }
                 Err(e) => {
                     log_unavailable(e);
                     events.emit(failure(event, &to_ferro(e.clone()), &name));
@@ -261,7 +266,8 @@ fn failure(event: SecurityEvent, e: &FerroError, name: &str) -> SecurityEvent {
         .detail_str("target", name_for_event(name))
 }
 
-/// Add a target. Emits `ssh_target_create`.
+/// Add a target. Emits `ssh_target_create`. The answer has
+/// `"durability": "uncertain"` when the save is not confirmed on disk.
 pub async fn create(
     state: &Arc<AppState>,
     caller: Caller<'_>,
@@ -270,11 +276,11 @@ pub async fn create(
 ) -> FerroResult<Value> {
     let event = caller.event(Action::SshTargetCreate).detail_str("by", by);
     let name = spec.name.clone();
-    let made = change_and_record(
+    let (made, durability) = change_and_record(
         state,
         event,
         &name,
-        move |s| s.create(&spec, Utc::now()),
+        move |s| s.create_saved(&spec, Utc::now()),
         |event, t: &Target, class| {
             event
                 .status(StatusCode::CREATED.as_u16())
@@ -284,11 +290,14 @@ pub async fn create(
         },
     )
     .await?;
-    Ok(view(state, &made).await)
+    let mut body = view(state, &made).await;
+    durability.tag(&mut body);
+    Ok(body)
 }
 
 /// Change a target. Emits `ssh_target_change`, with the fields that changed
-/// and the target before and after.
+/// and the target before and after. The answer has `"durability":
+/// "uncertain"` when the save is not confirmed on disk.
 pub async fn change(
     state: &Arc<AppState>,
     caller: Caller<'_>,
@@ -299,7 +308,7 @@ pub async fn change(
 ) -> FerroResult<Value> {
     let event = caller.event(Action::SshTargetChange).detail_str("by", by);
     let target = name.to_string();
-    let (_, after) = change_and_record(
+    let ((_, after), durability) = change_and_record(
         state,
         event,
         name,
@@ -315,20 +324,23 @@ pub async fn change(
         },
     )
     .await?;
-    Ok(view(state, &after).await)
+    let mut body = view(state, &after).await;
+    durability.tag(&mut body);
+    Ok(body)
 }
 
-/// Remove a target; returns its name. Emits `ssh_target_delete`.
+/// Remove a target; returns its name and the [`Durability`] of the save. Emits
+/// `ssh_target_delete`.
 pub async fn delete(
     state: &Arc<AppState>,
     caller: Caller<'_>,
     by: &str,
     name: &str,
     base: Option<String>,
-) -> FerroResult<String> {
+) -> FerroResult<(String, Durability)> {
     let event = caller.event(Action::SshTargetDelete).detail_str("by", by);
     let target = name.to_string();
-    let gone = change_and_record(
+    let (gone, durability) = change_and_record(
         state,
         event,
         name,
@@ -341,7 +353,7 @@ pub async fn delete(
         },
     )
     .await?;
-    Ok(gone.name)
+    Ok((gone.name, durability))
 }
 
 // ── The handlers ──────────────────────────────────────────────────────────────
@@ -448,8 +460,10 @@ pub async fn delete_target(
         ctx: &ctx,
         via: Via::Api,
     };
-    let name = delete(&state, caller, BY_ADMIN_API, &name, base).await?;
-    Ok(Json(json!({ "status": "deleted", "name": name })))
+    let (name, durability) = delete(&state, caller, BY_ADMIN_API, &name, base).await?;
+    let mut body = json!({ "status": "deleted", "name": name });
+    durability.tag(&mut body);
+    Ok(Json(body))
 }
 
 /// The query of a `DELETE`: nothing, or `base` once. Anything else is a `400`,

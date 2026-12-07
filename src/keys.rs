@@ -52,6 +52,7 @@ use std::io;
 use std::path::Path;
 
 use crate::digest::{Algorithm, Tagged};
+use crate::durability::{Durability, Store};
 use crate::policy::{self, KeyPolicy};
 
 /// One entry in the on-disk key file.
@@ -274,11 +275,13 @@ fn parse(raw: &[u8]) -> io::Result<Vec<StoredKey>> {
 /// syncs it, then renames it over the key file. A crash mid-write cannot
 /// produce a corrupted key file, and the temporary file never collides with
 /// the live store whatever the store is called. It is removed on failure.
-pub fn save(path: &Path, keys: &[StoredKey]) -> io::Result<()> {
+/// The [`Durability`] says whether the rename is confirmed on disk
+/// ([`write_atomic`]).
+pub fn save(path: &Path, keys: &[StoredKey]) -> io::Result<Durability> {
     let json = serde_json::to_string_pretty(keys)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // data-inventory: agent-keys-file
-    write_atomic(path, json.as_bytes())
+    write_atomic(Store::AgentKeys, path, json.as_bytes())
 }
 
 /// What [`untag_sha256`] found and did.
@@ -291,6 +294,9 @@ pub struct Untagged {
     /// Whether the file was rewritten: only when an entry in it was tagged
     /// `sha256:`.
     pub written: bool,
+    /// Whether the rewritten file is confirmed on disk
+    /// ([`Durability::Confirmed`] when nothing was written).
+    pub durability: Durability,
 }
 
 /// Write the key file at `path` so that release 0.3.x, which compares
@@ -341,13 +347,16 @@ pub fn untag_sha256(path: &Path) -> io::Result<Untagged> {
         }
     }
     let written = tagged > 0;
-    if written {
-        save(path, &keys)?;
-    }
+    let durability = if written {
+        save(path, &keys)?
+    } else {
+        Durability::Confirmed
+    };
     Ok(Untagged {
         keys: keys.len(),
         sha256,
         written,
+        durability,
     })
 }
 
@@ -578,6 +587,7 @@ pub fn run_cli_at(
             keys,
             sha256,
             written,
+            durability,
         }) => {
             let done = if written {
                 "took the sha256: tag off"
@@ -588,6 +598,12 @@ pub fn run_cli_at(
                 out,
                 "{keys} key(s); {done} the {sha256} made before 0.4.0, which work in 0.3.x. Keys made by 0.4.0 (sha384:) do not."
             );
+            if durability.is_uncertain() {
+                let _ = writeln!(
+                    err,
+                    "ferrowarden keys: the file is written, but its directory could not be synced: after a power failure the previous file may come back. Check the disk, and run this again after a restart if the tags are back."
+                );
+            }
             0
         }
         Err(e) => {
@@ -607,14 +623,21 @@ pub fn run_cli_at(
 /// store and the reminders' state file ([`crate::reminders`]).
 ///
 /// Once the rename is done the new file is what every reader sees, so the
-/// write has happened: a failed directory sync after it is logged, not
-/// returned. Returning it would tell the caller nothing changed when the
-/// file did, and a caller that then skips its own step (taking a revoked key
-/// out of memory) would leave the two disagreeing. The lasting cause, a
-/// directory the process cannot open, stops the start instead
+/// write has happened: a failed directory sync after it is not an error.
+/// Returning one would tell the caller nothing changed when the file did, and
+/// a caller that then skips its own step (taking a revoked key out of
+/// memory) would leave the two disagreeing. The lasting cause, a directory
+/// the process cannot open, stops the start instead
 /// ([`crate::config::Config::check_store_dirs_syncable`]), so what is left
-/// here is an I/O error of the moment.
-pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+/// here is a disk that starts failing while the server runs. The save is
+/// then [`Durability::Uncertain`]: it is logged, counted
+/// (`ferrowarden_store_sync_failures_total{store}`), kept in the status
+/// until the next confirmed save of `store`, and returned, so the caller can
+/// say so in its answer and its event. On Windows the rename is a journaled
+/// metadata change and the result is always [`Durability::Confirmed`].
+///
+/// `store` is the store being written, from a fixed list: it is only a label.
+pub fn write_atomic(store: Store, path: &Path, data: &[u8]) -> io::Result<Durability> {
     // Create parent directories if they don't exist
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
@@ -635,21 +658,28 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 
     // data-inventory: helper-keys-write-atomic
     let result = write_private(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
+    if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
-        return result;
+        return Err(e);
     }
     // On Windows the rename is a journaled metadata change of NTFS, and a
     // directory cannot be opened as a file to sync it.
     #[cfg(unix)]
-    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
-        tracing::warn!(
-            "{}: saved, but its directory could not be synced ({e}): after a power failure the previous version may come back. Give the process read access to {}",
-            path.display(),
-            dir.display()
-        );
-    }
-    Ok(())
+    let durability = match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Ok(()) => Durability::Confirmed,
+        Err(e) => {
+            tracing::warn!(
+                "{}: saved, but its directory could not be synced ({e}): after a power failure the previous version may come back. Give the process read access to {}",
+                path.display(),
+                dir.display()
+            );
+            Durability::Uncertain
+        }
+    };
+    #[cfg(not(unix))]
+    let durability = Durability::Confirmed;
+    crate::durability::record(store, path, durability);
+    Ok(durability)
 }
 
 /// Create a new file readable only by the owner (0600 on Unix), write it and

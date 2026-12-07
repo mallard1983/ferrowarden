@@ -40,6 +40,7 @@ fn interpolated_values_are_escaped() {
             pending: 0,
         },
         ca_renewal_due: Some("<b>2030-01-01</b>".to_string()),
+        stores_unconfirmed: vec!["agent_keys", "ssh_targets"],
         managed: ManagedView {
             configured: true,
             usable: false,
