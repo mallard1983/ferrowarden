@@ -2494,6 +2494,17 @@ fn the_crypto_profile_applies_to_every_class() {
     .crypto;
     assert_eq!(c.ssh(), Profile::Cnsa2);
     assert_eq!(c.forward(), Profile::Cnsa1);
+    // Empty, as `"${FERROWARDEN_CRYPTO__SSH:-}"` in a Compose file gives when
+    // `.env` does not set it (docs/operations.md): the class follows the
+    // profile.
+    let c = from_env(&[
+        ("FERROWARDEN_UNLOCK_MODE", "manual"),
+        ("FERROWARDEN_CRYPTO__PROFILE", "cnsa1"),
+        ("FERROWARDEN_CRYPTO__SSH", ""),
+    ])
+    .unwrap()
+    .crypto;
+    assert_eq!(c.ssh(), Profile::Cnsa1);
 }
 
 #[test]
