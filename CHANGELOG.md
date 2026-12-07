@@ -12,6 +12,10 @@ All notable changes to this project are documented here. The format is based on 
   - SSH targets, managed through `/v1/admin/ssh/targets` or `[[ssh.targets]]` in the configuration, with an event for each change ([docs/api-reference.md](docs/api-reference.md));
   - an `ssh_exec` event for every request past authentication with a body that can be parsed (an unparseable body is a `request_rejected` event, as for a forward), which never holds stdin or output and records the number of arguments after the program and no text of `argv`, the program included ([docs/events.md](docs/events.md)).
 
+### Upgrading
+
+- **A new file path is reserved.** The SSH targets store defaults to `ssh_targets.json` beside `keys_file` (`ssh_targets_store.json` if the key file itself has that name), with a `.lock` sidecar. Nothing is created there until a target is saved, but the start refuses a configuration in which another file Ferrowarden writes, such as the event log, already has one of those paths, rather than overwrite it. Such a deployment sets `ssh.targets_file` (`FERROWARDEN_SSH__TARGETS_FILE`) to another path before upgrading ([docs/setup.md](docs/setup.md)).
+
 ### Fixed
 
 - **The release SBOM lists only the crates the release archives are built from.** cargo-cyclonedx also listed, as `required`, optional dependencies that no enabled feature turns on, the dev-dependencies, and crates for targets no archive is built for: the v0.4.0 SBOM names crates no archive contains, `ring` among them, though no release binary uses `ring`. Each build job of the release workflow now writes the crates its build uses (`cargo tree`, on the runner that builds the target), and `scripts/sbom-prune.py` keeps only the crates in those four lists. The job stops if a crate a build uses would be removed ([docs/cicd.md](docs/cicd.md#release-workflow)). The deploy check's upgrade now starts from v0.4.0.
