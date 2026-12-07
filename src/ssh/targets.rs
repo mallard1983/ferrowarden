@@ -815,6 +815,14 @@ impl TargetStore {
         lock_of(&self.local)
     }
 
+    /// How many admin calls hold a place now. A call that holds one has been
+    /// handed to its blocking task: nothing awaits between taking the place
+    /// and starting the task ([`run_blocking`]).
+    #[cfg(test)]
+    pub(crate) fn admin_calls_in(&self) -> usize {
+        MAX_CALLS - self.admin_gate.available_permits()
+    }
+
     /// `[crypto] ssh`: the profile no target goes below.
     pub fn class_profile(&self) -> Profile {
         self.class

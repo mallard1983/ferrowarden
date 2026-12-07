@@ -638,9 +638,19 @@ async fn a_change_whose_request_is_cancelled_is_still_recorded() {
         let b = body("t", "t.lab", "agent", &ed25519());
         tokio::spawn(async move { create(&app, &b).await })
     };
-    // The request reaches the store and waits there; then it is cancelled,
-    // as when the client goes away.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The request reaches the store's blocking task and waits there on the
+    // held store; then it is cancelled, as when the client goes away.
+    for _ in 0..200 {
+        if state.ssh_targets.admin_calls_in() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        state.ssh_targets.admin_calls_in(),
+        1,
+        "the request never reached the store"
+    );
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     assert!(events_of(&state, "ssh_target_create").is_empty());

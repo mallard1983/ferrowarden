@@ -605,6 +605,12 @@ pub fn run_cli_at(
 /// was told is saved (a revoked key, a removed target) could come back at the
 /// next start. Shared by the key store, the approver store, the SSH targets
 /// store and the reminders' state file ([`crate::reminders`]).
+///
+/// Once the rename is done the new file is what every reader sees, so the
+/// write has happened: a failed directory sync after it is logged, not
+/// returned. Returning it would tell the caller nothing changed when the
+/// file did, and a caller that then skips its own step (taking a revoked key
+/// out of memory) would leave the two disagreeing.
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     // Create parent directories if they don't exist
     let dir = match path.parent() {
@@ -633,7 +639,13 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     // On Windows the rename is a journaled metadata change of NTFS, and a
     // directory cannot be opened as a file to sync it.
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::warn!(
+            "{}: saved, but its directory could not be synced ({e}): after a power failure the previous version may come back. Give the process read access to {}",
+            path.display(),
+            dir.display()
+        );
+    }
     Ok(())
 }
 
