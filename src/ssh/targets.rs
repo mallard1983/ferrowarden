@@ -786,9 +786,15 @@ impl TargetStore {
 
     /// Run `f` on the list with the file locked against other processes and
     /// threads. The list is saved afterwards when `f` returns `Ok(true)`.
+    ///
+    /// While the file is not there, `f` first runs on an empty list with no
+    /// lock. A call that would change nothing then (an unknown target, a
+    /// refused change) makes nothing, as for a read; one that would change the
+    /// list runs again under the lock, on whatever the file holds by then. So
+    /// the directory and the lock file are made only by a change that saves.
     fn with_list<R>(
         &self,
-        f: impl FnOnce(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
+        f: impl FnMut(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
     ) -> io::Result<R> {
         self.locked(true, f)
     }
@@ -799,7 +805,7 @@ impl TargetStore {
     /// not need a place it can write for the store to start, or to be asked.
     fn with_list_read<R>(
         &self,
-        f: impl FnOnce(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
+        f: impl FnMut(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
     ) -> io::Result<R> {
         self.locked(false, f)
     }
@@ -807,7 +813,7 @@ impl TargetStore {
     fn locked<R>(
         &self,
         writing: bool,
-        f: impl FnOnce(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
+        mut f: impl FnMut(&mut Vec<StoredTarget>) -> Result<(R, bool), R>,
     ) -> io::Result<R> {
         let _local = lock_of(&self.local);
         let Some(path) = &self.path else {
@@ -819,17 +825,18 @@ impl TargetStore {
         // The sidecar lock file: the store is replaced by a rename, so it
         // cannot be the thing that is locked.
         crate::keys::refuse_aliases(path)?;
-        if !writing
-            && matches!(
-                std::fs::symlink_metadata(path),
-                Err(e) if e.kind() == io::ErrorKind::NotFound
-            )
-        {
+        if matches!(
+            std::fs::symlink_metadata(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        ) {
             // Nothing to lock against: a writer makes the file only under its
-            // lock, and a read that came before that saw no targets.
-            return Ok(match f(&mut Vec::new()) {
-                Ok((r, _)) | Err(r) => r,
-            });
+            // lock, and a call that came before that saw no targets.
+            match f(&mut Vec::new()) {
+                Ok((r, false)) | Err(r) => return Ok(r),
+                Ok((r, true)) if !writing => return Ok(r),
+                // A change to save: done again below, under the lock.
+                Ok((_, true)) => {}
+            }
         }
         let lock_path = crate::keys::lock_path(path)?;
         if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

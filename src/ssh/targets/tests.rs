@@ -1194,7 +1194,7 @@ async fn the_blocking_helper_runs_the_call() {
 }
 
 #[test]
-fn reading_a_store_with_no_file_makes_nothing_and_only_a_write_does() {
+fn a_store_with_no_file_makes_nothing_until_a_change_is_saved() {
     let dir = tempfile::tempdir().unwrap();
     // The directory of the file is not there either: a deployment with no
     // targets must not need to be able to make it, to start or to be asked.
@@ -1205,6 +1205,25 @@ fn reading_a_store_with_no_file_makes_nothing_and_only_a_write_does() {
     assert_eq!(store.list().unwrap(), Vec::new());
     assert_eq!(store.get("a").unwrap_err(), StoreError::NotFound);
     assert!(!place.exists(), "a read made the directory or a file in it");
+    // Nor does a change that is refused: an unknown target, or a target that
+    // cannot be saved.
+    assert_eq!(store.delete("a").unwrap_err(), StoreError::NotFound);
+    assert_eq!(
+        store
+            .update("a", &patch_of(|p| p.port = Some(2222)))
+            .unwrap_err(),
+        StoreError::NotFound
+    );
+    assert!(matches!(
+        store
+            .create(&spec("a", "", "agent", &ed25519()), Utc::now())
+            .unwrap_err(),
+        StoreError::Invalid(_)
+    ));
+    assert!(
+        !place.exists(),
+        "a refused change made the directory or a file in it"
+    );
 
     store
         .create(&spec("a", "a.lab", "agent", &ed25519()), Utc::now())

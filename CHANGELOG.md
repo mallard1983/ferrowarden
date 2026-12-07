@@ -14,7 +14,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Upgrading
 
-- **A new file path is reserved.** The SSH targets store defaults to `ssh_targets.json` beside `keys_file` (`ssh_targets_store.json` if the key file itself has that name), with a `.lock` sidecar. Nothing is created there until a target is saved, but the start refuses a configuration in which another file Ferrowarden writes, such as the event log, already has one of those paths, rather than overwrite it. Such a deployment sets `ssh.targets_file` (`FERROWARDEN_SSH__TARGETS_FILE`) to another path before upgrading ([docs/setup.md](docs/setup.md)).
+- **A new file path is reserved.** The SSH targets store defaults to `ssh_targets.json` beside `keys_file` (`ssh_targets_store.json` if the key file itself has that name), with a `.lock` sidecar. Neither file, nor the directory, is created until a target is saved (a read, or a change that is refused, such as deleting a target that does not exist, makes nothing), but the start refuses a configuration in which another file Ferrowarden writes, such as the event log, already has one of those paths, rather than overwrite it. Such a deployment sets `ssh.targets_file` (`FERROWARDEN_SSH__TARGETS_FILE`) to another path before upgrading ([docs/setup.md](docs/setup.md)).
 
 ### Fixed
 
