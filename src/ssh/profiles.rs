@@ -6,7 +6,8 @@
 //! profile is
 //!
 //! * `env`: variables to set. A value is literal text that may hold
-//!   `{{vault:NAME}}` placeholders (and `{{vault:NAME.field}}` for a field),
+//!   `{{vault:NAME}}` placeholders (and `{{vault:NAME:field:FIELD}}` for a
+//!   custom field),
 //!   which are filled from the vault when a run is made, never here. The
 //!   items they name are credentials of the request (the key policy must
 //!   allow them, and they count for the approval decision);

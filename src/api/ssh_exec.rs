@@ -501,12 +501,17 @@ fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent
     // Whether the request would be held for a person's approval, once the
     // hold exists (the next step of #19): the rule is a write, or credentials
     // need approval, each with its reasons (`vault_field`, `key_policy`).
-    // Item names and fixed codes only.
+    // Item names and fixed codes only, bounded like the credential list;
+    // `approval_omitted` says how many were left out.
     if let Some(decision) = &audit.decision {
+        let (needs, omitted) = decision.needs_json();
         event = event
             .detail("approval_required", decision.required())
             .detail("write_rule", decision.write_rule)
-            .detail("approval", Value::Array(decision.needs_json()));
+            .detail("approval", Value::Array(needs));
+        if omitted > 0 {
+            event = event.detail("approval_omitted", omitted);
+        }
     }
     event
 }

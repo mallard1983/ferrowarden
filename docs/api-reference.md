@@ -921,7 +921,7 @@ The first rule that matches decides. A request with `stdin` matches only a rule 
 
 A rule may name a profile of its target: what the command runs with. The agent never picks one. A profile is `{ "env": { "NAME": "text" }, "cwd": "/absolute/path", "pin_env": { "set": { "NAME": "text" }, "unset": ["NAME"] } }`, every member optional:
 
-- `env`: variables to set. A value is literal text that may hold `{{vault:NAME}}` or `{{vault:NAME.field}}` placeholders, filled from the vault when a run is made; `{{session:...}}` and malformed placeholders are refused. The items they name are credentials of the request: the agent key's policy must allow them, and they count for the approval decision.
+- `env`: variables to set. A value is literal text that may hold `{{vault:NAME}}` or `{{vault:NAME:field:FIELD}}` placeholders, filled from the vault when a run is made; `{{session:...}}` and malformed placeholders are refused. The items they name are credentials of the request: the agent key's policy must allow them, and they count for the approval decision.
 - `cwd`: the working directory, absolute, with no `.`, `..` or empty component, at most 4096 bytes, and not a protected path of the target or under one.
 - `pin_env.set`: variables always set to literal text (a placeholder is refused here: a secret goes in `env`); `pin_env.unset`: names always removed.
 

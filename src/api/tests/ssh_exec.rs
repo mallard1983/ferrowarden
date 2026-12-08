@@ -797,6 +797,36 @@ async fn the_program_reaches_no_event_either_whatever_it_holds() {
 // names in the order they appear, capped at the event's label limit; the
 // request is still judged on every one of them, not only the recorded ones.
 #[tokio::test]
+async fn the_approval_list_of_an_event_is_bounded_and_counts_what_it_left_out() {
+    // 100 items in stdin that each need approval: the decision is of all of
+    // them, and the event lists 64 and says how many it left out, so that it
+    // still fits one syslog datagram.
+    let s = setup().await;
+    {
+        let mut creds = s.state.credentials.write().await;
+        for i in 0..100 {
+            let mut entry = CredentialEntry::login(&format!("i{i}"), &["https://x.lab"]);
+            entry.approval_required = true;
+            creds.insert(format!("held_{i:03}"), vec![entry]);
+        }
+    }
+    let stdin: String = (0..100)
+        .map(|i| format!("{{{{vault:held_{i:03}}}}}"))
+        .collect();
+    let (status, _) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": stdin }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let e = one_event(&s.state);
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["approval_required"], true);
+    assert_eq!(d["approval"].as_array().unwrap().len(), 64);
+    assert_eq!(d["approval"][0]["credential"], "held_000");
+    assert_eq!(d["approval_omitted"], 36);
+}
+#[tokio::test]
 async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_checked() {
     let s = setup().await;
     {

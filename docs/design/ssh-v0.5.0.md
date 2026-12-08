@@ -82,7 +82,7 @@ set   = { TF_LOG = "", CURL_HOME = "/nonexistent" }
 unset = ["ANSIBLE_DEBUG", "TF_LOG_PATH"]
 ```
 
-- `env`: the variables to set. A value is literal text that may hold `{{vault:NAME}}` or `{{vault:NAME.field}}` placeholders, filled from the vault when a run is made (never when the profile is saved). `{{session:...}}` and malformed placeholders are refused. The items are credentials of the request: the agent key's `credentials` policy must allow them (after the rule matched; the refusal names the profile, not the item), and they count for the approval decision below.
+- `env`: the variables to set. A value is literal text that may hold `{{vault:NAME}}` or `{{vault:NAME:field:FIELD}}` placeholders, filled from the vault when a run is made (never when the profile is saved). `{{session:...}}` and malformed placeholders are refused. The items are credentials of the request: the agent key's `credentials` policy must allow them (after the rule matched; the refusal names the profile, not the item), and they count for the approval decision below.
 - `cwd`: an absolute path with no `.`, `..` or empty component, at most 4096 bytes, that is not a protected path of the target or under one.
 - `pin_env`: `set`, variables that are always set to a literal (no placeholder: a secret goes in `env`), such as `TF_LOG`, `ANSIBLE_DEBUG` or `CURL_HOME`; and `unset`, names that are always removed. A name appears in only one of `env`, `pin_env.set` and `pin_env.unset`.
 - `redact`: extra patterns or JSON field names to remove from the output (see "Output"). Not built yet (#101).

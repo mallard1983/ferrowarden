@@ -35,6 +35,8 @@ use serde_json::Value;
 
 use super::rules::Kind;
 use crate::approvals::{needs, required_items, ApprovalNeed};
+use crate::events::schema::{MAX_CREDENTIAL_LABELS, MAX_FIELD_CHARS};
+use crate::events::truncate;
 use crate::policy::KeyPolicy;
 
 /// What the decision for a request is.
@@ -53,10 +55,28 @@ impl Decision {
         self.write_rule || !self.needs.is_empty()
     }
 
-    /// The credentials as the events and approvals write them
-    /// (`{ "credential": ..., "reasons": [...] }` for each).
-    pub fn needs_json(&self) -> Vec<Value> {
-        self.needs.iter().map(ApprovalNeed::to_json).collect()
+    /// The credentials as the events write them (`{ "credential": ...,
+    /// "reasons": [...] }` for each), bounded: at most
+    /// [`MAX_CREDENTIAL_LABELS`] entries, as an event's credential list is,
+    /// each name cut to [`MAX_FIELD_CHARS`], so that the event stays within
+    /// one syslog datagram however many items stdin names. The second value
+    /// is how many entries were left out. [`Decision::required`] and
+    /// `write_rule` are of the whole decision, never of this list.
+    pub fn needs_json(&self) -> (Vec<Value>, usize) {
+        let shown = self
+            .needs
+            .iter()
+            .take(MAX_CREDENTIAL_LABELS)
+            .map(|n| {
+                let mut v = n.to_json();
+                v["credential"] = Value::from(truncate(&n.item, MAX_FIELD_CHARS));
+                v
+            })
+            .collect();
+        (
+            shown,
+            self.needs.len().saturating_sub(MAX_CREDENTIAL_LABELS),
+        )
     }
 }
 

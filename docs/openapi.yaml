@@ -3410,7 +3410,7 @@ components:
         env:
           type: object
           maxProperties: 64
-          description: Variables to set. A value is literal text that may hold `{{vault:NAME}}` or `{{vault:NAME.field}}` placeholders, filled from the vault when a run is made. `{{session:...}}` and malformed placeholders are refused. The items are credentials of the request, subject to the key's policy and the approval decision.
+          description: Variables to set. A value is literal text that may hold `{{vault:NAME}}` or `{{vault:NAME:field:FIELD}}` placeholders, filled from the vault when a run is made. `{{session:...}}` and malformed placeholders are refused. The items are credentials of the request, subject to the key's policy and the approval decision.
           additionalProperties:
             type: string
             maxLength: 4096

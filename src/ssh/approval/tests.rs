@@ -24,7 +24,7 @@ fn a_read_rule_with_read_credentials_is_not_held() {
         &fields(&[("key", false), ("token", false)]),
     );
     assert!(!d.write_rule && d.needs.is_empty() && !d.required());
-    assert!(d.needs_json().is_empty());
+    assert_eq!(d.needs_json(), (vec![], 0));
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn a_read_rule_on_a_write_target_is_held_through_the_key_item() {
     );
     assert!(!d.write_rule && d.required());
     assert_eq!(
-        d.needs_json(),
+        d.needs_json().0,
         [json!({ "credential": "docker1_rw", "reasons": ["vault_field"] })]
     );
 }
@@ -59,13 +59,13 @@ fn the_key_policy_holds_a_read_rule_for_any_credential_it_names() {
     );
     assert!(d.required());
     assert_eq!(
-        d.needs_json(),
+        d.needs_json().0,
         [json!({ "credential": "vault_token", "reasons": ["key_policy"] })]
     );
     // Both sources on one item: both reasons, neither exempts the other.
     let d = decide(Kind::Read, &policy(&["key"]), &fields(&[("key", true)]));
     assert_eq!(
-        d.needs_json(),
+        d.needs_json().0,
         [json!({ "credential": "key", "reasons": ["vault_field", "key_policy"] })]
     );
 }
@@ -79,4 +79,31 @@ fn needs_are_sorted_by_item_name() {
     );
     let names: Vec<&str> = d.needs.iter().map(|n| n.item.as_str()).collect();
     assert_eq!(names, ["aa", "zz"]);
+}
+
+#[test]
+fn the_event_list_is_bounded_and_says_how_many_it_left_out() {
+    // 100 items that need approval, one with a name past the field limit:
+    // the event shows 64, each name cut, and counts the other 36. The
+    // decision itself is of all of them.
+    let long = "x".repeat(500);
+    let mut items: Vec<(String, bool)> = (0..99).map(|i| (format!("item{i:03}"), true)).collect();
+    items.push((long.clone(), true));
+    let map: BTreeMap<String, bool> = items.into_iter().collect();
+    let d = decide(Kind::Read, &policy(&[]), &map);
+    assert_eq!(d.needs.len(), 100);
+    assert!(d.required());
+    let (shown, omitted) = d.needs_json();
+    assert_eq!((shown.len(), omitted), (MAX_CREDENTIAL_LABELS, 36));
+    for v in &shown {
+        assert!(v["credential"].as_str().unwrap().chars().count() <= MAX_FIELD_CHARS);
+    }
+    // Sorted by name, so the long one (`x...`) is past the cut; cut on its own.
+    let one = decide(Kind::Read, &policy(&[]), &fields(&[(long.as_str(), true)]));
+    let (shown, omitted) = one.needs_json();
+    assert_eq!(omitted, 0);
+    assert_eq!(
+        shown[0]["credential"].as_str().unwrap(),
+        truncate(&long, MAX_FIELD_CHARS)
+    );
 }
