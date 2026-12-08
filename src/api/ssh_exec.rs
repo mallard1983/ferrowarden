@@ -26,17 +26,30 @@
 //! 7. the rules ([`rules::match_rule`]), in this order: the hard-coded
 //!    refusals (`ssh_command_forbidden`), the target's protected paths
 //!    (`ssh_path_protected`), then the target's rules, first match wins (no
-//!    match is `ssh_no_rule`). A command a rule allows is refused with
-//!    `ssh_not_available` until the run path exists (#97, #98).
+//!    match is `ssh_no_rule`);
+//! 8. for a match, the credentials of the profile the rule names (the items
+//!    of its `env`) against the agent key's policy: they depend on the rule,
+//!    so they are checked after it. The refusal names the profile and the
+//!    target, not the item, which the agent did not send;
+//! 9. for a match, the **approval decision** ([`approval`]): the credential
+//!    map (no value) says which of the request's credentials (the target's
+//!    key item, those of stdin and of the profile) exist and which carry
+//!    `ferrowarden_approval`, and with the rule's kind and the key's policy
+//!    that decides whether the request would be held for a person's
+//!    approval. An item the map does not hold is refused as a forward
+//!    refuses it. The decision is recorded in the event. **The hold itself
+//!    does not exist yet** (the next step of #19): a request that gets this
+//!    far is refused with `ssh_not_available` whatever the decision says,
+//!    until the hold and the run path exist (#97, #98).
 //!
 //! No value is fetched and the vault is not asked for the target's SSH key
-//! before the last step, which is why a request that has none of the first
-//! six problems still never touches either.
+//! at any step, which is why a request never touches either: step 9 reads
+//! the credential map, the metadata Ferrowarden already holds.
 //!
 //! One `ssh_exec` event is written for every request that got past
 //! authentication and had a body to read, refused ones included: the target,
-//! the command, the credential names (the key item and those in stdin) and
-//! the outcome. Never stdin, environment values or output. A body that
+//! the command, the credential names (the key item, those in stdin and those
+//! of the rule's profile) and the outcome. Never stdin, environment values or output. A body that
 //! cannot be parsed gets a `request_rejected` event instead, exactly as for
 //! `POST /v1/forward`: there is no command to describe.
 //!
@@ -48,14 +61,15 @@
 //! secret in the log too). The event records only `args`, how
 //! many arguments followed the program (a number); when a rule matched it
 //! also records which one: its place in the target's list, the program as
-//! the rule names it, and its kind (not the rest of the rule's text, which
-//! may hold a literal argument the operator wrote). Agents pass
+//! the rule names it, its kind and the name of its profile (not the rest of
+//! the rule's text, which may hold a literal argument the operator wrote),
+//! and the approval decision. Never the profile's variables or their values. Agents pass
 //! secrets as `{{vault:...}}` placeholders in stdin, never in argv.
 
 use axum::{extract::State, http::HeaderMap, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -66,6 +80,8 @@ use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::proxy::placeholder::{self, Collected, Placeholder};
+use crate::proxy::substitute::SSH_KEY_NOT_A_PLACEHOLDER;
+use crate::ssh::approval::{self, Decision};
 use crate::ssh::exec::{
     ExecOutcome, DEFAULT_TIMEOUT_SECS, MAX_ARGV, MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
 };
@@ -73,6 +89,9 @@ use crate::ssh::frame::ExitStatus;
 use crate::ssh::rules;
 use crate::ssh::targets::{self, name_for_event, Target};
 use crate::state::{AgentKey, AppState};
+use crate::vault::model::ItemKind;
+use crate::vault::ssh_key::{ssh_key_access, SshKeyError};
+use crate::vault::CredentialMap;
 
 const ENDPOINT: &str = "/v1/ssh/exec";
 
@@ -146,10 +165,14 @@ struct Audit {
     /// How many arguments followed the program.
     args: usize,
     timeout_secs: Option<u64>,
-    /// The target's key item, then the credentials of stdin: names only.
+    /// The target's key item, then the credentials of stdin, then those of
+    /// the rule's profile: names only.
     credentials: Vec<String>,
     /// The rule that allowed the command, once one did.
     rule: Option<rules::RuleMatch>,
+    /// Whether the request would be held for approval, and why, once a rule
+    /// allowed it and the credentials were looked up.
+    decision: Option<Decision>,
     /// The version of the target the request was checked against, once it
     /// was found: which policy decided, even if the target changes before
     /// the event is read.
@@ -196,9 +219,11 @@ pub async fn exec(
 /// Every check of a request, in order. The error is why it may not run.
 ///
 /// `Infallible` is the type's way of saying that no request is admitted
-/// today. When the hard gate (#97) and the wrapper (#98) land, this returns
-/// what the run needs (the target, the key item, the rule, the placeholders
-/// to fetch) and the handler calls the run path with it.
+/// today. When the hold (the rest of #19), the hard gate (#97) and the
+/// wrapper (#98) land, this returns what the run needs (the target, the key
+/// item, the rule and its profile, the approval decision, the placeholders
+/// to fetch) and the handler holds the request or calls the run path with
+/// it.
 async fn admit(
     state: &Arc<AppState>,
     agent: &AgentKey,
@@ -256,16 +281,137 @@ async fn admit(
 
     // Nothing has been fetched, and the vault has not been asked for the SSH
     // key. The rules decide next.
-    match rules::match_rule(&target, &payload.argv, payload.stdin.is_some()) {
-        Err(refusal) => Err(refusal.into_error(&target)),
-        // A rule allows the command, and it is recorded, but nothing runs
-        // until the hard gate (#97) and the wrapper (#98) exist: the run path
-        // is not wired, on purpose, and there is no setting that wires it.
-        Ok(rule) => {
-            audit.rule = Some(rule);
-            Err(FerroError::SshNotAvailable)
+    let rule = match rules::match_rule(&target, &payload.argv, payload.stdin.is_some()) {
+        Err(refusal) => return Err(refusal.into_error(&target)),
+        Ok(rule) => rule,
+    };
+    let (kind, profile_name) = (rule.kind, rule.profile.clone());
+    audit.rule = Some(rule);
+
+    // The credentials of the rule's profile depend on the rule, so they are
+    // checked against the key's policy now, as those of stdin were. The
+    // refusal names the profile: the agent never sent these items.
+    let mut profile_items: Vec<Placeholder> = Vec::new();
+    if let Some(name) = &profile_name {
+        // `from_spec` checked that every profile a rule names exists.
+        if let Some(profile) = target.profiles.get(name) {
+            for p in profile.placeholders() {
+                let label = p.label();
+                if recorded.insert(label.clone()) {
+                    audit.credentials.push(label);
+                }
+                if !agent.policy.allows_credential(&p.item) {
+                    return Err(FerroError::CredentialOutOfScope(format!(
+                        "a credential of profile {name} of SSH target {}",
+                        target.name
+                    )));
+                }
+                profile_items.push(p.clone());
+            }
         }
     }
+
+    // Which of the request's credentials exist and carry the approval field,
+    // from the credential map alone: no value is fetched and the vault is not
+    // asked for the key. With the rule's kind and the key's policy that is
+    // the approval decision.
+    let vault_field = approval_fields(
+        state,
+        &target,
+        &stdin_placeholders,
+        profile_name.as_deref(),
+        &profile_items,
+    )
+    .await?;
+    audit.decision = Some(approval::decide(kind, &agent.policy, &vault_field));
+
+    // A rule allows the command, and the request is recorded with the
+    // decision, but nothing runs: the hold is the next step of #19 (it will
+    // use `audit.decision`: a request that needs approval is held, one that
+    // does not goes on), and the run path waits for the hard gate (#97) and
+    // the wrapper (#98). Whatever the decision says, the answer is the same
+    // refusal; there is no setting that wires the run path.
+    Err(FerroError::SshNotAvailable)
+}
+
+/// For every credential of a matched request, whether its vault item carries
+/// `ferrowarden_approval`, read from the credential map. An item the map does
+/// not hold is refused as a forward refuses it (unknown, ambiguous, re-prompt
+/// on, or an SSH key used as a placeholder), and the refusal names what the
+/// agent knows: a placeholder it sent, else the target or the profile.
+async fn approval_fields(
+    state: &Arc<AppState>,
+    target: &Target,
+    stdin: &BTreeSet<Placeholder>,
+    profile: Option<&str>,
+    profile_items: &[Placeholder],
+) -> FerroResult<BTreeMap<String, bool>> {
+    // The map is cleared when the vault locks: nothing can be said then.
+    if state.is_locked().await {
+        return Err(FerroError::VaultLocked);
+    }
+    let credentials = state.credentials.read().await;
+    let mut fields: BTreeMap<String, bool> = BTreeMap::new();
+    let key_label = format!("the key of SSH target {}", target.name);
+    let key = ssh_key_access(&credentials, &target.key)
+        .map_err(|e| key_error(&e, &key_label))?
+        .approval_required;
+    fields.insert(target.key.clone(), key);
+    for p in stdin {
+        let flag = item_field(&credentials, target, p, &p.label())?;
+        *fields.entry(p.item.clone()).or_insert(false) |= flag;
+    }
+    if let Some(name) = profile {
+        let shown = format!(
+            "a credential of profile {name} of SSH target {}",
+            target.name
+        );
+        for p in profile_items {
+            let flag = item_field(&credentials, target, p, &shown)?;
+            *fields.entry(p.item.clone()).or_insert(false) |= flag;
+        }
+    }
+    Ok(fields)
+}
+
+/// The error for a key item the vault cannot give, naming the target and
+/// never the item.
+fn key_error(e: &SshKeyError, shown: &str) -> FerroError {
+    match e {
+        SshKeyError::NotFound(_) => FerroError::CredentialNotFound(shown.to_string()),
+        SshKeyError::Ambiguous(_) => FerroError::AmbiguousCredential(shown.to_string()),
+        SshKeyError::Reprompt(_) => FerroError::RepromptRequired(shown.to_string()),
+        _ => FerroError::SshFailed(format!(
+            "{shown} is not an SSH key Ferrowarden can use: ask the operator to check the item"
+        )),
+    }
+}
+
+/// Whether the item of placeholder `p` carries `ferrowarden_approval`, or the
+/// reason it cannot be used (as `check_credentials` of a forward says it).
+/// `shown` is how the refusal names it.
+fn item_field(
+    credentials: &CredentialMap,
+    target: &Target,
+    p: &Placeholder,
+    shown: &str,
+) -> FerroResult<bool> {
+    let entry = match credentials.get(&p.item).map(Vec::as_slice) {
+        None | Some([]) => return Err(FerroError::UnknownPlaceholder(shown.to_string())),
+        Some([one]) => one,
+        Some(_) => return Err(FerroError::AmbiguousCredential(shown.to_string())),
+    };
+    if entry.reprompt {
+        return Err(FerroError::RepromptRequired(shown.to_string()));
+    }
+    if entry.kind == ItemKind::SshKey {
+        return Err(FerroError::CredentialHostNotAllowed {
+            name: shown.to_string(),
+            host: target.host.clone(),
+            reason: SSH_KEY_NOT_A_PLACEHOLDER.to_string(),
+        });
+    }
+    Ok(entry.approval_required)
 }
 
 /// The command as a program could be started with it: a program, no NUL,
@@ -345,6 +491,21 @@ fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent
             // would not want in every sink of every run's event.
             .detail_str("rule_program", &rule.program)
             .detail_str("rule_kind", rule.kind.as_str());
+        // The profile's name, a name the operator chose: never its variables
+        // or their values.
+        if let Some(profile) = &rule.profile {
+            event = event.detail_str("profile", profile);
+        }
+    }
+    // Whether the request would be held for a person's approval, once the
+    // hold exists (the next step of #19): the rule is a write, or credentials
+    // need approval, each with its reasons (`vault_field`, `key_policy`).
+    // Item names and fixed codes only.
+    if let Some(decision) = &audit.decision {
+        event = event
+            .detail("approval_required", decision.required())
+            .detail("write_rule", decision.write_rule)
+            .detail("approval", Value::Array(decision.needs_json()));
     }
     event
 }

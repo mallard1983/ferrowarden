@@ -23,6 +23,7 @@ fn spec(allow: &str) -> RuleSpec {
         allow: allow.into(),
         kind: None,
         stdin: false,
+        profile: None,
     }
 }
 
@@ -46,6 +47,7 @@ fn target_with(rules: &[RuleSpec], protected: &[&str]) -> Target {
         profile: None,
         rules: rules.to_vec(),
         protected_paths: protected.iter().map(|p| p.to_string()).collect(),
+        profiles: Default::default(),
     };
     Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()
 }
@@ -324,6 +326,7 @@ fn a_request_with_stdin_matches_only_a_rule_that_takes_stdin() {
         allow: "tee /var/log/x".into(),
         kind: None,
         stdin: true,
+        profile: None,
     })
     .unwrap();
     let a = argv(&["tee", "/var/log/x"]);
@@ -343,6 +346,7 @@ fn a_rule_is_a_write_unless_marked_read() {
         allow: "ls".into(),
         kind: Some(Kind::Read),
         stdin: false,
+        profile: None,
     })
     .unwrap();
     assert_eq!(read.kind, Kind::Read);
@@ -801,6 +805,7 @@ fn an_interpreter_rule_never_takes_stdin() {
             allow: format!("{name} /opt/jobs/run.sh"),
             kind: None,
             stdin: true,
+            profile: None,
         })
         .unwrap_err();
         assert!(e.contains("never allows"), "{name}: {e}");
@@ -1327,6 +1332,7 @@ fn the_first_matching_rule_decides_and_carries_what_the_event_records() {
                 allow: "ls **".into(),
                 kind: Some(Kind::Read),
                 stdin: false,
+                profile: None,
             },
             spec("ls /srv"),
         ],
@@ -1339,7 +1345,8 @@ fn the_first_matching_rule_decides_and_carries_what_the_event_records() {
             index: 0,
             allow: "ls -l".into(),
             kind: Kind::Write,
-            program: "ls".into()
+            program: "ls".into(),
+            profile: None,
         }
     );
     let m = match_rule(&t, &argv(&["ls", "/srv"]), false).unwrap();
@@ -1411,6 +1418,7 @@ fn a_request_with_stdin_needs_a_rule_that_takes_it() {
                 allow: "tee /y".into(),
                 kind: None,
                 stdin: true,
+                profile: None,
             },
         ],
         &[],
@@ -1497,4 +1505,98 @@ fn a_rule_may_not_hold_a_placeholder() {
         assert!(refused(allow).contains("a rule may not hold"), "{allow}");
     }
     rule("echo '{' '}'");
+}
+
+// ── Profiles ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_rule_may_name_a_profile_and_the_match_carries_it() {
+    let mut spec_with = spec("ls **");
+    spec_with.profile = Some("tf-read".into());
+    let r = Rule::compile(&spec_with).unwrap();
+    assert_eq!(r.profile.as_deref(), Some("tf-read"));
+    assert_eq!(r.to_spec().profile.as_deref(), Some("tf-read"));
+    assert_eq!(rule("ls **").profile, None);
+    assert_eq!(rule("ls **").to_spec().profile, None);
+
+    // `target_with` has no profiles, so build the match on the rule itself:
+    // the first match's profile is the rule's.
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let t = Target::from_spec(
+        &TargetSpec {
+            name: "t".into(),
+            host: "t.lab".into(),
+            port: 22,
+            user: "agent".into(),
+            key: "t_ssh".into(),
+            host_keys: vec![pin.public_key().to_openssh().unwrap()],
+            profile: None,
+            rules: vec![
+                RuleSpec {
+                    profile: Some("p".into()),
+                    ..spec("ls **")
+                },
+                spec("cat **"),
+            ],
+            protected_paths: vec![],
+            profiles: std::collections::BTreeMap::from([("p".to_string(), Default::default())]),
+        },
+        Profile::Compatible,
+        Source::Api,
+        None,
+    )
+    .unwrap();
+    let m = match_rule(&t, &argv(&["ls", "-l"]), false).unwrap();
+    assert_eq!((m.index, m.profile.as_deref()), (0, Some("p")));
+    let m = match_rule(&t, &argv(&["cat", "x"]), false).unwrap();
+    assert_eq!((m.index, m.profile), (1, None));
+}
+
+#[test]
+fn a_profile_name_that_cannot_be_one_is_refused_and_null_is_rejected() {
+    for bad in ["", "a b", "a/b", &"n".repeat(65)] {
+        let mut s = spec("ls");
+        s.profile = Some(bad.to_string());
+        let e = Rule::compile(&s).unwrap_err();
+        assert!(e.contains("profile is the name of a profile"), "{bad}: {e}");
+    }
+    assert!(serde_json::from_str::<RuleSpec>(r#"{"allow":"ls","profile":null}"#).is_err());
+    let ok: RuleSpec = serde_json::from_str(r#"{"allow":"ls","profile":"p"}"#).unwrap();
+    assert_eq!(ok.profile.as_deref(), Some("p"));
+    // Left out, none, and not written out.
+    let none: RuleSpec = serde_json::from_str(r#"{"allow":"ls"}"#).unwrap();
+    assert_eq!(none.profile, None);
+    assert!(serde_json::to_value(&none)
+        .unwrap()
+        .get("profile")
+        .is_none());
+}
+
+#[test]
+fn a_protected_cwd_is_the_path_or_under_it_and_nothing_else() {
+    let patterns = parse_protected(&[
+        "/opt/stacks/*/.env".to_string(),
+        "/srv/**/secrets".to_string(),
+    ])
+    .unwrap();
+    for cwd in [
+        "/opt/stacks/a/.env",
+        "/opt/stacks/a/.env/sub",
+        "/srv/secrets",
+        "/srv/x/y/secrets/z",
+    ] {
+        assert!(cwd_is_protected(&patterns, cwd), "{cwd}");
+    }
+    for cwd in [
+        "/",
+        "/opt",
+        "/opt/stacks",
+        "/opt/stacks/a",
+        "/opt/stacks/a/.envrc",
+        "/srv",
+        "/srv/secretsx",
+    ] {
+        assert!(!cwd_is_protected(&patterns, cwd), "{cwd}");
+    }
+    assert!(!cwd_is_protected(&[], "/anything"));
 }

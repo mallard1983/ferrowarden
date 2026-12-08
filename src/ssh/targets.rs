@@ -5,8 +5,10 @@
 //! A target is a name, the host, port and user, the vault item that holds the
 //! SSH key, one or more **pinned host keys**, optionally a crypto profile
 //! stricter than the `ssh` class of `[crypto]`, and the **rules** that say what
-//! an agent may run on it and the **protected paths** no command may name
-//! ([`super::rules`], #19). A target with no rules allows nothing.
+//! an agent may run on it, the **protected paths** no command may name
+//! ([`super::rules`], #19) and the **profiles** a rule runs with (environment
+//! and working directory, [`super::profiles`]). A target with no rules allows
+//! nothing.
 //!
 //! * **A host key is never learned.** The pins are typed in by the operator
 //!   (`ssh-ed25519 AAAA…`, the line of `ssh-keyscan` or of
@@ -54,14 +56,16 @@
 //! start, and a create that clashes with a target of the configuration file
 //! is a `409`.
 //!
-//! Rules and protected paths are checked when a target is saved and again
-//! whenever the store is read (a rule the hard-coded list forbids fails the
-//! load, as a pin the profile refuses does). The `PATCH` of either replaces
-//! the whole list.
+//! Rules, protected paths and profiles are checked when a target is saved and
+//! again whenever the store is read (a rule the hard-coded list forbids, or a
+//! profile that sets a refused variable, fails the load, as a pin the crypto
+//! profile refuses does). The `PATCH` of any of them replaces the whole
+//! list (for `profiles`, the whole map).
 //!
 //! SSH execution itself is not available yet: targets can be defined and
 //! listed, and nothing runs on them until `POST /v1/ssh/exec` (#17).
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -75,6 +79,7 @@ use crate::durability::{Durability, Store};
 use crate::net::host_key;
 use crate::tls::Profile;
 
+use super::profiles::{self, ExecProfile, ProfileSpec};
 use super::rules::{self, PathPattern, Rule, RuleSpec};
 
 /// The most targets the store holds (the configuration file's and the
@@ -162,6 +167,11 @@ pub struct TargetSpec {
     /// none.
     #[serde(default)]
     pub protected_paths: Vec<String>,
+    /// What a rule runs with, by name (`[ssh.targets.profiles.NAME]`): see
+    /// [`super::profiles`]. Left out, none: every rule runs with an empty
+    /// environment. (Not to be confused with `profile`, the crypto profile.)
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileSpec>,
 }
 
 /// A target that passed every check.
@@ -182,6 +192,9 @@ pub struct Target {
     pub rules: Arc<[Rule]>,
     /// The protected path patterns, with the text they were written as.
     pub protected: Arc<[PathPattern]>,
+    /// The profiles rules run with, by name. Every profile a rule names is
+    /// here. Shared, as the rules are.
+    pub profiles: Arc<BTreeMap<String, ExecProfile>>,
     pub source: Source,
     /// When the API made it; `None` for the configuration file's.
     pub created_at: Option<DateTime<Utc>>,
@@ -192,9 +205,9 @@ pub struct Target {
 }
 
 /// The most a target's policy may take as an event writes it: the JSON of its
-/// `rules` (every member, escaping included) and `protected_paths`
-/// (`policy_json_len`). The change event of a target records both,
-/// before and after, and an event goes to UDP syslog as one datagram (at
+/// `rules` (every member, escaping included), `protected_paths` and
+/// `profiles` (`policy_json_len`). The change event of a target records all
+/// three, before and after, and an event goes to UDP syslog as one datagram (at
 /// most 65,507 bytes): two of these, the rest of the target (at most
 /// [`MAX_PINS`] fingerprints) and the event's envelope stay inside one.
 pub const MAX_POLICY_BYTES: usize = 24 * 1024;
@@ -232,10 +245,21 @@ impl Target {
         let pins = parse_pins(&spec.host_keys, profile)?;
         let rules = rules::compile_all(&spec.rules)?;
         let protected = rules::parse_protected(&spec.protected_paths)?;
-        let policy_bytes = policy_json_len(&rules, &spec.protected_paths);
+        let profiles = profiles::compile_all(&spec.name, &spec.profiles, &protected)?;
+        for (i, rule) in rules.iter().enumerate() {
+            if let Some(name) = &rule.profile {
+                if !profiles.contains_key(name) {
+                    return Err(format!(
+                        "rules[{i}]: profile {name} is not a profile of target {}: define it under profiles first",
+                        spec.name
+                    ));
+                }
+            }
+        }
+        let policy_bytes = policy_json_len(&rules, &spec.protected_paths, &profiles);
         if policy_bytes > MAX_POLICY_BYTES {
             return Err(format!(
-                "rules and protected_paths take {policy_bytes} bytes as JSON, more than a target may ({MAX_POLICY_BYTES}): a change event records them before and after, and must fit one syslog datagram"
+                "rules, protected_paths and profiles take {policy_bytes} bytes as JSON, more than a target may ({MAX_POLICY_BYTES}): a change event records them before and after, and must fit one syslog datagram"
             ));
         }
         Ok(Self {
@@ -248,6 +272,7 @@ impl Target {
             profile: spec.profile,
             rules: rules.into(),
             protected: protected.into(),
+            profiles: Arc::new(profiles),
             source,
             created_at,
             revision: 0,
@@ -278,6 +303,7 @@ impl Target {
             "profile": self.profile.map(Profile::name),
             "rules": self.rule_specs(),
             "protected_paths": self.protected_path_lines(),
+            "profiles": self.profile_specs(),
             "source": self.source.name(),
             "created_at": self.created_at,
             "revision": self.revision,
@@ -289,6 +315,14 @@ impl Target {
     /// the version.
     pub fn rule_specs(&self) -> Vec<RuleSpec> {
         self.rules.iter().map(Rule::to_spec).collect()
+    }
+
+    /// The profiles as they were written, by name.
+    pub fn profile_specs(&self) -> BTreeMap<String, ProfileSpec> {
+        self.profiles
+            .iter()
+            .map(|(name, p)| (name.clone(), p.to_spec()))
+            .collect()
     }
 
     /// The protected path patterns as they were written.
@@ -344,6 +378,9 @@ impl Target {
         if self.protected != other.protected {
             changed.push("protected_paths");
         }
+        if self.profiles != other.profiles {
+            changed.push("profiles");
+        }
         changed
     }
 
@@ -359,18 +396,27 @@ impl Target {
             profile: self.profile,
             rules: self.rule_specs(),
             protected_paths: self.protected_path_lines(),
+            profiles: self.profile_specs(),
         }
     }
 }
 
-/// The length of `{"rules":[...],"protected_paths":[...]}` as the API and
-/// the change events write them ([`Rule::to_spec`]: `kind` always, `stdin`
-/// when true).
-fn policy_json_len(rules: &[Rule], protected_paths: &[String]) -> usize {
+/// The length of `{"rules":[...],"protected_paths":[...],"profiles":{...}}`
+/// as the API and the change events write them ([`Rule::to_spec`]: `kind`
+/// always, `stdin` when true, `profile` when there is one; a profile's members
+/// when not empty).
+fn policy_json_len(
+    rules: &[Rule],
+    protected_paths: &[String],
+    profiles: &BTreeMap<String, ExecProfile>,
+) -> usize {
     let specs: Vec<RuleSpec> = rules.iter().map(Rule::to_spec).collect();
+    let profiles: BTreeMap<&String, ProfileSpec> =
+        profiles.iter().map(|(n, p)| (n, p.to_spec())).collect();
     serde_json::to_vec(&serde_json::json!({
         "rules": specs,
         "protected_paths": protected_paths,
+        "profiles": profiles,
     }))
     .map_or(usize::MAX, |v| v.len())
 }
@@ -579,6 +625,9 @@ struct StoredTarget {
     rules: Vec<RuleSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     protected_paths: Vec<String>,
+    /// Absent in a file written before profiles existed: none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    profiles: BTreeMap<String, ProfileSpec>,
     created_at: DateTime<Utc>,
     /// Absent in a file written before it existed: 0.
     #[serde(default)]
@@ -590,12 +639,13 @@ impl StoredTarget {
         TargetSpec {
             rules: self.rules.clone(),
             protected_paths: self.protected_paths.clone(),
+            profiles: self.profiles.clone(),
             ..self.spec_without_policy()
         }
     }
 
-    /// [`Self::spec`] without the rules and protected paths, which are not
-    /// copied: for a lookup of another target ([`TargetStore::get`]).
+    /// [`Self::spec`] without the rules, protected paths and profiles, which
+    /// are not copied: for a lookup of another target ([`TargetStore::get`]).
     fn spec_without_policy(&self) -> TargetSpec {
         TargetSpec {
             name: self.name.clone(),
@@ -607,6 +657,7 @@ impl StoredTarget {
             profile: self.profile,
             rules: Vec::new(),
             protected_paths: Vec::new(),
+            profiles: BTreeMap::new(),
         }
     }
 
@@ -621,6 +672,7 @@ impl StoredTarget {
             profile: target.profile,
             rules: target.rule_specs(),
             protected_paths: target.protected_path_lines(),
+            profiles: target.profile_specs(),
             created_at: target.created_at.unwrap_or(now),
             revision: target.revision,
         }
@@ -774,6 +826,8 @@ pub struct TargetPatch {
     pub rules: Option<Vec<RuleSpec>>,
     /// Replaces the whole list of protected path patterns.
     pub protected_paths: Option<Vec<String>>,
+    /// Replaces the whole map of profiles.
+    pub profiles: Option<BTreeMap<String, ProfileSpec>>,
 }
 
 impl TargetPatch {
@@ -805,6 +859,9 @@ impl TargetPatch {
         }
         if let Some(paths) = &self.protected_paths {
             spec.protected_paths = paths.clone();
+        }
+        if let Some(profiles) = &self.profiles {
+            spec.profiles = profiles.clone();
         }
         spec
     }

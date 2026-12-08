@@ -22,6 +22,7 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ use crate::durability::Durability;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
+use crate::ssh::profiles::ProfileSpec;
 use crate::ssh::rules::RuleSpec;
 use crate::ssh::targets::{
     self, name_for_event, StoreError, Target, TargetPatch, TargetSpec, TargetStore,
@@ -71,6 +73,10 @@ pub struct PatchTargetRequest {
     /// Replaces the whole list of protected path patterns.
     #[serde(default, deserialize_with = "crate::policy::some_not_null")]
     pub protected_paths: Option<Vec<String>>,
+    /// Replaces the whole map of profiles; `{}` removes them all (a rule
+    /// that names one must be changed in the same request).
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub profiles: Option<BTreeMap<String, ProfileSpec>>,
     /// Optional: the target's `version` as the caller read it. When present
     /// and the target is no longer that version, nothing is changed and the
     /// answer is `409 ssh_target_changed`. Absent: no check. `null` is
@@ -109,6 +115,7 @@ impl PatchTargetRequest {
             profile: self.profile,
             rules: self.rules,
             protected_paths: self.protected_paths,
+            profiles: self.profiles,
         };
         (patch, self.base)
     }
@@ -154,6 +161,7 @@ async fn view(state: &AppState, t: &Target) -> Value {
         "profile": t.profile.map(Profile::name),
         "rules": t.rule_specs(),
         "protected_paths": t.protected_path_lines(),
+        "profiles": t.profile_specs(),
         "effective_profile": t.effective_profile(state.ssh_targets.class_profile()).name(),
         "source": t.source.name(),
         "created_at": t.created_at,
@@ -176,10 +184,13 @@ fn event_shape(t: &Target) -> Value {
         "key": t.key,
         "host_keys": t.fingerprints(),
         "profile": t.profile.map(Profile::name),
-        // What the operator wrote: command patterns and path patterns, never
-        // anything an agent sent.
+        // What the operator wrote: command patterns, path patterns and
+        // profiles (variable names and values as written, which are literal
+        // text or `{{vault:...}}` placeholders, never a secret's value),
+        // never anything an agent sent.
         "rules": t.rule_specs(),
         "protected_paths": t.protected_path_lines(),
+        "profiles": t.profile_specs(),
         // What an `ssh_exec` event names as `target_version`: the policy
         // that decided a request is the one of this snapshot.
         "version": t.version(),
@@ -475,7 +486,7 @@ pub async fn patch_target(
     };
     if patch.is_empty() {
         let e = FerroError::InvalidRequest(
-            "nothing to change: send at least one of host, port, user, key, host_keys, profile, rules, protected_paths"
+            "nothing to change: send at least one of host, port, user, key, host_keys, profile, rules, protected_paths, profiles"
                 .to_string(),
         );
         emit_rejected(&state.events, &ctx, None, ENDPOINT_ONE, &e);

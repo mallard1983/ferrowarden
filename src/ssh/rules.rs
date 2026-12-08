@@ -29,8 +29,10 @@
 //! rule and a host: the hard gate (#97), the checks that hold whatever the
 //! rules say (a command that would enter a protected container, a run user
 //! that is uid 0), and the `ferrowarden-exec` wrapper (#98), which enforces
-//! the same limits where the command runs. Profiles, approval and what a
-//! run is given (#97, #98 and the rest of #19) come with the run path. There
+//! the same limits where the command runs. A rule names a profile
+//! ([`super::profiles`]: environment, working directory), and the handler
+//! decides, for a match, whether the request would be held for approval
+//! ([`super::approval`]); the hold itself and the run come after. There
 //! is no setting that turns the refusal off, on purpose: a switch an operator
 //! could flip would let a build without the gate reach a host.
 //!
@@ -46,7 +48,7 @@ mod paths;
 
 use serde::{Deserialize, Serialize};
 
-pub use paths::{parse_all as parse_protected, PathPattern};
+pub use paths::{cwd_is_protected, parse_all as parse_protected, PathPattern};
 
 use forbidden::{check_request, check_rule};
 use lang::{tokenize, Tok};
@@ -96,6 +98,16 @@ pub struct RuleSpec {
     /// only a rule that says so. Shells and interpreters never take it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stdin: bool,
+    /// The profile of the target the command runs with (its environment and
+    /// working directory, [`super::profiles`]). Left out, none: an empty
+    /// environment and no working directory. It must name a profile of the
+    /// same target. `null` is rejected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::policy::some_not_null"
+    )]
+    pub profile: Option<String>,
 }
 
 /// A rule that passed every check.
@@ -105,6 +117,8 @@ pub struct Rule {
     pub allow: String,
     pub kind: Kind,
     pub stdin: bool,
+    /// The name of the target's profile the command runs with.
+    pub profile: Option<String>,
     pattern: Vec<Tok>,
 }
 
@@ -126,10 +140,19 @@ impl Rule {
         check_rule(&pattern, spec.stdin).map_err(|why| {
             format!("this rule would allow a command Ferrowarden never allows: {why}")
         })?;
+        if let Some(profile) = &spec.profile {
+            if !super::targets::valid_name(profile) {
+                return Err(
+                    "profile is the name of a profile of the target: 1 to 64 letters, digits, '-', '_' or '.'"
+                        .to_string(),
+                );
+            }
+        }
         Ok(Self {
             allow: spec.allow.clone(),
             kind: spec.kind.unwrap_or_default(),
             stdin: spec.stdin,
+            profile: spec.profile.clone(),
             pattern,
         })
     }
@@ -156,6 +179,7 @@ impl Rule {
             allow: self.allow.clone(),
             kind: Some(self.kind),
             stdin: self.stdin,
+            profile: self.profile.clone(),
         }
     }
 }
@@ -183,6 +207,8 @@ pub struct RuleMatch {
     pub kind: Kind,
     /// The program as the rule names it.
     pub program: String,
+    /// The profile of the target the rule names, if it names one.
+    pub profile: Option<String>,
 }
 
 /// Why a command may not run.
@@ -229,6 +255,7 @@ pub fn match_rule(target: &Target, argv: &[String], has_stdin: bool) -> Result<R
             allow: rule.allow.clone(),
             kind: rule.kind,
             program: rule.program().to_string(),
+            profile: rule.profile.clone(),
         })
         .ok_or(Refusal::NoRule)
 }

@@ -30,8 +30,10 @@
 //! key exchange, so the fallback that profile allows is visible.
 
 mod algorithms;
+pub mod approval;
 pub mod exec;
 pub mod frame;
+pub mod profiles;
 pub mod rules;
 pub mod targets;
 

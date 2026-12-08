@@ -46,8 +46,8 @@
 //!   dropped, `..` resolved and never above `/`) and refused when a pattern
 //!   matches it or one of its parents. `/opt/stacks/a/../b/.env` is
 //!   `/opt/stacks/b/.env`.
-//! * **A relative candidate** has no known working directory (that is the
-//!   profile's, later), so it is placed against the **end** of each pattern:
+//! * **A relative candidate** has no known working directory (a profile's
+//!   `cwd` is the wrapper's to apply, and a rule may have none), so it is placed against the **end** of each pattern:
 //!   refused when its first components could be the tail of a protected path
 //!   (`.env`, `app/.env` and `./secrets/x` against `/opt/stacks/*/.env` and
 //!   `/srv/**/secrets`). One that still starts with `..` after normalising
@@ -311,6 +311,17 @@ fn candidates(arg: &str) -> Option<Vec<&str>> {
         return None;
     }
     Some(all)
+}
+
+/// Is `cwd`, the working directory of a profile, a path that one of
+/// `patterns` protects, or under one? `cwd` is absolute and has no `.`, `..`
+/// or empty component (the profile's own check, [`super::super::profiles`]),
+/// so its components are read as they stand. A directory *above* a protected
+/// path is not refused here: what a command names under it is checked as
+/// arguments are ([`names_protected_path`]).
+pub fn cwd_is_protected(patterns: &[PathPattern], cwd: &str) -> bool {
+    let comps: Vec<&str> = cwd.split('/').filter(|c| !c.is_empty()).collect();
+    patterns.iter().any(|p| p.covers_absolute(&comps))
 }
 
 /// Does any argument after the program of `argv` name a path that one of
