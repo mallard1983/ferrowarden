@@ -150,6 +150,10 @@ struct Audit {
     credentials: Vec<String>,
     /// The rule that allowed the command, once one did.
     rule: Option<rules::RuleMatch>,
+    /// The version of the target the request was checked against, once it
+    /// was found: which policy decided, even if the target changes before
+    /// the event is read.
+    target_version: Option<String>,
 }
 
 /// POST /v1/ssh/exec
@@ -229,6 +233,7 @@ async fn admit(
     // SSH key, as it decides every credential. The refusal names the target
     // and not the key item, which the agent did not send.
     audit.credentials.push(target.key.clone());
+    audit.target_version = Some(target.version());
     if !agent.policy.allows_credential(&target.key) {
         return Err(FerroError::CredentialOutOfScope(format!(
             "the key of SSH target {}",
@@ -327,6 +332,9 @@ fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent
         .detail("args", audit.args);
     if let Some(timeout) = audit.timeout_secs {
         event = event.detail("timeout_secs", timeout);
+    }
+    if let Some(version) = &audit.target_version {
+        event = event.detail_str("target_version", version);
     }
     // What the operator wrote, never what the agent sent.
     if let Some(rule) = &audit.rule {

@@ -404,6 +404,10 @@ async fn a_command_a_rule_allows_is_still_refused_with_ssh_not_available_and_rec
     assert_eq!(d["rule_program"], "docker");
     assert!(d.get("rule").is_none(), "the rule's text is not recorded");
     assert_eq!(d["rule_kind"], "write");
+    // Which version of the target decided, whatever it is changed to later.
+    let version = s.state.ssh_targets.get("docker1-ro").unwrap().version();
+    assert_eq!(d["target_version"], version.as_str());
+    assert!(version.starts_with("sha384:"), "{version}");
     let text = all_events_text(&s.state);
     assert!(!text.contains("--password-stdin"), "{text}");
     // A refusal ran nothing: none of what a run adds.

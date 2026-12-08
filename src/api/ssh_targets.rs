@@ -180,6 +180,9 @@ fn event_shape(t: &Target) -> Value {
         // anything an agent sent.
         "rules": t.rule_specs(),
         "protected_paths": t.protected_path_lines(),
+        // What an `ssh_exec` event names as `target_version`: the policy
+        // that decided a request is the one of this snapshot.
+        "version": t.version(),
     })
 }
 
