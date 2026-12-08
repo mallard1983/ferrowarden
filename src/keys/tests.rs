@@ -986,3 +986,29 @@ fn a_new_directory_whose_parent_cannot_be_synced_is_not_confirmed() {
     );
     assert!(!crate::durability::unconfirmed().contains(&"reminders"));
 }
+
+/// A directory the process may read but not search (`0600`) hides whether its
+/// child exists: the check reports that error on the child, rather than take
+/// the child for absent and check only the readable directory above it.
+#[cfg(unix)]
+#[test]
+fn an_ancestor_that_cannot_be_searched_is_reported_not_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    let store = blocked.join("child");
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Root, or a process with CAP_DAC_OVERRIDE, searches it anyway: then the
+    // child is simply absent, and there is nothing to test.
+    let searchable =
+        !std::fs::metadata(&store).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+    let result = open_dir_chain(&store);
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if searchable {
+        return;
+    }
+    let (failed, e) = result.unwrap_err();
+    assert_eq!(failed, store);
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+}

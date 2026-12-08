@@ -294,8 +294,8 @@ pub struct Untagged {
     /// Whether the file was rewritten: only when an entry in it was tagged
     /// `sha256:`.
     pub written: bool,
-    /// Whether the rewritten file is confirmed on disk
-    /// ([`Durability::Confirmed`] when nothing was written).
+    /// Whether the key file is confirmed on disk: its directory is synced
+    /// whether or not the file was rewritten.
     pub durability: Durability,
 }
 
@@ -347,10 +347,12 @@ pub fn untag_sha256(path: &Path) -> io::Result<Untagged> {
         }
     }
     let written = tagged > 0;
+    // A run that writes nothing still syncs the directory, under the lock: an
+    // earlier run whose sync failed is confirmed by running it again.
     let durability = if written {
         save(path, &keys)?
     } else {
-        Durability::Confirmed
+        confirm_dir_of(path)
     };
     Ok(Untagged {
         keys: keys.len(),
@@ -527,6 +529,30 @@ pub fn lock(path: &Path) -> io::Result<KeyFileLock> {
     }
 }
 
+/// Sync the directory of the file at `path`, with the directories above it
+/// ([`sync_dir_chain`]), when nothing is written: whether a file an earlier
+/// run renamed into place is now on disk.
+fn confirm_dir_of(path: &Path) -> Durability {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if let Err((d, e)) = sync_dir_chain(dir) {
+            tracing::warn!(
+                "{}: the directory {} could not be synced ({e}): after a power failure the previous version may come back",
+                path.display(),
+                d.display()
+            );
+            return Durability::Uncertain;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Durability::Confirmed
+}
+
 /// `ferrowarden keys untag-sha256`: [`untag_sha256`] on the configured key
 /// file. Run with Ferrowarden stopped, from this release's image
 /// (`docker compose run --rm --no-deps ferrowarden keys untag-sha256`).
@@ -573,7 +599,14 @@ pub fn run_cli_at(
         );
         return 1;
     };
-    match untag_sha256(path) {
+    let result = untag_sha256(path);
+    if result.as_ref().is_ok_and(|u| u.durability.is_uncertain()) {
+        let _ = writeln!(
+            err,
+            "ferrowarden keys: the key file's directory could not be synced: after a power failure the previous file may come back. Check the disk, and run this again before starting 0.3.x: a run without this warning has confirmed the file."
+        );
+    }
+    match result {
         Ok(Untagged {
             keys, sha256: 0, ..
         }) => {
@@ -587,7 +620,7 @@ pub fn run_cli_at(
             keys,
             sha256,
             written,
-            durability,
+            ..
         }) => {
             let done = if written {
                 "took the sha256: tag off"
@@ -598,12 +631,6 @@ pub fn run_cli_at(
                 out,
                 "{keys} key(s); {done} the {sha256} made before 0.4.0, which work in 0.3.x. Keys made by 0.4.0 (sha384:) do not."
             );
-            if durability.is_uncertain() {
-                let _ = writeln!(
-                    err,
-                    "ferrowarden keys: the file is written, but its directory could not be synced: after a power failure the previous file may come back. Check the disk, and run this again after a restart if the tags are back."
-                );
-            }
             0
         }
         Err(e) => {
@@ -685,9 +712,10 @@ pub fn write_atomic(store: Store, path: &Path, data: &[u8]) -> io::Result<Durabi
     Ok(durability)
 }
 
-/// Sync `dir` and every directory above it on the same filesystem, deepest
-/// first, stopping after the filesystem's root (its mount point: the entry
-/// above that belongs to another filesystem). The rename lives in `dir`, and
+/// Sync `dir` and every directory above it on the same device, deepest
+/// first, stopping where the device number changes (a filesystem's mount
+/// point; a bind mount of a directory whose parent is on the same device
+/// does not stop it). The rename lives in `dir`, and
 /// each directory's own entry lives in its parent, so the file is reachable
 /// after a power failure only when all of them are on disk. Checking the
 /// whole chain on every save, rather than only what this save made, means a
@@ -719,17 +747,24 @@ fn walk_dir_chain(dir: &Path, sync: bool) -> Result<(), (std::path::PathBuf, io:
     // A store directory that is not there yet is made by the first save,
     // below its nearest existing ancestor: the chain starts there, so an
     // ancestor that cannot be opened is found before that save.
-    let existing = dir
-        .ancestors()
-        .map(|a| {
-            if a.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                a
+    // Only a directory that is not there is skipped: any other error (one the
+    // process may not search, say) is reported as it is.
+    let mut existing = Path::new(".");
+    for a in dir.ancestors() {
+        let a = if a.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            a
+        };
+        match std::fs::metadata(a) {
+            Ok(_) => {
+                existing = a;
+                break;
             }
-        })
-        .find(|a| a.exists())
-        .unwrap_or(Path::new("."));
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err((a.to_path_buf(), e)),
+        }
+    }
     let mut d = std::fs::canonicalize(existing).map_err(named(existing))?;
     let device = std::fs::metadata(&d).map_err(named(&d))?.dev();
     loop {
