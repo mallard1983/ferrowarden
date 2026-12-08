@@ -332,6 +332,7 @@ fn target_for(server: &TestServer, pin: &PrivateKey) -> Target {
         profile: None,
         rules: vec![],
         protected_paths: vec![],
+        profiles: Default::default(),
     };
     Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()
 }

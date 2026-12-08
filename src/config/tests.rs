@@ -2681,6 +2681,88 @@ kind = \"read\"
 }
 
 #[test]
+fn ssh_target_profiles_are_read_from_the_configuration_file() {
+    let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
+    // Tables under the target, and inline tables: the same thing.
+    let extra = concat!(
+        "[[ssh.targets.rules]]\nallow = \"terraform plan\"\nkind = \"read\"\nprofile = \"tf-read\"\n",
+        "[ssh.targets.profiles.tf-read]\n",
+        "cwd = \"/srv/iac/sgc\"\n",
+        "env = { VAULT_TOKEN = \"{{vault:vault_ro}}\", TF_IN_AUTOMATION = \"1\" }\n",
+        "[ssh.targets.profiles.tf-read.pin_env]\n",
+        "set = { TF_LOG = \"\" }\n",
+        "unset = [\"ANSIBLE_DEBUG\"]\n",
+        "[ssh.targets.profiles.bare]\n",
+    );
+    let toml = format!(
+        "{MANUAL}{}{}",
+        ssh_target_toml("t1", "t1.lab", "agent", &ed, extra),
+        ssh_target_toml("t2", "t2.lab", "agent", &ed, ""),
+    );
+    let c = from_toml(&toml).unwrap();
+    let t = &c.ssh.targets[0];
+    assert_eq!(t.rules[0].profile.as_deref(), Some("tf-read"));
+    assert_eq!(t.profiles.len(), 2);
+    let p = &t.profiles["tf-read"];
+    assert_eq!(p.cwd.as_deref(), Some("/srv/iac/sgc"));
+    // Variable names keep their case (they are case sensitive on the target).
+    assert_eq!(p.env["VAULT_TOKEN"], "{{vault:vault_ro}}");
+    assert_eq!(p.env["TF_IN_AUTOMATION"], "1");
+    assert_eq!(p.pin_env.set["TF_LOG"], "");
+    assert_eq!(p.pin_env.unset, ["ANSIBLE_DEBUG"]);
+    assert_eq!(t.profiles["bare"], Default::default());
+    // The second target has none, and nothing leaked into it.
+    assert!(c.ssh.targets[1].profiles.is_empty());
+
+    for (bad, why) in [
+        ("[ssh.targets.profiles.p]\ncolour = \"x\"\n", "colour"),
+        ("[ssh.targets.profiles.p]\ncwd = [\"x\"]\n", "cwd"),
+        ("[ssh.targets.profiles.p.pin_env]\nx = 1\n", "x"),
+        ("[ssh.targets.profiles.p]\nenv = \"x\"\n", "env"),
+    ] {
+        let toml = format!(
+            "{MANUAL}{}",
+            ssh_target_toml("t", "t.lab", "agent", &ed, bad)
+        );
+        let err = from_toml(&toml).unwrap_err();
+        assert!(err.contains(why), "{why}: {err}");
+    }
+}
+
+#[test]
+fn startup_refuses_a_profile_that_fails_its_checks_and_names_it() {
+    let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
+    let dir = tempfile::tempdir().unwrap();
+    for (extra, why) in [
+        (
+            "[ssh.targets.profiles.p]\nenv = { LD_PRELOAD = \"/x\" }\n",
+            "profile p of target t",
+        ),
+        (
+            "[ssh.targets.profiles.p]\ncwd = \"relative\"\n",
+            "cwd must be an absolute path",
+        ),
+        (
+            "[[ssh.targets.rules]]\nallow = \"ls\"\nprofile = \"nope\"\n",
+            "rules[0]: profile nope is not a profile of target t",
+        ),
+    ] {
+        std::fs::write(
+            dir.path().join("ferrowarden.toml"),
+            ssh_target_toml("t", "t.lab", "agent", &ed, extra),
+        )
+        .unwrap();
+        let mut vars = isolated_base_vars();
+        vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+        let err = load_isolated(dir.path(), &vars).unwrap_err().to_string();
+        assert!(
+            err.contains("ssh.targets[0]") && err.contains(why),
+            "{why}: {err}"
+        );
+    }
+}
+
+#[test]
 fn startup_refuses_a_rule_the_hard_coded_list_forbids_and_names_it() {
     let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
     let dir = tempfile::tempdir().unwrap();

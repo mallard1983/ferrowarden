@@ -763,6 +763,7 @@ fn configured(key: &PublicKey) -> impl FnOnce(&mut Config) {
         profile: None,
         rules: vec![],
         protected_paths: vec![],
+        profiles: Default::default(),
     };
     move |c: &mut Config| {
         c.ssh = SshConfig {
@@ -1125,4 +1126,304 @@ async fn targets_of_the_configuration_file_are_reported_at_start_with_their_poli
             .as_str()
     );
     assert_eq!(d["after"]["host_keys"], json!([fingerprint(&key)]));
+}
+
+// ── Profiles ──────────────────────────────────────────────────────────────────
+
+fn profiles_body(pin: &PublicKey) -> serde_json::Value {
+    let mut b = body("t", "t.lab", "agent", pin);
+    b["profiles"] = json!({
+        "tf-read": {
+            "env": { "VAULT_TOKEN": "{{vault:vault_ro}}", "TF_IN_AUTOMATION": "1" },
+            "cwd": "/srv/iac/sgc",
+            "pin_env": { "set": { "TF_LOG": "" }, "unset": ["ANSIBLE_DEBUG"] },
+        },
+        "bare": {},
+    });
+    b["rules"] = json!([
+        { "allow": "terraform plan", "kind": "read", "profile": "tf-read" },
+        { "allow": "uptime" },
+    ]);
+    b["protected_paths"] = json!(["/srv/iac/sgc/secrets"]);
+    b
+}
+
+#[tokio::test]
+async fn profiles_are_made_listed_changed_and_recorded() {
+    let (app, state) = app_with_state("");
+    let (status, made) = create(&app, &profiles_body(&ed25519())).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    // The rule's profile is written back; a rule without one shows none.
+    assert_eq!(
+        made["rules"],
+        json!([
+            { "allow": "terraform plan", "kind": "read", "profile": "tf-read" },
+            { "allow": "uptime", "kind": "write" },
+        ])
+    );
+    assert_eq!(
+        made["profiles"],
+        json!({
+            "bare": {},
+            "tf-read": {
+                "env": { "TF_IN_AUTOMATION": "1", "VAULT_TOKEN": "{{vault:vault_ro}}" },
+                "cwd": "/srv/iac/sgc",
+                "pin_env": { "set": { "TF_LOG": "" }, "unset": ["ANSIBLE_DEBUG"] },
+            },
+        })
+    );
+    let listed = admin(&app, "GET", LIST, None).await.1;
+    assert_eq!(listed[0]["profiles"], made["profiles"]);
+    // The change event records the profiles in full, as written.
+    let e = &events_of(&state, "ssh_target_create")[0];
+    assert_eq!(details(e)["after"]["profiles"], made["profiles"]);
+    assert_eq!(details(e)["after"]["rules"], made["rules"]);
+
+    // A target made without them shows an empty map.
+    let (_, plain) = create(&app, &body("p", "p.lab", "agent", &ed25519())).await;
+    assert_eq!(plain["profiles"], json!({}));
+
+    // A change replaces the whole map; the version moves with it, and the
+    // event names the field and holds both sides.
+    let path = "/v1/admin/ssh/targets/t";
+    let patch = json!({
+        "profiles": { "tf-read": { "env": { "VAULT_TOKEN": "{{vault:vault_rw}}" } } }
+    });
+    let (s, j) = admin(&app, "PATCH", path, Some(&patch.to_string())).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(
+        j["profiles"], patch["profiles"],
+        "the whole map is replaced"
+    );
+    assert_ne!(j["version"], made["version"]);
+    let e = &events_of(&state, "ssh_target_change")[0];
+    assert_eq!(details(e)["changed"], json!(["profiles"]));
+    assert_eq!(details(e)["before"]["profiles"], made["profiles"]);
+    assert_eq!(details(e)["after"]["profiles"], patch["profiles"]);
+
+    // Another field leaves them alone.
+    let (_, j) = admin(&app, "PATCH", path, Some(r#"{"port":2200}"#)).await;
+    assert_eq!(j["profiles"], patch["profiles"]);
+    // `{}` removes them, once no rule names one.
+    let (s, j) = admin(
+        &app,
+        "PATCH",
+        path,
+        Some(r#"{"profiles":{},"rules":[{"allow":"uptime"}]}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["profiles"], json!({}));
+}
+
+#[tokio::test]
+async fn a_profile_or_a_rule_naming_one_that_is_refused_is_a_400_that_changes_nothing() {
+    let (app, state) = app_with_state("");
+    create(&app, &profiles_body(&ed25519())).await;
+    let before = admin(&app, "GET", LIST, None).await.1;
+    let secret = crate::test_values::random_secret();
+    let profile = |p: serde_json::Value| json!({ "profiles": { "p": p } });
+    for (patch, why) in [
+        (
+            profile(json!({ "env": { "LD_PRELOAD": secret } })),
+            "env may not set LD_PRELOAD",
+        ),
+        (
+            profile(json!({ "env": { "GIT_CONFIG_COUNT": "1" } })),
+            "GIT_CONFIG_COUNT",
+        ),
+        (
+            profile(json!({ "pin_env": { "set": { "PATH": secret } } })),
+            "pin_env.set may not set PATH",
+        ),
+        (
+            profile(json!({ "env": { "A": "{{session:login}}" } })),
+            "session",
+        ),
+        (profile(json!({ "env": { "A": "{{vault:" } })), "malformed"),
+        (
+            profile(json!({ "pin_env": { "set": { "A": "{{vault:x}}" } } })),
+            "pin_env is literal",
+        ),
+        (
+            profile(json!({ "env": { "A": "1" }, "pin_env": { "unset": ["A"] } })),
+            "variable A is named twice",
+        ),
+        (profile(json!({ "cwd": "relative" })), "absolute"),
+        (profile(json!({ "cwd": "/srv/../etc" })), "'..'"),
+        (
+            profile(json!({ "cwd": "/srv/iac/sgc/secrets/x" })),
+            "protected path",
+        ),
+        (profile(json!({ "cwd": null })), "Invalid JSON"),
+        (profile(json!({ "colour": 1 })), "Invalid JSON"),
+        (profile(json!({ "pin_env": { "x": 1 } })), "Invalid JSON"),
+        (json!({ "profiles": { "a b": {} } }), "profile name"),
+        // The rules still name `tf-read`.
+        (
+            json!({ "profiles": {} }),
+            "rules[0]: profile tf-read is not a profile of target t",
+        ),
+        (
+            json!({ "rules": [{ "allow": "ls", "profile": "nope" }] }),
+            "rules[0]: profile nope is not a profile of target t",
+        ),
+        (
+            json!({ "rules": [{ "allow": "ls", "profile": "a b" }] }),
+            "profile is the name of a profile",
+        ),
+        (
+            json!({ "rules": [{ "allow": "ls", "profile": null }] }),
+            "Invalid JSON",
+        ),
+    ] {
+        let (s, j) = admin(
+            &app,
+            "PATCH",
+            "/v1/admin/ssh/targets/t",
+            Some(&patch.to_string()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{patch}: {j}");
+        let message = j["error"].as_str().unwrap();
+        assert!(message.contains(why), "{patch}: {j}");
+        assert!(!message.contains(&secret), "a value in an error: {j}");
+        // The same through a create.
+        let mut b = profiles_body(&ed25519());
+        b["name"] = json!("new");
+        b["host"] = json!("new.lab");
+        for (k, v) in patch.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let (s, j) = create(&app, &b).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{patch}: {j}");
+    }
+    let (s, _) = admin(
+        &app,
+        "PATCH",
+        "/v1/admin/ssh/targets/t",
+        Some(r#"{"profiles":null}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(admin(&app, "GET", LIST, None).await.1, before);
+    // The refused values reached no event: a failed change records only that
+    // it failed.
+    assert!(!all_events_text(&state).contains(&secret));
+}
+
+#[tokio::test]
+async fn profiles_survive_a_restart_through_the_targets_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("agent_keys.json");
+    let b = profiles_body(&ed25519());
+    let shown;
+    {
+        let (app, _state) = build_with("", 1000, Some(keys.clone()));
+        let (s, made) = create(&app, &b).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        shown = made;
+    }
+    let (app, state) = build_with("", 1000, Some(keys));
+    assert_eq!(state.ssh_targets.check(), Ok(()));
+    let (_, listed) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(listed[0]["profiles"], shown["profiles"]);
+    assert_eq!(listed[0]["rules"], shown["rules"]);
+    assert_eq!(listed[0]["version"], shown["version"]);
+}
+
+/// The profiles count toward the same bound as the rules, and the change
+/// event of the largest policy there is (rules and profiles that fill the
+/// bound together, profile values of quotes, which double when escaped) still
+/// fits one UDP syslog datagram.
+#[tokio::test]
+async fn the_change_event_of_the_largest_policy_with_profiles_fits_one_datagram() {
+    let quoted = format!("ls '{}'", "\"".repeat(43));
+    let pins: Vec<String> = (0..crate::ssh::targets::MAX_PINS)
+        .map(|_| line(&ed25519()))
+        .collect();
+    let name = "n".repeat(64);
+    let body_of = |vars: usize| {
+        let rules: Vec<serde_json::Value> = (0..40)
+            .map(|_| json!({"allow": quoted, "stdin": true, "profile": "p"}))
+            .collect();
+        let env: serde_json::Map<String, serde_json::Value> = (0..vars)
+            .map(|i| (format!("V{i:02}"), json!("\"".repeat(400))))
+            .collect();
+        json!({
+            "name": name,
+            "host": "t.lab",
+            "user": "agent",
+            "key": "docker1_ssh",
+            "host_keys": pins,
+            "rules": rules,
+            "protected_paths": ["/opt/x"],
+            "profiles": { "p": { "env": env, "cwd": "/srv" } },
+        })
+    };
+    let fits = |vars: usize| {
+        let spec: TargetSpec = serde_json::from_value(body_of(vars)).unwrap();
+        crate::ssh::targets::Target::from_spec(
+            &spec,
+            Profile::Compatible,
+            crate::ssh::targets::Source::Api,
+            None,
+        )
+    };
+    // Profiles push a target over the bound that its rules alone fit.
+    assert!(fits(0).is_ok());
+    let largest = (0..=64).take_while(|&n| fits(n).is_ok()).last().unwrap();
+    assert!(largest > 0 && largest < 64, "{largest}");
+    let e = fits(largest + 1).unwrap_err();
+    assert!(
+        e.contains("rules, protected_paths and profiles take")
+            && e.contains("more than a target may"),
+        "{e}"
+    );
+
+    let (app, state) = app_with_state("");
+    let (s, j) = create(&app, &body_of(largest)).await;
+    assert_eq!(s, StatusCode::CREATED, "{j}");
+    let (s, j) = admin(
+        &app,
+        "PATCH",
+        &format!("{LIST}/{name}"),
+        Some(r#"{"port":2222}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    let events = events_of(&state, "ssh_target_change");
+    let event = events[0].to_string();
+    assert!(event.len() + 512 <= 65_507, "{}", event.len());
+    // Both sides hold the profiles in full.
+    assert_eq!(
+        details(&events[0])["before"]["profiles"],
+        details(&events[0])["after"]["profiles"]
+    );
+}
+
+#[tokio::test]
+async fn profiles_of_the_configuration_file_are_reported_at_start_in_full() {
+    let key = ed25519();
+    let (app, state) = build_configured("", 1000, None, |c: &mut Config| {
+        configured(&key)(c);
+        c.ssh.targets[0].profiles = serde_json::from_value(json!({
+            "p": { "env": { "TOKEN": "{{vault:t}}" }, "cwd": "/srv" }
+        }))
+        .unwrap();
+        c.ssh.targets[0].rules =
+            vec![serde_json::from_value(json!({"allow": "uptime", "profile": "p"})).unwrap()];
+    });
+    assert_eq!(
+        crate::api::ssh_targets::report_config_targets_at_startup(&state),
+        1
+    );
+    let e = &events_of(&state, "ssh_target_loaded")[0];
+    assert_eq!(
+        details(e)["after"]["profiles"],
+        json!({ "p": { "env": { "TOKEN": "{{vault:t}}" }, "cwd": "/srv" } })
+    );
+    assert_eq!(details(e)["after"]["rules"][0]["profile"], "p");
+    let (_, listed) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(listed[0]["profiles"], details(e)["after"]["profiles"]);
 }

@@ -33,7 +33,7 @@ pub const MAX_FIELD_CHARS: usize = 128;
 /// Longest error message copied into `details.error`, in characters.
 pub const MAX_ERROR_CHARS: usize = 256;
 /// Most credential labels recorded on one event.
-const MAX_CREDENTIAL_LABELS: usize = 64;
+pub const MAX_CREDENTIAL_LABELS: usize = 64;
 
 /// Cut `s` to at most `max` characters.
 pub fn truncate(s: &str, max: usize) -> String {

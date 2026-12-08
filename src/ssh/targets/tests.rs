@@ -55,6 +55,7 @@ fn spec(name: &str, host: &str, user: &str, pin: &PublicKey) -> TargetSpec {
         profile: None,
         rules: vec![],
         protected_paths: vec![],
+        profiles: Default::default(),
     }
 }
 
@@ -1392,6 +1393,7 @@ fn rule_spec(allow: &str) -> RuleSpec {
         allow: allow.to_string(),
         kind: None,
         stdin: false,
+        profile: None,
     }
 }
 
@@ -1712,4 +1714,424 @@ fn a_target_policy_is_bounded_by_its_json() {
     assert!(fits > 0 && fits < crate::ssh::rules::MAX_RULES, "{fits}");
     // 48 raw bytes a rule, so far below MAX_POLICY_BYTES of raw text.
     assert!(fits * 48 < MAX_POLICY_BYTES, "{fits}");
+}
+
+/// A target without profiles is measured as before profiles existed: the
+/// empty map costs nothing, so a policy exactly at the limit, which an
+/// earlier build accepted, still starts.
+#[test]
+fn a_target_without_profiles_keeps_the_whole_budget() {
+    let rules: Vec<Rule> = Vec::new();
+    let empty = BTreeMap::new();
+    let measure = |paths: &[String]| {
+        serde_json::to_vec(&serde_json::json!({ "rules": [], "protected_paths": paths }))
+            .unwrap()
+            .len()
+    };
+    // Paths of up to 4000 bytes that bring the policy to exactly the limit.
+    let mut paths: Vec<String> = (0..6)
+        .map(|i| format!("/{i}{}", "a".repeat(3990)))
+        .collect();
+    paths.push("/z".to_string());
+    let short = MAX_POLICY_BYTES - measure(&paths);
+    paths.last_mut().unwrap().push_str(&"z".repeat(short));
+    assert_eq!(measure(&paths), MAX_POLICY_BYTES);
+    assert_eq!(policy_json_len(&rules, &paths, &empty), MAX_POLICY_BYTES);
+
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let at_limit = with_rules(&[], &refs);
+    assert!(at_limit.profiles.is_empty());
+    make(&at_limit, Profile::Compatible).expect("a policy at the limit is accepted");
+    // One byte more is refused.
+    let mut over = at_limit.clone();
+    over.protected_paths.last_mut().unwrap().push('z');
+    let e = make(&over, Profile::Compatible).unwrap_err();
+    assert!(e.contains("more than a target may"), "{e}");
+}
+
+// ── Profiles ──────────────────────────────────────────────────────────────────
+
+fn profile_spec(env: &[(&str, &str)], cwd: Option<&str>) -> ProfileSpec {
+    ProfileSpec {
+        env: env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        cwd: cwd.map(String::from),
+        ..ProfileSpec::default()
+    }
+}
+
+/// A target with profiles `read` and `write`, and rules that name them.
+fn with_profiles() -> TargetSpec {
+    let mut s = with_rules(
+        &["terraform plan", "terraform apply", "uptime"],
+        &["/srv/secrets"],
+    );
+    s.profiles = BTreeMap::from([
+        (
+            "read".to_string(),
+            profile_spec(&[("VAULT_TOKEN", "{{vault:vault_ro}}")], Some("/srv/iac")),
+        ),
+        ("write".to_string(), profile_spec(&[("TF_LOG", "x")], None)),
+    ]);
+    s.rules[0].profile = Some("read".into());
+    s.rules[1].profile = Some("write".into());
+    s
+}
+
+#[test]
+fn a_target_has_no_profiles_unless_given_and_a_rule_may_have_none() {
+    let t = make(&with_rules(&["ls"], &[]), Profile::Compatible).unwrap();
+    assert!(t.profiles.is_empty() && t.profile_specs().is_empty());
+    assert_eq!(t.rules[0].profile, None);
+    // A profile that no rule names is allowed.
+    let mut s = with_rules(&["ls"], &[]);
+    s.profiles
+        .insert("unused".into(), profile_spec(&[("A", "b")], None));
+    assert!(make(&s, Profile::Compatible).is_ok());
+}
+
+#[test]
+fn profiles_are_compiled_and_kept_as_written() {
+    let t = make(&with_profiles(), Profile::Compatible).unwrap();
+    assert_eq!(t.rules[0].profile.as_deref(), Some("read"));
+    assert_eq!(t.rules[2].profile, None);
+    assert_eq!(
+        t.profiles["read"].placeholders()[0].item,
+        "vault_ro",
+        "the placeholders are read when the target is made"
+    );
+    // `to_spec` and compiling again give the same target.
+    assert_eq!(make(&t.to_spec(), Profile::Compatible).unwrap(), t);
+    assert_eq!(t.to_spec().profiles, with_profiles().profiles);
+    assert_eq!(t.to_spec().rules[0].profile.as_deref(), Some("read"));
+}
+
+#[test]
+fn a_rule_must_name_a_profile_of_its_own_target() {
+    let mut s = with_profiles();
+    s.rules[2].profile = Some("nope".into());
+    let e = refused(&s, Profile::Compatible);
+    assert!(
+        e.contains("rules[2]: profile nope is not a profile of target t"),
+        "{e}"
+    );
+    // The names are compared as they are written.
+    let mut s = with_profiles();
+    s.rules[0].profile = Some("READ".into());
+    assert!(refused(&s, Profile::Compatible).contains("rules[0]"));
+    // And a name that cannot be one is refused as a rule's.
+    let mut s = with_profiles();
+    s.rules[0].profile = Some("a b".into());
+    assert!(refused(&s, Profile::Compatible).contains("rules[0]: profile is the name"));
+    // A target with no profiles refuses a rule that names one.
+    let mut s = with_rules(&["ls"], &[]);
+    s.rules[0].profile = Some("read".into());
+    assert!(refused(&s, Profile::Compatible).contains("rules[0]"));
+}
+
+#[test]
+fn a_profile_error_names_the_target_the_profile_and_why_and_no_value() {
+    let secret = crate::test_values::random_secret();
+    let mut s = with_profiles();
+    s.profiles
+        .insert("bad".into(), profile_spec(&[("LD_PRELOAD", &secret)], None));
+    let e = refused(&s, Profile::Compatible);
+    assert!(
+        e.contains("profile bad of target t") && e.contains("LD_PRELOAD"),
+        "{e}"
+    );
+    assert!(!e.contains(&secret), "{e}");
+    // A cwd under the target's protected paths.
+    let mut s = with_profiles();
+    s.profiles
+        .insert("bad".into(), profile_spec(&[], Some("/srv/secrets/x")));
+    let e = refused(&s, Profile::Compatible);
+    assert!(
+        e.contains("profile bad of target t") && e.contains("protected path"),
+        "{e}"
+    );
+    // Through the store, the same error reaches the caller as Invalid.
+    let store = memory_store(Profile::Compatible);
+    assert!(matches!(
+        store.create(&s, Utc::now()),
+        Err(StoreError::Invalid(why)) if why.contains("profile bad")
+    ));
+    assert!(store.list().unwrap().is_empty());
+}
+
+#[test]
+fn profiles_are_part_of_the_version_and_the_changed_fields() {
+    let base = with_profiles();
+    let t = make(&base, Profile::Compatible).unwrap();
+    assert_eq!(
+        t.version(),
+        make(&base, Profile::Compatible).unwrap().version()
+    );
+    let variants: Vec<TargetSpec> = {
+        let mut v = Vec::new();
+        let mut s = base.clone();
+        s.profiles.get_mut("read").unwrap().cwd = Some("/srv/other".into());
+        v.push(s);
+        let mut s = base.clone();
+        s.profiles
+            .get_mut("read")
+            .unwrap()
+            .env
+            .insert("EXTRA".into(), "1".into());
+        v.push(s);
+        let mut s = base.clone();
+        s.profiles
+            .get_mut("write")
+            .unwrap()
+            .pin_env
+            .unset
+            .push("X".into());
+        v.push(s);
+        let mut s = base.clone();
+        s.profiles
+            .get_mut("write")
+            .unwrap()
+            .pin_env
+            .set
+            .insert("Y".into(), "z".into());
+        v.push(s);
+        let mut s = base.clone();
+        s.profiles.insert("third".into(), ProfileSpec::default());
+        v.push(s);
+        let mut s = base.clone();
+        s.profiles
+            .get_mut("read")
+            .unwrap()
+            .env
+            .insert("VAULT_TOKEN".into(), "{{vault:vault_rw}}".into());
+        v.push(s);
+        v
+    };
+    for other in variants {
+        let o = make(&other, Profile::Compatible).unwrap();
+        assert_ne!(o.version(), t.version());
+        assert_eq!(t.changed_fields(&o), ["profiles"]);
+    }
+    // A rule's profile is a change of the rules.
+    let mut s = base.clone();
+    s.rules[2].profile = Some("read".into());
+    let o = make(&s, Profile::Compatible).unwrap();
+    assert_ne!(o.version(), t.version());
+    assert_eq!(t.changed_fields(&o), ["rules"]);
+    // Writing the same thing again is no change.
+    assert!(t
+        .changed_fields(&make(&t.to_spec(), Profile::Compatible).unwrap())
+        .is_empty());
+}
+
+#[test]
+fn a_patch_replaces_the_whole_map_of_profiles() {
+    let store = memory_store(Profile::Compatible);
+    store.create(&with_profiles(), Utc::now()).unwrap();
+    // The rules still name `read` and `write`: a map without them is refused.
+    let bad = store.update(
+        "t",
+        &patch_of(|p| {
+            p.profiles = Some(BTreeMap::from([(
+                "other".to_string(),
+                ProfileSpec::default(),
+            )]))
+        }),
+    );
+    assert!(matches!(bad, Err(StoreError::Invalid(why)) if why.contains("rules[0]")));
+    assert_eq!(store.get("t").unwrap().profiles.len(), 2);
+
+    let (before, after) = store
+        .update(
+            "t",
+            &patch_of(|p| {
+                p.profiles = Some(BTreeMap::from([
+                    ("read".to_string(), profile_spec(&[("A", "b")], None)),
+                    ("write".to_string(), ProfileSpec::default()),
+                    ("new".to_string(), ProfileSpec::default()),
+                ]))
+            }),
+        )
+        .unwrap();
+    assert_eq!(before.changed_fields(&after), ["profiles"]);
+    assert_eq!(after.profiles.len(), 3);
+    assert_eq!(
+        after.profiles["read"].to_spec(),
+        profile_spec(&[("A", "b")], None),
+        "replaced, not merged"
+    );
+    // Another field leaves them alone.
+    let (_, kept) = store
+        .update("t", &patch_of(|p| p.port = Some(2200)))
+        .unwrap();
+    assert_eq!(kept.profiles, after.profiles);
+    // Rules and profiles may be changed together.
+    let (_, none) = store
+        .update(
+            "t",
+            &patch_of(|p| {
+                p.profiles = Some(BTreeMap::new());
+                p.rules = Some(vec![rule_spec("uptime")]);
+            }),
+        )
+        .unwrap();
+    assert!(none.profiles.is_empty());
+    assert!(!patch_of(|p| p.profiles = Some(BTreeMap::new())).is_empty());
+}
+
+#[test]
+fn profiles_survive_a_restart_and_the_file_omits_what_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let made;
+    {
+        let store = file_store(&dir);
+        made = store.create(&with_profiles(), Utc::now()).unwrap();
+        store
+            .create(&spec("plain", "p.lab", "agent", &ed25519()), Utc::now())
+            .unwrap();
+    }
+    let again = file_store(&dir);
+    assert_eq!(again.check(), Ok(()));
+    let all = again.list().unwrap();
+    assert_eq!(all.iter().find(|t| t.name == "t"), Some(&made));
+    assert_eq!(made.version(), again.get("t").unwrap().version());
+    let text = std::fs::read_to_string(dir.path().join("ssh_targets.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let (with, without) = if value[0]["name"] == "t" {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    assert_eq!(
+        value[with]["profiles"]["read"],
+        serde_json::json!({ "env": { "VAULT_TOKEN": "{{vault:vault_ro}}" }, "cwd": "/srv/iac" })
+    );
+    assert_eq!(
+        value[with]["profiles"]["write"],
+        serde_json::json!({ "env": { "TF_LOG": "x" } })
+    );
+    assert_eq!(value[with]["rules"][0]["profile"], "read");
+    assert!(value[without].get("profiles").is_none());
+}
+
+#[test]
+fn a_file_written_before_profiles_existed_still_loads_with_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let pin = ed25519().to_openssh().unwrap();
+    let mut e = entry("old", "o.lab", "agent", std::slice::from_ref(&pin));
+    e["rules"] = serde_json::json!([{ "allow": "ls", "kind": "read" }]);
+    write_file(&dir, &serde_json::json!([e]).to_string());
+    let t = store.get("old").unwrap();
+    assert!(t.profiles.is_empty());
+    assert_eq!(t.rules[0].profile, None);
+}
+
+#[test]
+fn a_profile_in_the_file_that_fails_the_checks_stops_the_store_and_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let pin = ed25519().to_openssh().unwrap();
+    for (why, profiles, rules) in [
+        (
+            "profile p of target bad",
+            serde_json::json!({ "p": { "env": { "LD_PRELOAD": "x" } } }),
+            serde_json::json!([]),
+        ),
+        (
+            "profile p of target bad",
+            serde_json::json!({ "p": { "cwd": "../x" } }),
+            serde_json::json!([]),
+        ),
+        (
+            "rules[0]: profile q is not a profile",
+            serde_json::json!({ "p": {} }),
+            serde_json::json!([{ "allow": "ls", "profile": "q" }]),
+        ),
+    ] {
+        let mut e = entry("bad", "b.lab", "agent", std::slice::from_ref(&pin));
+        e["profiles"] = profiles;
+        e["rules"] = rules;
+        write_file(&dir, &serde_json::json!([e]).to_string());
+        let err = store.check().unwrap_err();
+        assert!(
+            err.contains("target bad") && err.contains(why),
+            "{why}: {err}"
+        );
+    }
+    // An unknown member of a profile is an error, as in a request.
+    let mut e = entry("bad", "b.lab", "agent", std::slice::from_ref(&pin));
+    e["profiles"] = serde_json::json!({ "p": { "colour": "red" } });
+    write_file(&dir, &serde_json::json!([e]).to_string());
+    assert!(store.check().is_err());
+}
+
+#[test]
+fn configuration_targets_carry_their_profiles() {
+    let mut s = with_profiles();
+    s.name = "cfg".into();
+    let store = seeded(Profile::Compatible, &[s]);
+    let t = store.get("cfg").unwrap();
+    assert_eq!(t.source, Source::Config);
+    assert_eq!(t.profiles.len(), 2);
+    assert_eq!(t.rules[0].profile.as_deref(), Some("read"));
+    let mut bad = with_profiles();
+    bad.name = "cfg".into();
+    bad.profiles
+        .insert("bad".into(), profile_spec(&[("PATH", "/x")], None));
+    let e = check_seeds(&[bad], Profile::Compatible).unwrap_err();
+    assert!(
+        e.starts_with("ssh.targets[0] (cfg): profile bad of target cfg"),
+        "{e}"
+    );
+}
+
+/// A lookup compiles the named target's profiles in full, a listing every
+/// target's.
+#[test]
+fn a_lookup_returns_the_named_target_with_its_profiles() {
+    let store = memory_store(Profile::Compatible);
+    let now = Utc::now();
+    let mut one = with_profiles();
+    one.name = "one".into();
+    one.host = "one.lab".into();
+    let mut two = with_profiles();
+    two.name = "two".into();
+    two.host = "two.lab".into();
+    store.create(&one, now).unwrap();
+    store.create(&two, now).unwrap();
+    let got = store.get("two").unwrap();
+    assert_eq!(got.profiles.len(), 2);
+    assert_eq!(got, store.list().unwrap().remove(1));
+    assert_eq!(store.get("one").unwrap().profiles.len(), 2);
+}
+
+/// Profiles count toward the policy bound, as an event writes them: values of
+/// quotes double when escaped.
+#[test]
+fn a_target_policy_with_profiles_is_bounded_by_its_json() {
+    let mut s = with_rules(&["ls"], &["/a"]);
+    let quotes = "\"".repeat(1000);
+    let mut fits = 0;
+    for n in 1..=profiles::MAX_NAMES {
+        let env: Vec<(String, &str)> = (0..n).map(|i| (format!("V{i}"), quotes.as_str())).collect();
+        let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        s.profiles = BTreeMap::from([("p".to_string(), profile_spec(&env_refs, None))]);
+        match make(&s, Profile::Compatible) {
+            Ok(_) => fits = n,
+            Err(e) => {
+                assert!(
+                    e.contains("rules, protected_paths and profiles take")
+                        && e.contains("more than a target may"),
+                    "{e}"
+                );
+                break;
+            }
+        }
+    }
+    // 2,000 bytes a variable as JSON: the bound is reached well before 64.
+    assert!(fits > 0 && fits < profiles::MAX_NAMES, "{fits}");
+    assert!(fits * 1000 < MAX_POLICY_BYTES, "{fits}");
 }
