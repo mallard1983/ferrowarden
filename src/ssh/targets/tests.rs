@@ -2,6 +2,7 @@
 //! are made at run time.
 
 use super::*;
+use crate::ssh::rules::RuleSpec;
 
 use russh::keys::ssh_key::private::RsaKeypair;
 use russh::keys::{Algorithm, EcdsaCurve, PrivateKey};
@@ -52,6 +53,8 @@ fn spec(name: &str, host: &str, user: &str, pin: &PublicKey) -> TargetSpec {
         key: "docker1_ssh".to_string(),
         host_keys: vec![line(pin)],
         profile: None,
+        rules: vec![],
+        protected_paths: vec![],
     }
 }
 
@@ -1380,4 +1383,333 @@ fn remove_is_refused_while_a_server_holds_the_key_file() {
     assert!(crate::keys::lock(&keys).is_err());
     drop(held);
     assert!(server_stopped(None).unwrap_err().contains("keys_file"));
+}
+
+// ── Rules and protected paths ─────────────────────────────────────────────────
+
+fn rule_spec(allow: &str) -> RuleSpec {
+    RuleSpec {
+        allow: allow.to_string(),
+        kind: None,
+        stdin: false,
+    }
+}
+
+fn with_rules(allows: &[&str], protected: &[&str]) -> TargetSpec {
+    let mut s = spec("t", "t.lab", "agent", &ed25519());
+    s.rules = allows.iter().map(|a| rule_spec(a)).collect();
+    s.protected_paths = protected.iter().map(|p| p.to_string()).collect();
+    s
+}
+
+#[test]
+fn a_target_has_no_rules_and_no_protected_paths_unless_given() {
+    let t = make(
+        &spec("t", "t.lab", "agent", &ed25519()),
+        Profile::Compatible,
+    )
+    .unwrap();
+    assert!(t.rules.is_empty() && t.protected.is_empty());
+    assert!(t.rule_specs().is_empty() && t.protected_path_lines().is_empty());
+}
+
+#[test]
+fn rules_and_protected_paths_are_compiled_and_kept_as_written() {
+    let mut s = with_rules(
+        &["ls **", "terraform -chdir=/srv/iac plan"],
+        &["/opt/stacks/*/.env", "/srv/**/secrets/**"],
+    );
+    s.rules[0].kind = Some(crate::ssh::rules::Kind::Read);
+    s.rules[1].stdin = true;
+    let t = make(&s, Profile::Compatible).unwrap();
+    assert_eq!(t.rules.len(), 2);
+    assert_eq!(t.rules[0].allow, "ls **");
+    assert_eq!(t.rules[0].kind, crate::ssh::rules::Kind::Read);
+    assert_eq!(
+        t.rules[1].kind,
+        crate::ssh::rules::Kind::Write,
+        "the default"
+    );
+    assert_eq!(
+        t.protected_path_lines(),
+        ["/opt/stacks/*/.env", "/srv/**/secrets/**"]
+    );
+    // `to_spec` writes the kind out, and compiling that again gives the same
+    // target.
+    let again = make(&t.to_spec(), Profile::Compatible).unwrap();
+    assert_eq!(again, t);
+    assert_eq!(
+        t.to_spec().rules[1].kind,
+        Some(crate::ssh::rules::Kind::Write)
+    );
+}
+
+#[test]
+fn a_bad_rule_or_pattern_is_refused_naming_the_entry_and_never_a_request() {
+    for (s, why) in [
+        (
+            with_rules(&["ls", "ls;id"], &[]),
+            "rules[1]: rules are argv, not shell",
+        ),
+        (with_rules(&["", "ls"], &[]), "rules[0]"),
+        (
+            with_rules(&["sudo ls"], &[]),
+            "rules[0]: this rule would allow a command Ferrowarden never allows",
+        ),
+        (with_rules(&["sh -c id"], &[]), "rules[0]"),
+        (with_rules(&["find / -delete"], &[]), "find"),
+        (
+            with_rules(&["ls"], &["/ok", "relative"]),
+            "protected_paths[1]: a pattern must be an absolute path",
+        ),
+        (with_rules(&["ls"], &["/a/../b"]), "protected_paths[0]"),
+        (with_rules(&["ls"], &["/"]), "whole file system"),
+    ] {
+        let e = refused(&s, Profile::Compatible);
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    let many: Vec<String> = (0..=256).map(|_| "ls".to_string()).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert!(refused(&with_rules(&many, &[]), Profile::Compatible).contains("more than 256"));
+    let many: Vec<String> = (0..=256).map(|i| format!("/p{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert!(refused(&with_rules(&[], &many), Profile::Compatible).contains("more than 256"));
+}
+
+#[test]
+fn rules_and_protected_paths_are_part_of_the_version_and_the_changed_fields() {
+    let base = with_rules(&["ls"], &["/a"]);
+    // The same target (same pin) with other rules and paths.
+    let like = |allows: &[&str], protected: &[&str]| {
+        let mut s = base.clone();
+        s.rules = allows.iter().map(|a| rule_spec(a)).collect();
+        s.protected_paths = protected.iter().map(|p| p.to_string()).collect();
+        s
+    };
+    let t = make(&base, Profile::Compatible).unwrap();
+    assert_eq!(
+        t.version(),
+        make(&base, Profile::Compatible).unwrap().version()
+    );
+    let mut kind = base.clone();
+    kind.rules[0].kind = Some(crate::ssh::rules::Kind::Read);
+    let mut stdin = base.clone();
+    stdin.rules[0].stdin = true;
+    for other in [
+        like(&["ls", "cat"], &["/a"]),
+        like(&["cat"], &["/a"]),
+        like(&["ls"], &["/b"]),
+        like(&["ls"], &[]),
+        kind,
+        stdin,
+    ] {
+        let o = make(&other, Profile::Compatible).unwrap();
+        assert_ne!(o.version(), t.version());
+        assert!(!t.changed_fields(&o).is_empty());
+    }
+    let o = make(&like(&["cat"], &["/a"]), Profile::Compatible).unwrap();
+    assert_eq!(t.changed_fields(&o), ["rules"]);
+    let o = make(&like(&["ls"], &["/b"]), Profile::Compatible).unwrap();
+    assert_eq!(t.changed_fields(&o), ["protected_paths"]);
+}
+
+#[test]
+fn a_patch_replaces_the_whole_list_and_an_empty_list_removes_them() {
+    let store = memory_store(Profile::Compatible);
+    let mut s = with_rules(&["ls", "cat"], &["/a", "/b"]);
+    s.name = "t".into();
+    store.create(&s, Utc::now()).unwrap();
+    let (before, after) = store
+        .update(
+            "t",
+            &patch_of(|p| {
+                p.rules = Some(vec![rule_spec("df -h")]);
+                p.protected_paths = Some(vec!["/c".into()]);
+            }),
+        )
+        .unwrap();
+    assert_eq!(before.changed_fields(&after), ["rules", "protected_paths"]);
+    assert_eq!(after.rule_specs().len(), 1);
+    assert_eq!(after.rules[0].allow, "df -h");
+    assert_eq!(after.protected_path_lines(), ["/c"]);
+    assert_eq!(store.get("t").unwrap(), after);
+    // Another field leaves them alone.
+    let (_, kept) = store
+        .update("t", &patch_of(|p| p.port = Some(2200)))
+        .unwrap();
+    assert_eq!(kept.rules, after.rules);
+    // A refused list changes nothing.
+    let bad = store.update("t", &patch_of(|p| p.rules = Some(vec![rule_spec("env x")])));
+    assert!(matches!(bad, Err(StoreError::Invalid(why)) if why.contains("rules[0]")));
+    assert_eq!(store.get("t").unwrap().rules, after.rules);
+    let (_, none) = store
+        .update(
+            "t",
+            &patch_of(|p| {
+                p.rules = Some(vec![]);
+                p.protected_paths = Some(vec![]);
+            }),
+        )
+        .unwrap();
+    assert!(none.rules.is_empty() && none.protected.is_empty());
+    assert!(!patch_of(|p| p.rules = Some(vec![])).is_empty());
+}
+
+#[test]
+fn rules_survive_a_restart_and_the_file_omits_what_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let made;
+    {
+        let store = file_store(&dir);
+        let mut s = with_rules(&["ls **", "cat /etc/hostname"], &["/opt/stacks/*/.env"]);
+        s.rules[0].kind = Some(crate::ssh::rules::Kind::Read);
+        s.rules[1].stdin = true;
+        made = store.create(&s, Utc::now()).unwrap();
+        store
+            .create(&spec("plain", "p.lab", "agent", &ed25519()), Utc::now())
+            .unwrap();
+    }
+    let again = file_store(&dir);
+    assert_eq!(again.check(), Ok(()));
+    let all = again.list().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all.iter().find(|t| t.name == "t"), Some(&made));
+    let text = std::fs::read_to_string(dir.path().join("ssh_targets.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let (with, without) = if value[0]["name"] == "t" {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    assert_eq!(
+        value[with]["rules"],
+        serde_json::json!([
+            { "allow": "ls **", "kind": "read" },
+            { "allow": "cat /etc/hostname", "kind": "write", "stdin": true },
+        ])
+    );
+    assert_eq!(
+        value[with]["protected_paths"],
+        serde_json::json!(["/opt/stacks/*/.env"])
+    );
+    assert!(value[without].get("rules").is_none());
+    assert!(value[without].get("protected_paths").is_none());
+}
+
+#[test]
+fn a_file_written_before_rules_existed_still_loads_with_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let pin = ed25519().to_openssh().unwrap();
+    write_file(
+        &dir,
+        &serde_json::json!([entry("old", "o.lab", "agent", std::slice::from_ref(&pin))])
+            .to_string(),
+    );
+    let t = store.get("old").unwrap();
+    assert!(t.rules.is_empty() && t.protected.is_empty());
+}
+
+#[test]
+fn a_rule_in_the_file_that_fails_the_checks_stops_the_store_and_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let pin = ed25519().to_openssh().unwrap();
+    for (why, rules, paths) in [
+        (
+            "never allows",
+            serde_json::json!([{ "allow": "sudo ls" }]),
+            serde_json::json!([]),
+        ),
+        (
+            "rules[0]",
+            serde_json::json!([{ "allow": "ls |" }]),
+            serde_json::json!([]),
+        ),
+        (
+            "protected_paths[0]",
+            serde_json::json!([]),
+            serde_json::json!(["not/absolute"]),
+        ),
+    ] {
+        let mut e = entry("bad", "b.lab", "agent", std::slice::from_ref(&pin));
+        e["rules"] = rules;
+        e["protected_paths"] = paths;
+        write_file(&dir, &serde_json::json!([e]).to_string());
+        let err = store.check().unwrap_err();
+        assert!(
+            err.contains("target bad") && err.contains(why),
+            "{why}: {err}"
+        );
+    }
+    // An unknown member of a rule is an error, as in a request.
+    let mut e = entry("bad", "b.lab", "agent", std::slice::from_ref(&pin));
+    e["rules"] = serde_json::json!([{ "allow": "ls", "colour": "red" }]);
+    write_file(&dir, &serde_json::json!([e]).to_string());
+    assert!(store.check().is_err());
+}
+
+#[test]
+fn configuration_targets_carry_their_rules() {
+    let mut s = with_rules(&["ls **"], &["/opt/x"]);
+    s.name = "cfg".into();
+    let store = seeded(Profile::Compatible, &[s]);
+    let t = store.get("cfg").unwrap();
+    assert_eq!(t.source, Source::Config);
+    assert_eq!(t.rules[0].allow, "ls **");
+    assert_eq!(t.protected_path_lines(), ["/opt/x"]);
+    let mut bad = with_rules(&["bash -c id"], &[]);
+    bad.name = "cfg".into();
+    let e = check_seeds(&[bad], Profile::Compatible).unwrap_err();
+    assert!(e.starts_with("ssh.targets[0] (cfg): rules[0]"), "{e}");
+}
+
+/// A lookup compiles only the named target's policy, and that target comes
+/// back with its rules and protected paths in full; a listing still has
+/// every target's.
+#[test]
+fn a_lookup_returns_the_named_target_with_its_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let now = Utc::now();
+    let mut one = with_rules(&["ls **"], &["/srv/app/.env"]);
+    one.name = "one".into();
+    one.host = "one.lab".into();
+    let mut two = with_rules(&["df -h", "uptime"], &["/srv/b/**"]);
+    two.name = "two".into();
+    two.host = "two.lab".into();
+    store.create(&one, now).unwrap();
+    store.create(&two, now).unwrap();
+    let got = store.get("two").unwrap();
+    assert_eq!(got.rules.len(), 2);
+    assert_eq!(got.protected.len(), 1);
+    assert_eq!(got, store.list().unwrap().remove(1));
+    let got = store.get("one").unwrap();
+    assert_eq!(got.rules.len(), 1);
+    assert_eq!(got.protected.len(), 1);
+}
+
+/// A target's policy is bounded by its size as an event writes it, escaping
+/// and rule members included: rules made of quotes, which double when
+/// escaped, reach the limit with far fewer raw bytes.
+#[test]
+fn a_target_policy_is_bounded_by_its_json() {
+    let quoted = format!("ls '{}'", "\"".repeat(43));
+    let mut fits = 0;
+    for n in 1..=crate::ssh::rules::MAX_RULES {
+        let mut s = with_rules(&vec![quoted.as_str(); n], &[]);
+        for r in &mut s.rules {
+            r.stdin = true;
+        }
+        match make(&s, Profile::Compatible) {
+            Ok(_) => fits = n,
+            Err(e) => {
+                assert!(e.contains("more than a target may"), "{e}");
+                break;
+            }
+        }
+    }
+    assert!(fits > 0 && fits < crate::ssh::rules::MAX_RULES, "{fits}");
+    // 48 raw bytes a rule, so far below MAX_POLICY_BYTES of raw text.
+    assert!(fits * 48 < MAX_POLICY_BYTES, "{fits}");
 }

@@ -1,42 +1,186 @@
 //! The one place that decides whether a command may run on a target
-//! (docs/design/ssh-v0.5.0.md, "Rules and profiles").
+//! (docs/design/ssh-v0.5.0.md, "Rules and profiles"), issue #19.
 //!
-//! **Today it decides "no" for every command.** `POST /v1/ssh/exec` is in the
-//! API so that agents and tools can be written against it, but nothing on
-//! `main` may reach a host through it until three things exist:
+//! **A target allows nothing until a rule allows it.** A rule is the text of
+//! one command written the way a shell would take it, compiled to a match on
+//! argv, element by element ([`lang`]): no regex runs over a joined string, so
+//! quoting in a request cannot slip past a rule. `*` stands for one argument
+//! and a final `**` for the rest.
 //!
-//! - the rule engine (#19): the allow-list of commands per target, which says
-//!   what an agent may run and what it needs approval for;
-//! - the hard gate (#97): the checks that hold whatever the rules say (a
-//!   command that would enter a protected container, a run user that is
-//!   uid 0, and so on);
-//! - the `ferrowarden-exec` wrapper (#98): the forced command on the far side
-//!   that enforces the same limits where the command runs.
+//! [`match_rule`] decides, in this order, so that the answer is the first
+//! thing wrong with the request:
 //!
-//! Until then [`match_rule`] returns [`Refusal::NotAvailable`] without
-//! looking at its arguments, and the handler cannot call the run path
-//! (`ssh::exec::run`) at all: it has no code that does. #19 replaces the body
-//! of this function with the real matching and adds the call to the run path
-//! after it. There is no setting that turns the refusal off, on purpose: a
-//! switch an operator could flip would let a build without the gate reach a
-//! host.
+//! 1. **The hard-coded refusals** ([`forbidden`]): shells with `-c`, program
+//!    runners, `sudo`, `find -exec` and the like. They are not configurable,
+//!    are checked on the concrete argv (so a wildcard cannot fill in a
+//!    forbidden form), and are the same ones that refuse a rule when it is
+//!    saved.
+//! 2. **The protected paths** of the target ([`paths`]): an argument that
+//!    names one is refused whichever rule would match. Only the argument
+//!    layer is here; the file system layer is the wrapper's (#98).
+//! 3. **The first rule that matches**, in the order the operator wrote them.
+//!    None is "no rule": a target's default is deny, and the operator closes
+//!    the gap by adding a rule. It is not held for approval.
+//!
+//! **Even a match runs nothing yet.** `POST /v1/ssh/exec` is in the API so
+//! that agents and tools can be written against it, but the handler still
+//! ends in `ssh_not_available` for a command a rule allows, and has no code
+//! that calls the run path (`ssh::exec::run`). Two things stand between a
+//! rule and a host: the hard gate (#97), the checks that hold whatever the
+//! rules say (a command that would enter a protected container, a run user
+//! that is uid 0), and the `ferrowarden-exec` wrapper (#98), which enforces
+//! the same limits where the command runs. Profiles, approval and what a
+//! run is given (#97, #98 and the rest of #19) come with the run path. There
+//! is no setting that turns the refusal off, on purpose: a switch an operator
+//! could flip would let a build without the gate reach a host.
+//!
+//! Nothing here records or prints the request's argv. A placeholder in it
+//! was refused before this point, but a literal secret an agent typed there
+//! is not recognisable as one: a rule may match on it, and nothing may log it.
+//! The refusals are fixed text; what the audit event learns of a match is the
+//! rule (its index, the program as the rule names it, and its kind).
+
+mod forbidden;
+mod lang;
+mod paths;
+
+use serde::{Deserialize, Serialize};
+
+pub use paths::{parse_all as parse_protected, PathPattern};
+
+use forbidden::{check_request, check_rule};
+use lang::{tokenize, Tok};
+use paths::names_protected_path;
 
 use super::targets::Target;
 use crate::error::FerroError;
 
-/// What a matching rule says about a command. Until #19 it holds only the
-/// rule's name: it will carry what the audit records of a command and what
-/// the rule asks for (an approval, a stricter profile, the redaction rules of
-/// its output).
-///
-/// The event of a request takes the program from the rule (`program`, as the
-/// operator wrote it), never from the agent's `argv`: an agent can put a
-/// secret there, and nothing of what it typed may reach the log.
-// Never built today, because `match_rule` never matches (#19).
-#[allow(dead_code)]
-#[derive(Debug)]
+/// The most rules a target has.
+pub const MAX_RULES: usize = 256;
+
+/// Whether a rule only reads. **Every rule is a write unless the operator
+/// marks it `read`**: a rule that says nothing is the stricter kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Read,
+    #[default]
+    Write,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Read => "read",
+            Kind::Write => "write",
+        }
+    }
+}
+
+/// A rule as someone writes it: an entry of `[[ssh.targets.rules]]`, of the
+/// `rules` list of the admin API, of the targets file. Nothing here is
+/// trusted until [`Rule::compile`] has checked it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleSpec {
+    /// The command, as argv written like a shell line (see [`lang`]).
+    pub allow: String,
+    /// `read` or `write`; left out, `write`. `null` is rejected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::policy::some_not_null"
+    )]
+    pub kind: Option<Kind>,
+    /// Whether the command may be sent stdin. A request with stdin matches
+    /// only a rule that says so. Shells and interpreters never take it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdin: bool,
+}
+
+/// A rule that passed every check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    /// The rule as written: what the audit event and the API show.
+    pub allow: String,
+    pub kind: Kind,
+    pub stdin: bool,
+    pattern: Vec<Tok>,
+}
+
+impl Rule {
+    /// Check `spec` and compile it. The error is a sentence for the operator.
+    /// A rule the hard-coded list forbids is refused here (see [`forbidden`]).
+    pub fn compile(spec: &RuleSpec) -> Result<Self, String> {
+        // A rule is policy: its text is shown by the admin API and recorded
+        // in full in the event of every change to its target, as an audit of
+        // policy must be. A secret has no place in it, and a placeholder
+        // would put one in argv, which a request may not do either.
+        if spec.allow.contains("{{") {
+            return Err(
+                "a rule may not hold `{{`: a rule is policy, shown and recorded in full in change events, and a secret goes in stdin as a {{vault:...}} placeholder, never in argv"
+                    .to_string(),
+            );
+        }
+        let pattern = tokenize(&spec.allow)?;
+        check_rule(&pattern, spec.stdin).map_err(|why| {
+            format!("this rule would allow a command Ferrowarden never allows: {why}")
+        })?;
+        Ok(Self {
+            allow: spec.allow.clone(),
+            kind: spec.kind.unwrap_or_default(),
+            stdin: spec.stdin,
+            pattern,
+        })
+    }
+
+    /// The program as the rule names it.
+    pub fn program(&self) -> &str {
+        match self.pattern.first() {
+            Some(Tok::Lit(program)) => program,
+            // The tokenizer guarantees a literal program.
+            _ => "",
+        }
+    }
+
+    /// Does the rule allow this argv? `has_stdin` is whether the request
+    /// carries stdin: it matches only a rule that takes it.
+    pub fn matches(&self, argv: &[String], has_stdin: bool) -> bool {
+        (self.stdin || !has_stdin) && lang::matches(&self.pattern, argv)
+    }
+
+    /// The rule as a spec, for a change to start from. The kind is written
+    /// out.
+    pub fn to_spec(&self) -> RuleSpec {
+        RuleSpec {
+            allow: self.allow.clone(),
+            kind: Some(self.kind),
+            stdin: self.stdin,
+        }
+    }
+}
+
+/// Compile a target's rules, naming the entry of one that fails.
+pub fn compile_all(specs: &[RuleSpec]) -> Result<Vec<Rule>, String> {
+    if specs.len() > MAX_RULES {
+        return Err(format!("rules has more than {MAX_RULES} entries"));
+    }
+    specs
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| Rule::compile(spec).map_err(|e| format!("rules[{i}]: {e}")))
+        .collect()
+}
+
+/// What a matching rule says about a command. What the audit records of a
+/// command is only this: the operator's text, never the agent's argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleMatch {
-    pub rule: String,
+    /// The place of the rule in the target's list, from 0.
+    pub index: usize,
+    /// The rule as the operator wrote it.
+    pub allow: String,
+    pub kind: Kind,
     /// The program as the rule names it.
     pub program: String,
 }
@@ -44,68 +188,50 @@ pub struct RuleMatch {
 /// Why a command may not run.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// There is no rule engine yet (#19, #97, #98), so no command may run.
-    NotAvailable,
+    /// One of the hard-coded refusals: which one.
+    Forbidden(&'static str),
+    /// An argument names a protected path of the target.
+    Protected,
+    /// No rule of the target allows it.
+    NoRule,
 }
 
-impl From<Refusal> for FerroError {
-    fn from(refusal: Refusal) -> Self {
-        match refusal {
-            Refusal::NotAvailable => FerroError::SshNotAvailable,
+impl Refusal {
+    /// The error an agent gets. None of them holds any of the argv.
+    pub fn into_error(self, target: &Target) -> FerroError {
+        match self {
+            Refusal::Forbidden(why) => FerroError::SshCommandForbidden(why),
+            Refusal::Protected => FerroError::SshPathProtected,
+            Refusal::NoRule => FerroError::SshNoRule(target.name.clone()),
         }
     }
 }
 
 /// Which rule, if any, lets `argv` run on `target`.
 ///
-/// `argv` is the command exactly as the agent sent it. A placeholder in it
-/// was refused before this point, but a literal secret an agent typed there
-/// is not recognisable as one, so `argv` may hold one: a rule may match on
-/// it, but nothing may record or print any of it, the program included (the
-/// audit event holds only how many arguments followed the program, and, once
-/// a rule matches, the rule's name and the program as the rule names it).
-pub fn match_rule(_target: &Target, _argv: &[String]) -> Result<RuleMatch, Refusal> {
-    Err(Refusal::NotAvailable)
+/// `argv` is the command exactly as the agent sent it, and `has_stdin` says
+/// whether it carries stdin. A placeholder in `argv` was refused before this
+/// point, but a literal secret an agent typed there is not recognisable as
+/// one, so `argv` may hold one: a rule may match on it, but nothing may
+/// record or print any of it, the program included.
+pub fn match_rule(target: &Target, argv: &[String], has_stdin: bool) -> Result<RuleMatch, Refusal> {
+    check_request(argv, has_stdin).map_err(Refusal::Forbidden)?;
+    if names_protected_path(&target.protected, argv) {
+        return Err(Refusal::Protected);
+    }
+    target
+        .rules
+        .iter()
+        .enumerate()
+        .find(|(_, rule)| rule.matches(argv, has_stdin))
+        .map(|(index, rule)| RuleMatch {
+            index,
+            allow: rule.allow.clone(),
+            kind: rule.kind,
+            program: rule.program().to_string(),
+        })
+        .ok_or(Refusal::NoRule)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ssh::targets::{Source, TargetSpec};
-    use crate::tls::Profile;
-    use russh::keys::{Algorithm, PrivateKey};
-
-    fn target() -> Target {
-        let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let spec = TargetSpec {
-            name: "t".into(),
-            host: "t.lab".into(),
-            port: 22,
-            user: "agent".into(),
-            key: "t_ssh".into(),
-            host_keys: vec![pin.public_key().to_openssh().unwrap()],
-            profile: None,
-        };
-        Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()
-    }
-
-    #[test]
-    fn no_command_matches_a_rule_until_the_rule_engine_exists() {
-        for argv in [
-            vec!["true".to_string()],
-            vec!["ls".to_string(), "-l".to_string(), "/".to_string()],
-            vec!["terraform".to_string(), "plan".to_string()],
-        ] {
-            assert_eq!(
-                match_rule(&target(), &argv).unwrap_err(),
-                Refusal::NotAvailable
-            );
-        }
-    }
-
-    #[test]
-    fn the_refusal_is_the_ssh_not_available_error() {
-        let e = FerroError::from(Refusal::NotAvailable);
-        assert!(matches!(e, FerroError::SshNotAvailable));
-    }
-}
+mod tests;

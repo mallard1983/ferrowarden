@@ -3,11 +3,11 @@
 //! the far side" and "Output"; the wire protocol is [`super::frame`]).
 //!
 //! **Nothing calls [`run`] outside the tests yet.** `POST /v1/ssh/exec`
-//! refuses every request before it gets this far ([`super::rules`]): the rule
-//! engine (#19), the hard gate (#97) and the wrapper (#98) must exist before a
-//! command may reach a host. The run path is built and tested now, against an
-//! in-process SSH server that plays the wrapper, so that #19 only has to
-//! decide *whether* to call it.
+//! refuses every request before it gets this far, a command a rule allows
+//! included ([`super::rules`]): the hard gate (#97) and the wrapper (#98) must
+//! exist before a command may reach a host. The run path is built and tested
+//! now, against an in-process SSH server that plays the wrapper, so that what
+//! is left only has to decide *whether* to call it.
 //!
 //! # What a run does
 //!
@@ -125,7 +125,7 @@ impl Options {
     /// The defaults of a run: the connection limits of the SSH client and
     /// the design's output ceiling (16 MiB), with the configured `ssh` class
     /// profile, the run time limit and the response cap.
-    // Called with `run` once #19 wires it.
+    // Called with `run` once the run path is wired (#97, #98).
     #[allow(dead_code)]
     pub fn new(class_profile: Profile, timeout: Duration, cap: usize) -> Self {
         Options {
@@ -214,7 +214,7 @@ impl From<ExecError> for FerroError {
 }
 
 /// The values of a run, as the scrubber takes them.
-// Called with `run` once #19 wires it.
+// Called with `run` once the run path is wired (#97, #98).
 #[allow(dead_code)]
 pub fn secrets_of(values: &[Zeroizing<String>]) -> Vec<Secret<'_>> {
     values.iter().map(|v| Secret::redacted(v)).collect()
@@ -228,7 +228,7 @@ pub fn secrets_of(values: &[Zeroizing<String>]) -> Vec<Secret<'_>> {
 /// too (usernames, TOTP codes and boolean fields are not, as there), and a
 /// card number in each of its written forms. There are no sessions on SSH, so
 /// a `{{session:...}}` is left as it is.
-// Called with `run` once #19 wires it.
+// Called with `run` once the run path is wired (#97, #98).
 #[allow(dead_code)]
 pub fn substitute_stdin(
     stdin: &str,

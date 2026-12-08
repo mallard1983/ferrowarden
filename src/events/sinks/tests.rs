@@ -436,3 +436,32 @@ async fn a_failed_tls_handshake_names_the_crypto_profile() {
     let mut sink = SyslogSink::new(target, 4, Some(&ca), crate::tls::Profile::Compatible).unwrap();
     sink.send_event(&e, &line(&e)).await.unwrap();
 }
+
+/// An event too large for one datagram is lost to the UDP sink alone: the
+/// socket and its backoff are untouched, so the next event is sent at once.
+#[tokio::test]
+async fn syslog_udp_refuses_an_oversized_event_without_backing_off() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let target = SyslogTarget {
+        transport: SyslogTransport::Udp,
+        host: "127.0.0.1".into(),
+        port,
+    };
+    let mut sink = SyslogSink::new(target, 10, None, crate::tls::Profile::Compatible).unwrap();
+    let big = event(Action::AdminAuth)
+        .reason(Reason::InvalidAdminKey)
+        .detail("pad", "x".repeat(MAX_UDP_DATAGRAM));
+    let e = sink.send_event(&big, &line(&big)).await.unwrap_err();
+    assert!(e.to_string().contains("more than one UDP datagram"), "{e}");
+    assert!(sink.last_failure.is_none(), "not a collector failure");
+
+    let small = event(Action::AdminAuth).reason(Reason::InvalidAdminKey);
+    sink.send_event(&small, &line(&small)).await.unwrap();
+    let mut buf = vec![0u8; 8192];
+    let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).contains(" admin_auth - {"));
+}

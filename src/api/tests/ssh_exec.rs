@@ -1,8 +1,9 @@
-//! `POST /v1/ssh/exec` through the real router. The endpoint refuses every
-//! request until the rule engine (#19), the hard gate (#97) and the wrapper
-//! (#98) exist: these tests pin the order of the checks before that refusal,
-//! the refusal itself, and the event of each, and show that no secret is read
-//! and no connection is made on the way.
+//! `POST /v1/ssh/exec` through the real router. The endpoint runs nothing
+//! until the hard gate (#97) and the wrapper (#98) exist: a command the rules
+//! refuse gets its own answer, and one a rule allows still gets
+//! `ssh_not_available`. These tests pin the order of the checks before that,
+//! the answers, and the event of each, and show that no secret is read, no
+//! connection is made and no text of argv reaches an event on the way.
 
 use super::*;
 use crate::test_values::random_secret;
@@ -28,7 +29,8 @@ struct Setup {
 
 /// A router with an SSH key item `docker1_ssh`, a login item `registry_token`
 /// whose value the fake vault would give, a target `docker1-ro` that uses the
-/// key, and an agent key that may use everything.
+/// key (rules for the commands the tests send, and one protected path
+/// pattern), and an agent key that may use everything.
 async fn setup() -> Setup {
     let (app, state) = local_app(|_| {}).await;
     let (_, token) = make_agent(&app, "agent-a").await;
@@ -49,6 +51,15 @@ async fn setup() -> Setup {
         "user": "agent-ro",
         "key": KEY_ITEM,
         "host_keys": [pin.public_key().to_openssh().unwrap()],
+        "rules": [
+            { "allow": "docker **", "stdin": true },
+            { "allow": "cat **", "stdin": true },
+            { "allow": "ls **", "kind": "read" },
+            { "allow": "mysql **" },
+            { "allow": "true" },
+            { "allow": "terraform plan" },
+        ],
+        "protected_paths": ["/opt/stacks/*/.env"],
     });
     let (status, made) = admin(
         &app,
@@ -199,10 +210,11 @@ async fn every_command_that_is_not_one_is_refused_with_its_own_event() {
         assert_eq!(e["http"]["response"]["status_code"], 400);
     }
     // The limits are inclusive.
+    let ls_and_many_arguments = [vec!["ls"], vec!["a"; 1023]].concat();
     for ok in [
         json!({ "target": "docker1-ro", "argv": ["ls"], "timeout_secs": 1 }),
         json!({ "target": "docker1-ro", "argv": ["ls"], "timeout_secs": 3600 }),
-        json!({ "target": "docker1-ro", "argv": vec!["a"; 1024] }),
+        json!({ "target": "docker1-ro", "argv": ls_and_many_arguments }),
     ] {
         let (status, j) = exec(&s, ok).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
@@ -340,7 +352,7 @@ async fn a_key_whose_policy_does_not_cover_the_ssh_key_item_is_refused_like_a_fo
 // ── The refusal ───────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn a_valid_request_is_refused_with_ssh_not_available_and_recorded() {
+async fn a_command_a_rule_allows_is_still_refused_with_ssh_not_available_and_recorded() {
     let s = setup().await;
     let stdin_marker = random_secret();
     let (status, headers, j) = call(
@@ -387,6 +399,17 @@ async fn a_valid_request_is_refused_with_ssh_not_available_and_recorded() {
     assert_eq!(d["args"], 2);
     assert!(d.get("argv").is_none(), "the arguments are never recorded");
     assert_eq!(d["timeout_secs"], 30);
+    // The rule that allowed it: the operator's text, its place and its kind.
+    assert_eq!(d["rule_index"], 0);
+    assert_eq!(d["rule_program"], "docker");
+    assert!(d.get("rule").is_none(), "the rule's text is not recorded");
+    assert_eq!(d["rule_kind"], "write");
+    // Which version of the target decided, whatever it is changed to later.
+    let version = s.state.ssh_targets.get("docker1-ro").unwrap().version();
+    assert_eq!(d["target_version"], version.as_str());
+    assert!(version.starts_with("sha384:"), "{version}");
+    let text = all_events_text(&s.state);
+    assert!(!text.contains("--password-stdin"), "{text}");
     // A refusal ran nothing: none of what a run adds.
     for member in [
         "exit_code",
@@ -406,29 +429,182 @@ async fn a_valid_request_is_refused_with_ssh_not_available_and_recorded() {
 }
 
 #[tokio::test]
-async fn the_refusal_does_not_depend_on_the_key_the_target_or_the_command() {
+async fn the_answer_does_not_depend_on_the_key_only_on_the_command() {
     let s = setup().await;
     let (_, other) = make_agent(&s.app, "agent-b").await;
     let mut n = 0;
     for token in [&s.token, &other] {
-        for argv in [
-            json!(["true"]),
-            json!(["terraform", "plan"]),
-            json!(["/bin/sh", "-c", "id"]),
+        for (argv, status, code) in [
+            (json!(["true"]), 501, "ssh_not_available"),
+            (json!(["terraform", "plan"]), 501, "ssh_not_available"),
+            (json!(["terraform", "apply"]), 403, "ssh_no_rule"),
+            (json!(["/bin/sh", "-c", "id"]), 403, "ssh_command_forbidden"),
         ] {
-            let (status, j) = exec_as(
+            let (got, j) = exec_as(
                 &s.app,
                 token,
                 json!({ "target": "docker1-ro", "argv": argv }),
             )
             .await;
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
-            assert_eq!(j["code"], "ssh_not_available");
+            assert_eq!(got.as_u16(), status, "{argv}: {j}");
+            assert_eq!(j["code"], code, "{argv}");
             n += 1;
         }
     }
     assert_eq!(events_of(&s.state, "ssh_exec").len(), n);
     assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn a_command_no_rule_allows_is_403_ssh_no_rule_and_recorded_as_a_denial() {
+    let s = setup().await;
+    let secret = random_secret();
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["terraform", "apply", secret] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "ssh_no_rule");
+    let message = j["error"].as_str().unwrap();
+    assert!(message.contains("docker1-ro"), "{message}");
+    assert!(!message.contains(&secret) && !message.contains("terraform"));
+    let e = one_event(&s.state);
+    assert_eq!(e["event"]["reason"], "ssh_no_rule");
+    assert_eq!(e["event"]["type"], json!(["access", "denied"]));
+    assert_eq!(e["http"]["response"]["status_code"], 403);
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["args"], 2);
+    for member in [
+        "rule",
+        "rule_index",
+        "rule_kind",
+        "rule_program",
+        "program",
+        "argv",
+    ] {
+        assert!(d.get(member).is_none(), "{member}");
+    }
+    assert!(!all_events_text(&s.state).contains(&secret));
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn a_request_with_stdin_matches_only_a_rule_that_takes_stdin() {
+    let s = setup().await;
+    // `ls **` does not take stdin; `cat **` does.
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["ls"], "stdin": "x" }),
+    )
+    .await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("ssh_no_rule"))
+    );
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": "x" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+}
+
+#[tokio::test]
+async fn a_hard_coded_refusal_is_403_whatever_the_rules_say_and_holds_no_argv() {
+    let s = setup().await;
+    let secret = random_secret();
+    let mut n = 0;
+    for argv in [
+        json!(["/bin/sh", "-c", secret]),
+        json!(["sudo", secret]),
+        json!(["env", secret]),
+        json!(["bash", "-"]),
+        json!(["python3.12", "-c", secret]),
+        json!(["find", "/srv", "-exec", secret]),
+        json!(["docker", "exec", secret]),
+        json!(["git", "-c", secret, "log"]),
+    ] {
+        let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{argv}: {j}");
+        assert_eq!(j["code"], "ssh_command_forbidden", "{argv}");
+        assert!(!j.to_string().contains(&secret), "{j}");
+        n += 1;
+    }
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(events.len(), n);
+    for e in &events {
+        assert_eq!(e["event"]["reason"], "ssh_command_forbidden");
+        assert_eq!(e["event"]["type"], json!(["access", "denied"]));
+        assert_eq!(e["http"]["response"]["status_code"], 403);
+        assert!(e["ferrowarden"]["details"].get("rule_program").is_none());
+    }
+    assert!(!all_events_text(&s.state).contains(&secret));
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn a_protected_path_in_any_argument_is_403_even_for_a_command_a_rule_allows() {
+    let s = setup().await;
+    let mut n = 0;
+    for argv in [
+        json!(["cat", "/opt/stacks/a/.env"]),
+        json!(["cat", "--file=/opt/stacks/a/.env"]),
+        json!(["ls", "-f/opt/stacks/a/.env"]),
+        json!(["cat", "/opt/stacks/a/../b/.env"]),
+        json!(["cat", ".env"]),
+        json!(["cat", "../x"]),
+        json!(["docker", "cp", "x:/opt/stacks/a/.env"]),
+    ] {
+        let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{argv}: {j}");
+        // `docker cp` is a hard-coded refusal and is reported first.
+        let code = if argv[0] == "docker" {
+            "ssh_command_forbidden"
+        } else {
+            "ssh_path_protected"
+        };
+        assert_eq!(j["code"], code, "{argv}");
+        assert!(!j.to_string().contains(".env"), "{j}");
+        n += 1;
+    }
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(events.len(), n);
+    let reasons = |wanted: &str| {
+        events
+            .iter()
+            .filter(|e| e["event"]["reason"] == wanted)
+            .count()
+    };
+    assert_eq!(reasons("ssh_path_protected"), n - 1);
+    assert_eq!(reasons("ssh_command_forbidden"), 1);
+    for e in &events {
+        assert_eq!(e["event"]["type"], json!(["access", "denied"]));
+    }
+    // The pattern is the operator's and is in the event of its creation; what
+    // the agent sent is in none.
+    assert!(!all_events_text(&s.state).contains("/opt/stacks/a"));
+    // A neighbour is not protected.
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["cat", "/opt/stacks/a/.envrc"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn the_event_of_a_match_records_the_first_rule_that_matched() {
+    let s = setup().await;
+    let (status, _) = exec(&s, json!({ "target": "docker1-ro", "argv": ["ls", "-l"] })).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let e = one_event(&s.state);
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["rule_index"], 2);
+    assert_eq!(d["rule_program"], "ls");
+    assert_eq!(d["rule_kind"], "read");
+    assert_eq!(e["event"]["reason"], "ssh_not_available");
 }
 
 #[tokio::test]
@@ -446,7 +622,9 @@ async fn the_default_timeout_is_recorded_and_no_long_argument_is() {
     let mut argv: Vec<String> = vec!["p".repeat(300)];
     argv.extend((0..99).map(|i| format!("{i}-{}", "y".repeat(300))));
     let (status, _) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    // No rule names a program like that: refused for want of one, and what
+    // was sent reaches no event.
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["timeout_secs"], 120);
@@ -514,7 +692,7 @@ async fn the_program_reaches_no_event_either_whatever_it_holds() {
         )
         .await;
         assert!(
-            status == StatusCode::NOT_IMPLEMENTED || status == StatusCode::NOT_FOUND,
+            status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND,
             "{status}"
         );
         let e = one_event(&s.state);
@@ -601,6 +779,21 @@ async fn every_refusal_answer_carries_the_documented_status_and_code() {
             Some("ssh_target_not_found"),
         ),
         (valid(), 501, Some("ssh_not_available")),
+        (
+            json!({ "target": "docker1-ro", "argv": ["sh", "-c", "id"] }),
+            403,
+            Some("ssh_command_forbidden"),
+        ),
+        (
+            json!({ "target": "docker1-ro", "argv": ["cat", "/opt/stacks/a/.env"] }),
+            403,
+            Some("ssh_path_protected"),
+        ),
+        (
+            json!({ "target": "docker1-ro", "argv": ["whoami"] }),
+            403,
+            Some("ssh_no_rule"),
+        ),
     ];
     for (body, status, code) in cases {
         let (got, j) = exec(&s, body.clone()).await;

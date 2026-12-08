@@ -33,6 +33,7 @@ use crate::durability::Durability;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
+use crate::ssh::rules::RuleSpec;
 use crate::ssh::targets::{
     self, name_for_event, StoreError, Target, TargetPatch, TargetSpec, TargetStore,
 };
@@ -64,6 +65,12 @@ pub struct PatchTargetRequest {
     pub host_keys: Option<Vec<String>>,
     #[serde(default, deserialize_with = "profile_or_null")]
     pub profile: Option<Option<Profile>>,
+    /// Replaces the whole list of rules; `[]` removes them all.
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub rules: Option<Vec<RuleSpec>>,
+    /// Replaces the whole list of protected path patterns.
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub protected_paths: Option<Vec<String>>,
     /// Optional: the target's `version` as the caller read it. When present
     /// and the target is no longer that version, nothing is changed and the
     /// answer is `409 ssh_target_changed`. Absent: no check. `null` is
@@ -100,6 +107,8 @@ impl PatchTargetRequest {
             key: self.key,
             host_keys: self.host_keys,
             profile: self.profile,
+            rules: self.rules,
+            protected_paths: self.protected_paths,
         };
         (patch, self.base)
     }
@@ -143,6 +152,8 @@ async fn view(state: &AppState, t: &Target) -> Value {
         "host_keys": t.host_key_lines(),
         "host_key_fingerprints": t.fingerprints(),
         "profile": t.profile.map(Profile::name),
+        "rules": t.rule_specs(),
+        "protected_paths": t.protected_path_lines(),
         "effective_profile": t.effective_profile(state.ssh_targets.class_profile()).name(),
         "source": t.source.name(),
         "created_at": t.created_at,
@@ -165,7 +176,49 @@ fn event_shape(t: &Target) -> Value {
         "key": t.key,
         "host_keys": t.fingerprints(),
         "profile": t.profile.map(Profile::name),
+        // What the operator wrote: command patterns and path patterns, never
+        // anything an agent sent.
+        "rules": t.rule_specs(),
+        "protected_paths": t.protected_path_lines(),
+        // What an `ssh_exec` event names as `target_version`: the policy
+        // that decided a request is the one of this snapshot.
+        "version": t.version(),
     })
+}
+
+/// One `ssh_target_loaded` event for each target of the configuration file,
+/// at start: the configuration's targets never pass through the admin API,
+/// so this is what puts their policy (rules, protected paths) and version in
+/// the audit stream, for an `ssh_exec` event's `target_version` to be
+/// matched against after the file changes. Each event has the same shape as
+/// a change event's `after`, so it fits one datagram for the same reason
+/// ([`targets::MAX_POLICY_BYTES`]). Returns how many were reported.
+pub fn report_config_targets_at_startup(state: &AppState) -> usize {
+    let class = state.ssh_targets.class_profile();
+    let listed = match state.ssh_targets.list() {
+        Ok(all) => all,
+        // The start checked the store just before; if it fails now, the
+        // targets cannot be used either, and the log says why.
+        Err(e) => {
+            log_unavailable(&e);
+            return 0;
+        }
+    };
+    let mut reported = 0;
+    for t in listed
+        .iter()
+        .filter(|t| t.source == targets::Source::Config)
+    {
+        state.events.emit(
+            SecurityEvent::new(Action::SshTargetLoaded)
+                .detail_str("by", "config")
+                .detail_str("target", &t.name)
+                .detail("effective_profile", t.effective_profile(class).name())
+                .detail("after", event_shape(t)),
+        );
+        reported += 1;
+    }
+    reported
 }
 
 /// A store failure as the error a caller gets. The log has the detail of an
@@ -422,7 +475,7 @@ pub async fn patch_target(
     };
     if patch.is_empty() {
         let e = FerroError::InvalidRequest(
-            "nothing to change: send at least one of host, port, user, key, host_keys, profile"
+            "nothing to change: send at least one of host, port, user, key, host_keys, profile, rules, protected_paths"
                 .to_string(),
         );
         emit_rejected(&state.events, &ctx, None, ENDPOINT_ONE, &e);

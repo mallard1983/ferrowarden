@@ -476,6 +476,29 @@ pub fn format_syslog(facility: u8, hostname: &str, event: &SecurityEvent, json: 
     )
 }
 
+/// The largest UDP payload over IPv4 (65,535 less the IP and UDP headers).
+pub const MAX_UDP_DATAGRAM: usize = 65_507;
+
+fn too_large(len: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("the event is {len} bytes, more than one UDP datagram holds ({MAX_UDP_DATAGRAM}); use tcp:// or tls:// for events this large"),
+    )
+}
+
+/// Did the system refuse a datagram for its size (`EMSGSIZE`)?
+fn is_message_too_long(e: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        e.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 /// RFC 6587 octet-counting framing: `<length> <message>`.
 pub fn octet_frame(message: &str) -> Vec<u8> {
     let mut out = format!("{} ", message.len()).into_bytes();
@@ -558,6 +581,12 @@ impl SyslogSink {
             SyslogTransport::Udp => message.into_bytes(),
             SyslogTransport::Tcp | SyslogTransport::Tls => octet_frame(&message),
         };
+        if self.target.transport == SyslogTransport::Udp && frame.len() > MAX_UDP_DATAGRAM {
+            // This event cannot go as one datagram, whatever the collector
+            // does: it alone is lost to this sink, and the socket and its
+            // backoff are left as they are, so the events after it are sent.
+            return Err(too_large(frame.len()));
+        }
         self.send(&frame).await
     }
 
@@ -571,6 +600,9 @@ impl SyslogSink {
             }
             match self.write_conn(frame).await {
                 Ok(()) => return Ok(()),
+                // The system's own limit on a datagram, lower than the
+                // protocol's: a fault of this message, not of the collector.
+                Err(e) if is_message_too_long(&e) => return Err(e),
                 Err(e) => {
                     self.conn = None;
                     if had_conn && attempt == 0 {

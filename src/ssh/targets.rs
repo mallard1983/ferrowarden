@@ -3,8 +3,10 @@
 //! about it is the operator's.
 //!
 //! A target is a name, the host, port and user, the vault item that holds the
-//! SSH key, one or more **pinned host keys**, and optionally a crypto profile
-//! stricter than the `ssh` class of `[crypto]`.
+//! SSH key, one or more **pinned host keys**, optionally a crypto profile
+//! stricter than the `ssh` class of `[crypto]`, and the **rules** that say what
+//! an agent may run on it and the **protected paths** no command may name
+//! ([`super::rules`], #19). A target with no rules allows nothing.
 //!
 //! * **A host key is never learned.** The pins are typed in by the operator
 //!   (`ssh-ed25519 AAAA…`, the line of `ssh-keyscan` or of
@@ -52,13 +54,18 @@
 //! start, and a create that clashes with a target of the configuration file
 //! is a `409`.
 //!
+//! Rules and protected paths are checked when a target is saved and again
+//! whenever the store is read (a rule the hard-coded list forbids fails the
+//! load, as a pin the profile refuses does). The `PATCH` of either replaces
+//! the whole list.
+//!
 //! SSH execution itself is not available yet: targets can be defined and
 //! listed, and nothing runs on them until `POST /v1/ssh/exec` (#17).
 
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use russh::keys::{HashAlg, PublicKey};
@@ -67,6 +74,8 @@ use serde::{Deserialize, Serialize};
 use crate::durability::{Durability, Store};
 use crate::net::host_key;
 use crate::tls::Profile;
+
+use super::rules::{self, PathPattern, Rule, RuleSpec};
 
 /// The most targets the store holds (the configuration file's and the
 /// API's together).
@@ -144,6 +153,15 @@ pub struct TargetSpec {
     /// class's; `null` is rejected.
     #[serde(default, deserialize_with = "crate::policy::some_not_null")]
     pub profile: Option<Profile>,
+    /// What an agent may run here, `[[ssh.targets.rules]]` (see
+    /// [`super::rules`]). Left out, none: a target allows nothing until a rule
+    /// allows it.
+    #[serde(default)]
+    pub rules: Vec<RuleSpec>,
+    /// Absolute path patterns no command may name as an argument. Left out,
+    /// none.
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
 }
 
 /// A target that passed every check.
@@ -158,6 +176,12 @@ pub struct Target {
     /// The pinned host keys, comments dropped.
     pub pins: Vec<PublicKey>,
     pub profile: Option<Profile>,
+    /// The rules, in the order the operator wrote them; the first that
+    /// matches decides. Empty allows nothing. Shared, not copied, when a
+    /// target is cloned (every lookup clones the configured targets).
+    pub rules: Arc<[Rule]>,
+    /// The protected path patterns, with the text they were written as.
+    pub protected: Arc<[PathPattern]>,
     pub source: Source,
     /// When the API made it; `None` for the configuration file's.
     pub created_at: Option<DateTime<Utc>>,
@@ -166,6 +190,14 @@ pub struct Target {
     /// undone later does not bring an old version back.
     pub revision: u64,
 }
+
+/// The most a target's policy may take as an event writes it: the JSON of its
+/// `rules` (every member, escaping included) and `protected_paths`
+/// (`policy_json_len`). The change event of a target records both,
+/// before and after, and an event goes to UDP syslog as one datagram (at
+/// most 65,507 bytes): two of these, the rest of the target (at most
+/// [`MAX_PINS`] fingerprints) and the event's envelope stay inside one.
+pub const MAX_POLICY_BYTES: usize = 24 * 1024;
 
 impl Target {
     /// Check `spec` and make a target of it. `class` is `[crypto] ssh`. The
@@ -198,6 +230,14 @@ impl Target {
         }
         let profile = effective_profile(class, spec.profile);
         let pins = parse_pins(&spec.host_keys, profile)?;
+        let rules = rules::compile_all(&spec.rules)?;
+        let protected = rules::parse_protected(&spec.protected_paths)?;
+        let policy_bytes = policy_json_len(&rules, &spec.protected_paths);
+        if policy_bytes > MAX_POLICY_BYTES {
+            return Err(format!(
+                "rules and protected_paths take {policy_bytes} bytes as JSON, more than a target may ({MAX_POLICY_BYTES}): a change event records them before and after, and must fit one syslog datagram"
+            ));
+        }
         Ok(Self {
             name: spec.name.clone(),
             host,
@@ -206,6 +246,8 @@ impl Target {
             key: spec.key.clone(),
             pins,
             profile: spec.profile,
+            rules: rules.into(),
+            protected: protected.into(),
             source,
             created_at,
             revision: 0,
@@ -234,11 +276,27 @@ impl Target {
             "key": self.key,
             "host_keys": self.host_key_lines(),
             "profile": self.profile.map(Profile::name),
+            "rules": self.rule_specs(),
+            "protected_paths": self.protected_path_lines(),
             "source": self.source.name(),
             "created_at": self.created_at,
             "revision": self.revision,
         });
         crate::digest::Tagged::new(canonical.to_string().as_bytes()).to_string()
+    }
+
+    /// The rules as specs (the kind written out), for the API, the file and
+    /// the version.
+    pub fn rule_specs(&self) -> Vec<RuleSpec> {
+        self.rules.iter().map(Rule::to_spec).collect()
+    }
+
+    /// The protected path patterns as they were written.
+    pub fn protected_path_lines(&self) -> Vec<String> {
+        self.protected
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect()
     }
 
     pub fn host_key_lines(&self) -> Vec<String> {
@@ -280,6 +338,12 @@ impl Target {
         if self.profile != other.profile {
             changed.push("profile");
         }
+        if self.rules != other.rules {
+            changed.push("rules");
+        }
+        if self.protected != other.protected {
+            changed.push("protected_paths");
+        }
         changed
     }
 
@@ -293,8 +357,22 @@ impl Target {
             key: self.key.clone(),
             host_keys: self.host_key_lines(),
             profile: self.profile,
+            rules: self.rule_specs(),
+            protected_paths: self.protected_path_lines(),
         }
     }
+}
+
+/// The length of `{"rules":[...],"protected_paths":[...]}` as the API and
+/// the change events write them ([`Rule::to_spec`]: `kind` always, `stdin`
+/// when true).
+fn policy_json_len(rules: &[Rule], protected_paths: &[String]) -> usize {
+    let specs: Vec<RuleSpec> = rules.iter().map(Rule::to_spec).collect();
+    serde_json::to_vec(&serde_json::json!({
+        "rules": specs,
+        "protected_paths": protected_paths,
+    }))
+    .map_or(usize::MAX, |v| v.len())
 }
 
 /// Is `name` a name a target may have? The rule of approver names: 1 to 64
@@ -496,6 +574,11 @@ struct StoredTarget {
     host_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<Profile>,
+    /// Absent in a file written before rules existed: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<RuleSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    protected_paths: Vec<String>,
     created_at: DateTime<Utc>,
     /// Absent in a file written before it existed: 0.
     #[serde(default)]
@@ -505,6 +588,16 @@ struct StoredTarget {
 impl StoredTarget {
     fn spec(&self) -> TargetSpec {
         TargetSpec {
+            rules: self.rules.clone(),
+            protected_paths: self.protected_paths.clone(),
+            ..self.spec_without_policy()
+        }
+    }
+
+    /// [`Self::spec`] without the rules and protected paths, which are not
+    /// copied: for a lookup of another target ([`TargetStore::get`]).
+    fn spec_without_policy(&self) -> TargetSpec {
+        TargetSpec {
             name: self.name.clone(),
             host: self.host.clone(),
             port: self.port,
@@ -512,6 +605,8 @@ impl StoredTarget {
             key: self.key.clone(),
             host_keys: self.host_keys.clone(),
             profile: self.profile,
+            rules: Vec::new(),
+            protected_paths: Vec::new(),
         }
     }
 
@@ -524,6 +619,8 @@ impl StoredTarget {
             key: target.key.clone(),
             host_keys: target.host_key_lines(),
             profile: target.profile,
+            rules: target.rule_specs(),
+            protected_paths: target.protected_path_lines(),
             created_at: target.created_at.unwrap_or(now),
             revision: target.revision,
         }
@@ -673,6 +770,10 @@ pub struct TargetPatch {
     pub host_keys: Option<Vec<String>>,
     /// `Some(None)` removes the target's own profile.
     pub profile: Option<Option<Profile>>,
+    /// Replaces the whole list of rules.
+    pub rules: Option<Vec<RuleSpec>>,
+    /// Replaces the whole list of protected path patterns.
+    pub protected_paths: Option<Vec<String>>,
 }
 
 impl TargetPatch {
@@ -698,6 +799,12 @@ impl TargetPatch {
         }
         if let Some(profile) = self.profile {
             spec.profile = profile;
+        }
+        if let Some(rules) = &self.rules {
+            spec.rules = rules.clone();
+        }
+        if let Some(paths) = &self.protected_paths {
+            spec.protected_paths = paths.clone();
         }
         spec
     }
@@ -929,6 +1036,22 @@ impl TargetStore {
     /// list's, against `class`, and against each other. A failure here is the
     /// store being unusable, not the caller's fault.
     fn resolve(&self, list: &[StoredTarget]) -> Result<Vec<Target>, StoreError> {
+        self.resolve_for(list, None)
+    }
+
+    /// [`Self::resolve`], compiling the rules and protected paths of the
+    /// target named `only` alone when it is given: a lookup of one target
+    /// (every `POST /v1/ssh/exec`) does not compile every other target's
+    /// policy under the store's lock. The other targets are still checked
+    /// in full otherwise (their host keys, names and clashes), so a broken
+    /// file is still found; their policy was checked when it was saved, and
+    /// is checked again by every listing and change. The targets returned
+    /// for the others have no rules, so only the one named may be used.
+    fn resolve_for(
+        &self,
+        list: &[StoredTarget],
+        only: Option<&str>,
+    ) -> Result<Vec<Target>, StoreError> {
         if let Some(e) = &self.seed_error {
             return Err(StoreError::Unavailable(e.clone()));
         }
@@ -949,13 +1072,14 @@ impl TargetStore {
                     name_for_event(&stored.name)
                 ))
             };
-            let mut target = Target::from_spec(
-                &stored.spec(),
-                self.class,
-                Source::Api,
-                Some(stored.created_at),
-            )
-            .map_err(bad)?;
+            let spec = if only.is_some_and(|name| name != stored.name) {
+                stored.spec_without_policy()
+            } else {
+                stored.spec()
+            };
+            let mut target =
+                Target::from_spec(&spec, self.class, Source::Api, Some(stored.created_at))
+                    .map_err(bad)?;
             target.revision = stored.revision;
             // A name, or a host and user, that another target has: whoever
             // edited the file by hand (or a configuration file target added
@@ -1000,7 +1124,8 @@ impl TargetStore {
 
     /// The target called `name`.
     pub fn get(&self, name: &str) -> Result<Target, StoreError> {
-        self.list()?
+        self.with_list_read(|list| Err(self.resolve_for(list, Some(name))))
+            .map_err(Self::io_error)??
             .into_iter()
             .find(|t| t.name == name)
             .ok_or(StoreError::NotFound)
