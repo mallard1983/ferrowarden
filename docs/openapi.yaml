@@ -238,7 +238,9 @@ paths:
                     error: "Approval denied: a human denied this request. Do not retry it; tell your human what was refused."
                     code: approval_denied
         "409":
-          description: A vault item with that name already exists (in any collection). Nothing was asked of a human and nothing was written. Choose another name.
+          description: |
+            `credential_exists`: a vault item with that name already exists (in any collection). Nothing was asked of a human and nothing was written. Choose another name.
+            `key_changed`: the agent key was revoked, or its policy was changed, while the request was being checked (after it authenticated and before an approval was opened or used). Nothing was asked of a human, opened or run; send the request again (a revoked key then fails to authenticate).
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -390,6 +392,7 @@ paths:
         "409":
           description: |
             `rotation_in_progress` (a rotation is already pending on the item: commit or abort it first), `vault_conflict` (a person changed, deleted or replaced the item while it was being rotated, or it needs a person to fix it: nothing was overwritten) or, without a `code`, two vault items share the name.
+            `key_changed` (starting a rotation only): the agent key was revoked, or its policy was changed, while the request was being checked, before an approval was opened or used. Nothing was asked of a human or written; send the request again (a revoked key then fails to authenticate).
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -758,7 +761,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: A placeholder name matches more than one vault item, or the named field appears more than once on the item.
+          description: |
+            A placeholder name matches more than one vault item, or the named field appears more than once on the item.
+            `key_changed`: the agent key was revoked, or its policy was changed, while the request was being checked (after it authenticated and before an approval was opened or used). Nothing was asked of a human, opened or run; send the request again (a revoked key then fails to authenticate).
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -816,9 +821,9 @@ paths:
       tags: [agent]
       summary: Run a command on an SSH target (nothing runs yet)
       description: |
-        **Nothing runs yet.** A command that the target's rules refuse gets its own `403` (`ssh_command_forbidden`, `ssh_path_protected` or `ssh_no_rule`, below). A request that needs approval is held first and gets `403` `approval_pending`, `403` `approval_denied` or `429` `approval_limit_reached`; one that passed the gate, or needed none, still gets `501` with `code` `ssh_not_available` (a one-shot approval it used is spent; a timed grant is not and covers later matching requests), a target that changed or was deleted while the request was being checked or held gets `409` `ssh_target_changed` (send the request again), and a request that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run in any case: no connection is made to the target, no credential value is read from the vault, and the vault is not asked for the target's SSH key (a request a rule allows is decided from the credential map, which holds names and flags, no values). SSH execution waits for the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
+        **Nothing runs yet.** A command that the target's rules refuse gets its own `403` (`ssh_command_forbidden`, `ssh_path_protected` or `ssh_no_rule`, below). A request that needs approval is held first and gets `403` `approval_pending`, `403` `approval_denied` or `429` `approval_limit_reached`; one that passed the gate, or needed none, still gets `501` with `code` `ssh_not_available` (a one-shot approval it used is spent; a timed grant is not and covers later matching requests), a request that needed approval, and so entered the approval gate, for a target that changed or was deleted while it was being checked or held gets `409` `ssh_target_changed` (send the request again; a request that needs no approval does not enter the gate and still gets `501` `ssh_not_available` if the target changes after it was looked up), an agent key that was revoked or whose policy changed while the request was being checked gets `409` `key_changed`, a vault that was locked meanwhile `503`, and a request that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run in any case: no connection is made to the target, no credential value is read from the vault, and the vault is not asked for the target's SSH key (a request a rule allows is decided from the credential map, which holds names and flags, no values). SSH execution waits for the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
 
-        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules, in this order: the commands Ferrowarden never allows (`403` `ssh_command_forbidden`), the target's protected paths (`403` `ssh_path_protected`), then the target's rules, the first that matches (no match: `403` `ssh_no_rule`); for a match, the credentials of the rule's profile against the key's policy (`403`; the message names the profile and the target, not the item), every credential of the request in the credential map (an unknown, ambiguous or re-prompt item is refused as for a forward; a locked vault is `503`), and the approval decision, which is recorded; then, when the decision says so, the approval gate (held for a person's approval: `403` `approval_pending`, `403` `approval_denied`, `429` `approval_limit_reached`, or `409` `ssh_target_changed`); then `501` for a request that passed it or needed none.
+        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules, in this order: the commands Ferrowarden never allows (`403` `ssh_command_forbidden`), the target's protected paths (`403` `ssh_path_protected`), then the target's rules, the first that matches (no match: `403` `ssh_no_rule`); for a match, the credentials of the rule's profile against the key's policy (`403`; the message names the profile and the target, not the item), every credential of the request in the credential map (an unknown, ambiguous or re-prompt item is refused as for a forward; a locked vault is `503`), and the approval decision, which is recorded; then, when the decision says so, the approval gate (held for a person's approval: `403` `approval_pending`, `403` `approval_denied`, `429` `approval_limit_reached`, `409` `ssh_target_changed` or `409` `key_changed`, the last two only for a request that enters the gate); then `501` for a request that passed it or needed none.
 
         A target allows nothing until a rule allows it. A rule matches `argv` element by element, so quoting in a request cannot slip past it; a request with `stdin` matches only a rule that takes stdin. None of the three `403` answers repeats any text of `argv`.
 
@@ -894,7 +899,8 @@ paths:
           $ref: "#/components/responses/SshTargetNotFound"
         "409":
           description: |
-            `ssh_target_changed`: the target changed or was deleted while the request was being checked, or while it was held for approval, so no approval was opened or the one it waited on was removed. Nothing was approved, run or sent; send the request again. When a run is possible, `ssh_refused` with `reason` `target_busy` or `unsettled` also joins this: the wrapper on the target ran nothing, try again later.
+            `ssh_target_changed`: the request needed approval, so it entered the approval gate, and the target changed or was deleted while it was being checked or while it was held, so no approval was opened or the one it waited on was removed. Nothing was approved, run or sent; send the request again. A request that needs no approval does not enter the gate and is not checked against the target again: it is answered `501` `ssh_not_available`, even if the target changes after it was looked up.
+            `key_changed`: the agent key was revoked, or its policy was changed, while the request was being checked (after it authenticated and before an approval was opened or used). Nothing was asked of a human, opened or run; send the request again (a revoked key then fails to authenticate). When a run is possible, `ssh_refused` with `reason` `target_busy` or `unsettled` also joins this: the wrapper on the target ran nothing, try again later.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -2329,6 +2335,7 @@ components:
             - ssh_target_conflict
             - ssh_target_read_only
             - ssh_target_changed
+            - key_changed
             - ssh_targets_busy
             - ssh_not_available
             - ssh_command_forbidden
@@ -3861,6 +3868,7 @@ components:
         - ssh_target_not_found
         - ssh_target_conflict
         - ssh_target_changed
+        - key_changed
         - ssh_not_available
         - ssh_command_forbidden
         - ssh_path_protected

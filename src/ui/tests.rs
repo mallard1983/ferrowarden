@@ -800,6 +800,7 @@ async fn password_sign_in_succeeds_and_shows_the_status_page() {
             keys.insert(
                 hash.to_string(),
                 AgentKey {
+                    gens: Default::default(),
                     id: id.to_string(),
                     name: id.to_string(),
                     created_at: chrono::Utc::now(),

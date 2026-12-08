@@ -530,6 +530,7 @@ async fn no_grant_covers_a_card_even_one_for_the_same_name() {
     .collect();
     let ask = crate::approvals::AskFor {
         key_id: &key_id,
+        gens: crate::approvals::Gens::default(),
         key_name: "agent-a",
         origin: &origin,
         method: "GET",
@@ -566,7 +567,7 @@ async fn no_grant_covers_a_card_even_one_for_the_same_name() {
     assert!(s
         .state
         .approvals
-        .covering_grants(
+        .grants_covering(
             &key_id,
             &crate::approvals::Scope::Http(origin.clone()),
             &required,

@@ -292,7 +292,7 @@ pub async fn list(state: &Arc<AppState>) -> FerroResult<Vec<Value>> {
 /// the version the change retired are removed ([`target_changed`]), so that
 /// the removal cannot be skipped by a client that went away, and is done
 /// before the task lets go of the change.
-async fn change_and_record<T: Send + 'static>(
+pub(super) async fn change_and_record<T: Send + 'static>(
     state: &Arc<AppState>,
     event: SecurityEvent,
     name: &str,
@@ -306,6 +306,10 @@ async fn change_and_record<T: Send + 'static>(
         let name = name.to_string();
         let state = state.clone();
         targets::blocking_admin(&state.ssh_targets.clone(), move |s| {
+            // One change at a time, from the commit to its settlement: the
+            // approvals of a retired version are removed in the order the
+            // versions were retired (see `TargetStore::mutation_order`).
+            let _in_order = s.mutation_order();
             let result = op(s);
             match &result {
                 Ok((value, durability)) => {

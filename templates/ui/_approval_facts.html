@@ -91,9 +91,9 @@
 <dt>Profile</dt>
 <dd>{% if d.ssh.has_profile %}<code>{{ d.ssh.profile }}</code>{% else %}<span class="muted">none</span>{% endif %}</dd>
 <dt>Credentials</dt>
-<dd>{% for c in d.credentials %}<code>{{ c.name }}</code>{% if !c.why.is_empty() %} <span class="muted">(needs approval: {{ c.why }})</span>{% endif %}<br>{% endfor %}</dd>
+<dd>{% for c in d.credentials %}<code>{{ c.name }}</code>{% if !c.why.is_empty() %} <span class="muted">(needs approval: {{ c.why }})</span>{% endif %}<br>{% endfor %}{% if !d.ssh.one_shot %}<span class="muted">These need approval and are not covered by a grant yet. The command may also use credentials that need no approval; the key's policy decides those.</span>{% endif %}</dd>
 {% if !d.max_item.is_empty() %}<dt>{% if d.ssh.one_shot %}Every use needs approval because of{% else %}Longest grant set by{% endif %}</dt>
-<dd><code>{{ d.max_item }}</code> <span class="muted">(its <code>ferrowarden_approval_max_minutes</code>)</span></dd>
+<dd><code>{{ d.max_item }}</code> <span class="muted">(its <code>ferrowarden_approval_max_minutes</code>{% if d.ssh.one_shot %} is 0{% endif %})</span></dd>
 {% endif %}{% if !d.ssh.one_shot %}<dt>Longest grant</dt>
 <dd>{{ d.max_minutes }} minutes{% if !d.max_item.is_empty() %} <span class="muted">(the cap of <code>{{ d.max_item }}</code>, the smallest among these credentials)</span>{% else %} <span class="muted">(<code>approval.max_grant_minutes</code>)</span>{% endif %}</dd>
 {% endif %}<dt>Arguments</dt>

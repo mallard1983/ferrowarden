@@ -291,6 +291,11 @@ pub struct Progress {
     pub name: Option<String>,
     /// The human decision the create got through, once it has.
     pub approved_by: Option<approvals::ApprovedBy>,
+    /// The approval gate refused because the vault was locked (and unlocked
+    /// again) after the request authenticated, not because a vault call
+    /// found it locked: the request says so (503) and does not lock the vault
+    /// again.
+    pub vault_changed: bool,
 }
 
 /// The answer to a create request: names only.
@@ -335,7 +340,7 @@ pub async fn run(
     progress: &mut Progress,
 ) -> FerroResult<Created> {
     let result = run_inner(state, agent, ctx, req, progress).await;
-    if let Err(FerroError::VaultLocked) = &result {
+    if matches!(&result, Err(FerroError::VaultLocked)) && !progress.vault_changed {
         // The vault locked behind our back: say so, like a forward does.
         state.set_locked(state.vault.lock_cause()).await;
     }
@@ -390,7 +395,8 @@ async fn run_inner(
             &req.fingerprint(&agent.id, &collection.id)?,
             &req.detail(&collection.name),
         )
-        .await?,
+        .await
+        .inspect_err(|e| progress.vault_changed = matches!(e, FerroError::VaultLocked))?,
     );
 
     // 6. One create at a time from here: of two requests for one name that

@@ -45,6 +45,7 @@ fn open_approval(h: &Harness, key: &str, items: &[&str], url: &str) -> String {
         .collect();
     let ask = AskFor {
         key_id: &format!("{key}-id"),
+        gens: crate::approvals::Gens::default(),
         key_name: key,
         origin: &origin,
         method: "DELETE",
@@ -909,6 +910,7 @@ fn open_create(h: &Harness, key: &str, name: &str) -> String {
     };
     let ask = crate::approvals::CreateAsk {
         key_id: &format!("{key}-id"),
+        gens: crate::approvals::Gens::default(),
         key_name: key,
         request_id: "0193abcd-0000-7000-8000-000000000002",
         fingerprint: &format!("fp-{name}"),
@@ -1200,6 +1202,7 @@ fn open_rotate(h: &Harness, key: &str, name: &str) -> String {
     };
     let ask = crate::approvals::RotateAsk {
         key_id: &format!("{key}-id"),
+        gens: crate::approvals::Gens::default(),
         key_name: key,
         request_id: "0193abcd-0000-7000-8000-000000000003",
         fingerprint: &format!("fp-rotate-{name}"),
@@ -1713,6 +1716,7 @@ fn open_card(h: &Harness, key: &str, name: &str) -> String {
     let origin = Origin::of(&reqwest::Url::parse(CARD_URL).unwrap()).unwrap();
     let ask = crate::approvals::CardAsk {
         key_id: &format!("{key}-id"),
+        gens: crate::approvals::Gens::default(),
         key_name: key,
         request_id: "0193abcd-0000-7000-8000-000000000003",
         fingerprint: &format!("fp-{name}"),
@@ -1947,6 +1951,7 @@ fn open_capped(h: &Harness, items: &[&str], caps: &[(&str, u32)], via: &[(&str, 
     };
     let ask = AskFor {
         key_id: "agent-a-id",
+        gens: crate::approvals::Gens::default(),
         key_name: "agent-a",
         origin: &origin,
         method: "POST",
@@ -2091,6 +2096,7 @@ fn open_every_use(h: &Harness, items: &[&str]) -> String {
     };
     let ask = crate::approvals::OnceAsk {
         key_id: "agent-a-id",
+        gens: crate::approvals::Gens::default(),
         key_name: "agent-a",
         request_id: "0193abcd-0000-7000-8000-000000000001",
         fingerprint: "fp-ui-1",
@@ -3470,9 +3476,13 @@ fn open_ssh(h: &Harness, key: &str, argv: &[&str], one_shot: bool) -> String {
     };
     let limits = crate::approvals::Limits::default();
     let key_id = format!("{key}-id");
+    h.app
+        .approvals
+        .register_targets([("docker1-ro", "v1".to_string())]);
     let opened = if one_shot {
         let ask = crate::approvals::SshOnceAsk {
             key_id: &key_id,
+            gens: crate::approvals::Gens::default(),
             key_name: key,
             request_id: "0193abcd-0000-7000-8000-000000000004",
             fingerprint: "fp-ssh",
@@ -3497,6 +3507,7 @@ fn open_ssh(h: &Harness, key: &str, argv: &[&str], one_shot: bool) -> String {
     } else {
         let ask = crate::approvals::SshAsk {
             key_id: &key_id,
+            gens: crate::approvals::Gens::default(),
             key_name: key,
             request_id: "0193abcd-0000-7000-8000-000000000004",
             detail: &detail,

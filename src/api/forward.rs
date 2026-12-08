@@ -132,7 +132,7 @@ pub async fn forward(
         });
     }
 
-    if let Err(FerroError::VaultLocked) = &result {
+    if matches!(&result, Err(FerroError::VaultLocked)) && !gate.vault_changed {
         // The vault is locked (the account's key changed, or it was locked
         // behind our back). Reflect that so
         // /v1/admin/status is honest, and in file mode unlock it again now and
@@ -620,7 +620,8 @@ async fn run_forward(
                 origin: &origin,
             },
         )
-        .await?;
+        .await
+        .inspect_err(|e| gate.vault_changed = matches!(e, FerroError::VaultLocked))?;
         gate.passed = Some(GateResult::CardUse);
         gate.by = vec![by];
         approved.card_use = Some(fingerprint);
@@ -650,7 +651,8 @@ async fn run_forward(
                     origin: &origin,
                 },
             )
-            .await?;
+            .await
+            .inspect_err(|e| gate.vault_changed = matches!(e, FerroError::VaultLocked))?;
             gate.passed = Some(GateResult::OneShot);
             gate.by = vec![by];
             approved.once = Some(fingerprint);
@@ -664,7 +666,8 @@ async fn run_forward(
                 &origin,
                 (&required, &approval_limits),
             )
-            .await?;
+            .await
+            .inspect_err(|e| gate.vault_changed = matches!(e, FerroError::VaultLocked))?;
             gate.passed = Some(passed.result);
             gate.by = passed.by;
         }

@@ -333,6 +333,7 @@ async fn create_key_inner(
             name: name.clone(),
             created_at: now,
             policy: policy.clone(),
+            gens: crate::approvals::Gens::default(),
         },
     );
 

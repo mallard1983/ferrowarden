@@ -889,6 +889,10 @@ pub struct TargetStore {
     /// Serialises this process's use of the file (the file lock serialises
     /// processes; two threads of one process are not excluded by it).
     local: Mutex<()>,
+    /// Held by an admin change from the moment it is made until its
+    /// settlement is done ([`TargetStore::mutation_order`]), so that settlements
+    /// happen in the order the changes were committed.
+    mutation: Mutex<()>,
     /// Used when there is no file: tests, and a deployment without a data
     /// volume.
     memory: Mutex<Vec<StoredTarget>>,
@@ -965,11 +969,22 @@ impl TargetStore {
             seeds,
             seed_error,
             local: Mutex::new(()),
+            mutation: Mutex::new(()),
             memory: Mutex::new(Vec::new()),
             gate: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             admin_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             gate_wait: CALL_WAIT,
         }
+    }
+
+    /// Held by the admin API across one change **and** what follows it (the
+    /// removal of the approvals of the version it retired). Two changes of a
+    /// target would otherwise commit in one order and settle in the other, and
+    /// the later settlement would un-retire a version the earlier one
+    /// retired. Used by admin changes only: no read and no agent call waits on
+    /// it, and nothing is awaited under it (the caller is a blocking task).
+    pub fn mutation_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock_of(&self.mutation)
     }
 
     /// The same store with its own bound on calls, for the tests.
@@ -986,6 +1001,13 @@ impl TargetStore {
     #[cfg(test)]
     pub(crate) fn stall(&self) -> std::sync::MutexGuard<'_, ()> {
         lock_of(&self.local)
+    }
+
+    /// How many agent calls hold a place now (see
+    /// [`admin_calls_in`](Self::admin_calls_in)).
+    #[cfg(test)]
+    pub(crate) fn agent_calls_in(&self) -> usize {
+        MAX_CALLS - self.gate.available_permits()
     }
 
     /// How many admin calls hold a place now. A call that holds one has been

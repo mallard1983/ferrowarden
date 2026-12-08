@@ -671,6 +671,77 @@ async fn a_change_whose_request_is_cancelled_is_still_recorded() {
     assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["name"], "t");
 }
 
+/// Two changes of the targets that overlap are settled one after the other,
+/// in the order they were committed: the second one's change does not start
+/// before the first one's settlement is done. Were it otherwise, the settlement
+/// of an earlier version could run after that of a later one and make a
+/// version live again that the later one had retired.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_changes_are_settled_in_the_order_they_were_committed() {
+    use crate::api::ssh_targets::change_and_record;
+    use crate::durability::Durability;
+    use crate::events::{Action, SecurityEvent};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let (_app, state) = app_with_state("");
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let first = {
+        let (state, log) = (state.clone(), log.clone());
+        tokio::spawn(async move {
+            let (op_log, settle_log) = (log.clone(), log);
+            change_and_record(
+                &state,
+                SecurityEvent::new(Action::SshTargetChange),
+                "t",
+                move |_| {
+                    op_log.lock().unwrap().push("change 1");
+                    Ok(((), Durability::Confirmed))
+                },
+                |event, (), _| event,
+                move |_, ()| {
+                    // The settlement of the first change is slow.
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                    settle_log.lock().unwrap().push("settle 1");
+                },
+            )
+            .await
+        })
+    };
+    tokio::task::block_in_place(|| entered_rx.recv_timeout(Duration::from_secs(20)).unwrap());
+    let second = {
+        let (state, log) = (state.clone(), log.clone());
+        tokio::spawn(async move {
+            let (op_log, settle_log) = (log.clone(), log);
+            change_and_record(
+                &state,
+                SecurityEvent::new(Action::SshTargetChange),
+                "t",
+                move |_| {
+                    op_log.lock().unwrap().push("change 2");
+                    Ok(((), Durability::Confirmed))
+                },
+                |event, (), _| event,
+                move |_, ()| settle_log.lock().unwrap().push("settle 2"),
+            )
+            .await
+        })
+    };
+    // Time for the second change to run, were it allowed to.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release_tx.send(()).unwrap();
+    let _ = first.await.unwrap().unwrap();
+    let _ = second.await.unwrap().unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["change 1", "settle 1", "change 2", "settle 2"]
+    );
+}
+
 // ── The key item ──────────────────────────────────────────────────────────────
 
 #[tokio::test]

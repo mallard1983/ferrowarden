@@ -512,7 +512,8 @@ pub async fn list_approvals(
 ///   forward: `minutes` up to `max_minutes`, a grant for this key, these
 ///   credentials, this target and this profile, and the answer has `"kind":
 ///   "ssh_exec"`. Nothing runs yet (#97, #98): the command is still refused
-///   with `ssh_not_available` after the gate, which uses the approval up.
+///   with `ssh_not_available` after the gate, which uses a one-shot approval
+///   up; a timed grant is not used up and covers later matching requests.
 /// * `create`, `rotate` and `card_use`: no `minutes`. Allows exactly one
 ///   operation, once (for a card: this one request, as the agent sent it);
 ///   there is no duration, and a `minutes` is refused (`400`). The answer is
@@ -605,7 +606,7 @@ pub async fn approve_approval(
                 // Not open: the decision fails as not pending.
                 1
             };
-            Plan::Grant { minutes, max }
+            Plan::Grant { minutes }
         }
     };
     // The body is right: now the code, which is used up by this.
@@ -629,13 +630,16 @@ pub async fn approve_approval(
                 other => json!({ "status": "approved", "kind": other.as_str() }),
             }))
         }
-        Plan::Grant { minutes, max } => {
+        Plan::Grant { minutes } => {
             let (pending, grant) = approve(&state, caller, &id, minutes, approver)?;
             Ok(Json(json!({
                 "status": "approved",
                 "kind": pending.kind.as_str(),
                 "minutes": minutes,
-                "max_minutes": max,
+                // The cap the store applied, as the approval stood when it was
+                // decided (a request that came in while the code was verified
+                // can have lowered it), not the one read before.
+                "max_minutes": pending.max_minutes,
                 "grant": grant.to_json(),
             })))
         }
@@ -647,8 +651,9 @@ enum Plan {
     /// One operation, once: a create, a rotate, a card use, or a forward
     /// whose credentials need approval for every use.
     Once(approvals::ApprovalKind),
-    /// A grant of `minutes`, at most `max`.
-    Grant { minutes: u32, max: u32 },
+    /// A grant of `minutes`. The most it may be is the store's to decide
+    /// ([`approve`] refuses a longer one), and its answer reports it.
+    Grant { minutes: u32 },
 }
 
 /// POST /v1/admin/approvals/{id}/deny

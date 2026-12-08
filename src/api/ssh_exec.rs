@@ -96,7 +96,7 @@ use crate::api::credentials::authenticate_agent;
 use crate::api::strict_json::StrictJson;
 use crate::approvals::{self, GateResult, GateTrace};
 use crate::error::{FerroError, FerroResult};
-use crate::events::sinks::MAX_UDP_DATAGRAM;
+use crate::events::sinks::{EVENT_RESERVE, MAX_UDP_DATAGRAM};
 use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::proxy::placeholder::{self, Collected, Placeholder};
@@ -114,13 +114,6 @@ use crate::vault::ssh_key::{ssh_key_access, SshKeyError};
 use crate::vault::CredentialMap;
 
 const ENDPOINT: &str = "/v1/ssh/exec";
-
-/// Bytes of an `ssh_exec` event kept back from what is sized: the syslog
-/// header (with a hostname of up to 255 bytes), the outcome, reason and
-/// status the handler adds, `approval_result` and `approval_shape`, the
-/// decision's own members and `approval_omitted` / `approvals_omitted`,
-/// rounded up generously.
-const EVENT_RESERVE: usize = 2048;
 
 /// The request.
 #[derive(Deserialize)]
@@ -322,10 +315,7 @@ async fn admit(
     let mut recorded: HashSet<String> = HashSet::from([target.key.clone()]);
     for p in &stdin_placeholders {
         let label = p.label();
-        if recorded.insert(label.clone()) {
-            audit.credentials.push(label.clone());
-            named.push((label.clone(), p.item.clone()));
-        }
+        list_credential(audit, &mut named, &mut recorded, &target.key, p);
         if !agent.policy.allows_credential(&p.item) {
             return Err(FerroError::CredentialOutOfScope(label));
         }
@@ -348,11 +338,7 @@ async fn admit(
         // `from_spec` checked that every profile a rule names exists.
         if let Some(profile) = target.profiles.get(name) {
             for p in profile.placeholders() {
-                let label = p.label();
-                if recorded.insert(label.clone()) {
-                    audit.credentials.push(label.clone());
-                    named.push((label, p.item.clone()));
-                }
+                list_credential(audit, &mut named, &mut recorded, &target.key, p);
                 if !agent.policy.allows_credential(&p.item) {
                     return Err(FerroError::CredentialOutOfScope(format!(
                         "a credential of profile {name} of SSH target {}",
@@ -452,6 +438,42 @@ async fn admit(
     // vault, the policy, the host pins) after the wait, as a forward does.
     Err(FerroError::SshNotAvailable)
 }
+
+/// How a credential of the request that is not the target's key is listed:
+/// once by its label, **by identity and not by label alone**. A placeholder
+/// whose label is the key item's name (`registry:username` is both the item of
+/// that name and the item `registry`'s field `username`) is another credential
+/// than the key, and both must be listed and checked: the key is then shown as
+/// `NAME (target key)` and the placeholder keeps the label it was written with.
+fn list_credential(
+    audit: &mut Audit,
+    named: &mut Vec<(String, String)>,
+    recorded: &mut HashSet<String>,
+    key: &str,
+    p: &Placeholder,
+) {
+    let label = p.label();
+    // The key was relabelled already when it is not listed by its name.
+    let key_relabelled = named.first().is_some_and(|(shown, _)| shown != key);
+    if label == key && !key_relabelled {
+        let shown = format!("{key}{TARGET_KEY_SUFFIX}");
+        if let Some(first) = audit.credentials.first_mut() {
+            first.clone_from(&shown);
+        }
+        if let Some(first) = named.first_mut() {
+            first.0 = shown;
+        }
+        // `recorded` holds the label, which is now the placeholder's.
+    } else if !recorded.insert(label.clone()) {
+        return;
+    }
+    audit.credentials.push(label.clone());
+    named.push((label, p.item.clone()));
+}
+
+/// Added to the target's key item in the list of credentials when a
+/// placeholder of the request has the same label.
+const TARGET_KEY_SUFFIX: &str = " (target key)";
 
 /// For every credential of a matched request, whether its vault item carries
 /// `ferrowarden_approval`, read from the credential map. An item the map does

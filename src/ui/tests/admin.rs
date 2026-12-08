@@ -104,6 +104,7 @@ async fn the_keys_list_is_sorted() {
     h.app.agent_keys.write().await.insert(
         "middlehash".into(),
         AgentKey {
+            gens: Default::default(),
             id: "middle-0000-1111".into(),
             name: "middle".into(),
             created_at: chrono::Utc::now(),
@@ -917,6 +918,7 @@ async fn the_audit_page_filters_and_is_strict() {
     h.app.events.emit(
         crate::events::SecurityEvent::new(crate::events::Action::Forward)
             .key(&AgentKey {
+                gens: Default::default(),
                 id: id.clone(),
                 name: "audited".into(),
                 created_at: chrono::Utc::now(),

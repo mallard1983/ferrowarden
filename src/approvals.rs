@@ -90,6 +90,7 @@ use tokio::sync::watch;
 
 use crate::config::ApprovalConfig;
 use crate::error::{FerroError, FerroResult};
+use crate::events::sinks::{EVENT_RESERVE, MAX_UDP_DATAGRAM};
 use crate::events::{truncate, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::policy::KeyPolicy;
@@ -1048,36 +1049,36 @@ struct Inner {
     prompts: HashMap<String, VecDeque<DateTime<Utc>>>,
     /// Held requests per key.
     waiters: HashMap<String, usize>,
-    /// SSH target versions that were changed or deleted, newest last. See
-    /// [`Retired`].
-    retired: VecDeque<Retired>,
+    /// The version each SSH target has now (name -> version). Set when the
+    /// store starts and by every settlement of a target change
+    /// ([`ApprovalStore::ssh_target_changed`]); a deleted target has no entry.
+    /// One entry per target, whatever the number of changes: nothing expires
+    /// and nothing is evicted. A request for any other version of a target is
+    /// refused ([`Check::Superseded`]).
+    live_targets: HashMap<String, String>,
+    /// How many times each key's approvals were cleared (revoked, policy
+    /// changed): see [`Gens`]. A key never cleared is not here (generation 0).
+    key_gens: HashMap<String, u64>,
+    /// How many times every approval was cleared (the vault locked).
+    vault_gen: u64,
 }
 
-/// The most [`Retired`] records kept: the oldest are dropped past it.
-const MAX_RETIRED: usize = 4096;
-
-/// How much longer than an approval can stay open a [`Retired`] record is
-/// kept, in seconds.
-const RETIRED_SLACK_SECS: u64 = 60;
-
-/// An SSH target version that is no longer the target's: it was changed, or
-/// the target was deleted, and no approval may be opened for it any more.
+/// The lifecycle of what a request was authenticated against: how many times
+/// its key's approvals were cleared (the key revoked, or its policy changed)
+/// and how many times all approvals were (the vault locked).
 ///
-/// A request that was checked against the version before it was retired can
-/// still reach the approval store afterwards (the checks and the store are
-/// not one step). The record is how the store, under its own lock, refuses
-/// that request ([`Check::Superseded`]) instead of opening an approval nobody
-/// could use. It is kept for as long as such a request can still be running:
-/// the longest an approval stays open, plus the longest a request waits, plus
-/// a minute (`approval.pending_ttl_secs + approval.wait_secs + 60`); a request
-/// older than that has long finished waiting. At most [`MAX_RETIRED`] are
-/// kept, the oldest dropped first. A version that is the target's again (it
-/// was changed back, or deleted and made again with identical content) is
-/// not retired any more ([`ApprovalStore::ssh_target_changed`]).
-struct Retired {
-    target: String,
-    version: String,
-    until: DateTime<Utc>,
+/// A request captures both **when it authenticates** (under the lock the key
+/// ring is read with, `AppState::authenticate`), before it checks anything
+/// else, and every path of the store that opens an approval, reuses one or
+/// answers [`Check::Granted`] compares them under the store's own lock, the one
+/// the clearing takes. A request whose snapshot of the key or of the vault was
+/// taken before a clear can therefore not open an approval after it: it gets
+/// [`Check::KeyChanged`] or [`Check::VaultLocked`] and nothing is opened or
+/// counted. The entries of the key ring carry the default (`0`, `0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gens {
+    pub key: u64,
+    pub vault: u64,
 }
 
 /// Pending approvals, grants and denials of every agent key. In memory only:
@@ -1113,6 +1114,8 @@ impl std::fmt::Debug for ApprovalStore {
 /// The request an approval is asked for.
 pub struct AskFor<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub origin: &'a Origin,
     pub method: &'a str,
@@ -1126,6 +1129,8 @@ pub struct AskFor<'a> {
 /// The SSH command an approval is asked for.
 pub struct SshAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// What the human decides on: the target, the rule, the profile.
@@ -1138,6 +1143,8 @@ pub struct SshAsk<'a> {
 /// for it.
 pub struct SshOnceAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// Identifies this one request (`ssh::approval::fingerprint`).
@@ -1157,6 +1164,8 @@ pub struct SshOnceAsk<'a> {
 /// The create request an approval is asked for.
 pub struct CreateAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// Identifies this one operation (see `create::CreateRequest::fingerprint`).
@@ -1167,6 +1176,8 @@ pub struct CreateAsk<'a> {
 /// The rotate request an approval is asked for.
 pub struct RotateAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// Identifies this one operation (see `rotate::RotateRequest::fingerprint`).
@@ -1188,6 +1199,8 @@ pub struct CardRequest<'a> {
 /// The card-use request an approval is asked for.
 pub struct CardAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// Identifies this one request (see `card_use::fingerprint`).
@@ -1202,6 +1215,7 @@ pub struct CardAsk<'a> {
 /// What a one-shot kind (create, rotate, card use) is asked for.
 struct OneShot<'a> {
     key_id: &'a str,
+    gens: Gens,
     key_name: &'a str,
     request_id: &'a str,
     fingerprint: &'a str,
@@ -1224,6 +1238,7 @@ struct OneShot<'a> {
 /// can cover, in the [`Scope`] it is made in.
 struct GrantAsk<'a> {
     key_id: &'a str,
+    gens: Gens,
     key_name: &'a str,
     scope: &'a Scope,
     /// A forward's method and URL (empty for an SSH command).
@@ -1239,6 +1254,8 @@ struct GrantAsk<'a> {
 /// asked for it.
 pub struct OnceAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// Identifies this one request (see `card_use::once_fingerprint`).
@@ -1309,6 +1326,13 @@ pub enum Check<G = Vec<ApprovedBy>> {
     /// the target's (it changed or was deleted): nothing was opened, counted
     /// or asked, and the request must be sent again.
     Superseded,
+    /// The agent key was revoked or its policy changed after the request
+    /// authenticated ([`Gens`]): nothing was opened, counted or asked, and the
+    /// request must be sent again (a revoked key then fails to authenticate).
+    KeyChanged,
+    /// The vault was locked after the request authenticated ([`Gens`]):
+    /// nothing was opened, counted or asked.
+    VaultLocked,
     /// An approval is open; hold the request until it is decided.
     Wait {
         view: PendingView,
@@ -1318,6 +1342,11 @@ pub enum Check<G = Vec<ApprovedBy>> {
         guard: WaiterGuard,
     },
 }
+
+/// The SSH target version an approval was for is not the target's live one
+/// (it changed, or the target was deleted) any more.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TargetStale;
 
 /// The approval is not pending (decided, expired or cleared): 409.
 #[derive(Debug, PartialEq, Eq)]
@@ -1370,6 +1399,7 @@ impl ApprovalStore {
         self.check_scoped(
             &GrantAsk {
                 key_id: ask.key_id,
+                gens: ask.gens,
                 key_name: ask.key_name,
                 scope: &scope,
                 method: ask.method,
@@ -1401,6 +1431,7 @@ impl ApprovalStore {
         self.check_scoped(
             &GrantAsk {
                 key_id: ask.key_id,
+                gens: ask.gens,
                 key_name: ask.key_name,
                 scope: &scope,
                 method: "",
@@ -1433,7 +1464,13 @@ impl ApprovalStore {
         // Plain `&mut` so that the borrow checker sees the fields as disjoint.
         let inner: &mut Inner = &mut guard;
 
-        // 0. An SSH target version that was retired gets nothing: no grant,
+        // 0. A request whose key or vault was cleared since it authenticated
+        // gets nothing either (see [`Gens`]): no grant, no prompt, no count.
+        if let Some(stale) = inner.stale(ask.key_id, ask.gens) {
+            return Ok(stale);
+        }
+
+        // 0. An SSH target version that is not the target's live one gets nothing: no grant,
         // no prompt, no count. Read under the lock that retiring takes, so
         // that a request holding an old snapshot either got in before (and
         // is cleared with the rest) or is turned away here.
@@ -1443,7 +1480,7 @@ impl ApprovalStore {
             ..
         } = ask.scope
         {
-            if inner.is_retired(target, target_version, now) {
+            if inner.is_stale(target, target_version) {
                 return Ok(Check::Superseded);
             }
         }
@@ -1593,6 +1630,7 @@ impl ApprovalStore {
     ) -> FerroResult<Check<ApprovedBy>> {
         let one = OneShot {
             key_id: ask.key_id,
+            gens: ask.gens,
             key_name: ask.key_name,
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
@@ -1622,6 +1660,7 @@ impl ApprovalStore {
     ) -> FerroResult<Check<ApprovedBy>> {
         let one = OneShot {
             key_id: ask.key_id,
+            gens: ask.gens,
             key_name: ask.key_name,
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
@@ -1653,6 +1692,7 @@ impl ApprovalStore {
     ) -> FerroResult<Check<ApprovedBy>> {
         let one = OneShot {
             key_id: ask.key_id,
+            gens: ask.gens,
             key_name: ask.key_name,
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
@@ -1695,6 +1735,7 @@ impl ApprovalStore {
             .effective(ask.required.keys().map(String::as_str), ask.global_max);
         let one = OneShot {
             key_id: ask.key_id,
+            gens: ask.gens,
             key_name: ask.key_name,
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
@@ -1721,11 +1762,17 @@ impl ApprovalStore {
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
     ) -> FerroResult<Check<ApprovedBy>> {
-        let (_, max_item) = ask
+        // A credential is named as the reason every use needs approval only
+        // when its own cap is `0`: a command that is a one-shot because of
+        // its write rule, with credentials whose caps are above zero, has the
+        // rule as its reason and no credential.
+        let (cap, max_item) = ask
             .limits
             .effective(ask.cap_items.iter().copied(), ask.global_max);
+        let max_item = max_item.filter(|_| cap == 0);
         let one = OneShot {
             key_id: ask.key_id,
+            gens: ask.gens,
             key_name: ask.key_name,
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
@@ -1751,9 +1798,13 @@ impl ApprovalStore {
         let mut guard = self.lock();
         let inner: &mut Inner = &mut guard;
 
-        // 0. A retired SSH target version gets nothing (see `check_scoped`).
+        // 0. A key or vault cleared since the request authenticated, and a
+        // stale SSH target version, get nothing (see `check_scoped`).
+        if let Some(stale) = inner.stale(ask.key_id, ask.gens) {
+            return Ok(stale);
+        }
         if let Some(ssh) = &ask.ssh {
-            if inner.is_retired(&ssh.target, &ssh.target_version, now) {
+            if inner.is_stale(&ssh.target, &ssh.target_version) {
                 return Ok(Check::Superseded);
             }
         }
@@ -1886,10 +1937,10 @@ impl ApprovalStore {
         }
     }
 
-    /// Use up the approved create that matches, if there is one. Called by a
-    /// request that was woken by the approval, and by [`check_create`].
-    ///
-    /// [`check_create`]: Self::check_create
+    /// Use up the approved create that matches, if there is one (the tests'
+    /// way to be the request that uses it; a woken request goes through
+    /// [`consume_woken`](Self::consume_woken)).
+    #[cfg(test)]
     pub fn consume_create(
         &self,
         key_id: &str,
@@ -1910,16 +1961,24 @@ impl ApprovalStore {
     }
 
     /// The grants that cover every one of `required` for the key in `scope`
-    /// (taken together, under one lock), or `None` when an item has no live
-    /// grant.
+    /// (taken together, under one lock): `Ok(None)` when an item has no live
+    /// grant, and [`TargetStale`] when the scope is an SSH target version
+    /// that is not the live one (read under the same lock as the lookup, so a request
+    /// woken by an approval that retirement then removed is told the target
+    /// changed, not that the approval is still pending).
     pub fn covering_grants(
         &self,
         key_id: &str,
         scope: &Scope,
         required: &Required,
         now: DateTime<Utc>,
-    ) -> Option<Vec<ApprovedBy>> {
+    ) -> Result<Option<Vec<ApprovedBy>>, TargetStale> {
         let inner = self.lock();
+        if let Some((target, version)) = scope.ssh_target() {
+            if inner.is_stale(target, version) {
+                return Err(TargetStale);
+            }
+        }
         let by = required
             .keys()
             .map(|item| {
@@ -1927,8 +1986,43 @@ impl ApprovalStore {
                     .grant_for(key_id, scope, item, now)
                     .map(Grant::approved_by)
             })
-            .collect::<Option<Vec<_>>>()?;
-        Some(distinct(by))
+            .collect::<Option<Vec<_>>>();
+        Ok(by.map(distinct))
+    }
+
+    /// [`covering_grants`](Self::covering_grants) without the stale-target
+    /// answer (`None` for it too), for the tests that look at grants alone.
+    #[cfg(test)]
+    pub fn grants_covering(
+        &self,
+        key_id: &str,
+        scope: &Scope,
+        required: &Required,
+        now: DateTime<Utc>,
+    ) -> Option<Vec<ApprovedBy>> {
+        self.covering_grants(key_id, scope, required, now)
+            .unwrap_or(None)
+    }
+
+    /// [`consume_create`](Self::consume_create) for a request woken by the
+    /// approval of an operation on `ssh` (the SSH target and version, `None`
+    /// for another kind): the retirement of that version is read under the
+    /// same lock as the consumption, so an approved one-shot that retirement
+    /// removed is reported as [`TargetStale`] and not as merely missing.
+    pub fn consume_woken(
+        &self,
+        key_id: &str,
+        fingerprint: &str,
+        ssh: Option<(&str, &str)>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ApprovedBy>, TargetStale> {
+        let mut inner = self.lock();
+        if let Some((target, version)) = ssh {
+            if inner.is_stale(target, version) {
+                return Err(TargetStale);
+            }
+        }
+        Ok(inner.consume_create(key_id, fingerprint, now))
     }
 
     /// Approve `id`: a grant of `minutes` for every item of the approval,
@@ -2178,80 +2272,87 @@ impl ApprovalStore {
         )
     }
 
-    /// Remove every approval, grant and denial of one key (SSH ones too).
-    pub fn clear_key(&self, key_id: &str) -> Cleared {
-        self.drain(|o| o.key_id == key_id)
+    /// The key's and the vault's lifecycle now ([`Gens`]).
+    pub fn generations(&self, key_id: &str) -> Gens {
+        self.lock().gens(key_id)
     }
 
-    /// Remove every approval, grant and denial of every key (SSH ones too).
+    /// Remove every approval, grant and denial of one key (SSH ones too), and
+    /// count the clearing, in one step: a request that authenticated before it
+    /// is refused by [`Check::KeyChanged`].
+    pub fn clear_key(&self, key_id: &str) -> Cleared {
+        let mut inner = self.lock();
+        let gen = inner.key_gens.entry(key_id.to_string()).or_insert(0);
+        *gen = gen.wrapping_add(1);
+        Self::drain_locked(&mut inner, Decision::Expired, |o| o.key_id == key_id)
+    }
+
+    /// Remove every approval, grant and denial of every key (SSH ones too),
+    /// and count the clearing, in one step: a request that authenticated
+    /// before it is refused by [`Check::VaultLocked`].
     pub fn clear_all(&self) -> Cleared {
-        self.drain(|_| true)
+        let mut inner = self.lock();
+        inner.vault_gen = inner.vault_gen.wrapping_add(1);
+        Self::drain_locked(&mut inner, Decision::Expired, |_| true)
     }
 
     /// An SSH target was made, changed or deleted: `retired` is the version
     /// it no longer has (`None` for a new target), `current` the version it
-    /// has now (`None` for a deleted one). `retain` is how long the record of
-    /// a retired version is kept ([`Retired`]).
+    /// has now (`None` for a deleted one).
     ///
     /// All of it happens under one lock, so a request is either cleared with
     /// the rest or turned away by [`Check::Superseded`]:
     ///
-    /// * `retired` is `Some(v)` and not `current`: `(name, v)` is recorded as
-    ///   retired, and every approval, grant, denial and approved one-shot not
-    ///   yet used **of exactly that version of that target** is removed (the
-    ///   held requests are woken with [`Decision::Superseded`]). Entries of
-    ///   any other version (an approval already opened for the new one) stay.
-    /// * `current` is `Some(c)`: `(name, c)` is not retired, whatever it was
-    ///   (a target changed back, or deleted and made again with identical
-    ///   content, has that version live again).
+    /// * `current` is recorded as the target's live version (`None`: the
+    ///   target has none). A request for any other version of the target is
+    ///   stale, however long it was delayed: it is compared with the live
+    ///   version, not with a record of past ones.
+    /// * `retired` is `Some(v)` and not `current`: every approval, grant,
+    ///   denial and approved one-shot not yet used **of exactly that version
+    ///   of that target** is removed (the held requests are woken with
+    ///   [`Decision::Superseded`]). Entries of any other version stay.
+    ///
+    /// Callers settle one change at a time, in commit order
+    /// (`TargetStore::mutation_order`).
     pub fn ssh_target_changed(
         &self,
         name: &str,
         retired: Option<&str>,
         current: Option<&str>,
-        retain: ChronoDuration,
-        now: DateTime<Utc>,
     ) -> Cleared {
         let mut inner = self.lock();
-        inner.retired.retain(|r| r.until > now);
-        let mut cleared = Cleared::default();
-        if let Some(version) = retired.filter(|v| Some(*v) != current) {
-            let until = now + retain;
-            match inner
-                .retired
-                .iter_mut()
-                .find(|r| r.target == name && r.version == version)
-            {
-                Some(known) => known.until = until,
-                None => inner.retired.push_back(Retired {
-                    target: name.to_string(),
-                    version: version.to_string(),
-                    until,
-                }),
+        match current {
+            Some(version) => {
+                inner
+                    .live_targets
+                    .insert(name.to_string(), version.to_string());
             }
-            while inner.retired.len() > MAX_RETIRED {
-                inner.retired.pop_front();
+            None => {
+                inner.live_targets.remove(name);
             }
-            cleared = Self::drain_locked(&mut inner, Decision::Superseded, |o| {
+        }
+        match retired.filter(|v| Some(*v) != current) {
+            Some(version) => Self::drain_locked(&mut inner, Decision::Superseded, |o| {
                 o.ssh == Some((name, version))
-            });
+            }),
+            None => Cleared::default(),
         }
-        if let Some(version) = current {
-            inner
-                .retired
-                .retain(|r| !(r.target == name && r.version == version));
-        }
-        cleared
     }
 
-    /// How many retired SSH target versions are on record.
+    /// Record the version each SSH target has now, before any request is
+    /// served (a target not recorded has no live version: every request for
+    /// it is refused as [`Check::Superseded`]).
+    pub fn register_targets<'a>(&self, targets: impl IntoIterator<Item = (&'a str, String)>) {
+        let mut inner = self.lock();
+        for (name, version) in targets {
+            inner.live_targets.insert(name.to_string(), version);
+        }
+    }
+
+    /// How many SSH targets have a live version on record.
     #[cfg(test)]
-    pub fn retired_count(&self) -> usize {
-        self.lock().retired.len()
-    }
-
-    fn drain(&self, pick: impl Fn(&Owner<'_>) -> bool) -> Cleared {
-        Self::drain_locked(&mut self.lock(), Decision::Expired, pick)
+    pub fn live_target_count(&self) -> usize {
+        self.lock().live_targets.len()
     }
 
     /// Remove what `pick` says is its owner's (waking the held requests with
@@ -2355,7 +2456,6 @@ impl ApprovalStore {
         }
         inner.denials.retain(|d| d.until > now);
         inner.approved_creates.retain(|a| a.until > now);
-        inner.retired.retain(|r| r.until > now);
         inner.prompts.retain(|_, q| {
             while q.front().is_some_and(|t| *t <= now - PROMPT_WINDOW) {
                 q.pop_front();
@@ -2413,11 +2513,29 @@ impl Inner {
             })
     }
 
-    /// Is this version of the SSH target retired, and the record still kept?
-    fn is_retired(&self, target: &str, version: &str, now: DateTime<Utc>) -> bool {
-        self.retired
-            .iter()
-            .any(|r| r.until > now && r.target == target && r.version == version)
+    fn gens(&self, key_id: &str) -> Gens {
+        Gens {
+            key: self.key_gens.get(key_id).copied().unwrap_or(0),
+            vault: self.vault_gen,
+        }
+    }
+
+    /// `Some` refusal when the key or the vault was cleared after `gens` was
+    /// captured: [`Check::VaultLocked`] or [`Check::KeyChanged`].
+    fn stale<G>(&self, key_id: &str, gens: Gens) -> Option<Check<G>> {
+        if self.vault_gen != gens.vault {
+            Some(Check::VaultLocked)
+        } else if self.key_gens.get(key_id).copied().unwrap_or(0) != gens.key {
+            Some(Check::KeyChanged)
+        } else {
+            None
+        }
+    }
+
+    /// Is this version of the SSH target not the one it has now (it changed,
+    /// or the target was deleted or is unknown)?
+    fn is_stale(&self, target: &str, version: &str) -> bool {
+        self.live_targets.get(target).map(String::as_str) != Some(version)
     }
 
     fn is_denied(
@@ -2531,6 +2649,10 @@ pub struct GateTrace {
     /// The decisions it got through on: set together with `passed`.
     pub by: Vec<ApprovedBy>,
     pub card: bool,
+    /// The gate refused because the vault was locked after the request
+    /// authenticated ([`Check::VaultLocked`]): the handler answers `503` and
+    /// does not lock (or unlock) the vault itself.
+    pub vault_changed: bool,
     /// The items the request's sessions inherit approval from (names).
     pub session_items: Vec<String>,
     /// The items the request's new sessions inherit approval from (names).
@@ -2587,6 +2709,7 @@ pub async fn gate(
 ) -> FerroResult<Passed> {
     let ask = AskFor {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         origin,
         method,
@@ -2630,6 +2753,8 @@ async fn gate_grant(
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
         Check::Superseded => Err(FerroError::SshTargetSuperseded),
+        Check::KeyChanged => Err(FerroError::AgentKeyChanged),
+        Check::VaultLocked => Err(FerroError::VaultLocked),
         Check::Pending {
             view,
             created,
@@ -2661,12 +2786,17 @@ async fn gate_grant(
                 Waited::Decision(Decision::Approved) => {
                     // Re-check: the grant may have been revoked, or cleared
                     // by a key change, in the instant since it was made.
+                    // The target version being stale is read under the same
+                    // lock: retirement removes the grant, and then the
+                    // answer is that the target changed, not that the
+                    // approval is pending.
                     match store.covering_grants(&agent.id, scope, required, Utc::now()) {
-                        Some(by) => Ok(Passed {
+                        Ok(Some(by)) => Ok(Passed {
                             result: GateResult::ApprovedWhileWaiting,
                             by,
                         }),
-                        None => Err(FerroError::ApprovalPending { id: view.id }),
+                        Ok(None) => Err(FerroError::ApprovalPending { id: view.id }),
+                        Err(TargetStale) => Err(FerroError::SshTargetSuperseded),
                     }
                 }
                 Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
@@ -2700,6 +2830,7 @@ pub async fn gate_create(
 ) -> FerroResult<ApprovedBy> {
     let ask = CreateAsk {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         request_id: &ctx.request_id,
         fingerprint,
@@ -2708,7 +2839,7 @@ pub async fn gate_create(
     let check = state
         .approvals
         .check_create(&ask, &state.config.approval, Utc::now())?;
-    gate_one_shot(state, agent, ctx, fingerprint, check).await
+    gate_one_shot(state, agent, ctx, fingerprint, None, check).await
 }
 
 /// The approval gate of `POST /v1/credentials/{name}/rotate`: the same as
@@ -2724,6 +2855,7 @@ pub async fn gate_rotate(
 ) -> FerroResult<ApprovedBy> {
     let ask = RotateAsk {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         request_id: &ctx.request_id,
         fingerprint,
@@ -2732,7 +2864,7 @@ pub async fn gate_rotate(
     let check = state
         .approvals
         .check_rotate(&ask, &state.config.approval, Utc::now())?;
-    gate_one_shot(state, agent, ctx, fingerprint, check).await
+    gate_one_shot(state, agent, ctx, fingerprint, None, check).await
 }
 
 /// The approval gate of a forward request that uses a payment card. Runs
@@ -2754,6 +2886,7 @@ pub async fn gate_card_use(
     let fingerprint = request.fingerprint;
     let ask = CardAsk {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         request_id: &ctx.request_id,
         fingerprint,
@@ -2765,7 +2898,7 @@ pub async fn gate_card_use(
     let check = state
         .approvals
         .check_card_use(&ask, &state.config.approval, Utc::now())?;
-    gate_one_shot(state, agent, ctx, fingerprint, check).await
+    gate_one_shot(state, agent, ctx, fingerprint, None, check).await
 }
 
 /// The approval gate of a forward request with an item that needs approval
@@ -2783,6 +2916,7 @@ pub async fn gate_forward_once(
 ) -> FerroResult<ApprovedBy> {
     let ask = OnceAsk {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         request_id: &ctx.request_id,
         fingerprint: request.fingerprint,
@@ -2796,7 +2930,7 @@ pub async fn gate_forward_once(
     let check = state
         .approvals
         .check_forward_once(&ask, &state.config.approval, Utc::now())?;
-    gate_one_shot(state, agent, ctx, request.fingerprint, check).await
+    gate_one_shot(state, agent, ctx, request.fingerprint, None, check).await
 }
 
 /// The SSH command a gate decides on.
@@ -2867,21 +3001,29 @@ pub async fn gate_ssh(
             .collect();
         let ask = SshOnceAsk {
             key_id: &agent.id,
+            gens: agent.gens,
             key_name: &agent.name,
             request_id: &ctx.request_id,
             fingerprint: request.fingerprint,
             detail: request.detail,
             items,
+            // Only the credentials that need approval: a cap decides for
+            // those, and a free credential's cap (`0` or not) decides nothing.
             cap_items: request
                 .credentials
                 .iter()
                 .map(|(_, i)| i.as_str())
+                .filter(|i| request.required.contains_key(*i))
                 .collect(),
             limits: request.limits,
             global_max: global,
         };
         let check = state.approvals.check_ssh_once(&ask, cfg, Utc::now())?;
-        let by = gate_one_shot(state, agent, ctx, request.fingerprint, check).await?;
+        let ssh = Some((
+            request.detail.target.as_str(),
+            request.detail.target_version.as_str(),
+        ));
+        let by = gate_one_shot(state, agent, ctx, request.fingerprint, ssh, check).await?;
         return Ok(Passed {
             result: GateResult::OneShot,
             by: vec![by],
@@ -2889,6 +3031,7 @@ pub async fn gate_ssh(
     }
     let ask = SshAsk {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         request_id: &ctx.request_id,
         detail: request.detail,
@@ -2914,6 +3057,8 @@ async fn gate_one_shot(
     agent: &AgentKey,
     ctx: &RequestContext,
     fingerprint: &str,
+    // The SSH target and version of an `ssh_exec` one-shot.
+    ssh: Option<(&str, &str)>,
     check: Check<ApprovedBy>,
 ) -> FerroResult<ApprovedBy> {
     let cfg = &state.config.approval;
@@ -2923,6 +3068,8 @@ async fn gate_one_shot(
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
         Check::Superseded => Err(FerroError::SshTargetSuperseded),
+        Check::KeyChanged => Err(FerroError::AgentKeyChanged),
+        Check::VaultLocked => Err(FerroError::VaultLocked),
         Check::Pending {
             view,
             created,
@@ -2955,10 +3102,15 @@ async fn gate_one_shot(
                     // The approval is for one operation: whoever gets to it
                     // first uses it up. If another request (an identical
                     // retry) was first, or the key was changed in the
-                    // instant since, this one asks again.
-                    store
-                        .consume_create(&agent.id, fingerprint, Utc::now())
-                        .ok_or(FerroError::ApprovalPending { id: view.id })
+                    // instant since, this one asks again. An SSH one-shot
+                    // whose target version stopped being the live one meanwhile (the
+                    // retirement removed the approval) is told so, read
+                    // under the same lock as the consumption.
+                    match store.consume_woken(&agent.id, fingerprint, ssh, Utc::now()) {
+                        Ok(Some(by)) => Ok(by),
+                        Ok(None) => Err(FerroError::ApprovalPending { id: view.id }),
+                        Err(TargetStale) => Err(FerroError::SshTargetSuperseded),
+                    }
                 }
                 Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
                 Waited::Decision(Decision::Superseded) => Err(FerroError::SshTargetSuperseded),
@@ -2990,13 +3142,47 @@ fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView, token: O
 
 // ── Events ────────────────────────────────────────────────────────────────────
 
-fn reasons_json(items: &[ApprovalNeed]) -> Value {
-    Value::Object(
-        items
-            .iter()
-            .map(|n| (n.item.clone(), json!(n.reasons.names())))
-            .collect(),
-    )
+/// The `reasons` of an approval event: item -> why it needs approval. Listed
+/// in order while the object stays within `budget` bytes of JSON; the second
+/// value is how many items were left out. The names are the agent's or the
+/// operator's and can be long (128 characters of four bytes each is 512
+/// bytes, and an item can be named in both `credentials` and here), so the
+/// count alone does not bound the event.
+fn reasons_within(items: &[ApprovalNeed], budget: usize) -> (Value, usize) {
+    // `{` and `}`, then each entry and the comma before all but the first.
+    let mut used = 2;
+    let mut shown = serde_json::Map::new();
+    for n in items {
+        let names = json!(n.reasons.names());
+        // `"name":[...]`: the name as JSON, the colon, the array.
+        let len = Value::String(n.item.clone()).to_string().len()
+            + 1
+            + names.to_string().len()
+            + usize::from(!shown.is_empty());
+        if used + len > budget {
+            break;
+        }
+        used += len;
+        shown.insert(n.item.clone(), names);
+    }
+    let omitted = items.len() - shown.len();
+    (Value::Object(shown), omitted)
+}
+
+/// `event` with the `reasons` of `items`, bounded by what is left of one UDP
+/// datagram once the rest of the event and the syslog envelope are counted
+/// ([`EVENT_RESERVE`]), and `reasons_omitted` (a count) when any were left
+/// out. Last, after every other member is set, so that the rest is counted.
+fn with_reasons(event: SecurityEvent, items: &[ApprovalNeed]) -> SecurityEvent {
+    let so_far = serde_json::to_string(&event).map_or(usize::MAX, |s| s.len());
+    let budget = MAX_UDP_DATAGRAM.saturating_sub(so_far.saturating_add(EVENT_RESERVE));
+    let (reasons, omitted) = reasons_within(items, budget);
+    let event = event.detail("reasons", reasons);
+    if omitted > 0 {
+        event.detail("reasons_omitted", omitted)
+    } else {
+        event
+    }
 }
 
 /// `approval_requested`: key, items and why, method, host, path (no query),
@@ -3016,7 +3202,6 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
     // approving covers this one command. Never the argv, the host or the user.
     if let Some(ssh) = &v.ssh {
         let mut event = event
-            .detail("reasons", reasons_json(&v.items))
             .detail_str("target", crate::ssh::targets::name_for_event(&ssh.target))
             .detail("rule_index", ssh.rule_index)
             .detail_str("rule_program", &ssh.program)
@@ -3029,7 +3214,7 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
         if let Some(item) = &v.max_item {
             event = event.detail_str("max_minutes_credential", item);
         }
-        return event;
+        return with_reasons(event, &v.items);
     }
     event = match (&v.create, &v.rotate, &v.card) {
         // A create asks about what will be made: no request to a target.
@@ -3046,7 +3231,6 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
             let mut event = event
                 .method(&v.method)
                 .url(&v.url)
-                .detail("reasons", reasons_json(&v.items))
                 .detail("host", v.host.as_str())
                 .detail("path", v.path())
                 .detail("max_minutes", v.max_minutes)
@@ -3060,7 +3244,7 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
                     Value::Array(v.via.iter().map(SessionVia::to_json).collect()),
                 );
             }
-            event
+            with_reasons(event, &v.items)
         }
     };
     event
@@ -3136,8 +3320,8 @@ pub fn clear_key(state: &AppState, key_id: &str, cause: ClearCause) {
 /// longer has, `current` the one it has now ([`ApprovalStore::ssh_target_changed`]).
 /// The retired version's approvals and grants (of every key, and only that
 /// version's) are removed and each is recorded with `cause`; a grant's `host`
-/// detail is the target's name. The version stays refused for as long as a
-/// request checked against it can still be running.
+/// detail is the target's name. `current` becomes the target's live version:
+/// a request for any other version is refused, however long it was delayed.
 pub fn ssh_target_changed(
     state: &AppState,
     name: &str,
@@ -3145,18 +3329,7 @@ pub fn ssh_target_changed(
     current: Option<&str>,
     cause: ClearCause,
 ) {
-    let cfg = &state.config.approval;
-    let retain = ChronoDuration::seconds(
-        i64::try_from(
-            cfg.pending_ttl_secs
-                .saturating_add(cfg.wait_secs)
-                .saturating_add(RETIRED_SLACK_SECS),
-        )
-        .unwrap_or(31_536_000),
-    );
-    let cleared = state
-        .approvals
-        .ssh_target_changed(name, retired, current, retain, Utc::now());
+    let cleared = state.approvals.ssh_target_changed(name, retired, current);
     record_cleared(state, cleared, cause);
 }
 

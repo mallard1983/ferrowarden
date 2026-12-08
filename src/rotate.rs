@@ -278,6 +278,11 @@ pub struct Progress {
     pub cache_refreshed: Option<bool>,
     /// The human decision a start got through, once it has.
     pub approved_by: Option<approvals::ApprovedBy>,
+    /// The approval gate refused because the vault was locked (and unlocked
+    /// again) after the request authenticated, not because a vault call
+    /// found it locked: the request says so (503) and does not lock the vault
+    /// again.
+    pub vault_changed: bool,
 }
 
 fn placeholder(name: &str, selector: Selector) -> String {
@@ -410,7 +415,9 @@ pub async fn start(
     progress: &mut Progress,
 ) -> FerroResult<Started> {
     let result = start_inner(state, agent, ctx, name, req, progress).await;
-    note_locked(state, &result).await;
+    if !progress.vault_changed {
+        note_locked(state, &result).await;
+    }
     result
 }
 
@@ -445,7 +452,8 @@ async fn start_inner(
             &req.fingerprint(&agent.id, &entry.id, name)?,
             &req.detail(name, &collection.name),
         )
-        .await?,
+        .await
+        .inspect_err(|e| progress.vault_changed = matches!(e, FerroError::VaultLocked))?,
     );
 
     // 7. One write at a time from here: the item is checked again against a

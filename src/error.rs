@@ -227,6 +227,13 @@ pub enum FerroError {
     #[error("The SSH target changed while the request was being checked; send the request again.")]
     SshTargetSuperseded,
 
+    // The agent key was revoked, or its policy changed, after the request
+    // authenticated and before its approval was opened or used (approval
+    // lifecycle generations, `approvals::Gens`). Nothing was opened or run.
+    // Stable code `key_changed`.
+    #[error("The agent key changed while the request was being checked; send the request again.")]
+    AgentKeyChanged,
+
     // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
     // `ssh_not_available`, `ssh_placeholder_in_argv`, `ssh_refused` and
     // `ssh_failed`.
@@ -343,6 +350,7 @@ impl FerroError {
             FerroError::SshTargetChanged | FerroError::SshTargetSuperseded => {
                 Some("ssh_target_changed")
             }
+            FerroError::AgentKeyChanged => Some("key_changed"),
             FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
             FerroError::SshNotAvailable => Some("ssh_not_available"),
             FerroError::SshCommandForbidden(_) => Some("ssh_command_forbidden"),
@@ -447,7 +455,8 @@ impl FerroError {
             | FerroError::SshTargetConflict(_)
             | FerroError::SshTargetReadOnly
             | FerroError::SshTargetChanged
-            | FerroError::SshTargetSuperseded => (StatusCode::CONFLICT, self.to_string()),
+            | FerroError::SshTargetSuperseded
+            | FerroError::AgentKeyChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
