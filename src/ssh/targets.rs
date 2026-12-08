@@ -65,7 +65,7 @@
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use russh::keys::{HashAlg, PublicKey};
@@ -177,10 +177,11 @@ pub struct Target {
     pub pins: Vec<PublicKey>,
     pub profile: Option<Profile>,
     /// The rules, in the order the operator wrote them; the first that
-    /// matches decides. Empty allows nothing.
-    pub rules: Vec<Rule>,
+    /// matches decides. Empty allows nothing. Shared, not copied, when a
+    /// target is cloned (every lookup clones the configured targets).
+    pub rules: Arc<[Rule]>,
     /// The protected path patterns, with the text they were written as.
-    pub protected: Vec<PathPattern>,
+    pub protected: Arc<[PathPattern]>,
     pub source: Source,
     /// When the API made it; `None` for the configuration file's.
     pub created_at: Option<DateTime<Utc>>,
@@ -231,8 +232,8 @@ impl Target {
             key: spec.key.clone(),
             pins,
             profile: spec.profile,
-            rules,
-            protected,
+            rules: rules.into(),
+            protected: protected.into(),
             source,
             created_at,
             revision: 0,
