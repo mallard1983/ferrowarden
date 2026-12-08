@@ -352,7 +352,7 @@ RFC 5424 messages: `APP-NAME` is `ferrowarden`, `MSGID` is the event action, and
 
 | URL scheme | Transport |
 |---|---|
-| `udp://host:port` | One datagram per event |
+| `udp://host:port` | One datagram per event. A datagram holds at most 64 KiB, and many collectors accept less (RFC 5424 asks only for 2048 bytes); an event that does not fit is lost to that sink (and counted as its failure). Ferrowarden keeps its own events small (a target's policy is limited to 12 KiB so its change event fits), but for a complete audit trail use `tcp://` or `tls://` |
 | `tcp://host:port` | Octet-counting framing (RFC 6587): `<length> <message>` |
 | `tls://host:port` | Same framing inside TLS (rustls). The server certificate is verified against the public web roots plus `syslog_ca_file`, and the host name must match |
 

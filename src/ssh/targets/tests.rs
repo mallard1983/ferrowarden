@@ -1688,3 +1688,18 @@ fn a_lookup_returns_the_named_target_with_its_policy() {
     assert_eq!(got.rules.len(), 1);
     assert_eq!(got.protected.len(), 1);
 }
+
+/// A target's policy is bounded as a whole, so its change event (before and
+/// after) fits one syslog datagram.
+#[test]
+fn a_target_policy_is_bounded_as_a_whole() {
+    let word = "x".repeat(100);
+    let allows: Vec<String> = (0..MAX_POLICY_BYTES / 103 + 1)
+        .map(|_| format!("ls {word}"))
+        .collect();
+    let refs: Vec<&str> = allows.iter().map(String::as_str).collect();
+    let e = refused(&with_rules(&refs, &[]), Profile::Compatible);
+    assert!(e.contains("more than a target may"), "{e}");
+    let fits: Vec<&str> = refs[..MAX_POLICY_BYTES / 103 - 1].to_vec();
+    make(&with_rules(&fits, &["/srv/a/.env"]), Profile::Compatible).unwrap();
+}

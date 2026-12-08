@@ -191,6 +191,12 @@ pub struct Target {
     pub revision: u64,
 }
 
+/// The most text a target's rules (`allow`) and protected paths may hold
+/// together. The change event of a target records both, before and after,
+/// and an event goes to UDP syslog as one datagram (at most 64 KiB): this
+/// keeps such an event well inside one, even with every character escaped.
+pub const MAX_POLICY_BYTES: usize = 12 * 1024;
+
 impl Target {
     /// Check `spec` and make a target of it. `class` is `[crypto] ssh`. The
     /// error is a sentence for the operator; it names fingerprints and
@@ -222,6 +228,13 @@ impl Target {
         }
         let profile = effective_profile(class, spec.profile);
         let pins = parse_pins(&spec.host_keys, profile)?;
+        let policy_bytes: usize = spec.rules.iter().map(|r| r.allow.len()).sum::<usize>()
+            + spec.protected_paths.iter().map(String::len).sum::<usize>();
+        if policy_bytes > MAX_POLICY_BYTES {
+            return Err(format!(
+                "rules and protected_paths hold {policy_bytes} bytes together, more than a target may ({MAX_POLICY_BYTES}): a change event records them before and after, and must fit one syslog datagram"
+            ));
+        }
         let rules = rules::compile_all(&spec.rules)?;
         let protected = rules::parse_protected(&spec.protected_paths)?;
         Ok(Self {
