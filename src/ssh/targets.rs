@@ -3,8 +3,10 @@
 //! about it is the operator's.
 //!
 //! A target is a name, the host, port and user, the vault item that holds the
-//! SSH key, one or more **pinned host keys**, and optionally a crypto profile
-//! stricter than the `ssh` class of `[crypto]`.
+//! SSH key, one or more **pinned host keys**, optionally a crypto profile
+//! stricter than the `ssh` class of `[crypto]`, and the **rules** that say what
+//! an agent may run on it and the **protected paths** no command may name
+//! ([`super::rules`], #19). A target with no rules allows nothing.
 //!
 //! * **A host key is never learned.** The pins are typed in by the operator
 //!   (`ssh-ed25519 AAAA…`, the line of `ssh-keyscan` or of
@@ -52,6 +54,11 @@
 //! start, and a create that clashes with a target of the configuration file
 //! is a `409`.
 //!
+//! Rules and protected paths are checked when a target is saved and again
+//! whenever the store is read (a rule the hard-coded list forbids fails the
+//! load, as a pin the profile refuses does). The `PATCH` of either replaces
+//! the whole list.
+//!
 //! SSH execution itself is not available yet: targets can be defined and
 //! listed, and nothing runs on them until `POST /v1/ssh/exec` (#17).
 
@@ -67,6 +74,8 @@ use serde::{Deserialize, Serialize};
 use crate::durability::{Durability, Store};
 use crate::net::host_key;
 use crate::tls::Profile;
+
+use super::rules::{self, PathPattern, Rule, RuleSpec};
 
 /// The most targets the store holds (the configuration file's and the
 /// API's together).
@@ -144,6 +153,15 @@ pub struct TargetSpec {
     /// class's; `null` is rejected.
     #[serde(default, deserialize_with = "crate::policy::some_not_null")]
     pub profile: Option<Profile>,
+    /// What an agent may run here, `[[ssh.targets.rules]]` (see
+    /// [`super::rules`]). Left out, none: a target allows nothing until a rule
+    /// allows it.
+    #[serde(default)]
+    pub rules: Vec<RuleSpec>,
+    /// Absolute path patterns no command may name as an argument. Left out,
+    /// none.
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
 }
 
 /// A target that passed every check.
@@ -158,6 +176,11 @@ pub struct Target {
     /// The pinned host keys, comments dropped.
     pub pins: Vec<PublicKey>,
     pub profile: Option<Profile>,
+    /// The rules, in the order the operator wrote them; the first that
+    /// matches decides. Empty allows nothing.
+    pub rules: Vec<Rule>,
+    /// The protected path patterns, with the text they were written as.
+    pub protected: Vec<PathPattern>,
     pub source: Source,
     /// When the API made it; `None` for the configuration file's.
     pub created_at: Option<DateTime<Utc>>,
@@ -198,6 +221,8 @@ impl Target {
         }
         let profile = effective_profile(class, spec.profile);
         let pins = parse_pins(&spec.host_keys, profile)?;
+        let rules = rules::compile_all(&spec.rules)?;
+        let protected = rules::parse_protected(&spec.protected_paths)?;
         Ok(Self {
             name: spec.name.clone(),
             host,
@@ -206,6 +231,8 @@ impl Target {
             key: spec.key.clone(),
             pins,
             profile: spec.profile,
+            rules,
+            protected,
             source,
             created_at,
             revision: 0,
@@ -234,11 +261,27 @@ impl Target {
             "key": self.key,
             "host_keys": self.host_key_lines(),
             "profile": self.profile.map(Profile::name),
+            "rules": self.rule_specs(),
+            "protected_paths": self.protected_path_lines(),
             "source": self.source.name(),
             "created_at": self.created_at,
             "revision": self.revision,
         });
         crate::digest::Tagged::new(canonical.to_string().as_bytes()).to_string()
+    }
+
+    /// The rules as specs (the kind written out), for the API, the file and
+    /// the version.
+    pub fn rule_specs(&self) -> Vec<RuleSpec> {
+        self.rules.iter().map(Rule::to_spec).collect()
+    }
+
+    /// The protected path patterns as they were written.
+    pub fn protected_path_lines(&self) -> Vec<String> {
+        self.protected
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect()
     }
 
     pub fn host_key_lines(&self) -> Vec<String> {
@@ -280,6 +323,12 @@ impl Target {
         if self.profile != other.profile {
             changed.push("profile");
         }
+        if self.rules != other.rules {
+            changed.push("rules");
+        }
+        if self.protected != other.protected {
+            changed.push("protected_paths");
+        }
         changed
     }
 
@@ -293,6 +342,8 @@ impl Target {
             key: self.key.clone(),
             host_keys: self.host_key_lines(),
             profile: self.profile,
+            rules: self.rule_specs(),
+            protected_paths: self.protected_path_lines(),
         }
     }
 }
@@ -496,6 +547,11 @@ struct StoredTarget {
     host_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<Profile>,
+    /// Absent in a file written before rules existed: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<RuleSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    protected_paths: Vec<String>,
     created_at: DateTime<Utc>,
     /// Absent in a file written before it existed: 0.
     #[serde(default)]
@@ -512,6 +568,8 @@ impl StoredTarget {
             key: self.key.clone(),
             host_keys: self.host_keys.clone(),
             profile: self.profile,
+            rules: self.rules.clone(),
+            protected_paths: self.protected_paths.clone(),
         }
     }
 
@@ -524,6 +582,8 @@ impl StoredTarget {
             key: target.key.clone(),
             host_keys: target.host_key_lines(),
             profile: target.profile,
+            rules: target.rule_specs(),
+            protected_paths: target.protected_path_lines(),
             created_at: target.created_at.unwrap_or(now),
             revision: target.revision,
         }
@@ -673,6 +733,10 @@ pub struct TargetPatch {
     pub host_keys: Option<Vec<String>>,
     /// `Some(None)` removes the target's own profile.
     pub profile: Option<Option<Profile>>,
+    /// Replaces the whole list of rules.
+    pub rules: Option<Vec<RuleSpec>>,
+    /// Replaces the whole list of protected path patterns.
+    pub protected_paths: Option<Vec<String>>,
 }
 
 impl TargetPatch {
@@ -698,6 +762,12 @@ impl TargetPatch {
         }
         if let Some(profile) = self.profile {
             spec.profile = profile;
+        }
+        if let Some(rules) = &self.rules {
+            spec.rules = rules.clone();
+        }
+        if let Some(paths) = &self.protected_paths {
+            spec.protected_paths = paths.clone();
         }
         spec
     }

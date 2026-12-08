@@ -761,6 +761,8 @@ fn configured(key: &PublicKey) -> impl FnOnce(&mut Config) {
         key: "toml_key".into(),
         host_keys: vec![line(key)],
         profile: None,
+        rules: vec![],
+        protected_paths: vec![],
     };
     move |c: &mut Config| {
         c.ssh = SshConfig {
@@ -865,4 +867,166 @@ async fn a_store_that_cannot_be_read_is_a_500_that_says_nothing_of_the_file() {
         assert_eq!(j["error"], "Internal server error");
     }
     assert!(state.ssh_targets.check().is_err());
+}
+
+// ── Rules and protected paths ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn rules_and_protected_paths_are_made_listed_changed_and_recorded() {
+    let (app, state) = app_with_state("");
+    let key = ed25519();
+    let mut b = body("t", "t.lab", "agent", &key);
+    b["rules"] = json!([
+        { "allow": "ls **", "kind": "read" },
+        { "allow": "tee /var/log/x", "stdin": true },
+        { "allow": "df -h" },
+    ]);
+    b["protected_paths"] = json!(["/opt/stacks/*/.env"]);
+    let (status, made) = create(&app, &b).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    // The kind is written out, and a stdin that is false is not.
+    assert_eq!(
+        made["rules"],
+        json!([
+            { "allow": "ls **", "kind": "read" },
+            { "allow": "tee /var/log/x", "kind": "write", "stdin": true },
+            { "allow": "df -h", "kind": "write" },
+        ])
+    );
+    assert_eq!(made["protected_paths"], json!(["/opt/stacks/*/.env"]));
+    let listed = admin(&app, "GET", LIST, None).await.1;
+    assert_eq!(listed[0]["rules"], made["rules"]);
+    assert_eq!(listed[0]["protected_paths"], made["protected_paths"]);
+    let e = &events_of(&state, "ssh_target_create")[0];
+    assert_eq!(details(e)["after"]["rules"], made["rules"]);
+    assert_eq!(
+        details(e)["after"]["protected_paths"],
+        made["protected_paths"]
+    );
+
+    // A target made without them shows empty lists.
+    let (_, plain) = create(&app, &body("p", "p.lab", "agent", &ed25519())).await;
+    assert_eq!(plain["rules"], json!([]));
+    assert_eq!(plain["protected_paths"], json!([]));
+
+    // A change replaces the whole list; the version moves with it.
+    let path = "/v1/admin/ssh/targets/t";
+    let patch = json!({ "rules": [{ "allow": "uptime" }], "protected_paths": ["/srv/**/secrets"] });
+    let (s, j) = admin(&app, "PATCH", path, Some(&patch.to_string())).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["rules"], json!([{ "allow": "uptime", "kind": "write" }]));
+    assert_eq!(j["protected_paths"], json!(["/srv/**/secrets"]));
+    assert_ne!(j["version"], made["version"]);
+    let e = &events_of(&state, "ssh_target_change")[0];
+    assert_eq!(details(e)["changed"], json!(["rules", "protected_paths"]));
+    assert_eq!(details(e)["before"]["rules"], made["rules"]);
+    assert_eq!(
+        details(e)["after"]["rules"],
+        json!([{ "allow": "uptime", "kind": "write" }])
+    );
+    // Another field leaves them alone; an empty list removes them.
+    let (_, j) = admin(&app, "PATCH", path, Some(r#"{"port":2200}"#)).await;
+    assert_eq!(j["rules"], json!([{ "allow": "uptime", "kind": "write" }]));
+    let (s, j) = admin(
+        &app,
+        "PATCH",
+        path,
+        Some(r#"{"rules":[],"protected_paths":[]}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["rules"], json!([]));
+    assert_eq!(j["protected_paths"], json!([]));
+}
+
+#[tokio::test]
+async fn a_rule_or_pattern_that_is_refused_is_a_400_that_names_the_entry_and_changes_nothing() {
+    let (app, state) = app_with_state("");
+    let key = ed25519();
+    create(&app, &body("one", "one.lab", "agent", &key)).await;
+    let before = admin(&app, "GET", LIST, None).await.1;
+    for (field, value, why) in [
+        (
+            "rules",
+            json!([{ "allow": "ls" }, { "allow": "ls | wc" }]),
+            "rules[1]: rules are argv, not shell",
+        ),
+        (
+            "rules",
+            json!([{ "allow": "sudo id" }]),
+            "rules[0]: this rule would allow a command Ferrowarden never allows",
+        ),
+        (
+            "rules",
+            json!([{ "allow": "bash -c id" }]),
+            "shell or interpreter",
+        ),
+        (
+            "rules",
+            json!([{ "allow": "ls", "kind": "admin" }]),
+            "Invalid JSON",
+        ),
+        (
+            "rules",
+            json!([{ "allow": "ls", "colour": "x" }]),
+            "Invalid JSON",
+        ),
+        (
+            "rules",
+            json!([{ "allow": "ls", "kind": null }]),
+            "Invalid JSON",
+        ),
+        ("rules", json!([{ "kind": "read" }]), "Invalid JSON"),
+        ("rules", json!("ls"), "Invalid JSON"),
+        (
+            "protected_paths",
+            json!(["/ok", "no"]),
+            "protected_paths[1]",
+        ),
+        ("protected_paths", json!(["/a/../b"]), "'..'"),
+        ("protected_paths", json!([1]), "Invalid JSON"),
+    ] {
+        let mut b = body("new", "new.lab", "agent", &ed25519());
+        b[field] = value.clone();
+        let (s, j) = create(&app, &b).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{field} {value}: {j}");
+        assert!(
+            j["error"].as_str().unwrap().contains(why),
+            "{field} {value}: {j}"
+        );
+        let (s, j) = admin(
+            &app,
+            "PATCH",
+            "/v1/admin/ssh/targets/one",
+            Some(&json!({ field: value }).to_string()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{field} {value}: {j}");
+    }
+    for text in [r#"{"rules":null}"#, r#"{"protected_paths":null}"#] {
+        let (s, _) = admin(&app, "PATCH", "/v1/admin/ssh/targets/one", Some(text)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{text}");
+    }
+    assert_eq!(admin(&app, "GET", LIST, None).await.1, before);
+    assert!(!events_of(&state, "ssh_target_create").is_empty());
+}
+
+#[tokio::test]
+async fn rules_survive_a_restart_through_the_targets_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("agent_keys.json");
+    let key = ed25519();
+    let rules = json!([{ "allow": "ls **", "kind": "read" }]);
+    {
+        let (app, _state) = build_with("", 1000, Some(keys.clone()));
+        let mut b = body("t", "t.lab", "agent", &key);
+        b["rules"] = rules.clone();
+        b["protected_paths"] = json!(["/opt/x"]);
+        assert_eq!(create(&app, &b).await.0, StatusCode::CREATED);
+    }
+    let (app, state) = build_with("", 1000, Some(keys));
+    assert_eq!(state.ssh_targets.check(), Ok(()));
+    let (_, listed) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(listed[0]["rules"], rules);
+    assert_eq!(listed[0]["protected_paths"], json!(["/opt/x"]));
 }

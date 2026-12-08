@@ -497,6 +497,9 @@ pub enum Reason {
     SshTargetConflict,
     SshTargetChanged,
     SshNotAvailable,
+    SshCommandForbidden,
+    SshPathProtected,
+    SshNoRule,
     SshRefused,
     SshFailed,
 }
@@ -504,7 +507,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 64] = [
+    pub const ALL: [Reason; 67] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -567,6 +570,9 @@ impl Reason {
         Reason::SshTargetConflict,
         Reason::SshTargetChanged,
         Reason::SshNotAvailable,
+        Reason::SshCommandForbidden,
+        Reason::SshPathProtected,
+        Reason::SshNoRule,
         Reason::SshRefused,
         Reason::SshFailed,
     ];
@@ -636,6 +642,9 @@ impl Reason {
             Reason::SshTargetConflict => "ssh_target_conflict",
             Reason::SshTargetChanged => "ssh_target_changed",
             Reason::SshNotAvailable => "ssh_not_available",
+            Reason::SshCommandForbidden => "ssh_command_forbidden",
+            Reason::SshPathProtected => "ssh_path_protected",
+            Reason::SshNoRule => "ssh_no_rule",
             Reason::SshRefused => "ssh_refused",
             Reason::SshFailed => "ssh_failed",
         }
@@ -677,6 +686,9 @@ impl Reason {
                 | Reason::SecondFactorMissing
                 | Reason::NotAuthorized
                 | Reason::SshNotAvailable
+                | Reason::SshCommandForbidden
+                | Reason::SshPathProtected
+                | Reason::SshNoRule
                 | Reason::SshRefused
         )
     }
@@ -754,8 +766,13 @@ impl Reason {
                 "the SSH target changed, or was deleted and made again, after the change was based on it"
             }
             Reason::SshNotAvailable => {
-                "SSH execution is not available yet (it needs the rule engine, the hard gate and the exec wrapper)"
+                "SSH execution is not available yet (it needs the hard gate and the exec wrapper)"
             }
+            Reason::SshCommandForbidden => {
+                "the command is one of the forms Ferrowarden never allows, whatever the rules say"
+            }
+            Reason::SshPathProtected => "an argument of the command names a protected path",
+            Reason::SshNoRule => "no rule of the SSH target allows the command",
             Reason::SshRefused => "the wrapper on the target ran nothing",
             Reason::SshFailed => "the SSH run could not be made or finished",
         }
@@ -826,6 +843,9 @@ impl From<&FerroError> for Reason {
             }
             FerroError::SshTargetsBusy => Reason::InternalError,
             FerroError::SshNotAvailable => Reason::SshNotAvailable,
+            FerroError::SshCommandForbidden(_) => Reason::SshCommandForbidden,
+            FerroError::SshPathProtected => Reason::SshPathProtected,
+            FerroError::SshNoRule(_) => Reason::SshNoRule,
             FerroError::SshPlaceholderInArgv => Reason::InvalidRequest,
             FerroError::SshRefused { .. } => Reason::SshRefused,
             FerroError::SshFailed(_) => Reason::SshFailed,

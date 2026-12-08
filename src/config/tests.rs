@@ -2615,6 +2615,113 @@ fn ssh_targets_are_read_from_the_configuration_file() {
 }
 
 #[test]
+fn ssh_target_rules_and_protected_paths_are_read_from_the_configuration_file() {
+    let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
+    let extra = concat!(
+        "protected_paths = [\"/opt/stacks/*/.env\", \"/srv/**/secrets\"]
+",
+        "[[ssh.targets.rules]]
+allow = \"ls **\"
+kind = \"read\"
+",
+        "[[ssh.targets.rules]]
+allow = \"tee /var/log/x\"
+stdin = true
+",
+    );
+    let toml = format!(
+        "{MANUAL}{}{}",
+        ssh_target_toml("t1", "t1.lab", "agent", &ed, extra),
+        ssh_target_toml("t2", "t2.lab", "agent", &ed, ""),
+    );
+    let c = from_toml(&toml).unwrap();
+    let t = &c.ssh.targets[0];
+    assert_eq!(t.rules.len(), 2);
+    assert_eq!(t.rules[0].allow, "ls **");
+    assert_eq!(t.rules[0].kind, Some(crate::ssh::rules::Kind::Read));
+    assert!(!t.rules[0].stdin);
+    assert_eq!(
+        t.rules[1].kind, None,
+        "left out: a write, decided when compiled"
+    );
+    assert!(t.rules[1].stdin);
+    assert_eq!(t.protected_paths, ["/opt/stacks/*/.env", "/srv/**/secrets"]);
+    // The second target has none, and the rules did not leak into it.
+    assert!(c.ssh.targets[1].rules.is_empty() && c.ssh.targets[1].protected_paths.is_empty());
+
+    for (bad, why) in [
+        (
+            "[[ssh.targets.rules]]
+allow = \"ls\"
+colour = \"x\"
+",
+            "colour",
+        ),
+        (
+            "[[ssh.targets.rules]]
+allow = \"ls\"
+kind = \"admin\"
+",
+            "admin",
+        ),
+        (
+            "[[ssh.targets.rules]]
+kind = \"read\"
+",
+            "allow",
+        ),
+    ] {
+        let toml = format!(
+            "{MANUAL}{}",
+            ssh_target_toml("t", "t.lab", "agent", &ed, bad)
+        );
+        let err = from_toml(&toml).unwrap_err();
+        assert!(err.contains(why), "{why}: {err}");
+    }
+}
+
+#[test]
+fn startup_refuses_a_rule_the_hard_coded_list_forbids_and_names_it() {
+    let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
+    let dir = tempfile::tempdir().unwrap();
+    for (extra, why) in [
+        (
+            "[[ssh.targets.rules]]
+allow = \"sudo ls\"
+",
+            "rules[0]",
+        ),
+        (
+            "[[ssh.targets.rules]]
+allow = \"ls\"
+[[ssh.targets.rules]]
+allow = \"ls; id\"
+",
+            "rules[1]",
+        ),
+        (
+            "protected_paths = [\"relative\"]
+",
+            "protected_paths[0]",
+        ),
+    ] {
+        let toml = format!(
+            "{}{}",
+            "",
+            ssh_target_toml("t", "t.lab", "agent", &ed, extra)
+        );
+        std::fs::write(dir.path().join("ferrowarden.toml"), toml).unwrap();
+        let mut vars = isolated_base_vars();
+        vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+        let err = load_isolated(dir.path(), &vars).unwrap_err().to_string();
+        assert!(
+            err.contains("ssh.targets[0]") && err.contains(why),
+            "{why}: {err}"
+        );
+    }
+}
+
+#[test]
 fn an_unknown_ssh_key_or_target_field_is_an_error() {
     let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
     let err = from_toml(&format!("{MANUAL}[ssh]\ntarget_file = \"x\"\n")).unwrap_err();

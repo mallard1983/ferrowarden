@@ -1,13 +1,14 @@
 //! `POST /v1/ssh/exec`: run one command on an SSH target
 //! (docs/design/ssh-v0.5.0.md, issue #17).
 //!
-//! **Today it refuses every request** with `ssh_not_available` (HTTP 501).
-//! The endpoint, its request and its audit event are in place so that agents
-//! and tools can be written against them, but nothing on `main` may reach a
-//! host through it until the rule engine (#19), the hard gate (#97) and the
-//! `ferrowarden-exec` wrapper (#98) exist. The refusal is not a setting: it is
-//! [`rules::match_rule`], which has no matching rule to give, and this handler
-//! has no code that calls the run path ([`crate::ssh::exec::run`]) at all.
+//! **Nothing runs yet.** A command the rules refuse gets its own answer (a
+//! hard-coded refusal, a protected path, or no rule, all 403), and a command a
+//! rule allows still gets `ssh_not_available` (HTTP 501): the endpoint, its
+//! request and its audit event are in place so that agents and tools can be
+//! written against them, but nothing on `main` may reach a host through it
+//! until the hard gate (#97) and the `ferrowarden-exec` wrapper (#98) exist.
+//! The refusal is not a setting: this handler has no code that calls the run
+//! path ([`crate::ssh::exec::run`]) at all.
 //!
 //! What it does check, in this order, so that the answer for a request is the
 //! first thing wrong with it, and what is wrong never depends on what the
@@ -22,7 +23,11 @@
 //! 5. the target exists;
 //! 6. the agent key's policy allows the target's key item, and every
 //!    credential in stdin;
-//! 7. the rules ([`rules::match_rule`]): refused, today, always.
+//! 7. the rules ([`rules::match_rule`]), in this order: the hard-coded
+//!    refusals (`ssh_command_forbidden`), the target's protected paths
+//!    (`ssh_path_protected`), then the target's rules, first match wins (no
+//!    match is `ssh_no_rule`). A command a rule allows is refused with
+//!    `ssh_not_available` until the run path exists (#97, #98).
 //!
 //! No value is fetched and the vault is not asked for the target's SSH key
 //! before the last step, which is why a request that has none of the first
@@ -41,10 +46,10 @@
 //! recognise, so no scrubbing could keep it out of the audit log: that is why
 //! none of argv is recorded (if it were, a refused request would put such a
 //! secret in the log too). The event records only `args`, how
-//! many arguments followed the program (a number); once rules exist (#19) it
-//! also records the name of the rule that matched and the program as that
-//! rule, which the operator wrote, names it. Agents pass secrets as
-//! `{{vault:...}}` placeholders in stdin, never in argv.
+//! many arguments followed the program (a number); when a rule matched it
+//! also records which one: its place in the target's list, the text the
+//! operator wrote in it (which names the program) and its kind. Agents pass
+//! secrets as `{{vault:...}}` placeholders in stdin, never in argv.
 
 use axum::{extract::State, http::HeaderMap, Json};
 use serde::{Deserialize, Serialize};
@@ -142,11 +147,13 @@ struct Audit {
     timeout_secs: Option<u64>,
     /// The target's key item, then the credentials of stdin: names only.
     credentials: Vec<String>,
+    /// The rule that allowed the command, once one did.
+    rule: Option<rules::RuleMatch>,
 }
 
 /// POST /v1/ssh/exec
 ///
-/// See the module comment: every request is refused today.
+/// See the module comment: no request runs anything yet.
 pub async fn exec(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
@@ -169,8 +176,8 @@ pub async fn exec(
     };
     let refused = match admit(&state, &agent, payload, &mut audit).await {
         Err(e) => e,
-        // `admit` cannot succeed yet: #19 gives it something to return, and
-        // the run path with it.
+        // `admit` cannot succeed yet: the run path (#97, #98) gives it
+        // something to return.
         Ok(never) => match never {},
     };
     state.events.emit(
@@ -184,9 +191,9 @@ pub async fn exec(
 /// Every check of a request, in order. The error is why it may not run.
 ///
 /// `Infallible` is the type's way of saying that no request is admitted
-/// today. When the rule engine (#19) lands, this returns what the run needs
-/// (the target, the key item, the rule, the placeholders to fetch) and the
-/// handler calls the run path with it.
+/// today. When the hard gate (#97) and the wrapper (#98) land, this returns
+/// what the run needs (the target, the key item, the rule, the placeholders
+/// to fetch) and the handler calls the run path with it.
 async fn admit(
     state: &Arc<AppState>,
     agent: &AgentKey,
@@ -242,12 +249,16 @@ async fn admit(
     }
 
     // Nothing has been fetched, and the vault has not been asked for the SSH
-    // key. The rules decide next, and today they refuse every command.
-    match rules::match_rule(&target, &payload.argv) {
-        Err(refusal) => Err(refusal.into()),
-        // Reached once the rule engine exists (#19). Until then a rule that
-        // matched would still not run anything: the run path is not wired.
-        Ok(_rule) => Err(FerroError::SshNotAvailable),
+    // key. The rules decide next.
+    match rules::match_rule(&target, &payload.argv, payload.stdin.is_some()) {
+        Err(refusal) => Err(refusal.into_error(&target)),
+        // A rule allows the command, and it is recorded, but nothing runs
+        // until the hard gate (#97) and the wrapper (#98) exist: the run path
+        // is not wired, on purpose, and there is no setting that wires it.
+        Ok(rule) => {
+            audit.rule = Some(rule);
+            Err(FerroError::SshNotAvailable)
+        }
     }
 }
 
@@ -316,11 +327,18 @@ fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent
     if let Some(timeout) = audit.timeout_secs {
         event = event.detail("timeout_secs", timeout);
     }
+    // What the operator wrote, never what the agent sent.
+    if let Some(rule) = &audit.rule {
+        event = event
+            .detail("rule_index", rule.index)
+            .detail_str("rule", &rule.allow)
+            .detail_str("rule_kind", rule.kind.as_str());
+    }
     event
 }
 
 /// What a run adds to its event: how it ended and how much moved. Counts and
-/// flags only. The run path is not reachable yet (#19 calls this).
+/// flags only. The run path is not reachable yet (#97 and #98 call this).
 #[allow(dead_code)]
 fn with_outcome(event: SecurityEvent, o: &ExecOutcome) -> SecurityEvent {
     let event = match o.exit {

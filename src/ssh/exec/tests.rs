@@ -330,6 +330,8 @@ fn target_for(server: &TestServer, pin: &PrivateKey) -> Target {
         key: "lab_ssh".into(),
         host_keys: vec![pin.public_key().to_openssh().unwrap()],
         profile: None,
+        rules: vec![],
+        protected_paths: vec![],
     };
     Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()
 }

@@ -33,6 +33,7 @@ use crate::durability::Durability;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
+use crate::ssh::rules::RuleSpec;
 use crate::ssh::targets::{
     self, name_for_event, StoreError, Target, TargetPatch, TargetSpec, TargetStore,
 };
@@ -64,6 +65,12 @@ pub struct PatchTargetRequest {
     pub host_keys: Option<Vec<String>>,
     #[serde(default, deserialize_with = "profile_or_null")]
     pub profile: Option<Option<Profile>>,
+    /// Replaces the whole list of rules; `[]` removes them all.
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub rules: Option<Vec<RuleSpec>>,
+    /// Replaces the whole list of protected path patterns.
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub protected_paths: Option<Vec<String>>,
     /// Optional: the target's `version` as the caller read it. When present
     /// and the target is no longer that version, nothing is changed and the
     /// answer is `409 ssh_target_changed`. Absent: no check. `null` is
@@ -100,6 +107,8 @@ impl PatchTargetRequest {
             key: self.key,
             host_keys: self.host_keys,
             profile: self.profile,
+            rules: self.rules,
+            protected_paths: self.protected_paths,
         };
         (patch, self.base)
     }
@@ -143,6 +152,8 @@ async fn view(state: &AppState, t: &Target) -> Value {
         "host_keys": t.host_key_lines(),
         "host_key_fingerprints": t.fingerprints(),
         "profile": t.profile.map(Profile::name),
+        "rules": t.rule_specs(),
+        "protected_paths": t.protected_path_lines(),
         "effective_profile": t.effective_profile(state.ssh_targets.class_profile()).name(),
         "source": t.source.name(),
         "created_at": t.created_at,
@@ -165,6 +176,10 @@ fn event_shape(t: &Target) -> Value {
         "key": t.key,
         "host_keys": t.fingerprints(),
         "profile": t.profile.map(Profile::name),
+        // What the operator wrote: command patterns and path patterns, never
+        // anything an agent sent.
+        "rules": t.rule_specs(),
+        "protected_paths": t.protected_path_lines(),
     })
 }
 
@@ -422,7 +437,7 @@ pub async fn patch_target(
     };
     if patch.is_empty() {
         let e = FerroError::InvalidRequest(
-            "nothing to change: send at least one of host, port, user, key, host_keys, profile"
+            "nothing to change: send at least one of host, port, user, key, host_keys, profile, rules, protected_paths"
                 .to_string(),
         );
         emit_rejected(&state.events, &ctx, None, ENDPOINT_ONE, &e);

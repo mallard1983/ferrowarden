@@ -1,0 +1,322 @@
+//! Protected paths, at the layer of arguments.
+//!
+//! A target lists `protected_paths`: absolute patterns for the files and
+//! directories no command may be pointed at (the `.env` files of a compose
+//! stack, a directory of secrets). A pattern protects the path it names **and
+//! everything under it**. A request is refused when any argument after the
+//! program names a protected path, whichever rule would have matched it.
+//!
+//! **This is the first of two layers, and the weaker.** It sees the argument
+//! text and nothing else. It cannot see a symlink (Ferrowarden cannot look
+//! at the host, so `ln -s /opt/stacks/a/.env /tmp/x` and `cat /tmp/x` pass
+//! it), a command that reads a protected file without naming it (`grep -r .
+//! /opt`), a path a program builds from parts, or a path inside a value the
+//! program itself parses (a config file's `include`). Those are the second
+//! layer's: the host owns protected files so that no run user can read them
+//! (#98).
+//!
+//! # Patterns
+//!
+//! Absolute, with no `.` or `..` component. A component is a literal name, `*`
+//! (exactly one component, any name, dotfiles included) or `**` (zero or more
+//! components, as a whole component only; no other `*` is allowed in a
+//! component, so a pattern never means something the operator did not
+//! write). `/opt/stacks/*/.env` is every `.env` one level below
+//! `/opt/stacks`; `/srv/**/secrets` is a `secrets` directory anywhere under
+//! `/srv`. Trailing `**` components add nothing (a pattern already covers
+//! what is under it) and are dropped. A pattern that is left with no
+//! component, `/` or `/**`, would protect the whole file system and is
+//! refused: say which paths are meant.
+//!
+//! # What is read as a path
+//!
+//! Each argument after the program gives candidates: the argument itself; the
+//! text after each `=`, `:` and `,` (`--file=/x`, `host:/x`, `if=/x`,
+//! `a,b=/x`); the pieces between those characters (`/x,/y`); and, for an
+//! argument that starts with `-`, the text from its first `/` (`-f/x`). A
+//! candidate longer than 4096 bytes is not looked at: no path that long can
+//! be opened, and the bound keeps the cost of a request in step with its
+//! size. Of the text after a separator only the last 64 are used, for the
+//! same reason (a path that itself holds more than 64 of `=`, `:` and `,` is
+//! not a thing to worry about).
+//!
+//! * **An absolute candidate** is normalised lexically (`//` collapsed, `.`
+//!   dropped, `..` resolved and never above `/`) and refused when a pattern
+//!   matches it or one of its parents. `/opt/stacks/a/../b/.env` is
+//!   `/opt/stacks/b/.env`.
+//! * **A relative candidate** has no known working directory (that is the
+//!   profile's, later), so it is placed against the **end** of each pattern:
+//!   refused when its first components could be the tail of a protected path
+//!   (`.env`, `app/.env` and `./secrets/x` against `/opt/stacks/*/.env` and
+//!   `/srv/**/secrets`). One that still starts with `..` after normalising
+//!   cannot be placed at all and is refused. This over-refuses on purpose:
+//!   the cost is a command that needs a rule with an absolute path, and a
+//!   pattern that ends in `*` makes every one-word relative argument
+//!   refused.
+//!
+//! The text of the request is never put in a message: the refusal says only
+//! that a protected path was named.
+
+/// The most patterns a target has.
+pub const MAX_PATTERNS: usize = 256;
+/// The longest pattern, in bytes.
+pub const MAX_PATTERN_BYTES: usize = 4096;
+/// The longest candidate that is looked at: the longest path the kernel opens.
+const MAX_CANDIDATE_BYTES: usize = 4096;
+/// How many separators (`=`, `:` and `,`) of an argument give a suffix.
+const MAX_SUFFIXES: usize = 64;
+
+/// One component of a pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Comp {
+    Lit(String),
+    /// `*`: one component, whatever its name.
+    One,
+    /// `**`: zero or more components.
+    Any,
+}
+
+impl Comp {
+    /// Does this component stand for `name`? (`**` is handled by the caller.)
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Comp::Lit(lit) => lit == name,
+            Comp::One | Comp::Any => true,
+        }
+    }
+}
+
+/// A checked pattern, with the text it was written as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathPattern {
+    text: String,
+    comps: Vec<Comp>,
+}
+
+impl PathPattern {
+    /// Check `text` and read it as a pattern. The error is a sentence.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if text.is_empty() {
+            return Err("a pattern must not be empty".to_string());
+        }
+        if text.len() > MAX_PATTERN_BYTES {
+            return Err(format!("a pattern is at most {MAX_PATTERN_BYTES} bytes"));
+        }
+        if text.chars().any(char::is_control) {
+            return Err("a pattern must not hold a control character or NUL".to_string());
+        }
+        if !text.starts_with('/') {
+            return Err("a pattern must be an absolute path (it starts with '/')".to_string());
+        }
+        let mut comps = Vec::new();
+        for part in text.split('/').filter(|p| !p.is_empty()) {
+            comps.push(match part {
+                "." | ".." => {
+                    return Err("a pattern must not hold a '.' or '..' component".to_string())
+                }
+                "*" => Comp::One,
+                "**" => Comp::Any,
+                p if p.contains('*') => {
+                    return Err(
+                        "'*' and '**' are components of their own: a name such as `a*` is not a pattern, so write the whole name"
+                            .to_string(),
+                    )
+                }
+                p => Comp::Lit(p.to_string()),
+            });
+        }
+        // What is under a path is protected with it, so a tail of `**` says
+        // nothing more.
+        while comps.last() == Some(&Comp::Any) {
+            comps.pop();
+        }
+        if comps.is_empty() {
+            return Err(
+                "a pattern that covers the whole file system (`/` or `/**`) is not allowed: name the paths to protect"
+                    .to_string(),
+            );
+        }
+        Ok(Self {
+            text: text.to_string(),
+            comps,
+        })
+    }
+
+    /// The pattern as it was written.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Is the absolute path with these components the pattern's, or under it?
+    fn covers_absolute(&self, path: &[&str]) -> bool {
+        self.run(path, false)
+    }
+
+    /// Could a relative path with these components start at the tail of a
+    /// path this pattern protects?
+    fn covers_relative(&self, path: &[&str]) -> bool {
+        self.run(path, true)
+    }
+
+    /// The pattern as a machine over the components of `path`: `states[i]` is
+    /// "the first `i` components of the pattern have been matched". The path
+    /// is covered once every component of the pattern has been matched, and
+    /// whatever follows is under it. With `floating`, the match may begin at
+    /// any component of the pattern (a relative path starts somewhere under
+    /// a directory the pattern's head names) and needs at least one component
+    /// of the path. The cost is the product of the two lengths, which no
+    /// `**` can make worse.
+    fn run(&self, path: &[&str], floating: bool) -> bool {
+        let m = self.comps.len();
+        let spread = |states: &mut [bool]| {
+            // `**` may match nothing: step over it.
+            for i in 0..m {
+                if states[i] && self.comps[i] == Comp::Any {
+                    states[i + 1] = true;
+                }
+            }
+        };
+        let mut states = vec![false; m + 1];
+        if floating {
+            states[..m].fill(true);
+        } else {
+            states[0] = true;
+        }
+        spread(&mut states);
+        if !floating && states[m] {
+            return true;
+        }
+        for name in path {
+            let mut next = vec![false; m + 1];
+            for i in 0..m {
+                if !states[i] {
+                    continue;
+                }
+                if self.comps[i] == Comp::Any {
+                    next[i] = true;
+                } else if self.comps[i].matches(name) {
+                    next[i + 1] = true;
+                }
+            }
+            spread(&mut next);
+            if next[m] {
+                return true;
+            }
+            states = next;
+        }
+        false
+    }
+}
+
+/// Check a list of patterns, naming the entry of one that fails.
+pub fn parse_all(list: &[String]) -> Result<Vec<PathPattern>, String> {
+    if list.len() > MAX_PATTERNS {
+        return Err(format!(
+            "protected_paths has more than {MAX_PATTERNS} patterns"
+        ));
+    }
+    list.iter()
+        .enumerate()
+        .map(|(i, text)| PathPattern::parse(text).map_err(|e| format!("protected_paths[{i}]: {e}")))
+        .collect()
+}
+
+/// A path as lexical components. `leading_dotdot` is set for a relative path
+/// that still starts with `..` once the others are resolved.
+struct Normalized<'a> {
+    absolute: bool,
+    comps: Vec<&'a str>,
+    leading_dotdot: bool,
+}
+
+fn normalize(path: &str) -> Normalized<'_> {
+    let absolute = path.starts_with('/');
+    let mut comps: Vec<&str> = Vec::new();
+    let mut leading_dotdot = false;
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match comps.last() {
+                Some(&"..") | None if !absolute => {
+                    comps.push("..");
+                    leading_dotdot = true;
+                }
+                // Above `/` is `/`.
+                None => {}
+                Some(_) => {
+                    comps.pop();
+                }
+            },
+            name => comps.push(name),
+        }
+    }
+    Normalized {
+        absolute,
+        comps,
+        leading_dotdot,
+    }
+}
+
+/// The texts of one argument that may be a path (see the module comment).
+fn candidates(arg: &str) -> Vec<&str> {
+    let seps: Vec<usize> = arg
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '=' | ':' | ','))
+        .map(|(i, _)| i)
+        .collect();
+    let mut base: Vec<&str> = vec![arg];
+    // The pieces between separators, the last of which is also what follows
+    // the last separator.
+    let mut start = 0;
+    for &i in &seps {
+        base.push(&arg[start..i]);
+        start = i + 1;
+    }
+    base.push(&arg[start..]);
+    for &i in seps.iter().rev().take(MAX_SUFFIXES) {
+        base.push(&arg[i + 1..]);
+    }
+    // `-f/x`: an option with its value stuck to it.
+    let mut all = Vec::with_capacity(base.len() + 1);
+    for c in base {
+        if c.starts_with('-') {
+            if let Some(slash) = c.find('/') {
+                all.push(&c[slash..]);
+            }
+        }
+        all.push(c);
+    }
+    all.retain(|c| c.len() <= MAX_CANDIDATE_BYTES);
+    all
+}
+
+/// Does any argument after the program of `argv` name a path that one of
+/// `patterns` protects?
+pub fn names_protected_path(patterns: &[PathPattern], argv: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    for arg in argv.iter().skip(1) {
+        for candidate in candidates(arg) {
+            let path = normalize(candidate);
+            if path.leading_dotdot {
+                // It starts above a directory this check does not know.
+                return true;
+            }
+            if path.comps.is_empty() {
+                continue;
+            }
+            let hit = patterns.iter().any(|p| {
+                if path.absolute {
+                    p.covers_absolute(&path.comps)
+                } else {
+                    p.covers_relative(&path.comps)
+                }
+            });
+            if hit {
+                return true;
+            }
+        }
+    }
+    false
+}

@@ -222,8 +222,21 @@ pub enum FerroError {
     // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
     // `ssh_not_available`, `ssh_placeholder_in_argv`, `ssh_refused` and
     // `ssh_failed`.
-    #[error("SSH execution is not available yet: it needs the rule engine (#19), the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target.")]
+    #[error("SSH execution is not available yet: it needs the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target.")]
     SshNotAvailable,
+
+    // The rule engine (#19). Stable codes `ssh_command_forbidden`,
+    // `ssh_path_protected` and `ssh_no_rule`, all 403. None of the messages
+    // holds any text of the request's argv: it may hold a secret an agent
+    // typed, and a refusal is logged and shown.
+    #[error("That command is one Ferrowarden never allows, whatever the rules of the target say ({0}). Nothing was run and nothing was sent to the target.")]
+    SshCommandForbidden(&'static str),
+
+    #[error("An argument of the command names a path that the target protects. Nothing was run and nothing was sent to the target.")]
+    SshPathProtected,
+
+    #[error("No rule of SSH target {0} allows this command: a target allows only what one of its rules names. Ask the operator to add a rule. Nothing was run and nothing was sent to the target.")]
+    SshNoRule(String),
 
     #[error("A {{{{vault:...}}}} placeholder is not allowed in argv: the arguments of a command are visible to ps, to process auditing and to logs on the target. Put the secret in stdin instead. Nothing was run.")]
     SshPlaceholderInArgv,
@@ -322,6 +335,9 @@ impl FerroError {
             FerroError::SshTargetChanged => Some("ssh_target_changed"),
             FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
             FerroError::SshNotAvailable => Some("ssh_not_available"),
+            FerroError::SshCommandForbidden(_) => Some("ssh_command_forbidden"),
+            FerroError::SshPathProtected => Some("ssh_path_protected"),
+            FerroError::SshNoRule(_) => Some("ssh_no_rule"),
             FerroError::SshPlaceholderInArgv => Some("ssh_placeholder_in_argv"),
             FerroError::SshRefused { .. } => Some("ssh_refused"),
             FerroError::SshFailed(_) => Some("ssh_failed"),
@@ -348,9 +364,11 @@ impl FerroError {
             FerroError::AgentKeyNotFound | FerroError::SshTargetNotFound => {
                 (StatusCode::NOT_FOUND, self.to_string())
             }
-            FerroError::CredentialOutOfScope(_) | FerroError::MethodNotAllowed(_) => {
-                (StatusCode::FORBIDDEN, self.to_string())
-            }
+            FerroError::CredentialOutOfScope(_)
+            | FerroError::MethodNotAllowed(_)
+            | FerroError::SshCommandForbidden(_)
+            | FerroError::SshPathProtected
+            | FerroError::SshNoRule(_) => (StatusCode::FORBIDDEN, self.to_string()),
             FerroError::ForwardFailed(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             FerroError::InvalidTargetUrl(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::UnknownPlaceholder(_)

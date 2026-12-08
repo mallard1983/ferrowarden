@@ -208,6 +208,16 @@ fn ecs_category_and_type_follow_the_action_table() {
         .outcome(Outcome::Failure)
         .reason(Reason::SshNotAvailable);
     assert_eq!(refused.event.types, vec!["access", "denied"]);
+    for reason in [
+        Reason::SshCommandForbidden,
+        Reason::SshPathProtected,
+        Reason::SshNoRule,
+    ] {
+        let e = SecurityEvent::new(Action::SshExec)
+            .outcome(Outcome::Failure)
+            .reason(reason);
+        assert_eq!(e.event.types, vec!["access", "denied"], "{reason:?}");
+    }
 }
 
 #[test]
@@ -293,6 +303,12 @@ fn every_ferro_error_variant_maps_to_a_reason() {
         ),
         (FerroError::SshTargetReadOnly, Reason::SshTargetConflict),
         (FerroError::SshNotAvailable, Reason::SshNotAvailable),
+        (
+            FerroError::SshCommandForbidden("x"),
+            Reason::SshCommandForbidden,
+        ),
+        (FerroError::SshPathProtected, Reason::SshPathProtected),
+        (FerroError::SshNoRule("t".into()), Reason::SshNoRule),
         (FerroError::SshPlaceholderInArgv, Reason::InvalidRequest),
         (
             FerroError::SshRefused {
@@ -433,6 +449,9 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::SshTargetConflict, "ssh_target_conflict"),
         (Reason::SshTargetChanged, "ssh_target_changed"),
         (Reason::SshNotAvailable, "ssh_not_available"),
+        (Reason::SshCommandForbidden, "ssh_command_forbidden"),
+        (Reason::SshPathProtected, "ssh_path_protected"),
+        (Reason::SshNoRule, "ssh_no_rule"),
         (Reason::SshRefused, "ssh_refused"),
         (Reason::SshFailed, "ssh_failed"),
     ];
