@@ -3441,3 +3441,257 @@ async fn each_kind_of_approval_says_what_was_approved_on_the_link_page() {
     assert_eq!(said, ["card_use", "rotate", "create"]);
     assert_eq!(counts(&h), (0, 0), "no grant for any of them");
 }
+
+// ── SSH commands ──────────────────────────────────────────────────────────────
+
+/// Open an `ssh_exec` approval as the gate does, without holding a request: a
+/// one-shot (with the argv) or a grant.
+fn open_ssh(h: &Harness, key: &str, argv: &[&str], one_shot: bool) -> String {
+    let sent: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+    let detail = crate::approvals::SshDetail {
+        target: "docker1-ro".to_string(),
+        host: "docker1.lab".to_string(),
+        port: 22,
+        user: "agent-ro".to_string(),
+        rule_index: 4,
+        rule: "docker ps **".to_string(),
+        write_rule: one_shot,
+        program: "docker".to_string(),
+        profile: Some("free".to_string()),
+        arg_count: sent.len().saturating_sub(1),
+        stdin_bytes: 0,
+        argv: one_shot.then(|| crate::approvals::ShownArgv::new(&sent)),
+    };
+    let cfg = crate::config::ApprovalConfig {
+        max_pending_per_key: 50,
+        max_requests_per_key_per_hour: 1000,
+        ..Default::default()
+    };
+    let limits = crate::approvals::Limits::default();
+    let key_id = format!("{key}-id");
+    let opened = if one_shot {
+        let ask = crate::approvals::SshOnceAsk {
+            key_id: &key_id,
+            key_name: key,
+            request_id: "0193abcd-0000-7000-8000-000000000004",
+            fingerprint: "fp-ssh",
+            detail: &detail,
+            items: vec![crate::approvals::ApprovalNeed {
+                item: "docker1_ssh".to_string(),
+                reasons: Reasons::default(),
+            }],
+            limits: &limits,
+            global_max: 480,
+        };
+        match h
+            .app
+            .approvals
+            .check_ssh_once(&ask, &cfg, chrono::Utc::now())
+            .unwrap()
+        {
+            Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => (view, link),
+            _ => panic!("not opened"),
+        }
+    } else {
+        let ask = crate::approvals::SshAsk {
+            key_id: &key_id,
+            key_name: key,
+            request_id: "0193abcd-0000-7000-8000-000000000004",
+            detail: &detail,
+            limits: &limits,
+        };
+        let required: crate::approvals::Required = [(
+            "vault_rw".to_string(),
+            Reasons {
+                vault_field: true,
+                ..Reasons::default()
+            },
+        )]
+        .into();
+        match h
+            .app
+            .approvals
+            .check_ssh(&ask, &required, &cfg, chrono::Utc::now())
+            .unwrap()
+        {
+            Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => (view, link),
+            _ => panic!("not opened"),
+        }
+    };
+    h.remember_link(&opened.0.id, opened.1.as_ref());
+    opened.0.id
+}
+
+#[tokio::test]
+async fn an_ssh_one_shot_is_shown_with_its_command_escaped_and_says_nothing_runs_yet() {
+    let h = harness(full_opts()).await;
+    let hostile = "<script>alert('ARGV_MARKER_123')</script>";
+    let id = open_ssh(&h, "agent-a", &["docker", "ps", hostile, "a&b"], true);
+    let mut b = signed_in(&h).await;
+
+    let r = b.get(&h, "/ui/approvals").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("<code>ssh_exec</code>"));
+    assert!(r.body.contains("docker1-ro"));
+    assert!(!r.body.contains("ARGV_MARKER_123"), "no argv on the list");
+
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    for want in [
+        "Run this one command?",
+        "this one command, used up by it",
+        "Ferrowarden cannot run SSH commands yet",
+        "ssh_not_available",
+        "agent-a",
+        "docker1-ro",
+        "agent-ro@docker1.lab:22",
+        "docker ps **",
+        "a write rule",
+        "<code>free</code>",
+        "docker1_ssh",
+        "Command as sent",
+        "<li><code>docker</code></li>",
+        "ARGV_MARKER_123",
+        "Approve this one command",
+    ] {
+        assert!(r.body.contains(want), "missing {want:?}");
+    }
+    // The command is text: nothing in it is markup.
+    assert!(!r.body.contains("<script>alert"), "escaped");
+    assert!(r.body.contains("&#60;script&#62;") || r.body.contains("&lt;script&gt;"));
+    assert!(r.body.contains("a&#38;b") || r.body.contains("a&amp;b"));
+    // No duration to choose.
+    for absent in ["name=\"preset\"", "name=\"minutes\"", "How long"] {
+        assert!(!r.body.contains(absent), "unexpected {absent:?}");
+    }
+
+    // Approving in the UI uses it for that one command and makes no grant.
+    let csrf = r.csrf();
+    for field in [("minutes", "30"), ("preset", "15")] {
+        let r = b
+            .post(
+                &h,
+                &format!("/ui/approvals/{id}/approve"),
+                &[("csrf", &csrf), field],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert!(r.body.contains("has no duration"));
+    }
+    let r = b
+        .post(
+            &h,
+            &format!("/ui/approvals/{id}/approve"),
+            &[("csrf", &csrf)],
+        )
+        .await;
+    assert_eq!(
+        r.location(),
+        "/ui/approvals?m=approved_ssh_once",
+        "{}",
+        r.body
+    );
+    assert_eq!(counts(&h), (0, 0));
+    let r = b.get(&h, "/ui/approvals?m=approved_ssh_once").await;
+    assert!(r.body.contains("cannot run SSH commands yet"));
+    let granted = h.events_of("approval_granted");
+    let d = &granted[0]["ferrowarden"]["details"];
+    assert_eq!(
+        (d["kind"].as_str(), d["via"].as_str()),
+        (Some("ssh_exec"), Some("ui"))
+    );
+    assert!(d.get("grant_id").is_none());
+    // The command is on the approval page and in no event.
+    let events = serde_json::to_string(&h.events()).unwrap();
+    assert!(!events.contains("ARGV_MARKER_123"), "{events}");
+}
+
+#[tokio::test]
+async fn an_ssh_grant_is_shown_as_a_rule_with_a_duration_and_no_command() {
+    let h = harness(full_opts()).await;
+    let id = open_ssh(&h, "agent-a", &["docker", "ps", "ARGV_MARKER_123"], false);
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    for want in [
+        "Let this key run commands on this target?",
+        "any command that rule 4",
+        "docker ps **",
+        "with the profile",
+        "for the minutes you choose",
+        "Ferrowarden cannot run SSH commands yet",
+        "vault_rw",
+        "Longest grant",
+        "name=\"minutes\"",
+        "a read rule",
+    ] {
+        assert!(r.body.contains(want), "missing {want:?}");
+    }
+    assert!(!r.body.contains("Command as sent"));
+    assert!(!r.body.contains("ARGV_MARKER_123"), "a grant shows no argv");
+    let csrf = r.csrf();
+    let r = b
+        .post(
+            &h,
+            &format!("/ui/approvals/{id}/approve"),
+            &[("csrf", &csrf), ("preset", "15")],
+        )
+        .await;
+    assert_eq!(r.location(), "/ui/approvals?m=approved_ssh", "{}", r.body);
+    assert_eq!(counts(&h), (0, 1));
+    // The live grants list names the target and the profile, not an origin.
+    let r = b.get(&h, "/ui/approvals").await;
+    assert!(
+        r.body.contains("ssh target docker1-ro, profile free"),
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains("ssh://"));
+    let grant = &h.app.approvals.list(chrono::Utc::now()).1[0];
+    assert_eq!(grant.ssh.as_ref().unwrap().profile.as_deref(), Some("free"));
+}
+
+#[tokio::test]
+async fn the_link_page_of_an_ssh_command_shows_it_and_a_code_approves_it() {
+    let h = harness(full_opts()).await;
+    let id = open_ssh(
+        &h,
+        "agent-a",
+        &["docker", "ps", "<b>ARGV_MARKER_123</b>"],
+        true,
+    );
+    let secret = enrol_approver(&h, "alice");
+    let mut anon = Browser::new();
+    let r = link_page(&h, &mut anon, &id).await;
+    for want in [
+        "Run this one command?",
+        "Command as sent",
+        "ARGV_MARKER_123",
+        "name=\"approver\"",
+        "name=\"code\"",
+        "Ferrowarden cannot run SSH commands yet",
+    ] {
+        assert!(r.body.contains(want), "missing {want:?}");
+    }
+    assert!(!r.body.contains("<b>ARGV"), "escaped");
+    for absent in ["name=\"preset\"", "name=\"minutes\""] {
+        assert!(!r.body.contains(absent), "{absent}");
+    }
+    let token = link_token(&r);
+    let code = code_now(&secret);
+    let r = anon
+        .post(
+            &h,
+            &format!("/ui/approve/{id}/approve"),
+            &[("token", &token), ("approver", "alice"), ("code", &code)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("cannot run SSH commands yet"), "{}", r.body);
+    assert_eq!(counts(&h), (0, 0));
+    let granted = h.events_of("approval_granted");
+    assert_eq!(granted[0]["ferrowarden"]["details"]["via"], "link");
+    let events = serde_json::to_string(&h.events()).unwrap();
+    assert!(!events.contains("ARGV_MARKER_123"), "{events}");
+    h.assert_no_leaks(&[&secret, &code]);
+}

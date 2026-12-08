@@ -11,7 +11,7 @@
 //!
 //! * the store ([`ApprovalStore`]): pending approvals, grants and denials in
 //!   memory only (a restart empties it), keyed by (agent key, vault item,
-//!   target origin), with the limits that keep an agent from flooding the
+//!   [`Scope`]: a target origin, or an SSH target and profile), with the limits that keep an agent from flooding the
 //!   operator;
 //! * the gate ([`gate`]), which `POST /v1/forward` runs after every other
 //!   check and before the first value is fetched: grant, denial, reuse of an
@@ -43,6 +43,20 @@
 //!   `ferrowarden_approval_max_minutes` is `0`. The same one-shot approval as a
 //!   card (kind `forward`, `max_minutes` 0): it covers exactly that request,
 //!   is identified by a fingerprint of it, and makes no grant.
+//!
+//! * `ssh_exec`: a request to run a command on an **SSH target**
+//!   (`POST /v1/ssh/exec`, issue #19), held when its rule is a write or a
+//!   credential it uses needs approval. It has two shapes. A **write rule**,
+//!   or a credential whose cap is `0` (every use needs approval), is
+//!   approved for **exactly that request**: the approval is identified by a
+//!   fingerprint of the key, the target (and its version), the rule, the
+//!   argv and stdin as sent, and the credentials, and is used up by it
+//!   ([`SshDetail::argv`] is what the approver sees). Any other request (a
+//!   read rule held only by its credentials) gets a **grant** like a forward
+//!   does, for minutes up to the cap, covering this key and these credentials
+//!   on this target with this profile ([`Scope::Ssh`]). **Nothing runs yet**
+//!   (#97, #98): a request that passes the gate still gets
+//!   `ssh_not_available`, so the approval is used up by it.
 //!
 //! * `card_use`: a forward request that uses a **payment card** (only possible
 //!   when `vault.allow_cards` is on). **Every single use** of a card needs a
@@ -376,6 +390,140 @@ pub fn session_sources(
         .collect()
 }
 
+// ── Scope ─────────────────────────────────────────────────────────────────────
+
+/// Where a grant or a denial applies, besides the agent key and the
+/// credential: an HTTP target's origin, or an SSH target with the profile the
+/// command runs with. A grant of one kind never covers the other, and an SSH
+/// grant for one profile never covers another profile of the same target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// A forward to this origin.
+    Http(Origin),
+    /// A command on this SSH target (its name), run with this profile (`None`:
+    /// the rule names none).
+    Ssh {
+        target: String,
+        profile: Option<String>,
+    },
+}
+
+impl Scope {
+    /// The SSH target's name, for an SSH scope.
+    fn ssh_target(&self) -> Option<&str> {
+        match self {
+            Scope::Ssh { target, .. } => Some(target),
+            Scope::Http(_) => None,
+        }
+    }
+}
+
+/// The most arguments of a one-shot SSH command shown to the approver.
+pub const MAX_SHOWN_ARGS: usize = 64;
+/// The most characters of one argument shown to the approver.
+pub const MAX_SHOWN_ARG_CHARS: usize = 256;
+
+/// The argv of a one-shot SSH command as the approver sees it: at most
+/// [`MAX_SHOWN_ARGS`] arguments, each cut to [`MAX_SHOWN_ARG_CHARS`]
+/// characters, and how many were left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownArgv {
+    pub args: Vec<String>,
+    /// Arguments after the last one shown.
+    pub omitted: usize,
+}
+
+impl ShownArgv {
+    /// The argv as the agent sent it (placeholders are refused in argv, so
+    /// there are none to show), cut for display.
+    pub fn new(argv: &[String]) -> Self {
+        Self {
+            args: argv
+                .iter()
+                .take(MAX_SHOWN_ARGS)
+                .map(|a| truncate(a, MAX_SHOWN_ARG_CHARS))
+                .collect(),
+            omitted: argv.len().saturating_sub(MAX_SHOWN_ARGS),
+        }
+    }
+}
+
+/// What the human decides on when an SSH command waits for approval.
+///
+/// **`argv` is present only for a one-shot.** A one-shot approves exactly this
+/// command, so the human has to see it. A grant covers any command the read
+/// rule matches, so it shows the rule, not one argv. Where `argv` may appear:
+/// the pending view of the admin API, the admin UI approval page and the page
+/// behind a notification link (all behind the admin key, a sign-in or the
+/// link's token). **Never** in an event, the notifier's text, a metric or a
+/// log: an argument can hold a secret Ferrowarden cannot recognise, and the
+/// audit log has no place for one. `rule` (the operator's rule text, which can
+/// hold a literal argument) is kept to the same surfaces; events and the
+/// notifier name the rule by its index and program only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshDetail {
+    /// The target's name.
+    pub target: String,
+    /// The target's host, port and user: where the command would run.
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// The place of the matching rule in the target's list, from 0.
+    pub rule_index: usize,
+    /// The rule as the operator wrote it.
+    pub rule: String,
+    pub write_rule: bool,
+    /// The program as the **rule** names it, never `argv[0]` as sent.
+    pub program: String,
+    /// The profile the rule names, if it names one.
+    pub profile: Option<String>,
+    /// How many arguments followed the program.
+    pub arg_count: usize,
+    /// The length of the stdin template as sent (`0`: none).
+    pub stdin_bytes: usize,
+    /// The command as sent: a one-shot only.
+    pub argv: Option<ShownArgv>,
+}
+
+impl SshDetail {
+    /// The same without the argv: what a grant keeps.
+    pub fn without_argv(&self) -> Self {
+        Self {
+            argv: None,
+            ..self.clone()
+        }
+    }
+
+    /// The scope a grant for this command would have.
+    pub fn scope(&self) -> Scope {
+        Scope::Ssh {
+            target: self.target.clone(),
+            profile: self.profile.clone(),
+        }
+    }
+
+    /// The JSON of the admin API (`ssh` of an approval or a grant).
+    pub fn to_json(&self) -> Value {
+        let mut body = json!({
+            "target": self.target,
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "rule_index": self.rule_index,
+            "rule": self.rule,
+            "write_rule": self.write_rule,
+            "program": self.program,
+            "profile": self.profile,
+            "arg_count": self.arg_count,
+            "stdin_bytes": self.stdin_bytes,
+        });
+        if let Some(argv) = &self.argv {
+            body["argv"] = json!({ "args": argv.args, "omitted": argv.omitted });
+        }
+        body
+    }
+}
+
 // ── Kinds ─────────────────────────────────────────────────────────────────────
 
 /// What an approval is for.
@@ -391,17 +539,23 @@ pub enum ApprovalKind {
     /// One forward request that uses a payment card; approving allows exactly
     /// that request, once.
     CardUse,
+    /// A command on an SSH target (`POST /v1/ssh/exec`). A write rule, or a
+    /// credential that needs approval for every use, makes this a one-shot
+    /// (exactly that request, used up by it); otherwise approving gives a
+    /// grant for this key, these credentials, this target and this profile.
+    SshExec,
 }
 
 impl ApprovalKind {
     /// The value of `kind` in events and the admin API: `forward`, `create`,
-    /// `rotate`, `card_use`.
+    /// `rotate`, `card_use`, `ssh_exec`.
     pub fn as_str(self) -> &'static str {
         match self {
             ApprovalKind::Forward => "forward",
             ApprovalKind::Create => "create",
             ApprovalKind::Rotate => "rotate",
             ApprovalKind::CardUse => "card_use",
+            ApprovalKind::SshExec => "ssh_exec",
         }
     }
 }
@@ -526,9 +680,13 @@ pub struct PendingView {
     pub rotate: Option<RotateDetail>,
     /// What a `card_use` approval is for (`None` otherwise).
     pub card: Option<CardDetail>,
+    /// What an `ssh_exec` approval is for (`None` otherwise). Its `argv` is
+    /// set only for a one-shot.
+    pub ssh: Option<SshDetail>,
     pub method: String,
     pub scheme: String,
-    /// Host, with `:port` when it is not the scheme's default.
+    /// Host, with `:port` when it is not the scheme's default. For an
+    /// `ssh_exec`: the target's name (`scheme` is `ssh`).
     pub host: String,
     pub port: u16,
     /// The URL as the agent sent it (truncated).
@@ -574,6 +732,14 @@ impl PendingView {
             "created_at": rfc3339(self.created),
             "expires_at": rfc3339(self.expires),
         });
+        // An SSH command has no HTTP origin, method or URL: it shows `ssh`.
+        if let Some(ssh) = &self.ssh {
+            body["ssh"] = ssh.to_json();
+            body["max_minutes"] = json!(self.max_minutes);
+            body["max_minutes_credential"] = json!(self.max_item);
+            body["one_shot"] = json!(self.is_one_shot());
+            return body;
+        }
         match (&self.create, &self.rotate, &self.card) {
             // A create or a rotation has no method, origin or URL: it is not
             // a request to a target.
@@ -631,26 +797,39 @@ pub struct GrantView {
     pub key_id: String,
     pub key_name: String,
     pub items: Vec<String>,
+    /// `ssh` for an SSH grant.
     pub scheme: String,
+    /// For an SSH grant: the target's name.
     pub host: String,
     pub port: u16,
+    /// What an SSH grant covers: the target, the rule it was asked for and
+    /// the profile. Never an argv.
+    pub ssh: Option<SshDetail>,
     pub approver: String,
     pub created: DateTime<Utc>,
     pub expires: DateTime<Utc>,
 }
 
 impl GrantView {
+    /// An SSH grant shows `ssh` **instead of** `origin`.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut body = json!({
             "id": self.id,
             "approval_id": self.approval_id,
             "key": { "id": self.key_id, "name": self.key_name },
             "credentials": self.items,
-            "origin": { "scheme": self.scheme, "host": self.host, "port": self.port },
             "approver": self.approver,
             "created_at": rfc3339(self.created),
             "expires_at": rfc3339(self.expires),
-        })
+        });
+        match &self.ssh {
+            Some(ssh) => body["ssh"] = ssh.to_json(),
+            None => {
+                body["origin"] =
+                    json!({ "scheme": self.scheme, "host": self.host, "port": self.port });
+            }
+        }
+        body
     }
 }
 
@@ -726,8 +905,10 @@ pub fn name_approvals(event: SecurityEvent, by: &[ApprovedBy]) -> SecurityEvent 
 
 struct Pending {
     view: PendingView,
-    /// The target origin of a forward (`None` for a create).
-    origin: Option<Origin>,
+    /// Where a grant given for it would apply: the origin of a forward, or
+    /// the target and profile of an SSH command that is not a one-shot (`None`
+    /// for a one-shot operation, which makes no grant).
+    scope: Option<Scope>,
     /// The fingerprint of the one operation a create, rotate or card-use
     /// approval covers.
     fingerprint: Option<String>,
@@ -739,7 +920,7 @@ struct Pending {
 
 struct Grant {
     view: GrantView,
-    origin: Origin,
+    scope: Scope,
     /// `api`, `ui` or `link`: the door the approval came through.
     via: String,
 }
@@ -759,8 +940,8 @@ struct Denial {
     key_id: String,
     /// A credential name, or `create:<fingerprint>` for a create.
     item: String,
-    /// `None` for a create.
-    origin: Option<Origin>,
+    /// `None` for a one-shot operation.
+    scope: Option<Scope>,
     until: DateTime<Utc>,
 }
 
@@ -769,6 +950,9 @@ struct Denial {
 struct ApprovedCreate {
     key_id: String,
     fingerprint: String,
+    /// The SSH target of an `ssh_exec` one-shot: clearing the target clears
+    /// the approval too.
+    ssh_target: Option<String>,
     until: DateTime<Utc>,
     /// The decision, for the event of the operation that uses it up.
     by: ApprovedBy,
@@ -831,6 +1015,34 @@ pub struct AskFor<'a> {
     pub limits: &'a Limits,
 }
 
+/// The SSH command an approval is asked for.
+pub struct SshAsk<'a> {
+    pub key_id: &'a str,
+    pub key_name: &'a str,
+    pub request_id: &'a str,
+    /// What the human decides on: the target, the rule, the profile.
+    pub detail: &'a SshDetail,
+    /// The caps of the request's credentials.
+    pub limits: &'a Limits,
+}
+
+/// The SSH command that needs a one-shot approval, as an approval is asked
+/// for it.
+pub struct SshOnceAsk<'a> {
+    pub key_id: &'a str,
+    pub key_name: &'a str,
+    pub request_id: &'a str,
+    /// Identifies this one request (`ssh::approval::fingerprint`).
+    pub fingerprint: &'a str,
+    /// What the human decides on, with the argv.
+    pub detail: &'a SshDetail,
+    /// Every credential of the request (the target's key item, those of stdin
+    /// and of the profile), with the reasons of those that need approval.
+    pub items: Vec<ApprovalNeed>,
+    pub limits: &'a Limits,
+    pub global_max: u32,
+}
+
 /// The create request an approval is asked for.
 pub struct CreateAsk<'a> {
     pub key_id: &'a str,
@@ -889,10 +1101,27 @@ struct OneShot<'a> {
     card: Option<CardDetail>,
     /// The request a card use is for: method, origin and URL.
     target: Option<(&'a str, &'a Origin, &'a str)>,
+    /// The SSH command an `ssh_exec` approval is for.
+    ssh: Option<SshDetail>,
     /// The item that allows no grant (a forward for every use), and the
     /// sessions the request uses.
     max_item: Option<String>,
     via: Vec<SessionVia>,
+}
+
+/// What [`ApprovalStore::check_scoped`] decides for: a request that a grant
+/// can cover, in the [`Scope`] it is made in.
+struct GrantAsk<'a> {
+    key_id: &'a str,
+    key_name: &'a str,
+    scope: &'a Scope,
+    /// A forward's method and URL (empty for an SSH command).
+    method: &'a str,
+    url: &'a str,
+    request_id: &'a str,
+    limits: &'a Limits,
+    /// The SSH command (`Some` exactly for [`Scope::Ssh`]).
+    ssh: Option<&'a SshDetail>,
 }
 
 /// The forward request that needs approval for every use, as an approval is
@@ -1020,6 +1249,69 @@ impl ApprovalStore {
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
     ) -> FerroResult<Check> {
+        let scope = Scope::Http(ask.origin.clone());
+        self.check_scoped(
+            &GrantAsk {
+                key_id: ask.key_id,
+                key_name: ask.key_name,
+                scope: &scope,
+                method: ask.method,
+                url: ask.url,
+                request_id: ask.request_id,
+                limits: ask.limits,
+                ssh: None,
+            },
+            required,
+            cfg,
+            now,
+        )
+    }
+
+    /// The same for an **SSH command that a grant can cover** (a read rule
+    /// held only because of its credentials): the grant covers this key and
+    /// these credentials on this target with this profile ([`Scope::Ssh`]).
+    /// The algorithm is [`check`](Self::check)'s, the same one, with another
+    /// scope. A command that needs a one-shot approval goes to
+    /// [`check_ssh_once`](Self::check_ssh_once) instead.
+    pub fn check_ssh(
+        self: &Arc<Self>,
+        ask: &SshAsk<'_>,
+        required: &Required,
+        cfg: &ApprovalConfig,
+        now: DateTime<Utc>,
+    ) -> FerroResult<Check> {
+        let scope = ask.detail.scope();
+        self.check_scoped(
+            &GrantAsk {
+                key_id: ask.key_id,
+                key_name: ask.key_name,
+                scope: &scope,
+                method: "",
+                url: "",
+                request_id: ask.request_id,
+                limits: ask.limits,
+                ssh: Some(ask.detail),
+            },
+            required,
+            cfg,
+            now,
+        )
+    }
+
+    /// The one algorithm behind [`check`](Self::check) and
+    /// [`check_ssh`](Self::check_ssh): which items have a live grant in the
+    /// scope, a recent denial, an open approval to reuse, or a new prompt.
+    fn check_scoped(
+        self: &Arc<Self>,
+        ask: &GrantAsk<'_>,
+        required: &Required,
+        cfg: &ApprovalConfig,
+        now: DateTime<Utc>,
+    ) -> FerroResult<Check> {
+        let kind = match ask.scope {
+            Scope::Http(_) => ApprovalKind::Forward,
+            Scope::Ssh { .. } => ApprovalKind::SshExec,
+        };
         let mut guard = self.lock();
         // Plain `&mut` so that the borrow checker sees the fields as disjoint.
         let inner: &mut Inner = &mut guard;
@@ -1028,7 +1320,7 @@ impl ApprovalStore {
         let mut covered = Vec::new();
         let mut needed: Vec<&String> = Vec::new();
         for item in required.keys() {
-            match inner.grant_for(ask.key_id, ask.origin, item, now) {
+            match inner.grant_for(ask.key_id, ask.scope, item, now) {
                 Some(grant) => covered.push(grant.approved_by()),
                 None => needed.push(item),
             }
@@ -1040,7 +1332,7 @@ impl ApprovalStore {
         // 2. A recent denial of any of them stands.
         if needed
             .iter()
-            .any(|item| inner.is_denied(ask.key_id, Some(ask.origin), item, now))
+            .any(|item| inner.is_denied(ask.key_id, Some(ask.scope), item, now))
         {
             return Ok(Check::Denied);
         }
@@ -1051,15 +1343,15 @@ impl ApprovalStore {
             cfg.max_grant_minutes,
         );
 
-        // 3. An open approval for exactly this key, origin and item set.
+        // 3. An open approval for exactly this key, scope and item set.
         let found = inner
             .pending
             .values_mut()
             .find(|p| {
-                p.view.kind == ApprovalKind::Forward
+                p.view.kind == kind
                     && p.fingerprint.is_none()
                     && p.view.key_id == ask.key_id
-                    && p.origin.as_ref() == Some(ask.origin)
+                    && p.scope.as_ref() == Some(ask.scope)
                     && p.view.expires > now
                     && p.view.items.len() == needed.len()
                     && p.view
@@ -1101,9 +1393,20 @@ impl ApprovalStore {
                     .or_default()
                     .push_back(now);
                 let ttl = ChronoDuration::seconds(i64::try_from(cfg.pending_ttl_secs).unwrap_or(0));
+                let (scheme, host, port) = match (ask.scope, ask.ssh) {
+                    (Scope::Http(origin), _) => (
+                        origin.scheme().to_string(),
+                        origin.host_label(),
+                        origin.port(),
+                    ),
+                    // An SSH command has no origin: `host` is the target.
+                    (Scope::Ssh { target, .. }, ssh) => {
+                        ("ssh".to_string(), target.clone(), ssh.map_or(0, |s| s.port))
+                    }
+                };
                 let view = PendingView {
                     id: id.clone(),
-                    kind: ApprovalKind::Forward,
+                    kind,
                     key_id: ask.key_id.to_string(),
                     key_name: ask.key_name.to_string(),
                     items: needed
@@ -1116,10 +1419,11 @@ impl ApprovalStore {
                     create: None,
                     rotate: None,
                     card: None,
+                    ssh: ask.ssh.map(SshDetail::without_argv),
                     method: truncate(ask.method, MAX_METHOD_CHARS),
-                    scheme: ask.origin.scheme().to_string(),
-                    host: ask.origin.host_label(),
-                    port: ask.origin.port(),
+                    scheme,
+                    host,
+                    port,
                     url: url_as_sent(ask.url),
                     request_id: truncate(ask.request_id, 64),
                     created: now,
@@ -1133,7 +1437,7 @@ impl ApprovalStore {
                     id,
                     Pending {
                         view: view.clone(),
-                        origin: Some(ask.origin.clone()),
+                        scope: Some(ask.scope.clone()),
                         fingerprint: None,
                         link_digest,
                         tx,
@@ -1168,6 +1472,7 @@ impl ApprovalStore {
             create: Some(ask.detail.clone()),
             rotate: None,
             card: None,
+            ssh: None,
             target: None,
             max_item: None,
             via: Vec::new(),
@@ -1196,6 +1501,7 @@ impl ApprovalStore {
             create: None,
             rotate: Some(ask.detail.clone()),
             card: None,
+            ssh: None,
             target: None,
             max_item: None,
             via: Vec::new(),
@@ -1234,6 +1540,7 @@ impl ApprovalStore {
             create: None,
             rotate: None,
             card: Some(ask.detail.clone()),
+            ssh: None,
             target: Some((ask.method, ask.origin, ask.url)),
             max_item: None,
             via: Vec::new(),
@@ -1264,9 +1571,41 @@ impl ApprovalStore {
             create: None,
             rotate: None,
             card: None,
+            ssh: None,
             target: Some((ask.method, ask.origin, ask.url)),
             max_item,
             via: ask.limits.via.clone(),
+        };
+        self.check_one_shot(&one, cfg, now)
+    }
+
+    /// The same for **one SSH command that needs approval of that exact
+    /// command**: a write rule, or a credential whose cap is `0`. The same
+    /// one-shot approval as a card, with the same limits and the same denial
+    /// cooldown. No grant is made, and no existing grant is looked at.
+    pub fn check_ssh_once(
+        self: &Arc<Self>,
+        ask: &SshOnceAsk<'_>,
+        cfg: &ApprovalConfig,
+        now: DateTime<Utc>,
+    ) -> FerroResult<Check<ApprovedBy>> {
+        let (_, max_item) = ask
+            .limits
+            .effective(ask.items.iter().map(|n| n.item.as_str()), ask.global_max);
+        let one = OneShot {
+            key_id: ask.key_id,
+            key_name: ask.key_name,
+            request_id: ask.request_id,
+            fingerprint: ask.fingerprint,
+            kind: ApprovalKind::SshExec,
+            items: ask.items.clone(),
+            create: None,
+            rotate: None,
+            card: None,
+            ssh: Some(ask.detail.clone()),
+            target: None,
+            max_item,
+            via: Vec::new(),
         };
         self.check_one_shot(&one, cfg, now)
     }
@@ -1327,6 +1666,7 @@ impl ApprovalStore {
                     create: ask.create.clone(),
                     rotate: ask.rotate.clone(),
                     card: ask.card.clone(),
+                    ssh: ask.ssh.clone(),
                     method: ask
                         .target
                         .map(|(m, _, _)| truncate(m, MAX_METHOD_CHARS))
@@ -1351,12 +1691,19 @@ impl ApprovalStore {
                     max_item: ask.max_item.clone(),
                     via: ask.via.clone(),
                 };
+                // An SSH command has no origin: `host` is the target.
+                let mut view = view;
+                if let Some(ssh) = &ask.ssh {
+                    view.scheme = "ssh".to_string();
+                    view.host = ssh.target.clone();
+                    view.port = ssh.port;
+                }
                 let (tx, rx) = watch::channel(Decision::Pending);
                 inner.pending.insert(
                     id,
                     Pending {
                         view: view.clone(),
-                        origin: None,
+                        scope: None,
                         fingerprint: Some(ask.fingerprint.to_string()),
                         link_digest,
                         tx,
@@ -1423,13 +1770,13 @@ impl ApprovalStore {
             .map(|p| p.view.kind)
     }
 
-    /// The grants that cover every one of `required` for the key at `origin`
+    /// The grants that cover every one of `required` for the key in `scope`
     /// (taken together, under one lock), or `None` when an item has no live
     /// grant.
     pub fn covering_grants(
         &self,
         key_id: &str,
-        origin: &Origin,
+        scope: &Scope,
         required: &Required,
         now: DateTime<Utc>,
     ) -> Option<Vec<ApprovedBy>> {
@@ -1438,7 +1785,7 @@ impl ApprovalStore {
             .keys()
             .map(|item| {
                 inner
-                    .grant_for(key_id, origin, item, now)
+                    .grant_for(key_id, scope, item, now)
                     .map(Grant::approved_by)
             })
             .collect::<Option<Vec<_>>>()?;
@@ -1457,19 +1804,23 @@ impl ApprovalStore {
         now: DateTime<Utc>,
     ) -> Result<(PendingView, GrantView), ApproveError> {
         let mut inner = self.lock();
-        // Only a forward approval with a grant gives one: a create, a card
-        // use or a forward for every use is approved with `approve_create`.
+        // Only a forward or SSH approval with a grant gives one: a create, a
+        // card use, a forward for every use or an SSH one-shot is approved
+        // with `approve_create`.
         let Entry::Occupied(slot) = inner.pending.entry(id.to_string()) else {
             return Err(ApproveError::NotPending);
         };
         let open = slot.get();
-        let origin = match &open.origin {
-            Some(origin)
+        let scope = match &open.scope {
+            Some(scope)
                 if open.view.expires > now
-                    && open.view.kind == ApprovalKind::Forward
+                    && matches!(
+                        open.view.kind,
+                        ApprovalKind::Forward | ApprovalKind::SshExec
+                    )
                     && open.fingerprint.is_none() =>
             {
-                origin.clone()
+                scope.clone()
             }
             _ => return Err(ApproveError::NotPending),
         };
@@ -1490,20 +1841,19 @@ impl ApprovalStore {
             scheme: view.scheme.clone(),
             host: view.host.clone(),
             port: view.port,
+            ssh: view.ssh.as_ref().map(SshDetail::without_argv),
             approver: truncate(by.approver, 128),
             created: now,
             expires: now + ChronoDuration::minutes(i64::from(minutes)),
         };
         inner.denials.retain(|d| {
-            !(d.key_id == view.key_id
-                && d.origin == pending.origin
-                && grant.items.contains(&d.item))
+            !(d.key_id == view.key_id && d.scope == pending.scope && grant.items.contains(&d.item))
         });
         inner.grants.insert(
             grant.id.clone(),
             Grant {
                 view: grant.clone(),
-                origin,
+                scope,
                 via: by.via.to_string(),
             },
         );
@@ -1511,7 +1861,8 @@ impl ApprovalStore {
         Ok((pending.view, grant))
     }
 
-    /// Approve the create, rotate, card-use or every-use forward approval `id`: **one** operation, the one it was
+    /// Approve the create, rotate, card-use, every-use forward or `ssh_exec`
+    /// one-shot approval `id`: **one** operation, the one it was
     /// opened for, may now proceed. It replaces any denial of it, wakes the
     /// held requests, and is kept for `ttl` for a retry to use; the first
     /// request that matches uses it up. It never becomes a grant.
@@ -1536,6 +1887,7 @@ impl ApprovalStore {
                             | ApprovalKind::Rotate
                             | ApprovalKind::CardUse
                             | ApprovalKind::Forward
+                            | ApprovalKind::SshExec
                     ) =>
             {
                 fingerprint.clone()
@@ -1550,6 +1902,7 @@ impl ApprovalStore {
         inner.approved_creates.push(ApprovedCreate {
             key_id: pending.view.key_id.clone(),
             fingerprint,
+            ssh_target: pending.view.ssh.as_ref().map(|s| s.target.clone()),
             until: now + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::zero()),
             by: ApprovedBy {
                 approval_id: pending.view.id.clone(),
@@ -1562,7 +1915,7 @@ impl ApprovalStore {
         Ok(pending.view)
     }
 
-    /// Deny `id`: its items are refused for the key and origin for `ttl`, and
+    /// Deny `id`: its items are refused for the key and scope for `ttl`, and
     /// the held requests are woken.
     pub fn deny(
         &self,
@@ -1584,7 +1937,7 @@ impl ApprovalStore {
             Some(fingerprint) => inner.denials.push(Denial {
                 key_id: pending.view.key_id.clone(),
                 item: create_denial_item(fingerprint),
-                origin: None,
+                scope: None,
                 until,
             }),
             None => {
@@ -1592,7 +1945,7 @@ impl ApprovalStore {
                     inner.denials.push(Denial {
                         key_id: pending.view.key_id.clone(),
                         item: need.item.clone(),
-                        origin: pending.origin.clone(),
+                        scope: pending.scope.clone(),
                         until,
                     });
                 }
@@ -1677,22 +2030,34 @@ impl ApprovalStore {
         )
     }
 
-    /// Remove every approval, grant and denial of one key.
+    /// Remove every approval, grant and denial of one key (SSH ones too).
     pub fn clear_key(&self, key_id: &str) -> Cleared {
-        self.drain(|k| k == key_id)
+        self.drain(|o| o.key_id == key_id)
     }
 
-    /// Remove every approval, grant and denial of every key.
+    /// Remove every approval, grant and denial of every key (SSH ones too).
     pub fn clear_all(&self) -> Cleared {
         self.drain(|_| true)
     }
 
-    fn drain(&self, pick: impl Fn(&str) -> bool) -> Cleared {
+    /// Remove every approval, grant and denial of one SSH target, of every
+    /// key: the target was changed or deleted, so what a person approved is
+    /// not what would run.
+    pub fn clear_ssh_target(&self, target: &str) -> Cleared {
+        self.drain(|o| o.ssh_target == Some(target))
+    }
+
+    fn drain(&self, pick: impl Fn(&Owner<'_>) -> bool) -> Cleared {
         let mut inner = self.lock();
         let ids: Vec<String> = inner
             .pending
             .iter()
-            .filter(|(_, p)| pick(&p.view.key_id))
+            .filter(|(_, p)| {
+                pick(&Owner {
+                    key_id: &p.view.key_id,
+                    ssh_target: p.view.ssh.as_ref().map(|s| s.target.as_str()),
+                })
+            })
             .map(|(id, _)| id.clone())
             .collect();
         let mut cleared = Cleared::default();
@@ -1705,7 +2070,12 @@ impl ApprovalStore {
         let grant_ids: Vec<String> = inner
             .grants
             .iter()
-            .filter(|(_, g)| pick(&g.view.key_id))
+            .filter(|(_, g)| {
+                pick(&Owner {
+                    key_id: &g.view.key_id,
+                    ssh_target: g.scope.ssh_target(),
+                })
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in grant_ids {
@@ -1713,8 +2083,18 @@ impl ApprovalStore {
                 cleared.grants.push(g.view);
             }
         }
-        inner.denials.retain(|d| !pick(&d.key_id));
-        inner.approved_creates.retain(|a| !pick(&a.key_id));
+        inner.denials.retain(|d| {
+            !pick(&Owner {
+                key_id: &d.key_id,
+                ssh_target: d.scope.as_ref().and_then(Scope::ssh_target),
+            })
+        });
+        inner.approved_creates.retain(|a| {
+            !pick(&Owner {
+                key_id: &a.key_id,
+                ssh_target: a.ssh_target.as_deref(),
+            })
+        });
         cleared
             .pending
             .sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
@@ -1777,14 +2157,21 @@ impl ApprovalStore {
     }
 }
 
+/// Whose an entry of the store is, for the places that clear entries.
+struct Owner<'a> {
+    key_id: &'a str,
+    /// The SSH target of an SSH entry.
+    ssh_target: Option<&'a str>,
+}
+
 impl Inner {
-    /// The live grant that covers `item` for the key at `origin`: when
+    /// The live grant that covers `item` for the key in `scope`: when
     /// several do, the one that lasts longest (then the smaller id), so that
     /// the same request always names the same grant.
     fn grant_for(
         &self,
         key_id: &str,
-        origin: &Origin,
+        scope: &Scope,
         item: &str,
         now: DateTime<Utc>,
     ) -> Option<&Grant> {
@@ -1792,7 +2179,7 @@ impl Inner {
             .values()
             .filter(|g| {
                 g.view.key_id == key_id
-                    && g.origin == *origin
+                    && g.scope == *scope
                     && g.view.expires > now
                     && g.view.items.iter().any(|i| i == item)
             })
@@ -1805,12 +2192,12 @@ impl Inner {
     fn is_denied(
         &self,
         key_id: &str,
-        origin: Option<&Origin>,
+        scope: Option<&Scope>,
         item: &str,
         now: DateTime<Utc>,
     ) -> bool {
         self.denials.iter().any(|d| {
-            d.key_id == key_id && d.origin.as_ref() == origin && d.item == item && d.until > now
+            d.key_id == key_id && d.scope.as_ref() == scope && d.item == item && d.until > now
         })
     }
 
@@ -1967,8 +2354,6 @@ pub async fn gate(
     origin: &Origin,
     (required, limits): (&Required, &Limits),
 ) -> FerroResult<Passed> {
-    let cfg = &state.config.approval;
-    let store = &state.approvals;
     let ask = AskFor {
         key_id: &agent.id,
         key_name: &agent.name,
@@ -1978,7 +2363,35 @@ pub async fn gate(
         request_id: &ctx.request_id,
         limits,
     };
-    match store.check(&ask, required, cfg, Utc::now())? {
+    let check = state
+        .approvals
+        .check(&ask, required, &state.config.approval, Utc::now())?;
+    gate_grant(
+        state,
+        agent,
+        ctx,
+        &Scope::Http(origin.clone()),
+        required,
+        check,
+    )
+    .await
+}
+
+/// What happens after the store has decided for a request a grant can cover:
+/// the grant, the refusal, or the hold and the re-check once approved. Shared
+/// by [`gate`] (a forward) and [`gate_ssh`] (an SSH command), which differ
+/// only in the [`Scope`].
+async fn gate_grant(
+    state: &Arc<AppState>,
+    agent: &AgentKey,
+    ctx: &RequestContext,
+    scope: &Scope,
+    required: &Required,
+    check: Check,
+) -> FerroResult<Passed> {
+    let cfg = &state.config.approval;
+    let store = &state.approvals;
+    match check {
         Check::Granted(by) => Ok(Passed {
             result: GateResult::GrantedByGrant,
             by,
@@ -2016,7 +2429,7 @@ pub async fn gate(
                 Waited::Decision(Decision::Approved) => {
                     // Re-check: the grant may have been revoked, or cleared
                     // by a key change, in the instant since it was made.
-                    match store.covering_grants(&agent.id, origin, required, Utc::now()) {
+                    match store.covering_grants(&agent.id, scope, required, Utc::now()) {
                         Some(by) => Ok(Passed {
                             result: GateResult::ApprovedWhileWaiting,
                             by,
@@ -2151,6 +2564,105 @@ pub async fn gate_forward_once(
     gate_one_shot(state, agent, ctx, request.fingerprint, check).await
 }
 
+/// The SSH command a gate decides on.
+pub struct SshGateRequest<'a> {
+    /// What the human decides on. Its `argv` is present exactly when the
+    /// approval is a one-shot ([`SshGateRequest::one_shot`]).
+    pub detail: &'a SshDetail,
+    /// Identifies this one request (`ssh::approval::fingerprint`).
+    pub fingerprint: &'a str,
+    /// The credentials that need approval, with the reasons.
+    pub required: &'a Required,
+    /// Every credential of the request: the one-shot lists them all.
+    pub credentials: &'a [String],
+    pub limits: &'a Limits,
+}
+
+/// Does an SSH command need the approval of exactly this request (used up by
+/// it, never a grant)? A write rule does, and so does a credential whose cap
+/// is `0` (every use needs approval). The one place that decides the shape:
+/// the handler builds the prompt by it and [`gate_ssh`] gates by it.
+pub fn ssh_one_shot(
+    write_rule: bool,
+    required: &Required,
+    limits: &Limits,
+    global_max: u32,
+) -> bool {
+    write_rule || limits.every_use(required, global_max)
+}
+
+/// The approval gate of `POST /v1/ssh/exec`. Runs after every other check and
+/// **before anything is fetched or any connection is opened**, like [`gate`]
+/// and [`gate_card_use`]: the request is held, and only a person's approval
+/// lets it go on.
+///
+/// Two shapes (see the module comment): a write rule or a credential that
+/// needs approval for every use is a one-shot, approved for exactly this
+/// request and used up by it; any other request gets a grant for this key,
+/// these credentials, this target and this profile. Returns how the request
+/// got through and on which decision, or the refusal: `approval_denied`,
+/// `approval_pending` (with the id to approve) or `approval_limit_reached`.
+/// No lock is held while the request waits.
+pub async fn gate_ssh(
+    state: &Arc<AppState>,
+    agent: &AgentKey,
+    ctx: &RequestContext,
+    request: &SshGateRequest<'_>,
+) -> FerroResult<Passed> {
+    let cfg = &state.config.approval;
+    let global = cfg.max_grant_minutes;
+    if ssh_one_shot(
+        request.detail.write_rule,
+        request.required,
+        request.limits,
+        global,
+    ) {
+        let items = request
+            .credentials
+            .iter()
+            .map(|item| ApprovalNeed {
+                item: item.clone(),
+                reasons: request.required.get(item).copied().unwrap_or_default(),
+            })
+            .collect();
+        let ask = SshOnceAsk {
+            key_id: &agent.id,
+            key_name: &agent.name,
+            request_id: &ctx.request_id,
+            fingerprint: request.fingerprint,
+            detail: request.detail,
+            items,
+            limits: request.limits,
+            global_max: global,
+        };
+        let check = state.approvals.check_ssh_once(&ask, cfg, Utc::now())?;
+        let by = gate_one_shot(state, agent, ctx, request.fingerprint, check).await?;
+        return Ok(Passed {
+            result: GateResult::OneShot,
+            by: vec![by],
+        });
+    }
+    let ask = SshAsk {
+        key_id: &agent.id,
+        key_name: &agent.name,
+        request_id: &ctx.request_id,
+        detail: request.detail,
+        limits: request.limits,
+    };
+    let check = state
+        .approvals
+        .check_ssh(&ask, request.required, cfg, Utc::now())?;
+    gate_grant(
+        state,
+        agent,
+        ctx,
+        &request.detail.scope(),
+        request.required,
+        check,
+    )
+    .await
+}
+
 /// What happens after the store has decided for a one-shot operation.
 async fn gate_one_shot(
     state: &Arc<AppState>,
@@ -2252,6 +2764,26 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
         .detail("kind", v.kind.as_str())
         .detail("approval_id", v.id.as_str())
         .detail("expires_at", rfc3339(v.expires));
+    // An SSH command: the target, which rule (its place and program, never
+    // its text, which can hold a literal argument), the profile, and whether
+    // approving covers this one command. Never the argv, the host or the user.
+    if let Some(ssh) = &v.ssh {
+        let mut event = event
+            .detail("reasons", reasons_json(&v.items))
+            .detail_str("target", crate::ssh::targets::name_for_event(&ssh.target))
+            .detail("rule_index", ssh.rule_index)
+            .detail_str("rule_program", &ssh.program)
+            .detail("write_rule", ssh.write_rule)
+            .detail("max_minutes", v.max_minutes)
+            .detail("one_shot", v.is_one_shot());
+        if let Some(profile) = &ssh.profile {
+            event = event.detail_str("profile", profile);
+        }
+        if let Some(item) = &v.max_item {
+            event = event.detail_str("max_minutes_credential", item);
+        }
+        return event;
+    }
     event = match (&v.create, &v.rotate, &v.card) {
         // A create asks about what will be made: no request to a target.
         (Some(create), _, _) => event.detail("create", create.to_json()),
@@ -2307,6 +2839,10 @@ pub enum ClearCause {
     KeyRevoke,
     KeyPolicyChange,
     VaultLock,
+    /// An SSH target was changed (its version is not the one approved).
+    SshTargetChange,
+    /// An SSH target was deleted.
+    SshTargetDelete,
 }
 
 impl ClearCause {
@@ -2315,6 +2851,8 @@ impl ClearCause {
             ClearCause::KeyRevoke => "key_revoke",
             ClearCause::KeyPolicyChange => "key_policy_change",
             ClearCause::VaultLock => "vault_lock",
+            ClearCause::SshTargetChange => "ssh_target_change",
+            ClearCause::SshTargetDelete => "ssh_target_delete",
         }
     }
 }
@@ -2340,6 +2878,13 @@ fn record_cleared(state: &AppState, cleared: Cleared, cause: ClearCause) {
 /// and record each.
 pub fn clear_key(state: &AppState, key_id: &str, cause: ClearCause) {
     record_cleared(state, state.approvals.clear_key(key_id), cause);
+}
+
+/// Remove every approval and grant of an SSH target, of every key (it was
+/// changed or deleted: `cause`) and record each. A grant's `host` detail is
+/// the target's name.
+pub fn clear_ssh_target(state: &AppState, target: &str, cause: ClearCause) {
+    record_cleared(state, state.approvals.clear_ssh_target(target), cause);
 }
 
 /// Remove every approval and grant of every key (the vault was locked) and

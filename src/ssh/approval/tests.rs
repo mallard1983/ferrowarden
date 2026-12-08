@@ -129,3 +129,210 @@ fn the_event_list_stops_at_its_byte_budget() {
     assert_eq!(d.needs_json(0), (vec![], 64));
     assert!(d.required());
 }
+
+// ── What the human decides on, and the fingerprint of a one-shot ──────────────
+
+fn rule(index: usize, kind: Kind, profile: Option<&str>) -> RuleMatch {
+    RuleMatch {
+        index,
+        allow: "docker ps **".to_string(),
+        kind,
+        program: "docker".to_string(),
+        profile: profile.map(str::to_string),
+    }
+}
+
+fn argv(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|p| p.to_string()).collect()
+}
+
+fn target() -> Target {
+    use crate::ssh::targets::TargetSpec;
+    let pin =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let spec: TargetSpec = serde_json::from_value(json!({
+        "name": "docker1",
+        "host": "Docker1.lab",
+        "port": 2222,
+        "user": "agent-ro",
+        "key": "docker1_ssh",
+        "host_keys": [pin.public_key().to_openssh().unwrap()],
+        "rules": [{ "allow": "docker ps **", "kind": "read" }],
+    }))
+    .unwrap();
+    Target::from_spec(
+        &spec,
+        crate::tls::Profile::default(),
+        crate::ssh::targets::Source::Config,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_detail_names_the_rule_and_shows_the_argv_of_a_one_shot_only() {
+    let t = target();
+    let sent = argv(&["/usr/bin/docker", "ps", "-a"]);
+    let one = detail(
+        &t,
+        &rule(2, Kind::Write, Some("free")),
+        &sent,
+        Some("abc"),
+        true,
+    );
+    assert_eq!(one.target, "docker1");
+    assert_eq!(
+        (one.host.as_str(), one.port, one.user.as_str()),
+        ("docker1.lab", 2222, "agent-ro")
+    );
+    assert_eq!(one.rule_index, 2);
+    assert!(one.write_rule);
+    // The program is the rule's, not `argv[0]` as sent.
+    assert_eq!(one.program, "docker");
+    assert_eq!(one.profile.as_deref(), Some("free"));
+    assert_eq!((one.arg_count, one.stdin_bytes), (2, 3));
+    assert_eq!(one.argv.as_ref().unwrap().args, sent);
+    let grant = detail(&t, &rule(2, Kind::Read, None), &sent, None, false);
+    assert!(grant.argv.is_none() && !grant.write_rule);
+    assert_eq!(grant.stdin_bytes, 0);
+    assert_eq!(
+        grant.scope(),
+        crate::approvals::Scope::Ssh {
+            target: "docker1".into(),
+            profile: None
+        }
+    );
+}
+
+fn base<'a>(
+    credentials: &'a [String],
+    items: &'a BTreeMap<String, String>,
+    sent: &'a [String],
+) -> FingerprintOf<'a> {
+    FingerprintOf {
+        key: "key-1",
+        target: "docker1",
+        target_version: "v1",
+        rule: 2,
+        profile: Some("free"),
+        argv: sent,
+        stdin: Some("in {{vault:a}}"),
+        credentials,
+        items,
+    }
+}
+
+#[test]
+fn every_field_changes_the_fingerprint_and_the_same_request_gives_the_same_one() {
+    let credentials = argv(&["docker1_ssh", "a"]);
+    let items: BTreeMap<String, String> = [("a", "i1"), ("docker1_ssh", "i2")]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let sent = argv(&["docker", "ps"]);
+    let reference = fingerprint(&base(&credentials, &items, &sent)).unwrap();
+    assert_eq!(reference.len(), 96, "SHA-384, hex");
+    assert_eq!(
+        reference,
+        fingerprint(&base(&credentials, &items, &sent)).unwrap()
+    );
+    // The order of the names does not matter, a repeat does not either.
+    let shuffled = argv(&["a", "docker1_ssh", "a"]);
+    assert_eq!(
+        reference,
+        fingerprint(&base(&shuffled, &items, &sent)).unwrap()
+    );
+
+    let other_args = argv(&["docker", "ps", "-a"]);
+    let other_split = argv(&["docker", "p s"]);
+    let other_creds = argv(&["docker1_ssh", "b"]);
+    let other_items: BTreeMap<String, String> = [("a", "i9"), ("docker1_ssh", "i2")]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let variants: Vec<(&str, FingerprintOf<'_>)> = vec![
+        (
+            "key",
+            FingerprintOf {
+                key: "key-2",
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        (
+            "target",
+            FingerprintOf {
+                target: "docker2",
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        (
+            "version",
+            FingerprintOf {
+                target_version: "v2",
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        (
+            "rule",
+            FingerprintOf {
+                rule: 3,
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        (
+            "profile",
+            FingerprintOf {
+                profile: Some("held"),
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        (
+            "no profile",
+            FingerprintOf {
+                profile: None,
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        ("argv", base(&credentials, &items, &other_args)),
+        ("argv split", base(&credentials, &items, &other_split)),
+        (
+            "stdin",
+            FingerprintOf {
+                stdin: Some("in {{vault:b}}"),
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        (
+            "no stdin",
+            FingerprintOf {
+                stdin: None,
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        (
+            "empty stdin",
+            FingerprintOf {
+                stdin: Some(""),
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        ("credentials", base(&other_creds, &items, &sent)),
+        ("item id", base(&credentials, &other_items, &sent)),
+    ];
+    let mut seen = vec![reference];
+    for (what, v) in &variants {
+        let f = fingerprint(v).unwrap();
+        assert!(!seen.contains(&f), "{what} must change the fingerprint");
+        seen.push(f);
+    }
+}
+
+#[test]
+fn the_fingerprint_is_kept_apart_from_a_forward_ones_and_holds_no_text() {
+    let credentials = argv(&["k"]);
+    let items = BTreeMap::new();
+    let sent = argv(&["docker", "ARGV_MARKER_123"]);
+    let f = fingerprint(&base(&credentials, &items, &sent)).unwrap();
+    assert!(!f.contains("ARGV_MARKER_123"));
+    assert!(f.chars().all(|c| c.is_ascii_hexdigit()));
+}

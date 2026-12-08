@@ -1216,7 +1216,12 @@ fn an_approved_card_use_is_used_up_by_the_first_matching_request_and_is_never_a_
     assert!(s.list(t0() + secs(5)).1.is_empty());
     let o = origin("https://shop.example.com/pay");
     assert!(s
-        .covering_grants("k1", &o, &req(&["Visa"]), t0() + secs(5))
+        .covering_grants(
+            "k1",
+            &Scope::Http(o.clone()),
+            &req(&["Visa"]),
+            t0() + secs(5)
+        )
         .is_none());
 
     assert!(
@@ -1599,17 +1604,32 @@ fn a_grant_names_its_approval_its_approver_and_the_door_while_it_lives() {
         _ => panic!("granted"),
     }
     assert_eq!(
-        s.covering_grants("k1", &k.origin, &req(&["a"]), t0() + secs(2)),
+        s.covering_grants(
+            "k1",
+            &Scope::Http(k.origin.clone()),
+            &req(&["a"]),
+            t0() + secs(2)
+        ),
         Some(vec![want.clone()])
     );
     // An item with no grant is not covered, so nothing is named.
     assert_eq!(
-        s.covering_grants("k1", &k.origin, &req(&["a", "b"]), t0() + secs(2)),
+        s.covering_grants(
+            "k1",
+            &Scope::Http(k.origin.clone()),
+            &req(&["a", "b"]),
+            t0() + secs(2)
+        ),
         None
     );
     // Another key has none of it.
     assert_eq!(
-        s.covering_grants("k2", &k.origin, &req(&["a"]), t0() + secs(2)),
+        s.covering_grants(
+            "k2",
+            &Scope::Http(k.origin.clone()),
+            &req(&["a"]),
+            t0() + secs(2)
+        ),
         None
     );
 }
@@ -1622,7 +1642,12 @@ fn two_items_on_one_grant_are_named_once_and_on_two_grants_twice() {
     s.approve(&id, "g-1".into(), 5, &dec("alice"), t0() + secs(1))
         .unwrap();
     let both = s
-        .covering_grants("k1", &k.origin, &req(&["a", "b"]), t0() + secs(2))
+        .covering_grants(
+            "k1",
+            &Scope::Http(k.origin.clone()),
+            &req(&["a", "b"]),
+            t0() + secs(2),
+        )
         .unwrap();
     assert_eq!(both.len(), 1);
 
@@ -1630,7 +1655,12 @@ fn two_items_on_one_grant_are_named_once_and_on_two_grants_twice() {
     s.approve(&id, "g-2".into(), 5, &dec("bob"), t0() + secs(4))
         .unwrap();
     let all = s
-        .covering_grants("k1", &k.origin, &req(&["a", "b", "c"]), t0() + secs(5))
+        .covering_grants(
+            "k1",
+            &Scope::Http(k.origin.clone()),
+            &req(&["a", "b", "c"]),
+            t0() + secs(5),
+        )
         .unwrap();
     let mut approvers: Vec<_> = all.iter().map(|b| b.approver.as_str()).collect();
     approvers.sort_unstable();
@@ -1888,4 +1918,440 @@ fn markers_never_collide_with_the_agents_text() {
     let many: String = (0..12).map(|i| format!("/{{{{vault:n{i}}}}}")).collect();
     let url = format!("https://h.example.com{many}");
     assert_eq!(path_of(&url), many);
+}
+
+// ── SSH commands (kind `ssh_exec`) ────────────────────────────────────────────
+
+fn ssh_detail(target: &str, profile: Option<&str>, write_rule: bool, one_shot: bool) -> SshDetail {
+    SshDetail {
+        target: target.to_string(),
+        host: "docker1.lab".to_string(),
+        port: 22,
+        user: "agent-ro".to_string(),
+        rule_index: 3,
+        rule: "docker ps".to_string(),
+        write_rule,
+        program: "docker".to_string(),
+        profile: profile.map(str::to_string),
+        arg_count: 1,
+        stdin_bytes: 0,
+        argv: one_shot.then(|| ShownArgv::new(&["docker".to_string(), "ps".to_string()])),
+    }
+}
+
+fn ssh_check(
+    s: &Arc<ApprovalStore>,
+    key: &str,
+    d: &SshDetail,
+    items: &[&str],
+    now: DateTime<Utc>,
+) -> Check {
+    let l = Limits::default();
+    let ask = SshAsk {
+        key_id: key,
+        key_name: "agent",
+        request_id: "req-1",
+        detail: d,
+        limits: &l,
+    };
+    let roomy = ApprovalConfig {
+        max_pending_per_key: 50,
+        max_requests_per_key_per_hour: 1000,
+        ..cfg()
+    };
+    s.check_ssh(&ask, &req(items), &roomy, now).unwrap()
+}
+
+fn ssh_once(
+    s: &Arc<ApprovalStore>,
+    key: &str,
+    d: &SshDetail,
+    fingerprint: &str,
+    now: DateTime<Utc>,
+) -> Check<ApprovedBy> {
+    let l = Limits::default();
+    let ask = SshOnceAsk {
+        key_id: key,
+        key_name: "agent",
+        request_id: "req-1",
+        fingerprint,
+        detail: d,
+        items: needs(&req(&["docker1_ssh"])),
+        limits: &l,
+        global_max: 480,
+    };
+    s.check_ssh_once(&ask, &cfg(), now).unwrap()
+}
+
+fn is_granted<G>(c: &Check<G>) -> bool {
+    matches!(c, Check::Granted(_))
+}
+
+#[test]
+fn an_ssh_grant_covers_this_key_these_items_this_target_and_this_profile_only() {
+    let s = store();
+    let d = ssh_detail("docker1", Some("free"), false, false);
+    let (id, created, _g) = pending_id(ssh_check(&s, "k1", &d, &["vault_ro"], t0()));
+    assert!(created);
+    let view = s.get(&id, t0()).unwrap();
+    assert_eq!(view.kind, ApprovalKind::SshExec);
+    assert_eq!(
+        (view.scheme.as_str(), view.host.as_str()),
+        ("ssh", "docker1")
+    );
+    assert!(view.ssh.as_ref().unwrap().argv.is_none());
+    assert!(!view.is_one_shot());
+    let grant = approve(&s, &id, 30, t0());
+    assert!(grant.ssh.is_some());
+
+    let at = t0() + secs(5);
+    // The same key, items, target and profile, and any command: covered.
+    let other_command = SshDetail {
+        arg_count: 9,
+        rule_index: 7,
+        ..d.clone()
+    };
+    assert!(is_granted(&ssh_check(&s, "k1", &d, &["vault_ro"], at)));
+    assert!(is_granted(&ssh_check(
+        &s,
+        "k1",
+        &other_command,
+        &["vault_ro"],
+        at
+    )));
+    // Another profile, no profile, another target, another key, another
+    // item: each asks again.
+    let profile = ssh_detail("docker1", Some("other"), false, false);
+    let bare = ssh_detail("docker1", None, false, false);
+    let target = ssh_detail("docker2", Some("free"), false, false);
+    for (what, key, detail, items) in [
+        ("profile", "k1", &profile, &["vault_ro"][..]),
+        ("no profile", "k1", &bare, &["vault_ro"][..]),
+        ("target", "k1", &target, &["vault_ro"][..]),
+        ("key", "k2", &d, &["vault_ro"][..]),
+        ("item", "k1", &d, &["vault_rw"][..]),
+        ("extra item", "k1", &d, &["vault_ro", "vault_rw"][..]),
+    ] {
+        assert!(
+            !is_granted(&ssh_check(&s, key, detail, items, at)),
+            "{what} must ask again"
+        );
+    }
+    // Over: it is gone.
+    assert!(!is_granted(&ssh_check(
+        &s,
+        "k1",
+        &d,
+        &["vault_ro"],
+        t0() + secs(30 * 60 + 1)
+    )));
+}
+
+#[test]
+fn an_http_grant_never_covers_ssh_and_an_ssh_grant_never_covers_http() {
+    let s = store();
+    // An HTTP grant for `pve` at an origin.
+    let http = Ask::new("k1", "https://pve.example.com:8006/x");
+    let (id, _, _g) = pending_id(http.check(&s, &["pve"], &cfg(), t0()));
+    approve(&s, &id, 30, t0());
+    assert!(is_granted(&http.check(
+        &s,
+        &["pve"],
+        &cfg(),
+        t0() + secs(1)
+    )));
+    let d = ssh_detail("docker1", None, false, false);
+    assert!(!is_granted(&ssh_check(
+        &s,
+        "k1",
+        &d,
+        &["pve"],
+        t0() + secs(1)
+    )));
+
+    // An SSH grant for the same item name.
+    let (id, _, _g2) = pending_id(ssh_check(&s, "k1", &d, &["pve2"], t0()));
+    approve(&s, &id, 30, t0());
+    assert!(is_granted(&ssh_check(
+        &s,
+        "k1",
+        &d,
+        &["pve2"],
+        t0() + secs(1)
+    )));
+    let other = Ask::new("k1", "https://pve2.example.com:8006/x");
+    assert!(!is_granted(&other.check(
+        &s,
+        &["pve2"],
+        &cfg(),
+        t0() + secs(1)
+    )));
+    // `covering_grants` agrees, scope by scope.
+    let ssh_scope = d.scope();
+    assert!(s
+        .covering_grants("k1", &ssh_scope, &req(&["pve2"]), t0() + secs(1))
+        .is_some());
+    assert!(s
+        .covering_grants("k1", &ssh_scope, &req(&["pve"]), t0() + secs(1))
+        .is_none());
+    assert!(s
+        .covering_grants(
+            "k1",
+            &Scope::Http(http.origin.clone()),
+            &req(&["pve2"]),
+            t0() + secs(1)
+        )
+        .is_none());
+}
+
+#[test]
+fn an_open_ssh_grant_approval_is_reused_per_scope_and_is_not_an_http_one() {
+    let s = store();
+    let d = ssh_detail("docker1", Some("free"), false, false);
+    let (id, created, _g) = pending_id(ssh_check(&s, "k1", &d, &["vault_ro"], t0()));
+    assert!(created);
+    // The same key, scope and items: the same approval, no new prompt, even
+    // for another command.
+    let again = SshDetail {
+        arg_count: 4,
+        ..d.clone()
+    };
+    let (same, created, _g2) = pending_id(ssh_check(&s, "k1", &again, &["vault_ro"], t0()));
+    assert_eq!((same.as_str(), created), (id.as_str(), false));
+    // Another profile or target or key: its own.
+    for (key, detail) in [
+        ("k1", ssh_detail("docker1", None, false, false)),
+        ("k1", ssh_detail("docker2", Some("free"), false, false)),
+        ("k2", d.clone()),
+    ] {
+        let (other, created, _g) = pending_id(ssh_check(&s, key, &detail, &["vault_ro"], t0()));
+        assert!(created && other != id);
+    }
+    // An HTTP request for the same item name is not it either.
+    let http = Ask::new("k1", "https://pve.example.com:8006/x");
+    let (other, created, _g) = pending_id(http.check(&s, &["vault_ro"], &cfg(), t0()));
+    assert!(created && other != id);
+    // The pending view of a grant shows `ssh` and no origin, method or URL.
+    let json = s.get(&id, t0()).unwrap().to_json();
+    assert_eq!(json["kind"], "ssh_exec");
+    assert_eq!(json["ssh"]["target"], "docker1");
+    assert!(json["ssh"].get("argv").is_none());
+    assert!(
+        json.get("origin").is_none() && json.get("method").is_none() && json.get("url").is_none()
+    );
+}
+
+#[test]
+fn a_denied_ssh_grant_stands_for_its_own_scope_only() {
+    let s = store();
+    let d = ssh_detail("docker1", Some("free"), false, false);
+    let (id, _, _g) = pending_id(ssh_check(&s, "k1", &d, &["vault_ro"], t0()));
+    s.deny(&id, Duration::from_secs(60), t0()).unwrap();
+    let at = t0() + secs(5);
+    assert!(matches!(
+        ssh_check(&s, "k1", &d, &["vault_ro"], at),
+        Check::Denied
+    ));
+    // Another profile, target or key is asked afresh; so is HTTP.
+    for (key, detail) in [
+        ("k1", ssh_detail("docker1", Some("other"), false, false)),
+        ("k1", ssh_detail("docker2", Some("free"), false, false)),
+        ("k2", d.clone()),
+    ] {
+        assert!(!matches!(
+            ssh_check(&s, key, &detail, &["vault_ro"], at),
+            Check::Denied
+        ));
+    }
+    let http = Ask::new("k1", "https://pve.example.com:8006/x");
+    assert!(!matches!(
+        http.check(&s, &["vault_ro"], &cfg(), at),
+        Check::Denied
+    ));
+    // The cooldown ends.
+    assert!(!matches!(
+        ssh_check(&s, "k1", &d, &["vault_ro"], t0() + secs(61)),
+        Check::Denied
+    ));
+}
+
+#[test]
+fn an_ssh_one_shot_shows_its_argv_is_used_up_once_and_makes_no_grant() {
+    let s = store();
+    let d = ssh_detail("docker1", None, true, true);
+    let (id, created, _g) = pending_id(ssh_once(&s, "k1", &d, "fp-1", t0()));
+    assert!(created);
+    let view = s.get(&id, t0()).unwrap();
+    assert_eq!(view.kind, ApprovalKind::SshExec);
+    assert!(view.is_one_shot());
+    assert_eq!(
+        view.ssh.as_ref().unwrap().argv.as_ref().unwrap().args,
+        ["docker", "ps"]
+    );
+    let json = view.to_json();
+    assert_eq!(json["ssh"]["argv"]["args"][1], "ps");
+    assert_eq!(json["one_shot"], true);
+    // A grant cannot be made of it.
+    assert_eq!(
+        s.approve(&id, new_id().unwrap(), 5, &dec("t"), t0())
+            .unwrap_err(),
+        ApproveError::NotPending
+    );
+    // The same command: the same approval. Another fingerprint: its own.
+    let (same, created, _g2) = pending_id(ssh_once(&s, "k1", &d, "fp-1", t0()));
+    assert_eq!((same.as_str(), created), (id.as_str(), false));
+    let (other, created, _g3) = pending_id(ssh_once(&s, "k1", &d, "fp-2", t0()));
+    assert!(created && other != id);
+    let (other_key, created, _g4) = pending_id(ssh_once(&s, "k2", &d, "fp-1", t0()));
+    assert!(created && other_key != id);
+
+    // Approved: used up by the first request that matches, once.
+    approve_create(&s, &id, t0());
+    assert!(is_granted(&ssh_once(&s, "k1", &d, "fp-1", t0() + secs(1))));
+    assert!(!is_granted(&ssh_once(&s, "k1", &d, "fp-1", t0() + secs(2))));
+    // No grant came of it, for this item or any other command.
+    let read = ssh_detail("docker1", None, false, false);
+    assert!(!is_granted(&ssh_check(
+        &s,
+        "k1",
+        &read,
+        &["docker1_ssh"],
+        t0() + secs(3)
+    )));
+}
+
+#[test]
+fn an_ssh_one_shot_is_denied_for_its_fingerprint_only() {
+    let s = store();
+    let d = ssh_detail("docker1", None, true, true);
+    let (id, _, _g) = pending_id(ssh_once(&s, "k1", &d, "fp-1", t0()));
+    s.deny(&id, Duration::from_secs(60), t0()).unwrap();
+    assert!(matches!(
+        ssh_once(&s, "k1", &d, "fp-1", t0() + secs(1)),
+        Check::Denied
+    ));
+    assert!(!matches!(
+        ssh_once(&s, "k1", &d, "fp-2", t0() + secs(1)),
+        Check::Denied
+    ));
+}
+
+#[test]
+fn the_argv_shown_is_bounded_and_left_out_of_a_grant() {
+    let many: Vec<String> = (0..70).map(|i| format!("a{i}")).collect();
+    let shown = ShownArgv::new(&many);
+    assert_eq!(shown.args.len(), MAX_SHOWN_ARGS);
+    assert_eq!(shown.omitted, 6);
+    let long = ShownArgv::new(&["x".repeat(1000), "\u{1F511}".repeat(300)]);
+    assert!(long
+        .args
+        .iter()
+        .all(|a| a.chars().count() == MAX_SHOWN_ARG_CHARS));
+    assert_eq!(long.omitted, 0);
+    let d = ssh_detail("docker1", None, true, true);
+    assert!(d.without_argv().argv.is_none());
+    assert!(d.to_json()["argv"].is_object());
+    assert!(d.without_argv().to_json().get("argv").is_none());
+}
+
+#[test]
+fn clearing_an_ssh_target_removes_its_approvals_grants_denials_and_unused_approvals() {
+    let s = store();
+    let d1 = ssh_detail("docker1", Some("free"), false, false);
+    let d2 = ssh_detail("docker2", Some("free"), false, false);
+    // docker1: a grant, an open grant approval, an open one-shot, an
+    // approved one-shot nobody used yet, and a denial. docker2: a grant.
+    let (id, _, _g) = pending_id(ssh_check(&s, "k1", &d1, &["a"], t0()));
+    let grant = approve(&s, &id, 30, t0());
+    let (open_grant, _, _g2) = pending_id(ssh_check(&s, "k1", &d1, &["b"], t0()));
+    let once = ssh_detail("docker1", None, true, true);
+    let (open_once, _, _g3) = pending_id(ssh_once(&s, "k1", &once, "fp-open", t0()));
+    let (approved_once, _, _g4) = pending_id(ssh_once(&s, "k1", &once, "fp-approved", t0()));
+    approve_create(&s, &approved_once, t0());
+    let (denied, _, _g5) = pending_id(ssh_check(&s, "k1", &d1, &["c"], t0()));
+    s.deny(&denied, Duration::from_secs(600), t0()).unwrap();
+    let (id2, _, _g6) = pending_id(ssh_check(&s, "k1", &d2, &["a"], t0()));
+    let other_grant = approve(&s, &id2, 30, t0());
+    // And an HTTP grant, which a target never touches.
+    let http = Ask::new("k1", "https://pve.example.com:8006/x");
+    let (hid, _, _g7) = pending_id(http.check(&s, &["a"], &cfg(), t0()));
+    let http_grant = approve(&s, &hid, 30, t0());
+
+    let cleared = s.clear_ssh_target("docker1");
+    let mut ids: Vec<&str> = cleared.pending.iter().map(|p| p.id.as_str()).collect();
+    ids.sort_unstable();
+    let mut want = vec![open_grant.as_str(), open_once.as_str()];
+    want.sort_unstable();
+    assert_eq!(ids, want);
+    assert_eq!(
+        cleared
+            .grants
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        [grant.id.as_str()]
+    );
+    let at = t0() + secs(1);
+    // The grant, the approved one-shot and the denial are gone.
+    assert!(!is_granted(&ssh_check(&s, "k1", &d1, &["a"], at)));
+    assert!(!is_granted(&ssh_once(&s, "k1", &once, "fp-approved", at)));
+    assert!(!matches!(
+        ssh_check(&s, "k1", &d1, &["c"], at),
+        Check::Denied
+    ));
+    // The other target's grant and the HTTP grant stand.
+    assert!(is_granted(&ssh_check(&s, "k1", &d2, &["a"], at)));
+    assert!(is_granted(&http.check(&s, &["a"], &cfg(), at)));
+    assert!(s.list(at).1.iter().any(|g| g.id == other_grant.id));
+    assert!(s.list(at).1.iter().any(|g| g.id == http_grant.id));
+}
+
+#[test]
+fn a_key_revoke_and_a_vault_lock_clear_ssh_entries_too() {
+    for all in [false, true] {
+        let s = store();
+        let d = ssh_detail("docker1", Some("free"), false, false);
+        let (id, _, _g) = pending_id(ssh_check(&s, "k1", &d, &["a"], t0()));
+        let grant = approve(&s, &id, 30, t0());
+        let (open, _, _g2) = pending_id(ssh_check(&s, "k1", &d, &["b"], t0()));
+        let once = ssh_detail("docker1", None, true, true);
+        let (open_once, _, _g3) = pending_id(ssh_once(&s, "k1", &once, "fp", t0()));
+        let (other, _, _g4) = pending_id(ssh_once(&s, "k2", &once, "fp", t0()));
+        let cleared = if all {
+            s.clear_all()
+        } else {
+            s.clear_key("k1")
+        };
+        let mut ids: Vec<String> = cleared.pending.iter().map(|p| p.id.clone()).collect();
+        ids.sort();
+        let mut want = vec![open, open_once];
+        if all {
+            want.push(other.clone());
+        }
+        want.sort();
+        assert_eq!(ids, want, "all: {all}");
+        assert_eq!(cleared.grants.len(), 1);
+        assert_eq!(cleared.grants[0].id, grant.id);
+        assert_eq!(cleared.grants[0].host, "docker1");
+        assert_eq!(s.get(&other, t0()).is_some(), !all);
+    }
+}
+
+#[test]
+fn an_ssh_grant_lists_its_target_and_profile_instead_of_an_origin() {
+    let s = store();
+    let d = ssh_detail("docker1", Some("free"), false, false);
+    let (id, _, _g) = pending_id(ssh_check(&s, "k1", &d, &["a"], t0()));
+    let grant = approve(&s, &id, 30, t0());
+    let json = grant.to_json();
+    assert_eq!(json["ssh"]["target"], "docker1");
+    assert_eq!(json["ssh"]["profile"], "free");
+    assert!(json.get("origin").is_none());
+    assert!(json["ssh"].get("argv").is_none());
+    // An HTTP grant is unchanged: an origin, no `ssh`.
+    let http = Ask::new("k1", "https://pve.example.com:8006/x");
+    let (hid, _, _g2) = pending_id(http.check(&s, &["a"], &cfg(), t0()));
+    let json = approve(&s, &hid, 30, t0()).to_json();
+    assert_eq!(json["origin"]["host"], "pve.example.com:8006");
+    assert!(json.get("ssh").is_none());
 }

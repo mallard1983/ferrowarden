@@ -30,6 +30,7 @@ use crate::api::admin::authenticate_admin;
 use crate::api::key_service::Caller;
 use crate::api::key_service::Via;
 use crate::api::strict_json::StrictJson;
+use crate::approvals;
 use crate::durability::Durability;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
@@ -360,7 +361,8 @@ pub async fn create(
 }
 
 /// Change a target. Emits `ssh_target_change`, with the fields that changed
-/// and the target before and after. The answer has `"durability":
+/// and the target before and after; a change that makes another version also
+/// clears the target's approvals and grants (`ssh_target_change`). The answer has `"durability":
 /// "uncertain"` when the save is not confirmed on disk.
 pub async fn change(
     state: &Arc<AppState>,
@@ -372,7 +374,7 @@ pub async fn change(
 ) -> FerroResult<Value> {
     let event = caller.event(Action::SshTargetChange).detail_str("by", by);
     let target = name.to_string();
-    let ((_, after), durability) = change_and_record(
+    let ((before, after), durability) = change_and_record(
         state,
         event,
         name,
@@ -388,6 +390,13 @@ pub async fn change(
         },
     )
     .await?;
+    // What a person approved for this target was approved against its old
+    // version: a change that makes another version clears every approval
+    // still open and every grant for it (and records each). A change that
+    // leaves the version as it was (nothing changed) clears nothing.
+    if before.version() != after.version() {
+        approvals::clear_ssh_target(state, &after.name, approvals::ClearCause::SshTargetChange);
+    }
     let mut body = view(state, &after).await;
     durability.tag(&mut body);
     Ok(body)
@@ -417,6 +426,9 @@ pub async fn delete(
         },
     )
     .await?;
+    // Its approvals and grants go with it, so a target made again under the
+    // same name starts with none.
+    approvals::clear_ssh_target(state, &gone.name, approvals::ClearCause::SshTargetDelete);
     Ok((gone.name, durability))
 }
 

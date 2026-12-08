@@ -498,6 +498,15 @@ pub async fn list_approvals(
 ///   identical retry if it was not held; no grant is made, and the answer is
 ///   `{ "status": "approved", "kind": "forward", "one_shot": true,
 ///   "max_minutes": 0 }`. Any `minutes` above 0 is `400 grant_too_long`.
+/// * `ssh_exec`: a **one-shot** (a write rule, or a credential whose cap is
+///   `0`) is approved like a forward with `max_minutes` 0: no `minutes`, or
+///   `0`; it allows exactly the held command, once, and the answer is
+///   `{ "status": "approved", "kind": "ssh_exec", "one_shot": true,
+///   "max_minutes": 0 }`. Any other `ssh_exec` approval is approved like a
+///   forward: `minutes` up to `max_minutes`, a grant for this key, these
+///   credentials, this target and this profile, and the answer has `"kind":
+///   "ssh_exec"`. Nothing runs yet (#97, #98): the command is still refused
+///   with `ssh_not_available` after the gate, which uses the approval up.
 /// * `create`, `rotate` and `card_use`: no `minutes`. Allows exactly one
 ///   operation, once (for a card: this one request, as the agent sent it);
 ///   there is no duration, and a `minutes` is refused (`400`). The answer is
@@ -559,17 +568,19 @@ pub async fn approve_approval(
             }
             Plan::Once(one_shot)
         }
-        // A forward that needs approval for every use: this one request, no
-        // grant. `minutes` may be left out, or 0; anything longer is too long.
-        Some(approvals::ApprovalKind::Forward)
+        // A forward that needs approval for every use, or an SSH command that
+        // needs approval of exactly that command (a write rule, or a
+        // credential whose cap is 0): this one request, no grant. `minutes`
+        // may be left out, or 0; anything longer is too long.
+        Some(once @ (approvals::ApprovalKind::Forward | approvals::ApprovalKind::SshExec))
             if open.as_ref().is_some_and(|v| v.is_one_shot()) =>
         {
             if body.minutes.is_some_and(|m| m > 0) {
                 return Err(reject(FerroError::GrantTooLong { max: 0 }));
             }
-            Plan::Once(approvals::ApprovalKind::Forward)
+            Plan::Once(once)
         }
-        Some(approvals::ApprovalKind::Forward) | None => {
+        Some(approvals::ApprovalKind::Forward | approvals::ApprovalKind::SshExec) | None => {
             let max = open.as_ref().map_or(1, |v| v.max_minutes);
             let minutes = if kind.is_some() {
                 let minutes = body.minutes.ok_or_else(|| {
@@ -597,14 +608,20 @@ pub async fn approve_approval(
                     "one_shot": true,
                     "max_minutes": 0,
                 }),
+                approvals::ApprovalKind::SshExec => json!({
+                    "status": "approved",
+                    "kind": "ssh_exec",
+                    "one_shot": true,
+                    "max_minutes": 0,
+                }),
                 other => json!({ "status": "approved", "kind": other.as_str() }),
             }))
         }
         Plan::Grant { minutes, max } => {
-            let (_, grant) = approve(&state, caller, &id, minutes, approver)?;
+            let (pending, grant) = approve(&state, caller, &id, minutes, approver)?;
             Ok(Json(json!({
                 "status": "approved",
-                "kind": "forward",
+                "kind": pending.kind.as_str(),
                 "minutes": minutes,
                 "max_minutes": max,
                 "grant": grant.to_json(),

@@ -566,7 +566,12 @@ async fn no_grant_covers_a_card_even_one_for_the_same_name() {
     assert!(s
         .state
         .approvals
-        .covering_grants(&key_id, &origin, &required, chrono::Utc::now())
+        .covering_grants(
+            &key_id,
+            &crate::approvals::Scope::Http(origin.clone()),
+            &required,
+            chrono::Utc::now()
+        )
         .is_some());
 
     // The card is still asked about, and nothing is sent.

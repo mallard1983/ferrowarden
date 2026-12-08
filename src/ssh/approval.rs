@@ -2,14 +2,19 @@
 //! (docs/design/ssh-v0.5.0.md, "Rules and profiles" and "Approvals"),
 //! issue #19.
 //!
-//! This is the **decision** and nothing else: a pure function of what the
-//! rule says (read or write), what the agent key's policy says about each
-//! credential the request uses, and whether each credential's vault item
-//! carries `ferrowarden_approval`. The hold itself (an approval kind, its
-//! store, the prompts to approvers) is not built yet, and a matched request
-//! still ends in `ssh_not_available` whatever this says. `POST /v1/ssh/exec`
-//! records the decision in the request's event so that the operator can
-//! see, before the hold exists, which requests it would have held and why.
+//! The **decision** is a pure function of what the rule says (read or
+//! write), what the agent key's policy says about each credential the request
+//! uses, and whether each credential's vault item carries
+//! `ferrowarden_approval`. `POST /v1/ssh/exec` records it in the request's
+//! event and, when it says the request needs approval, holds the request at
+//! the approval gate ([`crate::approvals::gate_ssh`], kind `ssh_exec`) before
+//! anything else. A request that passes the gate (or needed none) still ends
+//! in `ssh_not_available`: nothing runs until #97 and #98, so an approval is
+//! used up by a request that is then refused.
+//!
+//! This module also makes what the gate needs of a request: the
+//! [`SshDetail`] a human decides on ([`detail`]) and the fingerprint of a
+//! one-shot approval ([`fingerprint`]).
 //!
 //! A request needs approval when **any** of these holds:
 //!
@@ -31,10 +36,13 @@
 
 use std::collections::BTreeMap;
 
+use serde::Serialize;
 use serde_json::Value;
 
-use super::rules::Kind;
-use crate::approvals::{needs, required_items, ApprovalNeed};
+use super::rules::{Kind, RuleMatch};
+use super::targets::Target;
+use crate::approvals::{needs, required_items, ApprovalNeed, ShownArgv, SshDetail};
+use crate::error::FerroResult;
 use crate::events::schema::{MAX_CREDENTIAL_LABELS, MAX_FIELD_CHARS};
 use crate::events::truncate;
 use crate::policy::KeyPolicy;
@@ -96,6 +104,98 @@ pub fn decide(kind: Kind, policy: &KeyPolicy, vault_field: &BTreeMap<String, boo
         write_rule: kind == Kind::Write,
         needs: needs(&required_items(policy, vault_field)),
     }
+}
+
+/// What the human decides on for a matched request.
+///
+/// `argv` is shown for a **one-shot** only: it approves exactly this command,
+/// so the person has to see it. A grant covers any command the read rule
+/// matches, so it shows the rule and not one argv (see [`SshDetail`] for where
+/// the argv may and may not appear). `rule` names the program as the **rule**
+/// writes it, never `argv[0]` as sent.
+pub fn detail(
+    target: &Target,
+    rule: &RuleMatch,
+    argv: &[String],
+    stdin: Option<&str>,
+    one_shot: bool,
+) -> SshDetail {
+    SshDetail {
+        target: target.name.clone(),
+        host: target.host.clone(),
+        port: target.port,
+        user: target.user.clone(),
+        rule_index: rule.index,
+        rule: rule.allow.clone(),
+        write_rule: rule.kind == Kind::Write,
+        program: rule.program.clone(),
+        profile: rule.profile.clone(),
+        arg_count: argv.len().saturating_sub(1),
+        stdin_bytes: stdin.map_or(0, str::len),
+        argv: one_shot.then(|| ShownArgv::new(argv)),
+    }
+}
+
+/// What the fingerprint of a one-shot approval is made of, in a fixed order.
+#[derive(Serialize)]
+struct Canonical<'a> {
+    /// Keeps this fingerprint apart from every other kind's.
+    kind: &'static str,
+    key: &'a str,
+    target: &'a str,
+    target_version: &'a str,
+    rule: usize,
+    profile: Option<&'a str>,
+    argv: &'a [String],
+    stdin: Option<&'a str>,
+    /// Sorted names of every credential of the request.
+    credentials: &'a [String],
+    /// Name -> vault item id: an item replaced under the same name is not the
+    /// one a person approved.
+    items: &'a BTreeMap<String, String>,
+}
+
+/// The request a one-shot approval is for, as the agent sent it.
+pub struct FingerprintOf<'a> {
+    /// The agent key's id.
+    pub key: &'a str,
+    pub target: &'a str,
+    /// [`Target::version`].
+    pub target_version: &'a str,
+    /// The place of the matching rule.
+    pub rule: usize,
+    pub profile: Option<&'a str>,
+    pub argv: &'a [String],
+    /// The stdin template as sent (placeholders unreplaced), if any.
+    pub stdin: Option<&'a str>,
+    /// Every credential name of the request; sorted here.
+    pub credentials: &'a [String],
+    /// Name -> vault item id, for every credential of the request.
+    pub items: &'a BTreeMap<String, String>,
+}
+
+/// The fingerprint (SHA-384, hex) of a one-shot SSH approval: the key, the
+/// target and its version, the rule, the profile, the argv and stdin exactly as
+/// sent, and the credentials. Any change to one of them (a target that was
+/// changed has another version) gives another fingerprint, so an approval
+/// covers only the command the person saw. It holds the argv's text and is
+/// never shown, logged or recorded: a hash only.
+pub fn fingerprint(of: &FingerprintOf<'_>) -> FerroResult<String> {
+    let mut credentials = of.credentials.to_vec();
+    credentials.sort();
+    credentials.dedup();
+    crate::card_use::digest_of(&Canonical {
+        kind: "ssh_exec",
+        key: of.key,
+        target: of.target,
+        target_version: of.target_version,
+        rule: of.rule,
+        profile: of.profile,
+        argv: of.argv,
+        stdin: of.stdin,
+        credentials: &credentials,
+        items: of.items,
+    })
 }
 
 #[cfg(test)]

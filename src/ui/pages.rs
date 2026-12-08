@@ -378,6 +378,9 @@ pub struct ApprovalListRow {
     /// A forward with a credential that needs approval for every use: this one
     /// request, no grant.
     pub is_once: bool,
+    /// An SSH command: the target and the rule are in `ssh_summary`.
+    pub is_ssh: bool,
+    pub ssh_summary: String,
     pub key_name: String,
     pub credentials: Vec<ApprovalRow>,
     /// For a create or a rotation: the collection involved.
@@ -442,6 +445,9 @@ pub struct ApprovalDetail {
     /// lets this one request through and makes no grant, so there is no
     /// duration to choose.
     pub is_once: bool,
+    /// An SSH command: `ssh` says what is asked.
+    pub is_ssh: bool,
+    pub ssh: SshRow,
     /// The longest grant this approval may give, in minutes (0: no grant).
     pub max_minutes: u32,
     /// The credential whose cap set `max_minutes` (empty: only the global
@@ -464,6 +470,30 @@ pub struct ApprovalDetail {
     pub request_id: String,
     pub created: String,
     pub expires: String,
+}
+
+/// What an SSH approval shows: where the command would run, which rule
+/// allowed it, and for a one-shot the command as the agent sent it (cut for
+/// display). Shown only to a signed-in approver or the holder of the link.
+#[derive(Default)]
+pub struct SshRow {
+    /// Approving covers this one command (no grant).
+    pub one_shot: bool,
+    pub target: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub rule_index: usize,
+    pub rule: String,
+    pub write_rule: bool,
+    pub program: String,
+    pub has_profile: bool,
+    pub profile: String,
+    pub arg_count: usize,
+    pub stdin_bytes: usize,
+    pub has_argv: bool,
+    pub argv: Vec<String>,
+    pub argv_omitted: usize,
 }
 
 /// A session the request uses and the credential it was captured from.

@@ -2,7 +2,7 @@
 {% block title %}Approval{% endblock %}
 {% block main_class %}wide{% endblock %}
 {% block content %}
-<h1>{% if d.is_create %}Create this credential?{% else if d.is_rotate %}Rotate this password?{% else if d.is_card %}Use this card for this request?{% else if d.is_once %}Approve this one request?{% else %}Approve this request?{% endif %}</h1>
+<h1>{% if d.is_create %}Create this credential?{% else if d.is_rotate %}Rotate this password?{% else if d.is_card %}Use this card for this request?{% else if d.is_once %}Approve this one request?{% else if d.is_ssh %}{% if d.ssh.one_shot %}Run this one command?{% else %}Let this key run commands on this target?{% endif %}{% else %}Approve this request?{% endif %}</h1>
 {% if let Some(message) = error %}<p class="alert error" role="alert">{{ message }}</p>{% endif %}
 {% if no_approvers %}<p class="alert warn" role="note">No approver is enrolled, so this page cannot approve anything. Enrol one (<code>ferrowarden approver add NAME</code>, or the Approvers page of the admin UI), or approve in the admin UI.</p>{% endif %}
 <p class="muted">You reached this page from a link. The link alone approves nothing: approving needs an approver's name and the current six-digit code from their authenticator app. Denying needs no code.</p>
@@ -21,7 +21,7 @@
 <input id="code" name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
 <p class="muted hint">The six digits shown now in the authenticator app. A code works once.</p>
 </div>
-{% if !d.is_create && !d.is_rotate && !d.is_card && !d.is_once %}{% if !presets.is_empty() %}<fieldset>
+{% if !d.is_create && !d.is_rotate && !d.is_card && !d.is_once && !d.ssh.one_shot %}{% if !presets.is_empty() %}<fieldset>
 <legend>How long should the grant last?</legend>
 <div class="checks">
 {% for p in presets %}<label class="check"><input type="radio" name="preset" value="{{ p.minutes }}"{% if p.checked %} checked{% endif %}> {{ p.minutes }} minutes</label>

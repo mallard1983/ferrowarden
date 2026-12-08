@@ -1877,6 +1877,7 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
         create: None,
         rotate: None,
         card: None,
+        ssh: None,
         key_id: "11111111-1111-1111-1111-111111111111".into(),
         key_name: "monitoring-agent".into(),
         items: vec![
@@ -2151,6 +2152,7 @@ fn create_view() -> crate::approvals::PendingView {
         }),
         rotate: None,
         card: None,
+        ssh: None,
         method: String::new(),
         scheme: String::new(),
         host: String::new(),
@@ -2829,4 +2831,97 @@ fn a_send_error_names_its_cause_without_a_url_path_or_token() {
     }
     assert_eq!(SendError::Status(404).status(), Some(404));
     assert_eq!(SendError::Timeout.status(), None);
+}
+
+// ── SSH-command prompts ───────────────────────────────────────────────────────
+
+fn ssh_view(one_shot: bool) -> crate::approvals::PendingView {
+    use crate::approvals::{ApprovalKind, ApprovalNeed, Reasons, ShownArgv, SshDetail};
+    let mut v = pending_view("");
+    v.id = "c3NoYXBwcm92YWwxMjM0NQ".into();
+    v.kind = ApprovalKind::SshExec;
+    v.method = String::new();
+    v.scheme = "ssh".into();
+    v.host = "docker1-rw".into();
+    v.port = 22;
+    v.url = String::new();
+    v.items = vec![ApprovalNeed {
+        item: "docker1_ssh_rw".into(),
+        reasons: Reasons {
+            vault_field: true,
+            ..Reasons::default()
+        },
+    }];
+    v.max_minutes = if one_shot { 0 } else { 60 };
+    v.max_item = None;
+    v.ssh = Some(SshDetail {
+        target: "docker1-rw".into(),
+        host: "docker1.internal.example".into(),
+        port: 22,
+        user: "agent-rw".into(),
+        rule_index: 1,
+        rule: "systemctl restart ARGV_MARKER_RULE".into(),
+        write_rule: one_shot,
+        program: "systemctl".into(),
+        profile: Some("deploy".into()),
+        arg_count: 2,
+        stdin_bytes: 7,
+        argv: one_shot.then(|| {
+            ShownArgv::new(&[
+                "systemctl".to_string(),
+                "restart".to_string(),
+                "ARGV_MARKER_123".to_string(),
+            ])
+        }),
+    });
+    v
+}
+
+#[test]
+fn an_ssh_prompt_names_the_target_rule_and_profile_and_never_the_command() {
+    let link = "https://fw.example.com/approvals/c3NoYXBwcm92YWwxMjM0NQ";
+    for one_shot in [true, false] {
+        let n = create_prompt(&ssh_view(one_shot), Some(link));
+        assert_eq!(n.category, Category::Approval);
+        assert_eq!(n.severity, Severity::High);
+        let m = &n.message;
+        for want in [
+            "SSH target docker1-rw",
+            "rule 1",
+            "program systemctl",
+            "profile deploy",
+            "docker1_ssh_rw",
+            "cannot run SSH commands yet",
+            "ssh_not_available",
+            "Approval c3NoYXBwcm92YWwxMjM0NQ",
+            link,
+        ] {
+            assert!(m.contains(want), "{want}: {m}");
+        }
+        if one_shot {
+            assert!(m.contains("this one command only"), "{m}");
+            assert!(m.contains("write"), "{m}");
+        } else {
+            assert!(m.contains("at most 60 minutes"), "{m}");
+            assert!(m.contains("read"), "{m}");
+        }
+        // The command, the rule's text, the host and the user are not sent.
+        let wire = n.webhook_body().to_string();
+        for text in [m.as_str(), wire.as_str()] {
+            for leaked in [
+                "ARGV_MARKER_123",
+                "ARGV_MARKER_RULE",
+                "docker1.internal.example",
+                "agent-rw",
+                "restart",
+            ] {
+                assert!(!text.contains(leaked), "{leaked}: {text}");
+            }
+        }
+        let a = &n.webhook_body()["event"]["approval"];
+        assert_eq!(a["kind"], "ssh_exec");
+        assert_eq!(a["ssh"]["target"], "docker1-rw");
+        assert_eq!(a["ssh"]["one_shot"], one_shot);
+        assert!(a["ssh"].get("argv").is_none());
+    }
 }

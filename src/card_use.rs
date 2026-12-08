@@ -127,8 +127,19 @@ fn fingerprint_of(
         items: item_ids,
         sessions,
     };
-    let text = serde_json::to_string(&canonical)
-        .map_err(|_| FerroError::Internal("a card request could not be identified".to_string()))?;
+    digest_of(&canonical)
+}
+
+/// The SHA-384 (hex) of the canonical JSON of `canonical`: the members of a
+/// struct in the order they are declared, so the same request always gives the
+/// same text. Every kind of approval that is identified by a fingerprint
+/// makes it here (an SSH command's is `ssh::approval::fingerprint`). Fails
+/// rather than ever returning a fingerprint that is the same for different
+/// requests.
+pub fn digest_of(canonical: &impl Serialize) -> FerroResult<String> {
+    let text = serde_json::to_string(canonical).map_err(|_| {
+        FerroError::Internal("a request that needs approval could not be identified".to_string())
+    })?;
     Ok(crate::digest::sha384_hex(text.as_bytes()))
 }
 

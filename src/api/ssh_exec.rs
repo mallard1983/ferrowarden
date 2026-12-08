@@ -35,12 +35,23 @@
 //!    map (no value) says which of the request's credentials (the target's
 //!    key item, those of stdin and of the profile) exist and which carry
 //!    `ferrowarden_approval`, and with the rule's kind and the key's policy
-//!    that decides whether the request would be held for a person's
-//!    approval. An item the map does not hold is refused as a forward
-//!    refuses it. The decision is recorded in the event. **The hold itself
-//!    does not exist yet** (the next step of #19): a request that gets this
-//!    far is refused with `ssh_not_available` whatever the decision says,
-//!    until the hold and the run path exist (#97, #98).
+//!    that decides whether the request is held for a person's approval. An
+//!    item the map does not hold is refused as a forward refuses it. The
+//!    decision is recorded in the event;
+//! 10. when the decision says so, the **approval gate**
+//!     ([`approvals::gate_ssh`], kind `ssh_exec`): the request is held, and
+//!     answered `approval_pending`, `approval_denied` or
+//!     `approval_limit_reached` exactly as a forward is. A write rule, or a
+//!     credential that needs approval for every use, is approved for exactly
+//!     this request (the person sees its argv) and the approval is used up by
+//!     it; any other request gets a grant for this key, these credentials,
+//!     this target and this profile. The gate runs after every other check and
+//!     before anything is fetched or any connection is made.
+//!
+//! **A request that passes the gate (or needed none) is still refused with
+//! `ssh_not_available`**, until the hard gate and the run path exist (#97,
+//! #98). Approving therefore uses an approval up for a request that then runs
+//! nothing: the docs say so plainly.
 //!
 //! No value is fetched and the vault is not asked for the target's SSH key
 //! at any step, which is why a request never touches either: step 9 reads
@@ -50,7 +61,9 @@
 //! authentication and had a body to read, refused ones included: the target,
 //! the command, the credential names (the key item, those in stdin and those
 //! of the rule's profile) and the outcome. Never stdin, environment values or
-//! output. A body that cannot be parsed gets a `request_rejected` event
+//! output. The event of a request that went through the gate also names
+//! the decision it got through on (`approval_id`, `grant_id` for a grant,
+//! `approver`, `via`, as a forward's does) and how (`approval_result`). A body that cannot be parsed gets a `request_rejected` event
 //! instead, exactly as for `POST /v1/forward`: there is no command to
 //! describe.
 //!
@@ -77,6 +90,7 @@ use zeroize::Zeroizing;
 
 use crate::api::credentials::authenticate_agent;
 use crate::api::strict_json::StrictJson;
+use crate::approvals::{self, GateResult, GateTrace};
 use crate::error::{FerroError, FerroResult};
 use crate::events::sinks::MAX_UDP_DATAGRAM;
 use crate::events::{emit_rejected, Action, SecurityEvent};
@@ -99,8 +113,17 @@ const ENDPOINT: &str = "/v1/ssh/exec";
 
 /// Bytes of an `ssh_exec` event kept back from the approval list: the
 /// syslog header (with a hostname of up to 255 bytes), the outcome, reason
-/// and status the handler adds, and the decision's own members.
-const EVENT_RESERVE: usize = 2048;
+/// and status the handler adds, the decision's own members, and what the
+/// gate adds ([`ATTRIBUTION_RESERVE`]).
+const EVENT_RESERVE: usize = 2048 + ATTRIBUTION_RESERVE;
+
+/// What the gate adds to an event, at its most: `approval_id` and `grant_id`
+/// (24 characters each), `approver` (at most 64, an approver's name),
+/// `via`, `approval_result` and `approval_shape`, with their names and
+/// the escaping of every one of them, rounded up generously. A request that
+/// went through the gate on several decisions is not possible here: the
+/// gate makes one.
+const ATTRIBUTION_RESERVE: usize = 512;
 
 /// The request.
 #[derive(Deserialize)]
@@ -184,6 +207,12 @@ struct Audit {
     /// was found: which policy decided, even if the target changes before
     /// the event is read.
     target_version: Option<String>,
+    /// What the approval gate did, once the request got to it: how it got
+    /// through, and on whose decision.
+    gate: GateTrace,
+    /// Which shape the approval is (`one_shot` or `grant`), once the gate
+    /// ran.
+    shape: Option<&'static str>,
 }
 
 /// POST /v1/ssh/exec
@@ -209,14 +238,29 @@ pub async fn exec(
         args: payload.argv.len().saturating_sub(1),
         ..Audit::default()
     };
-    let refused = match admit(&state, &agent, payload, &mut audit).await {
+    let refused = match admit(&state, &agent, &ctx, payload, &mut audit).await {
         Err(e) => e,
         // `admit` cannot succeed yet: the run path (#97, #98) gives it
         // something to return.
         Ok(never) => match never {},
     };
+    // How the request ended at the gate: stopped by it (`pending`, `denied`,
+    // `limit_reached`), or through it (`granted_by_grant`,
+    // `approved_while_waiting`, `one_shot`). Not `approval`, which is this
+    // event's list of credentials that need approval.
+    let result = approvals::refusal_result(&refused).or(audit.gate.passed.map(GateResult::as_str));
+    let mut event = event(&ctx, &agent, &audit);
+    if let Some(result) = result {
+        event = event.detail("approval_result", result);
+    }
+    if let Some(shape) = audit.shape {
+        event = event.detail("approval_shape", shape);
+    }
+    if audit.gate.passed.is_some() {
+        event = approvals::name_approvals(event, &audit.gate.by);
+    }
     state.events.emit(
-        event(&ctx, &agent, &audit)
+        event
             .failed_with(&refused)
             .status(refused.status_code().as_u16()),
     );
@@ -226,14 +270,15 @@ pub async fn exec(
 /// Every check of a request, in order. The error is why it may not run.
 ///
 /// `Infallible` is the type's way of saying that no request is admitted
-/// today. When the hold (the rest of #19), the hard gate (#97) and the
-/// wrapper (#98) land, this returns what the run needs (the target, the key
-/// item, the rule and its profile, the approval decision, the placeholders
-/// to fetch) and the handler holds the request or calls the run path with
-/// it.
+/// today. When the hard gate (#97) and the wrapper (#98) land, this returns
+/// what the run needs (the target, the key item, the rule and its profile,
+/// the approval decision, the placeholders to fetch) and the handler calls
+/// the run path with it. The approval gate already runs here, so a request
+/// that needs approval is held before anything else.
 async fn admit(
     state: &Arc<AppState>,
     agent: &AgentKey,
+    ctx: &RequestContext,
     payload: ExecPayload,
     audit: &mut Audit,
 ) -> FerroResult<Infallible> {
@@ -322,7 +367,7 @@ async fn admit(
     // from the credential map alone: no value is fetched and the vault is not
     // asked for the key. With the rule's kind and the key's policy that is
     // the approval decision.
-    let vault_field = approval_fields(
+    let fields = approval_fields(
         state,
         &target,
         &stdin_placeholders,
@@ -330,14 +375,79 @@ async fn admit(
         &profile_items,
     )
     .await?;
-    audit.decision = Some(approval::decide(kind, &agent.policy, &vault_field));
+    let decision = approval::decide(kind, &agent.policy, &fields.approval);
+    audit.decision = Some(decision.clone());
 
-    // A rule allows the command, and the request is recorded with the
-    // decision, but nothing runs: the hold is the next step of #19 (it will
-    // use `audit.decision`: a request that needs approval is held, one that
-    // does not goes on), and the run path waits for the hard gate (#97) and
-    // the wrapper (#98). Whatever the decision says, the answer is the same
-    // refusal; there is no setting that wires the run path.
+    // The approval gate: the last check, after every other one (so nobody is
+    // asked about a request that would be refused anyway) and before
+    // anything is fetched or any connection is made. A request that needs
+    // approval is held here, or refused with `approval_pending` /
+    // `approval_denied` / `approval_limit_reached`.
+    if decision.required() {
+        let rule = audit
+            .rule
+            .as_ref()
+            .ok_or_else(|| FerroError::Internal("a matched request has a rule".to_string()))?;
+        let required: approvals::Required = decision
+            .needs
+            .iter()
+            .map(|n| (n.item.clone(), n.reasons))
+            .collect();
+        let limits = approvals::Limits {
+            caps: fields.caps,
+            via: Vec::new(),
+        };
+        // The shape of the approval, as the gate will decide it.
+        let one_shot = approvals::ssh_one_shot(
+            decision.write_rule,
+            &required,
+            &limits,
+            state.config.approval.max_grant_minutes,
+        );
+        // The argv is part of the prompt of a one-shot only.
+        let detail = approval::detail(
+            &target,
+            rule,
+            &payload.argv,
+            payload.stdin.as_deref(),
+            one_shot,
+        );
+        let fingerprint = approval::fingerprint(&approval::FingerprintOf {
+            key: &agent.id,
+            target: &target.name,
+            target_version: &target.version(),
+            rule: rule.index,
+            profile: rule.profile.as_deref(),
+            argv: &payload.argv,
+            stdin: payload.stdin.as_deref(),
+            credentials: &audit.credentials,
+            items: &fields.ids,
+        })?;
+        audit.shape = Some(if one_shot { "one_shot" } else { "grant" });
+        let passed = approvals::gate_ssh(
+            state,
+            agent,
+            ctx,
+            &approvals::SshGateRequest {
+                detail: &detail,
+                fingerprint: &fingerprint,
+                required: &required,
+                credentials: &audit.credentials,
+                limits: &limits,
+            },
+        )
+        .await?;
+        audit.gate.passed = Some(passed.result);
+        audit.gate.by = passed.by;
+    }
+
+    // A rule allows the command and any approval it needed was given, but
+    // nothing runs: the run path waits for the hard gate (#97) and the
+    // wrapper (#98), and this handler has no code that calls it. Whatever the
+    // decision says, the answer is the same refusal; there is no setting that
+    // wires the run path. An approval the gate gave is used up by this
+    // request. When the run path exists it must check the target again (the
+    // vault, the policy, the host pins) after the wait, as a forward does.
     Err(FerroError::SshNotAvailable)
 }
 
@@ -352,21 +462,30 @@ async fn approval_fields(
     stdin: &BTreeSet<Placeholder>,
     profile: Option<&str>,
     profile_items: &[Placeholder],
-) -> FerroResult<BTreeMap<String, bool>> {
+) -> FerroResult<Fields> {
     // The map is cleared when the vault locks: nothing can be said then.
     if state.is_locked().await {
         return Err(FerroError::VaultLocked);
     }
     let credentials = state.credentials.read().await;
-    let mut fields: BTreeMap<String, bool> = BTreeMap::new();
+    let global = state.config.approval.max_grant_minutes;
+    let mut fields = Fields::default();
     let key_label = format!("the key of SSH target {}", target.name);
-    let key = ssh_key_access(&credentials, &target.key)
-        .map_err(|e| key_error(&e, &key_label))?
-        .approval_required;
-    fields.insert(target.key.clone(), key);
+    let key = ssh_key_access(&credentials, &target.key).map_err(|e| key_error(&e, &key_label))?;
+    fields.add(
+        &target.key,
+        key.approval_required,
+        key.max_grant_minutes(global),
+        key.id,
+    );
     for p in stdin {
-        let flag = item_field(&credentials, target, p, &p.label())?;
-        *fields.entry(p.item.clone()).or_insert(false) |= flag;
+        let item = item_field(&credentials, target, p, &p.label())?;
+        fields.add(
+            &p.item,
+            item.approval_required,
+            item.approval_cap.effective(global),
+            item.id.clone(),
+        );
     }
     if let Some(name) = profile {
         let shown = format!(
@@ -374,11 +493,42 @@ async fn approval_fields(
             target.name
         );
         for p in profile_items {
-            let flag = item_field(&credentials, target, p, &shown)?;
-            *fields.entry(p.item.clone()).or_insert(false) |= flag;
+            let item = item_field(&credentials, target, p, &shown)?;
+            fields.add(
+                &p.item,
+                item.approval_required,
+                item.approval_cap.effective(global),
+                item.id.clone(),
+            );
         }
     }
     Ok(fields)
+}
+
+/// What the credential map says about the credentials of a matched request:
+/// all from the map, no value.
+#[derive(Default)]
+struct Fields {
+    /// Item name -> the vault item carries `ferrowarden_approval`.
+    approval: BTreeMap<String, bool>,
+    /// Item name -> the longest grant its item allows under the global
+    /// maximum, in minutes (`0`: every use needs its own approval), as
+    /// `CredentialPlan::approval_caps` says it for a forward.
+    caps: BTreeMap<String, u32>,
+    /// Item name -> vault item id.
+    ids: BTreeMap<String, String>,
+}
+
+impl Fields {
+    /// One use of `item`; a name used twice keeps the stricter of each.
+    fn add(&mut self, item: &str, approval_required: bool, cap: u32, id: String) {
+        *self.approval.entry(item.to_string()).or_insert(false) |= approval_required;
+        self.caps
+            .entry(item.to_string())
+            .and_modify(|c| *c = (*c).min(cap))
+            .or_insert(cap);
+        self.ids.entry(item.to_string()).or_insert(id);
+    }
 }
 
 /// The error for a key item the vault cannot give, naming the target and
@@ -394,15 +544,15 @@ fn key_error(e: &SshKeyError, shown: &str) -> FerroError {
     }
 }
 
-/// Whether the item of placeholder `p` carries `ferrowarden_approval`, or the
-/// reason it cannot be used (as `check_credentials` of a forward says it).
-/// `shown` is how the refusal names it.
-fn item_field(
-    credentials: &CredentialMap,
+/// The item of placeholder `p` (it has `ferrowarden_approval` or not, and its
+/// cap), or the reason it cannot be used (as `check_credentials` of a forward
+/// says it). `shown` is how the refusal names it.
+fn item_field<'a>(
+    credentials: &'a CredentialMap,
     target: &Target,
     p: &Placeholder,
     shown: &str,
-) -> FerroResult<bool> {
+) -> FerroResult<&'a crate::vault::model::CredentialEntry> {
     let entry = match credentials.get(&p.item).map(Vec::as_slice) {
         None | Some([]) => return Err(FerroError::UnknownPlaceholder(shown.to_string())),
         Some([one]) => one,
@@ -418,7 +568,7 @@ fn item_field(
             reason: SSH_KEY_NOT_A_PLACEHOLDER.to_string(),
         });
     }
-    Ok(entry.approval_required)
+    Ok(entry)
 }
 
 /// The command as a program could be started with it: a program, no NUL,

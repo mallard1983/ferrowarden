@@ -199,8 +199,8 @@ fn clean_date(s: &str) -> String {
 pub struct ApprovalFields {
     pub id: String,
     /// `forward` (use a credential), `create` (create one), `rotate`
-    /// (rotate its password) or `card_use` (use a payment card, for this one
-    /// request).
+    /// (rotate its password), `card_use` (use a payment card, for this one
+    /// request) or `ssh_exec` (run a command on an SSH target).
     pub kind: &'static str,
     /// Empty for a create.
     pub method: String,
@@ -227,6 +227,12 @@ pub struct ApprovalFields {
     /// Empty for the other kinds.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub card_also_uses: Vec<String>,
+    /// What an `ssh_exec` asks for: the target, the rule, the profile and
+    /// whether approving covers one command. **Never the command** (its argv
+    /// is shown to the approver on the approval page, behind a sign-in or the
+    /// link's token, and nowhere else), and no host or user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshFields>,
     /// For a `forward`: the longest approval the approver may give, in
     /// minutes (0: this one request only), and the credential whose cap set
     /// it, when one did.
@@ -243,6 +249,36 @@ pub struct ApprovalFields {
     /// `<ui.public_url>/approvals/<id>`, when `ui.public_url` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+}
+
+/// What an SSH approval prompt shows. Cleaned like every other field.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SshFields {
+    /// The target's name.
+    pub target: String,
+    /// The place of the rule in the target's list.
+    pub rule_index: u64,
+    /// The program as the rule names it.
+    pub program: String,
+    pub profile: Option<String>,
+    pub write_rule: bool,
+    /// Approving covers this one command (used up by it); otherwise it is a
+    /// grant for the minutes in `max_minutes`.
+    pub one_shot: bool,
+}
+
+impl SshFields {
+    fn from_details(d: &serde_json::Map<String, Value>) -> Option<Self> {
+        let text = |key: &str| d.get(key).and_then(Value::as_str);
+        Some(Self {
+            target: clean_name(text("target")?, MAX_NAME),
+            rule_index: d.get("rule_index")?.as_u64()?,
+            program: clean_name(text("rule_program")?, MAX_NAME),
+            profile: text("profile").map(|p| clean_name(p, MAX_NAME)),
+            write_rule: d.get("write_rule")?.as_bool()?,
+            one_shot: d.get("one_shot")?.as_bool()?,
+        })
+    }
 }
 
 /// A session a forward request uses, and the credential it came from.
@@ -397,6 +433,7 @@ impl ApprovalFields {
                 rotate: None,
                 card: Vec::new(),
                 card_also_uses: Vec::new(),
+                ssh: None,
                 max_minutes: None,
                 max_minutes_credential: None,
                 sessions: Vec::new(),
@@ -415,8 +452,29 @@ impl ApprovalFields {
                 rotate: Some(RotateFields::from_detail(details.get("rotate")?)?),
                 card: Vec::new(),
                 card_also_uses: Vec::new(),
+                ssh: None,
                 max_minutes: None,
                 max_minutes_credential: None,
+                sessions: Vec::new(),
+                expires_at: clean_time(text("expires_at")?),
+                link: text("link").and_then(clean_link),
+            });
+        }
+        if text("kind") == Some("ssh_exec") {
+            return Some(Self {
+                id: clean_token(text("approval_id")?, 64),
+                kind: "ssh_exec",
+                method: String::new(),
+                target: String::new(),
+                path: String::new(),
+                create: None,
+                rotate: None,
+                card: Vec::new(),
+                card_also_uses: Vec::new(),
+                ssh: Some(SshFields::from_details(details)?),
+                max_minutes: details.get("max_minutes").and_then(Value::as_u64),
+                max_minutes_credential: text("max_minutes_credential")
+                    .map(|c| clean_name(c, MAX_NAME)),
                 sessions: Vec::new(),
                 expires_at: clean_time(text("expires_at")?),
                 link: text("link").and_then(clean_link),
@@ -439,6 +497,7 @@ impl ApprovalFields {
             rotate: None,
             card,
             card_also_uses,
+            ssh: None,
             max_minutes: if card_use {
                 None
             } else {
@@ -1096,6 +1155,9 @@ fn approval_message(f: &EventFields) -> String {
     if a.kind == "card_use" {
         return card_message(&who, a);
     }
+    if let Some(ssh) = &a.ssh {
+        return ssh_message(&who, &what, a, ssh);
+    }
     let expires = DateTime::parse_from_rfc3339(&a.expires_at)
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
@@ -1131,6 +1193,41 @@ fn approval_message(f: &EventFields) -> String {
     format!(
         "{who} wants to use {what} for {} {}{}.{sessions}{limit} {decide} Approval {}, open until {expires}.",
         a.method, a.target, a.path, a.id
+    )
+}
+
+/// The prompt for an SSH command: who, which target, which rule and profile,
+/// the credentials, and whether approving covers one command or a grant. It
+/// says plainly that nothing runs yet. **Never the command**: the approver
+/// reads it on the approval page, which needs a sign-in or the link's token.
+fn ssh_message(who: &str, what: &str, a: &ApprovalFields, s: &SshFields) -> String {
+    let expires = DateTime::parse_from_rfc3339(&a.expires_at)
+        .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
+        .unwrap_or_else(|_| a.expires_at.clone());
+    let decide = match &a.link {
+        Some(link) => format!("See the command and approve or deny: {link} (approving needs an approver code)"),
+        None => "Open the Approvals page of the Ferrowarden admin UI to see the command and approve or deny."
+            .to_string(),
+    };
+    let profile = match &s.profile {
+        Some(p) => format!(", profile {p}"),
+        None => String::new(),
+    };
+    let kind = if s.write_rule { "write" } else { "read" };
+    let covers = match (s.one_shot, a.max_minutes) {
+        (true, _) => " Approving covers this one command only: the next one asks again.".to_string(),
+        (false, Some(n)) => format!(
+            " Approving lets this key run any command that rule allows on this target and profile, for at most {n} minutes."
+        ),
+        (false, None) => " Approving lets this key run any command that rule allows on this target and profile for the minutes you choose.".to_string(),
+    };
+    format!(
+        "{who} wants to run a command on the SSH target {} (rule {}, {kind}, program {}{profile}) using {}.{covers} Ferrowarden cannot run SSH commands yet: the request is refused with ssh_not_available after the decision. {decide} Approval {}, open until {expires}.",
+        s.target,
+        s.rule_index,
+        s.program,
+        what,
+        a.id
     )
 }
 

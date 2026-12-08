@@ -391,6 +391,8 @@ pub async fn link_approve_post(
                 (approvals::ApprovalKind::CardUse, _) => "approved_card",
                 (approvals::ApprovalKind::Forward, true) => "approved_once",
                 (approvals::ApprovalKind::Forward, false) => "approved",
+                (approvals::ApprovalKind::SshExec, true) => "approved_ssh_once",
+                (approvals::ApprovalKind::SshExec, false) => "approved_ssh",
             };
             ui.message(
                 StatusCode::OK,

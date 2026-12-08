@@ -2,7 +2,7 @@
 {% block title %}Approval{% endblock %}
 {% block main_class %}wide{% endblock %}
 {% block content %}
-<h1>{% if d.is_create %}Create this credential?{% else if d.is_rotate %}Rotate this password?{% else if d.is_card %}Use this card for this request?{% else if d.is_once %}Approve this one request?{% else %}Approve this request?{% endif %}</h1>
+<h1>{% if d.is_create %}Create this credential?{% else if d.is_rotate %}Rotate this password?{% else if d.is_card %}Use this card for this request?{% else if d.is_once %}Approve this one request?{% else if d.is_ssh %}{% if d.ssh.one_shot %}Run this one command?{% else %}Let this key run commands on this target?{% endif %}{% else %}Approve this request?{% endif %}</h1>
 {% if let Some(message) = error %}<p class="alert error" role="alert">{{ message }}</p>{% endif %}
 {% include "ui/_sudo.html" %}
 {% include "ui/_approval_facts.html" %}
@@ -76,6 +76,25 @@
 <section aria-labelledby="deny-h">
 <h2 id="deny-h">Deny</h2>
 <p class="muted">Nothing is sent and no value is read. The agent is refused this same request for the next few minutes, and asked to tell its human.</p>
+<form method="post" action="/ui/approvals/{{ d.id }}/deny">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p class="actions"><button type="submit" class="danger">Deny</button>
+<a class="button secondary" href="/ui/approvals">Back to approvals</a></p>
+</form>
+</section>
+{% else if d.ssh.one_shot %}
+
+<section aria-labelledby="approve-h">
+<h2 id="approve-h">Approve</h2>
+<form method="post" action="/ui/approvals/{{ d.id }}/approve">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p class="actions"><button type="submit">Approve this one command</button></p>
+</form>
+</section>
+
+<section aria-labelledby="deny-h">
+<h2 id="deny-h">Deny</h2>
+<p class="muted">Nothing is run. The agent is refused this same command for the next few minutes, and asked to tell its human.</p>
 <form method="post" action="/ui/approvals/{{ d.id }}/deny">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <p class="actions"><button type="submit" class="danger">Deny</button>

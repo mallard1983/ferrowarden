@@ -34,7 +34,7 @@ use crate::ui::admin_pages::{begin_post, caller, fmt_time, nav};
 use crate::ui::handlers::{page, Reply};
 use crate::ui::pages::{
     ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, CardUseRow,
-    CreateRow, GrantRow, Preset, RotateRow, RotationRow, SessionRow,
+    CreateRow, GrantRow, Preset, RotateRow, RotationRow, SessionRow, SshRow,
 };
 use crate::ui::session::SessionView;
 use crate::ui::web::{parse_form, Transport};
@@ -64,6 +64,12 @@ pub(super) fn notice_text(code: &str) -> Option<&'static str> {
         ),
         "approved_once" => Some(
             "Approved. Ferrowarden sends that one request now, with the credentials filled in; the agent never sees them. This approval covers that one request only: the next use asks again.",
+        ),
+        "approved_ssh_once" => Some(
+            "Approved. Ferrowarden cannot run SSH commands yet, so that one command is refused with ssh_not_available: this approval covers that one command only and is used up by it.",
+        ),
+        "approved_ssh" => Some(
+            "Approved. Ferrowarden cannot run SSH commands yet, so the agent's commands are still refused with ssh_not_available after the approval. The grant covers this key and these credentials on this target with this profile until it ends.",
         ),
         "rotation_aborted" => Some(
             "Rotation aborted. The pending new password was removed and the item's password is unchanged. The discarded value is kept in the item's password history in the vault.",
@@ -104,6 +110,32 @@ fn row(need: &ApprovalNeed) -> ApprovalRow {
 /// page).
 fn is_once(v: &PendingView) -> bool {
     v.kind == approvals::ApprovalKind::Forward && v.is_one_shot()
+}
+
+/// What an SSH approval shows: the target, the rule, the profile and, for a
+/// one-shot only, the command as sent. Empty for the other kinds.
+fn ssh_row(v: &PendingView) -> SshRow {
+    match &v.ssh {
+        None => SshRow::default(),
+        Some(s) => SshRow {
+            one_shot: v.is_one_shot(),
+            target: s.target.clone(),
+            host: s.host.clone(),
+            port: s.port,
+            user: s.user.clone(),
+            rule_index: s.rule_index,
+            rule: s.rule.clone(),
+            write_rule: s.write_rule,
+            program: s.program.clone(),
+            has_profile: s.profile.is_some(),
+            profile: s.profile.clone().unwrap_or_default(),
+            arg_count: s.arg_count,
+            stdin_bytes: s.stdin_bytes,
+            has_argv: s.argv.is_some(),
+            argv: s.argv.as_ref().map(|a| a.args.clone()).unwrap_or_default(),
+            argv_omitted: s.argv.as_ref().map_or(0, |a| a.omitted),
+        },
+    }
 }
 
 /// `scheme://host[:port]`.
@@ -161,6 +193,12 @@ fn pending_row(v: &PendingView) -> ApprovalListRow {
         is_rotate: v.rotate.is_some(),
         is_card: v.card.is_some(),
         is_once: is_once(v),
+        is_ssh: v.ssh.is_some(),
+        ssh_summary: v
+            .ssh
+            .as_ref()
+            .map(|s| format!("{} (rule {})", s.target, s.rule_index))
+            .unwrap_or_default(),
         key_name: v.key_name.clone(),
         collection: v
             .create
@@ -182,7 +220,14 @@ fn grant_row(g: &GrantView) -> GrantRow {
         id: g.id.clone(),
         key_name: g.key_name.clone(),
         credentials: g.items.clone(),
-        target: format!("{}://{}", g.scheme, g.host),
+        target: match &g.ssh {
+            Some(s) => format!(
+                "ssh target {}, profile {}",
+                s.target,
+                s.profile.as_deref().unwrap_or("none")
+            ),
+            None => format!("{}://{}", g.scheme, g.host),
+        },
         approver: g.approver.clone(),
         expires: fmt_time(g.expires),
     }
@@ -393,6 +438,8 @@ pub(super) fn detail(v: &PendingView) -> ApprovalDetail {
         card_uses: card_rows(v),
         card_also: v.card.iter().flat_map(|c| c.others.clone()).collect(),
         is_once: is_once(v),
+        is_ssh: v.ssh.is_some(),
+        ssh: ssh_row(v),
         max_minutes: v.max_minutes,
         max_item: v.max_item.clone().unwrap_or_default(),
         sessions: v
@@ -568,6 +615,9 @@ pub async fn approve_post(
                         approvals::ApprovalKind::Forward => {
                             "This approval has no duration: a credential in the request needs approval for every use, so it covers that one request."
                         }
+                        approvals::ApprovalKind::SshExec => {
+                            "This approval has no duration: it covers that one SSH command."
+                        }
                         _ => {
                             "An approval to create a credential has no duration: it covers that one credential."
                         }
@@ -588,6 +638,9 @@ pub async fn approve_post(
             }
             Ok(_) if kind == approvals::ApprovalKind::Forward => {
                 Reply::redirect("/ui/approvals?m=approved_once")
+            }
+            Ok(_) if kind == approvals::ApprovalKind::SshExec => {
+                Reply::redirect("/ui/approvals?m=approved_ssh_once")
             }
             Ok(_) => Reply::redirect("/ui/approvals?m=approved_create"),
             Err(e) => failed(&ui, &view, &e).await,
@@ -635,6 +688,9 @@ pub async fn approve_post(
         minutes,
         &approver(&ui, &view).await,
     ) {
+        Ok((pending, _)) if pending.kind == approvals::ApprovalKind::SshExec => {
+            Reply::redirect("/ui/approvals?m=approved_ssh")
+        }
         Ok(_) => Reply::redirect("/ui/approvals?m=approved"),
         Err(e) => failed(&ui, &view, &e).await,
     }
