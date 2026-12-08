@@ -131,6 +131,14 @@ struct SshLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct StoreLabels {
+    /// A store written to disk: `agent_keys`, `approvers`, `ui_accounts`,
+    /// `ssh_targets`, `reminders` or `kv_keys`, a fixed set
+    /// ([`crate::durability::Store`]).
+    store: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct TlsLabels {
     /// The connection class (`listeners`, `vault`, `forward`, `notify`,
     /// `syslog`): a fixed set, never a host.
@@ -245,6 +253,7 @@ pub struct Metrics {
     event_sink_failures: Family<SinkLabels, Counter>,
     tls_key_exchanges: Family<TlsLabels, Counter>,
     ssh_key_exchanges: Family<SshLabels, Counter>,
+    store_sync_failures: Family<StoreLabels, Counter>,
     metrics_dropped: Counter,
     notifications: Family<NotifyLabels, Counter>,
     ui_sessions: Gauge,
@@ -302,6 +311,7 @@ impl Metrics {
             event_sink_failures: Family::default(),
             tls_key_exchanges: Family::default(),
             ssh_key_exchanges: Family::default(),
+            store_sync_failures: Family::default(),
             metrics_dropped: Counter::default(),
             notifications: Family::default(),
             ui_sessions: Gauge::default(),
@@ -393,6 +403,11 @@ impl Metrics {
             "ssh_key_exchanges",
             "SSH key exchanges completed with targets, by target class (read or write) and key-exchange algorithm",
             m.ssh_key_exchanges.clone(),
+        );
+        registry.register(
+            "store_sync_failures",
+            "Saves of a store file whose directory sync failed after the rename, by store: the change is in effect but a power failure may bring the previous version back",
+            m.store_sync_failures.clone(),
         );
         registry.register(
             "metrics_events_dropped",
@@ -588,6 +603,12 @@ impl Metrics {
                 .inner()
                 .store(*n, Ordering::Relaxed);
         }
+        for (store, n) in &s.store_sync_failures {
+            self.store_sync_failures
+                .get_or_create(&StoreLabels { store })
+                .inner()
+                .store(*n, Ordering::Relaxed);
+        }
         let set_notifications = |sender: &'static str, result: &'static str, value: u64| {
             self.notifications
                 .get_or_create(&NotifyLabels { sender, result })
@@ -624,6 +645,8 @@ pub struct Snapshot {
     pub tls_key_exchanges: Vec<(crate::tls::Class, &'static str, &'static str, u64)>,
     /// SSH key exchanges since start, by target class and key exchange.
     pub ssh_key_exchanges: Vec<(crate::ssh::TargetClass, &'static str, u64)>,
+    /// Saves of each store that were not confirmed on disk since start.
+    pub store_sync_failures: Vec<(&'static str, u64)>,
     pub notify: crate::notify::Snapshot,
     pub ui_sessions: usize,
     /// Live captured sessions, all keys together.
@@ -660,6 +683,7 @@ impl Snapshot {
             sink_failures: state.events.sink_failures(),
             tls_key_exchanges: crate::tls::key_exchange_counts(),
             ssh_key_exchanges: crate::ssh::key_exchange_counts(),
+            store_sync_failures: crate::durability::failure_counts(),
             notify: state.notify.snapshot(),
             ui_sessions: ui_sessions.unwrap_or(0),
             sessions_active: state.sessions.active(chrono::Utc::now()),

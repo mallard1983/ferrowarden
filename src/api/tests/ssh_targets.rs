@@ -18,7 +18,7 @@ fn key_of(algorithm: Algorithm) -> PublicKey {
         .clone()
 }
 
-fn ed25519() -> PublicKey {
+pub(super) fn ed25519() -> PublicKey {
     key_of(Algorithm::Ed25519)
 }
 
@@ -37,7 +37,7 @@ fn fingerprint(key: &PublicKey) -> String {
     key.fingerprint(HashAlg::Sha256).to_string()
 }
 
-fn body(name: &str, host: &str, user: &str, pin: &PublicKey) -> serde_json::Value {
+pub(super) fn body(name: &str, host: &str, user: &str, pin: &PublicKey) -> serde_json::Value {
     json!({
         "name": name,
         "host": host,
@@ -47,7 +47,7 @@ fn body(name: &str, host: &str, user: &str, pin: &PublicKey) -> serde_json::Valu
     })
 }
 
-async fn create(app: &Router, b: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+pub(super) async fn create(app: &Router, b: &serde_json::Value) -> (StatusCode, serde_json::Value) {
     admin(app, "POST", LIST, Some(&b.to_string())).await
 }
 

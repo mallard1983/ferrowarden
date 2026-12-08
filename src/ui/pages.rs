@@ -102,6 +102,9 @@ pub struct StatusPage<'a> {
     /// The newest CA in `vault.ca_file` ends within a year (a date, `YYYY-MM-DD`):
     /// `internal-certs` has not renewed it.
     pub ca_renewal_due: Option<String>,
+    /// The stores whose last save is not confirmed on disk
+    /// ([`crate::durability::unconfirmed`]); empty when all is confirmed.
+    pub stores_unconfirmed: Vec<&'static str>,
 }
 
 /// The rotation reminders on the status page: counts only, never names.

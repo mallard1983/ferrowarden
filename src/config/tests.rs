@@ -2784,3 +2784,32 @@ fn a_store_directory_that_cannot_be_read_stops_the_start() {
     c.keys_file = Some(dir.path().join("later").join("agent_keys.json"));
     assert!(c.check_store_dirs_syncable().is_ok());
 }
+
+/// The local accounts store's directory is checked only when the start uses
+/// that store: with local sign-in off, a file of it left in place asks
+/// nothing of the start.
+#[cfg(unix)]
+#[test]
+fn an_unused_local_accounts_directory_does_not_stop_the_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().join("accounts");
+    std::fs::create_dir(&place).unwrap();
+    let mut c = base_config(UnlockMode::Manual);
+    c.ui.local_accounts_file = Some(place.join("ui_accounts.json"));
+    c.ui.bind = "127.0.0.1:0".to_string();
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // Root, or a process with CAP_DAC_OVERRIDE, opens it anyway: then there
+    // is nothing to refuse, and nothing to test.
+    let opens = std::fs::File::open(&place).is_ok();
+    c.ui.local_accounts = false;
+    let off = c.check_store_dirs_syncable();
+    c.ui.local_accounts = true;
+    let on = c.check_store_dirs_syncable();
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(off.is_ok(), "{off:?}");
+    if !opens {
+        let e = on.unwrap_err().to_string();
+        assert!(e.contains("read access"), "{e}");
+    }
+}

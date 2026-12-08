@@ -2050,30 +2050,151 @@ impl Config {
     /// would let the rename through and fail the sync, every time: each save
     /// would then hold only until the next power failure (a revoked key could
     /// come back). So such a directory stops the start. A directory that is
-    /// not there yet is made, readable, at the first save. Unix only: Windows
-    /// does not sync directories.
+    /// not there yet is made, readable, at the first save. A store the start
+    /// does not use is not checked (`store_in_use`). Unix only:
+    /// Windows does not sync directories.
+    ///
+    /// This only checks; the start syncs them later, once it holds the key
+    /// file's lock ([`Config::sync_store_dirs`]).
     pub fn check_store_dirs_syncable(&self) -> FerroResult<()> {
         #[cfg(unix)]
         for (store, name, path) in self.written_files() {
-            if store.is_none() {
+            if !self.store_in_use(store) {
                 continue;
             }
             let dir = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            match std::fs::File::open(dir) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
+            match crate::keys::open_dir_chain(dir) {
+                Ok(()) => {}
+                Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err((failed, e)) => {
                     return Err(FerroError::Config(format!(
-                        "the directory of {name} ({}) cannot be opened ({e}): Ferrowarden syncs it after each save so that the save survives a power failure. Give the process read access to it",
-                        dir.display()
+                        "the directory {} (holding {name}, or above it on the same filesystem) cannot be opened ({e}): Ferrowarden syncs a store's directory and those above it, up to the filesystem's mount point, at start and after each save so that the save survives a power failure. Give the process read access to it",
+                        failed.display()
                     )))
                 }
             }
         }
         Ok(())
+    }
+
+    /// Sync every store's directory, and each directory above it on the same
+    /// filesystem ([`crate::keys::sync_dir_chain`], as every save does), so
+    /// whatever rename and whatever new directory survived to this start is on
+    /// disk from now on. A save the last run (or an offline
+    /// command) reported as not confirmed (`durability: uncertain`) is then
+    /// confirmed if it is still there, and `stores_unconfirmed`, which starts
+    /// empty, is true: it lists only the saves of this run.
+    ///
+    /// The start calls it once it holds the key file's lock, the lock the
+    /// offline commands that write the key file or the SSH targets take
+    /// (`ssh-targets remove`, `keys untag-sha256`): a command that ran before
+    /// the start has then finished its last rename, and one that runs later
+    /// is refused. `approver` and `ui-account` may run beside the server and
+    /// lock only their own store, so the sync also takes the lock of each
+    /// store this start uses that is there (`lock_stores_for_sync`): one of them that was
+    /// saving then finishes first, and its rename is synced here too. A
+    /// change one of them makes after this sync is its own to confirm: it
+    /// warns on stderr when its sync fails. A directory that is not there yet
+    /// has nothing to sync. Unix only, as
+    /// [`Config::check_store_dirs_syncable`].
+    pub fn sync_store_dirs(&self) -> FerroResult<()> {
+        #[cfg(unix)]
+        let _locks = self.lock_stores_for_sync()?;
+        #[cfg(unix)]
+        for (store, name, path) in self.written_files() {
+            if !self.store_in_use(store) {
+                continue;
+            }
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            match crate::keys::sync_dir_chain(dir) {
+                // What an uncertain save of this start (the KV id key, beside
+                // the key file) left there is on disk now.
+                Ok(()) => crate::durability::confirm_dir(dir),
+                Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err((failed, e)) => {
+                    return Err(FerroError::Config(format!(
+                        "the directory {} (holding {name}, or above it) cannot be synced ({e}): Ferrowarden syncs a store's directory and those above it on the same filesystem, at start and after each save, so that the save survives a power failure. Check the disk and the process's read access to it",
+                        failed.display()
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the start uses `store`, so that its directory is checked and
+    /// synced at start: every store, except the local accounts when the admin
+    /// UI or `ui.local_accounts` is off (a file of that store left in place
+    /// then asks nothing of the start). `None` is a file that is not a store.
+    #[cfg(unix)]
+    fn store_in_use(&self, store: Option<Store>) -> bool {
+        match store {
+            None => false,
+            Some(Store::LocalAccounts) => self.ui.enabled() && self.ui.local_accounts,
+            Some(_) => true,
+        }
+    }
+
+    /// The sidecar locks of the approver store, the local accounts and the
+    /// SSH targets file, each taken (waiting for a command that holds it)
+    /// when its store file is there, for [`Config::sync_store_dirs`]. The key
+    /// file's lock is the caller's already. A store with no file has no
+    /// rename to wait for, and its lock is not made here. Only the stores
+    /// this start uses are locked, so no lock is asked of one it would not
+    /// open: the approver store and the SSH targets, whose checks at start
+    /// take the same lock, and the local accounts only with the admin UI and
+    /// `ui.local_accounts` on.
+    #[cfg(unix)]
+    fn lock_stores_for_sync(&self) -> FerroResult<Vec<std::fs::File>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let paths = [
+            crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref()),
+            self.store_in_use(Some(Store::LocalAccounts))
+                .then(|| {
+                    crate::ui::local_accounts::store_path(
+                        self.ui.local_accounts_file.as_deref(),
+                        self.approvers_file.as_deref(),
+                        self.keys_file.as_deref(),
+                    )
+                })
+                .flatten(),
+            crate::ssh::targets::store_path(
+                self.ssh.targets_file.as_deref(),
+                self.keys_file.as_deref(),
+            ),
+        ];
+        let mut locks = Vec::new();
+        for path in paths.into_iter().flatten() {
+            if !path.is_file() {
+                continue;
+            }
+            let lock = crate::keys::lock_path(&path)
+                .and_then(|lock_path| {
+                    // data-inventory: approvers-lock, ui-accounts-lock, ssh-targets-lock
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .mode(0o600)
+                        .open(lock_path)
+                })
+                .and_then(|f| f.lock().map(|()| f))
+                .map_err(|e| {
+                    FerroError::Config(format!(
+                        "{}: cannot take its lock to sync its directory: {e}",
+                        path.display()
+                    ))
+                })?;
+            locks.push(lock);
+        }
+        Ok(locks)
     }
 
     fn validate(&self) -> FerroResult<()> {

@@ -60,6 +60,7 @@ use std::sync::Mutex;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use crate::durability::{Durability, Store};
 use crate::vault::totp;
 
 /// The TOTP step, in seconds (RFC 6238's default, what every app assumes).
@@ -210,6 +211,8 @@ pub struct Enrolment {
     pub uri: Zeroizing<String>,
     /// The secret alone, base32, for an app that is typed into.
     pub secret: Zeroizing<String>,
+    /// Whether the approver store's save is confirmed on disk.
+    pub durability: Durability,
 }
 
 /// Why a name could not be enrolled.
@@ -421,17 +424,33 @@ impl ApproverStore {
     }
 
     /// Run `f` on the list with the file locked against other processes and
-    /// threads. The list is saved afterwards when `f` returns `Ok(true)`.
+    /// threads. The list is saved afterwards when `f` returns `Ok(true)`. For
+    /// a call whose caller has nothing to say about the save: a read, or the
+    /// bookkeeping of a check of a code. The save is counted and listed as
+    /// unconfirmed all the same ([`crate::durability`]).
     fn with_list<R>(
         &self,
         f: impl FnOnce(&mut Vec<StoredApprover>) -> Result<(R, bool), R>,
     ) -> io::Result<R> {
+        self.with_list_saved(f).map(|(r, _)| r)
+    }
+
+    /// [`with_list`](Self::with_list) with the [`Durability`] of the save
+    /// (`Confirmed` when nothing was saved), for the calls that change the
+    /// store on someone's request.
+    fn with_list_saved<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<StoredApprover>) -> Result<(R, bool), R>,
+    ) -> io::Result<(R, Durability)> {
         let _local = lock_of(&self.local);
         let Some(path) = &self.path else {
             let mut mem = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-            return Ok(match f(&mut mem) {
-                Ok((r, _)) | Err(r) => r,
-            });
+            return Ok((
+                match f(&mut mem) {
+                    Ok((r, _)) | Err(r) => r,
+                },
+                Durability::Confirmed,
+            ));
         };
         // The sidecar lock file: the store itself is replaced by a rename, so
         // it cannot be the thing that is locked.
@@ -455,12 +474,14 @@ impl ApproverStore {
         let mut list = load(path)?;
         match f(&mut list) {
             Ok((r, changed)) => {
-                if changed {
-                    save(path, &list)?;
-                }
-                Ok(r)
+                let durability = if changed {
+                    save(path, &list)?
+                } else {
+                    Durability::Confirmed
+                };
+                Ok((r, durability))
             }
-            Err(r) => Ok(r),
+            Err(r) => Ok((r, Durability::Confirmed)),
         }
     }
 
@@ -505,10 +526,11 @@ impl ApproverStore {
     /// Clear the lock and the failure history of `name`: it accepts codes
     /// again and has its full budget of [`MAX_FAILED_CODES`] wrong codes.
     /// `Ok(None)` if there is no such approver; `Ok(Some(was_locked))`
-    /// otherwise. Only the admin UI (signed in, in the sudo window) and the
-    /// command line call this: no admin API route does, which is the point.
-    pub fn unlock(&self, name: &str) -> io::Result<Option<bool>> {
-        self.with_list(|list| {
+    /// otherwise, with the [`Durability`] of the save. Only the admin UI
+    /// (signed in, in the sudo window) and the command line call this: no
+    /// admin API route does, which is the point.
+    pub fn unlock_saved(&self, name: &str) -> io::Result<(Option<bool>, Durability)> {
+        self.with_list_saved(|list| {
             let Some(a) = list.iter_mut().find(|a| a.name == name) else {
                 return Err(None);
             };
@@ -521,6 +543,13 @@ impl ApproverStore {
         })
     }
 
+    /// [`unlock_saved`](Self::unlock_saved) for the tests that do not look at
+    /// the durability.
+    #[cfg(test)]
+    pub fn unlock(&self, name: &str) -> io::Result<Option<bool>> {
+        self.unlock_saved(name).map(|(unlocked, _)| unlocked)
+    }
+
     /// How many approvers are enrolled.
     pub fn count(&self) -> io::Result<usize> {
         self.with_list(|list| Err(list.len()))
@@ -528,6 +557,7 @@ impl ApproverStore {
 
     /// Enrol `name` with a new secret. The secret and the URI are returned
     /// once, here.
+    /// The [`Enrolment`] says whether the save is confirmed on disk.
     pub fn enrol(&self, name: &str, now: DateTime<Utc>) -> Result<Enrolment, EnrolError> {
         self.enrol_up_to(name, now, MAX_APPROVERS)
     }
@@ -552,8 +582,8 @@ impl ApproverStore {
         let mut raw = Zeroizing::new([0u8; SECRET_BYTES]);
         getrandom::fill(&mut *raw).map_err(|_| EnrolError::Unavailable)?;
         let secret = Zeroizing::new(base32_encode(&*raw));
-        let result = self
-            .with_list(|list| {
+        let (result, durability) = self
+            .with_list_saved(|list| {
                 if list.iter().any(|a| a.name.eq_ignore_ascii_case(name)) {
                     return Err(Err(EnrolError::Exists));
                 }
@@ -577,17 +607,26 @@ impl ApproverStore {
             name: name.to_string(),
             uri: Zeroizing::new(otpauth_uri(name, &secret)),
             secret,
+            durability,
         })
     }
 
-    /// Remove `name`. `Ok(false)` if there is no such approver.
-    pub fn remove(&self, name: &str) -> io::Result<bool> {
-        self.with_list(|list| {
+    /// Remove `name`. `Ok(false)` if there is no such approver. With the
+    /// [`Durability`] of the save.
+    pub fn remove_saved(&self, name: &str) -> io::Result<(bool, Durability)> {
+        self.with_list_saved(|list| {
             let before = list.len();
             list.retain(|a| a.name != name);
             let removed = list.len() != before;
             Ok((removed, removed))
         })
+    }
+
+    /// [`remove_saved`](Self::remove_saved) for the tests that do not look at
+    /// the durability.
+    #[cfg(test)]
+    pub fn remove(&self, name: &str) -> io::Result<bool> {
+        self.remove_saved(name).map(|(removed, _)| removed)
     }
 
     /// Check `code` for the approver `name` at unix time `now`, and use it up.
@@ -741,13 +780,13 @@ fn load(path: &Path) -> io::Result<Vec<StoredApprover>> {
 }
 
 /// Write the store atomically, mode 0600.
-fn save(path: &Path, list: &[StoredApprover]) -> io::Result<()> {
+fn save(path: &Path, list: &[StoredApprover]) -> io::Result<Durability> {
     let json = Zeroizing::new(
         serde_json::to_string_pretty(list)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
     );
     // data-inventory: approvers-file
-    crate::keys::write_atomic(path, json.as_bytes())
+    crate::keys::write_atomic(Store::Approvers, path, json.as_bytes())
 }
 
 /// A code of the right shape that is not the code of any step near `now` (two
@@ -822,6 +861,7 @@ pub fn run_cli_at(
         ["add", name] => match store.enrol(name, Utc::now()) {
             Ok(enrolment) => {
                 let shown = writeln!(out, "{}", *enrolment.uri).and_then(|()| out.flush());
+                warn_unconfirmed(enrolment.durability, err);
                 if shown.is_err() {
                     let _ = writeln!(
                         err,
@@ -862,12 +902,13 @@ pub fn run_cli_at(
                 1
             }
         },
-        ["remove", name] => match store.remove(name) {
-            Ok(true) => {
+        ["remove", name] => match store.remove_saved(name) {
+            Ok((true, durability)) => {
                 let _ = writeln!(err, "Removed {name}.");
+                warn_unconfirmed(durability, err);
                 0
             }
-            Ok(false) => {
+            Ok((false, _)) => {
                 let _ = writeln!(err, "ferrowarden approver: there is no approver {name}");
                 1
             }
@@ -880,22 +921,24 @@ pub fn run_cli_at(
                 1
             }
         },
-        ["unlock", name] => match store.unlock(name) {
-            Ok(Some(true)) => {
+        ["unlock", name] => match store.unlock_saved(name) {
+            Ok((Some(true), durability)) => {
                 let _ = writeln!(
                     err,
                     "Unlocked {name}: its wrong-code count is cleared. The server picks this up at once."
                 );
+                warn_unconfirmed(durability, err);
                 0
             }
-            Ok(Some(false)) => {
+            Ok((Some(false), durability)) => {
                 let _ = writeln!(
                     err,
                     "{name} was not locked: its wrong-code count is cleared anyway."
                 );
+                warn_unconfirmed(durability, err);
                 0
             }
-            Ok(None) => {
+            Ok((None, _)) => {
                 let _ = writeln!(err, "ferrowarden approver: there is no approver {name}");
                 1
             }
@@ -912,6 +955,17 @@ pub fn run_cli_at(
             let _ = writeln!(err, "{usage}");
             2
         }
+    }
+}
+
+/// Tell the person at the command line that a change is made but not
+/// confirmed on disk.
+fn warn_unconfirmed(durability: Durability, err: &mut dyn io::Write) {
+    if durability.is_uncertain() {
+        let _ = writeln!(
+            err,
+            "ferrowarden approver: the store is written, but its directory could not be synced: after a power failure the previous store may come back. Check the disk, and check this change is still there after the restart."
+        );
     }
 }
 

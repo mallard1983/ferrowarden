@@ -171,7 +171,7 @@ docker compose stop ferrowarden
 docker compose run --rm --no-deps ferrowarden keys untag-sha256
 ```
 
-`keys untag-sha256` runs in the Ferrowarden image you already run, as the same user and with the same configuration, so it reads the key file at `keys_file` and nothing else is given to another program. It runs only with Ferrowarden stopped: the server holds a lock on the key file (`agent_keys.json.lock` beside it) while it runs, and the command refuses with "Ferrowarden is running with this key file; stop it first" rather than race a save of the server. It reads the file once, as startup does (a file that does not load is refused and left as it was), writes each key made before 0.4.0 with its bare SHA-256 hex as 0.3.x wrote it, and changes nothing else: the policies stay as they are. The new file is written the way Ferrowarden always writes it, to a new owner-only (0600) file beside the old one, renamed over it in one step. It prints how many keys it found and how many are from before 0.4.0, and writes nothing when no entry in the file is tagged `sha256:` (whatever its layout), so running it twice is harmless. Then start 0.3.x: the keys made by 0.3.x work, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
+`keys untag-sha256` runs in the Ferrowarden image you already run, as the same user and with the same configuration, so it reads the key file at `keys_file` and nothing else is given to another program. It runs only with Ferrowarden stopped: the server holds a lock on the key file (`agent_keys.json.lock` beside it) while it runs, and the command refuses with "Ferrowarden is running with this key file; stop it first" rather than race a save of the server. It reads the file once, as startup does (a file that does not load is refused and left as it was), writes each key made before 0.4.0 with its bare SHA-256 hex as 0.3.x wrote it, and changes nothing else: the policies stay as they are. The new file is written the way Ferrowarden always writes it, to a new owner-only (0600) file beside the old one, renamed over it in one step. It prints how many keys it found and how many are from before 0.4.0, and writes nothing when no entry in the file is tagged `sha256:` (whatever its layout), so running it twice is harmless. Each run syncs the key file's directory (Unix), whether or not it wrote: if it warns that the directory could not be synced, the file may not survive a power failure, so check the disk and run it again, and start 0.3.x only after a run without that warning. Then start 0.3.x: the keys made by 0.3.x work, with their current policies. Keys created after the upgrade (`sha384:`) load but never authenticate in 0.3.x: revoke them there and create new ones.
 
 ### Staged rollout with scoped keys
 
@@ -449,11 +449,25 @@ curl https://<ferrowarden-host>:3000/v1/admin/status \
   "vault_backend": "native",
   "credential_count": 12,
   "agent_key_count": 2,
-  "managed_collection": { "configured": false, "usable": false }
+  "managed_collection": { "configured": false, "usable": false },
+  "stores_unconfirmed": []
 }
 ```
 
-`managed_collection` says whether agents can create credentials ([managed-credentials.md](managed-credentials.md)): with a collection set it has its `name`, `id` and `usable`, or the `reason` it cannot be written to.
+`managed_collection` says whether agents can create credentials ([managed-credentials.md](managed-credentials.md)): with a collection set it has its `name`, `id` and `usable`, or the `reason` it cannot be written to. `stores_unconfirmed` is normally empty; see the next section.
+
+### A save that is not confirmed on disk
+
+Ferrowarden saves a store (the agent keys, the approvers, the local accounts, the SSH targets, the reminders' date, the KV id key) by writing a temporary file, renaming it over the store and, on Unix, syncing its directory and each directory above it on the same device (it stops where the device number changes; a bind mount of a directory from the same device as its parent does not stop it, so the directories above it must be readable too), so that the rename (and any directory the save made) survives a power failure. The start syncs the directory of every store it uses (the local accounts only with the admin UI and `ui.local_accounts` on), and refuses one it cannot open or sync. It takes the lock of each store it uses while it does (the local accounts only with `ui.local_accounts` on), so an `approver` or `ui-account` command that is saving at that moment finishes first and its change is synced too; a change such a command makes after the start is its own to confirm, and the command warns when its sync fails. If the disk starts failing **while the server runs**, only that last sync may fail. The change is then in effect (a revoked key is revoked now, in memory and in the file), so the save is not reported as an error, but after a power failure the **previous version of the file may come back**: a revoked agent key returning is the case that matters.
+
+You are told in four places:
+
+- the admin API answer of the change carries `"durability": "uncertain"` ([api-reference.md](api-reference.md#admin-endpoints)), and the change's [event](events.md#a-save-that-is-not-confirmed) has the detail `durability: "uncertain"` (absent when the save is confirmed);
+- `GET /v1/admin/status` lists the store in `stores_unconfirmed`, and the admin UI's status page shows an **Unconfirmed saves** warning, until the next save of that store is confirmed. A restart empties the list: at start Ferrowarden syncs every store directory (and refuses to start if it cannot), so whatever survived the restart is on disk from then on;
+- `ferrowarden_store_sync_failures_total{store}` counts every such save ([metrics.md](metrics.md)): alert on `increase(...[5m]) > 0`;
+- the log has a warning naming the file.
+
+What to do: check the disk and the volume (`dmesg`, the SMART status, free space, a read-only remount). Once the disk is healthy, a later save of the store confirms it: any change to it, such as a policy change that does nothing new, or the next key you create. **After the next restart, check that the change is still there**: that a key you revoked is not in `GET /v1/admin/keys`, and a target you removed is not in `GET /v1/admin/ssh/targets`. If it came back, make the change again. Changes made with `ferrowarden approver`, `ui-account`, `keys untag-sha256` or `ssh-targets remove` inside the container say so on standard error instead, since they run as a separate process.
 
 A `locked: true` response means all proxy requests are failing. Unlock the vault (manual mode) or check the startup logs for why the file-mode unlock failed.
 

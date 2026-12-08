@@ -7,6 +7,7 @@ mod create;
 mod digest;
 #[cfg(test)]
 mod docs_tests;
+mod durability;
 mod error;
 mod events;
 mod generate;
@@ -450,6 +451,10 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    // Now that no offline command can be writing a store (they take the lock
+    // held above), make whatever the last run left on disk durable, so the
+    // empty `stores_unconfirmed` this run starts with is true.
+    config.sync_store_dirs()?;
 
     let ca_status =
         pki::ca_file_status(config.vault.ca_file_in_use(), std::time::SystemTime::now());

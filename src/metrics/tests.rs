@@ -42,6 +42,7 @@ fn snapshot() -> Snapshot {
             (crate::ssh::TargetClass::Read, "mlkem768x25519-sha256", 4),
             (crate::ssh::TargetClass::Write, "curve25519-sha256", 1),
         ],
+        store_sync_failures: vec![("agent_keys", 2), ("ssh_targets", 0)],
         approvals_pending: 2,
         approval_grants: 1,
         rotation: crate::reminders::Counts {
@@ -176,6 +177,7 @@ fn every_family_is_registered_with_the_right_type() {
         ("ferrowarden_event_sink_failures", "counter"),
         ("ferrowarden_tls_key_exchanges", "counter"),
         ("ferrowarden_ssh_key_exchanges", "counter"),
+        ("ferrowarden_store_sync_failures", "counter"),
         ("ferrowarden_metrics_events_dropped", "counter"),
         ("ferrowarden_notifications", "counter"),
         ("ferrowarden_ui_sessions", "gauge"),
@@ -248,6 +250,7 @@ fn series_carry_exactly_the_documented_labels() {
         labels("ferrowarden_ssh_key_exchanges_total"),
         ["kex", "target_class"]
     );
+    assert_eq!(labels("ferrowarden_store_sync_failures_total"), ["store"]);
     assert!(labels("ferrowarden_agent_keys").is_empty());
     assert_eq!(
         labels("ferrowarden_notifications_total"),
@@ -342,6 +345,13 @@ fn scrape_time_values_come_from_the_snapshot() {
         ("target_class=\"write\",kex=\"curve25519-sha256\"", 1.0),
     ] {
         let name = format!("ferrowarden_ssh_key_exchanges_total{{{series}}}");
+        assert_eq!(value(&text, &name), Some(want), "{series}");
+    }
+    for (series, want) in [
+        ("store=\"agent_keys\"", 2.0),
+        ("store=\"ssh_targets\"", 0.0),
+    ] {
+        let name = format!("ferrowarden_store_sync_failures_total{{{series}}}");
         assert_eq!(value(&text, &name), Some(want), "{series}");
     }
     for (series, want) in [

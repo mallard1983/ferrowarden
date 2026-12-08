@@ -318,7 +318,7 @@ fn the_state_file_sits_next_to_the_agent_keys() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(Some(&dir.path().join("agent_keys.json")));
     assert_eq!(store.load(), None, "no file yet");
-    store.save(day(2026, 11, 29)).unwrap();
+    let _ = store.save(day(2026, 11, 29)).unwrap();
     assert!(dir.path().join(STATE_FILE_NAME).is_file());
     assert_eq!(store.load(), Some(day(2026, 11, 29)));
     // A new store reads it back (a restart).
@@ -351,7 +351,7 @@ fn a_corrupt_or_foreign_state_file_is_no_record() {
         assert_eq!(store.load(), None, "case {i}");
     }
     // Saving over a corrupt file repairs it.
-    store.save(day(2026, 11, 29)).unwrap();
+    let _ = store.save(day(2026, 11, 29)).unwrap();
     assert_eq!(store.load(), Some(day(2026, 11, 29)));
 }
 
@@ -369,8 +369,8 @@ fn an_unreadable_state_file_is_no_record() {
 fn the_state_file_is_written_atomically_and_privately() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(Some(&dir.path().join("agent_keys.json")));
-    store.save(day(2026, 11, 28)).unwrap();
-    store.save(day(2026, 11, 29)).unwrap();
+    let _ = store.save(day(2026, 11, 28)).unwrap();
+    let _ = store.save(day(2026, 11, 29)).unwrap();
     // No temporary file is left behind: only the state file is there.
     let files: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -575,7 +575,7 @@ async fn a_missed_day_is_covered_by_the_next_check() {
     // The last completed check was the day before yesterday, on the 27th. An
     // item due in six days had its 7-day stage on the 28th, the day that was
     // missed.
-    state.reminders.store().save(day(2026, 11, 27)).unwrap();
+    let _ = state.reminders.store().save(day(2026, 11, 27)).unwrap();
     fake(&state).add_item_with("six_days", |e| {
         *e = due_in("six", 6, RotationRule::Date);
     });

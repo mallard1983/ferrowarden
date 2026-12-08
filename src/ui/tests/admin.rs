@@ -1015,7 +1015,7 @@ async fn api_events_carry_via_api() {
         via: Via::Api,
     };
     key_service::list_keys(&h.app, c).await;
-    key_service::revoke_key(&h.app, c, &id).await.unwrap();
+    let _ = key_service::revoke_key(&h.app, c, &id).await.unwrap();
     for a in ["key_create", "key_list", "key_revoke"] {
         assert_eq!(via(&h.events_of(a)[0]), "api", "{a}");
     }

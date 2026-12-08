@@ -148,10 +148,21 @@ impl IdKey {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let key = Self::random()?;
+                // An unconfirmed save is counted, listed (`kv_keys`) and
+                // logged, and has no caller to tell: the key is in use now,
+                // and if a power failure takes the file back, the next start
+                // makes a new key (new ids, as for a start without a key
+                // file).
                 // data-inventory: kv-id-key-file
-                crate::keys::write_atomic(&path, &key.0[..]).map_err(|e| {
-                    FerroError::Config(format!("cannot write {} ({:?})", path.display(), e.kind()))
-                })?;
+                let _durability =
+                    crate::keys::write_atomic(crate::durability::Store::KvKeys, &path, &key.0[..])
+                        .map_err(|e| {
+                            FerroError::Config(format!(
+                                "cannot write {} ({:?})",
+                                path.display(),
+                                e.kind()
+                            ))
+                        })?;
                 Ok(key)
             }
             Err(e) => Err(FerroError::Config(format!(

@@ -168,6 +168,10 @@ No code, link token or secret is part of these fields. They are event details on
 
 The key and audit events (`key_create`, `key_list`, `key_revoke`, `key_policy_change`, `policy_preview`, `audit_read`) carry `ferrowarden.details.via`: `"api"` when the request came through the JSON admin API, `"ui"` when the operator used the [admin UI](admin-ui.md). Both paths run the same code, so the rest of the event is identical. The [SSH target](api-reference.md#ssh-targets) events carry it too; the admin UI does not manage targets yet, so today it is always `api`. `audit_read` also has `details.filtered: true` when the UI filtered the list. Tokens are never part of any event.
 
+### A save that is not confirmed
+
+A change to a store is saved by renaming a new file into place and then syncing the directory. When only that last sync fails, the change is in effect but a power failure may bring the previous version back. The change's event is still a success, and carries `details.durability: "uncertain"`. The detail is **absent** when the save is confirmed, so its presence is the signal. It is on `key_create`, `key_policy_change` and `key_revoke`, on `ssh_target_create`, `ssh_target_change` and `ssh_target_delete`, and on `approver_enrol`, `approver_remove` and `approver_unlocked` (the [admin UI](admin-ui.md)'s Approvers page); the admin API answers of the key and target events say the same (`"durability": "uncertain"`, [api-reference.md](api-reference.md#admin-endpoints)). Every such save is also counted in `ferrowarden_store_sync_failures_total{store}` and the store is listed in `stores_unconfirmed` of `GET /v1/admin/status` until a later save of it is confirmed. What to do: [operations.md](operations.md#a-save-that-is-not-confirmed-on-disk).
+
 Authentication happens **before** the request body is looked at. A caller without a valid key therefore gets `401` and an `agent_auth` / `admin_auth` event, never a parse error or a `request_rejected` event.
 
 ### Rate limiting is aggregated

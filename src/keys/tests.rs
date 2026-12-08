@@ -56,7 +56,7 @@ fn a_key_file_written_by_release_0_3_loads_and_is_saved_tagged() {
     let keys = load(&path).unwrap();
     assert_eq!(keys[0].token_hash, legacy_hash_token("old-token"));
     // The next save writes it tagged, and it loads the same again.
-    save(&path, &keys).unwrap();
+    let _ = save(&path, &keys).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     let tagged_line = format!("\"token_hash\": \"sha256:{bare}\"");
     assert!(text.contains(&tagged_line), "{text}");
@@ -136,7 +136,7 @@ fn save_and_load_roundtrip() {
         },
     ];
 
-    save(&path, &keys).unwrap();
+    let _ = save(&path, &keys).unwrap();
     let loaded = load(&path).unwrap();
 
     assert_eq!(loaded.len(), 2);
@@ -150,7 +150,7 @@ fn save_is_atomic_tmp_file_cleaned_up() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("keys.json");
 
-    save(&path, &[]).unwrap();
+    let _ = save(&path, &[]).unwrap();
 
     assert!(path.exists(), "key file should exist after save");
     let entries = std::fs::read_dir(dir.path()).unwrap().count();
@@ -161,8 +161,8 @@ fn save_is_atomic_tmp_file_cleaned_up() {
 fn a_key_file_named_tmp_survives_save() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("keys.tmp");
-    save(&path, &[]).unwrap();
-    save(&path, &[]).unwrap();
+    let _ = save(&path, &[]).unwrap();
+    let _ = save(&path, &[]).unwrap();
     assert!(load(&path).unwrap().is_empty());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
@@ -212,9 +212,9 @@ fn save_overwrites_existing_file() {
         create: None,
         rotate: None,
     }];
-    save(&path, &v1).unwrap();
+    let _ = save(&path, &v1).unwrap();
 
-    save(&path, &[]).unwrap();
+    let _ = save(&path, &[]).unwrap();
     let loaded = load(&path).unwrap();
     assert!(
         loaded.is_empty(),
@@ -385,7 +385,7 @@ fn policy_roundtrips_and_is_always_written_explicitly() {
         Utc::now(),
         &policy,
     )];
-    save(&path, &keys).unwrap();
+    let _ = save(&path, &keys).unwrap();
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(
         raw.contains("\"credentials\"") && raw.contains("\"methods\""),
@@ -457,7 +457,7 @@ fn approval_roundtrips_and_a_changed_policy_writes_it() {
     )
     .unwrap();
     let mut key = StoredKey::new("i".into(), "n".into(), hash_token("t"), Utc::now(), &policy);
-    save(&path, std::slice::from_ref(&key)).unwrap();
+    let _ = save(&path, std::slice::from_ref(&key)).unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("\"approval\""));
@@ -533,7 +533,7 @@ fn create_roundtrips_and_a_changed_policy_writes_it() {
     )
     .unwrap();
     let mut key = StoredKey::new("i".into(), "n".into(), hash_token("t"), Utc::now(), &policy);
-    save(&path, std::slice::from_ref(&key)).unwrap();
+    let _ = save(&path, std::slice::from_ref(&key)).unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("\"create\""));
@@ -608,7 +608,7 @@ fn rotate_roundtrips_and_a_changed_policy_writes_it() {
     )
     .unwrap();
     let mut key = StoredKey::new("i".into(), "n".into(), hash_token("t"), Utc::now(), &policy);
-    save(&path, std::slice::from_ref(&key)).unwrap();
+    let _ = save(&path, std::slice::from_ref(&key)).unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("\"rotate\""));
@@ -624,7 +624,7 @@ fn rotate_roundtrips_and_a_changed_policy_writes_it() {
 #[test]
 fn a_path_without_a_file_name_is_refused_and_touches_nothing() {
     // `..` names no file.
-    let err = write_atomic(Path::new(".."), b"data").unwrap_err();
+    let err = write_atomic(Store::AgentKeys, Path::new(".."), b"data").unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
 
@@ -633,10 +633,10 @@ fn a_bare_file_name_is_written_in_the_current_directory() {
     // No parent to create: the temporary file goes next to it, in ".". A name
     // of this test's own, removed afterwards.
     let name = format!("fw-test-write-atomic-{}", uuid::Uuid::new_v4().simple());
-    let wrote = write_atomic(Path::new(&name), b"data");
+    let wrote = write_atomic(Store::AgentKeys, Path::new(&name), b"data");
     let read = std::fs::read(&name);
     let _ = std::fs::remove_file(&name);
-    wrote.unwrap();
+    assert_eq!(wrote.unwrap(), Durability::Confirmed);
     assert_eq!(read.unwrap(), b"data");
 }
 
@@ -666,7 +666,7 @@ fn a_key_file_with_an_old_and_a_new_key(path: &Path) -> String {
         at,
         &policy,
     );
-    save(path, &[old, new]).unwrap();
+    let _ = save(path, &[old, new]).unwrap();
     legacy_hash_token("old-token")
         .strip_prefix("sha256:")
         .unwrap()
@@ -685,7 +685,8 @@ fn untag_sha256_writes_the_old_keys_as_0_3_wrote_them_and_keeps_the_rest() {
         Untagged {
             keys: 2,
             sha256: 1,
-            written: true
+            written: true,
+            durability: Durability::Confirmed
         }
     );
 
@@ -894,19 +895,120 @@ fn a_symlinked_or_hard_linked_key_file_is_refused() {
 /// The rename is what makes a write happen: when the directory cannot be
 /// synced afterwards (here it cannot be opened: write and search permission,
 /// no read), the write still counts as done, so a caller that goes on to
-/// update its memory (a revoked key) keeps it in step with the file.
+/// update its memory (a revoked key) keeps it in step with the file. The save
+/// says it is not confirmed, is counted and listed, and the next confirmed
+/// save of the store takes it off the list.
 #[cfg(unix)]
 #[test]
 fn a_directory_that_cannot_be_synced_does_not_undo_a_done_write() {
     use std::os::unix::fs::PermissionsExt;
+    let _serial = crate::durability::test_lock();
+    let count = |name: &str| {
+        crate::durability::failure_counts()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap()
+            .1
+    };
     let dir = tempfile::tempdir().unwrap();
     let place = dir.path().join("keys");
     std::fs::create_dir(&place).unwrap();
-    let path = place.join("agent_keys.json");
-    write_atomic(&path, b"[1]").unwrap();
+    let path = place.join("approvers.json");
+    assert_eq!(
+        write_atomic(Store::Approvers, &path, b"[1]").unwrap(),
+        Durability::Confirmed
+    );
+    let before = count("approvers");
     std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o300)).unwrap();
-    let written = write_atomic(&path, b"[2]");
+    // Root, or a process with CAP_DAC_OVERRIDE, opens and syncs the directory
+    // anyway: then no save is uncertain, and there is nothing to test.
+    if std::fs::File::open(&place).is_ok() {
+        std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let written = write_atomic(Store::Approvers, &path, b"[2]");
     std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(written.is_ok(), "{written:?}");
+    assert_eq!(written.unwrap(), Durability::Uncertain);
     assert_eq!(std::fs::read(&path).unwrap(), b"[2]");
+    assert_eq!(count("approvers"), before + 1);
+    assert!(crate::durability::unconfirmed().contains(&"approvers"));
+    // Another store is not touched.
+    assert!(!crate::durability::unconfirmed().contains(&"reminders"));
+
+    assert_eq!(
+        write_atomic(Store::Approvers, &path, b"[3]").unwrap(),
+        Durability::Confirmed
+    );
+    assert!(!crate::durability::unconfirmed().contains(&"approvers"));
+    assert_eq!(count("approvers"), before + 1, "a count never goes back");
+}
+
+/// A directory the save makes is an entry in its parent, and that entry has
+/// to reach the disk as well: here the new `a/b` is made inside a directory
+/// that can be written but not opened, so its entry cannot be synced and the
+/// save is not confirmed, although `a/b` itself syncs.
+#[cfg(unix)]
+#[test]
+fn a_new_directory_whose_parent_cannot_be_synced_is_not_confirmed() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = crate::durability::test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().join("base");
+    std::fs::create_dir(&place).unwrap();
+    let path = place.join("a").join("b").join("reminders.json");
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // Root, or a process with CAP_DAC_OVERRIDE, opens and syncs the directory
+    // anyway: then no save is uncertain, and there is nothing to test.
+    if std::fs::File::open(&place).is_ok() {
+        std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let written = write_atomic(Store::Reminders, &path, b"[1]");
+    // The next save makes no directory, but the entry of `a` in `base` is
+    // still not on disk: it stays uncertain until `base` syncs.
+    let again = write_atomic(Store::Reminders, &path, b"[1]");
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(written.unwrap(), Durability::Uncertain);
+    assert_eq!(again.unwrap(), Durability::Uncertain);
+    assert_eq!(std::fs::read(&path).unwrap(), b"[1]");
+
+    // Made in a directory that syncs, the same save is confirmed.
+    let other = dir.path().join("c").join("d").join("reminders.json");
+    assert_eq!(
+        write_atomic(Store::Reminders, &other, b"[2]").unwrap(),
+        Durability::Confirmed
+    );
+    // The first path is not cleared by the second: each file has its entry.
+    assert!(crate::durability::unconfirmed().contains(&"reminders"));
+    assert_eq!(
+        write_atomic(Store::Reminders, &path, b"[3]").unwrap(),
+        Durability::Confirmed
+    );
+    assert!(!crate::durability::unconfirmed().contains(&"reminders"));
+}
+
+/// A directory the process may read but not search (`0600`) hides whether its
+/// child exists: the check reports that error on the child, rather than take
+/// the child for absent and check only the readable directory above it.
+#[cfg(unix)]
+#[test]
+fn an_ancestor_that_cannot_be_searched_is_reported_not_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    let store = blocked.join("child");
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Root, or a process with CAP_DAC_OVERRIDE, searches it anyway: then the
+    // child is simply absent, and there is nothing to test.
+    let searchable =
+        !std::fs::metadata(&store).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+    let result = open_dir_chain(&store);
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if searchable {
+        return;
+    }
+    let (failed, e) = result.unwrap_err();
+    assert_eq!(failed, store);
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
 }

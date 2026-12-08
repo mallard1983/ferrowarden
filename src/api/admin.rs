@@ -164,7 +164,9 @@ pub async fn list_keys(
 /// DELETE /v1/admin/keys/{id}
 ///
 /// Revoke an agent key by id. Removes from in-memory map and rewrites the
-/// key file without the revoked entry. Admin auth required.
+/// key file without the revoked entry. The answer has `"durability":
+/// "uncertain"` when the key file's save is not confirmed on disk: the key is
+/// revoked, but may come back after a power failure. Admin auth required.
 pub async fn revoke_key(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
@@ -176,22 +178,25 @@ pub async fn revoke_key(
         ctx: &ctx,
         via: Via::Api,
     };
-    key_service::revoke_key(&state, caller, &id).await?;
-    Ok(Json(serde_json::json!({ "status": "revoked", "id": id })))
+    let (_, durability) = key_service::revoke_key(&state, caller, &id).await?;
+    let mut body = serde_json::json!({ "status": "revoked", "id": id });
+    durability.tag(&mut body);
+    Ok(Json(body))
 }
 
 /// PATCH /v1/admin/keys/{id}
 ///
 /// Replace the policy fields that are present in the body; fields left out are
 /// unchanged. `null` and an empty body are rejected. Takes effect for the very
-/// next request. Admin auth required.
+/// next request. The answer has `"durability": "uncertain"` when the key
+/// file's save is not confirmed on disk. Admin auth required.
 pub async fn patch_key(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
     headers: HeaderMap,
     Path(id): Path<String>,
     body: Result<StrictJson<PatchKeyRequest>, FerroError>,
-) -> FerroResult<Json<KeySummary>> {
+) -> FerroResult<Json<serde_json::Value>> {
     const ENDPOINT: &str = "/v1/admin/keys/{id}";
     authenticate_admin(&state, &ctx, &headers, ENDPOINT)?;
     let req = match body {
@@ -226,7 +231,10 @@ pub async fn patch_key(
         },
     )
     .await?;
-    Ok(Json(change.summary))
+    let mut body =
+        serde_json::to_value(&change.summary).map_err(|e| FerroError::Internal(e.to_string()))?;
+    change.durability.tag(&mut body);
+    Ok(Json(body))
 }
 
 /// POST /v1/admin/keys/{id}/preview
@@ -338,8 +346,9 @@ pub async fn get_audit(
 
 /// GET /v1/admin/status
 ///
-/// Return vault lock state, the vault backend, the credential count and
-/// whether payment cards are switched on (`cards_enabled`).
+/// Return vault lock state, the vault backend, the credential count,
+/// whether payment cards are switched on (`cards_enabled`) and the stores
+/// whose last save is not confirmed on disk (`stores_unconfirmed`).
 /// Admin auth required.
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
@@ -367,6 +376,10 @@ pub async fn get_status(
         // `vault.allow_cards`, fixed at startup: agents can use payment cards,
         // each use with a human's approval of that exact request.
         "cards_enabled": state.config.vault.allow_cards,
+        // The stores whose last save was renamed into place but whose
+        // directory could not be synced: a power failure may bring the
+        // previous version back. Empty when all is confirmed.
+        "stores_unconfirmed": crate::durability::unconfirmed(),
     });
     // The KV backend adds its mount and how long its token has left. Never
     // the token or the address.
