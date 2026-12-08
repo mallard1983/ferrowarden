@@ -814,15 +814,17 @@ paths:
     post:
       operationId: sshExec
       tags: [agent]
-      summary: Run a command on an SSH target (refused for now)
+      summary: Run a command on an SSH target (nothing runs yet)
       description: |
-        **This operation refuses every request today.** A request that passes the checks before the rules (the key, the body, the command, the placeholders, the target and the key's policy) is answered `501` with `code` `ssh_not_available`; one that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run either way: no connection is made to the target, no credential is read from the vault, and the vault is not asked for the target's SSH key. SSH execution waits for the rule engine (#19), the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
+        **Nothing runs yet.** A command that the target's rules refuse gets its own `403` (`ssh_command_forbidden`, `ssh_path_protected` or `ssh_no_rule`, below). A command that a rule allows still gets `501` with `code` `ssh_not_available`, and a request that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run in any case: no connection is made to the target, no credential is read from the vault, and the vault is not asked for the target's SSH key. SSH execution waits for the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
 
-        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules (`501` today).
+        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules, in this order: the commands Ferrowarden never allows (`403` `ssh_command_forbidden`), the target's protected paths (`403` `ssh_path_protected`), then the target's rules, the first that matches (no match: `403` `ssh_no_rule`; a match: `501` today).
+
+        A target allows nothing until a rule allows it. A rule matches `argv` element by element, so quoting in a request cannot slip past it; a request with `stdin` matches only a rule that takes stdin. None of the three `403` answers repeats any text of `argv`.
 
         Output is **scrubbed before it is cut**: every credential value substituted into `stdin`, in every form a forward scrubs, and the general credential patterns, are removed from all of each stream, and then each stream is cut to the operator's response limit (`truncated`). A run that produces more than 16 MiB is withheld whole. Output that is not UTF-8 is returned as base64.
 
-        Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. It records the number of arguments after the program and no text of `argv`, the program included: a literal secret there could not be recognised, so secrets belong in `stdin` placeholders. Once rules exist it will name the rule that matched and the program as the operator's rule names it. A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
+        Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. It records the number of arguments after the program and no text of `argv`, the program included: a literal secret there could not be recognised, so secrets belong in `stdin` placeholders. When a rule matched, it records which one: its place in the target's list, the text the operator wrote in it, and its kind. A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
       security:
         - agentKey: []
       requestBody:
@@ -868,7 +870,7 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           description: |
-            The agent key's policy does not cover a credential of the request: the target's SSH key item (the message names the target, not the vault item) or one in `stdin`. The answer is the same whether or not the credential exists. When a run is possible, `ssh_refused` with `reason` `protected_container` or `uid0` also answers `403`: the wrapper on the target ran nothing.
+            The agent key's policy does not cover a credential of the request: the target's SSH key item (the message names the target, not the vault item) or one in `stdin`. The answer is the same whether or not the credential exists. Or the rules refuse the command, with `code` `ssh_command_forbidden` (one of the forms Ferrowarden never allows, whatever the rules say: a shell with `-c`, `sudo`, a program that runs another program, `find -exec`, `docker exec` and the like), `ssh_path_protected` (an argument names a path the target protects) or `ssh_no_rule` (no rule of the target allows it). None of these messages holds any text of the request. When a run is possible, `ssh_refused` with `reason` `protected_container` or `uid0` also answers `403`: the wrapper on the target ran nothing.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -880,6 +882,14 @@ paths:
                 outOfScope:
                   value:
                     error: Credential the key of SSH target docker1-ro is not available to this agent key
+                noRule:
+                  value:
+                    error: "No rule of SSH target docker1-ro allows this command: a target allows only what one of its rules names. Ask the operator to add a rule. Nothing was run and nothing was sent to the target."
+                    code: ssh_no_rule
+                pathProtected:
+                  value:
+                    error: An argument of the command names a path that the target protects. Nothing was run and nothing was sent to the target.
+                    code: ssh_path_protected
         "404":
           $ref: "#/components/responses/SshTargetNotFound"
         "409":
@@ -919,7 +929,7 @@ paths:
               example: Rate limit exceeded. See the Retry-After header.
         "501":
           description: |
-            `ssh_not_available`: SSH execution is not available yet. This is the answer to every well-formed request from a known target that the key's policy covers, and nothing was run or sent. It does not depend on the key or the request: retrying or changing the command does not help.
+            `ssh_not_available`: SSH execution is not available yet. This is the answer to a well-formed request, from a known target that the key's policy covers, for a command one of the target's rules allows; nothing was run or sent. Retrying does not help.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -930,7 +940,7 @@ paths:
               examples:
                 notAvailable:
                   value:
-                    error: "SSH execution is not available yet: it needs the rule engine (#19), the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target."
+                    error: "SSH execution is not available yet: it needs the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target."
                     code: ssh_not_available
         "503":
           description: |
@@ -1943,9 +1953,9 @@ paths:
       tags: [admin]
       summary: Make an SSH target
       description: |
-        Makes a target: a name, the host, port and user, the vault item that holds its SSH key, and one or more pinned host keys. A host key is never learned on first use, and no endpoint fetches a server's key: pin the key you checked.
+        Makes a target: a name, the host, port and user, the vault item that holds its SSH key, and one or more pinned host keys, and optionally its `rules` and `protected_paths`. A host key is never learned on first use, and no endpoint fetches a server's key: pin the key you checked. A target with no rules allows no command.
 
-        Refused with `400` (the message says why): a user of `root`, a host that is not a host, a pin that is not an OpenSSH public key line, a `profile` lower than the `ssh` class of `[crypto]`, a pin the effective profile does not allow (the message names its fingerprint and the profile). Refused with `409` `ssh_target_conflict`: a name that is taken (without regard to case), or a host and user that another target has.
+        Refused with `400` (the message says why): a user of `root`, a host that is not a host, a pin that is not an OpenSSH public key line, a `profile` lower than the `ssh` class of `[crypto]`, a pin the effective profile does not allow (the message names its fingerprint and the profile), a rule that is not valid argv or that would allow a command Ferrowarden never allows (the message names the rule by its place, `rules[1]`), a protected path pattern that is not valid (`protected_paths[0]`). Refused with `409` `ssh_target_conflict`: a name that is taken (without regard to case), or a host and user that another target has.
 
         Recorded as an `ssh_target_create` event that names who made it and the pins as fingerprints.
 
@@ -1996,7 +2006,7 @@ paths:
       tags: [admin]
       summary: Change an SSH target
       description: |
-        Replaces the fields present in the body (`host`, `port`, `user`, `key`, `host_keys` as a whole list, `profile`); a field that is left out is unchanged. `{}` is rejected, and so is `null`, except that `"profile": null` removes the target's own profile. The result is checked as a new target is. The name cannot change.
+        Replaces the fields present in the body (`host`, `port`, `user`, `key`, `host_keys`, `rules` and `protected_paths` each as a whole list, `profile`); a field that is left out is unchanged. `{}` is rejected, and so is `null`, except that `"profile": null` removes the target's own profile. The result is checked as a new target is. The name cannot change.
 
         A target defined in the configuration file (`[[ssh.targets]]`) cannot be changed here: `409` `ssh_target_read_only`.
 
@@ -2310,6 +2320,9 @@ components:
             - ssh_target_changed
             - ssh_targets_busy
             - ssh_not_available
+            - ssh_command_forbidden
+            - ssh_path_protected
+            - ssh_no_rule
             - ssh_placeholder_in_argv
             - ssh_refused
             - ssh_failed
@@ -3285,7 +3298,7 @@ components:
     SshTarget:
       type: object
       description: An SSH target. SSH execution is not available yet; a target can be defined and listed, and nothing runs on it.
-      required: [name, host, port, user, key, host_keys, host_key_fingerprints, profile, effective_profile, source, created_at, version, key_state, class]
+      required: [name, host, port, user, key, host_keys, host_key_fingerprints, profile, effective_profile, rules, protected_paths, source, created_at, version, key_state, class]
       properties:
         name:
           type: string
@@ -3323,6 +3336,16 @@ components:
           type: string
           enum: [compatible, cnsa1, cnsa2]
           description: What the target connects with, the stricter of the `ssh` class of `[crypto]` and `profile`.
+        rules:
+          type: array
+          description: What an agent may run on the target, in the order the first match decides. Empty allows nothing.
+          items:
+            $ref: "#/components/schemas/SshRule"
+        protected_paths:
+          type: array
+          description: Absolute path patterns that no command may name as an argument, each protecting the path and everything under it.
+          items:
+            type: string
         source:
           type: string
           enum: [config, api]
@@ -3349,6 +3372,27 @@ components:
           description: Whether using the key is free (`read`) or held for approval (`write`, the item has `ferrowarden_approval`). Read from the key item each time, never stored. `null` unless `key_state` is `ssh_key`.
         durability:
           $ref: "#/components/schemas/Durability"
+    SshRule:
+      type: object
+      additionalProperties: false
+      required: [allow]
+      description: |
+        One rule of a target. `allow` is a command written as a shell would take a plain line, and is matched against the request's `argv` one element at a time. Words are separated by white space; `'...'` is literal; `"..."` is literal but for `\"` and `\\`; quotes join with the text next to them. Unquoted `;` `|` `&` `<` `>` `$` `` ` `` `(` `)` `{` `}` and a backslash outside double quotes are refused (rules are argv, not shell). An unquoted `*` alone is exactly one argument of any value, an unquoted `**` alone (the last word only) is any number of arguments, none included; anything else, a quoted `"*"` or a `*` inside a word included, is a literal. The program (first word) is written out. At most 64 words and 4096 bytes. A rule that would allow a command Ferrowarden never allows (a shell or interpreter without an absolute script path, `sudo`, `env`, `xargs` and the like, `awk`, `find` with `-exec` or `-delete`, `docker exec`, `git -c`) is refused when the target is saved.
+      properties:
+        allow:
+          type: string
+          maxLength: 4096
+          examples:
+            - terraform -chdir=/srv/iac/sgc plan
+            - ls **
+        kind:
+          type: string
+          enum: [read, write]
+          description: "Left out, `write`: a rule is a write unless it is marked `read`. Always present in answers. `null` is rejected."
+        stdin:
+          type: boolean
+          default: false
+          description: Whether the command may be sent `stdin`. A request with `stdin` matches only a rule that says so. A shell or interpreter rule cannot take it.
     CreateSshTargetRequest:
       type: object
       additionalProperties: false
@@ -3382,6 +3426,18 @@ components:
           type: string
           enum: [compatible, cnsa1, cnsa2]
           description: A profile at least as strict as the `ssh` class of `[crypto]`. Left out, the class's. `null` is rejected.
+        rules:
+          type: array
+          maxItems: 256
+          description: The target's rules. Left out, none (the target allows nothing).
+          items:
+            $ref: "#/components/schemas/SshRule"
+        protected_paths:
+          type: array
+          maxItems: 256
+          description: "Absolute path patterns, at most 4096 bytes each, with no `.` or `..` component. A component is a name, `*` (exactly one component of any name) or `**` (zero or more components; a whole component only). A pattern protects the path and everything under it; `/` and `/**` are refused."
+          items:
+            type: string
     PatchSshTargetRequest:
       type: object
       additionalProperties: false
@@ -3394,6 +3450,8 @@ components:
         - required: [key]
         - required: [host_keys]
         - required: [profile]
+        - required: [rules]
+        - required: [protected_paths]
       properties:
         host:
           type: string
@@ -3418,6 +3476,18 @@ components:
             - "null"
           enum: [compatible, cnsa1, cnsa2, null]
           description: A profile at least as strict as the `ssh` class of `[crypto]`. `null` removes the target's own profile (the only field for which `null` is accepted).
+        rules:
+          type: array
+          maxItems: 256
+          description: The whole list of rules, which replaces the old one; `[]` removes them all.
+          items:
+            $ref: "#/components/schemas/SshRule"
+        protected_paths:
+          type: array
+          maxItems: 256
+          description: The whole list of protected path patterns, which replaces the old one.
+          items:
+            type: string
         base:
           type: string
           description: The target's `version` as you read it; nothing is changed (`409` `ssh_target_changed`) if it is no longer that version. Not a change by itself, and `null` is rejected.
@@ -3663,6 +3733,9 @@ components:
         - ssh_target_conflict
         - ssh_target_changed
         - ssh_not_available
+        - ssh_command_forbidden
+        - ssh_path_protected
+        - ssh_no_rule
         - ssh_refused
         - ssh_failed
     SecurityEvent:
