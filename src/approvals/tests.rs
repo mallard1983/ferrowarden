@@ -1978,10 +1978,22 @@ fn ssh_check_as_is(
     items: &[&str],
     now: DateTime<Utc>,
 ) -> Check {
+    ssh_check_gens(s, key, Gens::default(), d, items, now)
+}
+
+/// [`ssh_check_as_is`] for a request authenticated with `gens`.
+fn ssh_check_gens(
+    s: &Arc<ApprovalStore>,
+    key: &str,
+    gens: Gens,
+    d: &SshDetail,
+    items: &[&str],
+    now: DateTime<Utc>,
+) -> Check {
     let l = Limits::default();
     let ask = SshAsk {
         key_id: key,
-        gens: Gens::default(),
+        gens,
         key_name: "agent",
         request_id: "req-1",
         detail: d,
@@ -2002,11 +2014,23 @@ fn ssh_once(
     fingerprint: &str,
     now: DateTime<Utc>,
 ) -> Check<ApprovedBy> {
+    ssh_once_gens(s, key, Gens::default(), d, fingerprint, now)
+}
+
+/// [`ssh_once`] for a request authenticated with `gens`.
+fn ssh_once_gens(
+    s: &Arc<ApprovalStore>,
+    key: &str,
+    gens: Gens,
+    d: &SshDetail,
+    fingerprint: &str,
+    now: DateTime<Utc>,
+) -> Check<ApprovedBy> {
     let l = Limits::default();
     live(s, d);
     let ask = SshOnceAsk {
         key_id: key,
-        gens: Gens::default(),
+        gens,
         key_name: "agent",
         request_id: "req-1",
         fingerprint,
@@ -2858,13 +2882,13 @@ fn a_woken_request_is_told_the_target_changed_when_the_change_removed_its_approv
     let (id, _, _g) = pending_id(ssh_check(&s, "k1", &scope_d, &["a"], t0()));
     approve(&s, &id, 30, t0());
     assert!(matches!(
-        s.covering_grants("k1", &scope, &required, t0() + secs(1)),
+        s.covering_grants("k1", s.generations("k1"), &scope, &required, t0() + secs(1)),
         Ok(Some(_))
     ));
     s.ssh_target_changed("docker1", Some("v1"), Some("v2"));
     assert_eq!(
-        s.covering_grants("k1", &scope, &required, t0() + secs(1)),
-        Err(TargetStale)
+        s.covering_grants("k1", s.generations("k1"), &scope, &required, t0() + secs(1)),
+        Err(Stale::Target)
     );
 }
 
@@ -2878,11 +2902,11 @@ fn a_woken_one_shot_is_told_the_target_changed_and_otherwise_keeps_its_fallback(
     // An identical retry used it first: the waiter finds nothing, and the
     // target has not changed: the fallback (ask again).
     assert!(s
-        .consume_woken("k1", "fp-x", target, t0() + secs(1))
+        .consume_woken("k1", s.generations("k1"), "fp-x", target, t0() + secs(1))
         .unwrap()
         .is_some());
     assert_eq!(
-        s.consume_woken("k1", "fp-x", target, t0() + secs(1)),
+        s.consume_woken("k1", s.generations("k1"), "fp-x", target, t0() + secs(1)),
         Ok(None)
     );
     // Approved again, and then the target changes: the approval is removed,
@@ -2891,11 +2915,78 @@ fn a_woken_one_shot_is_told_the_target_changed_and_otherwise_keeps_its_fallback(
     approve_create(&s, &id, t0() + secs(2));
     s.ssh_target_changed("docker1", Some("v1"), Some("v2"));
     assert_eq!(
-        s.consume_woken("k1", "fp-y", target, t0() + secs(3)),
-        Err(TargetStale)
+        s.consume_woken("k1", s.generations("k1"), "fp-y", target, t0() + secs(3)),
+        Err(Stale::Target)
     );
     // A kind with no target is never stale.
-    assert_eq!(s.consume_woken("k1", "fp-z", None, t0()), Ok(None));
+    assert_eq!(
+        s.consume_woken("k1", s.generations("k1"), "fp-z", None, t0()),
+        Ok(None)
+    );
+}
+
+#[test]
+fn a_woken_request_never_uses_a_grant_given_after_a_clear_it_did_not_see() {
+    let s = store();
+    let d = ssh_detail_at("docker1", "v1", false);
+    let scope = d.scope();
+    let required = req(&["a"]);
+    // Checked (and held) before the key's policy changed.
+    let stale = s.generations("k1");
+    let (id, _, _g) = pending_id(ssh_check(&s, "k1", &d, &["a"], t0()));
+    approve(&s, &id, 30, t0());
+    s.clear_key("k1");
+    // A newer request, checked against the new policy, is approved a grant
+    // of the same scope before the first one looks.
+    live(&s, &d);
+    let fresh = s.generations("k1");
+    let (id, _, _g2) = pending_id(ssh_check_gens(&s, "k1", fresh, &d, &["a"], t0() + secs(1)));
+    approve(&s, &id, 30, t0() + secs(1));
+    let at = t0() + secs(2);
+    assert!(matches!(
+        s.covering_grants("k1", s.generations("k1"), &scope, &required, at),
+        Ok(Some(_))
+    ));
+    assert_eq!(
+        s.covering_grants("k1", stale, &scope, &required, at),
+        Err(Stale::Key)
+    );
+    // The vault locked (and unlocked) meanwhile: the same.
+    let before_lock = s.generations("k1");
+    s.clear_all();
+    assert_eq!(
+        s.covering_grants("k1", before_lock, &scope, &required, at),
+        Err(Stale::Vault)
+    );
+}
+
+#[test]
+fn a_woken_one_shot_is_not_used_by_a_request_checked_before_a_clear() {
+    let s = store();
+    let once_d = ssh_detail_at("docker1", "v1", true);
+    let target = Some(("docker1", "v1"));
+    let stale = s.generations("k1");
+    s.clear_key("k1");
+    // Approved for a request checked after the clear (same fingerprint).
+    let fresh = s.generations("k1");
+    let (id, _, _g) = pending_id(ssh_once_gens(&s, "k1", fresh, &once_d, "fp-k", t0()));
+    approve_create(&s, &id, t0());
+    assert_eq!(
+        s.consume_woken("k1", stale, "fp-k", target, t0() + secs(1)),
+        Err(Stale::Key)
+    );
+    // Not used up by the refusal: the request checked after the clear gets it.
+    assert!(s
+        .consume_woken("k1", s.generations("k1"), "fp-k", target, t0() + secs(1))
+        .unwrap()
+        .is_some());
+    // A kind with no target and a vault locked since: refused too.
+    let before_lock = s.generations("k1");
+    s.clear_all();
+    assert_eq!(
+        s.consume_woken("k1", before_lock, "fp-z", None, t0()),
+        Err(Stale::Vault)
+    );
 }
 
 // ── The reasons of the approval-request event ────────────────────────────────

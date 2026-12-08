@@ -1343,10 +1343,32 @@ pub enum Check<G = Vec<ApprovedBy>> {
     },
 }
 
-/// The SSH target version an approval was for is not the target's live one
-/// (it changed, or the target was deleted) any more.
+/// Why a request woken by an approval may not use it: what it was checked
+/// against changed while it waited, after the approval was given.
 #[derive(Debug, PartialEq, Eq)]
-pub struct TargetStale;
+pub enum Stale {
+    /// The SSH target version the approval was for is not the target's live
+    /// one (it changed, or the target was deleted) any more.
+    Target,
+    /// The agent key was revoked or its policy changed: a grant or one-shot
+    /// found now was given against the new policy, not the one this request
+    /// was checked with.
+    Key,
+    /// The vault was locked (and perhaps unlocked again) since the request
+    /// was authenticated.
+    Vault,
+}
+
+impl Stale {
+    /// The refusal the agent gets for it.
+    fn error(self) -> FerroError {
+        match self {
+            Stale::Target => FerroError::SshTargetSuperseded,
+            Stale::Key => FerroError::AgentKeyChanged,
+            Stale::Vault => FerroError::VaultLocked,
+        }
+    }
+}
 
 /// The approval is not pending (decided, expired or cleared): 409.
 #[derive(Debug, PartialEq, Eq)]
@@ -1962,23 +1984,22 @@ impl ApprovalStore {
 
     /// The grants that cover every one of `required` for the key in `scope`
     /// (taken together, under one lock): `Ok(None)` when an item has no live
-    /// grant, and [`TargetStale`] when the scope is an SSH target version
-    /// that is not the live one (read under the same lock as the lookup, so a request
-    /// woken by an approval that retirement then removed is told the target
-    /// changed, not that the approval is still pending).
+    /// grant, and [`Stale`] when the key or the vault was cleared since `gens`
+    /// was captured, or the scope is an SSH target version that is not the
+    /// live one. All read under the same lock as the lookup, so a request
+    /// woken by an approval is never let through by a grant given after a
+    /// clear it did not see, and one whose approval a target change removed
+    /// is told the target changed, not that the approval is still pending.
     pub fn covering_grants(
         &self,
         key_id: &str,
+        gens: Gens,
         scope: &Scope,
         required: &Required,
         now: DateTime<Utc>,
-    ) -> Result<Option<Vec<ApprovedBy>>, TargetStale> {
+    ) -> Result<Option<Vec<ApprovedBy>>, Stale> {
         let inner = self.lock();
-        if let Some((target, version)) = scope.ssh_target() {
-            if inner.is_stale(target, version) {
-                return Err(TargetStale);
-            }
-        }
+        inner.stale_on_wake(key_id, gens, scope.ssh_target())?;
         let by = required
             .keys()
             .map(|item| {
@@ -2000,28 +2021,28 @@ impl ApprovalStore {
         required: &Required,
         now: DateTime<Utc>,
     ) -> Option<Vec<ApprovedBy>> {
-        self.covering_grants(key_id, scope, required, now)
+        let gens = self.generations(key_id);
+        self.covering_grants(key_id, gens, scope, required, now)
             .unwrap_or(None)
     }
 
     /// [`consume_create`](Self::consume_create) for a request woken by the
     /// approval of an operation on `ssh` (the SSH target and version, `None`
-    /// for another kind): the retirement of that version is read under the
-    /// same lock as the consumption, so an approved one-shot that retirement
-    /// removed is reported as [`TargetStale`] and not as merely missing.
+    /// for another kind): the key's and the vault's generations and the
+    /// target's live version are read under the same lock as the consumption,
+    /// so a one-shot approved after a clear this request did not see is never
+    /// used by it, and one that a target change removed is reported as
+    /// [`Stale::Target`] and not as merely missing.
     pub fn consume_woken(
         &self,
         key_id: &str,
+        gens: Gens,
         fingerprint: &str,
         ssh: Option<(&str, &str)>,
         now: DateTime<Utc>,
-    ) -> Result<Option<ApprovedBy>, TargetStale> {
+    ) -> Result<Option<ApprovedBy>, Stale> {
         let mut inner = self.lock();
-        if let Some((target, version)) = ssh {
-            if inner.is_stale(target, version) {
-                return Err(TargetStale);
-            }
-        }
+        inner.stale_on_wake(key_id, gens, ssh)?;
         Ok(inner.consume_create(key_id, fingerprint, now))
     }
 
@@ -2532,6 +2553,25 @@ impl Inner {
         }
     }
 
+    /// What changed since a woken request was checked: the vault, the key, or
+    /// the SSH target version (`ssh`), in that order.
+    fn stale_on_wake(
+        &self,
+        key_id: &str,
+        gens: Gens,
+        ssh: Option<(&str, &str)>,
+    ) -> Result<(), Stale> {
+        match self.stale::<()>(key_id, gens) {
+            Some(Check::VaultLocked) => return Err(Stale::Vault),
+            Some(_) => return Err(Stale::Key),
+            None => {}
+        }
+        match ssh {
+            Some((target, version)) if self.is_stale(target, version) => Err(Stale::Target),
+            _ => Ok(()),
+        }
+    }
+
     /// Is this version of the SSH target not the one it has now (it changed,
     /// or the target was deleted or is unknown)?
     fn is_stale(&self, target: &str, version: &str) -> bool {
@@ -2790,13 +2830,14 @@ async fn gate_grant(
                     // lock: retirement removes the grant, and then the
                     // answer is that the target changed, not that the
                     // approval is pending.
-                    match store.covering_grants(&agent.id, scope, required, Utc::now()) {
+                    match store.covering_grants(&agent.id, agent.gens, scope, required, Utc::now())
+                    {
                         Ok(Some(by)) => Ok(Passed {
                             result: GateResult::ApprovedWhileWaiting,
                             by,
                         }),
                         Ok(None) => Err(FerroError::ApprovalPending { id: view.id }),
-                        Err(TargetStale) => Err(FerroError::SshTargetSuperseded),
+                        Err(stale) => Err(stale.error()),
                     }
                 }
                 Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
@@ -3106,10 +3147,10 @@ async fn gate_one_shot(
                     // whose target version stopped being the live one meanwhile (the
                     // retirement removed the approval) is told so, read
                     // under the same lock as the consumption.
-                    match store.consume_woken(&agent.id, fingerprint, ssh, Utc::now()) {
+                    match store.consume_woken(&agent.id, agent.gens, fingerprint, ssh, Utc::now()) {
                         Ok(Some(by)) => Ok(by),
                         Ok(None) => Err(FerroError::ApprovalPending { id: view.id }),
-                        Err(TargetStale) => Err(FerroError::SshTargetSuperseded),
+                        Err(stale) => Err(stale.error()),
                     }
                 }
                 Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
