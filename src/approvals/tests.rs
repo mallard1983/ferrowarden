@@ -2129,7 +2129,12 @@ fn an_open_ssh_grant_approval_is_reused_per_scope_and_is_not_an_http_one() {
     }
     // An HTTP request for the same item name is not it either.
     let http = Ask::new("k1", "https://pve.example.com:8006/x");
-    let (other, created, _g) = pending_id(http.check(&s, &["vault_ro"], &cfg(), t0()));
+    let roomy = ApprovalConfig {
+        max_pending_per_key: 50,
+        max_requests_per_key_per_hour: 1000,
+        ..cfg()
+    };
+    let (other, created, _g) = pending_id(http.check(&s, &["vault_ro"], &roomy, t0()));
     assert!(created && other != id);
     // The pending view of a grant shows `ssh` and no origin, method or URL.
     let json = s.get(&id, t0()).unwrap().to_json();
