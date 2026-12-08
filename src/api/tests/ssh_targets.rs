@@ -1086,3 +1086,43 @@ async fn the_change_event_of_the_largest_policy_fits_one_datagram() {
     let event = events[0].to_string();
     assert!(event.len() + 512 <= 65_507, "{}", event.len());
 }
+
+/// At start each target of the configuration file is reported once, with
+/// its policy and version, so an `ssh_exec` event's `target_version` can be
+/// matched with the policy that decided after the file has changed. A
+/// target the API made is not: it has its own change events.
+#[tokio::test]
+async fn targets_of_the_configuration_file_are_reported_at_start_with_their_policy() {
+    let key = ed25519();
+    let (app, state) = build_configured("", 1000, None, |c: &mut Config| {
+        configured(&key)(c);
+        c.ssh.targets[0].rules = vec![serde_json::from_value(json!({"allow": "uptime"})).unwrap()];
+        c.ssh.targets[0].protected_paths = vec!["/srv/app/.env".into()];
+    });
+    let (s, _) = create(&app, &body("made", "made.lab", "agent", &ed25519())).await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    assert_eq!(
+        crate::api::ssh_targets::report_config_targets_at_startup(&state),
+        1
+    );
+    let events = events_of(&state, "ssh_target_loaded");
+    assert_eq!(events.len(), 1);
+    let e = &events[0];
+    assert_eq!(e["event"]["type"], json!(["info"]));
+    let d = details(e);
+    assert_eq!(d["by"], "config");
+    assert_eq!(d["target"], "from-toml");
+    assert_eq!(d["after"]["rules"][0]["allow"], "uptime");
+    assert_eq!(d["after"]["protected_paths"], json!(["/srv/app/.env"]));
+    assert_eq!(
+        d["after"]["version"],
+        state
+            .ssh_targets
+            .get("from-toml")
+            .unwrap()
+            .version()
+            .as_str()
+    );
+    assert_eq!(d["after"]["host_keys"], json!([fingerprint(&key)]));
+}

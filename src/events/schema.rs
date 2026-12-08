@@ -97,12 +97,13 @@ pub enum Action {
     SshTargetChange,
     SshTargetDelete,
     SshExec,
+    SshTargetLoaded,
 }
 
 impl Action {
     /// Every action, in the order the audit view lists them. Keep in step
     /// with the enum: the `all_actions_are_listed` test counts the variants.
-    pub const ALL: [Action; 52] = [
+    pub const ALL: [Action; 53] = [
         Action::Forward,
         Action::CredentialsList,
         Action::AgentAuth,
@@ -155,6 +156,7 @@ impl Action {
         Action::SshTargetChange,
         Action::SshTargetDelete,
         Action::SshExec,
+        Action::SshTargetLoaded,
     ];
 
     /// The action whose wire name (`as_str`) is `name`.
@@ -215,6 +217,7 @@ impl Action {
             Action::SshTargetCreate => "ssh_target_create",
             Action::SshTargetChange => "ssh_target_change",
             Action::SshTargetDelete => "ssh_target_delete",
+            Action::SshTargetLoaded => "ssh_target_loaded",
             Action::SshExec => "ssh_exec",
         }
     }
@@ -267,7 +270,8 @@ impl Action {
             | Action::ApproverUnlocked
             | Action::SshTargetCreate
             | Action::SshTargetChange
-            | Action::SshTargetDelete => "iam",
+            | Action::SshTargetDelete
+            | Action::SshTargetLoaded => "iam",
             Action::VaultLock
             | Action::VaultSync
             | Action::Startup
@@ -342,6 +346,7 @@ impl Action {
             Action::SshTargetCreate => "SSH target creation",
             Action::SshTargetChange => "SSH target change",
             Action::SshTargetDelete => "SSH target removal",
+            Action::SshTargetLoaded => "SSH target of the configuration file",
             Action::SshExec => "SSH command",
         }
     }
@@ -400,6 +405,7 @@ impl Action {
             Action::SshTargetCreate => "SSH target created",
             Action::SshTargetChange => "SSH target changed",
             Action::SshTargetDelete => "SSH target removed",
+            Action::SshTargetLoaded => "SSH target loaded from the configuration file",
             Action::SshExec => "SSH command ran",
         }
     }
@@ -1095,7 +1101,10 @@ impl SecurityEvent {
             Action::SessionUse => vec!["access"],
             Action::SessionExpire => vec!["end"],
             Action::VaultLock => vec!["change"],
-            Action::VaultSync | Action::EventsDropped | Action::NotifyTest => vec!["info"],
+            Action::VaultSync
+            | Action::EventsDropped
+            | Action::NotifyTest
+            | Action::SshTargetLoaded => vec!["info"],
             Action::RotationDue
             | Action::RotationOverdue
             | Action::RotationPending

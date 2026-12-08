@@ -3817,6 +3817,7 @@ components:
                 - ssh_target_change
                 - ssh_target_delete
                 - ssh_exec
+                - ssh_target_loaded
             category:
               type: array
               items:

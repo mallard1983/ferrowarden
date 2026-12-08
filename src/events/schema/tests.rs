@@ -77,6 +77,7 @@ fn all_actions_are_listed() {
             Action::SshTargetChange => 49,
             Action::SshTargetDelete => 50,
             Action::SshExec => 51,
+            Action::SshTargetLoaded => 52,
         }
     }
     for (i, a) in Action::ALL.into_iter().enumerate() {

@@ -186,6 +186,41 @@ fn event_shape(t: &Target) -> Value {
     })
 }
 
+/// One `ssh_target_loaded` event for each target of the configuration file,
+/// at start: the configuration's targets never pass through the admin API,
+/// so this is what puts their policy (rules, protected paths) and version in
+/// the audit stream, for an `ssh_exec` event's `target_version` to be
+/// matched against after the file changes. Each event has the same shape as
+/// a change event's `after`, so it fits one datagram for the same reason
+/// ([`targets::MAX_POLICY_BYTES`]). Returns how many were reported.
+pub fn report_config_targets_at_startup(state: &AppState) -> usize {
+    let class = state.ssh_targets.class_profile();
+    let listed = match state.ssh_targets.list() {
+        Ok(all) => all,
+        // The start checked the store just before; if it fails now, the
+        // targets cannot be used either, and the log says why.
+        Err(e) => {
+            log_unavailable(&e);
+            return 0;
+        }
+    };
+    let mut reported = 0;
+    for t in listed
+        .iter()
+        .filter(|t| t.source == targets::Source::Config)
+    {
+        state.events.emit(
+            SecurityEvent::new(Action::SshTargetLoaded)
+                .detail_str("by", "config")
+                .detail_str("target", &t.name)
+                .detail("effective_profile", t.effective_profile(class).name())
+                .detail("after", event_shape(t)),
+        );
+        reported += 1;
+    }
+    reported
+}
+
 /// A store failure as the error a caller gets. The log has the detail of an
 /// unavailable store; the caller does not.
 pub(crate) fn api_error(e: StoreError) -> FerroError {
