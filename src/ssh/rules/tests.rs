@@ -2,9 +2,10 @@
 //! protected paths and `match_rule` as a whole.
 
 use super::forbidden::{
-    self, AWK_PROGRAMS, CONTAINER_RUNTIMES, CONTAINER_VERBS, FIND_ACTIONS, GIT_LONG_OPTIONS,
-    GIT_UPLOAD_PACK_COMMANDS, INTERPRETERS, INTERPRETER_PREFIXES, PRIVILEGE_PROGRAMS,
-    RUNNER_PROGRAMS, SHELLS,
+    self, CONTAINER_RUNTIMES, CONTAINER_VERBS, EDITOR_PROGRAMS, FIND_ACTIONS, GIT_CODE_SUBCOMMANDS,
+    GIT_COMPANIONS, GIT_EXEC_OPTIONS, GIT_LONG_OPTIONS, GIT_UPLOAD_PACK_COMMANDS, INTERPRETERS,
+    INTERPRETER_PREFIXES, PRIVILEGE_PROGRAMS, PROGRAM_ARG_PROGRAMS, RSYNC_LONG_OPTIONS,
+    RUNNER_PROGRAMS, SCP_SFTP_LETTERS, SHELLS, TAR_LONG_OPTIONS, ZIP_LONG_OPTIONS,
 };
 use super::lang::{self, Tok, MAX_ALLOW_BYTES, MAX_TOKENS};
 use super::paths::{self, PathPattern, MAX_PATTERNS, MAX_PATTERN_BYTES};
@@ -432,7 +433,34 @@ fn the_lists_are_what_the_documentation_says() {
             "ssh",
         ]
     );
-    assert_eq!(AWK_PROGRAMS, ["awk", "gawk", "mawk", "nawk"]);
+    assert_eq!(PROGRAM_ARG_PROGRAMS, ["awk", "gawk", "mawk", "nawk", "sed"]);
+    assert_eq!(
+        EDITOR_PROGRAMS,
+        ["vi", "vim", "nvim", "view", "ex", "ed", "emacs", "less", "more", "man"]
+    );
+    assert_eq!(GIT_EXEC_OPTIONS, ["--exec", "--extcmd", "--tool"]);
+    assert_eq!(
+        GIT_CODE_SUBCOMMANDS,
+        ["filter-branch", "filter-repo", "config"]
+    );
+    assert_eq!(
+        GIT_COMPANIONS,
+        [("bisect", "run"), ("submodule", "foreach")]
+    );
+    assert_eq!(
+        TAR_LONG_OPTIONS,
+        [
+            "--to-command",
+            "--checkpoint-action",
+            "--use-compress-program",
+            "--info-script",
+            "--new-volume-script",
+            "--rsh-command"
+        ]
+    );
+    assert_eq!(RSYNC_LONG_OPTIONS, ["--rsh", "--rsync-path"]);
+    assert_eq!(SCP_SFTP_LETTERS, ['S', 'o', 'F', 'D']);
+    assert_eq!(ZIP_LONG_OPTIONS, ["--unzip-command"]);
     assert_eq!(
         SHELLS,
         ["sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh", "ash"]
@@ -536,12 +564,160 @@ fn program_runners_are_refused_as_rules_and_as_requests() {
 }
 
 #[test]
-fn awk_is_refused_outright() {
-    for p in AWK_PROGRAMS {
+fn awk_and_sed_are_refused_outright() {
+    for p in PROGRAM_ARG_PROGRAMS {
         assert_refused_everywhere(p, &[]);
         // There is no script-file form to allow.
         assert_refused_everywhere(p, &["/opt/x.awk"]);
         assert_refused_everywhere(p, &["-f", "/opt/x.awk"]);
+    }
+}
+
+#[test]
+fn editors_and_pagers_are_refused_as_programs() {
+    for p in EDITOR_PROGRAMS {
+        assert_refused_everywhere(p, &[]);
+        assert_refused_everywhere(p, &["/etc/hosts"]);
+    }
+}
+
+/// Both layers: the rule with these literals is refused when saved, and the
+/// same words as a request are refused too.
+fn assert_words_refused(line: &str) {
+    let e = refused(line);
+    assert!(e.contains("never allows"), "{line}: {e}");
+    let words: Vec<String> = line.split(' ').map(String::from).collect();
+    assert!(forbidden::check_request(&words, false).is_err(), "{line}");
+}
+
+fn assert_words_allowed(line: &str) {
+    rule(line);
+    let words: Vec<String> = line.split(' ').map(String::from).collect();
+    assert!(forbidden::check_request(&words, false).is_ok(), "{line}");
+}
+
+#[test]
+fn git_subcommands_and_options_that_run_code_are_refused() {
+    for bad in [
+        "git rebase -x id main",
+        "git rebase -xid main",
+        "git rebase --exec id main",
+        "git rebase --ex=id main",
+        "git bisect run ./t.sh",
+        "git submodule foreach id",
+        "git filter-branch --tree-filter x",
+        "git filter-repo --path x",
+        "git config core.pager sh",
+        "git config --global alias.x !id",
+        "git -cfoo=bar log",
+        "git log -cc",
+        "git difftool -x id",
+        "git difftool --extcmd=id",
+        "git mergetool --tool=x",
+        "git mergetool --tool x",
+        "git difftool -t x",
+        "git mergetool -tx",
+        "/usr/bin/git rebase -x id",
+    ] {
+        assert_words_refused(bad);
+    }
+    for ok in [
+        "git rebase main",
+        "git rebase -i main",
+        "git bisect start",
+        "git bisect good",
+        "git submodule update",
+        "git difftool main",
+        "git log --oneline",
+        "git diff --stat",
+        "git status --porcelain",
+    ] {
+        assert_words_allowed(ok);
+    }
+    // A wildcard cannot fill them in.
+    let t = target(&["git **"], &[]);
+    for request in [
+        argv(&["git", "rebase", "-x", "id"]),
+        argv(&["git", "config", "core.pager", "sh"]),
+        argv(&["git", "bisect", "run", "x"]),
+    ] {
+        assert!(matches!(
+            match_rule(&t, &request, false),
+            Err(Refusal::Forbidden(_))
+        ));
+    }
+}
+
+#[test]
+fn tar_options_that_run_a_program_are_refused() {
+    for bad in [
+        "tar xf a.tar --to-command=id",
+        "tar xf a.tar --to-comm=id",
+        "tar cf a.tar x --checkpoint-action=exec=id",
+        "tar cf a.tar x --checkpoint-a=exec=id",
+        "tar cf a.tar x --use-compress-program=id",
+        "tar cf a.tar x --use-c=id",
+        "tar cf a.tar x --info-script=id",
+        "tar cf a.tar x --new-volume-script=id",
+        "tar cf a.tar x --rsh-command=id",
+        "tar -I prog -cf a.tar x",
+        "tar -Iprog -cf a.tar x",
+        "tar -cIf prog a.tar x",
+        "tar -F prog -cf a.tar x",
+        "tar -xvF prog",
+        "tar cIf prog out dir",
+        "tar cFf prog out dir",
+    ] {
+        assert_words_refused(bad);
+    }
+    for ok in [
+        "tar xf a.tar",
+        "tar -xzf a.tar -C /srv",
+        "tar tf a.tar",
+        "tar cf a.tar dir",
+    ] {
+        assert_words_allowed(ok);
+    }
+}
+
+#[test]
+fn rsync_scp_sftp_and_zip_options_that_run_a_program_are_refused() {
+    for bad in [
+        "rsync --rsh=ssh a b",
+        "rsync --rsh ssh a b",
+        "rsync --rs=x a b",
+        "rsync --rsync-path=x a b",
+        "rsync --rsync-p=x a b",
+        "rsync -e ssh a b",
+        "rsync -essh a b",
+        "rsync -ave ssh a b",
+        "scp -S prog a b",
+        "scp -o ProxyCommand=id a b",
+        "scp -oProxyCommand=id a b",
+        "scp -F cfg a b",
+        "scp -rS prog a b",
+        "sftp -S prog h",
+        "sftp -o x=y h",
+        "sftp -F c h",
+        "sftp -D x h",
+        "zip -TT id a.zip x",
+        "zip -T -TT id a.zip x",
+        "zip -TTid a.zip x",
+        "zip --unzip-command=id a.zip x",
+        "zip --unzip-c=id a.zip x",
+    ] {
+        assert_words_refused(bad);
+    }
+    for ok in [
+        "rsync -av a b",
+        "rsync --delete a b",
+        "scp -r a h:b",
+        "scp -P 22 a h:b",
+        "sftp -P 22 h",
+        "zip -r a.zip x",
+        "zip -T a.zip",
+    ] {
+        assert_words_allowed(ok);
     }
 }
 
@@ -1063,19 +1239,63 @@ fn the_program_is_not_a_path_argument() {
 }
 
 #[test]
-fn candidates_that_cannot_be_paths_are_not_looked_at_and_cost_stays_bounded() {
+fn an_argument_past_the_limits_is_refused_not_skipped() {
     let p = protected(&["/opt/stacks/*/.env"]);
-    // An argument far longer than a path, with a separator in every other
-    // byte: it is looked at without a blow-up and finds nothing.
-    let long = "=:".repeat(100_000);
-    assert!(!paths::names_protected_path(&p, &argv(&["cat", &long])));
-    // The path at the end of a long argument is still found.
+    // A protected path padded past the length of any path.
+    let padded = format!("/opt/stacks/a/{}.env", "./".repeat(3000));
+    assert!(padded.len() > 4096);
+    assert!(paths::names_protected_path(&p, &argv(&["cat", &padded])));
+    let option = format!("--file={padded}");
+    assert!(paths::names_protected_path(&p, &argv(&["cat", &option])));
+    // Any long argument is refused when the target has patterns, even one
+    // that names nothing.
+    let long = "x".repeat(5000);
+    assert!(paths::names_protected_path(&p, &argv(&["cat", &long])));
+    // More than 64 separators, with the path stuck after them all.
+    let many = format!("{}/opt/stacks/a/.env", "=".repeat(65));
+    assert!(paths::names_protected_path(&p, &argv(&["cat", &many])));
+    let many_but_clean = "a,".repeat(65);
+    assert!(paths::names_protected_path(
+        &p,
+        &argv(&["cat", &many_but_clean])
+    ));
+    // At the limits it is looked at as before.
+    let at_limit = "a,".repeat(32);
+    assert!(!paths::names_protected_path(&p, &argv(&["cat", &at_limit])));
+    let ok_len = "x".repeat(4096);
+    assert!(!paths::names_protected_path(&p, &argv(&["cat", &ok_len])));
+    // No patterns: no check, so no refusal for length.
+    assert!(!paths::names_protected_path(&[], &argv(&["cat", &long])));
+    // The path at the end of a long argument is still found, and costs stay
+    // bounded for an argument that is all separators.
     let tail = format!("{}=/opt/stacks/a/.env", "a=".repeat(30));
     assert!(paths::names_protected_path(&p, &argv(&["cat", &tail])));
-    // Many separators before the path, more than the suffix limit: the pieces
-    // between separators are still checked.
-    let many = format!("{}/opt/stacks/a/.env", "=".repeat(500));
-    assert!(paths::names_protected_path(&p, &argv(&["cat", &many])));
+    let all_separators = "=:".repeat(100_000);
+    assert!(paths::names_protected_path(
+        &p,
+        &argv(&["cat", &all_separators])
+    ));
+}
+
+#[test]
+fn a_home_relative_path_is_refused_like_a_leading_dotdot() {
+    let p = ["/opt/x"];
+    for arg in [
+        "~/x/.env",
+        "~user/.env",
+        "~",
+        "~x",
+        "--f=~/a",
+        "host:~/a",
+        "./~x",
+    ] {
+        assert!(hits(&p, &[arg]), "{arg}");
+    }
+    // Only a first component, and not for an absolute path.
+    for arg in ["a/~/b", "/srv/~/b", "x~y"] {
+        assert!(!hits(&p, &[arg]), "{arg}");
+    }
+    assert!(!hits(&[], &["~/x"]));
 }
 
 // ── match_rule ────────────────────────────────────────────────────────────────

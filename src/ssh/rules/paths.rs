@@ -34,11 +34,13 @@
 //! text after each `=`, `:` and `,` (`--file=/x`, `host:/x`, `if=/x`,
 //! `a,b=/x`); the pieces between those characters (`/x,/y`); and, for an
 //! argument that starts with `-`, the text from its first `/` (`-f/x`). A
-//! candidate longer than 4096 bytes is not looked at: no path that long can
-//! be opened, and the bound keeps the cost of a request in step with its
-//! size. Of the text after a separator only the last 64 are used, for the
-//! same reason (a path that itself holds more than 64 of `=`, `:` and `,` is
-//! not a thing to worry about).
+//! candidate longer than 4096 bytes, or an argument with more than 64 of
+//! `=`, `:` and `,`, **is refused** when the target has any pattern: the
+//! bounds keep the cost of a request in step with its size, and a protected
+//! path padded past them (`/opt/x/./././.../.env`) must not go unchecked.
+//! This over-refuses long arguments that merely hold many separators or are
+//! longer than a path (a large JSON or CSV argument, say): such data goes in
+//! stdin.
 //!
 //! * **An absolute candidate** is normalised lexically (`//` collapsed, `.`
 //!   dropped, `..` resolved and never above `/`) and refused when a pattern
@@ -49,7 +51,9 @@
 //!   refused when its first components could be the tail of a protected path
 //!   (`.env`, `app/.env` and `./secrets/x` against `/opt/stacks/*/.env` and
 //!   `/srv/**/secrets`). One that still starts with `..` after normalising
-//!   cannot be placed at all and is refused. This over-refuses on purpose:
+//!   cannot be placed at all and is refused, and so is one that starts with
+//!   `~` (`~/x`, `~user/x`): a home directory is not known either. This
+//!   over-refuses on purpose:
 //!   the cost is a command that needs a rule with an absolute path, and a
 //!   pattern that ends in `*` makes every one-word relative argument
 //!   refused.
@@ -258,7 +262,12 @@ fn normalize(path: &str) -> Normalized<'_> {
 }
 
 /// The texts of one argument that may be a path (see the module comment).
-fn candidates(arg: &str) -> Vec<&str> {
+///
+/// `None` when the argument cannot be read as paths within the limits (a
+/// candidate longer than [`MAX_CANDIDATE_BYTES`], or more than
+/// [`MAX_SUFFIXES`] separators): the caller refuses it, because padding a
+/// protected path past a limit must not get it unchecked.
+fn candidates(arg: &str) -> Option<Vec<&str>> {
     let seps: Vec<usize> = arg
         .char_indices()
         .filter(|(_, c)| matches!(c, '=' | ':' | ','))
@@ -273,7 +282,10 @@ fn candidates(arg: &str) -> Vec<&str> {
         start = i + 1;
     }
     base.push(&arg[start..]);
-    for &i in seps.iter().rev().take(MAX_SUFFIXES) {
+    if seps.len() > MAX_SUFFIXES {
+        return None;
+    }
+    for &i in seps.iter().rev() {
         base.push(&arg[i + 1..]);
     }
     // `-f/x`: an option with its value stuck to it.
@@ -286,8 +298,10 @@ fn candidates(arg: &str) -> Vec<&str> {
         }
         all.push(c);
     }
-    all.retain(|c| c.len() <= MAX_CANDIDATE_BYTES);
-    all
+    if all.iter().any(|c| c.len() > MAX_CANDIDATE_BYTES) {
+        return None;
+    }
+    Some(all)
 }
 
 /// Does any argument after the program of `argv` name a path that one of
@@ -297,10 +311,18 @@ pub fn names_protected_path(patterns: &[PathPattern], argv: &[String]) -> bool {
         return false;
     }
     for arg in argv.iter().skip(1) {
-        for candidate in candidates(arg) {
+        let Some(found) = candidates(arg) else {
+            return true;
+        };
+        for candidate in found {
             let path = normalize(candidate);
             if path.leading_dotdot {
                 // It starts above a directory this check does not know.
+                return true;
+            }
+            if !path.absolute && path.comps.first().is_some_and(|c| c.starts_with('~')) {
+                // A home directory (`~/x`, `~user/x`) this check does not
+                // know, like a leading `..`.
                 return true;
             }
             if path.comps.is_empty() {

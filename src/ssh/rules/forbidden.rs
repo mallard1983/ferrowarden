@@ -68,10 +68,18 @@ pub const RUNNER_PROGRAMS: &[&str] = &[
     "ssh",
 ];
 
-/// The awk family takes its program as the first operand, so a rule cannot
-/// tell the program from the data (`awk 'BEGIN{system("id")}'`). Refused
-/// outright, with no script-file form.
-pub const AWK_PROGRAMS: &[&str] = &["awk", "gawk", "mawk", "nawk"];
+/// Programs that take their program text as an argument, so a rule cannot
+/// tell the program from the data: the awk family (`awk 'BEGIN{system("id")}'`)
+/// and `sed` (GNU sed's `e` command and `s///e` run commands, `w` writes
+/// files). Refused outright, with no script-file form.
+pub const PROGRAM_ARG_PROGRAMS: &[&str] = &["awk", "gawk", "mawk", "nawk", "sed"];
+
+/// Editors and pagers. Each runs commands from its arguments or its input
+/// (`vim -c '!id'`, `less` and `man` shell escapes, `ed` and `ex` `!`), so
+/// none can be allowed, not even for a "read".
+pub const EDITOR_PROGRAMS: &[&str] = &[
+    "vi", "vim", "nvim", "view", "ex", "ed", "emacs", "less", "more", "man",
+];
 
 /// Shells. Allowed only as `shell /absolute/script [arguments]`: `-c` and a
 /// script on stdin would run text the rule never saw.
@@ -137,18 +145,75 @@ pub const GIT_LONG_OPTIONS: &[&str] = &[
     "--receive-pack",
 ];
 
+/// Long options of `git rebase` (`--exec`), `git difftool` and `git mergetool`
+/// (`--extcmd`, `--tool`) that run a program. Refused with the subcommand
+/// anywhere in argv, by abbreviation like [`GIT_LONG_OPTIONS`]. The short
+/// forms are `-x` (rebase, difftool, mergetool: any argument starting `-x`)
+/// and `-t` (difftool, mergetool: any argument starting `-t`).
+pub const GIT_EXEC_OPTIONS: &[&str] = &["--exec", "--extcmd", "--tool"];
+
+/// `git` subcommands that run code or write configuration that later runs
+/// code, refused wherever one stands in argv: `filter-branch` and
+/// `filter-repo` run commands per commit, and `config` can write
+/// `core.pager`, `core.sshCommand` or `alias.*` for a later run, so it is
+/// refused whole. Others are refused only with a companion word (see
+/// [`GIT_COMPANIONS`]).
+pub const GIT_CODE_SUBCOMMANDS: &[&str] = &["filter-branch", "filter-repo", "config"];
+
+/// `git` subcommand and the word that makes it run a program, both anywhere
+/// in argv: `bisect run`, `submodule foreach`.
+pub const GIT_COMPANIONS: &[(&str, &str)] = &[("bisect", "run"), ("submodule", "foreach")];
+
+/// `tar` long options that run a program. Refused by abbreviation (GNU tar
+/// accepts any unambiguous prefix). Also refused: any single-dash bundle
+/// holding `I` (`--use-compress-program`) or `F` (`--info-script`), and an
+/// old-style first argument without a dash holding either (`tar cIf prog`).
+/// Conservative: a bundle such as `-xF` or an argument like `-File` is refused
+/// too.
+pub const TAR_LONG_OPTIONS: &[&str] = &[
+    "--to-command",
+    "--checkpoint-action",
+    "--use-compress-program",
+    "--info-script",
+    "--new-volume-script",
+    "--rsh-command",
+];
+
+/// `rsync` long options that run a program, refused by abbreviation, and any
+/// single-dash bundle holding `e` (`-e`, `-essh`, `-ave`), which is
+/// `--rsh`. Conservative: `-e` anywhere in a bundle is refused, whatever else
+/// it means.
+pub const RSYNC_LONG_OPTIONS: &[&str] = &["--rsh", "--rsync-path"];
+
+/// Letters that, in a single-dash bundle of `scp` or `sftp`, name a program or
+/// configuration to use (`-S` the ssh program, `-o` any ssh option such as
+/// `ProxyCommand`, `-F` a config file, `-D` the sftp server). Neither has a
+/// long option for them.
+pub const SCP_SFTP_LETTERS: &[char] = &['S', 'o', 'F', 'D'];
+
+/// `zip` long option that runs a program (the unzip command of `-TT`),
+/// refused by abbreviation, together with any argument that starts `-TT`.
+pub const ZIP_LONG_OPTIONS: &[&str] = &["--unzip-command"];
+
 /// The `git` subcommands whose `-u` is the short form of `--upload-pack`.
 pub const GIT_UPLOAD_PACK_COMMANDS: &[&str] = &["clone", "fetch", "pull", "ls-remote"];
 
 const PRIVILEGE: Reason = "a program that runs as another user (sudo, doas, su, runuser, pkexec): there are no sudo rules in v0.5.0";
 const RUNNER: Reason = "a program that runs another program from its arguments (env, xargs, timeout, nohup, ssh and the like)";
-const AWK: Reason = "awk, which takes its program as an argument";
+const PROGRAM_ARG: Reason =
+    "awk or sed, which take their program as an argument (and can run commands)";
+const EDITOR: Reason = "an editor or pager (vi, vim, less, man and the like), which runs commands from its arguments or input";
+const TAR: Reason = "tar with an option that runs a program (--to-command, --checkpoint-action, --use-compress-program, --info-script, ... or -I, -F)";
+const RSYNC: Reason = "rsync with --rsh or --rsync-path, or -e, which run a program";
+const SCP_SFTP: Reason =
+    "scp or sftp with -S, -o, -F or -D, which name a program or ssh configuration to use";
+const ZIP: Reason = "zip with -TT or --unzip-command, which run a program";
 const INTERPRETER: Reason = "a shell or interpreter that is not run as `interpreter /absolute/script`: -c, -e, - or a script on stdin would run text no rule saw";
 const FIND: Reason = "find with an action that runs a program or writes files (-exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf, -fls)";
 const CONTAINER: Reason =
     "a container runtime with exec, attach, debug or cp (the container gate is #97)";
 const GIT: Reason =
-    "git with -c, --config-env, --exec-path, --upload-pack or --receive-pack, which run a program";
+    "git with an option or subcommand that runs a program (-c, config, --exec-path, --upload-pack, rebase --exec, bisect run, submodule foreach, filter-branch, difftool --extcmd, ...)";
 
 /// One word of what is being checked: a rule's literal, or what a wildcard of
 /// the rule could stand for.
@@ -179,14 +244,44 @@ fn is_interpreter(base: &str) -> bool {
         || INTERPRETER_PREFIXES.iter().any(|p| base.starts_with(p))
 }
 
-/// Is `option` (a git argument) one of [`GIT_LONG_OPTIONS`], or an
-/// abbreviation git would read as one?
-fn is_git_long_option(option: &str) -> bool {
+/// Is `arg` one of the long options in `longs`, or an abbreviation a program
+/// would read as one? Many programs (GNU getopt_long, git's parse-options)
+/// accept any unambiguous prefix, so any name of three or more characters
+/// (`--` and at least one letter) that is a prefix of a listed option counts.
+fn is_long_option(arg: &str, longs: &[&str]) -> bool {
     // `--upload-pack=x`: the name is what stands before the `=`.
-    let name = option.split('=').next().unwrap_or(option);
-    name.len() >= 3
-        && name.starts_with("--")
-        && GIT_LONG_OPTIONS.iter().any(|long| long.starts_with(name))
+    let name = arg.split('=').next().unwrap_or(arg);
+    name.len() >= 3 && name.starts_with("--") && longs.iter().any(|long| long.starts_with(name))
+}
+
+/// Is `arg` a single-dash bundle (`-xvf`, not `--long`) holding one of
+/// `letters`?
+fn bundle_has(arg: &str, letters: &[char]) -> bool {
+    arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg.chars().skip(1).any(|c| letters.contains(&c))
+}
+
+/// Does a `git` command line, as these literals, run a program?
+fn git_runs_code(lits: &[&str]) -> bool {
+    let has = |word: &str| lits.contains(&word);
+    // `-c` is git's `-c name=value`; git takes it alone, but a glued
+    // `-cname=value` is refused to be safe.
+    let short = |prefix: &str| {
+        lits.iter()
+            .any(|a| a.starts_with(prefix) && !a.starts_with("--"))
+    };
+    let upload_pack_short = short("-u") && GIT_UPLOAD_PACK_COMMANDS.iter().any(|c| has(c));
+    upload_pack_short
+        || short("-c")
+        || lits.iter().any(|a| is_long_option(a, GIT_LONG_OPTIONS))
+        || GIT_CODE_SUBCOMMANDS.iter().any(|c| has(c))
+        || GIT_COMPANIONS.iter().any(|(a, b)| has(a) && has(b))
+        || (has("rebase") && (short("-x") || lits.iter().any(|a| is_long_option(a, &["--exec"]))))
+        || ((has("difftool") || has("mergetool"))
+            && (short("-x")
+                || short("-t")
+                || lits.iter().any(|a| is_long_option(a, GIT_EXEC_OPTIONS))))
 }
 
 fn check(args: &[Arg<'_>], mode: Mode) -> Result<(), Reason> {
@@ -210,8 +305,11 @@ fn check(args: &[Arg<'_>], mode: Mode) -> Result<(), Reason> {
     if RUNNER_PROGRAMS.contains(&base) {
         return Err(RUNNER);
     }
-    if AWK_PROGRAMS.contains(&base) {
-        return Err(AWK);
+    if PROGRAM_ARG_PROGRAMS.contains(&base) {
+        return Err(PROGRAM_ARG);
+    }
+    if EDITOR_PROGRAMS.contains(&base) {
+        return Err(EDITOR);
     }
     if is_interpreter(base) {
         let script_ok = match mode {
@@ -236,14 +334,38 @@ fn check(args: &[Arg<'_>], mode: Mode) -> Result<(), Reason> {
     if CONTAINER_RUNTIMES.contains(&base) && literals.iter().any(|a| CONTAINER_VERBS.contains(a)) {
         return Err(CONTAINER);
     }
-    if base == "git" {
-        let upload_pack_short = literals.iter().any(|a| a.starts_with("-u"))
-            && literals
+    if base == "git" && git_runs_code(&literals) {
+        return Err(GIT);
+    }
+    if base == "tar" {
+        let old_style = literals
+            .first()
+            .is_some_and(|a| !a.starts_with('-') && a.contains(['I', 'F']));
+        if old_style
+            || literals
                 .iter()
-                .any(|a| GIT_UPLOAD_PACK_COMMANDS.contains(a));
-        if upload_pack_short || literals.iter().any(|a| *a == "-c" || is_git_long_option(a)) {
-            return Err(GIT);
+                .any(|a| bundle_has(a, &['I', 'F']) || is_long_option(a, TAR_LONG_OPTIONS))
+        {
+            return Err(TAR);
         }
+    }
+    if base == "rsync"
+        && literals
+            .iter()
+            .any(|a| bundle_has(a, &['e']) || is_long_option(a, RSYNC_LONG_OPTIONS))
+    {
+        return Err(RSYNC);
+    }
+    if (base == "scp" || base == "sftp") && literals.iter().any(|a| bundle_has(a, SCP_SFTP_LETTERS))
+    {
+        return Err(SCP_SFTP);
+    }
+    if base == "zip"
+        && literals
+            .iter()
+            .any(|a| a.starts_with("-TT") || is_long_option(a, ZIP_LONG_OPTIONS))
+    {
+        return Err(ZIP);
     }
     Ok(())
 }
