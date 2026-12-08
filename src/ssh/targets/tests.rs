@@ -1689,17 +1689,27 @@ fn a_lookup_returns_the_named_target_with_its_policy() {
     assert_eq!(got.protected.len(), 1);
 }
 
-/// A target's policy is bounded as a whole, so its change event (before and
-/// after) fits one syslog datagram.
+/// A target's policy is bounded by its size as an event writes it, escaping
+/// and rule members included: rules made of quotes, which double when
+/// escaped, reach the limit with far fewer raw bytes.
 #[test]
-fn a_target_policy_is_bounded_as_a_whole() {
-    let word = "x".repeat(100);
-    let allows: Vec<String> = (0..MAX_POLICY_BYTES / 103 + 1)
-        .map(|_| format!("ls {word}"))
-        .collect();
-    let refs: Vec<&str> = allows.iter().map(String::as_str).collect();
-    let e = refused(&with_rules(&refs, &[]), Profile::Compatible);
-    assert!(e.contains("more than a target may"), "{e}");
-    let fits: Vec<&str> = refs[..MAX_POLICY_BYTES / 103 - 1].to_vec();
-    make(&with_rules(&fits, &["/srv/a/.env"]), Profile::Compatible).unwrap();
+fn a_target_policy_is_bounded_by_its_json() {
+    let quoted = format!("ls '{}'", "\"".repeat(43));
+    let mut fits = 0;
+    for n in 1..=crate::ssh::rules::MAX_RULES {
+        let mut s = with_rules(&vec![quoted.as_str(); n], &[]);
+        for r in &mut s.rules {
+            r.stdin = true;
+        }
+        match make(&s, Profile::Compatible) {
+            Ok(_) => fits = n,
+            Err(e) => {
+                assert!(e.contains("more than a target may"), "{e}");
+                break;
+            }
+        }
+    }
+    assert!(fits > 0 && fits < crate::ssh::rules::MAX_RULES, "{fits}");
+    // 48 raw bytes a rule, so far below MAX_POLICY_BYTES of raw text.
+    assert!(fits * 48 < MAX_POLICY_BYTES, "{fits}");
 }

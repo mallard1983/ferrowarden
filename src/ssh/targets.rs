@@ -191,11 +191,13 @@ pub struct Target {
     pub revision: u64,
 }
 
-/// The most text a target's rules (`allow`) and protected paths may hold
-/// together. The change event of a target records both, before and after,
-/// and an event goes to UDP syslog as one datagram (at most 64 KiB): this
-/// keeps such an event well inside one, even with every character escaped.
-pub const MAX_POLICY_BYTES: usize = 12 * 1024;
+/// The most a target's policy may take as an event writes it: the JSON of its
+/// `rules` (every member, escaping included) and `protected_paths`
+/// (`policy_json_len`). The change event of a target records both,
+/// before and after, and an event goes to UDP syslog as one datagram (at
+/// most 65,507 bytes): two of these, the rest of the target (at most
+/// [`MAX_PINS`] fingerprints) and the event's envelope stay inside one.
+pub const MAX_POLICY_BYTES: usize = 24 * 1024;
 
 impl Target {
     /// Check `spec` and make a target of it. `class` is `[crypto] ssh`. The
@@ -228,15 +230,14 @@ impl Target {
         }
         let profile = effective_profile(class, spec.profile);
         let pins = parse_pins(&spec.host_keys, profile)?;
-        let policy_bytes: usize = spec.rules.iter().map(|r| r.allow.len()).sum::<usize>()
-            + spec.protected_paths.iter().map(String::len).sum::<usize>();
-        if policy_bytes > MAX_POLICY_BYTES {
-            return Err(format!(
-                "rules and protected_paths hold {policy_bytes} bytes together, more than a target may ({MAX_POLICY_BYTES}): a change event records them before and after, and must fit one syslog datagram"
-            ));
-        }
         let rules = rules::compile_all(&spec.rules)?;
         let protected = rules::parse_protected(&spec.protected_paths)?;
+        let policy_bytes = policy_json_len(&rules, &spec.protected_paths);
+        if policy_bytes > MAX_POLICY_BYTES {
+            return Err(format!(
+                "rules and protected_paths take {policy_bytes} bytes as JSON, more than a target may ({MAX_POLICY_BYTES}): a change event records them before and after, and must fit one syslog datagram"
+            ));
+        }
         Ok(Self {
             name: spec.name.clone(),
             host,
@@ -360,6 +361,18 @@ impl Target {
             protected_paths: self.protected_path_lines(),
         }
     }
+}
+
+/// The length of `{"rules":[...],"protected_paths":[...]}` as the API and
+/// the change events write them ([`Rule::to_spec`]: `kind` always, `stdin`
+/// when true).
+fn policy_json_len(rules: &[Rule], protected_paths: &[String]) -> usize {
+    let specs: Vec<RuleSpec> = rules.iter().map(Rule::to_spec).collect();
+    serde_json::to_vec(&serde_json::json!({
+        "rules": specs,
+        "protected_paths": protected_paths,
+    }))
+    .map_or(usize::MAX, |v| v.len())
 }
 
 /// Is `name` a name a target may have? The rule of approver names: 1 to 64

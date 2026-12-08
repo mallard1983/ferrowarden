@@ -1030,3 +1030,59 @@ async fn rules_survive_a_restart_through_the_targets_file() {
     assert_eq!(listed[0]["rules"], rules);
     assert_eq!(listed[0]["protected_paths"], json!(["/opt/x"]));
 }
+
+/// The change event of a target whose policy is as large as one may be (as
+/// an event writes it: rules of quotes, which double when escaped, each with
+/// `stdin`), with the most pins, still fits one UDP syslog datagram (65,507
+/// bytes) after the syslog header, which is under 512 bytes.
+#[tokio::test]
+async fn the_change_event_of_the_largest_policy_fits_one_datagram() {
+    let quoted = format!("ls '{}'", "\"".repeat(43));
+    let pins: Vec<String> = (0..crate::ssh::targets::MAX_PINS)
+        .map(|_| line(&ed25519()))
+        .collect();
+    let name = "n".repeat(64);
+    let body_of = |n: usize| {
+        let rules: Vec<serde_json::Value> = (0..n)
+            .map(|_| json!({"allow": quoted, "stdin": true}))
+            .collect();
+        json!({
+            "name": name,
+            "host": "t.lab",
+            "user": "agent",
+            "key": "docker1_ssh",
+            "host_keys": pins,
+            "rules": rules,
+        })
+    };
+    // The most such rules a target may have.
+    let largest = (1..=crate::ssh::rules::MAX_RULES)
+        .take_while(|&n| {
+            let spec: TargetSpec = serde_json::from_value(body_of(n)).unwrap();
+            crate::ssh::targets::Target::from_spec(
+                &spec,
+                Profile::Compatible,
+                crate::ssh::targets::Source::Api,
+                None,
+            )
+            .is_ok()
+        })
+        .last()
+        .unwrap();
+    assert!(largest < crate::ssh::rules::MAX_RULES, "{largest}");
+
+    let (app, state) = app_with_state("");
+    let (s, j) = create(&app, &body_of(largest)).await;
+    assert_eq!(s, StatusCode::CREATED, "{j}");
+    let (s, j) = admin(
+        &app,
+        "PATCH",
+        &format!("{LIST}/{name}"),
+        Some(r#"{"port":2222}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    let events = events_of(&state, "ssh_target_change");
+    let event = events[0].to_string();
+    assert!(event.len() + 512 <= 65_507, "{}", event.len());
+}
