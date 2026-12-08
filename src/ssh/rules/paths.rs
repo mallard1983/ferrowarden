@@ -69,6 +69,9 @@ pub const MAX_PATTERN_BYTES: usize = 4096;
 const MAX_CANDIDATE_BYTES: usize = 4096;
 /// How many separators (`=`, `:` and `,`) of an argument give a suffix.
 const MAX_SUFFIXES: usize = 64;
+/// The matching work one request may cost ([`names_protected_path`]):
+/// candidate components times pattern components, summed.
+pub const MATCH_BUDGET: usize = 1 << 20;
 
 /// One component of a pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,10 +319,25 @@ pub fn names_protected_path(patterns: &[PathPattern], argv: &[String]) -> bool {
     if patterns.is_empty() {
         return false;
     }
+    // The most work the matcher may do for one request: each component of
+    // each candidate may step every component of every pattern. The limits
+    // on argv and patterns bound each part, but not their product, so a
+    // request whose product is over the budget is refused (as naming a
+    // protected path, the closed side) before any matching, rather than
+    // tying up the worker. Ordinary commands are far below it.
+    let pattern_comps: usize = patterns.iter().map(|p| p.comps.len().max(1)).sum();
+    let mut budget = MATCH_BUDGET;
     for arg in argv.iter().skip(1) {
         let Some(found) = candidates(arg) else {
             return true;
         };
+        for candidate in &found {
+            let cost = candidate.split('/').count().saturating_mul(pattern_comps);
+            match budget.checked_sub(cost) {
+                Some(left) => budget = left,
+                None => return true,
+            }
+        }
         for candidate in found {
             let path = normalize(candidate);
             if path.leading_dotdot {

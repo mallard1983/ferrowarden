@@ -1449,12 +1449,11 @@ fn refusals_become_the_documented_errors() {
     }
 }
 
-/// A path whose first components already leave every pattern is given up
-/// at once, however many components follow: the matcher does no work in
-/// proportion to the rest (the size of a request is bounded, but its
-/// arguments are checked inside the request).
+/// A request whose matching work would pass the budget is refused at once,
+/// as naming a protected path (the closed side), without matching: each
+/// limit on argv and patterns holds, but their product does not.
 #[test]
-fn a_path_that_cannot_match_is_given_up_at_once() {
+fn a_request_past_the_matching_budget_is_refused_at_once() {
     let patterns: Vec<String> = (0..16).map(|i| format!("/srv/p{i}/secrets")).collect();
     let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
     let p = protected(&refs);
@@ -1462,7 +1461,7 @@ fn a_path_that_cannot_match_is_given_up_at_once() {
     let mut words = vec!["cat".to_string()];
     words.extend(std::iter::repeat_n(long, 63));
     let started = std::time::Instant::now();
-    assert!(!paths::names_protected_path(&p, &words));
+    assert!(paths::names_protected_path(&p, &words));
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
         "{:?}",
@@ -1473,4 +1472,15 @@ fn a_path_that_cannot_match_is_given_up_at_once() {
         &p,
         &argv(&["cat", "/srv/p15/secrets/a/b/c"])
     ));
+}
+
+/// Within the budget, a path that leaves every pattern early is given up at
+/// once, and a match deep in a long path is still found.
+#[test]
+fn a_long_path_within_the_budget_is_matched_or_given_up() {
+    let p = protected(&["/srv/app/secrets"]);
+    let long = format!("/a{}", "/b".repeat(2000));
+    assert!(!paths::names_protected_path(&p, &argv(&["cat", &long])));
+    let deep = format!("/srv/app/secrets{}", "/b".repeat(2000));
+    assert!(paths::names_protected_path(&p, &argv(&["cat", &deep])));
 }

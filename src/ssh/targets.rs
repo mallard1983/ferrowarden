@@ -561,6 +561,16 @@ struct StoredTarget {
 impl StoredTarget {
     fn spec(&self) -> TargetSpec {
         TargetSpec {
+            rules: self.rules.clone(),
+            protected_paths: self.protected_paths.clone(),
+            ..self.spec_without_policy()
+        }
+    }
+
+    /// [`Self::spec`] without the rules and protected paths, which are not
+    /// copied: for a lookup of another target ([`TargetStore::get`]).
+    fn spec_without_policy(&self) -> TargetSpec {
+        TargetSpec {
             name: self.name.clone(),
             host: self.host.clone(),
             port: self.port,
@@ -568,8 +578,8 @@ impl StoredTarget {
             key: self.key.clone(),
             host_keys: self.host_keys.clone(),
             profile: self.profile,
-            rules: self.rules.clone(),
-            protected_paths: self.protected_paths.clone(),
+            rules: Vec::new(),
+            protected_paths: Vec::new(),
         }
     }
 
@@ -1035,11 +1045,11 @@ impl TargetStore {
                     name_for_event(&stored.name)
                 ))
             };
-            let mut spec = stored.spec();
-            if only.is_some_and(|name| name != stored.name) {
-                spec.rules.clear();
-                spec.protected_paths.clear();
-            }
+            let spec = if only.is_some_and(|name| name != stored.name) {
+                stored.spec_without_policy()
+            } else {
+                stored.spec()
+            };
             let mut target =
                 Target::from_spec(&spec, self.class, Source::Api, Some(stored.created_at))
                     .map_err(bad)?;
