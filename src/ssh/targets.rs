@@ -1187,15 +1187,16 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 1;
     }
     // As the start does: a store directory (or one above it) that cannot be
-    // opened would stop it, so `check` reports it before an upgrade does.
-    // Not for `remove`: a repair of the targets file must not wait on another
-    // store's directory, and its own save says whether it is confirmed.
-    if args.first().map(String::as_str) == Some("check") {
-        if let Err(e) = config.check_store_dirs_syncable() {
-            eprintln!("ferrowarden ssh-targets: {e}");
-            return 1;
-        }
-    }
+    // opened would stop it, so `check` reports it before an upgrade does. It
+    // is reported after the targets are checked, not instead: the targets'
+    // own check does not depend on another store's directory. Not for
+    // `remove`: a repair of the targets file must not wait on another store's
+    // directory, and its own save says whether it is confirmed.
+    let dirs = if args.first().map(String::as_str) == Some("check") {
+        config.check_store_dirs_syncable().err()
+    } else {
+        None
+    };
     // `remove` changes the file behind a server's back unless none runs: a
     // running server holds the key file's lock until it exits, so taking it
     // here refuses while one does, and keeps one from starting meanwhile.
@@ -1218,7 +1219,14 @@ pub fn run_cli(args: &[String]) -> i32 {
         config.crypto.ssh(),
         &config.ssh.targets,
     );
-    run_cli_with(args, &store, &mut std::io::stderr())
+    let code = run_cli_with(args, &store, &mut std::io::stderr());
+    match dirs {
+        Some(e) => {
+            eprintln!("ferrowarden ssh-targets: the start would refuse a store directory: {e}");
+            code.max(1)
+        }
+        None => code,
+    }
 }
 
 /// The key file's lock, which a running server holds: proof that no server
