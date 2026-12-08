@@ -405,20 +405,28 @@ impl Target {
 /// as the API and the change events write them ([`Rule::to_spec`]: `kind`
 /// always, `stdin` when true, `profile` when there is one; a profile's members
 /// when not empty).
+///
+/// `profiles` is left out when there are none, so that a target without
+/// profiles is measured exactly as before profiles existed: a policy that
+/// was within the limit stays within it, and no start is refused for a
+/// member the operator never wrote. The datagram the change event must fit
+/// leaves far more room than the few bytes of an empty map.
 fn policy_json_len(
     rules: &[Rule],
     protected_paths: &[String],
     profiles: &BTreeMap<String, ExecProfile>,
 ) -> usize {
     let specs: Vec<RuleSpec> = rules.iter().map(Rule::to_spec).collect();
-    let profiles: BTreeMap<&String, ProfileSpec> =
-        profiles.iter().map(|(n, p)| (n, p.to_spec())).collect();
-    serde_json::to_vec(&serde_json::json!({
+    let mut policy = serde_json::json!({
         "rules": specs,
         "protected_paths": protected_paths,
-        "profiles": profiles,
-    }))
-    .map_or(usize::MAX, |v| v.len())
+    });
+    if !profiles.is_empty() {
+        let profiles: BTreeMap<&String, ProfileSpec> =
+            profiles.iter().map(|(n, p)| (n, p.to_spec())).collect();
+        policy["profiles"] = serde_json::json!(profiles);
+    }
+    serde_json::to_vec(&policy).map_or(usize::MAX, |v| v.len())
 }
 
 /// Is `name` a name a target may have? The rule of approver names: 1 to 64

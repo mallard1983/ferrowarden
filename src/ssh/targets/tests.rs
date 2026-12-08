@@ -1716,6 +1716,39 @@ fn a_target_policy_is_bounded_by_its_json() {
     assert!(fits * 48 < MAX_POLICY_BYTES, "{fits}");
 }
 
+/// A target without profiles is measured as before profiles existed: the
+/// empty map costs nothing, so a policy exactly at the limit, which an
+/// earlier build accepted, still starts.
+#[test]
+fn a_target_without_profiles_keeps_the_whole_budget() {
+    let rules: Vec<Rule> = Vec::new();
+    let empty = BTreeMap::new();
+    let measure = |paths: &[String]| {
+        serde_json::to_vec(&serde_json::json!({ "rules": [], "protected_paths": paths }))
+            .unwrap()
+            .len()
+    };
+    // Paths of up to 4000 bytes that bring the policy to exactly the limit.
+    let mut paths: Vec<String> = (0..6)
+        .map(|i| format!("/{i}{}", "a".repeat(3990)))
+        .collect();
+    paths.push("/z".to_string());
+    let short = MAX_POLICY_BYTES - measure(&paths);
+    paths.last_mut().unwrap().push_str(&"z".repeat(short));
+    assert_eq!(measure(&paths), MAX_POLICY_BYTES);
+    assert_eq!(policy_json_len(&rules, &paths, &empty), MAX_POLICY_BYTES);
+
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let at_limit = with_rules(&[], &refs);
+    assert!(at_limit.profiles.is_empty());
+    make(&at_limit, Profile::Compatible).expect("a policy at the limit is accepted");
+    // One byte more is refused.
+    let mut over = at_limit.clone();
+    over.protected_paths.last_mut().unwrap().push('z');
+    let e = make(&over, Profile::Compatible).unwrap_err();
+    assert!(e.contains("more than a target may"), "{e}");
+}
+
 // ── Profiles ──────────────────────────────────────────────────────────────────
 
 fn profile_spec(env: &[(&str, &str)], cwd: Option<&str>) -> ProfileSpec {
