@@ -47,8 +47,9 @@
 //! none of argv is recorded (if it were, a refused request would put such a
 //! secret in the log too). The event records only `args`, how
 //! many arguments followed the program (a number); when a rule matched it
-//! also records which one: its place in the target's list, the text the
-//! operator wrote in it (which names the program) and its kind. Agents pass
+//! also records which one: its place in the target's list, the program as
+//! the rule names it, and its kind (not the rest of the rule's text, which
+//! may hold a literal argument the operator wrote). Agents pass
 //! secrets as `{{vault:...}}` placeholders in stdin, never in argv.
 
 use axum::{extract::State, http::HeaderMap, Json};
@@ -331,7 +332,10 @@ fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent
     if let Some(rule) = &audit.rule {
         event = event
             .detail("rule_index", rule.index)
-            .detail_str("rule", &rule.allow)
+            // The program as the rule names it, not the rule's whole text:
+            // a configured rule may hold a literal argument the operator
+            // would not want in every sink of every run's event.
+            .detail_str("rule_program", &rule.program)
             .detail_str("rule_kind", rule.kind.as_str());
     }
     event

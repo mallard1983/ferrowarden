@@ -401,7 +401,8 @@ async fn a_command_a_rule_allows_is_still_refused_with_ssh_not_available_and_rec
     assert_eq!(d["timeout_secs"], 30);
     // The rule that allowed it: the operator's text, its place and its kind.
     assert_eq!(d["rule_index"], 0);
-    assert_eq!(d["rule"], "docker **");
+    assert_eq!(d["rule_program"], "docker");
+    assert!(d.get("rule").is_none(), "the rule's text is not recorded");
     assert_eq!(d["rule_kind"], "write");
     let text = all_events_text(&s.state);
     assert!(!text.contains("--password-stdin"), "{text}");
@@ -470,7 +471,14 @@ async fn a_command_no_rule_allows_is_403_ssh_no_rule_and_recorded_as_a_denial() 
     assert_eq!(e["http"]["response"]["status_code"], 403);
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["args"], 2);
-    for member in ["rule", "rule_index", "rule_kind", "program", "argv"] {
+    for member in [
+        "rule",
+        "rule_index",
+        "rule_kind",
+        "rule_program",
+        "program",
+        "argv",
+    ] {
         assert!(d.get(member).is_none(), "{member}");
     }
     assert!(!all_events_text(&s.state).contains(&secret));
@@ -525,7 +533,7 @@ async fn a_hard_coded_refusal_is_403_whatever_the_rules_say_and_holds_no_argv() 
         assert_eq!(e["event"]["reason"], "ssh_command_forbidden");
         assert_eq!(e["event"]["type"], json!(["access", "denied"]));
         assert_eq!(e["http"]["response"]["status_code"], 403);
-        assert!(e["ferrowarden"]["details"].get("rule").is_none());
+        assert!(e["ferrowarden"]["details"].get("rule_program").is_none());
     }
     assert!(!all_events_text(&s.state).contains(&secret));
     assert_vault_untouched(&s);
@@ -590,7 +598,7 @@ async fn the_event_of_a_match_records_the_first_rule_that_matched() {
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["rule_index"], 2);
-    assert_eq!(d["rule"], "ls **");
+    assert_eq!(d["rule_program"], "ls");
     assert_eq!(d["rule_kind"], "read");
     assert_eq!(e["event"]["reason"], "ssh_not_available");
 }

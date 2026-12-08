@@ -38,7 +38,7 @@
 //! was refused before this point, but a literal secret an agent typed there
 //! is not recognisable as one: a rule may match on it, and nothing may log it.
 //! The refusals are fixed text; what the audit event learns of a match is the
-//! rule (its index and the text the operator wrote).
+//! rule (its index, the program as the rule names it, and its kind).
 
 mod forbidden;
 mod lang;
