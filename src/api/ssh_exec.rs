@@ -49,9 +49,10 @@
 //! One `ssh_exec` event is written for every request that got past
 //! authentication and had a body to read, refused ones included: the target,
 //! the command, the credential names (the key item, those in stdin and those
-//! of the rule's profile) and the outcome. Never stdin, environment values or output. A body that
-//! cannot be parsed gets a `request_rejected` event instead, exactly as for
-//! `POST /v1/forward`: there is no command to describe.
+//! of the rule's profile) and the outcome. Never stdin, environment values or
+//! output. A body that cannot be parsed gets a `request_rejected` event
+//! instead, exactly as for `POST /v1/forward`: there is no command to
+//! describe.
 //!
 //! The event holds **no text of argv at all**, the program included. A
 //! literal secret in argv (a bare password, a token split across two
@@ -63,8 +64,8 @@
 //! also records which one: its place in the target's list, the program as
 //! the rule names it, its kind and the name of its profile (not the rest of
 //! the rule's text, which may hold a literal argument the operator wrote),
-//! and the approval decision. Never the profile's variables or their values. Agents pass
-//! secrets as `{{vault:...}}` placeholders in stdin, never in argv.
+//! and the approval decision. Never the profile's variables or their values.
+//! Agents pass secrets as `{{vault:...}}` placeholders in stdin, never in argv.
 
 use axum::{extract::State, http::HeaderMap, Json};
 use serde::{Deserialize, Serialize};
