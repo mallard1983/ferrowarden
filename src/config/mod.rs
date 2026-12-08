@@ -2050,15 +2050,16 @@ impl Config {
     /// would let the rename through and fail the sync, every time: each save
     /// would then hold only until the next power failure (a revoked key could
     /// come back). So such a directory stops the start. A directory that is
-    /// not there yet is made, readable, at the first save. Unix only: Windows
-    /// does not sync directories.
+    /// not there yet is made, readable, at the first save. A store the start
+    /// does not use is not checked (`store_in_use`). Unix only:
+    /// Windows does not sync directories.
     ///
     /// This only checks; the start syncs them later, once it holds the key
     /// file's lock ([`Config::sync_store_dirs`]).
     pub fn check_store_dirs_syncable(&self) -> FerroResult<()> {
         #[cfg(unix)]
         for (store, name, path) in self.written_files() {
-            if store.is_none() {
+            if !self.store_in_use(store) {
                 continue;
             }
             let dir = path
@@ -2104,7 +2105,7 @@ impl Config {
         let _locks = self.lock_stores_for_sync()?;
         #[cfg(unix)]
         for (store, name, path) in self.written_files() {
-            if store.is_none() {
+            if !self.store_in_use(store) {
                 continue;
             }
             let dir = path
@@ -2127,6 +2128,19 @@ impl Config {
         Ok(())
     }
 
+    /// Whether the start uses `store`, so that its directory is checked and
+    /// synced at start: every store, except the local accounts when the admin
+    /// UI or `ui.local_accounts` is off (a file of that store left in place
+    /// then asks nothing of the start). `None` is a file that is not a store.
+    #[cfg(unix)]
+    fn store_in_use(&self, store: Option<Store>) -> bool {
+        match store {
+            None => false,
+            Some(Store::LocalAccounts) => self.ui.enabled() && self.ui.local_accounts,
+            Some(_) => true,
+        }
+    }
+
     /// The sidecar locks of the approver store, the local accounts and the
     /// SSH targets file, each taken (waiting for a command that holds it)
     /// when its store file is there, for [`Config::sync_store_dirs`]. The key
@@ -2141,7 +2155,7 @@ impl Config {
         use std::os::unix::fs::OpenOptionsExt;
         let paths = [
             crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref()),
-            (self.ui.enabled() && self.ui.local_accounts)
+            self.store_in_use(Some(Store::LocalAccounts))
                 .then(|| {
                     crate::ui::local_accounts::store_path(
                         self.ui.local_accounts_file.as_deref(),
