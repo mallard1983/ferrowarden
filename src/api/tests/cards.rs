@@ -546,6 +546,7 @@ async fn no_grant_covers_a_card_even_one_for_the_same_name() {
             &required,
             &s.state.config.approval,
             chrono::Utc::now(),
+            &crate::approvals::quiet,
         )
         .unwrap();
     let crate::approvals::Check::Wait { view, .. } = check else {

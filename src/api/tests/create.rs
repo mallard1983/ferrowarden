@@ -425,11 +425,24 @@ async fn two_identical_requests_held_on_one_approval_create_one_credential() {
     assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
     s.decide(&open[0].id, "approve", None).await;
 
-    // ...so one request used it and the other did not: one credential.
+    // ...so one request used it and the other did not: one credential. The
+    // one that lost is asked again, as a request that arrives now: it is told
+    // about a NEW approval, never the id of the one that is used up.
     let (ra, rb) = (a.await.unwrap(), b.await.unwrap());
-    let mut codes = [ra.0.as_u16(), rb.0.as_u16()];
-    codes.sort_unstable();
-    assert_eq!(codes[0], 201, "{ra:?} {rb:?}");
+    let (won, lost) = if ra.0 == StatusCode::CREATED {
+        (ra, rb)
+    } else {
+        (rb, ra)
+    };
+    assert_eq!(won.0, StatusCode::CREATED, "{won:?} {lost:?}");
+    assert_eq!(lost.0, StatusCode::FORBIDDEN, "{lost:?}");
+    assert_eq!(lost.1["code"], "approval_pending");
+    let new_id = lost.1["approval_id"].as_str().unwrap();
+    assert_ne!(new_id, open[0].id, "the id of an approval that is used up");
+    let now_open = s.pending();
+    assert_eq!(now_open.len(), 1);
+    assert_eq!(now_open[0].id, new_id, "the new approval is the open one");
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 2);
     assert_eq!(fake(&s.state).created().len(), 1);
     assert_eq!(fake(&s.state).create_calls(), 1);
 }

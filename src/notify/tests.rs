@@ -1909,6 +1909,7 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
         expires: now + chrono::Duration::minutes(10),
         max_minutes: 480,
         max_item: None,
+        max_item_label: None,
         via: Vec::new(),
     }
 }
@@ -2164,6 +2165,7 @@ fn create_view() -> crate::approvals::PendingView {
         expires: now + chrono::Duration::minutes(10),
         max_minutes: 480,
         max_item: None,
+        max_item_label: None,
         via: Vec::new(),
     }
 }

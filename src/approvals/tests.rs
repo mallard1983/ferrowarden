@@ -73,7 +73,9 @@ impl Ask {
             request_id: "req-1",
             limits: &Limits::default(),
         };
-        store.check(&ask, &req(items), cfg, now).unwrap()
+        store
+            .check(&ask, &req(items), cfg, now, &crate::approvals::quiet)
+            .unwrap()
     }
 }
 
@@ -696,7 +698,8 @@ fn check_create(
         fingerprint: fp,
         detail: &d,
     };
-    s.check_create(&ask, cfg, now).unwrap()
+    s.check_create(&ask, cfg, now, &crate::approvals::quiet)
+        .unwrap()
 }
 
 fn approve_create(s: &Arc<ApprovalStore>, id: &str, now: DateTime<Utc>) -> PendingView {
@@ -1044,7 +1047,8 @@ fn check_rotate(
         fingerprint: fp,
         detail: &d,
     };
-    s.check_rotate(&ask, cfg, now).unwrap()
+    s.check_rotate(&ask, cfg, now, &crate::approvals::quiet)
+        .unwrap()
 }
 
 #[test]
@@ -1163,7 +1167,8 @@ fn check_card(
         url: "https://shop.example.com/pay?order=5#frag",
         detail: &d,
     };
-    s.check_card_use(&ask, cfg, now).unwrap()
+    s.check_card_use(&ask, cfg, now, &crate::approvals::quiet)
+        .unwrap()
 }
 
 #[test]
@@ -1383,7 +1388,8 @@ fn check_capped(
         request_id: "req-1",
         limits,
     };
-    s.check(&ask, &req(items), cfg, now).unwrap()
+    s.check(&ask, &req(items), cfg, now, &crate::approvals::quiet)
+        .unwrap()
 }
 
 #[test]
@@ -1508,7 +1514,10 @@ fn an_every_use_forward_is_one_shot_and_makes_no_grant() {
     let required = req(&["pve", "nas"]);
     let l = limits(&[("pve", 0)]);
     let ask = once_ask(&required, &l, &o, "fp-1");
-    let (id, created, _g) = pending_id(s.check_forward_once(&ask, &cfg(), t0()).unwrap());
+    let (id, created, _g) = pending_id(
+        s.check_forward_once(&ask, &cfg(), t0(), &crate::approvals::quiet)
+            .unwrap(),
+    );
     assert!(created);
     let view = s.get(&id, t0()).unwrap();
     assert_eq!(view.kind, ApprovalKind::Forward);
@@ -1518,7 +1527,10 @@ fn an_every_use_forward_is_one_shot_and_makes_no_grant() {
     assert_eq!(view.to_json()["one_shot"], true);
 
     // The same request reuses it; it cannot be given a grant, of any length.
-    let (again, created, _g2) = pending_id(s.check_forward_once(&ask, &cfg(), t0()).unwrap());
+    let (again, created, _g2) = pending_id(
+        s.check_forward_once(&ask, &cfg(), t0(), &crate::approvals::quiet)
+            .unwrap(),
+    );
     assert_eq!((again.as_str(), created), (id.as_str(), false));
     assert_eq!(
         s.approve(&id, new_id().unwrap(), 1, &dec("x"), t0())
@@ -1531,17 +1543,20 @@ fn an_every_use_forward_is_one_shot_and_makes_no_grant() {
     approve_create(&s, &id, t0() + secs(1));
     assert!(s.list(t0() + secs(1)).1.is_empty());
     assert!(matches!(
-        s.check_forward_once(&ask, &cfg(), t0() + secs(2)).unwrap(),
+        s.check_forward_once(&ask, &cfg(), t0() + secs(2), &crate::approvals::quiet)
+            .unwrap(),
         Check::Granted(_)
     ));
-    let (new_id, created, _g3) =
-        pending_id(s.check_forward_once(&ask, &cfg(), t0() + secs(3)).unwrap());
+    let (new_id, created, _g3) = pending_id(
+        s.check_forward_once(&ask, &cfg(), t0() + secs(3), &crate::approvals::quiet)
+            .unwrap(),
+    );
     assert!(created && new_id != id);
 
     // Another request (another fingerprint) is not covered.
     let other = once_ask(&required, &l, &o, "fp-2");
     assert!(!matches!(
-        s.check_forward_once(&other, &cfg(), t0() + secs(3))
+        s.check_forward_once(&other, &cfg(), t0() + secs(3), &crate::approvals::quiet)
             .unwrap(),
         Check::Granted(_)
     ));
@@ -1563,7 +1578,8 @@ fn a_grant_for_an_item_is_not_looked_at_when_the_request_needs_approval_for_ever
     let l = limits(&[("pve", 0)]);
     let ask = once_ask(&required, &l, &o, "fp-1");
     assert!(!matches!(
-        s.check_forward_once(&ask, &cfg(), t0() + secs(2)).unwrap(),
+        s.check_forward_once(&ask, &cfg(), t0() + secs(2), &crate::approvals::quiet)
+            .unwrap(),
         Check::Granted(_)
     ));
 }
@@ -2004,7 +2020,8 @@ fn ssh_check_gens(
         max_requests_per_key_per_hour: 1000,
         ..cfg()
     };
-    s.check_ssh(&ask, &req(items), &roomy, now).unwrap()
+    s.check_ssh(&ask, &req(items), &roomy, now, &crate::approvals::quiet)
+        .unwrap()
 }
 
 fn ssh_once(
@@ -2036,11 +2053,12 @@ fn ssh_once_gens(
         fingerprint,
         detail: d,
         items: needs(&req(&["docker1_ssh"])),
-        cap_items: vec!["docker1_ssh"],
+        cap_rows: vec![("docker1_ssh", "docker1_ssh")],
         limits: &l,
         global_max: 480,
     };
-    s.check_ssh_once(&ask, &cfg(), now).unwrap()
+    s.check_ssh_once(&ask, &cfg(), now, &crate::approvals::quiet)
+        .unwrap()
 }
 
 fn is_granted<G>(c: &Check<G>) -> bool {
@@ -2639,7 +2657,8 @@ fn a_target_that_was_never_registered_has_no_live_version() {
         limits: &l,
     };
     assert!(matches!(
-        s.check_ssh(&ask, &req(&["a"]), &cfg(), t0()).unwrap(),
+        s.check_ssh(&ask, &req(&["a"]), &cfg(), t0(), &crate::approvals::quiet)
+            .unwrap(),
         Check::Superseded
     ));
 }
@@ -2756,7 +2775,12 @@ fn stale_answers(s: &Arc<ApprovalStore>) -> Vec<(&'static str, Check<()>)> {
     let required = req(&["a"]);
     let l = Limits::default();
     let fwd_once = s
-        .check_forward_once(&once_ask(&required, &l, &o, "fp-once"), &cfg(), t0())
+        .check_forward_once(
+            &once_ask(&required, &l, &o, "fp-once"),
+            &cfg(),
+            t0(),
+            &crate::approvals::quiet,
+        )
         .unwrap();
     let nothing = |c: Check<ApprovedBy>| match c {
         Check::Granted(_) => Check::Granted(()),
@@ -2846,12 +2870,21 @@ fn a_stale_request_gets_no_grant_that_a_newer_request_made() {
         limits: &l,
     };
     live(&s, &d);
-    let (id, _, _g) = pending_id(s.check_ssh(&ask, &req(&["a"]), &cfg(), t0()).unwrap());
+    let (id, _, _g) = pending_id(
+        s.check_ssh(&ask, &req(&["a"]), &cfg(), t0(), &crate::approvals::quiet)
+            .unwrap(),
+    );
     approve(&s, &id, 30, t0());
     // It is covered; the request from before the clearing is not.
     assert!(is_granted(
-        &s.check_ssh(&ask, &req(&["a"]), &cfg(), t0() + secs(1))
-            .unwrap()
+        &s.check_ssh(
+            &ask,
+            &req(&["a"]),
+            &cfg(),
+            t0() + secs(1),
+            &crate::approvals::quiet
+        )
+        .unwrap()
     ));
     assert!(matches!(
         ssh_check_as_is(&s, "k1", &d, &["a"], t0() + secs(1)),
@@ -3038,4 +3071,186 @@ fn settling_in_commit_order_leaves_only_the_last_version_live() {
         ssh_check_as_is(&s, "k1", &live, &["a"], at),
         Check::Superseded
     ));
+}
+
+// ── The prompt is announced under the lock the approval is inserted under ─────
+
+/// What the announcement and a clear that races it recorded, in order.
+type Order = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Run `open` (a check that opens a new approval, given the announcement it
+/// must call) with a clear of the key that starts **inside** the announcement:
+/// the clear is on another thread, and waits for the store's lock, which the
+/// check holds until it returns. Whatever the order the threads are scheduled
+/// in, the clear can only run after the announcement.
+fn announce_with_a_racing_clear(
+    s: &Arc<ApprovalStore>,
+    key: &str,
+    open: impl FnOnce(Announce<'_>) -> String,
+) -> Vec<String> {
+    let order: Order = Order::default();
+    let racing = std::sync::Mutex::new(None);
+    let announce = |view: &PendingView, _link: &LinkToken| {
+        order.lock().unwrap().push(format!("requested {}", view.id));
+        let (s, key, order) = (s.clone(), key.to_string(), order.clone());
+        *racing.lock().unwrap() = Some(std::thread::spawn(move || {
+            // Blocks until the check has released the store.
+            let cleared = s.clear_key(&key);
+            for v in &cleared.pending {
+                order.lock().unwrap().push(format!("expired {}", v.id));
+            }
+        }));
+    };
+    let id = open(&announce);
+    let racer = racing.lock().unwrap().take().expect("announced");
+    racer.join().unwrap();
+    let order = order.lock().unwrap().clone();
+    assert_eq!(order, [format!("requested {id}"), format!("expired {id}")]);
+    // The clear ran after the announcement: nothing is open, and nothing was
+    // announced twice or for another approval.
+    assert!(s.list(t0()).0.is_empty());
+    order
+}
+
+#[test]
+fn a_clear_racing_the_announcement_of_a_forward_approval_comes_after_it() {
+    let s = store();
+    let a = Ask::new("k1", "https://pve.example.com:8006/x");
+    announce_with_a_racing_clear(&s, "k1", |announce| {
+        let ask = AskFor {
+            key_id: &a.key_id,
+            gens: s.generations(&a.key_id),
+            key_name: "agent",
+            origin: &a.origin,
+            method: "GET",
+            url: "https://pve.example.com:8006/x",
+            request_id: "req-1",
+            limits: &Limits::default(),
+        };
+        let check = s
+            .check(&ask, &req(&["pve"]), &cfg(), t0(), announce)
+            .unwrap();
+        pending_id(check).0
+    });
+}
+
+#[test]
+fn a_clear_racing_the_announcement_of_a_one_shot_approval_comes_after_it() {
+    let s = store();
+    let d = detail("agent_keycloak_admin");
+    announce_with_a_racing_clear(&s, "k1", |announce| {
+        let ask = CreateAsk {
+            key_id: "k1",
+            gens: Gens::default(),
+            key_name: "agent",
+            request_id: "req-9",
+            fingerprint: "fp-race",
+            detail: &d,
+        };
+        let check = s.check_create(&ask, &cfg(), t0(), announce).unwrap();
+        pending_id(check).0
+    });
+}
+
+#[test]
+fn a_reused_approval_is_not_announced_again_and_a_refused_check_announces_nothing() {
+    let s = store();
+    let count = std::cell::Cell::new(0);
+    let announce = |_: &PendingView, _: &LinkToken| count.set(count.get() + 1);
+    let a = Ask::new("k1", "https://pve.example.com:8006/x");
+    let ask = AskFor {
+        key_id: &a.key_id,
+        gens: s.generations(&a.key_id),
+        key_name: "agent",
+        origin: &a.origin,
+        method: "GET",
+        url: "https://pve.example.com:8006/x",
+        request_id: "req-1",
+        limits: &Limits::default(),
+    };
+    let _first = s
+        .check(&ask, &req(&["pve"]), &cfg(), t0(), &announce)
+        .unwrap();
+    let _again = s
+        .check(&ask, &req(&["pve"]), &cfg(), t0(), &announce)
+        .unwrap();
+    assert_eq!(count.get(), 1);
+    // A request from before a clear opens nothing and announces nothing.
+    let stale = AskFor {
+        gens: Gens::default(),
+        ..ask
+    };
+    s.clear_key("k1");
+    let before = count.get();
+    let check = s
+        .check(&stale, &req(&["other"]), &cfg(), t0(), &announce)
+        .unwrap();
+    assert!(matches!(check, Check::KeyChanged));
+    assert_eq!(count.get(), before);
+}
+
+// ── An SSH one-shot names the row that owns the cap by its own label ──────────
+
+#[test]
+fn a_zero_cap_is_named_by_the_label_of_the_row_that_owns_it() {
+    let s = store();
+    let d = ssh_detail_at("docker1-ro", "v1", true);
+    live(&s, &d);
+    let mut l = Limits::default();
+    // The target's key and a placeholder are the same item: one cap.
+    l.caps.insert("registry".into(), 0);
+    let items = vec![
+        ApprovalNeed {
+            item: "registry (target key)".into(),
+            reasons: req(&["registry"])["registry"],
+        },
+        ApprovalNeed {
+            item: "registry:username".into(),
+            reasons: req(&["registry"])["registry"],
+        },
+    ];
+    let ask = SshOnceAsk {
+        key_id: "k1",
+        gens: Gens::default(),
+        key_name: "agent",
+        request_id: "req-1",
+        fingerprint: "fp-label",
+        detail: &d,
+        items,
+        cap_rows: vec![
+            ("registry (target key)", "registry"),
+            ("registry:username", "registry"),
+        ],
+        limits: &l,
+        global_max: 480,
+    };
+    let (view, _, _) = pending_id_view(
+        s.check_ssh_once(&ask, &cfg(), t0(), &crate::approvals::quiet)
+            .unwrap(),
+    );
+    // The API and the events keep the item's name; the pages get the label.
+    assert_eq!(view.max_item.as_deref(), Some("registry"));
+    assert_eq!(
+        view.max_item_label.as_deref(),
+        Some("registry (target key)")
+    );
+    let event = requested_event(&RequestContext::new("127.0.0.1".parse().unwrap()), &view);
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(
+        json["ferrowarden"]["details"]["max_minutes_credential"],
+        "registry"
+    );
+}
+
+fn pending_id_view<G>(c: Check<G>) -> (PendingView, bool, Option<WaiterGuard>) {
+    match c {
+        Check::Wait {
+            view,
+            created,
+            guard,
+            ..
+        } => (view, created, Some(guard)),
+        Check::Pending { view, created, .. } => (view, created, None),
+        _ => panic!("not opened"),
+    }
 }

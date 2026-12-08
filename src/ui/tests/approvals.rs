@@ -61,7 +61,13 @@ fn open_approval(h: &Harness, key: &str, items: &[&str], url: &str) -> String {
     match h
         .app
         .approvals
-        .check(&ask, &required, &cfg, chrono::Utc::now())
+        .check(
+            &ask,
+            &required,
+            &cfg,
+            chrono::Utc::now(),
+            &crate::approvals::quiet,
+        )
         .unwrap()
     {
         Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
@@ -924,7 +930,7 @@ fn open_create(h: &Harness, key: &str, name: &str) -> String {
     match h
         .app
         .approvals
-        .check_create(&ask, &cfg, chrono::Utc::now())
+        .check_create(&ask, &cfg, chrono::Utc::now(), &crate::approvals::quiet)
         .unwrap()
     {
         Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
@@ -1216,7 +1222,7 @@ fn open_rotate(h: &Harness, key: &str, name: &str) -> String {
     match h
         .app
         .approvals
-        .check_rotate(&ask, &cfg, chrono::Utc::now())
+        .check_rotate(&ask, &cfg, chrono::Utc::now(), &crate::approvals::quiet)
         .unwrap()
     {
         Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
@@ -1733,7 +1739,7 @@ fn open_card(h: &Harness, key: &str, name: &str) -> String {
     match h
         .app
         .approvals
-        .check_card_use(&ask, &cfg, chrono::Utc::now())
+        .check_card_use(&ask, &cfg, chrono::Utc::now(), &crate::approvals::quiet)
         .unwrap()
     {
         Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
@@ -1967,7 +1973,13 @@ fn open_capped(h: &Harness, items: &[&str], caps: &[(&str, u32)], via: &[(&str, 
     match h
         .app
         .approvals
-        .check(&ask, &required, &cfg, chrono::Utc::now())
+        .check(
+            &ask,
+            &required,
+            &cfg,
+            chrono::Utc::now(),
+            &crate::approvals::quiet,
+        )
         .unwrap()
     {
         Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
@@ -2114,6 +2126,7 @@ fn open_every_use(h: &Harness, items: &[&str]) -> String {
             &ask,
             &crate::config::ApprovalConfig::default(),
             chrono::Utc::now(),
+            &crate::approvals::quiet,
         )
         .unwrap()
     {
@@ -3491,14 +3504,14 @@ fn open_ssh(h: &Harness, key: &str, argv: &[&str], one_shot: bool) -> String {
                 item: "docker1_ssh".to_string(),
                 reasons: Reasons::default(),
             }],
-            cap_items: vec!["docker1_ssh"],
+            cap_rows: vec![("docker1_ssh", "docker1_ssh")],
             limits: &limits,
             global_max: 480,
         };
         match h
             .app
             .approvals
-            .check_ssh_once(&ask, &cfg, chrono::Utc::now())
+            .check_ssh_once(&ask, &cfg, chrono::Utc::now(), &crate::approvals::quiet)
             .unwrap()
         {
             Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => (view, link),
@@ -3524,7 +3537,13 @@ fn open_ssh(h: &Harness, key: &str, argv: &[&str], one_shot: bool) -> String {
         match h
             .app
             .approvals
-            .check_ssh(&ask, &required, &cfg, chrono::Utc::now())
+            .check_ssh(
+                &ask,
+                &required,
+                &cfg,
+                chrono::Utc::now(),
+                &crate::approvals::quiet,
+            )
             .unwrap()
         {
             Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => (view, link),

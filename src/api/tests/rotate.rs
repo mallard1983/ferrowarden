@@ -802,11 +802,22 @@ async fn two_identical_requests_held_on_one_approval_start_one_rotation() {
     assert_eq!(s.pending().len(), 1);
     s.decide(&open[0].id, "approve", None).await;
     let (ra, rb) = (a.await.unwrap(), b.await.unwrap());
-    let mut statuses = [ra.0, rb.0];
-    statuses.sort();
-    // One got through; the other either found the rotation already pending
-    // or had to ask again. Never two writes.
-    assert_eq!(statuses[0], StatusCode::ACCEPTED, "{ra:?} {rb:?}");
+    // One got through. The other is asked again as a request that arrives
+    // now: a NEW approval, never the id of the one that is used up. Never two
+    // writes.
+    let (won, lost) = if ra.0 == StatusCode::ACCEPTED {
+        (ra, rb)
+    } else {
+        (rb, ra)
+    };
+    assert_eq!(won.0, StatusCode::ACCEPTED, "{won:?} {lost:?}");
+    assert_eq!(lost.0, StatusCode::FORBIDDEN, "{lost:?}");
+    assert_eq!(lost.1["code"], "approval_pending");
+    let new_id = lost.1["approval_id"].as_str().unwrap();
+    assert_ne!(new_id, open[0].id, "the id of an approval that is used up");
+    let now_open = s.pending();
+    assert_eq!(now_open.len(), 1);
+    assert_eq!(now_open[0].id, new_id);
     assert_eq!(fake(&s.state).rotate_calls().len(), 1);
 }
 

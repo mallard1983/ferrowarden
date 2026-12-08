@@ -2491,6 +2491,47 @@ async fn an_approval_that_a_target_change_removed_before_the_waiter_used_it_is_4
     }
 }
 
+// ── Two identical one-shot requests, one approval ────────────────────────────
+
+#[tokio::test]
+async fn the_identical_one_shot_that_lost_the_approval_is_asked_again_with_a_new_id() {
+    let s = setup().await;
+    let first = {
+        let (app, token) = (s.app.clone(), s.token.clone());
+        tokio::spawn(async move { exec_as(&app, &token, valid()).await })
+    };
+    let second = {
+        let (app, token) = (s.app.clone(), s.token.clone());
+        tokio::spawn(async move { exec_as(&app, &token, valid()).await })
+    };
+    // One approval for both (the second reused the first's).
+    let open = wait_for_pending(&s.state, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.state.approvals.list(chrono::Utc::now()).0.len(), 1);
+    assert!(open[0].is_one_shot());
+    let (status, _) = decide_as_approver(&s.state, &s.app, &open[0].id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // One request used the approval (and got today's refusal); the other
+    // found it used up, and is asked again as a request that arrives now:
+    // a NEW approval, never the id of the one that is used up.
+    let (ra, rb) = (first.await.unwrap(), second.await.unwrap());
+    let (used, lost) = if ra.0 == StatusCode::NOT_IMPLEMENTED {
+        (ra, rb)
+    } else {
+        (rb, ra)
+    };
+    assert_eq!(used.0, StatusCode::NOT_IMPLEMENTED, "{used:?} {lost:?}");
+    assert_eq!(lost.0, StatusCode::FORBIDDEN, "{lost:?}");
+    assert_eq!(lost.1["code"], "approval_pending");
+    let new_id = lost.1["approval_id"].as_str().unwrap();
+    assert_ne!(new_id, open[0].id);
+    let now_open = s.state.approvals.list(chrono::Utc::now()).0;
+    assert_eq!(now_open.len(), 1);
+    assert_eq!(now_open[0].id, new_id);
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 2);
+}
+
 // ── A request from before a clearing ─────────────────────────────────────────
 
 /// A request that is held at the target store (where the test stalls it) after
@@ -2628,6 +2669,66 @@ async fn a_target_key_and_a_placeholder_with_the_same_label_are_both_listed_and_
     assert_eq!(
         events[0]["ferrowarden"]["credentials"],
         json!(["registry_rw:username (target key)", label])
+    );
+}
+
+#[tokio::test]
+async fn a_zero_cap_on_the_target_key_is_shown_as_the_target_key_not_as_the_placeholder_of_that_label(
+) {
+    let s = setup_short().await;
+    // The key item of this target is named like a placeholder's label, and
+    // its cap is `0`: the page must not send the approver to the placeholder.
+    let label = "registry_rw:username";
+    let mut key = CredentialEntry::ssh_key("k9");
+    key.approval_required = true;
+    key.approval_cap = crate::vault::model::ApprovalCap::Minutes(0);
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert(label.into(), vec![key]);
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let (status, made) = admin(
+        &s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(
+            &json!({
+                "name": "clash",
+                "host": "clash.lab",
+                "user": "agent",
+                "key": label,
+                "host_keys": [pin.public_key().to_openssh().unwrap()],
+                "rules": [{ "allow": "docker **", "stdin": true }],
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({
+            "target": "clash",
+            "argv": ["docker", "ps"],
+            "stdin": "{{vault:registry_rw:username}}",
+        }),
+    )
+    .await;
+    assert!(view.is_one_shot());
+    // The API and the events keep the item's name; the pages get the label of
+    // the row that owns the cap.
+    assert_eq!(view.max_item.as_deref(), Some(label));
+    assert_eq!(
+        view.max_item_label.as_deref(),
+        Some("registry_rw:username (target key)")
+    );
+    let requested = events_of(&s.state, "approval_requested");
+    assert_eq!(
+        details(&requested[0])["max_minutes_credential"],
+        label,
+        "the event keeps the item's name"
     );
 }
 

@@ -454,7 +454,13 @@ pub(super) fn detail(v: &PendingView) -> ApprovalDetail {
         is_ssh: v.ssh.is_some(),
         ssh: ssh_row(v),
         max_minutes: v.max_minutes,
-        max_item: v.max_item.clone().unwrap_or_default(),
+        // The row's own label when the approval has one (an SSH one-shot): the
+        // target's key and a placeholder of the same name are told apart.
+        max_item: v
+            .max_item_label
+            .clone()
+            .or_else(|| v.max_item.clone())
+            .unwrap_or_default(),
         sessions: v
             .via
             .iter()

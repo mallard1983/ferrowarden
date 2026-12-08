@@ -731,8 +731,16 @@ async fn overlapping_changes_are_settled_in_the_order_they_were_committed() {
             .await
         })
     };
-    // Time for the second change to run, were it allowed to.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The second change is at the mutation-order lock (it says so before it
+    // waits), while the first one's settlement is still held. Were the lock
+    // not taken, the second would never say it, and this fails.
+    assert!(
+        state
+            .ssh_targets
+            .wait_for_mutation_attempts(2, Duration::from_secs(10))
+            .await,
+        "the second change never reached the mutation-order lock"
+    );
     release_tx.send(()).unwrap();
     let _ = first.await.unwrap().unwrap();
     let _ = second.await.unwrap().unwrap();

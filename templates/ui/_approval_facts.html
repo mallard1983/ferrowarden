@@ -91,9 +91,9 @@
 <dt>Profile</dt>
 <dd>{% if d.ssh.has_profile %}<code>{{ d.ssh.profile }}</code>{% else %}<span class="muted">none</span>{% endif %}</dd>
 <dt>Credentials</dt>
-<dd>{% for c in d.credentials %}<code>{{ c.name }}</code>{% if !c.why.is_empty() %} <span class="muted">(needs approval: {{ c.why }})</span>{% endif %}<br>{% endfor %}{% if !d.ssh.one_shot %}<span class="muted">These need approval and are not covered by a grant yet. The command may also use credentials that need no approval; the key's policy decides those.</span>{% endif %}</dd>
+<dd>{% for c in d.credentials %}<code>{{ c.name }}</code>{% if !c.why.is_empty() %} <span class="muted">(needs approval: {{ c.why }})</span>{% endif %}<br>{% endfor %}{% if !d.ssh.one_shot %}<span class="muted">The credentials that needed approval and were not covered by a grant <strong>when the request was opened</strong> (this list is not refreshed when another grant is approved meanwhile). The command may also use credentials that need no approval; the key's policy decides those.</span>{% endif %}</dd>
 {% if !d.max_item.is_empty() %}<dt>{% if d.ssh.one_shot %}Every use needs approval because of{% else %}Longest grant set by{% endif %}</dt>
-<dd><code>{{ d.max_item }}</code> <span class="muted">(its <code>ferrowarden_approval_max_minutes</code>{% if d.ssh.one_shot %} is 0{% endif %})</span></dd>
+<dd><code>{{ d.max_item }}</code> <span class="muted">({% if d.ssh.one_shot %}its effective cap is 0: its <code>ferrowarden_approval_max_minutes</code> is 0, or is unusable (not a whole number of minutes, given twice, or above <code>approval.max_grant_minutes</code>), which counts as 0{% else %}its <code>ferrowarden_approval_max_minutes</code>{% endif %})</span></dd>
 {% endif %}{% if !d.ssh.one_shot %}<dt>Longest grant</dt>
 <dd>{{ d.max_minutes }} minutes{% if !d.max_item.is_empty() %} <span class="muted">(the cap of <code>{{ d.max_item }}</code>, the smallest among these credentials)</span>{% else %} <span class="muted">(<code>approval.max_grant_minutes</code>)</span>{% endif %}</dd>
 {% endif %}<dt>Arguments</dt>
@@ -119,7 +119,7 @@
 <dt>Credentials</dt>
 <dd>{% for c in d.credentials %}<code>{{ c.name }}</code> <span class="muted">(needs approval: {{ c.why }})</span><br>{% endfor %}</dd>
 {% if !d.max_item.is_empty() %}<dt>Every use needs approval because of</dt>
-<dd><code>{{ d.max_item }}</code> <span class="muted">(its <code>ferrowarden_approval_max_minutes</code> is 0)</span></dd>
+<dd><code>{{ d.max_item }}</code> <span class="muted">(its effective cap is 0: its <code>ferrowarden_approval_max_minutes</code> is 0, or is unusable (not a whole number of minutes, given twice, or above <code>approval.max_grant_minutes</code>), which counts as 0)</span></dd>
 {% endif %}{% for s in d.sessions %}<dt>Session</dt>
 <dd><code>{{ s.session }}</code> <span class="muted">from</span> <code>{{ s.item }}</code></dd>
 {% endfor %}<dt>Method</dt>
