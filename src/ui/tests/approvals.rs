@@ -3481,6 +3481,7 @@ fn open_ssh(h: &Harness, key: &str, argv: &[&str], one_shot: bool) -> String {
                 item: "docker1_ssh".to_string(),
                 reasons: Reasons::default(),
             }],
+            cap_items: vec!["docker1_ssh"],
             limits: &limits,
             global_max: 480,
         };

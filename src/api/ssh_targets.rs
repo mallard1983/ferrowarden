@@ -286,22 +286,31 @@ pub async fn list(state: &Arc<AppState>) -> FerroResult<Vec<Value>> {
 /// `durability: "uncertain"` when the save was not confirmed on disk, and the
 /// caller gets the [`Durability`] to say so in its answer. A call that never
 /// reached the store (too many waiting, or the task lost) is recorded here.
+///
+/// `settled` runs in the same task, right after a change that was committed
+/// and recorded, and never for one that failed: it is where the approvals of
+/// the version the change retired are removed ([`target_changed`]), so that
+/// the removal cannot be skipped by a client that went away, and is done
+/// before the task lets go of the change.
 async fn change_and_record<T: Send + 'static>(
     state: &Arc<AppState>,
     event: SecurityEvent,
     name: &str,
     op: impl FnOnce(&TargetStore) -> Result<(T, Durability), StoreError> + Send + 'static,
     success: impl FnOnce(SecurityEvent, &T, Profile) -> SecurityEvent + Send + 'static,
+    settled: impl FnOnce(&AppState, &T) + Send + 'static,
 ) -> FerroResult<(T, Durability)> {
     let recorded = Arc::new(AtomicBool::new(false));
     let result = {
         let (events, recorded, event) = (state.events.clone(), recorded.clone(), event.clone());
         let name = name.to_string();
-        targets::blocking_admin(&state.ssh_targets, move |s| {
+        let state = state.clone();
+        targets::blocking_admin(&state.ssh_targets.clone(), move |s| {
             let result = op(s);
             match &result {
                 Ok((value, durability)) => {
-                    events.emit(durability.on_event(success(event, value, s.class_profile())))
+                    events.emit(durability.on_event(success(event, value, s.class_profile())));
+                    settled(&state, value);
                 }
                 Err(e) => {
                     log_unavailable(e);
@@ -353,6 +362,17 @@ pub async fn create(
                 .detail("effective_profile", t.effective_profile(class).name())
                 .detail("after", event_shape(t))
         },
+        // A target made again with the content of one that was retired has
+        // that version live again.
+        |state, t: &Target| {
+            approvals::ssh_target_changed(
+                state,
+                &t.name,
+                None,
+                Some(&t.version()),
+                approvals::ClearCause::SshTargetChange,
+            )
+        },
     )
     .await?;
     let mut body = view(state, &made).await;
@@ -374,7 +394,7 @@ pub async fn change(
 ) -> FerroResult<Value> {
     let event = caller.event(Action::SshTargetChange).detail_str("by", by);
     let target = name.to_string();
-    let ((before, after), durability) = change_and_record(
+    let ((_, after), durability) = change_and_record(
         state,
         event,
         name,
@@ -388,15 +408,25 @@ pub async fn change(
                 .detail("before", event_shape(before))
                 .detail("after", event_shape(after))
         },
+        // What a person approved for this target was approved against its old
+        // version: a change that makes another version retires the old one,
+        // which clears every approval still open and every grant for exactly
+        // that version (and records each). A change that leaves the version
+        // as it was (nothing changed) retires nothing.
+        |state, (before, after): &(Target, Target)| {
+            let (old, new) = (before.version(), after.version());
+            if old != new {
+                approvals::ssh_target_changed(
+                    state,
+                    &after.name,
+                    Some(&old),
+                    Some(&new),
+                    approvals::ClearCause::SshTargetChange,
+                );
+            }
+        },
     )
     .await?;
-    // What a person approved for this target was approved against its old
-    // version: a change that makes another version clears every approval
-    // still open and every grant for it (and records each). A change that
-    // leaves the version as it was (nothing changed) clears nothing.
-    if before.version() != after.version() {
-        approvals::clear_ssh_target(state, &after.name, approvals::ClearCause::SshTargetChange);
-    }
     let mut body = view(state, &after).await;
     durability.tag(&mut body);
     Ok(body)
@@ -424,11 +454,19 @@ pub async fn delete(
                 .detail_str("target", &t.name)
                 .detail("before", event_shape(t))
         },
+        // Its approvals and grants go with it (those of the version it had),
+        // so a target made again under the same name starts with none.
+        |state, t: &Target| {
+            approvals::ssh_target_changed(
+                state,
+                &t.name,
+                Some(&t.version()),
+                None,
+                approvals::ClearCause::SshTargetDelete,
+            )
+        },
     )
     .await?;
-    // Its approvals and grants go with it, so a target made again under the
-    // same name starts with none.
-    approvals::clear_ssh_target(state, &gone.name, approvals::ClearCause::SshTargetDelete);
     Ok((gone.name, durability))
 }
 

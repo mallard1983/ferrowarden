@@ -33,7 +33,7 @@ use crate::middleware::request_context::RequestContext;
 use crate::ui::admin_pages::{begin_post, caller, fmt_time, nav};
 use crate::ui::handlers::{page, Reply};
 use crate::ui::pages::{
-    ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, CardUseRow,
+    ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, ArgvRow, CardUseRow,
     CreateRow, GrantRow, Preset, RotateRow, RotationRow, SessionRow, SshRow,
 };
 use crate::ui::session::SessionView;
@@ -132,7 +132,20 @@ fn ssh_row(v: &PendingView) -> SshRow {
             arg_count: s.arg_count,
             stdin_bytes: s.stdin_bytes,
             has_argv: s.argv.is_some(),
-            argv: s.argv.as_ref().map(|a| a.args.clone()).unwrap_or_default(),
+            argv: s
+                .argv
+                .as_ref()
+                .map(|a| {
+                    a.args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, text)| ArgvRow {
+                            text: text.clone(),
+                            cut: a.truncated.contains(&i),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             argv_omitted: s.argv.as_ref().map_or(0, |a| a.omitted),
         },
     }

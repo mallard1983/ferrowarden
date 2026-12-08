@@ -99,7 +99,7 @@
 {% endif %}<dt>Arguments</dt>
 <dd>{{ d.ssh.arg_count }} after the program{% if d.ssh.stdin_bytes > 0 %}, and {{ d.ssh.stdin_bytes }} bytes of stdin{% endif %}</dd>
 {% if d.ssh.has_argv %}<dt>Command as sent</dt>
-<dd><ol class="argv">{% for a in d.ssh.argv %}<li><code>{{ a }}</code></li>{% endfor %}</ol>{% if d.ssh.argv_omitted > 0 %}<span class="muted">and {{ d.ssh.argv_omitted }} more arguments, not shown</span>{% endif %}</dd>
+<dd><ol class="argv">{% for a in d.ssh.argv %}<li><code>{{ a.text }}</code>{% if a.cut %} <span class="muted">(cut: this argument is longer than what is shown)</span>{% endif %}</li>{% endfor %}</ol>{% if d.ssh.argv_omitted > 0 %}<span class="muted">and {{ d.ssh.argv_omitted }} more arguments, not shown</span>{% endif %}</dd>
 {% endif %}<dt>Request id</dt>
 <dd><code>{{ d.request_id }}</code></dd>
 <dt>Approval id</dt>

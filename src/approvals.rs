@@ -79,7 +79,7 @@
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -414,10 +414,14 @@ pub enum Scope {
 }
 
 impl Scope {
-    /// The SSH target's name, for an SSH scope.
-    fn ssh_target(&self) -> Option<&str> {
+    /// The SSH target's name and version, for an SSH scope.
+    fn ssh_target(&self) -> Option<(&str, &str)> {
         match self {
-            Scope::Ssh { target, .. } => Some(target),
+            Scope::Ssh {
+                target,
+                target_version,
+                ..
+            } => Some((target, target_version)),
             Scope::Http(_) => None,
         }
     }
@@ -430,10 +434,14 @@ pub const MAX_SHOWN_ARG_CHARS: usize = 256;
 
 /// The argv of a one-shot SSH command as the approver sees it: at most
 /// [`MAX_SHOWN_ARGS`] arguments, each cut to [`MAX_SHOWN_ARG_CHARS`]
-/// characters, and how many were left out.
+/// characters, which of them were cut, and how many were left out whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownArgv {
     pub args: Vec<String>,
+    /// The places (from 0, in `args`) of the arguments that were cut short:
+    /// their text shown is a prefix of what the agent sent, so an approver
+    /// must not take it for the whole argument.
+    pub truncated: Vec<usize>,
     /// Arguments after the last one shown.
     pub omitted: usize,
 }
@@ -442,12 +450,22 @@ impl ShownArgv {
     /// The argv as the agent sent it (placeholders are refused in argv, so
     /// there are none to show), cut for display.
     pub fn new(argv: &[String]) -> Self {
+        let mut truncated = Vec::new();
+        let args = argv
+            .iter()
+            .take(MAX_SHOWN_ARGS)
+            .enumerate()
+            .map(|(i, a)| {
+                let shown = truncate(a, MAX_SHOWN_ARG_CHARS);
+                if shown.len() < a.len() {
+                    truncated.push(i);
+                }
+                shown
+            })
+            .collect();
         Self {
-            args: argv
-                .iter()
-                .take(MAX_SHOWN_ARGS)
-                .map(|a| truncate(a, MAX_SHOWN_ARG_CHARS))
-                .collect(),
+            args,
+            truncated,
             omitted: argv.len().saturating_sub(MAX_SHOWN_ARGS),
         }
     }
@@ -527,7 +545,11 @@ impl SshDetail {
             "stdin_bytes": self.stdin_bytes,
         });
         if let Some(argv) = &self.argv {
-            body["argv"] = json!({ "args": argv.args, "omitted": argv.omitted });
+            body["argv"] = json!({
+                "args": argv.args,
+                "truncated": argv.truncated,
+                "omitted": argv.omitted,
+            });
         }
         body
     }
@@ -671,6 +693,10 @@ pub enum Decision {
     Approved,
     Denied,
     Expired,
+    /// The SSH target the approval was for changed or was deleted: the
+    /// request that waited on it must be sent again, and the approval's id is
+    /// of no use to anyone (it was removed).
+    Superseded,
 }
 
 /// One pending approval, as the UI, the admin API and the events show it.
@@ -910,6 +936,40 @@ pub fn name_approvals(event: SecurityEvent, by: &[ApprovedBy]) -> SecurityEvent 
     }
 }
 
+/// [`name_approvals`] for an event that has to fit a size: when several
+/// decisions are named, the `approvals` array lists them in order while it
+/// stays within `budget` bytes of JSON, and `approvals_omitted` says how many
+/// were left out (absent when none was). One decision (or none) is named as
+/// [`name_approvals`] names it, whatever the budget: it is small and fixed.
+pub fn name_approvals_within(
+    event: SecurityEvent,
+    by: &[ApprovedBy],
+    budget: usize,
+) -> SecurityEvent {
+    let [_, _, ..] = by else {
+        return name_approvals(event, by);
+    };
+    // `[` and `]`, then each entry and the comma before all but the first.
+    let mut used = 2;
+    let mut shown = Vec::new();
+    for entry in by {
+        let entry = entry.to_json();
+        let len = entry.to_string().len() + usize::from(!shown.is_empty());
+        if used + len > budget {
+            break;
+        }
+        used += len;
+        shown.push(entry);
+    }
+    let omitted = by.len() - shown.len();
+    let event = event.detail("approvals", Value::Array(shown));
+    if omitted > 0 {
+        event.detail("approvals_omitted", omitted)
+    } else {
+        event
+    }
+}
+
 // ── The store ─────────────────────────────────────────────────────────────────
 
 struct Pending {
@@ -929,6 +989,10 @@ struct Pending {
 
 struct Grant {
     view: GrantView,
+    /// The names in `view.items`, for a membership test that does not scan
+    /// them (a request can name thousands of credentials, and each is looked
+    /// up under the store's lock).
+    covers: HashSet<String>,
     scope: Scope,
     /// `api`, `ui` or `link`: the door the approval came through.
     via: String,
@@ -959,9 +1023,11 @@ struct Denial {
 struct ApprovedCreate {
     key_id: String,
     fingerprint: String,
-    /// The SSH target of an `ssh_exec` one-shot: clearing the target clears
-    /// the approval too.
-    ssh_target: Option<String>,
+    /// The SSH target and version of an `ssh_exec` one-shot: retiring that
+    /// version of the target clears the approval too.
+    ssh: Option<(String, String)>,
+    /// What was approved, to record its removal when it is cleared unused.
+    view: PendingView,
     until: DateTime<Utc>,
     /// The decision, for the event of the operation that uses it up.
     by: ApprovedBy,
@@ -979,6 +1045,36 @@ struct Inner {
     prompts: HashMap<String, VecDeque<DateTime<Utc>>>,
     /// Held requests per key.
     waiters: HashMap<String, usize>,
+    /// SSH target versions that were changed or deleted, newest last. See
+    /// [`Retired`].
+    retired: VecDeque<Retired>,
+}
+
+/// The most [`Retired`] records kept: the oldest are dropped past it.
+const MAX_RETIRED: usize = 4096;
+
+/// How much longer than an approval can stay open a [`Retired`] record is
+/// kept, in seconds.
+const RETIRED_SLACK_SECS: u64 = 60;
+
+/// An SSH target version that is no longer the target's: it was changed, or
+/// the target was deleted, and no approval may be opened for it any more.
+///
+/// A request that was checked against the version before it was retired can
+/// still reach the approval store afterwards (the checks and the store are
+/// not one step). The record is how the store, under its own lock, refuses
+/// that request ([`Check::Superseded`]) instead of opening an approval nobody
+/// could use. It is kept for as long as such a request can still be running:
+/// the longest an approval stays open, plus the longest a request waits, plus
+/// a minute (`approval.pending_ttl_secs + approval.wait_secs + 60`); a request
+/// older than that has long finished waiting. At most [`MAX_RETIRED`] are
+/// kept, the oldest dropped first. A version that is the target's again (it
+/// was changed back, or deleted and made again with identical content) is
+/// not retired any more ([`ApprovalStore::ssh_target_changed`]).
+struct Retired {
+    target: String,
+    version: String,
+    until: DateTime<Utc>,
 }
 
 /// Pending approvals, grants and denials of every agent key. In memory only:
@@ -1048,6 +1144,9 @@ pub struct SshOnceAsk<'a> {
     /// Every credential of the request (the target's key item, those of stdin
     /// and of the profile), with the reasons of those that need approval.
     pub items: Vec<ApprovalNeed>,
+    /// The vault item names behind `items` (the caps are keyed by them, not
+    /// by a label with a selector).
+    pub cap_items: Vec<&'a str>,
     pub limits: &'a Limits,
     pub global_max: u32,
 }
@@ -1203,6 +1302,10 @@ pub enum Check<G = Vec<ApprovedBy>> {
         created: bool,
         link: Option<LinkToken>,
     },
+    /// The SSH target version the request was checked against is no longer
+    /// the target's (it changed or was deleted): nothing was opened, counted
+    /// or asked, and the request must be sent again.
+    Superseded,
     /// An approval is open; hold the request until it is decided.
     Wait {
         view: PendingView,
@@ -1232,6 +1335,8 @@ pub enum ApproveError {
 pub struct Cleared {
     pub pending: Vec<PendingView>,
     pub grants: Vec<GrantView>,
+    /// Approvals that were approved for one operation and not used yet.
+    pub approved: Vec<PendingView>,
 }
 
 /// What a sweep removed.
@@ -1324,6 +1429,21 @@ impl ApprovalStore {
         let mut guard = self.lock();
         // Plain `&mut` so that the borrow checker sees the fields as disjoint.
         let inner: &mut Inner = &mut guard;
+
+        // 0. An SSH target version that was retired gets nothing: no grant,
+        // no prompt, no count. Read under the lock that retiring takes, so
+        // that a request holding an old snapshot either got in before (and
+        // is cleared with the rest) or is turned away here.
+        if let Scope::Ssh {
+            target,
+            target_version,
+            ..
+        } = ask.scope
+        {
+            if inner.is_retired(target, target_version, now) {
+                return Ok(Check::Superseded);
+            }
+        }
 
         // 1. Items without a live grant. None: the request may go on.
         let mut covered = Vec::new();
@@ -1600,7 +1720,7 @@ impl ApprovalStore {
     ) -> FerroResult<Check<ApprovedBy>> {
         let (_, max_item) = ask
             .limits
-            .effective(ask.items.iter().map(|n| n.item.as_str()), ask.global_max);
+            .effective(ask.cap_items.iter().copied(), ask.global_max);
         let one = OneShot {
             key_id: ask.key_id,
             key_name: ask.key_name,
@@ -1627,6 +1747,13 @@ impl ApprovalStore {
     ) -> FerroResult<Check<ApprovedBy>> {
         let mut guard = self.lock();
         let inner: &mut Inner = &mut guard;
+
+        // 0. A retired SSH target version gets nothing (see `check_scoped`).
+        if let Some(ssh) = &ask.ssh {
+            if inner.is_retired(&ssh.target, &ssh.target_version, now) {
+                return Ok(Check::Superseded);
+            }
+        }
 
         // 1. Approved already, and not used yet: used now.
         if let Some(by) = inner.consume_create(ask.key_id, ask.fingerprint, now) {
@@ -1861,6 +1988,7 @@ impl ApprovalStore {
         inner.grants.insert(
             grant.id.clone(),
             Grant {
+                covers: grant.items.iter().cloned().collect(),
                 view: grant.clone(),
                 scope,
                 via: by.via.to_string(),
@@ -1911,7 +2039,15 @@ impl ApprovalStore {
         inner.approved_creates.push(ApprovedCreate {
             key_id: pending.view.key_id.clone(),
             fingerprint,
-            ssh_target: pending.view.ssh.as_ref().map(|s| s.target.clone()),
+            ssh: pending
+                .view
+                .ssh
+                .as_ref()
+                .map(|s| (s.target.clone(), s.target_version.clone())),
+            view: PendingView {
+                ssh: pending.view.ssh.as_ref().map(SshDetail::without_argv),
+                ..pending.view.clone()
+            },
             until: now + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::zero()),
             by: ApprovedBy {
                 approval_id: pending.view.id.clone(),
@@ -2049,22 +2185,90 @@ impl ApprovalStore {
         self.drain(|_| true)
     }
 
-    /// Remove every approval, grant and denial of one SSH target, of every
-    /// key: the target was changed or deleted, so what a person approved is
-    /// not what would run.
-    pub fn clear_ssh_target(&self, target: &str) -> Cleared {
-        self.drain(|o| o.ssh_target == Some(target))
+    /// An SSH target was made, changed or deleted: `retired` is the version
+    /// it no longer has (`None` for a new target), `current` the version it
+    /// has now (`None` for a deleted one). `retain` is how long the record of
+    /// a retired version is kept ([`Retired`]).
+    ///
+    /// All of it happens under one lock, so a request is either cleared with
+    /// the rest or turned away by [`Check::Superseded`]:
+    ///
+    /// * `retired` is `Some(v)` and not `current`: `(name, v)` is recorded as
+    ///   retired, and every approval, grant, denial and approved one-shot not
+    ///   yet used **of exactly that version of that target** is removed (the
+    ///   held requests are woken with [`Decision::Superseded`]). Entries of
+    ///   any other version (an approval already opened for the new one) stay.
+    /// * `current` is `Some(c)`: `(name, c)` is not retired, whatever it was
+    ///   (a target changed back, or deleted and made again with identical
+    ///   content, has that version live again).
+    pub fn ssh_target_changed(
+        &self,
+        name: &str,
+        retired: Option<&str>,
+        current: Option<&str>,
+        retain: ChronoDuration,
+        now: DateTime<Utc>,
+    ) -> Cleared {
+        let mut inner = self.lock();
+        inner.retired.retain(|r| r.until > now);
+        let mut cleared = Cleared::default();
+        if let Some(version) = retired.filter(|v| Some(*v) != current) {
+            let until = now + retain;
+            match inner
+                .retired
+                .iter_mut()
+                .find(|r| r.target == name && r.version == version)
+            {
+                Some(known) => known.until = until,
+                None => inner.retired.push_back(Retired {
+                    target: name.to_string(),
+                    version: version.to_string(),
+                    until,
+                }),
+            }
+            while inner.retired.len() > MAX_RETIRED {
+                inner.retired.pop_front();
+            }
+            cleared = Self::drain_locked(&mut inner, Decision::Superseded, |o| {
+                o.ssh == Some((name, version))
+            });
+        }
+        if let Some(version) = current {
+            inner
+                .retired
+                .retain(|r| !(r.target == name && r.version == version));
+        }
+        cleared
+    }
+
+    /// How many retired SSH target versions are on record.
+    #[cfg(test)]
+    pub fn retired_count(&self) -> usize {
+        self.lock().retired.len()
     }
 
     fn drain(&self, pick: impl Fn(&Owner<'_>) -> bool) -> Cleared {
-        let mut inner = self.lock();
+        Self::drain_locked(&mut self.lock(), Decision::Expired, pick)
+    }
+
+    /// Remove what `pick` says is its owner's (waking the held requests with
+    /// `wake`), under the lock the caller holds.
+    fn drain_locked(
+        inner: &mut Inner,
+        wake: Decision,
+        pick: impl Fn(&Owner<'_>) -> bool,
+    ) -> Cleared {
         let ids: Vec<String> = inner
             .pending
             .iter()
             .filter(|(_, p)| {
                 pick(&Owner {
                     key_id: &p.view.key_id,
-                    ssh_target: p.view.ssh.as_ref().map(|s| s.target.as_str()),
+                    ssh: p
+                        .view
+                        .ssh
+                        .as_ref()
+                        .map(|s| (s.target.as_str(), s.target_version.as_str())),
                 })
             })
             .map(|(id, _)| id.clone())
@@ -2072,7 +2276,7 @@ impl ApprovalStore {
         let mut cleared = Cleared::default();
         for id in ids {
             if let Some(p) = inner.pending.remove(&id) {
-                let _ = p.tx.send(Decision::Expired);
+                let _ = p.tx.send(wake);
                 cleared.pending.push(p.view);
             }
         }
@@ -2082,7 +2286,7 @@ impl ApprovalStore {
             .filter(|(_, g)| {
                 pick(&Owner {
                     key_id: &g.view.key_id,
-                    ssh_target: g.scope.ssh_target(),
+                    ssh: g.scope.ssh_target(),
                 })
             })
             .map(|(id, _)| id.clone())
@@ -2095,15 +2299,22 @@ impl ApprovalStore {
         inner.denials.retain(|d| {
             !pick(&Owner {
                 key_id: &d.key_id,
-                ssh_target: d.scope.as_ref().and_then(Scope::ssh_target),
+                ssh: d.scope.as_ref().and_then(Scope::ssh_target),
             })
         });
-        inner.approved_creates.retain(|a| {
-            !pick(&Owner {
-                key_id: &a.key_id,
-                ssh_target: a.ssh_target.as_deref(),
-            })
-        });
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.approved_creates)
+            .into_iter()
+            .partition(|a| {
+                pick(&Owner {
+                    key_id: &a.key_id,
+                    ssh: a.ssh.as_ref().map(|(t, v)| (t.as_str(), v.as_str())),
+                })
+            });
+        inner.approved_creates = kept;
+        cleared.approved = gone.into_iter().map(|a| a.view).collect();
+        cleared
+            .approved
+            .sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
         cleared
             .pending
             .sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
@@ -2141,6 +2352,7 @@ impl ApprovalStore {
         }
         inner.denials.retain(|d| d.until > now);
         inner.approved_creates.retain(|a| a.until > now);
+        inner.retired.retain(|r| r.until > now);
         inner.prompts.retain(|_, q| {
             while q.front().is_some_and(|t| *t <= now - PROMPT_WINDOW) {
                 q.pop_front();
@@ -2169,8 +2381,8 @@ impl ApprovalStore {
 /// Whose an entry of the store is, for the places that clear entries.
 struct Owner<'a> {
     key_id: &'a str,
-    /// The SSH target of an SSH entry.
-    ssh_target: Option<&'a str>,
+    /// The SSH target and target version of an SSH entry.
+    ssh: Option<(&'a str, &'a str)>,
 }
 
 impl Inner {
@@ -2190,12 +2402,19 @@ impl Inner {
                 g.view.key_id == key_id
                     && g.scope == *scope
                     && g.view.expires > now
-                    && g.view.items.iter().any(|i| i == item)
+                    && g.covers.contains(item)
             })
             .max_by(|a, b| {
                 (a.view.expires, std::cmp::Reverse(&a.view.id))
                     .cmp(&(b.view.expires, std::cmp::Reverse(&b.view.id)))
             })
+    }
+
+    /// Is this version of the SSH target retired, and the record still kept?
+    fn is_retired(&self, target: &str, version: &str, now: DateTime<Utc>) -> bool {
+        self.retired
+            .iter()
+            .any(|r| r.until > now && r.target == target && r.version == version)
     }
 
     fn is_denied(
@@ -2407,6 +2626,7 @@ async fn gate_grant(
         }),
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
+        Check::Superseded => Err(FerroError::SshTargetSuperseded),
         Check::Pending {
             view,
             created,
@@ -2447,6 +2667,9 @@ async fn gate_grant(
                     }
                 }
                 Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
+                // The target changed under the held request: its approval is
+                // gone, so no id is offered to approve.
+                Waited::Decision(Decision::Superseded) => Err(FerroError::SshTargetSuperseded),
                 // Undecided, expired, cleared or the process stopping: the
                 // agent retries the same request.
                 Waited::Decision(_) | Waited::Timeout | Waited::Shutdown => {
@@ -2582,8 +2805,11 @@ pub struct SshGateRequest<'a> {
     pub fingerprint: &'a str,
     /// The credentials that need approval, with the reasons.
     pub required: &'a Required,
-    /// Every credential of the request: the one-shot lists them all.
-    pub credentials: &'a [String],
+    /// Every credential of the request, each as `(label, item)`: the label
+    /// is how it is named (`item`, or `item:username` for a placeholder with
+    /// a selector), the item is the vault item's name, which is what the
+    /// reasons and the caps are keyed by. The one-shot lists them all.
+    pub credentials: &'a [(String, String)],
     pub limits: &'a Limits,
 }
 
@@ -2626,11 +2852,13 @@ pub async fn gate_ssh(
         request.limits,
         global,
     ) {
+        // Listed by label, with the reasons of the item behind it: a
+        // placeholder `registry:username` is `registry`'s approval.
         let items = request
             .credentials
             .iter()
-            .map(|item| ApprovalNeed {
-                item: item.clone(),
+            .map(|(label, item)| ApprovalNeed {
+                item: label.clone(),
                 reasons: request.required.get(item).copied().unwrap_or_default(),
             })
             .collect();
@@ -2641,6 +2869,11 @@ pub async fn gate_ssh(
             fingerprint: request.fingerprint,
             detail: request.detail,
             items,
+            cap_items: request
+                .credentials
+                .iter()
+                .map(|(_, i)| i.as_str())
+                .collect(),
             limits: request.limits,
             global_max: global,
         };
@@ -2686,6 +2919,7 @@ async fn gate_one_shot(
         Check::Granted(by) => Ok(by),
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
+        Check::Superseded => Err(FerroError::SshTargetSuperseded),
         Check::Pending {
             view,
             created,
@@ -2724,6 +2958,7 @@ async fn gate_one_shot(
                         .ok_or(FerroError::ApprovalPending { id: view.id })
                 }
                 Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
+                Waited::Decision(Decision::Superseded) => Err(FerroError::SshTargetSuperseded),
                 Waited::Decision(_) | Waited::Timeout | Waited::Shutdown => {
                     Err(FerroError::ApprovalPending { id: view.id })
                 }
@@ -2870,6 +3105,11 @@ fn record_cleared(state: &AppState, cleared: Cleared, cause: ClearCause) {
     for v in &cleared.pending {
         state.events.emit(expired_event(v, cause.as_str()));
     }
+    // An approved one-shot nobody used: its removal is recorded like a
+    // pending approval's, so that every approval can be followed to its end.
+    for v in &cleared.approved {
+        state.events.emit(expired_event(v, cause.as_str()));
+    }
     for g in &cleared.grants {
         state.events.emit(
             SecurityEvent::new(Action::GrantRevoked)
@@ -2889,11 +3129,32 @@ pub fn clear_key(state: &AppState, key_id: &str, cause: ClearCause) {
     record_cleared(state, state.approvals.clear_key(key_id), cause);
 }
 
-/// Remove every approval and grant of an SSH target, of every key (it was
-/// changed or deleted: `cause`) and record each. A grant's `host` detail is
-/// the target's name.
-pub fn clear_ssh_target(state: &AppState, target: &str, cause: ClearCause) {
-    record_cleared(state, state.approvals.clear_ssh_target(target), cause);
+/// An SSH target was made, changed or deleted: `retired` is the version it no
+/// longer has, `current` the one it has now ([`ApprovalStore::ssh_target_changed`]).
+/// The retired version's approvals and grants (of every key, and only that
+/// version's) are removed and each is recorded with `cause`; a grant's `host`
+/// detail is the target's name. The version stays refused for as long as a
+/// request checked against it can still be running.
+pub fn ssh_target_changed(
+    state: &AppState,
+    name: &str,
+    retired: Option<&str>,
+    current: Option<&str>,
+    cause: ClearCause,
+) {
+    let cfg = &state.config.approval;
+    let retain = ChronoDuration::seconds(
+        i64::try_from(
+            cfg.pending_ttl_secs
+                .saturating_add(cfg.wait_secs)
+                .saturating_add(RETIRED_SLACK_SECS),
+        )
+        .unwrap_or(31_536_000),
+    );
+    let cleared = state
+        .approvals
+        .ssh_target_changed(name, retired, current, retain, Utc::now());
+    record_cleared(state, cleared, cause);
 }
 
 /// Remove every approval and grant of every key (the vault was locked) and

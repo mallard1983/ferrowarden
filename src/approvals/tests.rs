@@ -91,6 +91,7 @@ fn pending_id<G>(c: Check<G>) -> (String, bool, Option<WaiterGuard>) {
         Check::Granted(_) => panic!("granted"),
         Check::Denied => panic!("denied"),
         Check::LimitReached => panic!("limit reached"),
+        Check::Superseded => panic!("superseded"),
     }
 }
 
@@ -1978,6 +1979,7 @@ fn ssh_once(
         fingerprint,
         detail: d,
         items: needs(&req(&["docker1_ssh"])),
+        cap_items: vec!["docker1_ssh"],
         limits: &l,
         global_max: 480,
     };
@@ -2260,9 +2262,22 @@ fn the_argv_shown_is_bounded_and_left_out_of_a_grant() {
         .iter()
         .all(|a| a.chars().count() == MAX_SHOWN_ARG_CHARS));
     assert_eq!(long.omitted, 0);
+    assert_eq!(long.truncated, [0, 1], "both were cut, and which");
+    assert!(shown.truncated.is_empty(), "no argument was cut");
+    // An argument one character longer than the limit is marked; one of
+    // exactly the limit is not (the two would otherwise look the same).
+    let edge = ShownArgv::new(&[
+        "a".repeat(MAX_SHOWN_ARG_CHARS),
+        "b".repeat(MAX_SHOWN_ARG_CHARS + 1),
+        "c".to_string(),
+    ]);
+    assert_eq!(edge.truncated, [1]);
+    assert_eq!(edge.args[0].chars().count(), MAX_SHOWN_ARG_CHARS);
+    assert_eq!(edge.args[1].chars().count(), MAX_SHOWN_ARG_CHARS);
     let d = ssh_detail("docker1", None, true, true);
     assert!(d.without_argv().argv.is_none());
     assert!(d.to_json()["argv"].is_object());
+    assert_eq!(d.to_json()["argv"]["truncated"], serde_json::json!([]));
     assert!(d.without_argv().to_json().get("argv").is_none());
 }
 
@@ -2289,7 +2304,8 @@ fn clearing_an_ssh_target_removes_its_approvals_grants_denials_and_unused_approv
     let (hid, _, _g7) = pending_id(http.check(&s, &["a"], &cfg(), t0()));
     let http_grant = approve(&s, &hid, 30, t0());
 
-    let cleared = s.clear_ssh_target("docker1");
+    let version = d1.target_version.clone();
+    let cleared = s.ssh_target_changed("docker1", Some(&version), None, retention(), t0());
     let mut ids: Vec<&str> = cleared.pending.iter().map(|p| p.id.as_str()).collect();
     ids.sort_unstable();
     let mut want = vec![open_grant.as_str(), open_once.as_str()];
@@ -2316,6 +2332,261 @@ fn clearing_an_ssh_target_removes_its_approvals_grants_denials_and_unused_approv
     assert!(is_granted(&http.check(&s, &["a"], &cfg(), at)));
     assert!(s.list(at).1.iter().any(|g| g.id == other_grant.id));
     assert!(s.list(at).1.iter().any(|g| g.id == http_grant.id));
+}
+
+/// How long a retired version is remembered in these tests.
+fn retention() -> ChronoDuration {
+    ChronoDuration::seconds(100)
+}
+
+fn ssh_detail_at(target: &str, version: &str, write_rule: bool) -> SshDetail {
+    SshDetail {
+        target_version: version.to_string(),
+        ..ssh_detail(target, Some("free"), write_rule, write_rule)
+    }
+}
+
+#[test]
+fn retiring_a_version_clears_only_that_versions_entries() {
+    let s = store();
+    let v1 = ssh_detail_at("docker1", "v1", false);
+    let v2 = ssh_detail_at("docker1", "v2", false);
+    let (old, _, _g) = pending_id(ssh_check(&s, "k1", &v1, &["a"], t0()));
+    let (new, _, _g2) = pending_id(ssh_check(&s, "k1", &v2, &["a"], t0()));
+    let old_grant = approve(&s, &old, 30, t0());
+    let (new_open, _, _g3) = pending_id(ssh_check(&s, "k1", &v2, &["b"], t0()));
+    let once_old = ssh_detail_at("docker1", "v1", true);
+    let once_new = ssh_detail_at("docker1", "v2", true);
+    let (o1, _, _g4) = pending_id(ssh_once(&s, "k1", &once_old, "fp-1", t0()));
+    approve_create(&s, &o1, t0());
+    let (o2, _, _g5) = pending_id(ssh_once(&s, "k1", &once_new, "fp-2", t0()));
+    approve_create(&s, &o2, t0());
+
+    let cleared = s.ssh_target_changed("docker1", Some("v1"), Some("v2"), retention(), t0());
+    assert!(cleared.pending.is_empty(), "the v1 approval was approved");
+    assert_eq!(cleared.grants.len(), 1);
+    assert_eq!(cleared.grants[0].id, old_grant.id);
+    assert_eq!(cleared.approved.len(), 1, "the unused v1 one-shot");
+    assert_eq!(cleared.approved[0].id, o1);
+    // What was opened or approved for v2 stands.
+    let at = t0() + secs(1);
+    assert!(s.get(&new, at).is_some() && s.get(&new_open, at).is_some());
+    assert!(is_granted(&ssh_once(&s, "k1", &once_new, "fp-2", at)));
+}
+
+#[test]
+fn a_retired_version_opens_nothing_and_counts_nothing() {
+    let s = store();
+    let v1 = ssh_detail_at("docker1", "v1", false);
+    let once = ssh_detail_at("docker1", "v1", true);
+    let (id, _, _g) = pending_id(ssh_check(&s, "k1", &v1, &["a"], t0()));
+    let grant = approve(&s, &id, 30, t0());
+    s.ssh_target_changed("docker1", Some("v1"), Some("v2"), retention(), t0());
+    let prompts_before = s.lock().prompts.get("k1").map_or(0, VecDeque::len);
+    let held_before = s.lock().waiters.get("k1").copied().unwrap_or(0);
+    let at = t0() + secs(1);
+    // A request with an old snapshot: no grant (it is gone), no approval, no
+    // prompt, and nothing held.
+    assert!(matches!(
+        ssh_check(&s, "k1", &v1, &["a"], at),
+        Check::Superseded
+    ));
+    assert!(matches!(
+        ssh_check(&s, "k1", &v1, &["z"], at),
+        Check::Superseded
+    ));
+    assert!(matches!(
+        ssh_once(&s, "k1", &once, "fp", at),
+        Check::Superseded
+    ));
+    assert_eq!(s.counts(at), (0, 0));
+    assert_eq!(
+        s.lock().prompts.get("k1").map_or(0, VecDeque::len),
+        prompts_before
+    );
+    assert_eq!(
+        s.lock().waiters.get("k1").copied().unwrap_or(0),
+        held_before,
+        "nothing was held"
+    );
+    assert!(s.list(at).1.iter().all(|g| g.id != grant.id));
+    // Another version of the target, and another target, are not affected.
+    let v2 = ssh_detail_at("docker1", "v2", false);
+    assert!(!matches!(
+        ssh_check(&s, "k1", &v2, &["a"], at),
+        Check::Superseded
+    ));
+    let other = ssh_detail_at("docker2", "v1", false);
+    assert!(!matches!(
+        ssh_check(&s, "k1", &other, &["a"], at),
+        Check::Superseded
+    ));
+}
+
+#[test]
+fn a_version_that_is_the_targets_again_is_not_retired_any_more() {
+    let s = store();
+    let v1 = ssh_detail_at("docker1", "v1", false);
+    let at = t0() + secs(1);
+    // Changed from v1 to v2: v1 is retired.
+    s.ssh_target_changed("docker1", Some("v1"), Some("v2"), retention(), t0());
+    assert!(matches!(
+        ssh_check(&s, "k1", &v1, &["a"], at),
+        Check::Superseded
+    ));
+    // Changed back (v2 retired, v1 current): v1 is live again, v2 is not.
+    s.ssh_target_changed("docker1", Some("v2"), Some("v1"), retention(), t0());
+    assert!(!matches!(
+        ssh_check(&s, "k1", &v1, &["a"], at),
+        Check::Superseded
+    ));
+    let v2 = ssh_detail_at("docker1", "v2", false);
+    assert!(matches!(
+        ssh_check(&s, "k1", &v2, &["a"], at),
+        Check::Superseded
+    ));
+
+    // Deleted (v1 retired, none current), then made again with the same
+    // content: a creation names no retired version and v1 as current.
+    s.ssh_target_changed("docker1", Some("v1"), None, retention(), t0());
+    assert!(matches!(
+        ssh_check(&s, "k1", &v1, &["b"], at),
+        Check::Superseded
+    ));
+    let cleared = s.ssh_target_changed("docker1", None, Some("v1"), retention(), t0());
+    assert!(cleared.pending.is_empty() && cleared.grants.is_empty());
+    assert!(!matches!(
+        ssh_check(&s, "k1", &v1, &["b"], at),
+        Check::Superseded
+    ));
+    // A change to the same version retires nothing.
+    s.ssh_target_changed("docker1", Some("v1"), Some("v1"), retention(), t0());
+    assert!(!matches!(
+        ssh_check(&s, "k1", &v1, &["b"], at),
+        Check::Superseded
+    ));
+}
+
+#[test]
+fn a_held_request_is_woken_as_superseded_and_an_ordinary_expiry_is_not() {
+    let s = store();
+    let v1 = ssh_detail_at("docker1", "v1", false);
+    let Check::Wait { rx, guard, .. } = ssh_check(&s, "k1", &v1, &["a"], t0()) else {
+        panic!("held");
+    };
+    s.ssh_target_changed("docker1", Some("v1"), Some("v2"), retention(), t0());
+    assert_eq!(*rx.borrow(), Decision::Superseded);
+    drop(guard);
+    // A timeout is the ordinary expiry.
+    let other = ssh_detail_at("docker2", "v1", false);
+    let Check::Wait { rx, guard, .. } = ssh_check(&s, "k1", &other, &["a"], t0()) else {
+        panic!("held");
+    };
+    s.sweep(t0() + secs(100_000));
+    assert_eq!(*rx.borrow(), Decision::Expired);
+    drop(guard);
+}
+
+#[test]
+fn retirement_records_are_kept_for_a_bounded_time_and_in_a_bounded_number() {
+    let s = store();
+    let v1 = ssh_detail_at("docker1", "v1", false);
+    s.ssh_target_changed("docker1", Some("v1"), Some("v2"), retention(), t0());
+    assert_eq!(s.retired_count(), 1);
+    // A repeat of the same retirement is one record, kept longer.
+    s.ssh_target_changed(
+        "docker1",
+        Some("v1"),
+        Some("v2"),
+        retention(),
+        t0() + secs(50),
+    );
+    assert_eq!(s.retired_count(), 1);
+    // Still refused while it is kept, and not after (a request that old has
+    // long finished waiting).
+    assert!(matches!(
+        ssh_check(&s, "k1", &v1, &["a"], t0() + secs(149)),
+        Check::Superseded
+    ));
+    assert!(!matches!(
+        ssh_check(&s, "k1", &v1, &["a"], t0() + secs(151)),
+        Check::Superseded
+    ));
+    s.sweep(t0() + secs(151));
+    assert_eq!(s.retired_count(), 0, "the sweep pruned it");
+
+    // At most MAX_RETIRED, the oldest dropped first.
+    for i in 0..(MAX_RETIRED + 10) {
+        s.ssh_target_changed(
+            "docker1",
+            Some(&format!("old{i}")),
+            Some("new"),
+            retention(),
+            t0(),
+        );
+    }
+    assert_eq!(s.retired_count(), MAX_RETIRED);
+    let at = t0() + secs(1);
+    let oldest = ssh_detail_at("docker1", "old0", false);
+    let newest = ssh_detail_at("docker1", &format!("old{}", MAX_RETIRED + 9), false);
+    assert!(!matches!(
+        ssh_check(&s, "k1", &oldest, &["a"], at),
+        Check::Superseded
+    ));
+    assert!(matches!(
+        ssh_check(&s, "k1", &newest, &["a"], at),
+        Check::Superseded
+    ));
+}
+
+#[test]
+fn a_grant_lookup_uses_the_set_of_granted_items() {
+    let s = store();
+    let d = ssh_detail("docker1", Some("free"), false, false);
+    let names: Vec<String> = (0..2000).map(|i| format!("item_{i:04}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (id, _, _g) = pending_id(ssh_check(&s, "k1", &d, &refs, t0()));
+    approve(&s, &id, 30, t0());
+    assert!(is_granted(&ssh_check(&s, "k1", &d, &refs, t0() + secs(1))));
+    assert!(!is_granted(&ssh_check(
+        &s,
+        "k1",
+        &d,
+        &["item_0000", "other"],
+        t0() + secs(1)
+    )));
+}
+
+#[test]
+fn the_attribution_of_many_decisions_is_listed_while_it_fits_and_the_rest_is_counted() {
+    let by: Vec<ApprovedBy> = (0..64)
+        .map(|i| ApprovedBy {
+            approval_id: format!("{i:024}"),
+            grant_id: Some(format!("g{i:023}")),
+            approver: "a".repeat(128),
+            via: "api".to_string(),
+        })
+        .collect();
+    let ctx_event = || SecurityEvent::new(Action::SshExec);
+    let entry = serde_json::to_string(&by[0].to_json()).unwrap().len();
+    // Room for exactly ten entries (and their commas and brackets).
+    let budget = 2 + 10 * entry + 9;
+    let e = serde_json::to_value(name_approvals_within(ctx_event(), &by, budget)).unwrap();
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["approvals"].as_array().unwrap().len(), 10);
+    assert_eq!(d["approvals_omitted"], 54);
+    assert_eq!(d["approvals"][0]["approval_id"], by[0].approval_id.as_str());
+    assert!(d.get("approval_id").is_none());
+    // Enough room: all, and no count.
+    let e = serde_json::to_value(name_approvals_within(ctx_event(), &by, usize::MAX)).unwrap();
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["approvals"].as_array().unwrap().len(), 64);
+    assert!(d.get("approvals_omitted").is_none());
+    // One decision is named flat, whatever the budget.
+    let e = serde_json::to_value(name_approvals_within(ctx_event(), &by[..1], 0)).unwrap();
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["approval_id"], by[0].approval_id.as_str());
+    assert!(d.get("approvals").is_none());
 }
 
 #[test]

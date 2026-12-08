@@ -492,8 +492,15 @@ pub struct SshRow {
     pub arg_count: usize,
     pub stdin_bytes: usize,
     pub has_argv: bool,
-    pub argv: Vec<String>,
+    pub argv: Vec<ArgvRow>,
     pub argv_omitted: usize,
+}
+
+/// One argument of a one-shot SSH command as the approver sees it.
+pub struct ArgvRow {
+    pub text: String,
+    /// The argument was longer than what is shown: the text is its start.
+    pub cut: bool,
 }
 
 /// A session the request uses and the credential it was captured from.

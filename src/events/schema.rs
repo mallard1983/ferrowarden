@@ -769,7 +769,7 @@ impl Reason {
                 "the SSH target clashes with another one, or comes from the configuration file and cannot be changed here"
             }
             Reason::SshTargetChanged => {
-                "the SSH target changed, or was deleted and made again, after the change was based on it"
+                "the SSH target changed, or was deleted and made again, after the change was based on it or while a command on it was being checked"
             }
             Reason::SshNotAvailable => {
                 "SSH execution is not available yet (it needs the hard gate and the exec wrapper)"
@@ -843,7 +843,9 @@ impl From<&FerroError> for Reason {
             FerroError::PolicyChanged => Reason::PolicyChanged,
             FerroError::CredentialChanged(_) => Reason::CredentialChanged,
             FerroError::SshTargetNotFound => Reason::SshTargetNotFound,
-            FerroError::SshTargetChanged => Reason::SshTargetChanged,
+            FerroError::SshTargetChanged | FerroError::SshTargetSuperseded => {
+                Reason::SshTargetChanged
+            }
             FerroError::SshTargetConflict(_) | FerroError::SshTargetReadOnly => {
                 Reason::SshTargetConflict
             }

@@ -584,9 +584,15 @@ pub async fn approve_approval(
             let max = open.as_ref().map_or(1, |v| v.max_minutes);
             let minutes = if kind.is_some() {
                 let minutes = body.minutes.ok_or_else(|| {
-                    reject(FerroError::InvalidRequest(
-                        "`minutes` is required to approve a forward".to_string(),
-                    ))
+                    // Names what is being approved: a grant for an SSH
+                    // command is not a forward.
+                    let what = match kind {
+                        Some(approvals::ApprovalKind::SshExec) => "an SSH grant",
+                        _ => "a forward",
+                    };
+                    reject(FerroError::InvalidRequest(format!(
+                        "`minutes` is required to approve {what}: the grant lasts that many minutes"
+                    )))
                 })?;
                 check_minutes(max, minutes).map_err(reject)?
             } else {

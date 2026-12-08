@@ -218,6 +218,7 @@ fn base<'a>(
         profile: Some("free"),
         argv: sent,
         stdin: Some("in {{vault:a}}"),
+        timeout_secs: 120,
         credentials,
         items,
     }
@@ -291,6 +292,13 @@ fn every_field_changes_the_fingerprint_and_the_same_request_gives_the_same_one()
             "no profile",
             FingerprintOf {
                 profile: None,
+                ..base(&credentials, &items, &sent)
+            },
+        ),
+        (
+            "timeout",
+            FingerprintOf {
+                timeout_secs: 3600,
                 ..base(&credentials, &items, &sent)
             },
         ),

@@ -219,6 +219,14 @@ pub enum FerroError {
     #[error("The SSH target is no longer the version this change was based on: it was changed, or deleted and made again, after it was read. Nothing was changed: read it again and send the change again.")]
     SshTargetChanged,
 
+    // A command on an SSH target was checked against a version of the target
+    // that has since changed or been deleted, before its approval was asked
+    // for or while it waited. Stable code `ssh_target_changed` (the code of
+    // `SshTargetChanged`, which is the admin API's: both mean "the target is
+    // not the version you read").
+    #[error("The SSH target changed while the request was being checked; send the request again.")]
+    SshTargetSuperseded,
+
     // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
     // `ssh_not_available`, `ssh_placeholder_in_argv`, `ssh_refused` and
     // `ssh_failed`.
@@ -332,7 +340,9 @@ impl FerroError {
             FerroError::SshTargetNotFound => Some("ssh_target_not_found"),
             FerroError::SshTargetConflict(_) => Some("ssh_target_conflict"),
             FerroError::SshTargetReadOnly => Some("ssh_target_read_only"),
-            FerroError::SshTargetChanged => Some("ssh_target_changed"),
+            FerroError::SshTargetChanged | FerroError::SshTargetSuperseded => {
+                Some("ssh_target_changed")
+            }
             FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
             FerroError::SshNotAvailable => Some("ssh_not_available"),
             FerroError::SshCommandForbidden(_) => Some("ssh_command_forbidden"),
@@ -436,7 +446,8 @@ impl FerroError {
             | FerroError::PolicyChanged
             | FerroError::SshTargetConflict(_)
             | FerroError::SshTargetReadOnly
-            | FerroError::SshTargetChanged => (StatusCode::CONFLICT, self.to_string()),
+            | FerroError::SshTargetChanged
+            | FerroError::SshTargetSuperseded => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),

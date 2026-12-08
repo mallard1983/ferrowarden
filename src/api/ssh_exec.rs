@@ -111,19 +111,12 @@ use crate::vault::CredentialMap;
 
 const ENDPOINT: &str = "/v1/ssh/exec";
 
-/// Bytes of an `ssh_exec` event kept back from the approval list: the
-/// syslog header (with a hostname of up to 255 bytes), the outcome, reason
-/// and status the handler adds, the decision's own members, and what the
-/// gate adds ([`ATTRIBUTION_RESERVE`]).
-const EVENT_RESERVE: usize = 2048 + ATTRIBUTION_RESERVE;
-
-/// What the gate adds to an event, at its most: `approval_id` and `grant_id`
-/// (24 characters each), `approver` (at most 64, an approver's name),
-/// `via`, `approval_result` and `approval_shape`, with their names and
-/// the escaping of every one of them, rounded up generously. A request that
-/// went through the gate on several decisions is not possible here: the
-/// gate makes one.
-const ATTRIBUTION_RESERVE: usize = 512;
+/// Bytes of an `ssh_exec` event kept back from what is sized: the syslog
+/// header (with a hostname of up to 255 bytes), the outcome, reason and
+/// status the handler adds, `approval_result` and `approval_shape`, the
+/// decision's own members and `approval_omitted` / `approvals_omitted`,
+/// rounded up generously.
+const EVENT_RESERVE: usize = 2048;
 
 /// The request.
 #[derive(Deserialize)]
@@ -249,15 +242,13 @@ pub async fn exec(
     // `approved_while_waiting`, `one_shot`). Not `approval`, which is this
     // event's list of credentials that need approval.
     let result = approvals::refusal_result(&refused).or(audit.gate.passed.map(GateResult::as_str));
-    let mut event = event(&ctx, &agent, &audit);
+    // The decisions it got through on are empty unless it got through.
+    let mut event = event(&ctx, &agent, &audit, &audit.gate.by);
     if let Some(result) = result {
         event = event.detail("approval_result", result);
     }
     if let Some(shape) = audit.shape {
         event = event.detail("approval_shape", shape);
-    }
-    if audit.gate.passed.is_some() {
-        event = approvals::name_approvals(event, &audit.gate.by);
     }
     state.events.emit(
         event
@@ -310,6 +301,10 @@ async fn admit(
     // SSH key, as it decides every credential. The refusal names the target
     // and not the key item, which the agent did not send.
     audit.credentials.push(target.key.clone());
+    // Each credential as the event names it (its label, `item:selector`) and
+    // as the vault knows it (the item's name): the approval gate looks up
+    // reasons and caps by the item.
+    let mut named: Vec<(String, String)> = vec![(target.key.clone(), target.key.clone())];
     audit.target_version = Some(target.version());
     if !agent.policy.allows_credential(&target.key) {
         return Err(FerroError::CredentialOutOfScope(format!(
@@ -325,6 +320,7 @@ async fn admit(
         let label = p.label();
         if recorded.insert(label.clone()) {
             audit.credentials.push(label.clone());
+            named.push((label.clone(), p.item.clone()));
         }
         if !agent.policy.allows_credential(&p.item) {
             return Err(FerroError::CredentialOutOfScope(label));
@@ -350,7 +346,8 @@ async fn admit(
             for p in profile.placeholders() {
                 let label = p.label();
                 if recorded.insert(label.clone()) {
-                    audit.credentials.push(label);
+                    audit.credentials.push(label.clone());
+                    named.push((label, p.item.clone()));
                 }
                 if !agent.policy.allows_credential(&p.item) {
                     return Err(FerroError::CredentialOutOfScope(format!(
@@ -420,6 +417,7 @@ async fn admit(
             profile: rule.profile.as_deref(),
             argv: &payload.argv,
             stdin: payload.stdin.as_deref(),
+            timeout_secs: timeout,
             credentials: &audit.credentials,
             items: &fields.ids,
         })?;
@@ -432,7 +430,7 @@ async fn admit(
                 detail: &detail,
                 fingerprint: &fingerprint,
                 required: &required,
-                credentials: &audit.credentials,
+                credentials: &named,
                 limits: &limits,
             },
         )
@@ -623,7 +621,20 @@ async fn find_target(state: &Arc<AppState>, name: &str) -> FerroResult<Target> {
 
 /// The event of a request, before its outcome. Never stdin, never
 /// environment values, never output.
-fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent {
+///
+/// `by` is the decisions the request got through the gate on (none if it did
+/// not). They are written **before** the approval list is sized, so that the
+/// list is cut to what is really left of one UDP datagram: the attribution
+/// takes at most half of what is left once the rest of the event is counted
+/// (when many grants cover many credentials it lists the first decisions that
+/// fit and says how many it left out, `approvals_omitted`), and the approval
+/// list gets what remains.
+fn event(
+    ctx: &RequestContext,
+    agent: &AgentKey,
+    audit: &Audit,
+    by: &[approvals::ApprovedBy],
+) -> SecurityEvent {
     // No text of argv: the arguments are counted, and the program is not
     // recorded either (see the module comment).
     let mut event = SecurityEvent::new(Action::SshExec)
@@ -654,15 +665,22 @@ fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent
             event = event.detail_str("profile", profile);
         }
     }
-    // Whether the request would be held for a person's approval, once the
-    // hold exists (the next step of #19): the rule is a write, or credentials
-    // need approval, each with its reasons (`vault_field`, `key_policy`).
-    // Item names and fixed codes only, bounded like the credential list;
-    // `approval_omitted` says how many were left out.
+    // The decisions it got through on, within half of what is left.
+    if !by.is_empty() {
+        let so_far = serde_json::to_string(&event).map_or(usize::MAX, |s| s.len());
+        let left = MAX_UDP_DATAGRAM.saturating_sub(so_far.saturating_add(EVENT_RESERVE));
+        event = approvals::name_approvals_within(event, by, left / 2);
+    }
+    // Whether the request is held for a person's approval: the rule is a
+    // write, or credentials need approval, each with its reasons
+    // (`vault_field`, `key_policy`). Item names and fixed codes only, bounded
+    // like the credential list; `approval_omitted` says how many were left
+    // out.
     if let Some(decision) = &audit.decision {
-        // What is left of one UDP datagram once the rest of the event, the
-        // syslog header and the fields still to come (the outcome, the
-        // decision's flags, `approval_omitted`) are counted.
+        // What is left of one UDP datagram once the rest of the event (the
+        // credentials, the attribution just written), the syslog header and
+        // the fields still to come (the outcome, the decision's flags,
+        // `approval_omitted`) are counted.
         let so_far = serde_json::to_string(&event).map_or(usize::MAX, |s| s.len());
         let budget = MAX_UDP_DATAGRAM.saturating_sub(so_far.saturating_add(EVENT_RESERVE));
         let (needs, omitted) = decision.needs_json(budget);

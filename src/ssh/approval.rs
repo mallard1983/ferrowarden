@@ -149,6 +149,9 @@ struct Canonical<'a> {
     profile: Option<&'a str>,
     argv: &'a [String],
     stdin: Option<&'a str>,
+    /// The timeout the command would run with, in seconds: the default
+    /// applied, so that leaving it out is the same as asking for the default.
+    timeout_secs: u64,
     /// Sorted names of every credential of the request.
     credentials: &'a [String],
     /// Name -> vault item id: an item replaced under the same name is not the
@@ -169,6 +172,10 @@ pub struct FingerprintOf<'a> {
     pub argv: &'a [String],
     /// The stdin template as sent (placeholders unreplaced), if any.
     pub stdin: Option<&'a str>,
+    /// The effective, validated timeout in seconds (the default when the
+    /// request left it out): a command approved to run for 120 seconds is not
+    /// the same command asked to run for an hour.
+    pub timeout_secs: u64,
     /// Every credential name of the request; sorted here.
     pub credentials: &'a [String],
     /// Name -> vault item id, for every credential of the request.
@@ -177,7 +184,7 @@ pub struct FingerprintOf<'a> {
 
 /// The fingerprint (SHA-384, hex) of a one-shot SSH approval: the key, the
 /// target and its version, the rule, the profile, the argv and stdin exactly as
-/// sent, and the credentials. Any change to one of them (a target that was
+/// sent, the effective timeout and the credentials. Any change to one of them (a target that was
 /// changed has another version) gives another fingerprint, so an approval
 /// covers only the command the person saw. It holds the argv's text and is
 /// never shown, logged or recorded: a hash only.
@@ -194,6 +201,7 @@ pub fn fingerprint(of: &FingerprintOf<'_>) -> FerroResult<String> {
         profile: of.profile,
         argv: of.argv,
         stdin: of.stdin,
+        timeout_secs: of.timeout_secs,
         credentials: &credentials,
         items: of.items,
     })
