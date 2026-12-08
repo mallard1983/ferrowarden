@@ -45,13 +45,17 @@
 //!     credential that needs approval for every use, is approved for exactly
 //!     this request (the person sees its argv) and the approval is used up by
 //!     it; any other request gets a grant for this key, these credentials,
-//!     this target and this profile. The gate runs after every other check and
-//!     before anything is fetched or any connection is made.
+//!     this target (at this version) and this profile, which covers any read
+//!     rule that runs with that profile and needs only those credentials. The
+//!     gate runs after every other check and before anything is fetched or any
+//!     connection is made. A target that changed while the request was being
+//!     checked or held answers `ssh_target_changed` (409).
 //!
 //! **A request that passes the gate (or needed none) is still refused with
 //! `ssh_not_available`**, until the hard gate and the run path exist (#97,
-//! #98). Approving therefore uses an approval up for a request that then runs
-//! nothing: the docs say so plainly.
+//! #98). Approving therefore uses a one-shot approval up for a request that
+//! then runs nothing (a grant is not spent by the refusal): the docs say so
+//! plainly.
 //!
 //! No value is fetched and the vault is not asked for the target's SSH key
 //! at any step, which is why a request never touches either: step 9 reads
@@ -443,8 +447,8 @@ async fn admit(
     // nothing runs: the run path waits for the hard gate (#97) and the
     // wrapper (#98), and this handler has no code that calls it. Whatever the
     // decision says, the answer is the same refusal; there is no setting that
-    // wires the run path. An approval the gate gave is used up by this
-    // request. When the run path exists it must check the target again (the
+    // wires the run path. A one-shot approval the gate gave is used up by this
+    // request (a grant stays live). When the run path exists it must check the target again (the
     // vault, the policy, the host pins) after the wait, as a forward does.
     Err(FerroError::SshNotAvailable)
 }

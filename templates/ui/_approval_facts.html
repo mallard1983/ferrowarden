@@ -76,14 +76,14 @@
 </dl>
 {% else if d.is_ssh %}
 {% if d.ssh.one_shot %}<p class="alert warn" role="note">An agent asks to <strong>run one command</strong> on the SSH target <code>{{ d.ssh.target }}</code>. The command is shown below exactly as the agent sent it. If you approve, <strong>this one command</strong> is allowed, and the approval is used up by it: the next command, even an identical one, asks again. <strong>Ferrowarden cannot run SSH commands yet: approving records the decision, and the request is then refused with <code>ssh_not_available</code>.</strong></p>
-{% else %}<p class="alert warn" role="note">An agent is waiting to use the credentials below on the SSH target <code>{{ d.ssh.target }}</code>. Approving lets <strong>this key</strong> run <strong>any command that rule {{ d.ssh.rule_index }} (<code>{{ d.ssh.rule }}</code>) allows</strong> on <code>{{ d.ssh.target }}</code>{% if d.ssh.has_profile %} with the profile <code>{{ d.ssh.profile }}</code>{% else %} with no profile{% endif %}, using these credentials, for the minutes you choose, and not only the command shown here. <strong>Ferrowarden cannot run SSH commands yet: approving records the decision, and the request is then refused with <code>ssh_not_available</code>.</strong></p>
+{% else %}<p class="alert warn" role="note">An agent is waiting to use the credentials below on the SSH target <code>{{ d.ssh.target }}</code>. Approving lets <strong>this key</strong> run <strong>any read rule of <code>{{ d.ssh.target }}</code> that runs{% if d.ssh.has_profile %} with the profile <code>{{ d.ssh.profile }}</code>{% else %} with no profile{% endif %} and needs only these credentials</strong>, for the minutes you choose. That is not only the command shown here, and not only the rule it matched (rule {{ d.ssh.rule_index }}, <code>{{ d.ssh.rule }}</code>): another read rule of the target with the same profile and credentials is covered too. A write rule always asks again. <strong>Ferrowarden cannot run SSH commands yet: approving records the decision, and the request is then refused with <code>ssh_not_available</code>.</strong></p>
 {% endif %}<dl class="facts">
 <dt>Kind</dt>
 <dd><code>{{ d.kind }}</code></dd>
 <dt>Agent key</dt>
 <dd>{{ d.key_name }} <span class="muted">(<code>{{ d.key_id }}</code>)</span></dd>
 <dt>Covers</dt>
-<dd>{% if d.ssh.one_shot %}this one command, used up by it{% else %}any command the rule allows, for the minutes you choose{% endif %}</dd>
+<dd>{% if d.ssh.one_shot %}this one command, used up by it{% else %}any read rule of this target with this profile and these credentials, for the minutes you choose{% endif %}</dd>
 <dt>SSH target</dt>
 <dd><code>{{ d.ssh.target }}</code> <span class="muted">(<code>{{ d.ssh.user }}@{{ d.ssh.host }}:{{ d.ssh.port }}</code>)</span></dd>
 <dt>Rule</dt>

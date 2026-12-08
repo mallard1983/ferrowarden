@@ -9,8 +9,8 @@
 //! event and, when it says the request needs approval, holds the request at
 //! the approval gate ([`crate::approvals::gate_ssh`], kind `ssh_exec`) before
 //! anything else. A request that passes the gate (or needed none) still ends
-//! in `ssh_not_available`: nothing runs until #97 and #98, so an approval is
-//! used up by a request that is then refused.
+//! in `ssh_not_available`: nothing runs until #97 and #98, so a one-shot
+//! approval is used up by a request that is then refused (a grant is not).
 //!
 //! This module also makes what the gate needs of a request: the
 //! [`SshDetail`] a human decides on ([`detail`]) and the fingerprint of a

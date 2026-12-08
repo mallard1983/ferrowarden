@@ -816,15 +816,15 @@ paths:
       tags: [agent]
       summary: Run a command on an SSH target (nothing runs yet)
       description: |
-        **Nothing runs yet.** A command that the target's rules refuse gets its own `403` (`ssh_command_forbidden`, `ssh_path_protected` or `ssh_no_rule`, below). A request that needs approval is held first and gets `403` `approval_pending`, `403` `approval_denied` or `429` `approval_limit_reached`; one that passed the gate, or needed none, still gets `501` with `code` `ssh_not_available` (an approval it used is spent), and a request that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run in any case: no connection is made to the target, no credential value is read from the vault, and the vault is not asked for the target's SSH key (a request a rule allows is decided from the credential map, which holds names and flags, no values). SSH execution waits for the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
+        **Nothing runs yet.** A command that the target's rules refuse gets its own `403` (`ssh_command_forbidden`, `ssh_path_protected` or `ssh_no_rule`, below). A request that needs approval is held first and gets `403` `approval_pending`, `403` `approval_denied` or `429` `approval_limit_reached`; one that passed the gate, or needed none, still gets `501` with `code` `ssh_not_available` (a one-shot approval it used is spent; a timed grant is not and covers later matching requests), a target that changed or was deleted while the request was being checked or held gets `409` `ssh_target_changed` (send the request again), and a request that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run in any case: no connection is made to the target, no credential value is read from the vault, and the vault is not asked for the target's SSH key (a request a rule allows is decided from the credential map, which holds names and flags, no values). SSH execution waits for the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
 
-        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules, in this order: the commands Ferrowarden never allows (`403` `ssh_command_forbidden`), the target's protected paths (`403` `ssh_path_protected`), then the target's rules, the first that matches (no match: `403` `ssh_no_rule`); for a match, the credentials of the rule's profile against the key's policy (`403`; the message names the profile and the target, not the item), every credential of the request in the credential map (an unknown, ambiguous or re-prompt item is refused as for a forward; a locked vault is `503`), and the approval decision, which is recorded; then `501` whatever the decision says.
+        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules, in this order: the commands Ferrowarden never allows (`403` `ssh_command_forbidden`), the target's protected paths (`403` `ssh_path_protected`), then the target's rules, the first that matches (no match: `403` `ssh_no_rule`); for a match, the credentials of the rule's profile against the key's policy (`403`; the message names the profile and the target, not the item), every credential of the request in the credential map (an unknown, ambiguous or re-prompt item is refused as for a forward; a locked vault is `503`), and the approval decision, which is recorded; then, when the decision says so, the approval gate (held for a person's approval: `403` `approval_pending`, `403` `approval_denied`, `429` `approval_limit_reached`, or `409` `ssh_target_changed`); then `501` for a request that passed it or needed none.
 
         A target allows nothing until a rule allows it. A rule matches `argv` element by element, so quoting in a request cannot slip past it; a request with `stdin` matches only a rule that takes stdin. None of the three `403` answers repeats any text of `argv`.
 
         Output is **scrubbed before it is cut**: every credential value substituted into `stdin`, in every form a forward scrubs, and the general credential patterns, are removed from all of each stream, and then each stream is cut to the operator's response limit (`truncated`). A run that produces more than 16 MiB is withheld whole. Output that is not UTF-8 is returned as base64.
 
-        Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. It records the number of arguments after the program and no text of `argv`, the program included: a literal secret there could not be recognised, so secrets belong in `stdin` placeholders. When a rule matched, it records which one: its place in the target's list, the program as the rule names it, its kind and its profile's name (never the profile's variables or values), and the approval decision (`approval_required`, `write_rule`, `approval`: whether the request would be held for a person's approval, which nothing acts on yet). A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
+        Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. It records the number of arguments after the program and no text of `argv`, the program included: a literal secret there could not be recognised, so secrets belong in `stdin` placeholders. When a rule matched, it records which one: its place in the target's list, the program as the rule names it, its kind and its profile's name (never the profile's variables or values), and the approval decision (`approval_required`, `write_rule`, `approval`: whether the request is held for a person's approval, which the gate acts on, with `approval_result`, `approval_shape` and, for a request that went through on a decision, who approved it: `approval_id`, `grant_id`, `approver`, `via`, or `approvals` when several grants cover it). A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
       security:
         - agentKey: []
       requestBody:
@@ -894,7 +894,7 @@ paths:
           $ref: "#/components/responses/SshTargetNotFound"
         "409":
           description: |
-            When a run is possible, `ssh_refused` with `reason` `target_busy` or `unsettled`: the wrapper on the target ran nothing, try again later.
+            `ssh_target_changed`: the target changed or was deleted while the request was being checked, or while it was held for approval, so no approval was opened or the one it waited on was removed. Nothing was approved, run or sent; send the request again. When a run is possible, `ssh_refused` with `reason` `target_busy` or `unsettled` also joins this: the wrapper on the target ran nothing, try again later.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -902,6 +902,11 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+              examples:
+                targetChanged:
+                  value:
+                    error: The SSH target changed while the request was being checked; send the request again.
+                    code: ssh_target_changed
         "422":
           description: |
             `ssh_placeholder_in_argv`: a `{{vault:...}}` or `{{session:...}}` is in `argv`. Or a placeholder in `stdin` is malformed.
@@ -918,7 +923,8 @@ paths:
                     error: "A {{vault:...}} placeholder is not allowed in argv: the arguments of a command are visible to ps, to process auditing and to logs on the target. Put the secret in stdin instead. Nothing was run."
                     code: ssh_placeholder_in_argv
         "429":
-          description: The per-IP agent rate limit was exceeded (a plain-text body, with a `Retry-After` header).
+          description: |
+            Either the per-IP rate limit was exceeded (a plain-text body, with a `Retry-After` header), or this agent key has too many open or recent approval requests (`code` `approval_limit_reached`, a JSON body).
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -927,9 +933,12 @@ paths:
               schema:
                 type: string
               example: Rate limit exceeded. See the Retry-After header.
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "501":
           description: |
-            `ssh_not_available`: SSH execution is not available yet. This is the answer to a well-formed request, from a known target that the key's policy covers, for a command one of the target's rules allows, and that passed the approval gate or needed none (an approval it used is spent); nothing was run or sent. Retrying does not help.
+            `ssh_not_available`: SSH execution is not available yet. This is the answer to a well-formed request, from a known target that the key's policy covers, for a command one of the target's rules allows, and that passed the approval gate or needed none (a one-shot approval it used is spent; a timed grant is not); nothing was run or sent. Retrying does not help.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -1650,6 +1659,8 @@ paths:
         A `forward` approval takes `{ "minutes": N, "approver": "...", "code": "..." }`, from 1 to the approval's `max_minutes` (listed by `listApprovals`): the smallest `ferrowarden_approval_max_minutes` among the credentials it covers (the credentials of the request and the source credentials of the sessions it uses), and never more than `approval.max_grant_minutes`. A longer length is `400` with `code` `grant_too_long`, which names the maximum; nothing is cut to fit, and the approval stays open. The grant covers the approval's agent key, its credentials and its target origin until it ends. Requests held on the approval proceed at once, and a request retried within the grant passes.
 
         A `forward` approval whose `max_minutes` is `0` (a credential it covers needs approval for **every use**: its `ferrowarden_approval_max_minutes` is `0`, or unreadable, or above the global maximum) takes no `minutes`, or `{ "minutes": 0 }`. It allows exactly the request that is held, or, if none is held any more, the agent's identical retry within `approval.pending_ttl_secs`. No grant is made, and the answer says `one_shot`. Any `minutes` above 0 is `400` `grant_too_long`.
+
+        An `ssh_exec` approval depends on its shape (its `one_shot` flag, listed by `listApprovals`). A **grant** (a read rule held only by its credentials, `max_minutes` above 0) **requires `minutes`**, from 1 to `max_minutes`; without it the answer is `400`. It covers the key, the credentials, the target at that version and the profile, and so any read rule of the target that runs with that profile and needs only those credentials, not only the rule that was shown. A **one-shot** (a write rule, or a credential whose cap is 0; `max_minutes` is 0) takes no `minutes`, or `{ "minutes": 0 }`, and allows exactly that command; any `minutes` above 0 is `400` `grant_too_long`.
 
         A `card_use` approval (one request that uses a payment card) is the same: no `minutes`, no duration, no grant. It allows exactly that one request, as the agent sent it. It is used up by the request it was given for, and the next use of the card, even an identical request, needs a new approval.
 
@@ -3044,9 +3055,7 @@ components:
           type: string
           description: "An unguessable id. It is not a capability, so knowing it decides nothing: deciding needs the admin key here, or a signed-in session in the UI."
         ssh:
-          type: object
-          description: "`ssh_exec` only. What the request would run: `target`, `target_version` (the version the request was checked against), `host`, `port`, `user`, `rule_index`, `rule`, `write_rule`, `program`, `profile`, `arg_count`, `stdin_bytes`, and for a one-shot only `argv` (at most 64 arguments of 256 characters, with the number omitted). `method`, `origin` and `url` are absent."
-          additionalProperties: true
+          $ref: "#/components/schemas/SshApprovalDetail"
         kind:
           type: string
           enum: [forward, create, rotate, card_use, ssh_exec]
@@ -3091,13 +3100,13 @@ components:
         max_minutes:
           type: integer
           minimum: 0
-          description: "`forward` only. The longest grant this approval may give, in minutes. `0`: no grant, approving allows this one request."
+          description: "`forward` and `ssh_exec`. The longest grant this approval may give, in minutes. `0`: no grant, approving allows this one request."
         max_minutes_credential:
           type: [string, "null"]
-          description: "`forward` only. The credential whose cap set `max_minutes`; `null` when only `approval.max_grant_minutes` applies."
+          description: "`forward` and `ssh_exec`. The credential whose cap set `max_minutes`; `null` when only `approval.max_grant_minutes` applies."
         one_shot:
           type: boolean
-          description: "`forward` only. Approving allows this one request and makes no grant (`max_minutes` is 0)."
+          description: "`forward` and `ssh_exec`. Approving allows this one request and makes no grant (`max_minutes` is 0)."
         sessions:
           type: array
           description: "`forward` only, present when the request uses sessions whose source credentials need approval: each session and the credential it was captured from."
@@ -3187,9 +3196,69 @@ components:
           description: The host, with `:port` when the port is not the scheme's default.
         port:
           type: integer
+    SshApprovalDetail:
+      type: object
+      required: [target, target_version, host, port, user, rule_index, rule, write_rule, program, profile, arg_count, stdin_bytes]
+      description: |
+        `ssh_exec` only: what the request would run, and what a grant covers. In a **pending approval** it is the command asked for (and, for a one-shot only, `argv`). In a **grant** it is the target at one version and the profile the grant was asked for; the grant covers any read rule of that target that runs with that profile and needs only the grant's credentials, so `rule_index`, `rule` and `program` name the rule that was asked about, not the only one covered. A grant never has `argv`. `method`, `origin` and `url` are absent.
+      properties:
+        target:
+          type: string
+        target_version:
+          type: string
+          description: The version of the target the request was checked against.
+        host:
+          type: string
+        port:
+          type: integer
+        user:
+          type: string
+        rule_index:
+          type: integer
+          minimum: 0
+        rule:
+          type: string
+          description: The rule as the operator wrote it.
+        write_rule:
+          type: boolean
+        program:
+          type: string
+          description: The program as the rule names it.
+        profile:
+          type: [string, "null"]
+          description: The profile the rule names; `null` when it names none.
+        arg_count:
+          type: integer
+          minimum: 0
+        stdin_bytes:
+          type: integer
+          minimum: 0
+        argv:
+          type: object
+          description: The command as sent, for a one-shot only, and only to the approver.
+          required: [args, truncated, omitted]
+          properties:
+            args:
+              type: array
+              description: At most 64 arguments, each cut to 256 characters.
+              items:
+                type: string
+            truncated:
+              type: array
+              description: The places in `args` of the arguments that were cut short.
+              items:
+                type: integer
+                minimum: 0
+            omitted:
+              type: integer
+              minimum: 0
+              description: How many further arguments are not shown.
     ApprovalGrant:
       type: object
       required: [id, approval_id, key, credentials, approver, created_at, expires_at]
+      oneOf:
+        - required: [origin]
+        - required: [ssh]
       description: A live grant. It covers one agent key, the listed credentials and one origin (or, for an `ssh_exec` grant, one SSH target at one version and one profile, in `ssh` instead of `origin`) until it ends, whatever the request. In memory only, so a restart, a key revocation or policy change, or the vault locking ends it.
       properties:
         id:
@@ -3211,9 +3280,7 @@ components:
         origin:
           $ref: "#/components/schemas/ApprovalOrigin"
         ssh:
-          type: object
-          description: "`ssh_exec` grant: the target, its version and the profile it covers. Present instead of `origin`."
-          additionalProperties: true
+          $ref: "#/components/schemas/SshApprovalDetail"
         approver:
           type: string
           description: "Who approved: the name of the approver whose one-time code was accepted (the admin API, and the page behind a notification link), or the signed-in vault account (the admin UI)."
@@ -3241,7 +3308,7 @@ components:
       type: object
       additionalProperties: false
       required: [approver, code]
-      description: The body of `approveApproval`. Every approval needs `approver` and `code`. A `forward` approval also needs `minutes` (there is no default length; without it the answer is `400`) unless its `max_minutes` is 0, which takes no `minutes`, or a `minutes` of 0. A `create`, `rotate` or `card_use` approval takes no `minutes`; one there is a `400`.
+      description: The body of `approveApproval`. Every approval needs `approver` and `code`. A `forward` approval also needs `minutes` (there is no default length; without it the answer is `400`) unless its `max_minutes` is 0, which takes no `minutes`, or a `minutes` of 0. An `ssh_exec` grant (its `max_minutes` above 0) needs `minutes` too; an `ssh_exec` one-shot (its `max_minutes` is 0) takes none, or 0. A `create`, `rotate` or `card_use` approval takes no `minutes`; one there is a `400`.
       properties:
         approver:
           type: string
@@ -3257,7 +3324,7 @@ components:
     ApproveResponse:
       type: object
       required: [status, kind]
-      description: The answer of `approveApproval`. A `forward` approval answers with its grant and the length chosen; a `create`, `rotate` or `card_use` approval, and a `forward` one for every use (`one_shot`), have none.
+      description: The answer of `approveApproval`. A `forward` or `ssh_exec` approval that gives a grant answers with the grant and the length chosen; a `create`, `rotate` or `card_use` approval, and a `forward` or `ssh_exec` one that covers one request (`one_shot`), have none.
       properties:
         status:
           type: string
@@ -3274,7 +3341,7 @@ components:
         one_shot:
           type: boolean
           const: true
-          description: Present on a `forward` approval that allowed this one request and made no grant.
+          description: Present on a `forward` or `ssh_exec` approval that allowed this one request and made no grant.
         grant:
           $ref: "#/components/schemas/ApprovalGrant"
     DecisionResponse:

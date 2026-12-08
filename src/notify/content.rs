@@ -263,7 +263,8 @@ pub struct SshFields {
     pub profile: Option<String>,
     pub write_rule: bool,
     /// Approving covers this one command (used up by it); otherwise it is a
-    /// grant for the minutes in `max_minutes`.
+    /// grant for the minutes in `max_minutes`, covering any read rule of the
+    /// target with this profile that needs only these credentials.
     pub one_shot: bool,
 }
 
@@ -1217,9 +1218,9 @@ fn ssh_message(who: &str, what: &str, a: &ApprovalFields, s: &SshFields) -> Stri
     let covers = match (s.one_shot, a.max_minutes) {
         (true, _) => " Approving covers this one command only: the next one asks again.".to_string(),
         (false, Some(n)) => format!(
-            " Approving lets this key run any command that rule allows on this target and profile, for at most {n} minutes."
+            " Approving lets this key run any read rule of this target with this profile that needs only these credentials (not only this rule), for at most {n} minutes."
         ),
-        (false, None) => " Approving lets this key run any command that rule allows on this target and profile for the minutes you choose.".to_string(),
+        (false, None) => " Approving lets this key run any read rule of this target with this profile that needs only these credentials (not only this rule), for the minutes you choose.".to_string(),
     };
     format!(
         "{who} wants to run a command on the SSH target {} (rule {}, {kind}, program {}{profile}) using {}.{covers} Ferrowarden cannot run SSH commands yet: the request is refused with ssh_not_available after the decision. {decide} Approval {}, open until {expires}.",

@@ -160,8 +160,8 @@ pub fn approve_create(
         Err(FerroError::ApprovalNotPending)
     };
     match &result {
-        Ok(pending) => state.events.emit(
-            caller
+        Ok(pending) => {
+            let mut event = caller
                 .event(Action::ApprovalGranted)
                 .status(200)
                 .key_named(&pending.key_id, &pending.key_name)
@@ -174,8 +174,14 @@ pub fn approve_create(
                     "max_minutes_credential",
                     pending.max_item.clone().map_or(Value::Null, Value::from),
                 )
-                .detail_str("approver", approver),
-        ),
+                .detail_str("approver", approver);
+            // An SSH one-shot names its target, as an SSH grant's approval
+            // does (`host` is the target's name).
+            if pending.ssh.is_some() {
+                event = event.detail("host", pending.host.as_str());
+            }
+            state.events.emit(event);
+        }
         Err(e) => state.events.emit(
             caller
                 .event(Action::ApprovalGranted)

@@ -3617,7 +3617,8 @@ async fn an_ssh_grant_is_shown_as_a_rule_with_a_duration_and_no_command() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     for want in [
         "Let this key run commands on this target?",
-        "any command that rule 4",
+        "any read rule of",
+        "another read rule of the target",
         "docker ps **",
         "with the profile",
         "for the minutes you choose",
@@ -3696,4 +3697,20 @@ async fn the_link_page_of_an_ssh_command_shows_it_and_a_code_approves_it() {
     let events = serde_json::to_string(&h.events()).unwrap();
     assert!(!events.contains("ARGV_MARKER_123"), "{events}");
     h.assert_no_leaks(&[&secret, &code]);
+}
+
+#[tokio::test]
+async fn an_ssh_argument_that_was_cut_is_marked_on_the_page() {
+    let h = harness(full_opts()).await;
+    let long = "x".repeat(crate::approvals::MAX_SHOWN_ARG_CHARS + 1);
+    let exact = "y".repeat(crate::approvals::MAX_SHOWN_ARG_CHARS);
+    let id = open_ssh(&h, "agent-a", &["docker", "ps", &long, &exact], true);
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body.matches("(cut: this argument is longer").count(),
+        1,
+        "only the argument that was cut is marked"
+    );
 }

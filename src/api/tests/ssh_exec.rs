@@ -2392,3 +2392,30 @@ async fn an_event_naming_many_grants_and_many_credentials_fits_one_datagram() {
     let len = e.to_string().len();
     assert!(len + 512 <= crate::events::sinks::MAX_UDP_DATAGRAM, "{len}");
 }
+
+#[tokio::test]
+async fn every_ssh_approval_event_after_a_decision_names_the_target_as_host() {
+    let s = setup_short().await;
+    // A one-shot approved through the admin API.
+    let (_, once) = held(&s, &s.token, valid()).await;
+    let (status, _) = decide_as_approver(&s.state, &s.app, &once.id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK);
+    // A grant, which then ends by itself.
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["tf", "state", "a"] }),
+    )
+    .await;
+    let (status, _) = s.decide_with(&view.id, r#"{"minutes":5}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(2));
+    for action in ["approval_granted", "grant_expired"] {
+        let events = events_of(&s.state, action);
+        assert!(!events.is_empty(), "{action}");
+        for e in events {
+            assert_eq!(details(&e)["host"], "docker1-ro", "{action}: {e}");
+        }
+    }
+    assert_eq!(events_of(&s.state, "approval_granted").len(), 2);
+}

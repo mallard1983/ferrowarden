@@ -69,7 +69,7 @@ pub(super) fn notice_text(code: &str) -> Option<&'static str> {
             "Approved. Ferrowarden cannot run SSH commands yet, so that one command is refused with ssh_not_available: this approval covers that one command only and is used up by it.",
         ),
         "approved_ssh" => Some(
-            "Approved. Ferrowarden cannot run SSH commands yet, so the agent's commands are still refused with ssh_not_available after the approval. The grant covers this key and these credentials on this target with this profile until it ends.",
+            "Approved. Ferrowarden cannot run SSH commands yet, so the agent's commands are still refused with ssh_not_available after the approval. The grant covers this key and these credentials on this target with this profile until it ends, for any read rule of the target that needs only those credentials, not only the rule that was shown.",
         ),
         "rotation_aborted" => Some(
             "Rotation aborted. The pending new password was removed and the item's password is unchanged. The discarded value is kept in the item's password history in the vault.",
