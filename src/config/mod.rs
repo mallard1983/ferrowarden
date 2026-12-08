@@ -2088,12 +2088,20 @@ impl Config {
     /// empty, is true: it lists only the saves of this run.
     ///
     /// The start calls it once it holds the key file's lock, the lock the
-    /// offline commands that write a store take (`ssh-targets remove`,
-    /// `keys untag-sha256`): a command that ran before the start has then
-    /// finished its last rename, and one that runs later is refused. A
-    /// directory that is not there yet has nothing to sync. Unix only, as
+    /// offline commands that write the key file or the SSH targets take
+    /// (`ssh-targets remove`, `keys untag-sha256`): a command that ran before
+    /// the start has then finished its last rename, and one that runs later
+    /// is refused. `approver` and `ui-account` may run beside the server and
+    /// lock only their own store, so the sync also takes the lock of each
+    /// store that is there (`lock_stores_for_sync`): one of them that was
+    /// saving then finishes first, and its rename is synced here too. A
+    /// change one of them makes after this sync is its own to confirm: it
+    /// warns on stderr when its sync fails. A directory that is not there yet
+    /// has nothing to sync. Unix only, as
     /// [`Config::check_store_dirs_syncable`].
     pub fn sync_store_dirs(&self) -> FerroResult<()> {
+        #[cfg(unix)]
+        let _locks = self.lock_stores_for_sync()?;
         #[cfg(unix)]
         for (store, name, path) in self.written_files() {
             if store.is_none() {
@@ -2117,6 +2125,54 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// The sidecar locks of the approver store, the local accounts and the
+    /// SSH targets file, each taken (waiting for a command that holds it)
+    /// when its store file is there, for [`Config::sync_store_dirs`]. The key
+    /// file's lock is the caller's already. A store with no file has no
+    /// rename to wait for, and its lock is not made here.
+    #[cfg(unix)]
+    fn lock_stores_for_sync(&self) -> FerroResult<Vec<std::fs::File>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let paths = [
+            crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref()),
+            crate::ui::local_accounts::store_path(
+                self.ui.local_accounts_file.as_deref(),
+                self.approvers_file.as_deref(),
+                self.keys_file.as_deref(),
+            ),
+            crate::ssh::targets::store_path(
+                self.ssh.targets_file.as_deref(),
+                self.keys_file.as_deref(),
+            ),
+        ];
+        let mut locks = Vec::new();
+        for path in paths.into_iter().flatten() {
+            if !path.is_file() {
+                continue;
+            }
+            let lock = crate::keys::lock_path(&path)
+                .and_then(|lock_path| {
+                    // data-inventory: approvers-lock, ui-accounts-lock, ssh-targets-lock
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .mode(0o600)
+                        .open(lock_path)
+                })
+                .and_then(|f| f.lock().map(|()| f))
+                .map_err(|e| {
+                    FerroError::Config(format!(
+                        "{}: cannot take its lock to sync its directory: {e}",
+                        path.display()
+                    ))
+                })?;
+            locks.push(lock);
+        }
+        Ok(locks)
     }
 
     fn validate(&self) -> FerroResult<()> {
