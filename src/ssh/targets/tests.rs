@@ -1663,3 +1663,28 @@ fn configuration_targets_carry_their_rules() {
     let e = check_seeds(&[bad], Profile::Compatible).unwrap_err();
     assert!(e.starts_with("ssh.targets[0] (cfg): rules[0]"), "{e}");
 }
+
+/// A lookup compiles only the named target's policy, and that target comes
+/// back with its rules and protected paths in full; a listing still has
+/// every target's.
+#[test]
+fn a_lookup_returns_the_named_target_with_its_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let now = Utc::now();
+    let mut one = with_rules(&["ls **"], &["/srv/app/.env"]);
+    one.name = "one".into();
+    one.host = "one.lab".into();
+    let mut two = with_rules(&["df -h", "uptime"], &["/srv/b/**"]);
+    two.name = "two".into();
+    two.host = "two.lab".into();
+    store.create(&one, now).unwrap();
+    store.create(&two, now).unwrap();
+    let got = store.get("two").unwrap();
+    assert_eq!(got.rules.len(), 2);
+    assert_eq!(got.protected.len(), 1);
+    assert_eq!(got, store.list().unwrap().remove(1));
+    let got = store.get("one").unwrap();
+    assert_eq!(got.rules.len(), 1);
+    assert_eq!(got.protected.len(), 1);
+}

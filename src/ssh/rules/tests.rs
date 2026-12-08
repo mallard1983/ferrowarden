@@ -618,6 +618,12 @@ fn git_subcommands_and_options_that_run_code_are_refused() {
         "git difftool -t x",
         "git mergetool -tx",
         "/usr/bin/git rebase -x id",
+        // Bundled with another short option, the value glued on.
+        "git rebase -ixid main",
+        "git rebase -ix id main",
+        "git difftool -yxid",
+        "git mergetool -yt x",
+        "git clone -qu /tmp/x src dst",
     ] {
         assert_words_refused(bad);
     }
@@ -640,6 +646,7 @@ fn git_subcommands_and_options_that_run_code_are_refused() {
         argv(&["git", "rebase", "-x", "id"]),
         argv(&["git", "config", "core.pager", "sh"]),
         argv(&["git", "bisect", "run", "x"]),
+        argv(&["git", "rebase", "-ixid", "main"]),
     ] {
         assert!(matches!(
             match_rule(&t, &request, false),
@@ -1440,4 +1447,30 @@ fn refusals_become_the_documented_errors() {
         assert_eq!(e.status_code(), axum::http::StatusCode::FORBIDDEN);
         assert_eq!(e.approval_code().or_else(|| e.create_code()), Some(code));
     }
+}
+
+/// A path whose first components already leave every pattern is given up
+/// at once, however many components follow: the matcher does no work in
+/// proportion to the rest (the size of a request is bounded, but its
+/// arguments are checked inside the request).
+#[test]
+fn a_path_that_cannot_match_is_given_up_at_once() {
+    let patterns: Vec<String> = (0..16).map(|i| format!("/srv/p{i}/secrets")).collect();
+    let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    let p = protected(&refs);
+    let long = format!("{}{}", "=".repeat(64), "/a".repeat(1900));
+    let mut words = vec!["cat".to_string()];
+    words.extend(std::iter::repeat_n(long, 63));
+    let started = std::time::Instant::now();
+    assert!(!paths::names_protected_path(&p, &words));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    // A match deep in a path is still found.
+    assert!(paths::names_protected_path(
+        &p,
+        &argv(&["cat", "/srv/p15/secrets/a/b/c"])
+    ));
 }

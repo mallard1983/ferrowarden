@@ -271,16 +271,20 @@ fn git_runs_code(lits: &[&str]) -> bool {
         lits.iter()
             .any(|a| a.starts_with(prefix) && !a.starts_with("--"))
     };
-    let upload_pack_short = short("-u") && GIT_UPLOAD_PACK_COMMANDS.iter().any(|c| has(c));
+    // A short option of a subcommand may be bundled with others and carry
+    // its value glued on (`git rebase -ixid main` is `-i -x id`), so a letter
+    // anywhere in a single-dash word counts, wherever the bundle starts.
+    let bundled = |letter: char| lits.iter().any(|a| bundle_has(a, &[letter]));
+    let upload_pack_short = bundled('u') && GIT_UPLOAD_PACK_COMMANDS.iter().any(|c| has(c));
     upload_pack_short
         || short("-c")
         || lits.iter().any(|a| is_long_option(a, GIT_LONG_OPTIONS))
         || GIT_CODE_SUBCOMMANDS.iter().any(|c| has(c))
         || GIT_COMPANIONS.iter().any(|(a, b)| has(a) && has(b))
-        || (has("rebase") && (short("-x") || lits.iter().any(|a| is_long_option(a, &["--exec"]))))
+        || (has("rebase") && (bundled('x') || lits.iter().any(|a| is_long_option(a, &["--exec"]))))
         || ((has("difftool") || has("mergetool"))
-            && (short("-x")
-                || short("-t")
+            && (bundled('x')
+                || bundled('t')
                 || lits.iter().any(|a| is_long_option(a, GIT_EXEC_OPTIONS))))
 }
 

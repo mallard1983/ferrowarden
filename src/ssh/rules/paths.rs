@@ -206,6 +206,12 @@ impl PathPattern {
             if next[m] {
                 return true;
             }
+            // No state can come back to life (a pattern never restarts), so
+            // the rest of the path cannot match: stop here rather than walk
+            // what may be thousands of components.
+            if !next.contains(&true) {
+                return false;
+            }
             states = next;
         }
         false

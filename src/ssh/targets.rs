@@ -999,6 +999,22 @@ impl TargetStore {
     /// list's, against `class`, and against each other. A failure here is the
     /// store being unusable, not the caller's fault.
     fn resolve(&self, list: &[StoredTarget]) -> Result<Vec<Target>, StoreError> {
+        self.resolve_for(list, None)
+    }
+
+    /// [`Self::resolve`], compiling the rules and protected paths of the
+    /// target named `only` alone when it is given: a lookup of one target
+    /// (every `POST /v1/ssh/exec`) does not compile every other target's
+    /// policy under the store's lock. The other targets are still checked
+    /// in full otherwise (their host keys, names and clashes), so a broken
+    /// file is still found; their policy was checked when it was saved, and
+    /// is checked again by every listing and change. The targets returned
+    /// for the others have no rules, so only the one named may be used.
+    fn resolve_for(
+        &self,
+        list: &[StoredTarget],
+        only: Option<&str>,
+    ) -> Result<Vec<Target>, StoreError> {
         if let Some(e) = &self.seed_error {
             return Err(StoreError::Unavailable(e.clone()));
         }
@@ -1019,13 +1035,14 @@ impl TargetStore {
                     name_for_event(&stored.name)
                 ))
             };
-            let mut target = Target::from_spec(
-                &stored.spec(),
-                self.class,
-                Source::Api,
-                Some(stored.created_at),
-            )
-            .map_err(bad)?;
+            let mut spec = stored.spec();
+            if only.is_some_and(|name| name != stored.name) {
+                spec.rules.clear();
+                spec.protected_paths.clear();
+            }
+            let mut target =
+                Target::from_spec(&spec, self.class, Source::Api, Some(stored.created_at))
+                    .map_err(bad)?;
             target.revision = stored.revision;
             // A name, or a host and user, that another target has: whoever
             // edited the file by hand (or a configuration file target added
@@ -1070,7 +1087,8 @@ impl TargetStore {
 
     /// The target called `name`.
     pub fn get(&self, name: &str) -> Result<Target, StoreError> {
-        self.list()?
+        self.with_list_read(|list| Err(self.resolve_for(list, Some(name))))
+            .map_err(Self::io_error)??
             .into_iter()
             .find(|t| t.name == name)
             .ok_or(StoreError::NotFound)
