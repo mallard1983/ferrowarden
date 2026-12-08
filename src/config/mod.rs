@@ -2093,7 +2093,7 @@ impl Config {
     /// the start has then finished its last rename, and one that runs later
     /// is refused. `approver` and `ui-account` may run beside the server and
     /// lock only their own store, so the sync also takes the lock of each
-    /// store that is there (`lock_stores_for_sync`): one of them that was
+    /// store this start uses that is there (`lock_stores_for_sync`): one of them that was
     /// saving then finishes first, and its rename is synced here too. A
     /// change one of them makes after this sync is its own to confirm: it
     /// warns on stderr when its sync fails. A directory that is not there yet
@@ -2131,17 +2131,25 @@ impl Config {
     /// SSH targets file, each taken (waiting for a command that holds it)
     /// when its store file is there, for [`Config::sync_store_dirs`]. The key
     /// file's lock is the caller's already. A store with no file has no
-    /// rename to wait for, and its lock is not made here.
+    /// rename to wait for, and its lock is not made here. Only the stores
+    /// this start uses are locked, so no lock is asked of one it would not
+    /// open: the approver store and the SSH targets, whose checks at start
+    /// take the same lock, and the local accounts only with the admin UI and
+    /// `ui.local_accounts` on.
     #[cfg(unix)]
     fn lock_stores_for_sync(&self) -> FerroResult<Vec<std::fs::File>> {
         use std::os::unix::fs::OpenOptionsExt;
         let paths = [
             crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref()),
-            crate::ui::local_accounts::store_path(
-                self.ui.local_accounts_file.as_deref(),
-                self.approvers_file.as_deref(),
-                self.keys_file.as_deref(),
-            ),
+            (self.ui.enabled() && self.ui.local_accounts)
+                .then(|| {
+                    crate::ui::local_accounts::store_path(
+                        self.ui.local_accounts_file.as_deref(),
+                        self.approvers_file.as_deref(),
+                        self.keys_file.as_deref(),
+                    )
+                })
+                .flatten(),
             crate::ssh::targets::store_path(
                 self.ssh.targets_file.as_deref(),
                 self.keys_file.as_deref(),
