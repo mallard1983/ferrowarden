@@ -56,27 +56,33 @@ impl Decision {
     }
 
     /// The credentials as the events write them (`{ "credential": ...,
-    /// "reasons": [...] }` for each), bounded: at most
+    /// "reasons": [...] }` for each), bounded twice: at most
     /// [`MAX_CREDENTIAL_LABELS`] entries, as an event's credential list is,
-    /// each name cut to [`MAX_FIELD_CHARS`], so that the event stays within
-    /// one syslog datagram however many items stdin names. The second value
-    /// is how many entries were left out. [`Decision::required`] and
-    /// `write_rule` are of the whole decision, never of this list.
-    pub fn needs_json(&self) -> (Vec<Value>, usize) {
-        let shown = self
-            .needs
-            .iter()
-            .take(MAX_CREDENTIAL_LABELS)
-            .map(|n| {
-                let mut v = n.to_json();
-                v["credential"] = Value::from(truncate(&n.item, MAX_FIELD_CHARS));
-                v
-            })
-            .collect();
-        (
-            shown,
-            self.needs.len().saturating_sub(MAX_CREDENTIAL_LABELS),
-        )
+    /// each name cut to [`MAX_FIELD_CHARS`], and at most `budget` bytes of
+    /// JSON for the whole list (a name of 128 characters can be 768 bytes
+    /// once escaped, so the count alone does not bound the size). The
+    /// caller gives what is left of one syslog datagram, so that the event
+    /// fits one however many items stdin names and however long their
+    /// names are. Entries are taken in order (sorted by item name) until
+    /// the next would not fit; the second value is how many were left out.
+    /// [`Decision::required`] and `write_rule` are of the whole decision,
+    /// never of this list.
+    pub fn needs_json(&self, budget: usize) -> (Vec<Value>, usize) {
+        // `[` and `]`, then each entry and the comma before all but the first.
+        let mut used = 2;
+        let mut shown = Vec::new();
+        for n in self.needs.iter().take(MAX_CREDENTIAL_LABELS) {
+            let mut v = n.to_json();
+            v["credential"] = Value::from(truncate(&n.item, MAX_FIELD_CHARS));
+            let len = v.to_string().len() + usize::from(!shown.is_empty());
+            if used + len > budget {
+                break;
+            }
+            used += len;
+            shown.push(v);
+        }
+        let omitted = self.needs.len() - shown.len();
+        (shown, omitted)
     }
 }
 

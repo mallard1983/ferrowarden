@@ -78,6 +78,7 @@ use zeroize::Zeroizing;
 use crate::api::credentials::authenticate_agent;
 use crate::api::strict_json::StrictJson;
 use crate::error::{FerroError, FerroResult};
+use crate::events::sinks::MAX_UDP_DATAGRAM;
 use crate::events::{emit_rejected, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::proxy::placeholder::{self, Collected, Placeholder};
@@ -95,6 +96,11 @@ use crate::vault::ssh_key::{ssh_key_access, SshKeyError};
 use crate::vault::CredentialMap;
 
 const ENDPOINT: &str = "/v1/ssh/exec";
+
+/// Bytes of an `ssh_exec` event kept back from the approval list: the
+/// syslog header (with a hostname of up to 255 bytes), the outcome, reason
+/// and status the handler adds, and the decision's own members.
+const EVENT_RESERVE: usize = 2048;
 
 /// The request.
 #[derive(Deserialize)]
@@ -504,7 +510,12 @@ fn event(ctx: &RequestContext, agent: &AgentKey, audit: &Audit) -> SecurityEvent
     // Item names and fixed codes only, bounded like the credential list;
     // `approval_omitted` says how many were left out.
     if let Some(decision) = &audit.decision {
-        let (needs, omitted) = decision.needs_json();
+        // What is left of one UDP datagram once the rest of the event, the
+        // syslog header and the fields still to come (the outcome, the
+        // decision's flags, `approval_omitted`) are counted.
+        let so_far = serde_json::to_string(&event).map_or(usize::MAX, |s| s.len());
+        let budget = MAX_UDP_DATAGRAM.saturating_sub(so_far.saturating_add(EVENT_RESERVE));
+        let (needs, omitted) = decision.needs_json(budget);
         event = event
             .detail("approval_required", decision.required())
             .detail("write_rule", decision.write_rule)

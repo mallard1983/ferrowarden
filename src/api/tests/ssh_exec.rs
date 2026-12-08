@@ -827,6 +827,53 @@ async fn the_approval_list_of_an_event_is_bounded_and_counts_what_it_left_out() 
     assert_eq!(d["approval_omitted"], 36);
 }
 #[tokio::test]
+async fn the_largest_event_of_a_matched_request_fits_one_datagram() {
+    // The worst case for size: 100 items in stdin that each need approval,
+    // with names of 128 four-byte characters (the most an event keeps of a
+    // name), so both the credential list and the approval list are full.
+    // The approval list gives way, and the event still fits one UDP
+    // datagram with room for the syslog header.
+    let s = setup().await;
+    let names: Vec<String> = (0..100)
+        .map(|i| format!("{i:03}{}", "\u{1F511}".repeat(125)))
+        .collect();
+    {
+        let mut creds = s.state.credentials.write().await;
+        for (i, name) in names.iter().enumerate() {
+            let mut entry = CredentialEntry::login(&format!("i{i}"), &["https://x.lab"]);
+            entry.approval_required = true;
+            creds.insert(name.clone(), vec![entry]);
+        }
+    }
+    let stdin: String = names
+        .iter()
+        .map(|n| format!("{{{{vault:'{n}'}}}}"))
+        .collect();
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": stdin }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    let e = one_event(&s.state);
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["approval_required"], true);
+    let listed = d["approval"].as_array().unwrap().len();
+    assert!(listed < 64, "{listed}");
+    assert_eq!(
+        d["approval_omitted"].as_u64().unwrap() as usize + listed,
+        100
+    );
+    assert_eq!(
+        e["ferrowarden"]["credentials"].as_array().unwrap().len(),
+        64
+    );
+    // The RFC 5424 header with a hostname of 255 bytes is under 512.
+    let len = e.to_string().len();
+    assert!(len + 512 <= crate::events::sinks::MAX_UDP_DATAGRAM, "{len}");
+}
+
+#[tokio::test]
 async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_checked() {
     let s = setup().await;
     {
