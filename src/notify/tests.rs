@@ -2856,6 +2856,7 @@ fn ssh_view(one_shot: bool) -> crate::approvals::PendingView {
     v.max_item = None;
     v.ssh = Some(SshDetail {
         target: "docker1-rw".into(),
+        target_version: "v1".into(),
         host: "docker1.internal.example".into(),
         port: 22,
         user: "agent-rw".into(),

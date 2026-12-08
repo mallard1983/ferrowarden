@@ -199,6 +199,7 @@ fn the_detail_names_the_rule_and_shows_the_argv_of_a_one_shot_only() {
         grant.scope(),
         crate::approvals::Scope::Ssh {
             target: "docker1".into(),
+            target_version: t.version(),
             profile: None
         }
     );

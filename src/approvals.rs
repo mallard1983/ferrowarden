@@ -400,10 +400,15 @@ pub fn session_sources(
 pub enum Scope {
     /// A forward to this origin.
     Http(Origin),
-    /// A command on this SSH target (its name), run with this profile (`None`:
-    /// the rule names none).
+    /// A command on this SSH target (its name) as it stood at `target_version`,
+    /// run with this profile (`None`: the rule names none). The version is part
+    /// of the scope so that a grant opened or approved for a target that has
+    /// since changed never covers the changed target, even when its approval
+    /// was opened in the instant between the change and the clearing of the
+    /// target's approvals.
     Ssh {
         target: String,
+        target_version: String,
         profile: Option<String>,
     },
 }
@@ -464,6 +469,8 @@ impl ShownArgv {
 pub struct SshDetail {
     /// The target's name.
     pub target: String,
+    /// The target's version when the request was matched.
+    pub target_version: String,
     /// The target's host, port and user: where the command would run.
     pub host: String,
     pub port: u16,
@@ -498,6 +505,7 @@ impl SshDetail {
     pub fn scope(&self) -> Scope {
         Scope::Ssh {
             target: self.target.clone(),
+            target_version: self.target_version.clone(),
             profile: self.profile.clone(),
         }
     }
@@ -506,6 +514,7 @@ impl SshDetail {
     pub fn to_json(&self) -> Value {
         let mut body = json!({
             "target": self.target,
+            "target_version": self.target_version,
             "host": self.host,
             "port": self.port,
             "user": self.user,

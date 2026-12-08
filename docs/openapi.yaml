@@ -3045,12 +3045,12 @@ components:
           description: "An unguessable id. It is not a capability, so knowing it decides nothing: deciding needs the admin key here, or a signed-in session in the UI."
         ssh:
           type: object
-          description: "`ssh_exec` only. What the request would run: `target`, `host`, `port`, `user`, `rule_index`, `rule`, `write_rule`, `program`, `profile`, `arg_count`, `stdin_bytes`, and for a one-shot only `argv` (at most 64 arguments of 256 characters, with the number omitted). `method`, `origin` and `url` are absent."
+          description: "`ssh_exec` only. What the request would run: `target`, `target_version` (the version the request was checked against), `host`, `port`, `user`, `rule_index`, `rule`, `write_rule`, `program`, `profile`, `arg_count`, `stdin_bytes`, and for a one-shot only `argv` (at most 64 arguments of 256 characters, with the number omitted). `method`, `origin` and `url` are absent."
           additionalProperties: true
         kind:
           type: string
           enum: [forward, create, rotate, card_use, ssh_exec]
-          description: "`ssh_exec`: run an SSH command (a one-shot for a write rule or a credential with a cap of 0, otherwise a grant for key, credentials, target and profile; nothing runs yet). `forward`: use credentials that need approval (approving gives a grant for a chosen duration). `create`: create a credential. `rotate`: rotate a credential's password. `card_use`: one request that uses a payment card. Approving a `create`, a `rotate` or a `card_use` allows that one operation, once, and has no duration."
+          description: "`ssh_exec`: run an SSH command (a one-shot for a write rule or a credential with a cap of 0, otherwise a grant for key, credentials, target at its version and profile; nothing runs yet). `forward`: use credentials that need approval (approving gives a grant for a chosen duration). `create`: create a credential. `rotate`: rotate a credential's password. `card_use`: one request that uses a payment card. Approving a `create`, a `rotate` or a `card_use` allows that one operation, once, and has no duration."
         card_use:
           $ref: "#/components/schemas/CardUseApproval"
         path:
@@ -3190,7 +3190,7 @@ components:
     ApprovalGrant:
       type: object
       required: [id, approval_id, key, credentials, approver, created_at, expires_at]
-      description: A live grant. It covers one agent key, the listed credentials and one origin (or, for an `ssh_exec` grant, one SSH target and profile, in `ssh` instead of `origin`) until it ends, whatever the request. In memory only, so a restart, a key revocation or policy change, or the vault locking ends it.
+      description: A live grant. It covers one agent key, the listed credentials and one origin (or, for an `ssh_exec` grant, one SSH target at one version and one profile, in `ssh` instead of `origin`) until it ends, whatever the request. In memory only, so a restart, a key revocation or policy change, or the vault locking ends it.
       properties:
         id:
           type: string
@@ -3212,7 +3212,7 @@ components:
           $ref: "#/components/schemas/ApprovalOrigin"
         ssh:
           type: object
-          description: "`ssh_exec` grant: the target and profile it covers. Present instead of `origin`."
+          description: "`ssh_exec` grant: the target, its version and the profile it covers. Present instead of `origin`."
           additionalProperties: true
         approver:
           type: string

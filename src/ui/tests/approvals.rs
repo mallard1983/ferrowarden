@@ -3450,6 +3450,7 @@ fn open_ssh(h: &Harness, key: &str, argv: &[&str], one_shot: bool) -> String {
     let sent: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
     let detail = crate::approvals::SshDetail {
         target: "docker1-ro".to_string(),
+        target_version: "v1".to_string(),
         host: "docker1.lab".to_string(),
         port: 22,
         user: "agent-ro".to_string(),

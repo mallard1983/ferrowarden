@@ -1925,6 +1925,7 @@ fn markers_never_collide_with_the_agents_text() {
 fn ssh_detail(target: &str, profile: Option<&str>, write_rule: bool, one_shot: bool) -> SshDetail {
     SshDetail {
         target: target.to_string(),
+        target_version: "v1".to_string(),
         host: "docker1.lab".to_string(),
         port: 22,
         user: "agent-ro".to_string(),
@@ -2019,12 +2020,18 @@ fn an_ssh_grant_covers_this_key_these_items_this_target_and_this_profile_only() 
         &["vault_ro"],
         at
     )));
-    // Another profile, no profile, another target, another key, another
-    // item: each asks again.
+    // Another profile, no profile, another target, the target changed since,
+    // another key, another item: each asks again.
     let profile = ssh_detail("docker1", Some("other"), false, false);
     let bare = ssh_detail("docker1", None, false, false);
     let target = ssh_detail("docker2", Some("free"), false, false);
+    // The same target after a change: its grants were for the old version.
+    let changed = SshDetail {
+        target_version: "v2".to_string(),
+        ..d.clone()
+    };
     for (what, key, detail, items) in [
+        ("changed target", "k1", &changed, &["vault_ro"][..]),
         ("profile", "k1", &profile, &["vault_ro"][..]),
         ("no profile", "k1", &bare, &["vault_ro"][..]),
         ("target", "k1", &target, &["vault_ro"][..]),

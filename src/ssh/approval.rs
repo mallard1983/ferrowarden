@@ -122,6 +122,7 @@ pub fn detail(
 ) -> SshDetail {
     SshDetail {
         target: target.name.clone(),
+        target_version: target.version(),
         host: target.host.clone(),
         port: target.port,
         user: target.user.clone(),
