@@ -70,13 +70,26 @@ prepare = ["terraform -chdir=/srv/iac/sgc init -input=false -plugin-dir=/usr/loc
 bind_file = "/var/lib/ferrowarden-exec/plans/sgc/plan.tfplan"
 ```
 
-A **profile** is what a matched rule runs with:
-- `env`: the variables to set, filled from vault items. For example, `VAULT_TOKEN = "{{vault:vault_terraform_ro}}"`.
-- `cwd`.
-- `pin_env`: variables that are always set or always unset, such as `TF_LOG`, `TF_LOG_PATH`, `ANSIBLE_DEBUG` or `CURL_HOME`.
-- `redact`: extra patterns or JSON field names to remove from the output (see "Output").
+A **profile** belongs to a target (`[ssh.targets.profiles.NAME]`; in the admin API, the target's `profiles`), a rule names it with `profile = "NAME"`, and it is what a matched rule runs with. A rule without one runs with an empty environment and no `cwd`. As built (#19, part 2):
 
-**Every rule is a write unless the operator marks it `kind = "read"`.** A rule without a `kind`, or with `kind = "write"`, is held for approval, whatever credentials it uses. A read rule runs without approval, but only when everything it uses is a read credential and its target is a read target. A read rule that uses a write credential, or runs on a write target, is held too, as for HTTP. So `docker compose up -d` on a read target is held for approval unless someone has deliberately marked it a read. If a rule is marked wrongly, the mistake is the operator's, visible in the rule and in its change event. It is never a default.
+```toml
+[ssh.targets.profiles.tf-sgc-read]
+cwd = "/srv/iac/sgc"
+env = { VAULT_TOKEN = "{{vault:vault_terraform_ro}}" }
+
+[ssh.targets.profiles.tf-sgc-read.pin_env]
+set   = { TF_LOG = "", CURL_HOME = "/nonexistent" }
+unset = ["ANSIBLE_DEBUG", "TF_LOG_PATH"]
+```
+
+- `env`: the variables to set. A value is literal text that may hold `{{vault:NAME}}` or `{{vault:NAME.field}}` placeholders, filled from the vault when a run is made (never when the profile is saved). `{{session:...}}` and malformed placeholders are refused. The items are credentials of the request: the agent key's `credentials` policy must allow them (after the rule matched; the refusal names the profile, not the item), and they count for the approval decision below.
+- `cwd`: an absolute path with no `.`, `..` or empty component, at most 4096 bytes, that is not a protected path of the target or under one.
+- `pin_env`: `set`, variables that are always set to a literal (no placeholder: a secret goes in `env`), such as `TF_LOG`, `ANSIBLE_DEBUG` or `CURL_HOME`; and `unset`, names that are always removed. A name appears in only one of `env`, `pin_env.set` and `pin_env.unset`.
+- `redact`: extra patterns or JSON field names to remove from the output (see "Output"). Not built yet (#101).
+
+**Some variable names are refused in `env` and `pin_env.set`, whatever the operator writes**, because each lets a variable make a program run other code or change what it loads, which would undo the forbidden-command list: `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `GIT_CONFIG*`, `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `PROMPT_COMMAND`, `IFS`, `PATH`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONINSPECT`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PERL5DB`, `RUBYOPT`, `RUBYLIB`, `NODE_OPTIONS`, `NODE_PATH`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`, `PAGER`, `EDITOR`, `VISUAL`, `LESSOPEN`, `LESSCLOSE`, `SSH_AUTH_SOCK` (the wrapper sets it, see above), `HOME` and `TMPDIR`. `pin_env.unset` may name them. Profiles are policy, recorded as written in the change events (a secret goes in `env` as a placeholder).
+
+**Every rule is a write unless the operator marks it `kind = "read"`.** A rule without a `kind`, or with `kind = "write"`, is held for approval, whatever credentials it uses. A read rule runs without approval, but only when everything it uses is a read credential and its target is a read target. A read rule that uses a write credential, or runs on a write target, is held too, as for HTTP. (Built in #19, part 2 as a decision that `POST /v1/ssh/exec` records and nothing acts on yet: the credentials are the target's key item, the items of stdin and the items of the profile's `env`; a request is held when its rule is a write, or when any of them has `ferrowarden_approval` or matches the key's `approval` patterns. The hold itself is the next part.) So `docker compose up -d` on a read target is held for approval unless someone has deliberately marked it a read. If a rule is marked wrongly, the mistake is the operator's, visible in the rule and in its change event. It is never a default.
 
 The agent sends argv. Ferrowarden finds the first rule that matches and runs it with that rule's profile, so the agent never picks a profile. A request that matches no rule is refused. It is not held for approval: an unknown command is a policy gap, and the operator closes it by adding a rule.
 
