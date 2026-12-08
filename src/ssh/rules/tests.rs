@@ -1484,3 +1484,17 @@ fn a_long_path_within_the_budget_is_matched_or_given_up() {
     let deep = format!("/srv/app/secrets{}", "/b".repeat(2000));
     assert!(paths::names_protected_path(&p, &argv(&["cat", &deep])));
 }
+
+/// A rule is policy, recorded in full in change events: it may not hold a
+/// placeholder, quoted or not.
+#[test]
+fn a_rule_may_not_hold_a_placeholder() {
+    for allow in [
+        "curl -H {{vault:token}} https://x",
+        "curl -H '{{vault:token}}' https://x",
+        "echo \"{{session:a}}\"",
+    ] {
+        assert!(refused(allow).contains("a rule may not hold"), "{allow}");
+    }
+    rule("echo '{' '}'");
+}

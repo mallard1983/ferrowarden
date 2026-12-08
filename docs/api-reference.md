@@ -893,7 +893,7 @@ Whether using the target's key is a **read** (free) or a **write** (held for an 
 
 ##### Rules and protected paths
 
-A target allows nothing until one of its `rules` allows it. A rule is `{ "allow": "...", "kind": "read" | "write", "stdin": true | false }` (`kind` left out is `write`: a rule is a write unless it is marked a read; `stdin` left out is `false`). `allow` is the command as a shell would take a plain line, compared with the request's `argv` one element at a time:
+A target allows nothing until one of its `rules` allows it. Rules are policy: shown here and recorded in full in the change events of the target, so they hold no secret, and a rule containing `{{` is refused (a secret goes in stdin as a placeholder). A rule is `{ "allow": "...", "kind": "read" | "write", "stdin": true | false }` (`kind` left out is `write`: a rule is a write unless it is marked a read; `stdin` left out is `false`). `allow` is the command as a shell would take a plain line, compared with the request's `argv` one element at a time:
 
 - words are separated by white space; `'...'` is literal; `"..."` is literal except that `\"` is a `"` and `\\` a `\`; quotes join with the text next to them (`--x="a b"` is one word);
 - unquoted `; | & < > $` `` ` `` `( ) { }` and a backslash outside double quotes are refused (a rule is argv, not shell); inside quotes they are text; a control character or NUL is refused anywhere;

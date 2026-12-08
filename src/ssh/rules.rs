@@ -112,6 +112,16 @@ impl Rule {
     /// Check `spec` and compile it. The error is a sentence for the operator.
     /// A rule the hard-coded list forbids is refused here (see [`forbidden`]).
     pub fn compile(spec: &RuleSpec) -> Result<Self, String> {
+        // A rule is policy: its text is shown by the admin API and recorded
+        // in full in the event of every change to its target, as an audit of
+        // policy must be. A secret has no place in it, and a placeholder
+        // would put one in argv, which a request may not do either.
+        if spec.allow.contains("{{") {
+            return Err(
+                "a rule may not hold `{{`: a rule is policy, shown and recorded in full in change events, and a secret goes in stdin as a {{vault:...}} placeholder, never in argv"
+                    .to_string(),
+            );
+        }
         let pattern = tokenize(&spec.allow)?;
         check_rule(&pattern, spec.stdin).map_err(|why| {
             format!("this rule would allow a command Ferrowarden never allows: {why}")
