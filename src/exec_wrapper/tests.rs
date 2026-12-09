@@ -150,32 +150,57 @@ impl Reply {
     }
 }
 
+/// The tests' hooks, all installed in the thread that serves the request
+/// (they are thread-local, and `serve` runs on a thread of its own here).
+#[derive(Default)]
+struct Hooks {
+    /// The program's process stops before it reports.
+    stall_start: bool,
+    /// Before `spawn` first looks at the child's report.
+    before_report: Option<Box<dyn FnOnce() + Send>>,
+    /// When the supervisor first sees the leader has exited, before it
+    /// drains the pipes.
+    at_leader_exit: Option<Box<dyn FnOnce() + Send>>,
+    /// When the supervisor is about to return, before the sweep after the
+    /// run.
+    at_supervise_end: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Hooks {
+    /// Installs them in the calling thread.
+    fn install(self) {
+        super::run::STALL_START.with(|s| s.set(self.stall_start));
+        if let Some(hook) = self.before_report {
+            super::run::BEFORE_REPORT.with(|h| *h.borrow_mut() = Some(hook));
+        }
+        if let Some(hook) = self.at_leader_exit {
+            super::run::AT_LEADER_EXIT.with(|h| *h.borrow_mut() = Some(hook));
+        }
+        if let Some(hook) = self.at_supervise_end {
+            super::run::AT_SUPERVISE_END.with(|h| *h.borrow_mut() = Some(hook));
+        }
+    }
+}
+
 fn exchange(cfg: &Config, bytes: Vec<u8>) -> Reply {
-    exchange_with(cfg, bytes, false)
+    exchange_full(cfg, bytes, Hooks::default())
 }
 
 /// `stall_start`: the program's process stops before it reports (a hook that
 /// only the tests' build has).
 fn exchange_with(cfg: &Config, bytes: Vec<u8>, stall_start: bool) -> Reply {
-    exchange_full(cfg, bytes, stall_start, None)
+    let hooks = Hooks {
+        stall_start,
+        ..Hooks::default()
+    };
+    exchange_full(cfg, bytes, hooks)
 }
 
-/// `at_supervise_end`: called in the serving thread when the supervisor is
-/// about to return, before the sweep after the run (a hook that only the
-/// tests' build has).
-fn exchange_full(
-    cfg: &Config,
-    bytes: Vec<u8>,
-    stall_start: bool,
-    at_supervise_end: Option<Box<dyn FnOnce() + Send>>,
-) -> Reply {
+fn exchange_full(cfg: &Config, bytes: Vec<u8>, hooks: Hooks) -> Reply {
     let (r, w) = sys::pipe().unwrap();
     let cfg = cfg.clone();
     let server = std::thread::spawn(move || {
-        super::run::STALL_START.with(|s| s.set(stall_start));
-        if let Some(hook) = at_supervise_end {
-            super::run::AT_SUPERVISE_END.with(|h| *h.borrow_mut() = Some(hook));
-        }
+        hooks.install();
         let mut input = &bytes[..];
         let ok = serve(&cfg, &mut input, w.as_raw_fd());
         drop(w);
@@ -412,6 +437,25 @@ fn the_working_directory_is_the_one_asked_or_the_home() {
 }
 
 #[test]
+fn the_wrapper_is_not_dumpable_but_the_program_is() {
+    // The wrapper holds the decoded request, possibly for a long wait for
+    // the lock, so a process of the same user must not read its memory,
+    // environment or descriptors (through `ptrace` or `/proc/PID/mem`): it
+    // makes itself non-dumpable before it reads the request. The program is
+    // another matter: `execve` makes it dumpable again, and it can read
+    // itself. Here the wrapper is this test process, the program's parent.
+    let h = host();
+    let reply = run(
+        &h,
+        &h.sh("cat /proc/self/environ >/dev/null && echo self-ok;                if true < /proc/$PPID/environ 2>/dev/null; then echo parent-readable;                else echo parent-denied; fi;                if true < /proc/$PPID/mem 2>/dev/null; then echo mem-readable;                else echo mem-denied; fi"),
+    );
+    ended_ok(&reply);
+    assert_eq!(reply.stdout_text(), "self-ok\nparent-denied\nmem-denied\n");
+    // SAFETY: PR_GET_DUMPABLE takes no pointers.
+    assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
+}
+
+#[test]
 fn a_program_that_is_not_there_or_cannot_run_is_refused() {
     let h = host();
     let reply = run(&h, &h.request(&["no-such-program-here"]));
@@ -547,12 +591,11 @@ fn run_checking_worker(h: &Host, request: &Request, pidfile: &Path) -> (Reply, b
             .unwrap();
         flag.store(pid_alive(pid), Ordering::SeqCst);
     });
-    let reply = exchange_full(
-        &h.cfg,
-        request.encode().unwrap().to_vec(),
-        false,
-        Some(hook),
-    );
+    let hooks = Hooks {
+        at_supervise_end: Some(hook),
+        ..Hooks::default()
+    };
+    let reply = exchange_full(&h.cfg, request.encode().unwrap().to_vec(), hooks);
     (reply, alive.load(Ordering::SeqCst))
 }
 
@@ -633,40 +676,71 @@ fn output_past_the_ceiling_with_the_leader_gone_still_signals_the_group() {
     // waits until the leader is a zombie (or gone), and only then writes past
     // the ceiling, so the ceiling is always crossed with the leader already
     // gone. The worker must be sent SIGTERM (it says so by touching `done`),
-    // not just swept. Its own stderr is /dev/null (the relay has stopped
-    // reading the real one, so a shell's "Terminated" notice would be a
-    // SIGPIPE), but it keeps the pipe open on fd 3: otherwise the leader's
-    // exit would close the last stderr writer, and the hangup would wake the
-    // relay at once to find the leader gone before the worker writes. When
-    // the supervisor first sees the leader gone it is held (a test hook)
-    // until the worker has written, so its fast path cannot come first.
+    // not just swept. When the supervisor first sees the leader gone it is
+    // held (a hook, installed on the serving thread) until the worker has
+    // written, so its fast path cannot come first. The payload (3000 bytes)
+    // is under a page, so it is one write and arrives whole.
     let mut h = host();
-    h.cfg.output_ceiling = 5000;
+    h.cfg.output_ceiling = 2000;
     let done = h._tmp.path().join("worker.done");
     let ready = h._tmp.path().join("worker.ready");
     let wrote = h._tmp.path().join("worker.wrote");
     let script = format!(
-        "leader=$$; big=$(yes x | head -c 6000);          ( exec 3>&2 2>/dev/null; trap 'touch {done}; exit 0' TERM; touch {ready};            while read -r _ _ state _ < /proc/$leader/stat 2>/dev/null && [ \"$state\" != Z ]; do :; done;            printf %s \"$big\"; touch {wrote}; while :; do sleep 0.05; done ) &          while [ ! -e {ready} ]; do sleep 0.01; done; exit 0",
+        "leader=$$; big=$(yes x | head -c 3000);          ( trap 'touch {done}; exit 0' TERM; touch {ready};            while read -r _ _ state _ < /proc/$leader/stat 2>/dev/null && [ \"$state\" != Z ]; do :; done;            printf %s \"$big\"; touch {wrote}; while :; do sleep 0.05; done ) &          while [ ! -e {ready} ]; do sleep 0.01; done; exit 0",
         done = done.display(),
         ready = ready.display(),
         wrote = wrote.display()
     );
     let wait_for = wrote.clone();
-    super::run::AT_LEADER_EXIT.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move || {
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ran.clone();
+    let hooks = Hooks {
+        at_leader_exit: Some(Box::new(move || {
+            flag.store(true, Ordering::SeqCst);
             let until = Instant::now() + Duration::from_secs(5);
             while !wait_for.exists() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(5));
             }
-        }));
-    });
+        })),
+        ..Hooks::default()
+    };
     let started = Instant::now();
-    let reply = run(&h, &h.sh(&script));
+    let reply = exchange_full(&h.cfg, h.sh(&script).encode().unwrap().to_vec(), hooks);
+    assert!(ran.load(Ordering::SeqCst), "the leader-exit hook never ran");
+    assert!(
+        wrote.exists(),
+        "the worker had not written when it was held"
+    );
     let (exit, timed_out, clean) = reply.end();
     assert_eq!(exit, ExitStatus::Code(0));
     assert!(!timed_out && clean);
     assert!(done.exists(), "the worker was not given SIGTERM");
     assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(h.live_processes(), 0);
+}
+
+#[test]
+fn a_program_ended_for_the_ceiling_finishes_its_cleanup_without_a_sigpipe() {
+    // The relay stops forwarding at the ceiling and ends the run with
+    // SIGTERM. It keeps reading the program's pipes (and throws what it
+    // reads away) until the group is gone, so what the program writes while
+    // it cleans up does not kill it with SIGPIPE: the cleanup reaches its
+    // last step, which touches `done`.
+    let mut h = host();
+    h.cfg.output_ceiling = 2000;
+    h.cfg.grace = Duration::from_secs(5);
+    let done = h._tmp.path().join("cleanup.done");
+    let script = format!(
+        "trap 'sleep 0.2; echo bye; echo bye >&2; head -c 3000 /dev/zero; touch {done}; exit 0' TERM;          head -c 3000 /dev/zero; while :; do sleep 0.05; done",
+        done = done.display()
+    );
+    let reply = run(&h, &h.sh(&script));
+    let (exit, timed_out, clean) = reply.end();
+    assert!(!timed_out && clean && reply.ok);
+    assert_eq!(exit, ExitStatus::Code(0), "the cleanup was cut short");
+    assert!(done.exists(), "the cleanup did not finish");
+    // Only the bytes up to the ceiling and one more went out.
+    assert_eq!(reply.stdout.len() + reply.stderr.len(), 2001);
     assert_eq!(h.live_processes(), 0);
 }
 
@@ -713,7 +787,7 @@ fn proc_that_cannot_be_killed(h: &mut Host) -> Option<String> {
     h.cfg.sweep_scope = None;
     let (r, u) = (root.display(), uid());
     Some(format!(
-        r"mkdir -p {r}/1 && printf 'State:\tS\nPPid:\t0\nUid:\t{u}\t{u}\t{u}\t{u}\n' > {r}/1/status"
+        r"mkdir -p {r}/1 && printf 'State:\tS\nPPid:\t0\nUid:\t{u}\t{u}\t{u}\t{u}\n' > {r}/1/status && printf '1 (x) S 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1000\n' > {r}/1/stat"
     ))
 }
 
@@ -1122,34 +1196,99 @@ fn a_fifo_in_place_of_the_marker_never_holds_the_lock_or_the_refusal() {
     drop(reader);
 }
 
+/// A hook for `Hooks::before_report`: waits (bounded) until the program has
+/// installed its TERM trap and said so by touching `ready`, so that a SIGTERM
+/// sent at once finds the trap in place. Then waits `extra` more.
+fn wait_for_ready(ready: std::path::PathBuf, extra: Duration) -> Box<dyn FnOnce() + Send> {
+    Box::new(move || {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < until, "the program never became ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(extra);
+    })
+}
+
 #[test]
 fn a_closed_channel_with_an_exec_report_ready_gets_sigterm_and_the_grace() {
     // The channel is closed before the run starts, and the program has
-    // exec'd by the time the supervisor first looks (the hook holds it back
-    // for that), so the channel's hangup and the report pipe's EOF are ready
-    // in the same poll. The report wins: the program was started, so it is
-    // ended as a started program, with SIGTERM (it says so by touching
-    // `done`) and not killed outright as a child still before its exec.
+    // exec'd and set up its TERM trap by the time the supervisor first looks
+    // (the hook holds it back for that), so the channel's hangup and the
+    // report pipe's EOF are ready in the same poll. The report wins: the
+    // program was started, so it is ended as a started program, with SIGTERM
+    // (it says so by touching `done`) and not killed outright as a child
+    // still before its exec.
     let h = host();
     let done = h._tmp.path().join("term.done");
-    // (Its stderr is /dev/null: the relay has closed the real one, and the
-    // shell's notice that `sleep` was terminated would be a SIGPIPE.)
+    let ready = h._tmp.path().join("term.ready");
     let script = format!(
-        "exec 2>/dev/null; trap 'touch {}; exit 0' TERM; while :; do sleep 0.05; done",
-        done.display()
+        "trap 'touch {}; exit 0' TERM; touch {}; while :; do sleep 0.05; done",
+        done.display(),
+        ready.display()
     );
     let bytes = h.sh(&script).encode().unwrap().to_vec();
     let (r, w) = sys::pipe().unwrap();
     drop(r);
     let cfg = h.cfg.clone();
+    let hooks = Hooks {
+        before_report: Some(wait_for_ready(ready, Duration::ZERO)),
+        ..Hooks::default()
+    };
     let server = std::thread::spawn(move || {
-        super::run::BEFORE_REPORT.with(|d| d.set(Duration::from_millis(500)));
+        hooks.install();
         let mut input = &bytes[..];
         serve(&cfg, &mut input, w.as_raw_fd())
     });
     assert!(!server.join().unwrap(), "there was nobody to tell");
     assert!(done.exists(), "the program was killed, not sent SIGTERM");
     assert_eq!(h.live_processes(), 0);
+}
+
+#[test]
+fn a_deadline_that_passes_with_an_exec_report_ready_ends_the_program_with_sigterm() {
+    // The run's time is up before the supervisor first looks at the report,
+    // and the program has exec'd (the hook holds the wrapper until it has,
+    // then past the deadline). The report is looked at once more: the
+    // program started, so it is handed to the supervisor, which times it out
+    // at once with SIGTERM and the grace (the program says so by touching
+    // `done`), not killed outright.
+    let h = host();
+    let done = h._tmp.path().join("term.done");
+    let ready = h._tmp.path().join("term.ready");
+    let script = format!(
+        "trap 'touch {}; exit 0' TERM; touch {}; while :; do sleep 0.05; done",
+        done.display(),
+        ready.display()
+    );
+    let mut r = h.sh(&script);
+    r.timeout_ms = 100;
+    let hooks = Hooks {
+        // Past the 100 ms of the request, whatever the program's start took.
+        before_report: Some(wait_for_ready(ready, Duration::from_millis(200))),
+        ..Hooks::default()
+    };
+    let reply = exchange_full(&h.cfg, r.encode().unwrap().to_vec(), hooks);
+    let (exit, timed_out, clean) = reply.end();
+    assert!(timed_out && clean && reply.ok);
+    assert_eq!(exit, ExitStatus::Code(0), "killed, not sent SIGTERM");
+    assert!(done.exists(), "the program was not sent SIGTERM");
+    assert_eq!(h.live_processes(), 0);
+}
+
+#[test]
+fn a_deadline_that_passes_with_a_failure_report_ready_gives_that_refusal() {
+    // The same, for a child that failed before it ran anything: its report
+    // is the refusal, not a timeout.
+    let h = host();
+    let mut r = h.request(&["/no/such/program"]);
+    r.timeout_ms = 100;
+    let hooks = Hooks {
+        before_report: Some(Box::new(|| std::thread::sleep(Duration::from_millis(400)))),
+        ..Hooks::default()
+    };
+    let reply = exchange_full(&h.cfg, r.encode().unwrap().to_vec(), hooks);
+    assert_eq!(reply.refusal(), ReasonCode::ProgramNotFound);
 }
 
 // ---- a scan that is complete, and what it exempts ----
@@ -1172,6 +1311,15 @@ mod scan {
     }
 
     const S: &str = "S (sleeping)";
+
+    /// The pid, in a test's tree, of the process that runs the test. A
+    /// made-up tree is written with pids of the test's own choosing, and the
+    /// real pid of the test process could be any of them: every pid goes
+    /// through `Fake::real`, which gives this process its real pid and
+    /// moves a made-up one that happens to equal it out of the way.
+    const ME: u32 = u32::MAX;
+    /// Where a made-up pid that equals the real one is moved to.
+    const MOVED: u32 = 2_000_000_000;
 
     fn fake() -> Fake {
         let mut h = host();
@@ -1200,13 +1348,52 @@ mod scan {
     }
 
     impl Fake {
+        /// The real pid of a made-up one (`ME` is this process): a made-up
+        /// pid that equals the real one is moved out of the way.
+        fn real(&self, n: u32) -> u32 {
+            if n == ME {
+                self.me
+            } else if n == self.me {
+                n + MOVED
+            } else {
+                n
+            }
+        }
+
+        /// The made-up pid for a real one: the inverse of `real`.
+        fn made_up(&self, pid: u32) -> u32 {
+            if pid == self.me {
+                ME
+            } else if pid == self.me + MOVED {
+                self.me
+            } else {
+                pid
+            }
+        }
+
         fn add(&self, pid: u32, ppid: u32, uid: u32, state: &str, comm: &str) {
+            self.add_started(pid, ppid, uid, state, comm, 1000);
+        }
+
+        /// A process with the start time `start` (`stat`, field 22).
+        fn add_started(&self, pid: u32, ppid: u32, uid: u32, state: &str, comm: &str, start: u64) {
+            let (pid, ppid) = (self.real(pid), self.real(ppid));
             let dir = self.root.join(pid.to_string());
             fs::create_dir_all(&dir).unwrap();
             fs::write(
                 dir.join("status"),
                 format!(
                     "Name:\t{comm}\nState:\t{state}\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+                ),
+            )
+            .unwrap();
+            // `pid (comm) state ppid pgrp`, sixteen more fields, then the
+            // start time (field 22).
+            let st = state.chars().next().unwrap();
+            fs::write(
+                dir.join("stat"),
+                format!(
+                    "{pid} ({comm}) {st} {ppid} {pid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {start}\n"
                 ),
             )
             .unwrap();
@@ -1218,7 +1405,7 @@ mod scan {
         }
 
         fn exe(&self, pid: u32, exe: &Path) {
-            symlink(exe, self.root.join(pid.to_string()).join("exe")).unwrap();
+            symlink(exe, self.root.join(self.real(pid).to_string()).join("exe")).unwrap();
         }
 
         /// This process, in its own SSH session: root `sshd` (99) > session
@@ -1227,16 +1414,16 @@ mod scan {
             self.user(100, 99, "sshd-session");
             if with_shell {
                 self.user(101, 100, "bash");
-                self.user(self.me, 101, "ferrowarden-exec");
+                self.user(ME, 101, "ferrowarden-exec");
             } else {
-                self.user(self.me, 100, "ferrowarden-exec");
+                self.user(ME, 100, "ferrowarden-exec");
             }
         }
 
         fn task(&self, pid: u32, tid: u32, state: &str) {
             let dir = self
                 .root
-                .join(pid.to_string())
+                .join(self.real(pid).to_string())
                 .join("task")
                 .join(tid.to_string());
             fs::create_dir_all(&dir).unwrap();
@@ -1248,8 +1435,15 @@ mod scan {
             .unwrap();
         }
 
+        /// The made-up pids of what the sweep would kill, in order.
         fn found(&self) -> Vec<u32> {
-            sweep::leftovers(&self.h.cfg, uid()).expect("a complete scan")
+            let mut v: Vec<u32> = sweep::leftovers(&self.h.cfg, uid())
+                .expect("a complete scan")
+                .into_iter()
+                .map(|l| self.made_up(l.pid))
+                .collect();
+            v.sort_unstable();
+            v
         }
     }
 
@@ -1260,8 +1454,8 @@ mod scan {
             f.own_session(with_shell);
             // Descendants of this run, one of them after `setsid` (which
             // changes the session, not the parent), and one deeper.
-            f.user(300, f.me, "sleep");
-            f.user(301, f.me, "setsid-child");
+            f.user(300, ME, "sleep");
+            f.user(301, ME, "setsid-child");
             f.user(302, 301, "grandchild");
             // Another user's process.
             f.add(400, 1, uid() + 1, S, "other-user");
@@ -1284,7 +1478,7 @@ mod scan {
         // nothing can be a stray under it that is not under this process.
         let f = fake();
         f.own_session(false);
-        f.user(110, f.me, "descendant");
+        f.user(110, ME, "descendant");
         assert_eq!(f.found(), [110]);
     }
 
@@ -1296,16 +1490,86 @@ mod scan {
             // OpenSSH forks one child of the session process per session
             // channel: a second channel on the same session process (a
             // multiplexed command, queued behind this run) with its shell and
-            // wrapper, one wrapper with no shell, and what a channel's
-            // program started.
+            // wrapper, and one wrapper with no shell. Queued wrappers have no
+            // program yet.
             f.user(120, 100, "bash");
             f.user(121, 120, "ferrowarden-exec");
             f.user(122, 100, "ferrowarden-exec");
-            f.user(123, 121, "child-of-the-other-wrapper");
             // And this run's own descendants are still swept.
-            f.user(300, f.me, "sleep");
+            f.user(300, ME, "sleep");
             assert_eq!(f.found(), [300], "shell: {with_shell}");
         }
+    }
+
+    #[test]
+    fn what_runs_below_a_wrapper_of_another_channel_is_swept() {
+        for with_shell in [false, true] {
+            let f = fake();
+            f.own_session(with_shell);
+            // Another channel of our connection: shell (the channel process)
+            // > wrapper A, which has a program with a child (the program of
+            // a run that has ended and left its lock). A and the shell it
+            // runs under are exempt, what is below A is swept.
+            f.user(120, 100, "bash");
+            f.user(121, 120, "ferrowarden-exec");
+            f.user(123, 121, "stuck-child");
+            f.user(124, 123, "its-child");
+            // The same with no shell: the wrapper is the channel process.
+            f.user(130, 100, "ferrowarden-exec");
+            f.user(131, 130, "stuck-child");
+            // A process that calls itself a wrapper, below a wrapper.
+            f.user(125, 121, "ferrowarden-exec");
+            f.user(126, 125, "its-child");
+            assert_eq!(f.found(), [123, 124, 125, 126, 131], "shell: {with_shell}");
+        }
+    }
+
+    #[test]
+    fn what_is_neither_a_wrapper_nor_above_one_in_another_channel_is_swept() {
+        let f = fake();
+        f.own_session(false);
+        // Directly in another channel and not a wrapper: the channel process
+        // itself, with a child (and no wrapper anywhere below), and a shell
+        // with a plain program under it.
+        f.user(140, 100, "sleep");
+        f.user(141, 140, "sleep-child");
+        f.user(150, 100, "bash");
+        f.user(151, 150, "sleep");
+        // A queued wrapper under its shell, which is exempt, next to a
+        // sibling that is not a wrapper (swept).
+        f.user(160, 100, "bash");
+        f.user(161, 160, "ferrowarden-exec");
+        f.user(162, 160, "sleep");
+        // A wrapper two shells down, with both shells exempt.
+        f.user(170, 100, "bash");
+        f.user(171, 170, "bash");
+        f.user(172, 171, "ferrowarden-exec");
+        assert_eq!(f.found(), [140, 141, 150, 151, 162]);
+    }
+
+    #[test]
+    fn a_wrapper_is_known_by_the_first_fifteen_bytes_of_our_own_name() {
+        let f = fake();
+        f.own_session(false);
+        // The kernel's `Name:` holds 15 bytes at most; ours is longer in the
+        // made-up tree, and a real status is already cut.
+        f.user(120, 100, "ferrowarden-exe");
+        // Another name that starts the same way is not one.
+        f.user(130, 100, "ferrowarden-ex");
+        f.user(140, 100, "xferrowarden-exe");
+        // Another user's `ferrowarden-exe` is not of the run user's.
+        f.add(150, 100, uid() + 1, S, "ferrowarden-exe");
+        assert_eq!(f.found(), [130, 140]);
+    }
+
+    #[test]
+    fn a_process_of_a_session_root_that_is_named_like_a_wrapper_is_not_swept() {
+        let f = fake();
+        f.own_session(false);
+        // A login whose session process carries any name.
+        f.add(199, 1, 0, S, "sshd");
+        f.user(200, 199, "ferrowarden-exe");
+        assert_eq!(f.found(), Vec::<u32>::new());
     }
 
     #[test]
@@ -1313,8 +1577,10 @@ mod scan {
         let f = fake();
         f.own_session(false);
         const N: u32 = 5_000;
-        // One chain that ends at init (swept, all of it), and one that ends
-        // under another channel of our connection (exempt, all of it).
+        // One chain that ends at init (swept, all of it). One that runs from
+        // another channel of our connection down to a queued wrapper (exempt,
+        // all of it: every process above a wrapper). One of a wrapper with a
+        // chain below it (the wrapper exempt, the chain swept).
         for i in 0..N {
             f.user(10_000 + i, if i == 0 { 1 } else { 10_000 + i - 1 }, "chain");
             f.user(
@@ -1322,7 +1588,14 @@ mod scan {
                 if i == 0 { 100 } else { 20_000 + i - 1 },
                 "chain",
             );
+            f.user(
+                40_000 + i,
+                if i == 0 { 30_000 } else { 40_000 + i - 1 },
+                "chain",
+            );
         }
+        f.user(20_000 + N, 20_000 + N - 1, "ferrowarden-exec");
+        f.user(30_000, 100, "ferrowarden-exec");
         let started = Instant::now();
         let found = f.found();
         assert!(
@@ -1330,7 +1603,9 @@ mod scan {
             "{:?}",
             started.elapsed()
         );
-        assert_eq!(found, (10_000..10_000 + N).collect::<Vec<_>>());
+        let mut expected: Vec<u32> = (10_000..10_000 + N).chain(40_000..40_000 + N).collect();
+        expected.sort_unstable();
+        assert_eq!(found, expected);
     }
 
     #[test]
@@ -1384,7 +1659,7 @@ mod scan {
         // A real login whose root sshd is not pid 1's child, for contrast.
         f.add(700, 99, 0, S, "sshd");
         f.user(701, 700, "sshd-session");
-        f.user(702, 701, "bash");
+        f.user(702, 701, "ferrowarden-exec");
         assert_eq!(f.found(), [501, 502, 600, 601, 602]);
     }
 
@@ -1393,7 +1668,7 @@ mod scan {
         let f = fake();
         // Started by hand (or by a daemon): no session root above.
         f.user(500, 1, "bash");
-        f.user(f.me, 500, "ferrowarden-exec");
+        f.user(ME, 500, "ferrowarden-exec");
         // Another login is still another login.
         f.user(100, 99, "sshd-session");
         f.user(101, 100, "ferrowarden-exec");
@@ -1445,7 +1720,7 @@ mod scan {
     fn a_zombie_leader_is_dead_only_when_all_its_threads_are() {
         let f = fake();
         let u = uid();
-        f.add(f.me, 1, u, "R (running)", "ferrowarden-exec");
+        f.add(ME, 1, u, "R (running)", "ferrowarden-exec");
         // Leader a zombie, another thread alive: a leftover.
         f.add(600, 1, u, "Z (zombie)", "mt");
         f.task(600, 600, "Z (zombie)");
@@ -1457,6 +1732,70 @@ mod scan {
         f.task(700, 701, "X (dead)");
         f.add(800, 1, u, "Z (zombie)", "mt");
         assert_eq!(f.found(), [600]);
+    }
+
+    #[test]
+    fn the_scan_records_each_start_time_and_skips_what_has_ended() {
+        let f = fake();
+        f.own_session(false);
+        f.add_started(300, ME, uid(), S, "a", 4242);
+        // Its `stat` is gone (it ended between the two reads): not a
+        // leftover.
+        f.user(301, ME, "b");
+        fs::remove_file(f.root.join("301/stat")).unwrap();
+        let v = sweep::leftovers(&f.h.cfg, uid()).unwrap();
+        assert_eq!(
+            v,
+            [sweep::Leftover {
+                pid: f.real(300),
+                start: 4242
+            }]
+        );
+        // A `comm` with spaces and parentheses does not shift the fields.
+        f.add_started(302, ME, uid(), S, "a) S 1 (b c", 777);
+        let v = sweep::leftovers(&f.h.cfg, uid()).unwrap();
+        assert_eq!(v.iter().map(|l| l.start).collect::<Vec<_>>(), [4242, 777]);
+        // A `stat` that cannot be read or parsed is an incomplete scan.
+        fs::write(f.root.join("302/stat"), "302 (x) S 1\n").unwrap();
+        assert_eq!(sweep::leftovers(&f.h.cfg, uid()), Err(Incomplete));
+    }
+
+    #[test]
+    fn a_pid_reused_since_the_scan_is_not_signalled() {
+        // With a pidfd, and with the plain `kill` that kernels without
+        // `pidfd_open` fall back to.
+        for pidfd in [true, false] {
+            let f = fake();
+            let mut child = std::process::Command::new("sleep")
+                .arg("100")
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            f.add_started(pid, 1, uid(), S, "sleep", 5);
+            let scanned = sweep::Leftover { pid, start: 5 };
+            let root = f.root.as_path();
+            // Another start time: a new process with the old pid.
+            let other = sweep::Leftover { pid, start: 6 };
+            assert!(!sweep::kill_leftover(root, uid(), &other, pidfd));
+            assert!(child.try_wait().unwrap().is_none(), "pidfd: {pidfd}");
+            // The same start time but another user.
+            f.add_started(pid, 1, uid() + 1, S, "sleep", 5);
+            assert!(!sweep::kill_leftover(root, uid(), &scanned, pidfd));
+            assert!(child.try_wait().unwrap().is_none(), "pidfd: {pidfd}");
+            // No longer in the tree.
+            fs::remove_dir_all(root.join(pid.to_string())).unwrap();
+            assert!(!sweep::kill_leftover(root, uid(), &scanned, pidfd));
+            assert!(child.try_wait().unwrap().is_none(), "pidfd: {pidfd}");
+            // The process the scan found.
+            f.add_started(pid, 1, uid(), S, "sleep", 5);
+            assert!(sweep::kill_leftover(root, uid(), &scanned, pidfd));
+            let status = child.wait().unwrap();
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(libc::SIGKILL),
+                "pidfd: {pidfd}"
+            );
+        }
     }
 
     #[test]
@@ -1784,6 +2123,28 @@ mod ssh_session {
 
     #[test]
     #[ignore = "needs sshd: scripts/wrapper-ssh-test.sh"]
+    fn the_wrapper_is_not_dumpable_but_its_program_is_over_ssh() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = target();
+        // The program's parent is the wrapper: its environment cannot be
+        // opened by the program (same user), the program's own can.
+        let reply = ssh_run(
+            &t,
+            &sh(
+                "cat /proc/self/environ >/dev/null && echo self-ok; \
+                 if true < /proc/$PPID/environ 2>/dev/null; then echo parent-readable; \
+                 else echo parent-denied; fi; \
+                 if true < /proc/$PPID/mem 2>/dev/null; then echo mem-readable; \
+                 else echo mem-denied; fi",
+                20_000,
+            ),
+        );
+        ended_ok(&reply);
+        assert_eq!(reply.stdout_text(), "self-ok\nparent-denied\nmem-denied\n");
+    }
+
+    #[test]
+    #[ignore = "needs sshd: scripts/wrapper-ssh-test.sh"]
     fn a_leftover_is_swept_before_and_after_a_run_over_ssh() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let t = target();
@@ -1958,8 +2319,13 @@ mod ssh_session {
 
         let a = {
             let (t, extra) = (t.clone(), extra.clone());
+            // After the release, A's program tries to open the environment of
+            // every wrapper of its user (its own, and B2's, which holds
+            // B2's request while it waits): none may be readable.
             let script = format!(
-                "while [ ! -e {} ]; do sleep 0.05; done; echo A",
+                "while [ ! -e {} ]; do sleep 0.05; done; \
+                 for p in $(pgrep -x ferrowarden-exe); do \
+                 if true < /proc/$p/environ 2>/dev/null; then echo readable; fi; done; echo A",
                 release.display()
             );
             std::thread::spawn(move || ssh_run_with(&t, &sh(&script, 30_000), &extra))

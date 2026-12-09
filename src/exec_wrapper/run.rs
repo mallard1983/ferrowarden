@@ -56,11 +56,13 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// How long `spawn` waits, in this thread, before it first looks at the
-    /// child's report: long enough for the child to have exec'd, so a test
-    /// can have the report and a closed channel ready in the same poll.
-    pub static BEFORE_REPORT: std::cell::Cell<Duration> =
-        const { std::cell::Cell::new(Duration::ZERO) };
+    /// Called once, in this thread, after the fork and before `spawn` first
+    /// looks at the child's report: lets a test hold the wrapper until the
+    /// child has exec'd and done what the test needs of it (and, if it
+    /// likes, until the run's time is up), so the report and a closed
+    /// channel can be ready in the same poll.
+    pub static BEFORE_REPORT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// What starting the program came to.
@@ -106,7 +108,7 @@ impl<'a> Session<'a> {
     /// reader sees the ceiling passed and withholds the output whole) and
     /// nothing after it.
     fn forward(&mut self, stderr: bool, data: &[u8]) {
-        if self.channel_closed || self.ceiling_hit || data.is_empty() {
+        if self.channel_closed || self.ceiling_hit || self.write_stalled || data.is_empty() {
             return;
         }
         let room = self.ceiling.saturating_add(1) - self.total;
@@ -279,16 +281,25 @@ pub fn spawn(
     drop((in_r, out_w, err_w, report_w));
 
     #[cfg(test)]
-    std::thread::sleep(BEFORE_REPORT.with(|d| d.get()));
+    if let Some(hook) = BEFORE_REPORT.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
 
     // The child's report: nothing (the pipe closes on a successful exec), or
     // five bytes naming the step that failed and the errno. A child that is
     // stuck before it execs (a `chdir` on a hung mount, say) must not hold
     // the wrapper: the wait has the run's deadline and watches the channel.
+    //
+    // At the deadline the report is looked at once more, without waiting: a
+    // child that has exec'd (EOF) is a started program, which the supervisor
+    // ends at once (its time is up) with SIGTERM and the grace; one that has
+    // failed gets the refusal its report names; only a child with nothing to
+    // report is killed outright.
     let mut report = [0u8; 5];
     let mut got = 0;
     while got < report.len() {
         let now = Instant::now();
+        let expired = now >= deadline;
         let abort = |timed_out: bool| {
             let reaped = kill_and_reap(pid, cfg.grace);
             Ok(Spawned::Aborted(RunOutcome {
@@ -297,14 +308,16 @@ pub fn spawn(
                 reaped,
             }))
         };
-        if now >= deadline {
-            return abort(true);
-        }
+        let wait = if expired {
+            Duration::ZERO
+        } else {
+            (deadline - now).min(TICK)
+        };
         let mut p = [
             sys::pollfd(report_r.as_raw_fd(), libc::POLLIN),
             sys::pollfd(out_fd, 0),
         ];
-        if sys::poll(&mut p, (deadline - now).min(TICK)).is_err() {
+        if sys::poll(&mut p, wait).is_err() {
             return abort(false);
         }
         // The report comes before the channel: when both are ready, a
@@ -318,6 +331,9 @@ pub fn spawn(
                 Err(_) => break,
             }
             continue;
+        }
+        if expired {
+            return abort(true);
         }
         if p[1].revents & sys::GONE != 0 {
             return abort(false);
@@ -531,18 +547,21 @@ fn reap(pid: libc::pid_t) -> libc::c_int {
     }
 }
 
-/// What is in the pipes now, passed on; the pipes are closed after. A writer
-/// that still holds the other end (a daemon) must not keep this waiting, so
-/// it takes only what is in the pipe at this moment.
-fn drain(child: &mut Child, buf: &mut [u8], session: &mut Session) {
-    for (pipe, is_stderr) in [(child.stdout.take(), false), (child.stderr.take(), true)] {
+/// What is in the pipes now, passed on. The pipes stay open (the program
+/// must not get SIGPIPE in what comes after: the supervisor may be about to
+/// end it with SIGTERM, and what it writes then is discarded, not refused);
+/// they close when the child is dropped. A writer that still holds the other
+/// end (a daemon) must not keep this waiting, so it takes only what is in
+/// the pipe at this moment.
+fn drain(child: &Child, buf: &mut [u8], session: &mut Session) {
+    for (pipe, is_stderr) in [(&child.stdout, false), (&child.stderr, true)] {
         let Some(fd) = pipe else { continue };
         while !session.ceiling_hit && !session.stalled_or_closed() {
             let mut p = [sys::pollfd(fd.as_raw_fd(), libc::POLLIN)];
             if sys::poll(&mut p, Duration::ZERO).is_err() || p[0].revents == 0 {
                 break;
             }
-            if !pump(&fd, is_stderr, buf, session) {
+            if !pump(fd, is_stderr, buf, session) {
                 break;
             }
         }
@@ -700,16 +719,17 @@ fn supervise_run(
                     // The program has ended. What it wrote is still in the
                     // pipes: take it, whatever holds the other ends open.
                     // That can be what breaks the channel.
-                    drain(&mut child, &mut buf, session);
+                    drain(&child, &mut buf, session);
                     if !session.ceiling_hit && !session.stalled_or_closed() {
                         break;
                     }
                 }
                 let stop = if session.ceiling_hit || session.channel_closed {
-                    // Nobody wants more output: stop reading it, and the
-                    // program gets SIGPIPE on its next write.
-                    child.stdout = None;
-                    child.stderr = None;
+                    // Nobody wants more output. The pipes stay open and are
+                    // still read, and what comes out is discarded
+                    // (`Session::forward`), so the program does not die of
+                    // SIGPIPE in the cleanup SIGTERM starts: the pipes close
+                    // when the group is gone.
                     true
                 } else if session.write_stalled || (!exited && now >= deadline) {
                     timed_out = true;
@@ -772,7 +792,7 @@ fn supervise_run(
     if !matches!(kill, Kill::None) {
         write_deadline.set(Some(Instant::now() + cfg.grace));
     }
-    drain(&mut child, &mut buf, session);
+    drain(&child, &mut buf, session);
     RunOutcome {
         exit: exit_of(status),
         timed_out,

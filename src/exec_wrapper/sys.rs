@@ -65,6 +65,57 @@ pub fn account(uid: u32) -> Option<Account> {
     }
 }
 
+/// Makes this process non-dumpable (`PR_SET_DUMPABLE` 0): a process of the
+/// same user can then neither `ptrace` it nor read its `/proc/PID/mem`,
+/// `environ`, `fd` or `exe`. The wrapper holds a request it has decoded (its
+/// environment values, its stdin) in memory from the moment it reads it,
+/// possibly for a long wait for the lock, while the previous run's program
+/// (of the same uid) may be running. The program the wrapper starts is not
+/// affected: `execve` of an ordinary (not set-id) file makes a process
+/// dumpable again.
+pub fn set_undumpable() -> io::Result<()> {
+    // SAFETY: prctl with PR_SET_DUMPABLE takes two integer arguments and
+    // touches no memory of ours.
+    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// A handle on one process (`pidfd_open`, Linux 5.3): signals sent through
+/// it go to that process, never to a later one that reuses its pid.
+pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a pid and flags and returns a descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `fd` is a new descriptor that we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// `pidfd_send_signal` with no `siginfo` and no flags.
+pub fn pidfd_send_signal(fd: &OwnedFd, sig: libc::c_int) -> io::Result<()> {
+    // SAFETY: a signal number, a null siginfo pointer (allowed) and flags 0,
+    // to a descriptor that `fd` keeps open.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd() as libc::c_long,
+            sig as libc::c_long,
+            std::ptr::null::<libc::siginfo_t>(),
+            0 as libc::c_long,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// A pipe with both ends close-on-exec and above fd 2, so that duplicating
 /// them onto 0, 1 and 2 can never collide with them.
 pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {

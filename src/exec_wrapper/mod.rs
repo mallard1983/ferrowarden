@@ -55,6 +55,8 @@ const MSG_BAD_REQUEST: &str =
 #[cfg(target_os = "linux")]
 const MSG_NOT_PREPARED: &str = "the host is not prepared for ferrowarden-exec: its state directory is missing, or has the wrong owner or mode, or the run user has no account";
 #[cfg(target_os = "linux")]
+const MSG_NOT_PROTECTED: &str = "the host does not let ferrowarden-exec protect the request it holds from other processes of the run user";
+#[cfg(target_os = "linux")]
 const MSG_BUSY: &str = "another run of this user is in progress";
 #[cfg(target_os = "linux")]
 const MSG_UNSETTLED: &str = "processes of an earlier run are still alive";
@@ -78,7 +80,8 @@ mod linux {
     use super::state::{self, StateError};
     use super::{names, run, sweep, sys, Refusal};
     use super::{
-        MSG_BAD_REQUEST, MSG_BUSY, MSG_NOT_FOUND, MSG_NOT_PREPARED, MSG_UID0, MSG_UNSETTLED,
+        MSG_BAD_REQUEST, MSG_BUSY, MSG_NOT_FOUND, MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_UID0,
+        MSG_UNSETTLED,
     };
     use crate::frame::{
         ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, DEFAULT_OUTPUT_CEILING,
@@ -224,10 +227,14 @@ mod linux {
         let broken: sys::Broken = Rc::new(Cell::new(false));
         let mut writer =
             ResponseWriter::new(sys::FdWriter::new(out_fd, deadline.clone(), broken.clone()));
-        let result = run_one(cfg, input, out_fd, &mut writer, &deadline);
+        // The run user's lock, held from the moment it is taken until the
+        // end frame is out (see `run_one`): it is dropped last, when this
+        // function returns and the wrapper exits.
+        let mut held: Option<state::UserState> = None;
+        let result = run_one(cfg, input, out_fd, &mut writer, &deadline, &mut held);
         // The last frame has the grace to get out, whatever the run did.
         deadline.set(Some(Instant::now() + cfg.grace));
-        match result {
+        let ok = match result {
             // A stream with half a frame in it gets nothing more, not even
             // the end frame (the writer would refuse it as well).
             Ok(_) if broken.get() => false,
@@ -240,7 +247,12 @@ mod linux {
                 false
             }
             Err(Stop::ChannelClosed) => false,
-        }
+        };
+        // Only now may the next run of this user start: the sweep it makes
+        // first must not find this wrapper between marking the user and
+        // saying so, with the program's leftovers still below it.
+        drop(held);
+        ok
     }
 
     fn run_one(
@@ -249,7 +261,18 @@ mod linux {
         out_fd: RawFd,
         writer: &mut ResponseWriter<sys::FdWriter>,
         deadline: &sys::Deadline,
+        held: &mut Option<state::UserState>,
     ) -> Result<ResponseFrame, Stop> {
+        // First of all, before a byte of the request is read: from here on
+        // this process holds the request (the environment values the program
+        // will get, its stdin) while another process of the run user, an
+        // earlier run's program, may be running, and must not be readable by
+        // it through `ptrace` or `/proc/PID/mem`. The closest refusal is
+        // `host_not_prepared`: the host (a kernel or a sandbox) does not let
+        // the wrapper make itself non-dumpable.
+        if sys::set_undumpable().is_err() {
+            return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_NOT_PROTECTED).into());
+        }
         let (uid, euid) = (sys::getuid(), sys::geteuid());
         if let Some(r) = identity_refusal(uid, euid) {
             return Err(r.into());
@@ -260,7 +283,9 @@ mod linux {
         let not_prepared = || Refusal::new(ReasonCode::HostNotPrepared, MSG_NOT_PREPARED);
         let account = sys::account(uid).ok_or_else(not_prepared)?;
 
-        let user = state::open(cfg, uid).map_err(|_| not_prepared())?;
+        // Kept in `held`, not in a local: it is released by `serve`, after the
+        // end frame, and the lock is held for all of that.
+        let user = held.insert(state::open(cfg, uid).map_err(|_| not_prepared())?);
         match user.lock(Duration::from_millis(request.timeout_ms), out_fd) {
             Ok(()) => {}
             Err(StateError::Busy) => {
@@ -269,7 +294,8 @@ mod linux {
             Err(StateError::ChannelClosed) => return Err(Stop::ChannelClosed),
             Err(StateError::NotPrepared) => return Err(not_prepared().into()),
         }
-        // From here until `user` is dropped, no other run of this user runs.
+        // From here until `serve` drops it, after the end frame, no other run
+        // of this user runs.
 
         // Sweep first, always: whether the last run recorded anything (a
         // marker, or even an end frame) is not to be trusted, so no run

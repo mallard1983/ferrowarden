@@ -7,23 +7,36 @@
 //! logs in only through the wrapper, so any other process of that user is a
 //! leftover of a run (one that daemonised included).
 //!
-//! Left alone, because they are not leftovers (all by session membership,
-//! which needs no `exe`: the post-auth `sshd` session process is not
-//! dumpable, so the run user cannot read its `/proc/PID/exe`):
+//! Left alone, because they are not leftovers (all by session membership and
+//! the wrapper's own name, which need no `exe`: the post-auth `sshd` session
+//! process is not dumpable, so the run user cannot read its `/proc/PID/exe`,
+//! and the wrapper makes itself non-dumpable for the same reason):
 //! - this process and its ancestors up to and including **its** session root
 //!   (the forced command can run under the user's shell: wrapper, shell,
 //!   session root);
-//! - every process whose ancestors reach a session root through **another
-//!   channel** than this process's own: any process of another live SSH
-//!   session of this user, or of another channel on the same connection
-//!   (OpenSSH forks one child of the session process per session channel,
-//!   and several channels can share one session process: `MaxSessions`,
-//!   `ControlMaster`). That covers a `ferrowarden-exec` queued for the lock,
-//!   whatever its executable (the binary can be replaced while it waits). The
-//!   channel is the child of a session root on the chain. This process's own
-//!   descendants reach this process first: they are never exempt, and neither
-//!   is a process that reaches this run's channel process without passing
-//!   through this process. A session root is exempt itself;
+//! - in **another channel** than this process's own (another live SSH session
+//!   of this user, or another channel on the same connection: OpenSSH forks
+//!   one child of the session process per session channel, and several
+//!   channels can share one session process: `MaxSessions`, `ControlMaster`),
+//!   only the machinery of a run that is queued for the lock: the session
+//!   root, the channel process (the child of the session root), the processes
+//!   between the channel process and a **wrapper**, and the wrapper itself.
+//!   Everything *below* a wrapper is swept: this process holds the lock, so no
+//!   other wrapper has a running program, and a wrapper with children is one
+//!   that is past its lock (a run that has ended and is still on its way out:
+//!   its own end frame is out or on its way, and what its program left is a
+//!   leftover). So is anything else in another channel that is neither a
+//!   wrapper nor an ancestor of one. A queued wrapper is recognised by name,
+//!   not by executable (the binary can be replaced while it waits, and its
+//!   `exe` is unreadable): its `Name:` equals the first 15 bytes of this
+//!   process's own (the kernel's limit for `comm`). A leftover can rename
+//!   itself, but a process posing as a wrapper is exempt only when it sits
+//!   directly in another channel, not below a wrapper; a forced command puts
+//!   nothing of the run's there, so a program of a run cannot reach that
+//!   place. This process's own descendants reach this process first: they are
+//!   never exempt, and neither is a process that reaches this run's channel
+//!   process without passing through this process. A session root is exempt
+//!   itself;
 //! - the user's systemd user manager, if there is one: a process whose
 //!   parent is pid 1 and whose executable is the root-owned `systemd`, and
 //!   its direct child `(sd-pam)`. Nothing else under the manager is exempt.
@@ -36,6 +49,14 @@
 //! `sshd*`. What the run user *can* do is open an SSH session of its own,
 //! if it can put a key where `sshd` reads it: `authorized_keys` must be
 //! root-owned (docs/ferrowarden-exec.md).
+//!
+//! A process is signalled through a `pidfd` opened for it, after its start
+//! time (field 22 of `/proc/PID/stat`) and uid have been read again and found
+//! as the scan saw them, so a pid that was reused since the scan is skipped,
+//! not killed. On a kernel without `pidfd_open` (before Linux 5.3) the same
+//! check is made right before `kill`, and the few microseconds between the
+//! two remain as a race: the target would have to be of the same user and
+//! the pid reused in that window.
 //!
 //! A scan that cannot be completed (`/proc` cannot be opened, or a process's
 //! status cannot be read for a reason other than the process having ended)
@@ -54,12 +75,21 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use super::Config;
+use super::{sys, Config};
 
 /// Passes of scan and kill: a killed process cannot fork again, but a
 /// survivor can have forked between the scan and the kill.
 const PASSES: usize = 6;
 const NAP: Duration = Duration::from_millis(30);
+
+/// A process the sweep will kill: its pid, and its start time (`starttime`,
+/// field 22 of `stat`, in clock ticks after boot) as the scan saw it, which
+/// tells the process from a later one that has the same pid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Leftover {
+    pub pid: u32,
+    pub start: u64,
+}
 
 /// The scan of `/proc` could not be completed.
 #[derive(Debug, PartialEq, Eq)]
@@ -124,6 +154,27 @@ fn read_status(path: &Path) -> Result<Option<Proc>, Incomplete> {
         })),
         _ => Err(Incomplete),
     }
+}
+
+/// The start time of a process, from `stat` (field 22; the fields are counted
+/// from the last `)`, because `comm` can hold spaces and parentheses).
+/// `Ok(None)`: the process is gone.
+fn read_start(root: &Path, pid: u32) -> Result<Option<u64>, Incomplete> {
+    let text = match fs::read(root.join(pid.to_string()).join("stat")) {
+        Ok(t) => t,
+        Err(e) if gone(&e) => return Ok(None),
+        Err(_) => return Err(Incomplete),
+    };
+    let text = String::from_utf8_lossy(&text);
+    let Some((_, rest)) = text.rsplit_once(')') else {
+        return Err(Incomplete);
+    };
+    // `rest` starts at field 3 (`state`), so field 22 is the 20th.
+    rest.split_whitespace()
+        .nth(19)
+        .and_then(|v| v.parse().ok())
+        .map(Some)
+        .ok_or(Incomplete)
 }
 
 /// Whether any task (thread) of the group is alive. A group that cannot be
@@ -211,8 +262,14 @@ fn has_env_entry(root: &Path, pid: u32, entry: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// The first 15 bytes of a `comm`: the kernel's limit, which is all a `Name:`
+/// line can hold.
+fn comm15(comm: &str) -> &[u8] {
+    &comm.as_bytes()[..comm.len().min(15)]
+}
+
 /// Processes of `uid` the sweep would kill, right now.
-pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<u32>, Incomplete> {
+pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<Leftover>, Incomplete> {
     let root = cfg.proc_root.as_path();
     let all = scan(root)?;
     let me = std::process::id();
@@ -226,6 +283,15 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<u32>, Incomplete> 
                     .get(&p.ppid)
                     .is_some_and(|parent| parent.uid == 0 && parent.comm.starts_with("sshd"))
         })
+    };
+    // A wrapper: a process of the run user that has this process's name.
+    let own_comm: &[u8] = all.get(&me).map_or(&[], |p| comm15(&p.comm));
+    let is_wrapper = |pid: u32| {
+        !own_comm.is_empty()
+            && all
+                .get(&pid)
+                .is_some_and(|p| p.uid == uid && comm15(&p.comm) == own_comm)
+            && !is_session_root(pid)
     };
     // This process and its ancestors, up to and including its session root.
     // With no session root above it (started by hand, or by a daemon), only
@@ -306,12 +372,64 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<u32>, Incomplete> 
         found
     };
 
+    // Whether a wrapper is among a process's ancestors (below its session
+    // root), memoised along each walk like `reach`.
+    let mut wmemo: HashMap<u32, bool> = HashMap::new();
+    let mut below_wrapper = |from: u32| -> bool {
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        let mut at = from;
+        // `at` ends as a process whose answer is known (or false, for a
+        // session root, a process this walk has met, or one that is not
+        // there).
+        let known = loop {
+            if let Some(r) = wmemo.get(&at) {
+                break *r;
+            }
+            let Some(p) = all.get(&at) else {
+                break false;
+            };
+            if is_session_root(at) || at == me || !seen.insert(at) {
+                break false;
+            }
+            path.push(at);
+            at = p.ppid;
+        };
+        // Down the path: a process is below a wrapper if its parent is one,
+        // or is below one.
+        let (mut parent, mut below) = (at, known);
+        for node in path.into_iter().rev() {
+            below = below || is_wrapper(parent);
+            wmemo.insert(node, below);
+            parent = node;
+        }
+        below
+    };
+
     let mut candidates: Vec<u32> = all
         .iter()
         .filter(|(_, p)| p.uid == uid && !p.zombie)
         .map(|(pid, _)| *pid)
         .collect();
     candidates.sort_unstable();
+
+    // What is exempt in another channel: the wrappers that are not below
+    // another one, and everything between each of them and its channel
+    // process (inclusive). Each walk stops at what an earlier one marked.
+    let mut machinery: HashSet<u32> = HashSet::new();
+    for &pid in &candidates {
+        let Reach::Channel(channel) = reach(pid) else {
+            continue;
+        };
+        if Some(channel) == own_channel || !is_wrapper(pid) || below_wrapper(pid) {
+            continue;
+        }
+        let mut at = pid;
+        while machinery.insert(at) && at != channel {
+            at = all[&at].ppid;
+        }
+    }
+
     let mut out = Vec::new();
     for pid in candidates {
         let p = &all[&pid];
@@ -324,19 +442,24 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<u32>, Incomplete> 
         // Another live SSH session of the user, or another channel of ours (a
         // command queued on the same connection): the ancestors reach a
         // session root, other than through this process or this run's own
-        // channel process. A session root is exempt itself.
+        // channel process, and the process is queue machinery (see the
+        // module's docs). A session root is exempt itself.
         let exempt = match reach(pid) {
             Reach::Root => true,
-            Reach::Channel(c) => Some(c) != own_channel,
+            Reach::Channel(c) => Some(c) != own_channel && machinery.contains(&pid),
             Reach::Me | Reach::Nowhere => false,
         };
-        if !exempt
-            && cfg
+        if exempt
+            || !cfg
                 .sweep_scope
                 .as_ref()
                 .is_none_or(|entry| has_env_entry(root, pid, entry))
         {
-            out.push(pid);
+            continue;
+        }
+        // A process that has ended since the scan is not a leftover.
+        if let Some(start) = read_start(root, pid)? {
+            out.push(Leftover { pid, start });
         }
     }
     Ok(out)
@@ -387,6 +510,55 @@ pub(super) fn group_alive(root: &Path, pgid: u32) -> Result<bool, Incomplete> {
     Ok(false)
 }
 
+/// Whether `l.pid` is still the process the scan found: the same start time
+/// and the same user. Anything that cannot be read is "no".
+fn still_the_same(root: &Path, uid: u32, l: &Leftover) -> bool {
+    matches!(read_start(root, l.pid), Ok(Some(start)) if start == l.start)
+        && matches!(read_status(&root.join(l.pid.to_string()).join("status")),
+            Ok(Some(p)) if p.uid == uid)
+}
+
+/// SIGKILL to a leftover, unless its pid has been reused since the scan.
+/// Returns whether a signal was sent. With `pidfd`, the process is pinned by
+/// a `pidfd_open` first and checked after: whatever the pid means later, the
+/// signal goes to the process that was pinned, and it is only sent if that is
+/// the one the scan found. Where `pidfd_open` is not available (or `pidfd` is
+/// false) the check comes right before a plain `kill`.
+pub(super) fn kill_leftover(root: &Path, uid: u32, l: &Leftover, pidfd: bool) -> bool {
+    if pidfd {
+        match sys::pidfd_open(l.pid) {
+            Ok(fd) => {
+                if !still_the_same(root, uid, l) {
+                    return false;
+                }
+                match sys::pidfd_send_signal(&fd, libc::SIGKILL) {
+                    Ok(()) => return true,
+                    // It ended in between.
+                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return false,
+                    // No `pidfd_send_signal`: the fallback below.
+                    Err(_) => {}
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return false,
+            // ENOSYS (before Linux 5.3), or a sandbox that refuses the call,
+            // or no descriptor to spare: the fallback below.
+            Err(_) => {}
+        }
+    }
+    if !still_the_same(root, uid, l) {
+        return false;
+    }
+    // SAFETY: SIGKILL to a process id from the scan, checked just now (start
+    // time and user). This is the path for kernels without `pidfd_open`: the
+    // pid could still be reused between the check and the call, a window of
+    // microseconds in which the new process would also have to be of the same
+    // user.
+    unsafe {
+        libc::kill(l.pid as libc::pid_t, libc::SIGKILL);
+    }
+    true
+}
+
 /// Kills what is left of the run user's processes. Returns true only when a
 /// complete scan found none after the last pass; a scan that could not be
 /// completed counts as leftovers remaining.
@@ -395,14 +567,8 @@ pub fn sweep(cfg: &Config, uid: u32) -> bool {
         match leftovers(cfg, uid) {
             Ok(found) if found.is_empty() => return true,
             Ok(found) => {
-                for pid in found {
-                    // SAFETY: SIGKILL to a process id from the scan. The pid
-                    // can have been reused since the scan; the window is a
-                    // few microseconds and the target would have to be of
-                    // the same user as well.
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                    }
+                for l in found {
+                    kill_leftover(&cfg.proc_root, uid, &l, true);
                 }
             }
             // Nothing is known to kill; look again.
