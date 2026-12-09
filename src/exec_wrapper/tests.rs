@@ -637,18 +637,29 @@ fn output_past_the_ceiling_with_the_leader_gone_still_signals_the_group() {
     // reading the real one, so a shell's "Terminated" notice would be a
     // SIGPIPE), but it keeps the pipe open on fd 3: otherwise the leader's
     // exit would close the last stderr writer, and the hangup would wake the
-    // relay at once to find the leader gone before the worker writes. The
-    // wait and the write are shell builtins, so the gap between the leader's
-    // end and the worker's write is as short as it can be.
+    // relay at once to find the leader gone before the worker writes. When
+    // the supervisor first sees the leader gone it is held (a test hook)
+    // until the worker has written, so its fast path cannot come first.
     let mut h = host();
     h.cfg.output_ceiling = 5000;
     let done = h._tmp.path().join("worker.done");
     let ready = h._tmp.path().join("worker.ready");
+    let wrote = h._tmp.path().join("worker.wrote");
     let script = format!(
-        "leader=$$; big=$(yes x | head -c 6000);          ( exec 3>&2 2>/dev/null; trap 'touch {done}; exit 0' TERM; touch {ready};            while read -r _ _ state _ < /proc/$leader/stat 2>/dev/null && [ \"$state\" != Z ]; do :; done;            printf %s \"$big\"; while :; do sleep 0.05; done ) &          while [ ! -e {ready} ]; do sleep 0.01; done; exit 0",
+        "leader=$$; big=$(yes x | head -c 6000);          ( exec 3>&2 2>/dev/null; trap 'touch {done}; exit 0' TERM; touch {ready};            while read -r _ _ state _ < /proc/$leader/stat 2>/dev/null && [ \"$state\" != Z ]; do :; done;            printf %s \"$big\"; touch {wrote}; while :; do sleep 0.05; done ) &          while [ ! -e {ready} ]; do sleep 0.01; done; exit 0",
         done = done.display(),
-        ready = ready.display()
+        ready = ready.display(),
+        wrote = wrote.display()
     );
+    let wait_for = wrote.clone();
+    super::run::AT_LEADER_EXIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !wait_for.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+    });
     let started = Instant::now();
     let reply = run(&h, &h.sh(&script));
     let (exit, timed_out, clean) = reply.end();

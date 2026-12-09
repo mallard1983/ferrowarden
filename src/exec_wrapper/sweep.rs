@@ -250,6 +250,7 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<u32>, Incomplete> 
             own_chain.truncate(1);
         }
     }
+    let own_set: HashSet<u32> = own_chain.iter().copied().collect();
     let own_channel = match (own_root, own_chain.len()) {
         (Some(_), n) if n >= 2 => Some(own_chain[n - 2]),
         _ => None,
@@ -258,7 +259,7 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<u32>, Incomplete> 
     // The user's systemd user manager and its `(sd-pam)`.
     let systemd = systemd_binaries(cfg);
     let init_is_root = all.get(&1).is_some_and(|p| p.uid == 0);
-    let managers: Vec<u32> = all
+    let managers: HashSet<u32> = all
         .iter()
         .filter(|(pid, p)| {
             p.uid == uid
@@ -314,7 +315,7 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<u32>, Incomplete> 
     let mut out = Vec::new();
     for pid in candidates {
         let p = &all[&pid];
-        if own_chain.contains(&pid)
+        if own_set.contains(&pid)
             || managers.contains(&pid)
             || (p.comm == "(sd-pam)" && managers.contains(&p.ppid))
         {

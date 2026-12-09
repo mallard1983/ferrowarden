@@ -551,6 +551,15 @@ fn drain(child: &mut Child, buf: &mut [u8], session: &mut Session) {
 
 #[cfg(test)]
 thread_local! {
+    /// Called once, in this thread, when the supervisor first sees the
+    /// leader has exited and before it drains the pipes: lets a test order
+    /// what the rest of the group does against the fast path.
+    pub static AT_LEADER_EXIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Called by `supervise` just before it returns, in this thread: lets a
     /// test look at the machine at the supervisor's boundary, before the
     /// sweep after the run.
@@ -676,6 +685,12 @@ fn supervise_run(
 
         if !exited {
             exited = leader_exited(child.pid);
+            #[cfg(test)]
+            if exited {
+                if let Some(hook) = AT_LEADER_EXIT.with(|h| h.borrow_mut().take()) {
+                    hook();
+                }
+            }
         }
 
         let now = Instant::now();
