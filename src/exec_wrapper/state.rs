@@ -73,9 +73,11 @@ pub fn open(cfg: &Config, uid: u32) -> Result<UserState, StateError> {
     // data-inventory: exec-state-lock
     let file = OpenOptions::new()
         .read(true)
-        // Never created here, never followed if it is a link, and never
-        // leaked into a run.
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        // Never created here, never followed if it is a link, never leaked
+        // into a run, and never waited on: opening a FIFO that something
+        // put there would block until a writer came. It is then not a
+        // regular file, and refused below.
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(locks.join(uid.to_string()))
         .map_err(not_prepared)?;
     let meta = file.metadata().map_err(not_prepared)?;

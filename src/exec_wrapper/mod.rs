@@ -96,17 +96,9 @@ mod linux {
         "/sbin",
         "/bin",
     ];
-    /// Where `sshd` and its session programs live, by distribution and
-    /// version. Fixed in the binary.
-    pub const SSH_BINARIES: [&str; 7] = [
-        "/usr/sbin/sshd",
-        "/usr/lib/openssh/sshd-session",
-        "/usr/libexec/openssh/sshd-session",
-        "/usr/lib/ssh/sshd-session",
-        "/usr/libexec/sshd-session",
-        "/usr/lib/openssh/sshd-auth",
-        "/usr/libexec/openssh/sshd-auth",
-    ];
+    /// Where the `systemd` that runs a user manager lives, by distribution.
+    /// Fixed in the binary.
+    pub const SYSTEMD_BINARIES: [&str; 2] = ["/usr/lib/systemd/systemd", "/lib/systemd/systemd"];
     /// Between SIGTERM and SIGKILL, and the time allowed to write the last
     /// frames of a run.
     pub const GRACE: Duration = Duration::from_secs(10);
@@ -131,10 +123,10 @@ mod linux {
         /// never kill another process of the user running the tests. `main`
         /// leaves it unset.
         pub sweep_scope: Option<Vec<u8>>,
-        /// The `sshd` binaries that count as SSH session machinery for the
-        /// sweep's exemptions. Only those that exist, are regular files and
-        /// belong to `state_owner` are used. Tests name their own binary.
-        pub ssh_binaries: Vec<PathBuf>,
+        /// The `systemd` binaries whose user manager the sweep leaves alone.
+        /// Only those that exist, are regular files and belong to
+        /// `state_owner` are used. Tests name their own.
+        pub systemd_binaries: Vec<PathBuf>,
     }
 
     impl Config {
@@ -148,7 +140,7 @@ mod linux {
                 proc_root: PathBuf::from("/proc"),
                 output_ceiling: DEFAULT_OUTPUT_CEILING,
                 sweep_scope: None,
-                ssh_binaries: SSH_BINARIES.iter().map(PathBuf::from).collect(),
+                systemd_binaries: SYSTEMD_BINARIES.iter().map(PathBuf::from).collect(),
             }
         }
     }

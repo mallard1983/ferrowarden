@@ -7,23 +7,29 @@
 //! logs in only through the wrapper, so any other process of that user is a
 //! leftover of a run (one that daemonised included).
 //!
-//! Left alone, because they are not leftovers:
-//! - this process;
-//! - another `ferrowarden-exec` process (the same executable as this one)
-//!   **whose parent is SSH session machinery**: a run queued for the lock;
-//! - SSH session machinery that is an ancestor of this process or of such a
-//!   wrapper, walking up only while the process is SSH session machinery.
+//! Left alone, because they are not leftovers (all by session membership,
+//! which needs no `exe`: the post-auth `sshd` session process is not
+//! dumpable, so the run user cannot read its `/proc/PID/exe`):
+//! - this process and its ancestors up to and including **its** session root
+//!   (the forced command can run under the user's shell: wrapper, shell,
+//!   session root);
+//! - every process whose ancestors reach **another** session root: any
+//!   process of another live SSH session of this user. That covers a
+//!   `ferrowarden-exec` queued for the lock, whatever its executable (the
+//!   binary can be replaced while it waits). This process's own descendants
+//!   reach this process first: they are never exempt;
+//! - the user's systemd user manager, if there is one: a process whose
+//!   parent is pid 1 and whose executable is the root-owned `systemd`, and
+//!   its direct child `(sd-pam)`. Nothing else under the manager is exempt.
 //!
-//! SSH session machinery is a process whose executable is one of a fixed set
-//! of `sshd` binaries on the host ([`Config::ssh_binaries`]: the ones that
-//! exist, are regular files and are owned by root), compared by device and
-//! inode. A wrapper that something else started (a leftover daemon, say) is
-//! not exempt, and neither is its parent: both are swept.
-//!
-//! The limit of that exclusion: a leftover that runs one of those `sshd`
-//! binaries itself (as the parent of a `ferrowarden-exec` process, or as the
-//! session above one) survives the sweep. The wrapper has no way to tell it
-//! from the real machinery.
+//! A session root is a process whose real uid is the run user's and whose
+//! **parent has real uid 0 and a `comm` starting with `sshd`** (`sshd`,
+//! `sshd-session`, `sshd-auth`; `comm` is the `Name:` line of `status`). A
+//! process of the run user cannot make its parent a root `sshd`, and a
+//! daemonised leftover's parent is pid 1 or a subreaper, never a root
+//! `sshd*`. What the run user *can* do is open an SSH session of its own,
+//! if it can put a key where `sshd` reads it: `authorized_keys` must be
+//! root-owned (docs/ferrowarden-exec.md).
 //!
 //! A scan that cannot be completed (`/proc` cannot be opened, or a process's
 //! status cannot be read for a reason other than the process having ended)
@@ -56,6 +62,8 @@ pub struct Incomplete;
 struct Proc {
     ppid: u32,
     uid: u32,
+    /// `comm`: the `Name:` line of `status` (empty if there is none).
+    comm: String,
     /// Dead already: a zombie, or one whose every thread is.
     zombie: bool,
 }
@@ -74,9 +82,11 @@ fn read_status(path: &Path) -> Result<Option<Proc>, Incomplete> {
         Err(_) => return Err(Incomplete),
     };
     let text = String::from_utf8_lossy(&text);
-    let (mut ppid, mut uid, mut zombie) = (None, None, false);
+    let (mut ppid, mut uid, mut zombie, mut comm) = (None, None, false, String::new());
     for line in text.lines() {
-        if let Some(v) = line.strip_prefix("PPid:") {
+        if let Some(v) = line.strip_prefix("Name:") {
+            comm = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("PPid:") {
             ppid = v.trim().parse().ok();
         } else if let Some(v) = line.strip_prefix("Uid:") {
             // Real, effective, saved, filesystem: the real one is the user.
@@ -86,7 +96,12 @@ fn read_status(path: &Path) -> Result<Option<Proc>, Incomplete> {
         }
     }
     match (ppid, uid) {
-        (Some(ppid), Some(uid)) => Ok(Some(Proc { ppid, uid, zombie })),
+        (Some(ppid), Some(uid)) => Ok(Some(Proc {
+            ppid,
+            uid,
+            comm,
+            zombie,
+        })),
         _ => Err(Incomplete),
     }
 }
@@ -156,10 +171,11 @@ fn exe_id(root: &Path, pid: u32) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
-/// The sshd binaries this host has: configured paths that exist, are regular
-/// files and are owned by `Config::state_owner` (root, outside the tests).
-fn ssh_binaries(cfg: &Config) -> Vec<(u64, u64)> {
-    cfg.ssh_binaries
+/// The systemd binaries this host has: configured paths that exist, are
+/// regular files and are owned by `Config::state_owner` (root, outside the
+/// tests).
+fn systemd_binaries(cfg: &Config) -> Vec<(u64, u64)> {
+    cfg.systemd_binaries
         .iter()
         .filter_map(|p| fs::metadata(p).ok())
         .filter(|m| m.is_file() && m.uid() == cfg.state_owner)
@@ -180,40 +196,79 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<u32>, Incomplete> 
     let root = cfg.proc_root.as_path();
     let all = scan(root)?;
     let me = std::process::id();
-    let own_exe = exe_id(root, me);
-    let ssh = ssh_binaries(cfg);
-    let is_ssh = |pid: u32| exe_id(root, pid).is_some_and(|id| ssh.contains(&id));
 
-    // `from` and its parents, for as long as they are SSH session machinery.
-    let keep_ssh_chain = |from: u32, keep: &mut Vec<u32>| {
+    // A session root: a process of the run user whose parent is a root
+    // `sshd*` (the post-auth session process of one SSH login).
+    let is_session_root = |pid: u32| {
+        all.get(&pid).is_some_and(|p| {
+            p.uid == uid
+                && all
+                    .get(&p.ppid)
+                    .is_some_and(|parent| parent.uid == 0 && parent.comm.starts_with("sshd"))
+        })
+    };
+    // The parents of `from` (itself first), until `stop` says so, the chain
+    // ends, or it loops.
+    let walk = |from: u32, stop: &dyn Fn(u32) -> bool| -> Option<u32> {
+        let mut seen = Vec::new();
         let mut at = from;
-        while all.contains_key(&at) && !keep.contains(&at) && is_ssh(at) {
-            keep.push(at);
-            at = all[&at].ppid;
+        while let Some(p) = all.get(&at) {
+            if stop(at) {
+                return Some(at);
+            }
+            if seen.contains(&at) {
+                return None;
+            }
+            seen.push(at);
+            at = p.ppid;
         }
+        None
     };
 
-    let mut keep = vec![me];
-    if let Some(p) = all.get(&me) {
-        keep_ssh_chain(p.ppid, &mut keep);
-    }
-    if let Some(own) = own_exe {
-        for (&pid, p) in &all {
-            if p.uid == uid
-                && pid != me
-                && exe_id(root, pid) == Some(own)
-                && all.contains_key(&p.ppid)
-                && is_ssh(p.ppid)
-            {
-                keep.push(pid);
-                keep_ssh_chain(p.ppid, &mut keep);
-            }
+    // This process and its ancestors, up to and including its session root.
+    // With no session root above it (started by hand, or by a daemon), only
+    // itself.
+    let mut own_chain = vec![me];
+    let own_root = walk(me, &is_session_root);
+    if let Some(r) = own_root {
+        let mut at = me;
+        while at != r {
+            at = all[&at].ppid;
+            own_chain.push(at);
         }
     }
+
+    // The user's systemd user manager and its `(sd-pam)`.
+    let systemd = systemd_binaries(cfg);
+    let init_is_root = all.get(&1).is_some_and(|p| p.uid == 0);
+    let managers: Vec<u32> = all
+        .iter()
+        .filter(|(pid, p)| {
+            p.uid == uid
+                && p.ppid == 1
+                && init_is_root
+                && exe_id(root, **pid).is_some_and(|id| systemd.contains(&id))
+        })
+        .map(|(pid, _)| *pid)
+        .collect();
+    let exempt = |pid: u32, p: &Proc| -> bool {
+        if own_chain.contains(&pid) {
+            return true;
+        }
+        if managers.contains(&pid) || (p.comm == "(sd-pam)" && managers.contains(&p.ppid)) {
+            return true;
+        }
+        // Another live SSH session of the user: the ancestors reach a session
+        // root that is not ours, and do not reach this process first.
+        matches!(
+            walk(pid, &|at| at == me || is_session_root(at)),
+            Some(at) if at != me && Some(at) != own_root
+        )
+    };
 
     let mut out: Vec<u32> = all
         .iter()
-        .filter(|(pid, p)| p.uid == uid && !p.zombie && !keep.contains(pid))
+        .filter(|(pid, p)| p.uid == uid && !p.zombie && !exempt(**pid, p))
         .filter(|(pid, _)| {
             cfg.sweep_scope
                 .as_ref()
@@ -223,6 +278,51 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<u32>, Incomplete> 
         .collect();
     out.sort_unstable();
     Ok(out)
+}
+
+/// Whether any process of the process group `pgid` is alive: one that is not
+/// a zombie (a zombie whose threads are not all dead counts as alive, as in
+/// the sweep). This is what tells the supervisor that a run's group is gone
+/// while the leader, a zombie the supervisor keeps unreaped, still holds the
+/// group id: `kill(-pgid, 0)` cannot, because a zombie leader is a member.
+/// A scan that cannot be completed is `Incomplete`.
+pub(super) fn group_alive(root: &Path, pgid: u32) -> Result<bool, Incomplete> {
+    for entry in fs::read_dir(root).map_err(|_| Incomplete)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) if gone(&e) => continue,
+            Err(_) => return Err(Incomplete),
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let text = match fs::read(entry.path().join("stat")) {
+            Ok(t) => t,
+            Err(e) if gone(&e) => continue,
+            Err(_) => return Err(Incomplete),
+        };
+        // `pid (comm) state ppid pgrp ...`: comm can hold spaces and
+        // parentheses, so the fields are counted from the last `)`.
+        let text = String::from_utf8_lossy(&text);
+        let Some((_, rest)) = text.rsplit_once(')') else {
+            return Err(Incomplete);
+        };
+        let mut f = rest.split_whitespace();
+        let (Some(state), Some(_ppid), Some(pgrp)) = (f.next(), f.next(), f.next()) else {
+            return Err(Incomplete);
+        };
+        if pgrp.parse::<u32>().ok() != Some(pgid) {
+            continue;
+        }
+        if !matches!(state, "Z" | "X") || some_task_alive(root, pid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Kills what is left of the run user's processes. Returns true only when a

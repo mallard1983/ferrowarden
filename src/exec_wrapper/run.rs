@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
+use super::sweep;
 use super::sys::{self, Account, Deadline};
 use super::{Config, Refusal};
 use crate::frame::{ExitStatus, FrameError, ReasonCode, Request, ResponseWriter};
@@ -468,12 +469,111 @@ fn pump(fd: &OwnedFd, stderr: bool, buf: &mut [u8], session: &mut Session) -> bo
     }
 }
 
+/// Whether the leader has exited, without reaping it: `waitid` with
+/// `WNOWAIT` leaves it a zombie, which keeps the process group id from being
+/// reused while the supervisor still signals the group. An interrupted call
+/// is "not yet"; any other error (the child is gone some other way) is taken
+/// as the end.
+fn leader_exited(pid: libc::pid_t) -> bool {
+    // SAFETY: siginfo_t is plain data that waitid fills in; zeroed is a valid
+    // starting value (and `si_pid == 0` is what "nothing to report" looks like).
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: non-blocking, non-reaping wait on our own child, with a valid
+    // siginfo_t to write to.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR);
+    }
+    // SAFETY: after a successful waitid for a child that changed state the
+    // `si_pid` field is valid; it is 0 when there was nothing to report.
+    unsafe { info.si_pid() != 0 }
+}
+
+/// Reaps the leader, which has exited (so this does not wait). The status as
+/// `waitpid` gives it; 0 if the child is gone some other way.
+fn reap(pid: libc::pid_t) -> libc::c_int {
+    let mut status = 0;
+    loop {
+        // SAFETY: wait on our own child.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc >= 0 {
+            return status;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return 0;
+        }
+    }
+}
+
+/// What is in the pipes now, passed on; the pipes are closed after. A writer
+/// that still holds the other end (a daemon) must not keep this waiting, so
+/// it takes only what is in the pipe at this moment.
+fn drain(child: &mut Child, buf: &mut [u8], session: &mut Session) {
+    for (pipe, is_stderr) in [(child.stdout.take(), false), (child.stderr.take(), true)] {
+        let Some(fd) = pipe else { continue };
+        while !session.ceiling_hit && !session.stalled_or_closed() {
+            let mut p = [sys::pollfd(fd.as_raw_fd(), libc::POLLIN)];
+            if sys::poll(&mut p, Duration::ZERO).is_err() || p[0].revents == 0 {
+                break;
+            }
+            if !pump(&fd, is_stderr, buf, session) {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called by `supervise` just before it returns, in this thread: lets a
+    /// test look at the machine at the supervisor's boundary, before the
+    /// sweep after the run.
+    pub static AT_SUPERVISE_END: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Relays the program's output until it ends, and ends it if the run's time
 /// is up, the channel closes or the output passes the ceiling.
+///
+/// Ending it takes the whole process group: `SIGTERM`, the grace, then
+/// `SIGKILL`. Once that has started it goes on until the **whole group** is
+/// gone, not until the leader is: a worker that was given `SIGTERM` has its
+/// grace, and nothing is left for the sweep to kill that the run could have
+/// ended itself. The leader stays unreaped until the last signal is sent
+/// (it is observed with `waitid` and `WNOWAIT`), so the group id cannot be
+/// reused meanwhile. A channel that breaks after the leader has exited
+/// starts the same ending if members of the group remain. A run that ends on
+/// its own, with nothing wrong with the channel, takes the fast path:
+/// leader exits, leader is reaped, and the sweep after the run deals with
+/// whatever it left.
 ///
 /// Stdin is fed from `stdin` as the program takes it, in the same loop, so a
 /// large input cannot deadlock against a program that writes before it reads.
 pub fn supervise(
+    cfg: &Config,
+    child: Child,
+    stdin: &[u8],
+    deadline: Instant,
+    out_fd: RawFd,
+    write_deadline: &Deadline,
+    session: &mut Session,
+) -> RunOutcome {
+    let outcome = supervise_run(cfg, child, stdin, deadline, out_fd, write_deadline, session);
+    #[cfg(test)]
+    if let Some(hook) = AT_SUPERVISE_END.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    outcome
+}
+
+fn supervise_run(
     cfg: &Config,
     mut child: Child,
     stdin: &[u8],
@@ -490,7 +590,8 @@ pub fn supervise(
     }
     let mut kill = Kill::None;
     let mut timed_out = false;
-    let mut status: Option<libc::c_int> = None;
+    // The leader has exited (and is still unreaped).
+    let mut exited = false;
 
     loop {
         #[cfg(test)]
@@ -554,29 +655,40 @@ pub fn supervise(
             }
         }
 
-        if status.is_none() {
-            status = try_wait(child.pid);
-        }
-        if status.is_some() {
-            break;
+        if !exited {
+            exited = leader_exited(child.pid);
         }
 
         let now = Instant::now();
         match kill {
             Kill::None => {
+                if exited {
+                    // The program has ended. What it wrote is still in the
+                    // pipes: take it, whatever holds the other ends open.
+                    // That can be what breaks the channel.
+                    drain(&mut child, &mut buf, session);
+                    if !session.ceiling_hit && !session.stalled_or_closed() {
+                        break;
+                    }
+                }
                 let stop = if session.ceiling_hit || session.channel_closed {
                     // Nobody wants more output: stop reading it, and the
                     // program gets SIGPIPE on its next write.
                     child.stdout = None;
                     child.stderr = None;
                     true
-                } else if session.write_stalled || now >= deadline {
+                } else if session.write_stalled || (!exited && now >= deadline) {
                     timed_out = true;
                     true
                 } else {
                     false
                 };
                 if stop {
+                    if exited && !group_alive(cfg, child.pid) {
+                        // Nothing is left to signal.
+                        timed_out = false;
+                        break;
+                    }
                     signal_group(child.pid, libc::SIGTERM);
                     // What it still writes while it ends gets the grace to go
                     // out, and no longer.
@@ -584,45 +696,55 @@ pub fn supervise(
                     kill = Kill::Term(now);
                 }
             }
-            Kill::Term(at) if now >= at + cfg.grace => {
-                signal_group(child.pid, libc::SIGKILL);
-                kill = Kill::Killed(now);
+            Kill::Term(at) => {
+                if exited && !group_alive(cfg, child.pid) {
+                    break;
+                }
+                if now >= at + cfg.grace {
+                    signal_group(child.pid, libc::SIGKILL);
+                    kill = Kill::Killed(now);
+                }
             }
-            Kill::Killed(at) if now >= at + HARD_WAIT => {
-                // A process the kernel will not let go. The sweep and the
-                // marker deal with what that means.
-                return RunOutcome {
-                    exit: ExitStatus::Signal(libc::SIGKILL as u8),
-                    timed_out,
-                    reaped: false,
-                };
+            Kill::Killed(at) => {
+                if exited && !group_alive(cfg, child.pid) {
+                    break;
+                }
+                if now >= at + HARD_WAIT {
+                    if exited {
+                        // The leader is gone and a member the kernel will
+                        // not let go is not this supervisor's to wait for:
+                        // the sweep and the marker deal with what that means.
+                        break;
+                    }
+                    // A process the kernel will not let go. The sweep and the
+                    // marker deal with what that means.
+                    return RunOutcome {
+                        exit: ExitStatus::Signal(libc::SIGKILL as u8),
+                        timed_out,
+                        reaped: false,
+                    };
+                }
             }
-            _ => {}
         }
     }
 
-    // The program has ended. What it wrote before is still in the pipes: take
-    // it, whatever holds the other ends open.
+    // The leader has exited, and the last signal has been sent: reap it.
+    let status = reap(child.pid);
+    // Whatever is left in the pipes (the loop does not break before it).
     if !matches!(kill, Kill::None) {
         write_deadline.set(Some(Instant::now() + cfg.grace));
     }
-    for (pipe, is_stderr) in [(child.stdout.take(), false), (child.stderr.take(), true)] {
-        let Some(fd) = pipe else { continue };
-        while !session.ceiling_hit && !session.stalled_or_closed() {
-            // Only what is in the pipe now: a writer that still holds the
-            // other end (a daemon) must not keep this waiting.
-            let mut p = [sys::pollfd(fd.as_raw_fd(), libc::POLLIN)];
-            if sys::poll(&mut p, Duration::ZERO).is_err() || p[0].revents == 0 {
-                break;
-            }
-            if !pump(&fd, is_stderr, &mut buf, session) {
-                break;
-            }
-        }
-    }
+    drain(&mut child, &mut buf, session);
     RunOutcome {
-        exit: exit_of(status.unwrap_or(0)),
+        exit: exit_of(status),
         timed_out,
         reaped: true,
     }
+}
+
+/// Whether the run's group still has a live member. A scan that cannot be
+/// completed is taken as "yes": it is the grace and the `SIGKILL` that end
+/// the wait then, as they would for a group that is there.
+fn group_alive(cfg: &Config, pgid: libc::pid_t) -> bool {
+    sweep::group_alive(&cfg.proc_root, pgid as u32).unwrap_or(true)
 }
