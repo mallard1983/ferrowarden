@@ -479,6 +479,15 @@ pub fn format_syslog(facility: u8, hostname: &str, event: &SecurityEvent, json: 
 /// The largest UDP payload over IPv4 (65,535 less the IP and UDP headers).
 pub const MAX_UDP_DATAGRAM: usize = 65_507;
 
+/// Bytes of an event kept back from what a bounded list is sized against: the
+/// syslog header (with a hostname of up to 255 bytes), the fields an event
+/// still gets after the list (an outcome, a reason, a status, flags and the
+/// count of what was left out), rounded up generously. An event that holds a
+/// list the agent or the operator controls (credential names, reasons) sizes
+/// the list as `MAX_UDP_DATAGRAM - (the rest of the event + EVENT_RESERVE)`, so
+/// that it fits one datagram whatever the list holds.
+pub const EVENT_RESERVE: usize = 2048;
+
 fn too_large(len: usize) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,

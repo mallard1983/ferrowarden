@@ -5,15 +5,20 @@
 //! followed, the connection and the whole request time out, and an extra CA
 //! can be trusted. A failed send is retried twice with backoff on network
 //! errors and 5xx answers, never on 4xx, and then counted and logged (at most
-//! once a minute per sender). An approval prompt whose approval has expired is
-//! never sent: the deadline is checked before every attempt, so a prompt that
-//! waited in the queue, or through retries, is skipped instead of asking the
-//! operator to decide something already closed. Tokens are held in `Zeroizing` memory, set as
+//! once a minute per sender). An approval prompt whose approval has expired,
+//! or is no longer open at all (decided, or cleared by a key change, a locked
+//! vault or a changed SSH target), is never sent: the deadline and the
+//! approval store are checked before every attempt, so a prompt that waited
+//! in the queue, or through retries, is skipped instead of asking the
+//! operator to decide something already closed (or handing out a link to an
+//! approval that no longer exists). The check is made at the attempt, not
+//! atomically with the send: an approval removed after it is not recalled.
+//! Tokens are held in `Zeroizing` memory, set as
 //! sensitive header values and never logged.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -62,6 +67,9 @@ pub enum SendError {
     Other,
     /// The approval this prompt asks about has expired: skipped, not sent.
     Expired,
+    /// The approval this prompt asks about is not open any more (decided or
+    /// removed): skipped, not sent.
+    Gone,
 }
 
 impl SendError {
@@ -77,7 +85,7 @@ impl SendError {
     fn retryable(&self) -> bool {
         match self {
             SendError::Status(s) => *s >= 500,
-            SendError::Expired => false,
+            SendError::Expired | SendError::Gone => false,
             _ => true,
         }
     }
@@ -101,6 +109,7 @@ impl fmt::Display for SendError {
             SendError::Status(s) => write!(f, "the notifier answered HTTP {s}"),
             SendError::Other => write!(f, "the request failed"),
             SendError::Expired => write!(f, "the approval had expired"),
+            SendError::Gone => write!(f, "the approval was no longer open"),
         }
     }
 }
@@ -122,8 +131,14 @@ impl SenderKind {
     }
 }
 
+/// Whether the approval with this id is still open: what the sender asks
+/// before it sends a prompt (set once the approval store exists, see
+/// [`Sender::attach_approvals`]).
+pub type OpenProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub struct Sender {
     kind: SenderKind,
+    open: OnceLock<OpenProbe>,
     url: Url,
     /// Host only, for display.
     host: String,
@@ -132,7 +147,7 @@ pub struct Sender {
     retry_delays: Vec<Duration>,
     pub sent: AtomicU64,
     pub failed: AtomicU64,
-    /// Prompts not sent because their approval had expired.
+    /// Prompts not sent because their approval had expired or was gone.
     pub skipped: AtomicU64,
     last_warn: Mutex<Option<Instant>>,
 }
@@ -140,6 +155,21 @@ pub struct Sender {
 impl Sender {
     pub fn name(&self) -> &'static str {
         self.kind.name()
+    }
+
+    /// Ask `open` before every attempt to send an approval prompt. The
+    /// sender holds no approval store, only this question, so that the
+    /// notifier does not depend on the store; the first probe is kept.
+    pub fn attach_approvals(&self, open: OpenProbe) {
+        let _ = self.open.set(open);
+    }
+
+    /// Whether `n` is an approval prompt whose approval is not open now.
+    fn gone(&self, n: &Notification) -> bool {
+        let Some(approval) = n.event.approval.as_ref() else {
+            return false;
+        };
+        self.open.get().is_some_and(|open| !open(&approval.id))
     }
 
     /// The host of the notifier URL, for the admin UI.
@@ -206,6 +236,9 @@ impl Sender {
             if expired(n, Utc::now()) {
                 return Err(SendError::Expired);
             }
+            if self.gone(n) {
+                return Err(SendError::Gone);
+            }
             let error = match self.build_request(n).send().await {
                 Ok(resp) if resp.status().is_success() => return Ok(resp.status().as_u16()),
                 Ok(resp) => SendError::Status(resp.status().as_u16()),
@@ -232,6 +265,15 @@ impl Sender {
                 tracing::info!(
                     sender = self.name(),
                     "approval prompt not sent: the approval had expired"
+                );
+            }
+            Err(SendError::Gone) => {
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+                // The approval's id only, never the link that carries its token.
+                tracing::debug!(
+                    sender = self.name(),
+                    approval_id = n.event.approval.as_ref().map_or("", |a| a.id.as_str()),
+                    "approval prompt not sent: the approval was no longer open"
                 );
             }
             Err(e) => {
@@ -315,6 +357,7 @@ pub fn build(cfg: &NotifyConfig, opts: &SendOptions) -> FerroResult<Vec<Arc<Send
         let host = url.host_str().unwrap_or_default().to_string();
         out.push(Arc::new(Sender {
             kind,
+            open: OnceLock::new(),
             url,
             host,
             token,

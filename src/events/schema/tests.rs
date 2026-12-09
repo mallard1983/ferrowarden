@@ -11,6 +11,7 @@ fn ctx() -> RequestContext {
 
 fn agent() -> AgentKey {
     AgentKey {
+        gens: Default::default(),
         id: "11111111-1111-1111-1111-111111111111".into(),
         name: "monitoring-agent".into(),
         created_at: Utc::now(),
@@ -449,6 +450,7 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::SshTargetNotFound, "ssh_target_not_found"),
         (Reason::SshTargetConflict, "ssh_target_conflict"),
         (Reason::SshTargetChanged, "ssh_target_changed"),
+        (Reason::KeyChanged, "key_changed"),
         (Reason::SshNotAvailable, "ssh_not_available"),
         (Reason::SshCommandForbidden, "ssh_command_forbidden"),
         (Reason::SshPathProtected, "ssh_path_protected"),
@@ -527,6 +529,7 @@ fn truncation_applies_to_agent_supplied_strings() {
         .url(&long_url)
         .method(&long)
         .key(&AgentKey {
+            gens: Default::default(),
             id: long.clone(),
             name: long.clone(),
             created_at: Utc::now(),

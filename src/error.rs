@@ -219,6 +219,29 @@ pub enum FerroError {
     #[error("The SSH target is no longer the version this change was based on: it was changed, or deleted and made again, after it was read. Nothing was changed: read it again and send the change again.")]
     SshTargetChanged,
 
+    // A command on an SSH target was checked against a version of the target
+    // that has since changed or been deleted, before its approval was asked
+    // for or while it waited. Stable code `ssh_target_changed` (the code of
+    // `SshTargetChanged`, which is the admin API's: both mean "the target is
+    // not the version you read").
+    #[error("The SSH target changed while the request was being checked; send the request again.")]
+    SshTargetSuperseded,
+
+    // The agent key was revoked, or its policy changed, after the request
+    // authenticated and before its approval was opened or used (approval
+    // lifecycle generations, `approvals::Gens`). Nothing was opened or run.
+    // Stable code `key_changed`.
+    #[error("The agent key changed while the request was being checked; send the request again.")]
+    AgentKeyChanged,
+
+    // The process is stopping, and the request's approval was not decided
+    // (and is not open). Nothing was opened, written or run: the request can
+    // be sent again once Ferrowarden is back. Stable code `shutting_down`.
+    #[error(
+        "Ferrowarden is shutting down. Nothing was run; send the request again once it is back."
+    )]
+    ShuttingDown,
+
     // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
     // `ssh_not_available`, `ssh_placeholder_in_argv`, `ssh_refused` and
     // `ssh_failed`.
@@ -332,7 +355,11 @@ impl FerroError {
             FerroError::SshTargetNotFound => Some("ssh_target_not_found"),
             FerroError::SshTargetConflict(_) => Some("ssh_target_conflict"),
             FerroError::SshTargetReadOnly => Some("ssh_target_read_only"),
-            FerroError::SshTargetChanged => Some("ssh_target_changed"),
+            FerroError::SshTargetChanged | FerroError::SshTargetSuperseded => {
+                Some("ssh_target_changed")
+            }
+            FerroError::AgentKeyChanged => Some("key_changed"),
+            FerroError::ShuttingDown => Some("shutting_down"),
             FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
             FerroError::SshNotAvailable => Some("ssh_not_available"),
             FerroError::SshCommandForbidden(_) => Some("ssh_command_forbidden"),
@@ -350,9 +377,9 @@ impl FerroError {
             FerroError::VaultLocked => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::UnlockFailed(_) => (StatusCode::UNAUTHORIZED, self.to_string()),
             FerroError::CredentialNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
-            FerroError::VaultUnavailable | FerroError::SshTargetsBusy => {
-                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
-            }
+            FerroError::VaultUnavailable
+            | FerroError::SshTargetsBusy
+            | FerroError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::AmbiguousCredential(_) => (StatusCode::CONFLICT, self.to_string()),
             FerroError::CredentialHostNotAllowed { .. } => {
                 (StatusCode::FORBIDDEN, self.to_string())
@@ -436,7 +463,9 @@ impl FerroError {
             | FerroError::PolicyChanged
             | FerroError::SshTargetConflict(_)
             | FerroError::SshTargetReadOnly
-            | FerroError::SshTargetChanged => (StatusCode::CONFLICT, self.to_string()),
+            | FerroError::SshTargetChanged
+            | FerroError::SshTargetSuperseded
+            | FerroError::AgentKeyChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),

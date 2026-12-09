@@ -30,6 +30,7 @@ use crate::api::admin::authenticate_admin;
 use crate::api::key_service::Caller;
 use crate::api::key_service::Via;
 use crate::api::strict_json::StrictJson;
+use crate::approvals;
 use crate::durability::Durability;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
@@ -285,22 +286,40 @@ pub async fn list(state: &Arc<AppState>) -> FerroResult<Vec<Value>> {
 /// `durability: "uncertain"` when the save was not confirmed on disk, and the
 /// caller gets the [`Durability`] to say so in its answer. A call that never
 /// reached the store (too many waiting, or the task lost) is recorded here.
-async fn change_and_record<T: Send + 'static>(
+///
+/// `settled` runs in the same task, right after a change that was committed
+/// and recorded, and never for one that failed: it is where the approvals of
+/// the version the change retired are removed ([`target_changed`]), so that
+/// the removal cannot be skipped by a client that went away, and is done
+/// before the task lets go of the change.
+pub(super) async fn change_and_record<T: Send + 'static>(
     state: &Arc<AppState>,
     event: SecurityEvent,
     name: &str,
     op: impl FnOnce(&TargetStore) -> Result<(T, Durability), StoreError> + Send + 'static,
     success: impl FnOnce(SecurityEvent, &T, Profile) -> SecurityEvent + Send + 'static,
+    settled: impl FnOnce(&AppState, &T) + Send + 'static,
 ) -> FerroResult<(T, Durability)> {
     let recorded = Arc::new(AtomicBool::new(false));
     let result = {
         let (events, recorded, event) = (state.events.clone(), recorded.clone(), event.clone());
         let name = name.to_string();
-        targets::blocking_admin(&state.ssh_targets, move |s| {
+        let state = state.clone();
+        targets::blocking_admin(&state.ssh_targets.clone(), move |s| {
+            // One change at a time, from the commit to its settlement: the
+            // approvals of a retired version are removed in the order the
+            // versions were retired (see `TargetStore::mutation_order`).
+            let _in_order = s.mutation_order();
+            // Marked before the target store changes: the version it makes
+            // is visible to requests before the settlement below records it
+            // as live, and none may pass the gate in between. Cleared by the
+            // settlement, or here when the change failed.
+            let _changing = state.approvals.ssh_target_in_transition(&name);
             let result = op(s);
             match &result {
                 Ok((value, durability)) => {
-                    events.emit(durability.on_event(success(event, value, s.class_profile())))
+                    events.emit(durability.on_event(success(event, value, s.class_profile())));
+                    settled(&state, value);
                 }
                 Err(e) => {
                     log_unavailable(e);
@@ -352,6 +371,17 @@ pub async fn create(
                 .detail("effective_profile", t.effective_profile(class).name())
                 .detail("after", event_shape(t))
         },
+        // A target made again with the content of one that was retired has
+        // that version live again.
+        |state, t: &Target| {
+            approvals::ssh_target_changed(
+                state,
+                &t.name,
+                None,
+                Some(&t.version()),
+                approvals::ClearCause::SshTargetChange,
+            )
+        },
     )
     .await?;
     let mut body = view(state, &made).await;
@@ -360,7 +390,8 @@ pub async fn create(
 }
 
 /// Change a target. Emits `ssh_target_change`, with the fields that changed
-/// and the target before and after. The answer has `"durability":
+/// and the target before and after; a change that makes another version also
+/// clears the target's approvals and grants (`ssh_target_change`). The answer has `"durability":
 /// "uncertain"` when the save is not confirmed on disk.
 pub async fn change(
     state: &Arc<AppState>,
@@ -385,6 +416,23 @@ pub async fn change(
                 .detail("effective_profile", after.effective_profile(class).name())
                 .detail("before", event_shape(before))
                 .detail("after", event_shape(after))
+        },
+        // What a person approved for this target was approved against its old
+        // version: a change that makes another version retires the old one,
+        // which clears every approval still open and every grant for exactly
+        // that version (and records each). A change that leaves the version
+        // as it was (nothing changed) retires nothing.
+        |state, (before, after): &(Target, Target)| {
+            let (old, new) = (before.version(), after.version());
+            if old != new {
+                approvals::ssh_target_changed(
+                    state,
+                    &after.name,
+                    Some(&old),
+                    Some(&new),
+                    approvals::ClearCause::SshTargetChange,
+                );
+            }
         },
     )
     .await?;
@@ -414,6 +462,17 @@ pub async fn delete(
                 .status(StatusCode::OK.as_u16())
                 .detail_str("target", &t.name)
                 .detail("before", event_shape(t))
+        },
+        // Its approvals and grants go with it (those of the version it had),
+        // so a target made again under the same name starts with none.
+        |state, t: &Target| {
+            approvals::ssh_target_changed(
+                state,
+                &t.name,
+                Some(&t.version()),
+                None,
+                approvals::ClearCause::SshTargetDelete,
+            )
         },
     )
     .await?;

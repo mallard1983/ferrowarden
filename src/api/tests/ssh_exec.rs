@@ -5,13 +5,18 @@
 //! the answers, and the event of each, and show that no secret is read, no
 //! connection is made and no text of argv reaches an event on the way. They
 //! also pin what a match adds: the credentials of the rule's profile, and the
-//! approval decision, which is recorded and never acted on yet.
+//! approval gate: a request that needs approval is held (kind `ssh_exec`) and
+//! only reaches the refusal once a person approved it. Tests whose subject is
+//! something else send a request that the gate holds through
+//! [`exec_approved`], which approves it as an approver would.
 
 use super::*;
+use crate::approvals::PendingView;
 use crate::test_values::random_secret;
 use crate::vault::fake::FakeVault;
 use crate::vault::model::CredentialEntry;
 use russh::keys::{Algorithm, PrivateKey};
+use std::time::Duration;
 
 const PATH: &str = "/v1/ssh/exec";
 const KEY_ITEM: &str = "docker1_ssh";
@@ -37,7 +42,31 @@ struct Setup {
 /// one protected path pattern), a write target `docker1-rw` whose key item
 /// carries `ferrowarden_approval`, and an agent key that may use everything.
 async fn setup() -> Setup {
-    let (app, state) = local_app(|_| {}).await;
+    setup_waiting(WAIT_LONG).await
+}
+
+/// How long a request waits for a decision in the tests that decide while it
+/// is held: longer than any test takes to get its decision in, so that a slow
+/// machine cannot turn "decided while waiting" into "the wait ran out first".
+const WAIT_LONG: u64 = 30;
+/// How long it waits in the tests that expect `approval_pending`: the
+/// request is answered as soon as the wait ends, so it is short.
+const WAIT_SHORT: u64 = 1;
+
+/// [`setup`] for the tests whose requests are meant to be answered
+/// `approval_pending` (see [`held`]): the wait is short.
+async fn setup_short() -> Setup {
+    setup_waiting(WAIT_SHORT).await
+}
+
+async fn setup_waiting(wait_secs: u64) -> Setup {
+    let (app, state) = local_app(move |c| {
+        c.approval.wait_secs = wait_secs;
+        c.approval.pending_ttl_secs = 60;
+        // The test that gives 64 grants to 64 credentials needs room.
+        c.approval.max_requests_per_key_per_hour = 1000;
+    })
+    .await;
     let (_, token) = make_agent(&app, "agent-a").await;
     {
         let mut creds = state.credentials.write().await;
@@ -89,6 +118,10 @@ async fn setup() -> Setup {
             { "allow": "tf ghost", "kind": "read", "profile": "ghost" },
             { "allow": "tf bare", "kind": "read", "profile": "bare" },
             { "allow": "tf in", "kind": "read", "stdin": true },
+            // Read rules that a held credential makes wait for a grant, with
+            // any arguments, under two profiles (a grant is per profile).
+            { "allow": "tf state **", "kind": "read", "profile": "held" },
+            { "allow": "tf out **", "kind": "read", "profile": "held2" },
         ],
         "profiles": {
             "free": {
@@ -97,6 +130,7 @@ async fn setup() -> Setup {
                 "pin_env": { "set": { "TF_LOG": "" }, "unset": ["TF_VAR_x"] },
             },
             "held": { "env": { "VAULT_TOKEN": "{{vault:vault_rw}}" } },
+            "held2": { "env": { "VAULT_TOKEN": "{{vault:vault_rw}}" } },
             "two": {
                 "env": {
                     "A": "{{vault:vault_ro}}",
@@ -158,6 +192,78 @@ async fn exec_as(
         Some(&payload.to_string()),
     )
     .await;
+    (status, body)
+}
+
+/// How long a test waits for something to happen.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Wait until `n` approvals are open.
+async fn wait_for_pending(state: &AppState, n: usize) -> Vec<PendingView> {
+    let deadline = std::time::Instant::now() + PATIENCE;
+    loop {
+        let open = state.approvals.list(chrono::Utc::now()).0;
+        if open.len() >= n {
+            return open;
+        }
+        assert!(std::time::Instant::now() < deadline, "no approval opened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Approve the open approval `view` the way an approver does through the
+/// admin API: a one-shot with no duration, a grant for 5 minutes.
+async fn approve_view(s: &Setup, view: &PendingView) -> (StatusCode, serde_json::Value) {
+    let body = (!view.is_one_shot()).then_some(r#"{"minutes":5}"#);
+    decide_as_approver(&s.state, &s.app, &view.id, "approve", body).await
+}
+
+/// Send `payload` as `token` and, when the approval gate holds the request,
+/// approve it as an approver would, so that the request goes on to its
+/// answer. A request the gate does not hold is simply answered.
+async fn call_approved(
+    s: &Setup,
+    token: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    let (app, token) = (s.app.clone(), token.to_string());
+    let sent = tokio::spawn(async move {
+        call(
+            &app,
+            "POST",
+            PATH,
+            &[("x-agent-key", &token)],
+            Some(&payload.to_string()),
+        )
+        .await
+    });
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !sent.is_finished() {
+        if let Some(view) = s.state.approvals.list(chrono::Utc::now()).0.first() {
+            let (status, j) = approve_view(s, view).await;
+            assert_eq!(status, StatusCode::OK, "{j}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never held or answered"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sent.await.unwrap()
+}
+
+/// [`exec`] through [`call_approved`], as the setup's agent key.
+async fn exec_approved(s: &Setup, payload: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    exec_approved_as(s, &s.token, payload).await
+}
+
+async fn exec_approved_as(
+    s: &Setup,
+    token: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let (status, _, body) = call_approved(s, token, payload).await;
     (status, body)
 }
 
@@ -350,7 +456,7 @@ async fn stdin_placeholders_are_checked_for_form_but_not_fetched() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
     // A well-formed one for a credential that exists is not fetched either.
-    let (status, j) = exec(
+    let (status, j) = exec_approved(
         &s,
         json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": "{{vault:registry_token}}\n" }),
     )
@@ -424,20 +530,15 @@ async fn a_key_whose_policy_does_not_cover_the_ssh_key_item_is_refused_like_a_fo
 async fn a_command_a_rule_allows_is_still_refused_with_ssh_not_available_and_recorded() {
     let s = setup().await;
     let stdin_marker = random_secret();
-    let (status, headers, j) = call(
-        &s.app,
-        "POST",
-        PATH,
-        &[("x-agent-key", &s.token)],
-        Some(
-            &json!({
-                "target": "docker1-ro",
-                "argv": ["docker", "login", "--password-stdin"],
-                "stdin": format!("{{{{vault:registry_token}}}}\n{stdin_marker}"),
-                "timeout_secs": 30,
-            })
-            .to_string(),
-        ),
+    let (status, headers, j) = call_approved(
+        &s,
+        &s.token,
+        json!({
+            "target": "docker1-ro",
+            "argv": ["docker", "login", "--password-stdin"],
+            "stdin": format!("{{{{vault:registry_token}}}}\n{stdin_marker}"),
+            "timeout_secs": 30,
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
@@ -509,12 +610,8 @@ async fn the_answer_does_not_depend_on_the_key_only_on_the_command() {
             (json!(["terraform", "apply"]), 403, "ssh_no_rule"),
             (json!(["/bin/sh", "-c", "id"]), 403, "ssh_command_forbidden"),
         ] {
-            let (got, j) = exec_as(
-                &s.app,
-                token,
-                json!({ "target": "docker1-ro", "argv": argv }),
-            )
-            .await;
+            let (got, j) =
+                exec_approved_as(&s, token, json!({ "target": "docker1-ro", "argv": argv })).await;
             assert_eq!(got.as_u16(), status, "{argv}: {j}");
             assert_eq!(j["code"], code, "{argv}");
             n += 1;
@@ -571,7 +668,7 @@ async fn a_request_with_stdin_matches_only_a_rule_that_takes_stdin() {
         (status, j["code"].as_str()),
         (StatusCode::FORBIDDEN, Some("ssh_no_rule"))
     );
-    let (status, j) = exec(
+    let (status, j) = exec_approved(
         &s,
         json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": "x" }),
     )
@@ -654,7 +751,7 @@ async fn a_protected_path_in_any_argument_is_403_even_for_a_command_a_rule_allow
     // the agent sent is in none.
     assert!(!all_events_text(&s.state).contains("/opt/stacks/a"));
     // A neighbour is not protected.
-    let (status, j) = exec(
+    let (status, j) = exec_approved(
         &s,
         json!({ "target": "docker1-ro", "argv": ["cat", "/opt/stacks/a/.envrc"] }),
     )
@@ -729,7 +826,7 @@ async fn no_argument_reaches_the_event_whatever_it_holds() {
     let s = setup().await;
     let bare = random_secret();
     let token = random_secret();
-    let (status, _) = exec(
+    let (status, _) = exec_approved(
         &s,
         json!({
             "target": "docker1-ro",
@@ -813,7 +910,7 @@ async fn the_approval_list_of_an_event_is_bounded_and_counts_what_it_left_out() 
     let stdin: String = (0..100)
         .map(|i| format!("{{{{vault:held_{i:03}}}}}"))
         .collect();
-    let (status, _) = exec(
+    let (status, _) = exec_approved(
         &s,
         json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": stdin }),
     )
@@ -849,15 +946,37 @@ async fn the_largest_event_of_a_matched_request_fits_one_datagram() {
         .iter()
         .map(|n| format!("{{{{vault:'{n}'}}}}"))
         .collect();
-    let (status, j) = exec(
-        &s,
-        json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": stdin }),
+    // Approved by an approver with the longest name there is, so that the
+    // attribution (`approval_id`, `approver`, `via`, the result and the
+    // shape) is at its largest too.
+    let (app, token) = (s.app.clone(), s.token.clone());
+    let payload = json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": stdin });
+    let sent = tokio::spawn(async move { exec_as(&app, &token, payload).await });
+    let open = wait_for_pending(&s.state, 1).await;
+    let approver = "a".repeat(64);
+    let enrolment = s
+        .state
+        .approvers
+        .enrol_unbounded(&approver, chrono::Utc::now())
+        .unwrap();
+    let code = crate::vault::totp::code(&enrolment.secret, crate::approvers::unix_now()).unwrap();
+    let (status, _, j) = call(
+        &s.app,
+        "POST",
+        &format!("/v1/admin/approvals/{}/approve", open[0].id),
+        &ADMIN,
+        Some(&json!({ "approver": approver, "code": code.to_string() }).to_string()),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let (status, j) = sent.await.unwrap();
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["approval_required"], true);
+    assert_eq!(d["approval_id"], open[0].id.as_str());
+    assert_eq!(d["approver"], approver.as_str());
+    assert_eq!(d["approval_result"], "one_shot");
     let listed = d["approval"].as_array().unwrap().len();
     assert!(listed < 64, "{listed}");
     assert_eq!(
@@ -888,7 +1007,7 @@ async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_che
     let stdin: String = (0..100)
         .map(|i| format!("{{{{vault:item_{i:03}}}}}"))
         .collect();
-    let (status, _) = exec(
+    let (status, _) = exec_approved(
         &s,
         json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": stdin }),
     )
@@ -938,7 +1057,7 @@ async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_che
 
 #[tokio::test]
 async fn every_refusal_answer_carries_the_documented_status_and_code() {
-    let s = setup().await;
+    let s = setup_short().await;
     let cases = [
         (json!({ "target": "docker1-ro", "argv": [] }), 400, None),
         (
@@ -951,7 +1070,13 @@ async fn every_refusal_answer_carries_the_documented_status_and_code() {
             404,
             Some("ssh_target_not_found"),
         ),
-        (valid(), 501, Some("ssh_not_available")),
+        // `docker ps` is a write rule: the gate holds it first.
+        (valid(), 403, Some("approval_pending")),
+        (
+            json!({ "target": "docker1-ro", "argv": ["ls"] }),
+            501,
+            Some("ssh_not_available"),
+        ),
         (
             json!({ "target": "docker1-ro", "argv": ["sh", "-c", "id"] }),
             403,
@@ -1183,7 +1308,7 @@ async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_501()
         if let Some(stdin) = stdin {
             body["stdin"] = json!(stdin);
         }
-        let (status, j) = exec_as(&s.app, token, body).await;
+        let (status, j) = exec_approved_as(&s, token, body).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{what}: {j}");
         assert_eq!(j["code"], "ssh_not_available", "{what}");
         let events = events_of(&s.state, "ssh_exec");
@@ -1412,7 +1537,7 @@ async fn an_item_the_credential_map_does_not_give_is_refused_like_a_forward() {
 /// re-prompt on. The answer names the target, never the item.
 #[tokio::test]
 async fn a_key_item_the_credential_map_does_not_give_is_refused_naming_the_target() {
-    let s = setup().await;
+    let s = setup_short().await;
     let target = json!({ "target": "docker1-ro", "argv": ["ls"] });
     let swap = |entries: Option<Vec<CredentialEntry>>| {
         let state = s.state.clone();
@@ -1454,4 +1579,1380 @@ async fn a_key_item_the_credential_map_does_not_give_is_refused_naming_the_targe
         "{message}"
     );
     assert_vault_untouched(&s);
+}
+
+// ── The approval gate (kind `ssh_exec`) ───────────────────────────────────────
+
+const MARKER: &str = "ARGV_MARKER_123";
+
+fn details(e: &serde_json::Value) -> &serde_json::Value {
+    &e["ferrowarden"]["details"]
+}
+
+/// Send `payload` and let the gate hold it until it is answered (the setup
+/// waits [`WAIT_SHORT`], so use [`setup_short`]): the answer, and the one open approval it opened.
+async fn held(
+    s: &Setup,
+    token: &str,
+    payload: serde_json::Value,
+) -> (serde_json::Value, PendingView) {
+    let (status, j) = exec_as(&s.app, token, payload).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "approval_pending", "{j}");
+    let id = j["approval_id"].as_str().unwrap();
+    let view = s.state.approvals.get(id, chrono::Utc::now()).unwrap();
+    (j, view)
+}
+
+#[tokio::test]
+async fn a_read_rule_with_read_credentials_goes_straight_to_501_with_no_approval() {
+    let s = setup().await;
+    for argv in [json!(["ls", "-l"]), json!(["tf", "plan"])] {
+        let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{argv}: {j}");
+        assert_eq!(j["code"], "ssh_not_available");
+    }
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    assert!(events_of(&s.state, "approval_requested").is_empty());
+    for e in events_of(&s.state, "ssh_exec") {
+        let d = details(&e);
+        assert_eq!(d["approval_required"], false);
+        for member in [
+            "approval_result",
+            "approval_shape",
+            "approval_id",
+            "approver",
+            "grant_id",
+        ] {
+            assert!(d.get(member).is_none(), "{member}");
+        }
+    }
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn a_write_rule_is_held_then_approved_for_that_one_request_and_used_up() {
+    let s = setup_short().await;
+    // Held: `approval_pending` with the id, as for a forward.
+    let (j, view) = held(&s, &s.token, valid()).await;
+    assert_eq!(view.kind, crate::approvals::ApprovalKind::SshExec);
+    assert!(
+        view.is_one_shot(),
+        "a write rule approves exactly that request"
+    );
+    let ssh = view.ssh.as_ref().unwrap();
+    assert_eq!(
+        (ssh.target.as_str(), ssh.user.as_str()),
+        ("docker1-ro", "agent-ro")
+    );
+    assert_eq!((ssh.rule_index, ssh.write_rule), (0, true));
+    assert_eq!(ssh.program, "docker");
+    assert_eq!(ssh.argv.as_ref().unwrap().args, ["docker", "ps"]);
+    let id = j["approval_id"].as_str().unwrap().to_string();
+    let e = one_event(&s.state);
+    let d = details(&e);
+    assert_eq!(e["event"]["reason"], "approval_pending");
+    assert_eq!(e["http"]["response"]["status_code"], 403);
+    assert_eq!(d["approval_result"], "pending");
+    assert_eq!(d["approval_shape"], "one_shot");
+    assert_eq!(d["approval_required"], true);
+    assert!(d.get("approval_id").is_none(), "nothing was approved yet");
+    // The prompt went out once, as `ssh_exec`, without the command.
+    let requested = events_of(&s.state, "approval_requested");
+    assert_eq!(requested.len(), 1);
+    let r = details(&requested[0]);
+    assert_eq!(
+        (r["kind"].as_str(), r["approval_id"].as_str()),
+        (Some("ssh_exec"), Some(id.as_str()))
+    );
+    assert_eq!(
+        (r["target"].as_str(), r["rule_index"].as_u64()),
+        (Some("docker1-ro"), Some(0))
+    );
+    assert_eq!(
+        (r["rule_program"].as_str(), r["one_shot"].as_bool()),
+        (Some("docker"), Some(true))
+    );
+    assert_vault_untouched(&s);
+
+    // Approved with no duration (a duration is refused), then the retry
+    // goes through the gate and meets the refusal that stays until #97/#98.
+    let (status, j) = s.decide_with(&id, r#"{"minutes":5}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
+    let (status, j) = decide_as_approver(&s.state, &s.app, &id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!(j["kind"], "ssh_exec");
+    assert_eq!(j["one_shot"], true);
+    let (status, j) = exec(&s, valid()).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    let events = events_of(&s.state, "ssh_exec");
+    let d = details(&events[0]);
+    assert_eq!(d["approval_id"], id.as_str());
+    assert_eq!(d["approval_result"], "one_shot");
+    assert_eq!(d["approval_shape"], "one_shot");
+    assert!(d["approver"].is_string() && d["via"] == "api");
+    assert!(d.get("grant_id").is_none(), "a one-shot makes no grant");
+    let granted = events_of(&s.state, "approval_granted");
+    assert_names_decision(&events[0], &granted[0]);
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    assert_vault_untouched(&s);
+
+    // Used up by that request: the same request asks again, and so does
+    // another one.
+    let (_, again) = held(&s, &s.token, valid()).await;
+    assert_ne!(again.id, id);
+    let (_, other) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["docker", "ps", "-a"] }),
+    )
+    .await;
+    assert_ne!(other.id, again.id);
+}
+
+impl Setup {
+    /// Approve with a body of `fields` next to the approver's code.
+    async fn decide_with(&self, id: &str, fields: &str) -> (StatusCode, serde_json::Value) {
+        decide_as_approver(&self.state, &self.app, id, "approve", Some(fields)).await
+    }
+}
+
+#[tokio::test]
+async fn a_request_held_and_approved_while_it_waits_goes_on_to_the_refusal() {
+    let s = setup().await;
+    let (app, token) = (s.app.clone(), s.token.clone());
+    let sent = tokio::spawn(async move { exec_as(&app, &token, valid()).await });
+    let open = wait_for_pending(&s.state, 1).await;
+    let (status, j) = decide_as_approver(&s.state, &s.app, &open[0].id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let (status, j) = sent.await.unwrap();
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    let e = one_event(&s.state);
+    let d = details(&e);
+    assert_eq!(d["approval_id"], open[0].id.as_str());
+    assert_eq!(d["approval_result"], "one_shot");
+    assert_eq!(e["event"]["reason"], "ssh_not_available");
+}
+
+#[tokio::test]
+async fn a_denied_command_is_answered_approval_denied_and_stays_denied_for_a_while() {
+    let s = setup().await;
+    let (app, token) = (s.app.clone(), s.token.clone());
+    let sent = tokio::spawn(async move { exec_as(&app, &token, valid()).await });
+    let open = wait_for_pending(&s.state, 1).await;
+    let (status, j) = decide_as_approver(&s.state, &s.app, &open[0].id, "deny", None).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let (status, j) = sent.await.unwrap();
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("approval_denied"))
+    );
+    // The same command is refused again, with nobody asked; another is asked.
+    let (status, j) = exec(&s, valid()).await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("approval_denied"))
+    );
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(events.len(), 2);
+    for e in &events {
+        assert_eq!(details(e)["approval_result"], "denied");
+        assert_eq!(e["event"]["reason"], "approval_denied");
+        assert!(details(e).get("approval_id").is_none());
+    }
+    // Another command is asked: its request is held, with an approval of
+    // its own (it is dropped when the test ends).
+    let (app, token) = (s.app.clone(), s.token.clone());
+    let other_sent = tokio::spawn(async move {
+        exec_as(
+            &app,
+            &token,
+            json!({ "target": "docker1-ro", "argv": ["docker", "ps", "-a"] }),
+        )
+        .await
+    });
+    let open_now = wait_for_pending(&s.state, 1).await;
+    assert_ne!(open_now[0].id, open[0].id);
+    other_sent.abort();
+}
+
+#[tokio::test]
+async fn a_read_rule_held_by_a_credential_gets_a_grant_for_the_target_and_profile() {
+    let s = setup_short().await;
+    let state_cmd = |args: &[&str]| {
+        let argv: Vec<&str> = ["tf", "state"].iter().chain(args).copied().collect();
+        json!({ "target": "docker1-ro", "argv": argv })
+    };
+    // Held through `vault_rw` (profile `held`): a grant, not a one-shot.
+    let (j, view) = held(&s, &s.token, state_cmd(&["list"])).await;
+    assert!(
+        !view.is_one_shot(),
+        "a read rule held by a credential gets a grant"
+    );
+    assert_eq!(view.max_minutes, 480);
+    assert!(
+        view.ssh.as_ref().unwrap().argv.is_none(),
+        "a grant shows the rule, not one argv"
+    );
+    let e = one_event(&s.state);
+    assert_eq!(details(&e)["approval_shape"], "grant");
+    // A minutes is required, and not above what the items allow.
+    let id = j["approval_id"].as_str().unwrap();
+    let (status, _) = decide_as_approver(&s.state, &s.app, id, "approve", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, j) = s.decide_with(id, r#"{"minutes":5}"#).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!(j["kind"], "ssh_exec");
+    let grant_id = j["grant"]["id"].as_str().unwrap().to_string();
+    assert_eq!(j["grant"]["ssh"]["target"], "docker1-ro");
+    assert_eq!(j["grant"]["ssh"]["profile"], "held");
+    assert!(j["grant"].get("origin").is_none());
+
+    // A different command the same rule allows passes the gate: no hold.
+    let (status, j) = exec(&s, state_cmd(&["show", "x", "--other-args"])).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    let events = events_of(&s.state, "ssh_exec");
+    let d = details(&events[0]);
+    assert_eq!(d["approval_result"], "granted_by_grant");
+    assert_eq!(d["approval_shape"], "grant");
+    assert_eq!(d["grant_id"], grant_id.as_str());
+    assert_eq!(d["approval_id"], id);
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
+
+    // Another profile of the same target, with the same item: held again.
+    let (_, other) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["tf", "out", "x"] }),
+    )
+    .await;
+    assert_eq!(
+        other.ssh.as_ref().unwrap().profile.as_deref(),
+        Some("held2")
+    );
+    assert_ne!(other.id, id);
+    // Another key: held.
+    let (_, token_b) = make_agent(&s.app, "agent-b").await;
+    let (_, for_b) = held(&s, &token_b, state_cmd(&["list"])).await;
+    assert_eq!(for_b.key_name, "agent-b");
+    // The admin API lists the grant with `ssh` and no origin, and the open
+    // approvals the same way.
+    let (status, listed) = admin(&s.app, "GET", "/v1/admin/approvals", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let grant = &listed["grants"][0];
+    assert_eq!(grant["id"], grant_id.as_str());
+    assert_eq!(grant["ssh"]["rule_index"], 13);
+    assert!(grant.get("origin").is_none());
+    let pending = &listed["pending"][0];
+    assert_eq!(pending["kind"], "ssh_exec");
+    assert!(pending.get("origin").is_none() && pending.get("method").is_none());
+    assert!(pending.get("url").is_none());
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn a_read_rule_held_by_a_credential_that_needs_approval_every_use_is_a_one_shot() {
+    let s = setup_short().await;
+    {
+        let mut creds = s.state.credentials.write().await;
+        creds.get_mut("vault_rw").unwrap()[0].approval_cap =
+            crate::vault::model::ApprovalCap::Minutes(0);
+    }
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["tf", "state", "list"] }),
+    )
+    .await;
+    assert!(view.is_one_shot());
+    assert_eq!(view.max_item.as_deref(), Some("vault_rw"));
+    assert_eq!(
+        view.ssh.as_ref().unwrap().argv.as_ref().unwrap().args,
+        ["tf", "state", "list"]
+    );
+    let e = one_event(&s.state);
+    assert_eq!(details(&e)["approval_shape"], "one_shot");
+}
+
+#[tokio::test]
+async fn the_command_is_shown_to_the_approver_and_is_in_no_event_notice_or_log() {
+    let s = setup_short().await;
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["docker", "ps", MARKER] }),
+    )
+    .await;
+    // Where it may be: the admin API's view of the approval.
+    let (status, listed) = admin(&s.app, "GET", "/v1/admin/approvals", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        listed.to_string().contains(MARKER),
+        "the approver sees the argv"
+    );
+    assert_eq!(listed["pending"][0]["ssh"]["argv"]["args"][2], MARKER);
+    // Where it may not: every event (the request's, the prompt's), then
+    // after the decision too.
+    let (status, _) = decide_as_approver(&s.state, &s.app, &view.id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["docker", "ps", MARKER] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let text = all_events_text(&s.state);
+    assert!(!text.contains(MARKER), "an event holds the argv: {text}");
+    // What the notifier gets of the prompt, as the notifier is given it.
+    for requested in events_of(&s.state, "approval_requested") {
+        let text = requested.to_string();
+        assert!(!text.contains(MARKER), "{text}");
+        assert!(!text.contains("agent-ro"), "no user: {text}");
+        assert!(!text.contains("docker1.lab"), "no host: {text}");
+    }
+}
+
+#[tokio::test]
+async fn changing_or_deleting_a_target_clears_its_approvals_and_grants_and_says_why() {
+    for delete in [false, true] {
+        let s = setup_short().await;
+        // A grant, an open grant approval (another key), an open one-shot.
+        let (_, view) = held(
+            &s,
+            &s.token,
+            json!({ "target": "docker1-ro", "argv": ["tf", "state", "a"] }),
+        )
+        .await;
+        let (status, _) = s.decide_with(&view.id, r#"{"minutes":5}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, token_b) = make_agent(&s.app, "agent-b").await;
+        let (_, open_grant) = held(
+            &s,
+            &token_b,
+            json!({ "target": "docker1-ro", "argv": ["tf", "state", "a"] }),
+        )
+        .await;
+        let (_, open_once) = held(&s, &s.token, valid()).await;
+        // A grant for the other target stays.
+        let (_, other) = held(
+            &s,
+            &s.token,
+            json!({ "target": "docker1-rw", "argv": ["ls", "/srv"] }),
+        )
+        .await;
+        let (status, _) = s.decide_with(&other.id, r#"{"minutes":5}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (2, 2));
+
+        let (status, j) = if delete {
+            admin(&s.app, "DELETE", "/v1/admin/ssh/targets/docker1-ro", None).await
+        } else {
+            admin(
+                &s.app,
+                "PATCH",
+                "/v1/admin/ssh/targets/docker1-ro",
+                Some(r#"{"port":2222}"#),
+            )
+            .await
+        };
+        assert_eq!(status, StatusCode::OK, "{j}");
+        let cause = if delete {
+            "ssh_target_delete"
+        } else {
+            "ssh_target_change"
+        };
+        let (pending, grants) = s.state.approvals.list(chrono::Utc::now());
+        assert_eq!(pending.len(), 0, "{delete}");
+        assert_eq!(grants.len(), 1, "only the other target's grant stays");
+        assert_eq!(grants[0].ssh.as_ref().unwrap().target, "docker1-rw");
+        let causes = |action: &str| -> Vec<(String, String)> {
+            let mut out: Vec<_> = events_of(&s.state, action)
+                .iter()
+                .map(|e| {
+                    (
+                        details(e)["cause"].as_str().unwrap().to_string(),
+                        details(e)["host"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(
+            causes("grant_revoked"),
+            [(cause.to_string(), "docker1-ro".to_string())]
+        );
+        assert_eq!(causes("approval_expired").len(), 2);
+        assert!(causes("approval_expired")
+            .iter()
+            .all(|(c, h)| c == cause && h == "docker1-ro"));
+        let _ = (open_grant, open_once);
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_leaves_the_target_as_it_was_clears_nothing() {
+    let s = setup_short().await;
+    let (_, view) = held(&s, &s.token, valid()).await;
+    let before = s.state.ssh_targets.get("docker1-ro").unwrap().version();
+    // The port is 22 already: nothing changes, so the version does not.
+    let (status, j) = admin(
+        &s.app,
+        "PATCH",
+        "/v1/admin/ssh/targets/docker1-ro",
+        Some(r#"{"port":22}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!(j["version"], before.as_str());
+    assert!(s
+        .state
+        .approvals
+        .get(&view.id, chrono::Utc::now())
+        .is_some());
+    assert!(events_of(&s.state, "approval_expired").is_empty());
+    // A real change after it clears the open one-shot.
+    let (status, j) = admin(
+        &s.app,
+        "PATCH",
+        "/v1/admin/ssh/targets/docker1-ro",
+        Some(r#"{"port":2200}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert!(s
+        .state
+        .approvals
+        .get(&view.id, chrono::Utc::now())
+        .is_none());
+    assert_eq!(events_of(&s.state, "approval_expired").len(), 1);
+}
+
+#[tokio::test]
+async fn revoking_the_key_or_locking_the_vault_clears_ssh_approvals_and_grants() {
+    let s = setup_short().await;
+    let (key_id, token) = make_agent(&s.app, "agent-c").await;
+    let (_, view) = held(
+        &s,
+        &token,
+        json!({ "target": "docker1-ro", "argv": ["tf", "state", "a"] }),
+    )
+    .await;
+    let (status, _) = s.decide_with(&view.id, r#"{"minutes":5}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, open) = held(
+        &s,
+        &token,
+        json!({ "target": "docker1-ro", "argv": ["docker", "ps"] }),
+    )
+    .await;
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (1, 1));
+    let (status, _) = admin(&s.app, "DELETE", &format!("/v1/admin/keys/{key_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    let causes: Vec<String> = ["approval_expired", "grant_revoked"]
+        .iter()
+        .flat_map(|a| events_of(&s.state, a))
+        .map(|e| details(&e)["cause"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(causes, ["key_revoke", "key_revoke"]);
+    assert_ne!(open.id, view.id);
+
+    // The vault locking clears the others: a pending SSH approval and a live
+    // SSH grant, through the transition itself.
+    let (_, held_again) = held(&s, &s.token, valid()).await;
+    let (_, for_grant) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["tf", "state", "b"] }),
+    )
+    .await;
+    let (status, _) = s.decide_with(&for_grant.id, r#"{"minutes":5}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (1, 1));
+    s.state.set_locked("test").await;
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    assert!(s
+        .state
+        .approvals
+        .get(&held_again.id, chrono::Utc::now())
+        .is_none());
+    let last = events_of(&s.state, "approval_expired");
+    assert_eq!(details(&last[0])["cause"], "vault_lock");
+    assert_eq!(details(&last[0])["approval_id"], held_again.id.as_str());
+    let grants = events_of(&s.state, "grant_revoked");
+    assert_eq!(details(&grants[0])["cause"], "vault_lock");
+}
+
+// ── A target that changes under a request ─────────────────────────────────────
+
+#[tokio::test]
+async fn a_request_checked_against_a_retired_version_is_409_and_opens_nothing() {
+    let s = setup_short().await;
+    // The live version is retired as a change would retire it, so that the
+    // request below is one that was checked against a version that is gone.
+    let version = s.state.ssh_targets.get("docker1-ro").unwrap().version();
+    crate::approvals::ssh_target_changed(
+        &s.state,
+        "docker1-ro",
+        Some(&version),
+        Some("some-other-version"),
+        crate::approvals::ClearCause::SshTargetChange,
+    );
+    for body in [
+        // A one-shot (a write rule) and a grant (a read rule held by its
+        // profile's credential).
+        valid(),
+        json!({ "target": "docker1-ro", "argv": ["tf", "state", "list"] }),
+    ] {
+        let (status, j) = exec(&s, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{j}");
+        assert_eq!(j["code"], "ssh_target_changed");
+        assert!(
+            j["error"]
+                .as_str()
+                .unwrap()
+                .contains("send the request again"),
+            "{j}"
+        );
+        assert!(j.get("approval_id").is_none(), "{j}");
+    }
+    // Nothing was opened, asked or counted.
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    assert!(events_of(&s.state, "approval_requested").is_empty());
+    for e in events_of(&s.state, "ssh_exec") {
+        assert_eq!(e["event"]["reason"], "ssh_target_changed");
+        assert_eq!(e["http"]["response"]["status_code"], 409);
+        assert!(details(&e).get("approval_id").is_none());
+    }
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn a_held_request_is_answered_ssh_target_changed_when_its_target_changes() {
+    let s = setup().await;
+    let (app, token) = (s.app.clone(), s.token.clone());
+    let sent = tokio::spawn(async move { exec_as(&app, &token, valid()).await });
+    let open = wait_for_pending(&s.state, 1).await;
+    let (status, j) = admin(
+        &s.app,
+        "PATCH",
+        "/v1/admin/ssh/targets/docker1-ro",
+        Some(r#"{"port":2222}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let (status, j) = sent.await.unwrap();
+    // Not `approval_pending` with an id nobody can approve any more.
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (StatusCode::CONFLICT, Some("ssh_target_changed")),
+        "{j}"
+    );
+    assert!(j.get("approval_id").is_none(), "{j}");
+    let e = one_event(&s.state);
+    assert_eq!(e["event"]["reason"], "ssh_target_changed");
+    assert!(
+        s.state
+            .approvals
+            .get(&open[0].id, chrono::Utc::now())
+            .is_none(),
+        "the approval was removed"
+    );
+    // The same command asks again, for the new version.
+    let (app, token) = (s.app.clone(), s.token.clone());
+    let again = tokio::spawn(async move { exec_as(&app, &token, valid()).await });
+    let open_again = wait_for_pending(&s.state, 1).await;
+    assert_ne!(open_again[0].id, open[0].id);
+    assert_ne!(
+        open_again[0].ssh.as_ref().unwrap().target_version,
+        open[0].ssh.as_ref().unwrap().target_version
+    );
+    again.abort();
+}
+
+#[tokio::test]
+async fn a_change_that_fails_clears_nothing_and_retires_nothing() {
+    let s = setup_short().await;
+    let (_, view) = held(&s, &s.token, valid()).await;
+    // A `base` that is not the target's version: refused, nothing changes.
+    let (status, j) = admin(
+        &s.app,
+        "PATCH",
+        "/v1/admin/ssh/targets/docker1-ro",
+        Some(r#"{"port":2222,"base":"not-the-version"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    let (status, j) = admin(
+        &s.app,
+        "DELETE",
+        "/v1/admin/ssh/targets/docker1-ro?base=not-the-version",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert!(s
+        .state
+        .approvals
+        .get(&view.id, chrono::Utc::now())
+        .is_some());
+    assert!(events_of(&s.state, "approval_expired").is_empty());
+    // The same command still reaches the gate (and is held again), not 409.
+    let (j, again) = held(&s, &s.token, valid()).await;
+    assert_eq!(j["code"], "approval_pending");
+    assert_eq!(again.id, view.id);
+}
+
+#[tokio::test]
+async fn a_target_deleted_and_made_again_has_a_new_version_and_asks_again() {
+    let s = setup_short().await;
+    let target = s.state.ssh_targets.get("docker1-rw").unwrap();
+    let (status, _) = admin(&s.app, "DELETE", "/v1/admin/ssh/targets/docker1-rw", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, j) = admin(
+        &s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(
+            &json!({
+                "name": "docker1-rw",
+                "host": target.host,
+                "user": target.user,
+                "key": target.key,
+                "host_keys": target.host_key_lines(),
+                "rules": target.rule_specs(),
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{j}");
+    // The version covers the time the target was made, so the recreated
+    // target is another version than the deleted one, which is stale.
+    let recreated = j["version"].as_str().unwrap().to_string();
+    assert_ne!(recreated, target.version().as_str());
+    let (j, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-rw", "argv": ["systemctl", "restart", "app"] }),
+    )
+    .await;
+    assert_eq!(j["code"], "approval_pending");
+    assert_eq!(view.ssh.as_ref().unwrap().target_version, recreated);
+}
+
+// ── What the approval is bound to ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_approval_is_for_the_effective_timeout_and_the_default_is_the_default() {
+    let s = setup_short().await;
+    let with = |timeout: Option<u64>| {
+        let mut body = valid();
+        if let Some(t) = timeout {
+            body["timeout_secs"] = json!(t);
+        }
+        body
+    };
+    // Approved for the default (stated).
+    let (_, view) = held(&s, &s.token, with(Some(120))).await;
+    let (status, j) = decide_as_approver(&s.state, &s.app, &view.id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    // The same command with an hour is another request: it does not use the
+    // approval, and asks again.
+    let (j, other) = held(&s, &s.token, with(Some(3600))).await;
+    assert_eq!(j["code"], "approval_pending");
+    assert_ne!(other.id, view.id);
+    // Leaving the timeout out is asking for the default: it uses the
+    // approval (and the answer is the refusal that stays).
+    let (status, j) = exec(&s, with(None)).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(details(&events[0])["approval_id"], view.id.as_str());
+}
+
+#[tokio::test]
+async fn the_reasons_of_a_credential_with_a_selector_are_shown_by_its_item() {
+    let s = setup_short().await;
+    // `registry_rw` carries the approval field; the request names it as
+    // `registry_rw:username`. A write rule makes this a one-shot.
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({
+            "target": "docker1-ro",
+            "argv": ["cat"],
+            "stdin": "{{vault:registry_rw:username}}",
+        }),
+    )
+    .await;
+    assert!(view.is_one_shot());
+    let item = view
+        .items
+        .iter()
+        .find(|n| n.item == "registry_rw:username")
+        .expect("listed by the name the request used");
+    assert_eq!(item.reasons.names(), ["vault_field"], "{:?}", view.items);
+    let key = view.items.iter().find(|n| n.item == KEY_ITEM).unwrap();
+    assert!(!key.reasons.any());
+    // The prompt's event says the same.
+    let requested = events_of(&s.state, "approval_requested");
+    assert_eq!(
+        details(&requested[0])["reasons"]["registry_rw:username"],
+        json!(["vault_field"])
+    );
+}
+
+#[tokio::test]
+async fn the_admin_view_marks_an_argument_that_was_cut() {
+    let s = setup_short().await;
+    let long = "x".repeat(300);
+    let exact = "y".repeat(crate::approvals::MAX_SHOWN_ARG_CHARS);
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["docker", "ps", long, exact] }),
+    )
+    .await;
+    let (status, listed) = admin(&s.app, "GET", "/v1/admin/approvals", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let argv = &listed["pending"][0]["ssh"]["argv"];
+    assert_eq!(argv["truncated"], json!([2]), "{argv}");
+    assert_eq!(argv["omitted"], 0);
+    assert_eq!(argv["args"][2].as_str().unwrap().len(), 256);
+    // The approval page shows it too.
+    let _ = view;
+}
+
+// ── The size of an event with many grants ─────────────────────────────────────
+
+#[tokio::test]
+async fn an_event_naming_many_grants_and_many_credentials_fits_one_datagram() {
+    // 64 credentials with names of 128 four-byte characters, each covered by
+    // a grant of its own given to an approver with a name as long as one can
+    // be. The request names all of them: the credential list is full, the
+    // approval list is full, and so is the attribution.
+    let s = setup().await;
+    let names: Vec<String> = (0..64)
+        .map(|i| format!("{i:02}{}", "\u{1F511}".repeat(126)))
+        .collect();
+    {
+        let mut creds = s.state.credentials.write().await;
+        for (i, name) in names.iter().enumerate() {
+            let mut entry = CredentialEntry::login(&format!("g{i}"), &["https://x.lab"]);
+            entry.approval_required = true;
+            creds.insert(name.clone(), vec![entry]);
+        }
+    }
+    let placeholder = |n: &String| format!("{{{{vault:'{n}'}}}}");
+    for (i, name) in names.iter().enumerate() {
+        let (app, token) = (s.app.clone(), s.token.clone());
+        let payload = json!({
+            "target": "docker1-ro",
+            "argv": ["tf", "in"],
+            "stdin": placeholder(name),
+        });
+        let sent = tokio::spawn(async move { exec_as(&app, &token, payload).await });
+        let open = wait_for_pending(&s.state, 1).await;
+        let approver = format!("{i:02}{}", "a".repeat(crate::approvers::MAX_NAME_LEN - 2));
+        let enrolment = s
+            .state
+            .approvers
+            .enrol_unbounded(&approver, chrono::Utc::now())
+            .unwrap();
+        let code =
+            crate::vault::totp::code(&enrolment.secret, crate::approvers::unix_now()).unwrap();
+        let (status, _, j) = call(
+            &s.app,
+            "POST",
+            &format!("/v1/admin/approvals/{}/approve", open[0].id),
+            &ADMIN,
+            Some(
+                &json!({ "approver": approver, "code": code.to_string(), "minutes": 5 })
+                    .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{j}");
+        let (status, j) = sent.await.unwrap();
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    }
+    let stdin: String = names.iter().map(placeholder).collect();
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "docker1-ro", "argv": ["tf", "in"], "stdin": stdin }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    let events = events_of(&s.state, "ssh_exec");
+    // The newest first.
+    let e = &events[0];
+    let d = details(e);
+    assert_eq!(d["approval_result"], "granted_by_grant");
+    let attributed = d["approvals"].as_array().unwrap().len();
+    let attribution_omitted = d
+        .get("approvals_omitted")
+        .map_or(0, |n| n.as_u64().unwrap()) as usize;
+    assert!(attributed > 0);
+    assert_eq!(attributed + attribution_omitted, 64);
+    let listed = d["approval"].as_array().unwrap().len();
+    let listing_omitted = d.get("approval_omitted").map_or(0, |n| n.as_u64().unwrap()) as usize;
+    assert_eq!(listed + listing_omitted, 64);
+    // Those that are listed are the first ones, in order.
+    assert!(d["approvals"][0]["approval_id"].is_string());
+    let len = e.to_string().len();
+    assert!(len + 512 <= crate::events::sinks::MAX_UDP_DATAGRAM, "{len}");
+}
+
+#[tokio::test]
+async fn every_ssh_approval_event_after_a_decision_names_the_target_as_host() {
+    let s = setup_short().await;
+    // A one-shot approved through the admin API.
+    let (_, once) = held(&s, &s.token, valid()).await;
+    let (status, _) = decide_as_approver(&s.state, &s.app, &once.id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK);
+    // A grant, which then ends by itself.
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["tf", "state", "a"] }),
+    )
+    .await;
+    let (status, _) = s.decide_with(&view.id, r#"{"minutes":5}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(2));
+    for action in ["approval_granted", "grant_expired"] {
+        let events = events_of(&s.state, action);
+        assert!(!events.is_empty(), "{action}");
+        for e in events {
+            assert_eq!(details(&e)["host"], "docker1-ro", "{action}: {e}");
+        }
+    }
+    assert_eq!(events_of(&s.state, "approval_granted").len(), 2);
+}
+
+// ── Approved, then the target changed before the waiter used it ──────────────
+
+#[tokio::test]
+async fn an_approval_that_a_target_change_removed_before_the_waiter_used_it_is_409() {
+    // The runtime runs one task at a time, so nothing but this test runs
+    // between the decision and the change: the waiter is woken by the
+    // decision and finds the approval gone.
+    for (body, one_shot) in [
+        (valid(), true),
+        (
+            json!({ "target": "docker1-ro", "argv": ["tf", "state", "list"] }),
+            false,
+        ),
+    ] {
+        let s = setup().await;
+        let version = s.state.ssh_targets.get("docker1-ro").unwrap().version();
+        let (app, token) = (s.app.clone(), s.token.clone());
+        let sent = tokio::spawn(async move { exec_as(&app, &token, body).await });
+        let open = wait_for_pending(&s.state, 1).await;
+        assert_eq!(open[0].is_one_shot(), one_shot);
+        let by = crate::approvals::Decider {
+            approver: "tester",
+            via: "api",
+        };
+        let now = chrono::Utc::now();
+        if one_shot {
+            s.state
+                .approvals
+                .approve_create(&open[0].id, Duration::from_secs(60), &by, now)
+                .unwrap();
+        } else {
+            s.state
+                .approvals
+                .approve(
+                    &open[0].id,
+                    crate::approvals::new_id().unwrap(),
+                    5,
+                    &by,
+                    now,
+                )
+                .unwrap();
+        }
+        crate::approvals::ssh_target_changed(
+            &s.state,
+            "docker1-ro",
+            Some(&version),
+            Some("another-version"),
+            crate::approvals::ClearCause::SshTargetChange,
+        );
+        let (status, j) = sent.await.unwrap();
+        assert_eq!(
+            (status, j["code"].as_str()),
+            (StatusCode::CONFLICT, Some("ssh_target_changed")),
+            "one_shot {one_shot}: {j}"
+        );
+        assert!(j.get("approval_id").is_none(), "{j}");
+    }
+}
+
+// ── Two identical one-shot requests, one approval ────────────────────────────
+
+#[tokio::test]
+async fn the_identical_one_shot_that_lost_the_approval_is_asked_again_with_a_new_id() {
+    let s = setup().await;
+    let first = {
+        let (app, token) = (s.app.clone(), s.token.clone());
+        tokio::spawn(async move { exec_as(&app, &token, valid()).await })
+    };
+    let second = {
+        let (app, token) = (s.app.clone(), s.token.clone());
+        tokio::spawn(async move { exec_as(&app, &token, valid()).await })
+    };
+    // One approval for both (the second reused the first's).
+    let open = wait_for_pending(&s.state, 1).await;
+    wait_for_held_requests(&s.state, 2).await;
+    assert_eq!(s.state.approvals.list(chrono::Utc::now()).0.len(), 1);
+    assert!(open[0].is_one_shot());
+    let (status, _) = decide_as_approver(&s.state, &s.app, &open[0].id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // One request used the approval (and got today's refusal); the other
+    // found it used up, and is asked again as a request that arrives now:
+    // a NEW approval, never the id of the one that is used up.
+    let (ra, rb) = (first.await.unwrap(), second.await.unwrap());
+    let (used, lost) = if ra.0 == StatusCode::NOT_IMPLEMENTED {
+        (ra, rb)
+    } else {
+        (rb, ra)
+    };
+    assert_eq!(used.0, StatusCode::NOT_IMPLEMENTED, "{used:?} {lost:?}");
+    assert_eq!(lost.0, StatusCode::FORBIDDEN, "{lost:?}");
+    assert_eq!(lost.1["code"], "approval_pending");
+    let new_id = lost.1["approval_id"].as_str().unwrap();
+    assert_ne!(new_id, open[0].id);
+    let now_open = s.state.approvals.list(chrono::Utc::now()).0;
+    assert_eq!(now_open.len(), 1);
+    assert_eq!(now_open[0].id, new_id);
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 2);
+}
+
+// ── A request from before a clearing ─────────────────────────────────────────
+
+/// A request that is held at the target store (where the test stalls it) after
+/// it authenticated, so that the test can end the key's or the vault's life
+/// before the request reaches the approval gate.
+async fn stalled_at_the_store(
+    s: &Setup,
+    token: &str,
+    held_store: &std::sync::MutexGuard<'_, ()>,
+    body: serde_json::Value,
+) -> tokio::task::JoinHandle<(StatusCode, serde_json::Value)> {
+    let _ = held_store;
+    let (app, token) = (s.app.clone(), token.to_string());
+    let sent = tokio::spawn(async move { exec_as(&app, &token, body).await });
+    for _ in 0..500 {
+        if s.state.ssh_targets.agent_calls_in() == 1 {
+            return sent;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the request never reached the target store");
+}
+
+// The store is held across the awaits on purpose: that is the stall.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_revoked_or_changed_while_a_request_is_checked_opens_no_approval() {
+    for change in ["revoke", "policy"] {
+        let s = setup_short().await;
+        let (key_id, token) = make_agent(&s.app, "agent-c").await;
+        let held_store = s.state.ssh_targets.stall();
+        // A one-shot and a grant are the same here: both are refused.
+        let sent = stalled_at_the_store(&s, &token, &held_store, valid()).await;
+        let (status, _) = if change == "revoke" {
+            admin(&s.app, "DELETE", &format!("/v1/admin/keys/{key_id}"), None).await
+        } else {
+            admin(
+                &s.app,
+                "PATCH",
+                &format!("/v1/admin/keys/{key_id}"),
+                Some(r#"{"credentials":["*"],"methods":["GET"]}"#),
+            )
+            .await
+        };
+        assert_eq!(status, StatusCode::OK, "{change}");
+        drop(held_store);
+        let (status, j) = sent.await.unwrap();
+        assert_eq!(
+            (status, j["code"].as_str()),
+            (StatusCode::CONFLICT, Some("key_changed")),
+            "{change}: {j}"
+        );
+        assert!(j["error"]
+            .as_str()
+            .unwrap()
+            .contains("send the request again"));
+        assert!(j.get("approval_id").is_none(), "{j}");
+        assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+        assert!(events_of(&s.state, "approval_requested").is_empty());
+        let e = one_event(&s.state);
+        assert_eq!(e["event"]["reason"], "key_changed");
+        assert_eq!(e["http"]["response"]["status_code"], 409);
+    }
+}
+
+// The store is held across the awaits on purpose: that is the stall.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vault_locked_while_a_request_is_checked_opens_no_approval() {
+    let s = setup_short().await;
+    let saved = s.state.credentials.read().await.clone();
+    let held_store = s.state.ssh_targets.stall();
+    let sent = stalled_at_the_store(&s, &s.token, &held_store, valid()).await;
+    // The vault locks and is unlocked again, with the same credentials, before
+    // the request gets to the gate: the request is from the vault session
+    // that ended.
+    s.state.set_locked("test").await;
+    *s.state.credentials.write().await = saved;
+    s.state.set_unlocked().await;
+    drop(held_store);
+    let (status, j) = sent.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{j}");
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    assert!(events_of(&s.state, "approval_requested").is_empty());
+}
+
+// ── What the approver is shown ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_target_key_and_a_placeholder_with_the_same_label_are_both_listed_and_told_apart() {
+    let s = setup_short().await;
+    // The key item of this target is named like a placeholder's label:
+    // `{{vault:registry_rw:username}}` is `registry_rw`'s field `username`.
+    let label = "registry_rw:username";
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert(label.into(), vec![CredentialEntry::ssh_key("k9")]);
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let (status, made) = admin(
+        &s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(
+            &json!({
+                "name": "clash",
+                "host": "clash.lab",
+                "user": "agent",
+                "key": label,
+                "host_keys": [pin.public_key().to_openssh().unwrap()],
+                "rules": [{ "allow": "docker **", "stdin": true }],
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({
+            "target": "clash",
+            "argv": ["docker", "ps"],
+            "stdin": "{{vault:registry_rw:username}}",
+        }),
+    )
+    .await;
+    let names: Vec<&str> = view.items.iter().map(|n| n.item.as_str()).collect();
+    assert_eq!(names, ["registry_rw:username (target key)", label]);
+    // The placeholder is the one that needs approval, and it is listed.
+    assert!(!view.items[0].reasons.vault_field);
+    assert!(view.items[1].reasons.vault_field);
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(
+        events[0]["ferrowarden"]["credentials"],
+        json!(["registry_rw:username (target key)", label])
+    );
+}
+
+#[tokio::test]
+async fn a_zero_cap_on_the_target_key_is_shown_as_the_target_key_not_as_the_placeholder_of_that_label(
+) {
+    let s = setup_short().await;
+    // The key item of this target is named like a placeholder's label, and
+    // its cap is `0`: the page must not send the approver to the placeholder.
+    let label = "registry_rw:username";
+    let mut key = CredentialEntry::ssh_key("k9");
+    key.approval_required = true;
+    key.approval_cap = crate::vault::model::ApprovalCap::Minutes(0);
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert(label.into(), vec![key]);
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let (status, made) = admin(
+        &s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(
+            &json!({
+                "name": "clash",
+                "host": "clash.lab",
+                "user": "agent",
+                "key": label,
+                "host_keys": [pin.public_key().to_openssh().unwrap()],
+                "rules": [{ "allow": "docker **", "stdin": true }],
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({
+            "target": "clash",
+            "argv": ["docker", "ps"],
+            "stdin": "{{vault:registry_rw:username}}",
+        }),
+    )
+    .await;
+    assert!(view.is_one_shot());
+    // The API and the events keep the item's name; the pages get the label of
+    // the row that owns the cap.
+    assert_eq!(view.max_item.as_deref(), Some(label));
+    assert_eq!(
+        view.max_item_label.as_deref(),
+        Some("registry_rw:username (target key)")
+    );
+    let requested = events_of(&s.state, "approval_requested");
+    assert_eq!(
+        details(&requested[0])["max_minutes_credential"],
+        label,
+        "the event keeps the item's name"
+    );
+}
+
+#[tokio::test]
+async fn a_write_rule_names_a_credential_as_the_reason_only_if_its_cap_is_zero() {
+    let s = setup_short().await;
+    let cap = |name: &'static str, minutes: u32| {
+        let s = &s;
+        async move {
+            let mut map = s.state.credentials.write().await;
+            map.get_mut(name).unwrap()[0].approval_cap =
+                crate::vault::model::ApprovalCap::Minutes(minutes);
+        }
+    };
+    let first = json!({
+        "target": "docker1-ro",
+        "argv": ["docker", "ps"],
+        "stdin": "{{vault:registry_rw}}",
+    });
+    // A write rule with a credential whose cap is above zero: the rule is the
+    // reason, no credential is named.
+    cap("registry_rw", 10).await;
+    let (_, view) = held(&s, &s.token, first).await;
+    assert!(view.is_one_shot());
+    assert_eq!(view.max_item, None);
+    let requested = events_of(&s.state, "approval_requested");
+    assert!(details(&requested[0])
+        .get("max_minutes_credential")
+        .is_none());
+    // A free credential with a zero cap decides nothing either.
+    cap("registry_token", 0).await;
+    let both = json!({
+        "target": "docker1-ro",
+        "argv": ["docker", "ps", "again"],
+        "stdin": "{{vault:registry_rw}}{{vault:registry_token}}",
+    });
+    let (_, view) = held(&s, &s.token, both).await;
+    assert_eq!(view.max_item, None);
+    // A credential that needs approval and has a zero cap is the reason.
+    cap("registry_rw", 0).await;
+    let third = json!({
+        "target": "docker1-ro",
+        "argv": ["docker", "ps", "third"],
+        "stdin": "{{vault:registry_rw}}",
+    });
+    let (_, view) = held(&s, &s.token, third).await;
+    assert_eq!(view.max_item.as_deref(), Some("registry_rw"));
+}
+
+// ── The targets known at start ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_target_of_the_configuration_file_can_open_an_approval_right_after_start() {
+    use crate::ssh::rules::RuleSpec;
+    use crate::ssh::targets::TargetSpec;
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let spec = TargetSpec {
+        name: "from-toml".into(),
+        host: "toml.lab".into(),
+        port: 22,
+        user: "agent".into(),
+        key: KEY_ITEM.into(),
+        host_keys: vec![pin.public_key().to_openssh().unwrap()],
+        profile: None,
+        rules: vec![RuleSpec {
+            allow: "docker **".into(),
+            kind: None,
+            stdin: false,
+            profile: None,
+        }],
+        protected_paths: vec![],
+        profiles: Default::default(),
+    };
+    let (app, state) = local_app(move |c| {
+        c.approval.wait_secs = WAIT_SHORT;
+        c.ssh = crate::config::SshConfig {
+            targets_file: None,
+            targets: vec![spec],
+        };
+    })
+    .await;
+    let (_, token) = make_agent(&app, "agent-a").await;
+    state
+        .credentials
+        .write()
+        .await
+        .insert(KEY_ITEM.into(), vec![CredentialEntry::ssh_key("k1")]);
+    let (status, j) = exec_as(
+        &app,
+        &token,
+        json!({ "target": "from-toml", "argv": ["docker", "ps"] }),
+    )
+    .await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("approval_pending")),
+        "{j}"
+    );
+}
+
+// ── What a request that needs no approval is not checked against ─────────────
+
+#[tokio::test]
+async fn an_approval_request_with_many_long_names_fits_one_datagram() {
+    // 64 held credentials with names of 128 four-byte characters: the names
+    // are in `credentials` and, with their reasons, in `reasons`.
+    let s = setup_short().await;
+    let names: Vec<String> = (0..64)
+        .map(|i| format!("{i:02}{}", "\u{1F511}".repeat(126)))
+        .collect();
+    {
+        let mut creds = s.state.credentials.write().await;
+        for (i, name) in names.iter().enumerate() {
+            let mut entry = CredentialEntry::login(&format!("g{i}"), &["https://x.lab"]);
+            entry.approval_required = true;
+            creds.insert(name.clone(), vec![entry]);
+        }
+    }
+    let stdin: String = names
+        .iter()
+        .map(|n| format!("{{{{vault:'{n}'}}}}"))
+        .collect();
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["tf", "in"], "stdin": stdin }),
+    )
+    .await;
+    // The approver's view has every one.
+    assert_eq!(view.items.len(), 64);
+    let requested = events_of(&s.state, "approval_requested");
+    assert_eq!(requested.len(), 1);
+    let d = details(&requested[0]);
+    let listed = d["reasons"].as_object().unwrap().len();
+    let omitted = d.get("reasons_omitted").map_or(0, |n| n.as_u64().unwrap()) as usize;
+    assert!(
+        listed > 0 && omitted > 0,
+        "{listed} listed, {omitted} omitted"
+    );
+    assert_eq!(listed + omitted, 64);
+    let len = requested[0].to_string().len();
+    assert!(len + 512 <= crate::events::sinks::MAX_UDP_DATAGRAM, "{len}");
+}
+
+// ── A held SSH request is never handed the id of an approval that is gone ────
+
+#[tokio::test]
+async fn a_held_ssh_request_whose_approval_is_cleared_expired_or_whose_grant_is_gone_is_not_given_its_id(
+) {
+    for one_shot in [true, false] {
+        let body = if one_shot {
+            valid()
+        } else {
+            json!({ "target": "docker1-ro", "argv": ["tf", "state", "list"] })
+        };
+        // Cleared undecided: the key changed, the vault locked.
+        for change in ["policy", "lock"] {
+            let s = setup().await;
+            let (key_id, token) = make_agent(&s.app, "agent-c").await;
+            let (app, t, b) = (s.app.clone(), token.clone(), body.clone());
+            let sent = tokio::spawn(async move { exec_as(&app, &t, b).await });
+            wait_for_pending(&s.state, 1).await;
+            if change == "policy" {
+                let (st, _) = admin(
+                    &s.app,
+                    "PATCH",
+                    &format!("/v1/admin/keys/{key_id}"),
+                    Some(r#"{"credentials":["*"],"methods":["GET"]}"#),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+            } else {
+                s.state.set_locked("vault_locked").await;
+            }
+            let (status, j) = sent.await.unwrap();
+            // A locked vault is answered `503` (its body has no code).
+            if change == "lock" {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{j}");
+                assert_eq!(j["error"], "Vault is locked");
+            } else {
+                assert_eq!(
+                    (status, j["code"].as_str()),
+                    (StatusCode::CONFLICT, Some("key_changed")),
+                    "one_shot {one_shot} {change}: {j}"
+                );
+            }
+            assert!(j.get("approval_id").is_none(), "{j}");
+        }
+
+        // Expired while held: asked again, with the new approval's id.
+        let s = setup().await;
+        let (app, token, b) = (s.app.clone(), s.token.clone(), body.clone());
+        let sent = tokio::spawn(async move { exec_as(&app, &token, b).await });
+        let old = wait_for_pending(&s.state, 1).await[0].id.clone();
+        crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(1));
+        let (status, j) = sent.await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "one_shot {one_shot}: {j}");
+        assert_eq!(j["code"], "approval_pending");
+        let new = j["approval_id"].as_str().unwrap();
+        assert_ne!(new, old);
+        assert_eq!(s.state.approvals.list(chrono::Utc::now()).0[0].id, new);
+    }
+
+    // A grant revoked before the woken request used it: asked again.
+    let s = setup().await;
+    let (app, token) = (s.app.clone(), s.token.clone());
+    let body = json!({ "target": "docker1-ro", "argv": ["tf", "state", "list"] });
+    let sent = tokio::spawn(async move { exec_as(&app, &token, body).await });
+    let old = wait_for_pending(&s.state, 1).await[0].id.clone();
+    let by = crate::approvals::Decider {
+        approver: "tester",
+        via: "api",
+    };
+    let now = chrono::Utc::now();
+    let (_, grant) = s
+        .state
+        .approvals
+        .approve(&old, crate::approvals::new_id().unwrap(), 5, &by, now)
+        .unwrap();
+    s.state.approvals.revoke_grant(&grant.id, now).unwrap();
+    let (status, j) = sent.await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "approval_pending");
+    let new = j["approval_id"].as_str().unwrap();
+    assert_ne!(new, old, "the id of an approval that is used up");
+    assert_eq!(s.state.approvals.list(chrono::Utc::now()).0[0].id, new);
 }

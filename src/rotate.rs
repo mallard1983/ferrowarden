@@ -52,6 +52,7 @@
 //! overwritten.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::approvals::{self, RotateDetail};
@@ -278,6 +279,11 @@ pub struct Progress {
     pub cache_refreshed: Option<bool>,
     /// The human decision a start got through, once it has.
     pub approved_by: Option<approvals::ApprovedBy>,
+    /// The approval gate itself refused because the vault was locked (and
+    /// unlocked again) after the request authenticated, not because a vault
+    /// call (a prerequisite included) found it locked: the request says so
+    /// (503) and does not lock the vault again.
+    pub vault_changed: bool,
 }
 
 fn placeholder(name: &str, selector: Selector) -> String {
@@ -410,7 +416,9 @@ pub async fn start(
     progress: &mut Progress,
 ) -> FerroResult<Started> {
     let result = start_inner(state, agent, ctx, name, req, progress).await;
-    note_locked(state, &result).await;
+    if !progress.vault_changed {
+        note_locked(state, &result).await;
+    }
     result
 }
 
@@ -437,21 +445,52 @@ async fn start_inner(
 
     // 6. A human approves this one operation. Nothing has been generated.
     let approved_item = entry.id.clone();
-    progress.approved_by = Some(
-        approvals::gate_rotate(
-            state,
-            agent,
-            ctx,
-            &req.fingerprint(&agent.id, &entry.id, name)?,
-            &req.detail(name, &collection.name),
-        )
-        .await?,
-    );
+    //
+    // One write at a time from here: the gate hands back the lock when it
+    // lets the request through, taken before the approval is used up. A
+    // request that lost the approval to an identical one checks, under that
+    // lock, that the rotation can still be started before it asks anew (the
+    // winner has started it: `rotation_in_progress`).
+    //
+    // A `VaultLocked` the gate answers is its own (the vault was locked and
+    // unlocked again since the request authenticated); one that the
+    // prerequisites found is the backend locked, and is noted like any other.
+    let lock_found = AtomicBool::new(false);
+    let (approved_by, _one_at_a_time) = approvals::gate_rotate(
+        state,
+        agent,
+        ctx,
+        &req.fingerprint(&agent.id, &entry.id, name)?,
+        &req.detail(name, &collection.name),
+        || async {
+            approvals::note_lock_found(
+                &lock_found,
+                async {
+                    fresh(state).await?;
+                    let mut scratch = Progress::default();
+                    let collection = self::collection(state, &mut scratch).await?;
+                    let entry = item(state, name, &collection, &mut scratch).await?;
+                    if entry.id != approved_item {
+                        return Err(FerroError::VaultItemReplaced);
+                    }
+                    if entry.has_next {
+                        return Err(FerroError::RotationInProgress(name.to_string()));
+                    }
+                    Ok(())
+                }
+                .await,
+            )
+        },
+    )
+    .await
+    .inspect_err(|e| {
+        progress.vault_changed =
+            matches!(e, FerroError::VaultLocked) && !lock_found.load(Ordering::SeqCst);
+    })?;
+    progress.approved_by = Some(approved_by);
 
-    // 7. One write at a time from here: the item is checked again against a
-    // fresh copy, so that whatever happened while the request waited for the
-    // human is seen.
-    let _one_at_a_time = state.create_lock.lock().await;
+    // 7. The item is checked again against a fresh copy, so that whatever
+    // happened while the request waited for the human is seen.
     // The key's permission as it is now (it may have been revoked or narrowed
     // while the request waited for the human and the lock): nothing is written
     // then.

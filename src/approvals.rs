@@ -11,7 +11,7 @@
 //!
 //! * the store ([`ApprovalStore`]): pending approvals, grants and denials in
 //!   memory only (a restart empties it), keyed by (agent key, vault item,
-//!   target origin), with the limits that keep an agent from flooding the
+//!   [`Scope`]: a target origin, or an SSH target and profile), with the limits that keep an agent from flooding the
 //!   operator;
 //! * the gate ([`gate`]), which `POST /v1/forward` runs after every other
 //!   check and before the first value is fetched: grant, denial, reuse of an
@@ -44,6 +44,23 @@
 //!   card (kind `forward`, `max_minutes` 0): it covers exactly that request,
 //!   is identified by a fingerprint of it, and makes no grant.
 //!
+//! * `ssh_exec`: a request to run a command on an **SSH target**
+//!   (`POST /v1/ssh/exec`, issue #19), held when its rule is a write or a
+//!   credential it uses needs approval. It has two shapes. A **write rule**,
+//!   or a credential whose cap is `0` (every use needs approval), is
+//!   approved for **exactly that request**: the approval is identified by a
+//!   fingerprint of the key, the target (and its version), the rule, the
+//!   argv and stdin as sent, the effective timeout and the credentials, and
+//!   is used up by it ([`SshDetail::argv`] is what the approver sees). Any
+//!   other request (a read rule held only by its credentials) gets a
+//!   **grant** like a forward does, for minutes up to the cap, covering this
+//!   key and these credentials on this target at this version with this
+//!   profile ([`Scope::Ssh`]): **any read rule** of the target that runs with
+//!   that profile and needs only those credentials, not only the rule shown.
+//!   **Nothing runs yet** (#97, #98): a request that passes the gate still
+//!   gets `ssh_not_available`, which uses up a one-shot approval and leaves a
+//!   grant live.
+//!
 //! * `card_use`: a forward request that uses a **payment card** (only possible
 //!   when `vault.allow_cards` is on). **Every single use** of a card needs a
 //!   human's approval of that exact request, whatever the key's policy or the
@@ -65,7 +82,7 @@
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -73,6 +90,7 @@ use tokio::sync::watch;
 
 use crate::config::ApprovalConfig;
 use crate::error::{FerroError, FerroResult};
+use crate::events::sinks::{EVENT_RESERVE, MAX_UDP_DATAGRAM};
 use crate::events::{truncate, Action, SecurityEvent};
 use crate::middleware::request_context::RequestContext;
 use crate::policy::KeyPolicy;
@@ -376,6 +394,171 @@ pub fn session_sources(
         .collect()
 }
 
+// ── Scope ─────────────────────────────────────────────────────────────────────
+
+/// Where a grant or a denial applies, besides the agent key and the
+/// credential: an HTTP target's origin, or an SSH target with the profile the
+/// command runs with. A grant of one kind never covers the other, and an SSH
+/// grant for one profile never covers another profile of the same target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// A forward to this origin.
+    Http(Origin),
+    /// A command on this SSH target (its name) as it stood at `target_version`,
+    /// run with this profile (`None`: the rule names none). The version is part
+    /// of the scope so that a grant opened or approved for a target that has
+    /// since changed never covers the changed target, even when its approval
+    /// was opened in the instant between the change and the clearing of the
+    /// target's approvals.
+    Ssh {
+        target: String,
+        target_version: String,
+        profile: Option<String>,
+    },
+}
+
+impl Scope {
+    /// The SSH target's name and version, for an SSH scope.
+    fn ssh_target(&self) -> Option<(&str, &str)> {
+        match self {
+            Scope::Ssh {
+                target,
+                target_version,
+                ..
+            } => Some((target, target_version)),
+            Scope::Http(_) => None,
+        }
+    }
+}
+
+/// The most arguments of a one-shot SSH command shown to the approver.
+pub const MAX_SHOWN_ARGS: usize = 64;
+/// The most characters of one argument shown to the approver.
+pub const MAX_SHOWN_ARG_CHARS: usize = 256;
+
+/// The argv of a one-shot SSH command as the approver sees it: at most
+/// [`MAX_SHOWN_ARGS`] arguments, each cut to [`MAX_SHOWN_ARG_CHARS`]
+/// characters, which of them were cut, and how many were left out whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownArgv {
+    pub args: Vec<String>,
+    /// The places (from 0, in `args`) of the arguments that were cut short:
+    /// their text shown is a prefix of what the agent sent, so an approver
+    /// must not take it for the whole argument.
+    pub truncated: Vec<usize>,
+    /// Arguments after the last one shown.
+    pub omitted: usize,
+}
+
+impl ShownArgv {
+    /// The argv as the agent sent it (placeholders are refused in argv, so
+    /// there are none to show), cut for display.
+    pub fn new(argv: &[String]) -> Self {
+        let mut truncated = Vec::new();
+        let args = argv
+            .iter()
+            .take(MAX_SHOWN_ARGS)
+            .enumerate()
+            .map(|(i, a)| {
+                let shown = truncate(a, MAX_SHOWN_ARG_CHARS);
+                if shown.len() < a.len() {
+                    truncated.push(i);
+                }
+                shown
+            })
+            .collect();
+        Self {
+            args,
+            truncated,
+            omitted: argv.len().saturating_sub(MAX_SHOWN_ARGS),
+        }
+    }
+}
+
+/// What the human decides on when an SSH command waits for approval.
+///
+/// **`argv` is present only for a one-shot.** A one-shot approves exactly this
+/// command, so the human has to see it. A grant covers any command the read
+/// rule matches, so it shows the rule, not one argv. Where `argv` may appear:
+/// the pending view of the admin API, the admin UI approval page and the page
+/// behind a notification link (all behind the admin key, a sign-in or the
+/// link's token). **Never** in an event, the notifier's text, a metric or a
+/// log: an argument can hold a secret Ferrowarden cannot recognise, and the
+/// audit log has no place for one. `rule` (the operator's rule text, which can
+/// hold a literal argument) is kept to the same surfaces; events and the
+/// notifier name the rule by its index and program only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshDetail {
+    /// The target's name.
+    pub target: String,
+    /// The target's version when the request was matched.
+    pub target_version: String,
+    /// The target's host, port and user: where the command would run.
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// The place of the matching rule in the target's list, from 0.
+    pub rule_index: usize,
+    /// The rule as the operator wrote it.
+    pub rule: String,
+    pub write_rule: bool,
+    /// The program as the **rule** names it, never `argv[0]` as sent.
+    pub program: String,
+    /// The profile the rule names, if it names one.
+    pub profile: Option<String>,
+    /// How many arguments followed the program.
+    pub arg_count: usize,
+    /// The length of the stdin template as sent (`0`: none).
+    pub stdin_bytes: usize,
+    /// The command as sent: a one-shot only.
+    pub argv: Option<ShownArgv>,
+}
+
+impl SshDetail {
+    /// The same without the argv: what a grant keeps.
+    pub fn without_argv(&self) -> Self {
+        Self {
+            argv: None,
+            ..self.clone()
+        }
+    }
+
+    /// The scope a grant for this command would have.
+    pub fn scope(&self) -> Scope {
+        Scope::Ssh {
+            target: self.target.clone(),
+            target_version: self.target_version.clone(),
+            profile: self.profile.clone(),
+        }
+    }
+
+    /// The JSON of the admin API (`ssh` of an approval or a grant).
+    pub fn to_json(&self) -> Value {
+        let mut body = json!({
+            "target": self.target,
+            "target_version": self.target_version,
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "rule_index": self.rule_index,
+            "rule": self.rule,
+            "write_rule": self.write_rule,
+            "program": self.program,
+            "profile": self.profile,
+            "arg_count": self.arg_count,
+            "stdin_bytes": self.stdin_bytes,
+        });
+        if let Some(argv) = &self.argv {
+            body["argv"] = json!({
+                "args": argv.args,
+                "truncated": argv.truncated,
+                "omitted": argv.omitted,
+            });
+        }
+        body
+    }
+}
+
 // ── Kinds ─────────────────────────────────────────────────────────────────────
 
 /// What an approval is for.
@@ -391,17 +574,23 @@ pub enum ApprovalKind {
     /// One forward request that uses a payment card; approving allows exactly
     /// that request, once.
     CardUse,
+    /// A command on an SSH target (`POST /v1/ssh/exec`). A write rule, or a
+    /// credential that needs approval for every use, makes this a one-shot
+    /// (exactly that request, used up by it); otherwise approving gives a
+    /// grant for this key, these credentials, this target and this profile.
+    SshExec,
 }
 
 impl ApprovalKind {
     /// The value of `kind` in events and the admin API: `forward`, `create`,
-    /// `rotate`, `card_use`.
+    /// `rotate`, `card_use`, `ssh_exec`.
     pub fn as_str(self) -> &'static str {
         match self {
             ApprovalKind::Forward => "forward",
             ApprovalKind::Create => "create",
             ApprovalKind::Rotate => "rotate",
             ApprovalKind::CardUse => "card_use",
+            ApprovalKind::SshExec => "ssh_exec",
         }
     }
 }
@@ -507,7 +696,18 @@ pub enum Decision {
     Pending,
     Approved,
     Denied,
+    /// The approval ran out (its time to live) and was removed.
     Expired,
+    /// The agent key was revoked or its policy changed: every approval of
+    /// the key was removed, and the request that waited on it must be
+    /// authenticated again.
+    KeyChanged,
+    /// The vault was locked: every approval was removed.
+    VaultLocked,
+    /// The SSH target the approval was for changed or was deleted: the
+    /// request that waited on it must be sent again, and the approval's id is
+    /// of no use to anyone (it was removed).
+    Superseded,
 }
 
 /// One pending approval, as the UI, the admin API and the events show it.
@@ -526,9 +726,13 @@ pub struct PendingView {
     pub rotate: Option<RotateDetail>,
     /// What a `card_use` approval is for (`None` otherwise).
     pub card: Option<CardDetail>,
+    /// What an `ssh_exec` approval is for (`None` otherwise). Its `argv` is
+    /// set only for a one-shot.
+    pub ssh: Option<SshDetail>,
     pub method: String,
     pub scheme: String,
-    /// Host, with `:port` when it is not the scheme's default.
+    /// Host, with `:port` when it is not the scheme's default. For an
+    /// `ssh_exec`: the target's name (`scheme` is `ssh`).
     pub host: String,
     pub port: u16,
     /// The URL as the agent sent it (truncated).
@@ -544,6 +748,11 @@ pub struct PendingView {
     /// The item whose cap set `max_minutes`, when it is below the global
     /// maximum.
     pub max_item: Option<String>,
+    /// How the page names the row that owns `max_item`'s cap, for an SSH
+    /// one-shot: the row's own label, which tells apart the target's key from
+    /// a placeholder of the same name (`NAME (target key)`). For the pages
+    /// only: the API and the events keep the item's name (`max_item`).
+    pub max_item_label: Option<String>,
     /// The sessions the request uses whose source items need approval.
     pub via: Vec<SessionVia>,
 }
@@ -574,6 +783,14 @@ impl PendingView {
             "created_at": rfc3339(self.created),
             "expires_at": rfc3339(self.expires),
         });
+        // An SSH command has no HTTP origin, method or URL: it shows `ssh`.
+        if let Some(ssh) = &self.ssh {
+            body["ssh"] = ssh.to_json();
+            body["max_minutes"] = json!(self.max_minutes);
+            body["max_minutes_credential"] = json!(self.max_item);
+            body["one_shot"] = json!(self.is_one_shot());
+            return body;
+        }
         match (&self.create, &self.rotate, &self.card) {
             // A create or a rotation has no method, origin or URL: it is not
             // a request to a target.
@@ -631,26 +848,39 @@ pub struct GrantView {
     pub key_id: String,
     pub key_name: String,
     pub items: Vec<String>,
+    /// `ssh` for an SSH grant.
     pub scheme: String,
+    /// For an SSH grant: the target's name.
     pub host: String,
     pub port: u16,
+    /// What an SSH grant covers: the target, the rule it was asked for and
+    /// the profile. Never an argv.
+    pub ssh: Option<SshDetail>,
     pub approver: String,
     pub created: DateTime<Utc>,
     pub expires: DateTime<Utc>,
 }
 
 impl GrantView {
+    /// An SSH grant shows `ssh` **instead of** `origin`.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut body = json!({
             "id": self.id,
             "approval_id": self.approval_id,
             "key": { "id": self.key_id, "name": self.key_name },
             "credentials": self.items,
-            "origin": { "scheme": self.scheme, "host": self.host, "port": self.port },
             "approver": self.approver,
             "created_at": rfc3339(self.created),
             "expires_at": rfc3339(self.expires),
-        })
+        });
+        match &self.ssh {
+            Some(ssh) => body["ssh"] = ssh.to_json(),
+            None => {
+                body["origin"] =
+                    json!({ "scheme": self.scheme, "host": self.host, "port": self.port });
+            }
+        }
+        body
     }
 }
 
@@ -722,12 +952,48 @@ pub fn name_approvals(event: SecurityEvent, by: &[ApprovedBy]) -> SecurityEvent 
     }
 }
 
+/// [`name_approvals`] for an event that has to fit a size: when several
+/// decisions are named, the `approvals` array lists them in order while it
+/// stays within `budget` bytes of JSON, and `approvals_omitted` says how many
+/// were left out (absent when none was). One decision (or none) is named as
+/// [`name_approvals`] names it, whatever the budget: it is small and fixed.
+pub fn name_approvals_within(
+    event: SecurityEvent,
+    by: &[ApprovedBy],
+    budget: usize,
+) -> SecurityEvent {
+    let [_, _, ..] = by else {
+        return name_approvals(event, by);
+    };
+    // `[` and `]`, then each entry and the comma before all but the first.
+    let mut used = 2;
+    let mut shown = Vec::new();
+    for entry in by {
+        let entry = entry.to_json();
+        let len = entry.to_string().len() + usize::from(!shown.is_empty());
+        if used + len > budget {
+            break;
+        }
+        used += len;
+        shown.push(entry);
+    }
+    let omitted = by.len() - shown.len();
+    let event = event.detail("approvals", Value::Array(shown));
+    if omitted > 0 {
+        event.detail("approvals_omitted", omitted)
+    } else {
+        event
+    }
+}
+
 // ── The store ─────────────────────────────────────────────────────────────────
 
 struct Pending {
     view: PendingView,
-    /// The target origin of a forward (`None` for a create).
-    origin: Option<Origin>,
+    /// Where a grant given for it would apply: the origin of a forward, or
+    /// the target and profile of an SSH command that is not a one-shot (`None`
+    /// for a one-shot operation, which makes no grant).
+    scope: Option<Scope>,
     /// The fingerprint of the one operation a create, rotate or card-use
     /// approval covers.
     fingerprint: Option<String>,
@@ -739,7 +1005,11 @@ struct Pending {
 
 struct Grant {
     view: GrantView,
-    origin: Origin,
+    /// The names in `view.items`, for a membership test that does not scan
+    /// them (a request can name thousands of credentials, and each is looked
+    /// up under the store's lock).
+    covers: HashSet<String>,
+    scope: Scope,
     /// `api`, `ui` or `link`: the door the approval came through.
     via: String,
 }
@@ -759,8 +1029,8 @@ struct Denial {
     key_id: String,
     /// A credential name, or `create:<fingerprint>` for a create.
     item: String,
-    /// `None` for a create.
-    origin: Option<Origin>,
+    /// `None` for a one-shot operation.
+    scope: Option<Scope>,
     until: DateTime<Utc>,
 }
 
@@ -769,6 +1039,11 @@ struct Denial {
 struct ApprovedCreate {
     key_id: String,
     fingerprint: String,
+    /// The SSH target and version of an `ssh_exec` one-shot: retiring that
+    /// version of the target clears the approval too.
+    ssh: Option<(String, String)>,
+    /// What was approved, to record its removal when it is cleared unused.
+    view: PendingView,
     until: DateTime<Utc>,
     /// The decision, for the event of the operation that uses it up.
     by: ApprovedBy,
@@ -786,6 +1061,58 @@ struct Inner {
     prompts: HashMap<String, VecDeque<DateTime<Utc>>>,
     /// Held requests per key.
     waiters: HashMap<String, usize>,
+    /// The version each SSH target has now (name -> version). Set when the
+    /// store starts and by every settlement of a target change
+    /// ([`ApprovalStore::ssh_target_changed`]); a deleted target has no entry.
+    /// One entry per target, whatever the number of changes: nothing expires
+    /// and nothing is evicted. A request for any other version of a target is
+    /// refused ([`Check::Superseded`]).
+    live_targets: HashMap<String, String>,
+    /// The SSH targets whose change is being made now: from before the target
+    /// store changes until the change is settled ([`TransitionMark`]). While
+    /// a target is here, every version of it is stale, because the store may
+    /// already show a version that [`live_targets`](Self::live_targets) does
+    /// not know yet.
+    changing_targets: HashSet<String>,
+    /// How many times each key's approvals were cleared (revoked, policy
+    /// changed): see [`Gens`]. A key never cleared is not here (generation 0).
+    key_gens: HashMap<String, u64>,
+    /// How many times every approval was cleared (the vault locked).
+    vault_gen: u64,
+}
+
+/// The mark of an SSH target that is being changed
+/// ([`ApprovalStore::ssh_target_in_transition`]). Dropping it clears the mark
+/// on every path: after the settlement (which has cleared it already), after a
+/// change that failed, or when the thread unwinds.
+#[must_use = "the mark is cleared when it is dropped"]
+pub struct TransitionMark {
+    store: Arc<ApprovalStore>,
+    name: String,
+}
+
+impl Drop for TransitionMark {
+    fn drop(&mut self) {
+        self.store.lock().changing_targets.remove(&self.name);
+    }
+}
+
+/// The lifecycle of what a request was authenticated against: how many times
+/// its key's approvals were cleared (the key revoked, or its policy changed)
+/// and how many times all approvals were (the vault locked).
+///
+/// A request captures both **when it authenticates** (under the lock the key
+/// ring is read with, `AppState::authenticate`), before it checks anything
+/// else, and every path of the store that opens an approval, reuses one or
+/// answers [`Check::Granted`] compares them under the store's own lock, the one
+/// the clearing takes. A request whose snapshot of the key or of the vault was
+/// taken before a clear can therefore not open an approval after it: it gets
+/// [`Check::KeyChanged`] or [`Check::VaultLocked`] and nothing is opened or
+/// counted. The entries of the key ring carry the default (`0`, `0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gens {
+    pub key: u64,
+    pub vault: u64,
 }
 
 /// Pending approvals, grants and denials of every agent key. In memory only:
@@ -793,8 +1120,12 @@ struct Inner {
 pub struct ApprovalStore {
     inner: Mutex<Inner>,
     shutdown: watch::Sender<bool>,
-    /// "No notifier is configured" was logged.
+    /// "No notifier is configured" was noted (the warning is due or logged).
     warned_no_notifier: AtomicBool,
+    /// The warning has been noted and not logged yet: logged by the gate
+    /// ([`ApprovalStore::log_due_warning`]) once the store's lock is
+    /// released. Nothing logs while the lock is held.
+    warn_due: AtomicBool,
 }
 
 impl Default for ApprovalStore {
@@ -803,6 +1134,7 @@ impl Default for ApprovalStore {
             inner: Mutex::new(Inner::default()),
             shutdown: watch::channel(false).0,
             warned_no_notifier: AtomicBool::new(false),
+            warn_due: AtomicBool::new(false),
         }
     }
 }
@@ -821,6 +1153,8 @@ impl std::fmt::Debug for ApprovalStore {
 /// The request an approval is asked for.
 pub struct AskFor<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub origin: &'a Origin,
     pub method: &'a str,
@@ -831,9 +1165,48 @@ pub struct AskFor<'a> {
     pub limits: &'a Limits,
 }
 
+/// The SSH command an approval is asked for.
+pub struct SshAsk<'a> {
+    pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
+    pub key_name: &'a str,
+    pub request_id: &'a str,
+    /// What the human decides on: the target, the rule, the profile.
+    pub detail: &'a SshDetail,
+    /// The caps of the request's credentials.
+    pub limits: &'a Limits,
+}
+
+/// The SSH command that needs a one-shot approval, as an approval is asked
+/// for it.
+pub struct SshOnceAsk<'a> {
+    pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
+    pub key_name: &'a str,
+    pub request_id: &'a str,
+    /// Identifies this one request (`ssh::approval::fingerprint`).
+    pub fingerprint: &'a str,
+    /// What the human decides on, with the argv.
+    pub detail: &'a SshDetail,
+    /// Every credential of the request (the target's key item, those of stdin
+    /// and of the profile), with the reasons of those that need approval.
+    pub items: Vec<ApprovalNeed>,
+    /// The credentials that need approval, each as `(label, item)`: the
+    /// label is the row's own name (what `items` lists), the item is the
+    /// vault item's name, which is what the caps are keyed by (not by a label
+    /// with a selector).
+    pub cap_rows: Vec<(&'a str, &'a str)>,
+    pub limits: &'a Limits,
+    pub global_max: u32,
+}
+
 /// The create request an approval is asked for.
 pub struct CreateAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// Identifies this one operation (see `create::CreateRequest::fingerprint`).
@@ -844,6 +1217,8 @@ pub struct CreateAsk<'a> {
 /// The rotate request an approval is asked for.
 pub struct RotateAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// Identifies this one operation (see `rotate::RotateRequest::fingerprint`).
@@ -865,6 +1240,8 @@ pub struct CardRequest<'a> {
 /// The card-use request an approval is asked for.
 pub struct CardAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// Identifies this one request (see `card_use::fingerprint`).
@@ -876,9 +1253,29 @@ pub struct CardAsk<'a> {
     pub detail: &'a CardDetail,
 }
 
+/// What a check does when it opens a new approval: record `approval_requested`
+/// and tell the notifier ([`announce`]). It is called **while the store's lock
+/// is held**, right after the approval is inserted, so that no clear can come
+/// between the two: whatever removes the approval runs after its announcement
+/// and records `approval_expired` after `approval_requested`, and the prompt
+/// is never queued for an approval that is gone already. (Delivery comes
+/// later: the sender checks that the approval is still open before each
+/// attempt and skips it if not, but that check is not atomic with the send,
+/// so a prompt can still go out for an approval removed in between.) That is
+/// only possible
+/// because it never blocks: it writes the event to the ring buffer, hands it
+/// to bounded queues with `try_send` and logs one warning, and it never takes
+/// the store's lock again.
+pub type Announce<'a> = &'a (dyn Fn(&PendingView, &LinkToken) + 'a);
+
+/// An announcement that does nothing (tests of the store itself).
+#[cfg(test)]
+pub(crate) fn quiet(_: &PendingView, _: &LinkToken) {}
+
 /// What a one-shot kind (create, rotate, card use) is asked for.
 struct OneShot<'a> {
     key_id: &'a str,
+    gens: Gens,
     key_name: &'a str,
     request_id: &'a str,
     fingerprint: &'a str,
@@ -889,16 +1286,38 @@ struct OneShot<'a> {
     card: Option<CardDetail>,
     /// The request a card use is for: method, origin and URL.
     target: Option<(&'a str, &'a Origin, &'a str)>,
+    /// The SSH command an `ssh_exec` approval is for.
+    ssh: Option<SshDetail>,
     /// The item that allows no grant (a forward for every use), and the
     /// sessions the request uses.
     max_item: Option<String>,
+    /// The page's name for the row of `max_item` (see [`PendingView::max_item_label`]).
+    max_item_label: Option<String>,
     via: Vec<SessionVia>,
+}
+
+/// What [`ApprovalStore::check_scoped`] decides for: a request that a grant
+/// can cover, in the [`Scope`] it is made in.
+struct GrantAsk<'a> {
+    key_id: &'a str,
+    gens: Gens,
+    key_name: &'a str,
+    scope: &'a Scope,
+    /// A forward's method and URL (empty for an SSH command).
+    method: &'a str,
+    url: &'a str,
+    request_id: &'a str,
+    limits: &'a Limits,
+    /// The SSH command (`Some` exactly for [`Scope::Ssh`]).
+    ssh: Option<&'a SshDetail>,
 }
 
 /// The forward request that needs approval for every use, as an approval is
 /// asked for it.
 pub struct OnceAsk<'a> {
     pub key_id: &'a str,
+    /// The key's and the vault's lifecycle when the request authenticated.
+    pub gens: Gens,
     pub key_name: &'a str,
     pub request_id: &'a str,
     /// Identifies this one request (see `card_use::once_fingerprint`).
@@ -962,17 +1381,61 @@ pub enum Check<G = Vec<ApprovedBy>> {
     /// when `created`, and only here.
     Pending {
         view: PendingView,
+        // The prompt was announced inside the check ([`Announce`]); the gates
+        // do not need these two, the tests do.
+        #[cfg_attr(not(test), allow(dead_code))]
         created: bool,
+        #[cfg_attr(not(test), allow(dead_code))]
         link: Option<LinkToken>,
     },
+    /// The SSH target version the request was checked against is no longer
+    /// the target's (it changed or was deleted): nothing was opened, counted
+    /// or asked, and the request must be sent again.
+    Superseded,
+    /// The agent key was revoked or its policy changed after the request
+    /// authenticated ([`Gens`]): nothing was opened, counted or asked, and the
+    /// request must be sent again (a revoked key then fails to authenticate).
+    KeyChanged,
+    /// The vault was locked after the request authenticated ([`Gens`]):
+    /// nothing was opened, counted or asked.
+    VaultLocked,
     /// An approval is open; hold the request until it is decided.
     Wait {
         view: PendingView,
+        #[cfg_attr(not(test), allow(dead_code))]
         created: bool,
+        #[cfg_attr(not(test), allow(dead_code))]
         link: Option<LinkToken>,
         rx: watch::Receiver<Decision>,
         guard: WaiterGuard,
     },
+}
+
+/// Why a request woken by an approval may not use it: what it was checked
+/// against changed while it waited, after the approval was given.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stale {
+    /// The SSH target version the approval was for is not the target's live
+    /// one (it changed, or the target was deleted) any more.
+    Target,
+    /// The agent key was revoked or its policy changed: a grant or one-shot
+    /// found now was given against the new policy, not the one this request
+    /// was checked with.
+    Key,
+    /// The vault was locked (and perhaps unlocked again) since the request
+    /// was authenticated.
+    Vault,
+}
+
+impl Stale {
+    /// The refusal the agent gets for it.
+    fn error(self) -> FerroError {
+        match self {
+            Stale::Target => FerroError::SshTargetSuperseded,
+            Stale::Key => FerroError::AgentKeyChanged,
+            Stale::Vault => FerroError::VaultLocked,
+        }
+    }
 }
 
 /// The approval is not pending (decided, expired or cleared): 409.
@@ -994,6 +1457,8 @@ pub enum ApproveError {
 pub struct Cleared {
     pub pending: Vec<PendingView>,
     pub grants: Vec<GrantView>,
+    /// Approvals that were approved for one operation and not used yet.
+    pub approved: Vec<PendingView>,
 }
 
 /// What a sweep removed.
@@ -1019,16 +1484,107 @@ impl ApprovalStore {
         required: &Required,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
+        announce: Announce<'_>,
     ) -> FerroResult<Check> {
+        let scope = Scope::Http(ask.origin.clone());
+        self.check_scoped(
+            &GrantAsk {
+                key_id: ask.key_id,
+                gens: ask.gens,
+                key_name: ask.key_name,
+                scope: &scope,
+                method: ask.method,
+                url: ask.url,
+                request_id: ask.request_id,
+                limits: ask.limits,
+                ssh: None,
+            },
+            required,
+            cfg,
+            now,
+            announce,
+        )
+    }
+
+    /// The same for an **SSH command that a grant can cover** (a read rule
+    /// held only because of its credentials): the grant covers this key and
+    /// these credentials on this target with this profile ([`Scope::Ssh`]).
+    /// The algorithm is [`check`](Self::check)'s, the same one, with another
+    /// scope. A command that needs a one-shot approval goes to
+    /// [`check_ssh_once`](Self::check_ssh_once) instead.
+    pub fn check_ssh(
+        self: &Arc<Self>,
+        ask: &SshAsk<'_>,
+        required: &Required,
+        cfg: &ApprovalConfig,
+        now: DateTime<Utc>,
+        announce: Announce<'_>,
+    ) -> FerroResult<Check> {
+        let scope = ask.detail.scope();
+        self.check_scoped(
+            &GrantAsk {
+                key_id: ask.key_id,
+                gens: ask.gens,
+                key_name: ask.key_name,
+                scope: &scope,
+                method: "",
+                url: "",
+                request_id: ask.request_id,
+                limits: ask.limits,
+                ssh: Some(ask.detail),
+            },
+            required,
+            cfg,
+            now,
+            announce,
+        )
+    }
+
+    /// The one algorithm behind [`check`](Self::check) and
+    /// [`check_ssh`](Self::check_ssh): which items have a live grant in the
+    /// scope, a recent denial, an open approval to reuse, or a new prompt.
+    fn check_scoped(
+        self: &Arc<Self>,
+        ask: &GrantAsk<'_>,
+        required: &Required,
+        cfg: &ApprovalConfig,
+        now: DateTime<Utc>,
+        announce: Announce<'_>,
+    ) -> FerroResult<Check> {
+        let kind = match ask.scope {
+            Scope::Http(_) => ApprovalKind::Forward,
+            Scope::Ssh { .. } => ApprovalKind::SshExec,
+        };
         let mut guard = self.lock();
         // Plain `&mut` so that the borrow checker sees the fields as disjoint.
         let inner: &mut Inner = &mut guard;
+
+        // 0. A request whose key or vault was cleared since it authenticated
+        // gets nothing either (see [`Gens`]): no grant, no prompt, no count.
+        if let Some(stale) = inner.stale(ask.key_id, ask.gens) {
+            return Ok(stale);
+        }
+
+        // 0. An SSH target version that is not the target's live one gets nothing: no grant,
+        // no prompt, no count. Read under the lock that retiring takes, so
+        // that a request holding an old snapshot either got in before (and
+        // is cleared with the rest) or is turned away here.
+        if let Scope::Ssh {
+            target,
+            target_version,
+            ..
+        } = ask.scope
+        {
+            if inner.is_stale(target, target_version) {
+                return Ok(Check::Superseded);
+            }
+        }
 
         // 1. Items without a live grant. None: the request may go on.
         let mut covered = Vec::new();
         let mut needed: Vec<&String> = Vec::new();
         for item in required.keys() {
-            match inner.grant_for(ask.key_id, ask.origin, item, now) {
+            match inner.grant_for(ask.key_id, ask.scope, item, now) {
                 Some(grant) => covered.push(grant.approved_by()),
                 None => needed.push(item),
             }
@@ -1040,7 +1596,7 @@ impl ApprovalStore {
         // 2. A recent denial of any of them stands.
         if needed
             .iter()
-            .any(|item| inner.is_denied(ask.key_id, Some(ask.origin), item, now))
+            .any(|item| inner.is_denied(ask.key_id, Some(ask.scope), item, now))
         {
             return Ok(Check::Denied);
         }
@@ -1051,15 +1607,15 @@ impl ApprovalStore {
             cfg.max_grant_minutes,
         );
 
-        // 3. An open approval for exactly this key, origin and item set.
+        // 3. An open approval for exactly this key, scope and item set.
         let found = inner
             .pending
             .values_mut()
             .find(|p| {
-                p.view.kind == ApprovalKind::Forward
+                p.view.kind == kind
                     && p.fingerprint.is_none()
                     && p.view.key_id == ask.key_id
-                    && p.origin.as_ref() == Some(ask.origin)
+                    && p.scope.as_ref() == Some(ask.scope)
                     && p.view.expires > now
                     && p.view.items.len() == needed.len()
                     && p.view
@@ -1101,9 +1657,20 @@ impl ApprovalStore {
                     .or_default()
                     .push_back(now);
                 let ttl = ChronoDuration::seconds(i64::try_from(cfg.pending_ttl_secs).unwrap_or(0));
+                let (scheme, host, port) = match (ask.scope, ask.ssh) {
+                    (Scope::Http(origin), _) => (
+                        origin.scheme().to_string(),
+                        origin.host_label(),
+                        origin.port(),
+                    ),
+                    // An SSH command has no origin: `host` is the target.
+                    (Scope::Ssh { target, .. }, ssh) => {
+                        ("ssh".to_string(), target.clone(), ssh.map_or(0, |s| s.port))
+                    }
+                };
                 let view = PendingView {
                     id: id.clone(),
-                    kind: ApprovalKind::Forward,
+                    kind,
                     key_id: ask.key_id.to_string(),
                     key_name: ask.key_name.to_string(),
                     items: needed
@@ -1116,16 +1683,18 @@ impl ApprovalStore {
                     create: None,
                     rotate: None,
                     card: None,
+                    ssh: ask.ssh.map(SshDetail::without_argv),
                     method: truncate(ask.method, MAX_METHOD_CHARS),
-                    scheme: ask.origin.scheme().to_string(),
-                    host: ask.origin.host_label(),
-                    port: ask.origin.port(),
+                    scheme,
+                    host,
+                    port,
                     url: url_as_sent(ask.url),
                     request_id: truncate(ask.request_id, 64),
                     created: now,
                     expires: now + ttl,
                     max_minutes,
                     max_item,
+                    max_item_label: None,
                     via: ask.limits.via.clone(),
                 };
                 let (tx, rx) = watch::channel(Decision::Pending);
@@ -1133,12 +1702,14 @@ impl ApprovalStore {
                     id,
                     Pending {
                         view: view.clone(),
-                        origin: Some(ask.origin.clone()),
+                        scope: Some(ask.scope.clone()),
                         fingerprint: None,
                         link_digest,
                         tx,
                     },
                 );
+                // Announced under the lock the approval was inserted under.
+                announce(&view, &link);
                 (view, rx, Some(link))
             }
         };
@@ -1154,9 +1725,11 @@ impl ApprovalStore {
         ask: &CreateAsk<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
+        announce: Announce<'_>,
     ) -> FerroResult<Check<ApprovedBy>> {
         let one = OneShot {
             key_id: ask.key_id,
+            gens: ask.gens,
             key_name: ask.key_name,
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
@@ -1168,11 +1741,13 @@ impl ApprovalStore {
             create: Some(ask.detail.clone()),
             rotate: None,
             card: None,
+            ssh: None,
             target: None,
             max_item: None,
+            max_item_label: None,
             via: Vec::new(),
         };
-        self.check_one_shot(&one, cfg, now)
+        self.check_one_shot(&one, cfg, now, announce)
     }
 
     /// The same for a **rotation** (starting it): the same one-shot approval,
@@ -1182,9 +1757,11 @@ impl ApprovalStore {
         ask: &RotateAsk<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
+        announce: Announce<'_>,
     ) -> FerroResult<Check<ApprovedBy>> {
         let one = OneShot {
             key_id: ask.key_id,
+            gens: ask.gens,
             key_name: ask.key_name,
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
@@ -1196,11 +1773,13 @@ impl ApprovalStore {
             create: None,
             rotate: Some(ask.detail.clone()),
             card: None,
+            ssh: None,
             target: None,
             max_item: None,
+            max_item_label: None,
             via: Vec::new(),
         };
-        self.check_one_shot(&one, cfg, now)
+        self.check_one_shot(&one, cfg, now, announce)
     }
 
     /// The same for **one forward request that uses a card**: the same
@@ -1212,9 +1791,11 @@ impl ApprovalStore {
         ask: &CardAsk<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
+        announce: Announce<'_>,
     ) -> FerroResult<Check<ApprovedBy>> {
         let one = OneShot {
             key_id: ask.key_id,
+            gens: ask.gens,
             key_name: ask.key_name,
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
@@ -1234,11 +1815,13 @@ impl ApprovalStore {
             create: None,
             rotate: None,
             card: Some(ask.detail.clone()),
+            ssh: None,
             target: Some((ask.method, ask.origin, ask.url)),
             max_item: None,
+            max_item_label: None,
             via: Vec::new(),
         };
-        self.check_one_shot(&one, cfg, now)
+        self.check_one_shot(&one, cfg, now, announce)
     }
 
     /// The same for **one forward request that needs approval for every
@@ -1250,12 +1833,14 @@ impl ApprovalStore {
         ask: &OnceAsk<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
+        announce: Announce<'_>,
     ) -> FerroResult<Check<ApprovedBy>> {
         let (_, max_item) = ask
             .limits
             .effective(ask.required.keys().map(String::as_str), ask.global_max);
         let one = OneShot {
             key_id: ask.key_id,
+            gens: ask.gens,
             key_name: ask.key_name,
             request_id: ask.request_id,
             fingerprint: ask.fingerprint,
@@ -1264,11 +1849,62 @@ impl ApprovalStore {
             create: None,
             rotate: None,
             card: None,
+            ssh: None,
             target: Some((ask.method, ask.origin, ask.url)),
             max_item,
+            max_item_label: None,
             via: ask.limits.via.clone(),
         };
-        self.check_one_shot(&one, cfg, now)
+        self.check_one_shot(&one, cfg, now, announce)
+    }
+
+    /// The same for **one SSH command that needs approval of that exact
+    /// command**: a write rule, or a credential whose cap is `0`. The same
+    /// one-shot approval as a card, with the same limits and the same denial
+    /// cooldown. No grant is made, and no existing grant is looked at.
+    pub fn check_ssh_once(
+        self: &Arc<Self>,
+        ask: &SshOnceAsk<'_>,
+        cfg: &ApprovalConfig,
+        now: DateTime<Utc>,
+        announce: Announce<'_>,
+    ) -> FerroResult<Check<ApprovedBy>> {
+        // A credential is named as the reason every use needs approval only
+        // when its own cap is `0`: a command that is a one-shot because of
+        // its write rule, with credentials whose caps are above zero, has the
+        // rule as its reason and no credential.
+        let (cap, max_item) = ask
+            .limits
+            .effective(ask.cap_rows.iter().map(|(_, item)| *item), ask.global_max);
+        let max_item = max_item.filter(|_| cap == 0);
+        // The row that owns that cap, by its own label: the target's key and
+        // a placeholder can be the same item, and the page must say which
+        // one it means. Rows of one item have one cap, and `effective` takes
+        // the first of them, so this is the same row.
+        let max_item_label = max_item.as_deref().and_then(|name| {
+            ask.cap_rows
+                .iter()
+                .find(|(_, item)| *item == name)
+                .map(|(label, _)| (*label).to_string())
+        });
+        let one = OneShot {
+            key_id: ask.key_id,
+            gens: ask.gens,
+            key_name: ask.key_name,
+            request_id: ask.request_id,
+            fingerprint: ask.fingerprint,
+            kind: ApprovalKind::SshExec,
+            items: ask.items.clone(),
+            create: None,
+            rotate: None,
+            card: None,
+            ssh: Some(ask.detail.clone()),
+            target: None,
+            max_item,
+            max_item_label,
+            via: Vec::new(),
+        };
+        self.check_one_shot(&one, cfg, now, announce)
     }
 
     fn check_one_shot(
@@ -1276,9 +1912,21 @@ impl ApprovalStore {
         ask: &OneShot<'_>,
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
+        announce: Announce<'_>,
     ) -> FerroResult<Check<ApprovedBy>> {
         let mut guard = self.lock();
         let inner: &mut Inner = &mut guard;
+
+        // 0. A key or vault cleared since the request authenticated, and a
+        // stale SSH target version, get nothing (see `check_scoped`).
+        if let Some(stale) = inner.stale(ask.key_id, ask.gens) {
+            return Ok(stale);
+        }
+        if let Some(ssh) = &ask.ssh {
+            if inner.is_stale(&ssh.target, &ssh.target_version) {
+                return Ok(Check::Superseded);
+            }
+        }
 
         // 1. Approved already, and not used yet: used now.
         if let Some(by) = inner.consume_create(ask.key_id, ask.fingerprint, now) {
@@ -1327,6 +1975,7 @@ impl ApprovalStore {
                     create: ask.create.clone(),
                     rotate: ask.rotate.clone(),
                     card: ask.card.clone(),
+                    ssh: ask.ssh.clone(),
                     method: ask
                         .target
                         .map(|(m, _, _)| truncate(m, MAX_METHOD_CHARS))
@@ -1349,19 +1998,29 @@ impl ApprovalStore {
                     expires: now + ttl,
                     max_minutes: 0,
                     max_item: ask.max_item.clone(),
+                    max_item_label: ask.max_item_label.clone(),
                     via: ask.via.clone(),
                 };
+                // An SSH command has no origin: `host` is the target.
+                let mut view = view;
+                if let Some(ssh) = &ask.ssh {
+                    view.scheme = "ssh".to_string();
+                    view.host = ssh.target.clone();
+                    view.port = ssh.port;
+                }
                 let (tx, rx) = watch::channel(Decision::Pending);
                 inner.pending.insert(
                     id,
                     Pending {
                         view: view.clone(),
-                        origin: None,
+                        scope: None,
                         fingerprint: Some(ask.fingerprint.to_string()),
                         link_digest,
                         tx,
                     },
                 );
+                // Announced under the lock the approval was inserted under.
+                announce(&view, &link);
                 (view, rx, Some(link))
             }
         };
@@ -1400,10 +2059,10 @@ impl ApprovalStore {
         }
     }
 
-    /// Use up the approved create that matches, if there is one. Called by a
-    /// request that was woken by the approval, and by [`check_create`].
-    ///
-    /// [`check_create`]: Self::check_create
+    /// Use up the approved create that matches, if there is one (the tests'
+    /// way to be the request that uses it; a woken request goes through
+    /// [`consume_woken`](Self::consume_woken)).
+    #[cfg(test)]
     pub fn consume_create(
         &self,
         key_id: &str,
@@ -1423,26 +2082,68 @@ impl ApprovalStore {
             .map(|p| p.view.kind)
     }
 
-    /// The grants that cover every one of `required` for the key at `origin`
-    /// (taken together, under one lock), or `None` when an item has no live
-    /// grant.
+    /// The grants that cover every one of `required` for the key in `scope`
+    /// (taken together, under one lock): `Ok(None)` when an item has no live
+    /// grant, and [`Stale`] when the key or the vault was cleared since `gens`
+    /// was captured, or the scope is an SSH target version that is not the
+    /// live one. All read under the same lock as the lookup, so a request
+    /// woken by an approval is never let through by a grant given after a
+    /// clear it did not see, and one whose approval a target change removed
+    /// is told the target changed, not that the approval is still pending.
     pub fn covering_grants(
         &self,
         key_id: &str,
-        origin: &Origin,
+        gens: Gens,
+        scope: &Scope,
         required: &Required,
         now: DateTime<Utc>,
-    ) -> Option<Vec<ApprovedBy>> {
+    ) -> Result<Option<Vec<ApprovedBy>>, Stale> {
         let inner = self.lock();
+        inner.stale_on_wake(key_id, gens, scope.ssh_target())?;
         let by = required
             .keys()
             .map(|item| {
                 inner
-                    .grant_for(key_id, origin, item, now)
+                    .grant_for(key_id, scope, item, now)
                     .map(Grant::approved_by)
             })
-            .collect::<Option<Vec<_>>>()?;
-        Some(distinct(by))
+            .collect::<Option<Vec<_>>>();
+        Ok(by.map(distinct))
+    }
+
+    /// [`covering_grants`](Self::covering_grants) without the stale-target
+    /// answer (`None` for it too), for the tests that look at grants alone.
+    #[cfg(test)]
+    pub fn grants_covering(
+        &self,
+        key_id: &str,
+        scope: &Scope,
+        required: &Required,
+        now: DateTime<Utc>,
+    ) -> Option<Vec<ApprovedBy>> {
+        let gens = self.generations(key_id);
+        self.covering_grants(key_id, gens, scope, required, now)
+            .unwrap_or(None)
+    }
+
+    /// [`consume_create`](Self::consume_create) for a request woken by the
+    /// approval of an operation on `ssh` (the SSH target and version, `None`
+    /// for another kind): the key's and the vault's generations and the
+    /// target's live version are read under the same lock as the consumption,
+    /// so a one-shot approved after a clear this request did not see is never
+    /// used by it, and one that a target change removed is reported as
+    /// [`Stale::Target`] and not as merely missing.
+    pub fn consume_woken(
+        &self,
+        key_id: &str,
+        gens: Gens,
+        fingerprint: &str,
+        ssh: Option<(&str, &str)>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ApprovedBy>, Stale> {
+        let mut inner = self.lock();
+        inner.stale_on_wake(key_id, gens, ssh)?;
+        Ok(inner.consume_create(key_id, fingerprint, now))
     }
 
     /// Approve `id`: a grant of `minutes` for every item of the approval,
@@ -1457,19 +2158,23 @@ impl ApprovalStore {
         now: DateTime<Utc>,
     ) -> Result<(PendingView, GrantView), ApproveError> {
         let mut inner = self.lock();
-        // Only a forward approval with a grant gives one: a create, a card
-        // use or a forward for every use is approved with `approve_create`.
+        // Only a forward or SSH approval with a grant gives one: a create, a
+        // card use, a forward for every use or an SSH one-shot is approved
+        // with `approve_create`.
         let Entry::Occupied(slot) = inner.pending.entry(id.to_string()) else {
             return Err(ApproveError::NotPending);
         };
         let open = slot.get();
-        let origin = match &open.origin {
-            Some(origin)
+        let scope = match &open.scope {
+            Some(scope)
                 if open.view.expires > now
-                    && open.view.kind == ApprovalKind::Forward
+                    && matches!(
+                        open.view.kind,
+                        ApprovalKind::Forward | ApprovalKind::SshExec
+                    )
                     && open.fingerprint.is_none() =>
             {
-                origin.clone()
+                scope.clone()
             }
             _ => return Err(ApproveError::NotPending),
         };
@@ -1490,20 +2195,20 @@ impl ApprovalStore {
             scheme: view.scheme.clone(),
             host: view.host.clone(),
             port: view.port,
+            ssh: view.ssh.as_ref().map(SshDetail::without_argv),
             approver: truncate(by.approver, 128),
             created: now,
             expires: now + ChronoDuration::minutes(i64::from(minutes)),
         };
         inner.denials.retain(|d| {
-            !(d.key_id == view.key_id
-                && d.origin == pending.origin
-                && grant.items.contains(&d.item))
+            !(d.key_id == view.key_id && d.scope == pending.scope && grant.items.contains(&d.item))
         });
         inner.grants.insert(
             grant.id.clone(),
             Grant {
+                covers: grant.items.iter().cloned().collect(),
                 view: grant.clone(),
-                origin,
+                scope,
                 via: by.via.to_string(),
             },
         );
@@ -1511,7 +2216,8 @@ impl ApprovalStore {
         Ok((pending.view, grant))
     }
 
-    /// Approve the create, rotate, card-use or every-use forward approval `id`: **one** operation, the one it was
+    /// Approve the create, rotate, card-use, every-use forward or `ssh_exec`
+    /// one-shot approval `id`: **one** operation, the one it was
     /// opened for, may now proceed. It replaces any denial of it, wakes the
     /// held requests, and is kept for `ttl` for a retry to use; the first
     /// request that matches uses it up. It never becomes a grant.
@@ -1536,6 +2242,7 @@ impl ApprovalStore {
                             | ApprovalKind::Rotate
                             | ApprovalKind::CardUse
                             | ApprovalKind::Forward
+                            | ApprovalKind::SshExec
                     ) =>
             {
                 fingerprint.clone()
@@ -1550,6 +2257,15 @@ impl ApprovalStore {
         inner.approved_creates.push(ApprovedCreate {
             key_id: pending.view.key_id.clone(),
             fingerprint,
+            ssh: pending
+                .view
+                .ssh
+                .as_ref()
+                .map(|s| (s.target.clone(), s.target_version.clone())),
+            view: PendingView {
+                ssh: pending.view.ssh.as_ref().map(SshDetail::without_argv),
+                ..pending.view.clone()
+            },
             until: now + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::zero()),
             by: ApprovedBy {
                 approval_id: pending.view.id.clone(),
@@ -1562,7 +2278,7 @@ impl ApprovalStore {
         Ok(pending.view)
     }
 
-    /// Deny `id`: its items are refused for the key and origin for `ttl`, and
+    /// Deny `id`: its items are refused for the key and scope for `ttl`, and
     /// the held requests are woken.
     pub fn deny(
         &self,
@@ -1584,7 +2300,7 @@ impl ApprovalStore {
             Some(fingerprint) => inner.denials.push(Denial {
                 key_id: pending.view.key_id.clone(),
                 item: create_denial_item(fingerprint),
-                origin: None,
+                scope: None,
                 until,
             }),
             None => {
@@ -1592,7 +2308,7 @@ impl ApprovalStore {
                     inner.denials.push(Denial {
                         key_id: pending.view.key_id.clone(),
                         item: need.item.clone(),
-                        origin: pending.origin.clone(),
+                        scope: pending.scope.clone(),
                         until,
                     });
                 }
@@ -1677,35 +2393,154 @@ impl ApprovalStore {
         )
     }
 
-    /// Remove every approval, grant and denial of one key.
+    /// The key's and the vault's lifecycle now ([`Gens`]).
+    pub fn generations(&self, key_id: &str) -> Gens {
+        self.lock().gens(key_id)
+    }
+
+    /// Remove every approval, grant and denial of one key (SSH ones too), and
+    /// count the clearing, in one step: a request that authenticated before it
+    /// is refused by [`Check::KeyChanged`].
     pub fn clear_key(&self, key_id: &str) -> Cleared {
-        self.drain(|k| k == key_id)
-    }
-
-    /// Remove every approval, grant and denial of every key.
-    pub fn clear_all(&self) -> Cleared {
-        self.drain(|_| true)
-    }
-
-    fn drain(&self, pick: impl Fn(&str) -> bool) -> Cleared {
         let mut inner = self.lock();
+        let gen = inner.key_gens.entry(key_id.to_string()).or_insert(0);
+        *gen = gen.wrapping_add(1);
+        Self::drain_locked(&mut inner, Decision::KeyChanged, |o| o.key_id == key_id)
+    }
+
+    /// Remove every approval, grant and denial of every key (SSH ones too),
+    /// and count the clearing, in one step: a request that authenticated
+    /// before it is refused by [`Check::VaultLocked`].
+    pub fn clear_all(&self) -> Cleared {
+        let mut inner = self.lock();
+        inner.vault_gen = inner.vault_gen.wrapping_add(1);
+        Self::drain_locked(&mut inner, Decision::VaultLocked, |_| true)
+    }
+
+    /// An SSH target was made, changed or deleted: `retired` is the version
+    /// it no longer has (`None` for a new target), `current` the version it
+    /// has now (`None` for a deleted one).
+    ///
+    /// All of it happens under one lock, so a request is either cleared with
+    /// the rest or turned away by [`Check::Superseded`]:
+    ///
+    /// * `current` is recorded as the target's live version (`None`: the
+    ///   target has none). A request for any other version of the target is
+    ///   stale, however long it was delayed: it is compared with the live
+    ///   version, not with a record of past ones.
+    /// * `retired` is `Some(v)` and not `current`: every approval, grant,
+    ///   denial and approved one-shot not yet used **of exactly that version
+    ///   of that target** is removed (the held requests are woken with
+    ///   [`Decision::Superseded`]). Entries of any other version stay.
+    ///
+    /// Callers settle one change at a time, in commit order
+    /// (`TargetStore::mutation_order`).
+    pub fn ssh_target_changed(
+        &self,
+        name: &str,
+        retired: Option<&str>,
+        current: Option<&str>,
+    ) -> Cleared {
+        let mut inner = self.lock();
+        // The change is settled: the live version below is the answer again.
+        inner.changing_targets.remove(name);
+        match current {
+            Some(version) => {
+                inner
+                    .live_targets
+                    .insert(name.to_string(), version.to_string());
+            }
+            None => {
+                inner.live_targets.remove(name);
+            }
+        }
+        match retired.filter(|v| Some(*v) != current) {
+            Some(version) => Self::drain_locked(&mut inner, Decision::Superseded, |o| {
+                o.ssh == Some((name, version))
+            }),
+            None => Cleared::default(),
+        }
+    }
+
+    /// Mark the SSH target `name` as being changed, before the target store
+    /// is: until the mark is dropped (or the change is settled by
+    /// [`ssh_target_changed`](Self::ssh_target_changed)) every check, wake-up
+    /// and consumption for any version of the target is refused as
+    /// [`Check::Superseded`] / [`Stale::Target`]. The target store publishes
+    /// the new version before the settlement records it as live, and a
+    /// request checked against the retired version in between would get
+    /// through without it. A mutation that fails leaves the live version as
+    /// it was: dropping the mark is all that happens then.
+    ///
+    /// Callers mark one change at a time (`TargetStore::mutation_order`).
+    pub fn ssh_target_in_transition(self: &Arc<Self>, name: &str) -> TransitionMark {
+        self.lock().changing_targets.insert(name.to_string());
+        TransitionMark {
+            store: self.clone(),
+            name: name.to_string(),
+        }
+    }
+
+    /// Record the version each SSH target has now, before any request is
+    /// served (a target not recorded has no live version: every request for
+    /// it is refused as [`Check::Superseded`]).
+    pub fn register_targets<'a>(&self, targets: impl IntoIterator<Item = (&'a str, String)>) {
+        let mut inner = self.lock();
+        for (name, version) in targets {
+            inner.live_targets.insert(name.to_string(), version);
+        }
+    }
+
+    /// How many requests are held on an approval now, over all keys.
+    #[cfg(test)]
+    pub fn held_requests(&self) -> usize {
+        self.lock().waiters.values().sum()
+    }
+
+    /// How many SSH targets have a live version on record.
+    #[cfg(test)]
+    pub fn live_target_count(&self) -> usize {
+        self.lock().live_targets.len()
+    }
+
+    /// Remove what `pick` says is its owner's (waking the held requests with
+    /// `wake`), under the lock the caller holds.
+    fn drain_locked(
+        inner: &mut Inner,
+        wake: Decision,
+        pick: impl Fn(&Owner<'_>) -> bool,
+    ) -> Cleared {
         let ids: Vec<String> = inner
             .pending
             .iter()
-            .filter(|(_, p)| pick(&p.view.key_id))
+            .filter(|(_, p)| {
+                pick(&Owner {
+                    key_id: &p.view.key_id,
+                    ssh: p
+                        .view
+                        .ssh
+                        .as_ref()
+                        .map(|s| (s.target.as_str(), s.target_version.as_str())),
+                })
+            })
             .map(|(id, _)| id.clone())
             .collect();
         let mut cleared = Cleared::default();
         for id in ids {
             if let Some(p) = inner.pending.remove(&id) {
-                let _ = p.tx.send(Decision::Expired);
+                let _ = p.tx.send(wake);
                 cleared.pending.push(p.view);
             }
         }
         let grant_ids: Vec<String> = inner
             .grants
             .iter()
-            .filter(|(_, g)| pick(&g.view.key_id))
+            .filter(|(_, g)| {
+                pick(&Owner {
+                    key_id: &g.view.key_id,
+                    ssh: g.scope.ssh_target(),
+                })
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in grant_ids {
@@ -1713,8 +2548,25 @@ impl ApprovalStore {
                 cleared.grants.push(g.view);
             }
         }
-        inner.denials.retain(|d| !pick(&d.key_id));
-        inner.approved_creates.retain(|a| !pick(&a.key_id));
+        inner.denials.retain(|d| {
+            !pick(&Owner {
+                key_id: &d.key_id,
+                ssh: d.scope.as_ref().and_then(Scope::ssh_target),
+            })
+        });
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.approved_creates)
+            .into_iter()
+            .partition(|a| {
+                pick(&Owner {
+                    key_id: &a.key_id,
+                    ssh: a.ssh.as_ref().map(|(t, v)| (t.as_str(), v.as_str())),
+                })
+            });
+        inner.approved_creates = kept;
+        cleared.approved = gone.into_iter().map(|a| a.view).collect();
+        cleared
+            .approved
+            .sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
         cleared
             .pending
             .sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
@@ -1771,20 +2623,45 @@ impl ApprovalStore {
         let _ = self.shutdown.send(true);
     }
 
-    /// Log once that nobody will hear about an approval.
-    fn warn_no_notifier_once(&self) -> bool {
-        !self.warned_no_notifier.swap(true, Ordering::Relaxed)
+    /// Note, once, that nobody will hear about an approval: the warning is
+    /// due. An atomic flip only, so it may run under the store's lock; it
+    /// never logs ([`log_due_warning`](Self::log_due_warning) does, after the
+    /// lock is released).
+    fn note_no_notifier_once(&self) {
+        if !self.warned_no_notifier.swap(true, Ordering::Relaxed) {
+            self.warn_due.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Log the warning [`note_no_notifier_once`](Self::note_no_notifier_once)
+    /// made due, if one is. Called by the gates after every call into the
+    /// store, never while its lock is held.
+    fn log_due_warning(&self) {
+        if self.warn_due.swap(false, Ordering::Relaxed) {
+            tracing::warn!(
+                "An approval is waiting but no notifier is configured: nobody is told. \
+                 Decide in the admin UI (Approvals) or with the admin API, or set up a notifier \
+                 (docs/notifications.md)."
+            );
+        }
     }
 }
 
+/// Whose an entry of the store is, for the places that clear entries.
+struct Owner<'a> {
+    key_id: &'a str,
+    /// The SSH target and target version of an SSH entry.
+    ssh: Option<(&'a str, &'a str)>,
+}
+
 impl Inner {
-    /// The live grant that covers `item` for the key at `origin`: when
+    /// The live grant that covers `item` for the key in `scope`: when
     /// several do, the one that lasts longest (then the smaller id), so that
     /// the same request always names the same grant.
     fn grant_for(
         &self,
         key_id: &str,
-        origin: &Origin,
+        scope: &Scope,
         item: &str,
         now: DateTime<Utc>,
     ) -> Option<&Grant> {
@@ -1792,9 +2669,9 @@ impl Inner {
             .values()
             .filter(|g| {
                 g.view.key_id == key_id
-                    && g.origin == *origin
+                    && g.scope == *scope
                     && g.view.expires > now
-                    && g.view.items.iter().any(|i| i == item)
+                    && g.covers.contains(item)
             })
             .max_by(|a, b| {
                 (a.view.expires, std::cmp::Reverse(&a.view.id))
@@ -1802,15 +2679,61 @@ impl Inner {
             })
     }
 
+    fn gens(&self, key_id: &str) -> Gens {
+        Gens {
+            key: self.key_gens.get(key_id).copied().unwrap_or(0),
+            vault: self.vault_gen,
+        }
+    }
+
+    /// `Some` refusal when the key or the vault was cleared after `gens` was
+    /// captured: [`Check::VaultLocked`] or [`Check::KeyChanged`].
+    fn stale<G>(&self, key_id: &str, gens: Gens) -> Option<Check<G>> {
+        if self.vault_gen != gens.vault {
+            Some(Check::VaultLocked)
+        } else if self.key_gens.get(key_id).copied().unwrap_or(0) != gens.key {
+            Some(Check::KeyChanged)
+        } else {
+            None
+        }
+    }
+
+    /// What changed since a woken request was checked: the vault, the key, or
+    /// the SSH target version (`ssh`), in that order.
+    fn stale_on_wake(
+        &self,
+        key_id: &str,
+        gens: Gens,
+        ssh: Option<(&str, &str)>,
+    ) -> Result<(), Stale> {
+        match self.stale::<()>(key_id, gens) {
+            Some(Check::VaultLocked) => return Err(Stale::Vault),
+            Some(_) => return Err(Stale::Key),
+            None => {}
+        }
+        match ssh {
+            Some((target, version)) if self.is_stale(target, version) => Err(Stale::Target),
+            _ => Ok(()),
+        }
+    }
+
+    /// Is this version of the SSH target not the one it has now (it changed,
+    /// or the target was deleted or is unknown, or it is being changed right
+    /// now)?
+    fn is_stale(&self, target: &str, version: &str) -> bool {
+        self.changing_targets.contains(target)
+            || self.live_targets.get(target).map(String::as_str) != Some(version)
+    }
+
     fn is_denied(
         &self,
         key_id: &str,
-        origin: Option<&Origin>,
+        scope: Option<&Scope>,
         item: &str,
         now: DateTime<Utc>,
     ) -> bool {
         self.denials.iter().any(|d| {
-            d.key_id == key_id && d.origin.as_ref() == origin && d.item == item && d.until > now
+            d.key_id == key_id && d.scope.as_ref() == scope && d.item == item && d.until > now
         })
     }
 
@@ -1913,6 +2836,10 @@ pub struct GateTrace {
     /// The decisions it got through on: set together with `passed`.
     pub by: Vec<ApprovedBy>,
     pub card: bool,
+    /// The gate refused because the vault was locked after the request
+    /// authenticated ([`Check::VaultLocked`]): the handler answers `503` and
+    /// does not lock (or unlock) the vault itself.
+    pub vault_changed: bool,
     /// The items the request's sessions inherit approval from (names).
     pub session_items: Vec<String>,
     /// The items the request's new sessions inherit approval from (names).
@@ -1942,6 +2869,10 @@ async fn wait_for_decision(
     wait: Duration,
 ) -> Waited {
     tokio::select! {
+        // Polled in the order written: a decision that is ready together with
+        // the timeout (or the shutdown) wins, so that an approval given in
+        // the last instant of the wait is used and not answered `pending`.
+        biased;
         // `Err`: the approval was dropped without a decision.
         r = rx.wait_for(|d| *d != Decision::Pending) => {
             Waited::Decision(r.map_or(Decision::Expired, |d| *d))
@@ -1967,10 +2898,9 @@ pub async fn gate(
     origin: &Origin,
     (required, limits): (&Required, &Limits),
 ) -> FerroResult<Passed> {
-    let cfg = &state.config.approval;
-    let store = &state.approvals;
     let ask = AskFor {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         origin,
         method,
@@ -1978,60 +2908,134 @@ pub async fn gate(
         request_id: &ctx.request_id,
         limits,
     };
-    match store.check(&ask, required, cfg, Utc::now())? {
-        Check::Granted(by) => Ok(Passed {
-            result: GateResult::GrantedByGrant,
-            by,
-        }),
+    let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
+    let run = || {
+        checked(state, || {
+            state
+                .approvals
+                .check(&ask, required, &state.config.approval, Utc::now(), &opened)
+        })
+    };
+    gate_grant(state, agent, &Scope::Http(origin.clone()), required, run).await
+}
+
+/// Run a call into the approval store, then log what it made due. The store
+/// calls the announcement under its lock, where nothing may log: the warning
+/// that nobody is told is only noted there, and written here, after the lock
+/// is released.
+fn checked<T>(state: &AppState, call: impl FnOnce() -> T) -> T {
+    let out = call();
+    state.approvals.log_due_warning();
+    out
+}
+
+/// What a check that does not hold the request answers: the decision that
+/// lets it through, or the refusal. An approval opened (or found) that the
+/// request is not held on is answered `approval_pending` with its id.
+fn settle<G>(check: Check<G>) -> FerroResult<G> {
+    match check {
+        Check::Granted(by) => Ok(by),
         Check::Denied => Err(FerroError::ApprovalDenied),
         Check::LimitReached => Err(FerroError::ApprovalLimitReached),
-        Check::Pending {
-            view,
-            created,
-            link,
-        } => {
-            if created {
-                announce(state, ctx, &view, link.as_ref());
-            }
+        Check::Superseded => Err(FerroError::SshTargetSuperseded),
+        Check::KeyChanged => Err(FerroError::AgentKeyChanged),
+        Check::VaultLocked => Err(FerroError::VaultLocked),
+        Check::Pending { view, .. } | Check::Wait { view, .. } => {
             Err(FerroError::ApprovalPending { id: view.id })
         }
+    }
+}
+
+/// What happens after the store has decided for a request a grant can cover:
+/// the grant, the refusal, or the hold and the re-check once approved. Shared
+/// by [`gate`] (a forward) and [`gate_ssh`] (an SSH command), which differ
+/// only in the [`Scope`].
+///
+/// `run` asks the store. It is called again, without waiting, whenever the
+/// approval the request held on is gone and the request was not told why
+/// (it expired, or the grant it was approved with was revoked or ran out
+/// before the request used it): the request is then asked like one that
+/// arrives now, and gets the answer the check gives, never the id of an
+/// approval that no longer exists.
+async fn gate_grant(
+    state: &Arc<AppState>,
+    agent: &AgentKey,
+    scope: &Scope,
+    required: &Required,
+    run: impl Fn() -> FerroResult<Check>,
+) -> FerroResult<Passed> {
+    let cfg = &state.config.approval;
+    let store = &state.approvals;
+    let granted = |by| Passed {
+        result: GateResult::GrantedByGrant,
+        by,
+    };
+    // The prompt of a new approval went out inside the check, under the
+    // store's lock ([`Announce`]).
+    let (view, rx, guard) = match run()? {
         Check::Wait {
-            view,
-            created,
-            link,
-            rx,
-            guard,
-        } => {
-            if created {
-                announce(state, ctx, &view, link.as_ref());
-            }
-            let waited = wait_for_decision(
-                rx,
-                store.shutdown.subscribe(),
-                Duration::from_secs(cfg.wait_secs),
-            )
-            .await;
-            drop(guard);
-            match waited {
-                Waited::Decision(Decision::Approved) => {
-                    // Re-check: the grant may have been revoked, or cleared
-                    // by a key change, in the instant since it was made.
-                    match store.covering_grants(&agent.id, origin, required, Utc::now()) {
-                        Some(by) => Ok(Passed {
-                            result: GateResult::ApprovedWhileWaiting,
-                            by,
-                        }),
-                        None => Err(FerroError::ApprovalPending { id: view.id }),
-                    }
-                }
-                Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
-                // Undecided, expired, cleared or the process stopping: the
-                // agent retries the same request.
-                Waited::Decision(_) | Waited::Timeout | Waited::Shutdown => {
-                    Err(FerroError::ApprovalPending { id: view.id })
-                }
+            view, rx, guard, ..
+        } => (view, rx, guard),
+        other => return settle(other).map(granted),
+    };
+    let waited = wait_for_decision(
+        rx,
+        store.shutdown.subscribe(),
+        Duration::from_secs(cfg.wait_secs),
+    )
+    .await;
+    drop(guard);
+    match waited {
+        Waited::Decision(Decision::Approved) => {
+            // Re-check: the grant may have been revoked, or cleared by a key
+            // change, in the instant since it was made. The target version
+            // being stale is read under the same lock: retirement removes the
+            // grant, and then the answer is that the target changed, not that
+            // the approval is pending.
+            match store.covering_grants(&agent.id, agent.gens, scope, required, Utc::now()) {
+                Ok(Some(by)) => Ok(Passed {
+                    result: GateResult::ApprovedWhileWaiting,
+                    by,
+                }),
+                // The grant is gone again (revoked, or it ran out): the
+                // approval it came from is used up, so the request asks anew.
+                Ok(None) => settle(run()?).map(granted),
+                Err(stale) => Err(stale.error()),
             }
         }
+        Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
+        // Cleared under the held request: its approval is gone, so no id is
+        // offered to approve.
+        Waited::Decision(Decision::Superseded) => Err(FerroError::SshTargetSuperseded),
+        Waited::Decision(Decision::KeyChanged) => Err(FerroError::AgentKeyChanged),
+        Waited::Decision(Decision::VaultLocked) => Err(FerroError::VaultLocked),
+        // Ran out and removed: asked again, as a request that arrives now.
+        Waited::Decision(Decision::Expired) => settle(run()?).map(granted),
+        // The wait ended with the approval undecided: the agent retries the
+        // same request, on the same approval, if it is still open; if it was
+        // removed meanwhile the request is asked again.
+        Waited::Decision(Decision::Pending) | Waited::Timeout => {
+            if store.get(&view.id, Utc::now()).is_some() {
+                Err(FerroError::ApprovalPending { id: view.id })
+            } else {
+                settle(run()?).map(granted)
+            }
+        }
+        // The process is stopping: nothing is asked again (no prompt, no
+        // lock, no vault call). An approval that is still open keeps its id;
+        // otherwise the request is told to retry once Ferrowarden is back.
+        Waited::Shutdown => still_open_or_shutting_down(store, view.id),
+    }
+}
+
+/// The answer of a request whose wait ended because the process is stopping:
+/// `approval_pending` with the id while the approval is open, otherwise a
+/// retryable [`FerroError::ShuttingDown`] without an approval id.
+fn still_open_or_shutting_down<T>(store: &ApprovalStore, id: String) -> FerroResult<T> {
+    if store.get(&id, Utc::now()).is_some() {
+        Err(FerroError::ApprovalPending { id })
+    } else {
+        Err(FerroError::ShuttingDown)
     }
 }
 
@@ -2043,48 +3047,99 @@ pub async fn gate(
 /// is used up), or the refusal: `approval_denied`, `approval_pending` (with the
 /// id to approve) or `approval_limit_reached`. No lock is held while the
 /// request waits.
-pub async fn gate_create(
+///
+/// `prerequisites` re-checks what makes the create impossible (the name is
+/// taken, the collection is not the one the fingerprint was made for): it
+/// runs under the lock before the first check, and again whenever this
+/// request is asked anew (it lost its approval to an identical one, or the
+/// approval expired), and its error is the answer: the winner may have
+/// created the credential already and a new approval could never be used. The returned
+/// guard is the lock that serializes creates and rotations, held from the
+/// moment the approval is used up, so that the loser's re-check sees what the
+/// winner wrote.
+pub async fn gate_create<PF>(
     state: &Arc<AppState>,
     agent: &AgentKey,
     ctx: &RequestContext,
     fingerprint: &str,
     detail: &CreateDetail,
-) -> FerroResult<ApprovedBy> {
+    prerequisites: impl Fn() -> PF,
+) -> FerroResult<(ApprovedBy, OneAtATime)>
+where
+    PF: std::future::Future<Output = FerroResult<()>>,
+{
     let ask = CreateAsk {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         request_id: &ctx.request_id,
         fingerprint,
         detail,
     };
-    let check = state
-        .approvals
-        .check_create(&ask, &state.config.approval, Utc::now())?;
-    gate_one_shot(state, agent, ctx, fingerprint, check).await
+    let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
+    let run = || {
+        checked(state, || {
+            state
+                .approvals
+                .check_create(&ask, &state.config.approval, Utc::now(), &opened)
+        })
+    };
+    gate_one_shot(
+        state,
+        agent,
+        fingerprint,
+        None,
+        || state.create_lock.clone().lock_owned(),
+        prerequisites,
+        run,
+    )
+    .await
 }
 
 /// The approval gate of `POST /v1/credentials/{name}/rotate`: the same as
 /// [`gate_create`], for starting a rotation. Runs before anything is
 /// generated or written. Committing and aborting do not come here: the
 /// approval of the start covered the rotation.
-pub async fn gate_rotate(
+///
+/// `prerequisites` and the returned guard are those of [`gate_create`]; here
+/// the prerequisite is that no rotation of the item is pending.
+pub async fn gate_rotate<PF>(
     state: &Arc<AppState>,
     agent: &AgentKey,
     ctx: &RequestContext,
     fingerprint: &str,
     detail: &RotateDetail,
-) -> FerroResult<ApprovedBy> {
+    prerequisites: impl Fn() -> PF,
+) -> FerroResult<(ApprovedBy, OneAtATime)>
+where
+    PF: std::future::Future<Output = FerroResult<()>>,
+{
     let ask = RotateAsk {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         request_id: &ctx.request_id,
         fingerprint,
         detail,
     };
-    let check = state
-        .approvals
-        .check_rotate(&ask, &state.config.approval, Utc::now())?;
-    gate_one_shot(state, agent, ctx, fingerprint, check).await
+    let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
+    let run = || {
+        checked(state, || {
+            state
+                .approvals
+                .check_rotate(&ask, &state.config.approval, Utc::now(), &opened)
+        })
+    };
+    gate_one_shot(
+        state,
+        agent,
+        fingerprint,
+        None,
+        || state.create_lock.clone().lock_owned(),
+        prerequisites,
+        run,
+    )
+    .await
 }
 
 /// The approval gate of a forward request that uses a payment card. Runs
@@ -2106,6 +3161,7 @@ pub async fn gate_card_use(
     let fingerprint = request.fingerprint;
     let ask = CardAsk {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         request_id: &ctx.request_id,
         fingerprint,
@@ -2114,10 +3170,15 @@ pub async fn gate_card_use(
         url: request.url,
         detail: request.detail,
     };
-    let check = state
-        .approvals
-        .check_card_use(&ask, &state.config.approval, Utc::now())?;
-    gate_one_shot(state, agent, ctx, fingerprint, check).await
+    let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
+    let run = || {
+        checked(state, || {
+            state
+                .approvals
+                .check_card_use(&ask, &state.config.approval, Utc::now(), &opened)
+        })
+    };
+    gate_reopening(state, agent, fingerprint, None, run).await
 }
 
 /// The approval gate of a forward request with an item that needs approval
@@ -2135,6 +3196,7 @@ pub async fn gate_forward_once(
 ) -> FerroResult<ApprovedBy> {
     let ask = OnceAsk {
         key_id: &agent.id,
+        gens: agent.gens,
         key_name: &agent.name,
         request_id: &ctx.request_id,
         fingerprint: request.fingerprint,
@@ -2145,69 +3207,295 @@ pub async fn gate_forward_once(
         limits: request.limits,
         global_max: state.config.approval.max_grant_minutes,
     };
-    let check = state
-        .approvals
-        .check_forward_once(&ask, &state.config.approval, Utc::now())?;
-    gate_one_shot(state, agent, ctx, request.fingerprint, check).await
+    let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
+    let run = || {
+        checked(state, || {
+            state
+                .approvals
+                .check_forward_once(&ask, &state.config.approval, Utc::now(), &opened)
+        })
+    };
+    gate_reopening(state, agent, request.fingerprint, None, run).await
 }
 
-/// What happens after the store has decided for a one-shot operation.
-async fn gate_one_shot(
+/// The SSH command a gate decides on.
+pub struct SshGateRequest<'a> {
+    /// What the human decides on. Its `argv` is present exactly when the
+    /// approval is a one-shot ([`SshGateRequest::one_shot`]).
+    pub detail: &'a SshDetail,
+    /// Identifies this one request (`ssh::approval::fingerprint`).
+    pub fingerprint: &'a str,
+    /// The credentials that need approval, with the reasons.
+    pub required: &'a Required,
+    /// Every credential of the request, each as `(label, item)`: the label
+    /// is how it is named (`item`, or `item:username` for a placeholder with
+    /// a selector), the item is the vault item's name, which is what the
+    /// reasons and the caps are keyed by. The one-shot lists them all.
+    pub credentials: &'a [(String, String)],
+    pub limits: &'a Limits,
+}
+
+/// Does an SSH command need the approval of exactly this request (used up by
+/// it, never a grant)? A write rule does, and so does a credential whose cap
+/// is `0` (every use needs approval). The one place that decides the shape:
+/// the handler builds the prompt by it and [`gate_ssh`] gates by it.
+pub fn ssh_one_shot(
+    write_rule: bool,
+    required: &Required,
+    limits: &Limits,
+    global_max: u32,
+) -> bool {
+    write_rule || limits.every_use(required, global_max)
+}
+
+/// The approval gate of `POST /v1/ssh/exec`. Runs after every other check and
+/// **before anything is fetched or any connection is opened**, like [`gate`]
+/// and [`gate_card_use`]: the request is held, and only a person's approval
+/// lets it go on.
+///
+/// Two shapes (see the module comment): a write rule or a credential that
+/// needs approval for every use is a one-shot, approved for exactly this
+/// request and used up by it; any other request gets a grant for this key,
+/// these credentials, this target and this profile. Returns how the request
+/// got through and on which decision, or the refusal: `approval_denied`,
+/// `approval_pending` (with the id to approve) or `approval_limit_reached`.
+/// No lock is held while the request waits.
+pub async fn gate_ssh(
     state: &Arc<AppState>,
     agent: &AgentKey,
     ctx: &RequestContext,
+    request: &SshGateRequest<'_>,
+) -> FerroResult<Passed> {
+    let cfg = &state.config.approval;
+    let global = cfg.max_grant_minutes;
+    if ssh_one_shot(
+        request.detail.write_rule,
+        request.required,
+        request.limits,
+        global,
+    ) {
+        // Listed by label, with the reasons of the item behind it: a
+        // placeholder `registry:username` is `registry`'s approval.
+        let items = request
+            .credentials
+            .iter()
+            .map(|(label, item)| ApprovalNeed {
+                item: label.clone(),
+                reasons: request.required.get(item).copied().unwrap_or_default(),
+            })
+            .collect();
+        let ask = SshOnceAsk {
+            key_id: &agent.id,
+            gens: agent.gens,
+            key_name: &agent.name,
+            request_id: &ctx.request_id,
+            fingerprint: request.fingerprint,
+            detail: request.detail,
+            items,
+            // Only the credentials that need approval: a cap decides for
+            // those, and a free credential's cap (`0` or not) decides nothing.
+            cap_rows: request
+                .credentials
+                .iter()
+                .map(|(label, item)| (label.as_str(), item.as_str()))
+                .filter(|(_, item)| request.required.contains_key(*item))
+                .collect(),
+            limits: request.limits,
+            global_max: global,
+        };
+        let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
+        let run = || {
+            checked(state, || {
+                state
+                    .approvals
+                    .check_ssh_once(&ask, cfg, Utc::now(), &opened)
+            })
+        };
+        let ssh = Some((
+            request.detail.target.as_str(),
+            request.detail.target_version.as_str(),
+        ));
+        let by = gate_reopening(state, agent, request.fingerprint, ssh, run).await?;
+        return Ok(Passed {
+            result: GateResult::OneShot,
+            by: vec![by],
+        });
+    }
+    let ask = SshAsk {
+        key_id: &agent.id,
+        gens: agent.gens,
+        key_name: &agent.name,
+        request_id: &ctx.request_id,
+        detail: request.detail,
+        limits: request.limits,
+    };
+    let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
+    let run = || {
+        checked(state, || {
+            state
+                .approvals
+                .check_ssh(&ask, request.required, cfg, Utc::now(), &opened)
+        })
+    };
+    gate_grant(state, agent, &request.detail.scope(), request.required, run).await
+}
+
+/// Keeps the answer of a prerequisite, and notes in `found` that it was the
+/// vault being locked. A [`FerroError::VaultLocked`] that comes out of a gate
+/// is the gate's own (the vault was locked and unlocked since the request
+/// authenticated, so nothing is relocked) unless a prerequisite raised it:
+/// that one found the backend locked, and the caller says so
+/// (`AppState::set_locked`) like any other request does.
+pub fn note_lock_found<T>(found: &AtomicBool, result: FerroResult<T>) -> FerroResult<T> {
+    if matches!(result, Err(FerroError::VaultLocked)) {
+        found.store(true, Ordering::SeqCst);
+    }
+    result
+}
+
+/// The lock that serializes the creation of credentials and the starting of
+/// rotations, held by a request from the moment its approval is used up
+/// ([`gate_create`], [`gate_rotate`]).
+pub type OneAtATime = tokio::sync::OwnedMutexGuard<()>;
+
+/// [`gate_one_shot`] for the kinds that need nothing of the request when
+/// their approval is lost to an identical one: they are asked again.
+async fn gate_reopening(
+    state: &Arc<AppState>,
+    agent: &AgentKey,
     fingerprint: &str,
-    check: Check<ApprovedBy>,
+    ssh: Option<(&str, &str)>,
+    run: impl Fn() -> FerroResult<Check<ApprovedBy>>,
 ) -> FerroResult<ApprovedBy> {
+    gate_one_shot(
+        state,
+        agent,
+        fingerprint,
+        ssh,
+        || std::future::ready(()),
+        || std::future::ready(Ok(())),
+        run,
+    )
+    .await
+    .map(|(by, ())| by)
+}
+
+/// What happens for a one-shot operation: `run` asks the store (and opens the
+/// approval, announced under the store's lock), and the request is held until
+/// it is decided.
+///
+/// `run` is called again, without waiting, when the approval the request held
+/// on is gone and the request was not told why, so that it is asked like any
+/// other request and never answered with the id of an approval that no longer
+/// exists:
+///
+/// * it was woken by an approval that another request (an identical retry)
+///   used up first, after `prerequisites` was checked: that is for an
+///   operation that can no longer be done once the winner did it (a create
+///   whose name is taken, a rotation already started), and its error is then
+///   the answer. The others pass `|| Ok(())`;
+/// * it expired, or was removed without a decision.
+///
+/// The answer is what the check gives: a new approval within the limits,
+/// announced as usual (`approval_pending` with the **new** id),
+/// `approval_limit_reached`, `approval_denied`. An approval that is still
+/// open when the wait ends keeps its id.
+///
+/// `hold` takes the lock the operation runs under, before the approval is
+/// used up: the loser of two identical requests then runs its prerequisites
+/// after the winner has finished. Its guard is returned with the decision.
+async fn gate_one_shot<H, HF, PF>(
+    state: &Arc<AppState>,
+    agent: &AgentKey,
+    fingerprint: &str,
+    // The SSH target and version of an `ssh_exec` one-shot.
+    ssh: Option<(&str, &str)>,
+    hold: impl Fn() -> HF,
+    prerequisites: impl Fn() -> PF,
+    run: impl Fn() -> FerroResult<Check<ApprovedBy>>,
+) -> FerroResult<(ApprovedBy, H)>
+where
+    HF: std::future::Future<Output = H>,
+    PF: std::future::Future<Output = FerroResult<()>>,
+{
     let cfg = &state.config.approval;
     let store = &state.approvals;
-    match check {
-        Check::Granted(by) => Ok(by),
-        Check::Denied => Err(FerroError::ApprovalDenied),
-        Check::LimitReached => Err(FerroError::ApprovalLimitReached),
-        Check::Pending {
-            view,
-            created,
-            link,
-        } => {
-            if created {
-                announce(state, ctx, &view, link.as_ref());
-            }
-            Err(FerroError::ApprovalPending { id: view.id })
-        }
+    // The request asks again (it holds no lock yet). The caller's lock is
+    // taken before the check, so an approved operation is used up only by
+    // a request that holds it: a request that loses the race finds the
+    // winner's work done when it checks the prerequisites.
+    let again = || async {
+        let held = hold().await;
+        // The operation may have been done meanwhile by a request that used
+        // the approval: then that is the answer, not a new approval that
+        // could never be used.
+        prerequisites().await?;
+        let by = settle(run()?)?;
+        FerroResult::Ok((by, held))
+    };
+    // The prompt of a new approval went out inside the check, under the
+    // store's lock ([`Announce`]). The caller's lock is held for the check
+    // only: never while the request waits for a person. What makes the
+    // operation impossible is checked under it first, so that a request that
+    // cannot be done opens no prompt (the name may have been taken since the
+    // handler looked).
+    let held = hold().await;
+    prerequisites().await?;
+    let (view, rx, guard) = match run()? {
         Check::Wait {
-            view,
-            created,
-            link,
-            rx,
-            guard,
+            view, rx, guard, ..
         } => {
-            if created {
-                announce(state, ctx, &view, link.as_ref());
-            }
-            let waited = wait_for_decision(
-                rx,
-                store.shutdown.subscribe(),
-                Duration::from_secs(cfg.wait_secs),
-            )
-            .await;
-            drop(guard);
-            match waited {
-                Waited::Decision(Decision::Approved) => {
-                    // The approval is for one operation: whoever gets to it
-                    // first uses it up. If another request (an identical
-                    // retry) was first, or the key was changed in the
-                    // instant since, this one asks again.
-                    store
-                        .consume_create(&agent.id, fingerprint, Utc::now())
-                        .ok_or(FerroError::ApprovalPending { id: view.id })
+            drop(held);
+            (view, rx, guard)
+        }
+        other => {
+            let by = settle(other)?;
+            return Ok((by, held));
+        }
+    };
+    let waited = wait_for_decision(
+        rx,
+        store.shutdown.subscribe(),
+        Duration::from_secs(cfg.wait_secs),
+    )
+    .await;
+    drop(guard);
+    match waited {
+        Waited::Decision(Decision::Approved) => {
+            // The approval is for one operation: whoever gets to it first
+            // uses it up. If the key was changed in the instant since, this
+            // one asks again. An SSH one-shot whose target version stopped
+            // being the live one meanwhile (the retirement removed the
+            // approval) is told so, read under the same lock as the
+            // consumption.
+            let held = hold().await;
+            match store.consume_woken(&agent.id, agent.gens, fingerprint, ssh, Utc::now()) {
+                Ok(Some(by)) => Ok((by, held)),
+                // Another request (an identical one) used it up first, and
+                // nothing is stale: if the operation cannot be done any more
+                // that is the answer, otherwise this one is asked again, as
+                // a request that arrives now.
+                Ok(None) => {
+                    prerequisites().await?;
+                    settle(run()?).map(|by| (by, held))
                 }
-                Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
-                Waited::Decision(_) | Waited::Timeout | Waited::Shutdown => {
-                    Err(FerroError::ApprovalPending { id: view.id })
-                }
+                Err(stale) => Err(stale.error()),
             }
         }
+        Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
+        Waited::Decision(Decision::Superseded) => Err(FerroError::SshTargetSuperseded),
+        Waited::Decision(Decision::KeyChanged) => Err(FerroError::AgentKeyChanged),
+        Waited::Decision(Decision::VaultLocked) => Err(FerroError::VaultLocked),
+        Waited::Decision(Decision::Expired) => again().await,
+        Waited::Decision(Decision::Pending) | Waited::Timeout => {
+            if store.get(&view.id, Utc::now()).is_some() {
+                Err(FerroError::ApprovalPending { id: view.id })
+            } else {
+                again().await
+            }
+        }
+        // The process is stopping: see `gate_grant`.
+        Waited::Shutdown => still_open_or_shutting_down(store, view.id),
     }
 }
 
@@ -2215,15 +3503,15 @@ async fn gate_one_shot(
 /// nobody will be told. The notifier turns the event into the prompt; it gets
 /// the link, which carries the approval's own token, in a copy of the event
 /// that no sink, buffer or metric ever sees ([`EventLog::emit_with_link`]).
-fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView, token: Option<&LinkToken>) {
-    if !state.notify.snapshot().enabled() && state.approvals.warn_no_notifier_once() {
-        tracing::warn!(
-            "An approval is waiting but no notifier is configured: nobody is told. \
-             Decide in the admin UI (Approvals) or with the admin API, or set up a notifier \
-             (docs/notifications.md)."
-        );
+///
+/// Runs under the approval store's lock, so it never logs: the warning is
+/// only noted as due, and the gate logs it once the store call returns
+/// ([`checked`]).
+fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView, token: &LinkToken) {
+    if !state.notify.snapshot().enabled() {
+        state.approvals.note_no_notifier_once();
     }
-    let link = token.and_then(|t| state.config.ui.approval_link(&view.id, t.as_str()));
+    let link = state.config.ui.approval_link(&view.id, token.as_str());
     state
         .events
         .emit_with_link(requested_event(ctx, view), link);
@@ -2231,13 +3519,47 @@ fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView, token: O
 
 // ── Events ────────────────────────────────────────────────────────────────────
 
-fn reasons_json(items: &[ApprovalNeed]) -> Value {
-    Value::Object(
-        items
-            .iter()
-            .map(|n| (n.item.clone(), json!(n.reasons.names())))
-            .collect(),
-    )
+/// The `reasons` of an approval event: item -> why it needs approval. Listed
+/// in order while the object stays within `budget` bytes of JSON; the second
+/// value is how many items were left out. The names are the agent's or the
+/// operator's and can be long (128 characters of four bytes each is 512
+/// bytes, and an item can be named in both `credentials` and here), so the
+/// count alone does not bound the event.
+fn reasons_within(items: &[ApprovalNeed], budget: usize) -> (Value, usize) {
+    // `{` and `}`, then each entry and the comma before all but the first.
+    let mut used = 2;
+    let mut shown = serde_json::Map::new();
+    for n in items {
+        let names = json!(n.reasons.names());
+        // `"name":[...]`: the name as JSON, the colon, the array.
+        let len = Value::String(n.item.clone()).to_string().len()
+            + 1
+            + names.to_string().len()
+            + usize::from(!shown.is_empty());
+        if used + len > budget {
+            break;
+        }
+        used += len;
+        shown.insert(n.item.clone(), names);
+    }
+    let omitted = items.len() - shown.len();
+    (Value::Object(shown), omitted)
+}
+
+/// `event` with the `reasons` of `items`, bounded by what is left of one UDP
+/// datagram once the rest of the event and the syslog envelope are counted
+/// ([`EVENT_RESERVE`]), and `reasons_omitted` (a count) when any were left
+/// out. Last, after every other member is set, so that the rest is counted.
+fn with_reasons(event: SecurityEvent, items: &[ApprovalNeed]) -> SecurityEvent {
+    let so_far = serde_json::to_string(&event).map_or(usize::MAX, |s| s.len());
+    let budget = MAX_UDP_DATAGRAM.saturating_sub(so_far.saturating_add(EVENT_RESERVE));
+    let (reasons, omitted) = reasons_within(items, budget);
+    let event = event.detail("reasons", reasons);
+    if omitted > 0 {
+        event.detail("reasons_omitted", omitted)
+    } else {
+        event
+    }
 }
 
 /// `approval_requested`: key, items and why, method, host, path (no query),
@@ -2252,6 +3574,25 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
         .detail("kind", v.kind.as_str())
         .detail("approval_id", v.id.as_str())
         .detail("expires_at", rfc3339(v.expires));
+    // An SSH command: the target, which rule (its place and program, never
+    // its text, which can hold a literal argument), the profile, and whether
+    // approving covers this one command. Never the argv, the host or the user.
+    if let Some(ssh) = &v.ssh {
+        let mut event = event
+            .detail_str("target", crate::ssh::targets::name_for_event(&ssh.target))
+            .detail("rule_index", ssh.rule_index)
+            .detail_str("rule_program", &ssh.program)
+            .detail("write_rule", ssh.write_rule)
+            .detail("max_minutes", v.max_minutes)
+            .detail("one_shot", v.is_one_shot());
+        if let Some(profile) = &ssh.profile {
+            event = event.detail_str("profile", profile);
+        }
+        if let Some(item) = &v.max_item {
+            event = event.detail_str("max_minutes_credential", item);
+        }
+        return with_reasons(event, &v.items);
+    }
     event = match (&v.create, &v.rotate, &v.card) {
         // A create asks about what will be made: no request to a target.
         (Some(create), _, _) => event.detail("create", create.to_json()),
@@ -2267,7 +3608,6 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
             let mut event = event
                 .method(&v.method)
                 .url(&v.url)
-                .detail("reasons", reasons_json(&v.items))
                 .detail("host", v.host.as_str())
                 .detail("path", v.path())
                 .detail("max_minutes", v.max_minutes)
@@ -2281,7 +3621,7 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
                     Value::Array(v.via.iter().map(SessionVia::to_json).collect()),
                 );
             }
-            event
+            with_reasons(event, &v.items)
         }
     };
     event
@@ -2307,6 +3647,10 @@ pub enum ClearCause {
     KeyRevoke,
     KeyPolicyChange,
     VaultLock,
+    /// An SSH target was changed (its version is not the one approved).
+    SshTargetChange,
+    /// An SSH target was deleted.
+    SshTargetDelete,
 }
 
 impl ClearCause {
@@ -2315,12 +3659,19 @@ impl ClearCause {
             ClearCause::KeyRevoke => "key_revoke",
             ClearCause::KeyPolicyChange => "key_policy_change",
             ClearCause::VaultLock => "vault_lock",
+            ClearCause::SshTargetChange => "ssh_target_change",
+            ClearCause::SshTargetDelete => "ssh_target_delete",
         }
     }
 }
 
 fn record_cleared(state: &AppState, cleared: Cleared, cause: ClearCause) {
     for v in &cleared.pending {
+        state.events.emit(expired_event(v, cause.as_str()));
+    }
+    // An approved one-shot nobody used: its removal is recorded like a
+    // pending approval's, so that every approval can be followed to its end.
+    for v in &cleared.approved {
         state.events.emit(expired_event(v, cause.as_str()));
     }
     for g in &cleared.grants {
@@ -2342,6 +3693,23 @@ pub fn clear_key(state: &AppState, key_id: &str, cause: ClearCause) {
     record_cleared(state, state.approvals.clear_key(key_id), cause);
 }
 
+/// An SSH target was made, changed or deleted: `retired` is the version it no
+/// longer has, `current` the one it has now ([`ApprovalStore::ssh_target_changed`]).
+/// The retired version's approvals and grants (of every key, and only that
+/// version's) are removed and each is recorded with `cause`; a grant's `host`
+/// detail is the target's name. `current` becomes the target's live version:
+/// a request for any other version is refused, however long it was delayed.
+pub fn ssh_target_changed(
+    state: &AppState,
+    name: &str,
+    retired: Option<&str>,
+    current: Option<&str>,
+    cause: ClearCause,
+) {
+    let cleared = state.approvals.ssh_target_changed(name, retired, current);
+    record_cleared(state, cleared, cause);
+}
+
 /// Remove every approval and grant of every key (the vault was locked) and
 /// record each.
 pub fn clear_all(state: &AppState, cause: ClearCause) {
@@ -2361,7 +3729,8 @@ pub fn sweep_once(state: &AppState, now: DateTime<Utc>) {
                 .key_named(&g.key_id, &g.key_name)
                 .credentials(&g.items)
                 .detail("grant_id", g.id.as_str())
-                .detail("approval_id", g.approval_id.as_str()),
+                .detail("approval_id", g.approval_id.as_str())
+                .detail("host", g.host.as_str()),
         );
     }
 }

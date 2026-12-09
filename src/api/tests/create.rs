@@ -420,16 +420,27 @@ async fn two_identical_requests_held_on_one_approval_create_one_credential() {
     let b = s.spawn_create(&token, body_for(NAME));
     // One approval (the second request reused the first's)...
     let open = s.wait_for_pending(1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_held_requests(&s.state, 2).await;
     assert_eq!(s.pending().len(), 1);
     assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
     s.decide(&open[0].id, "approve", None).await;
 
-    // ...so one request used it and the other did not: one credential.
+    // ...so one request used it and the other did not: one credential. The
+    // one that lost finds the name taken by the winner: it is told so
+    // (`credential_exists`), not offered an approval that could never be
+    // used, and never the id of the one that is used up.
     let (ra, rb) = (a.await.unwrap(), b.await.unwrap());
-    let mut codes = [ra.0.as_u16(), rb.0.as_u16()];
-    codes.sort_unstable();
-    assert_eq!(codes[0], 201, "{ra:?} {rb:?}");
+    let (won, lost) = if ra.0 == StatusCode::CREATED {
+        (ra, rb)
+    } else {
+        (rb, ra)
+    };
+    assert_eq!(won.0, StatusCode::CREATED, "{won:?} {lost:?}");
+    assert_eq!(lost.0, StatusCode::CONFLICT, "{lost:?}");
+    assert_eq!(lost.1["code"], "credential_exists");
+    assert!(lost.1.get("approval_id").is_none(), "{lost:?}");
+    assert!(s.pending().is_empty(), "no approval was reopened");
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
     assert_eq!(fake(&s.state).created().len(), 1);
     assert_eq!(fake(&s.state).create_calls(), 1);
 }
@@ -509,8 +520,12 @@ async fn revoking_the_key_clears_its_create_approvals() {
     let (st, _) = admin(&s.app, "DELETE", &format!("/v1/admin/keys/{id}"), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(s.pending().is_empty());
+    // The held request is told why, not offered the id of the approval that
+    // was removed.
     let (st, resp) = held.await.unwrap();
-    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["code"], "key_changed");
+    assert!(resp.get("approval_id").is_none(), "{resp}");
     assert_eq!(fake(&s.state).create_calls(), 0);
 }
 
@@ -833,9 +848,10 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let guard = s.state.create_lock.lock().await;
     let held = s.spawn_create(token, body_for(NAME));
     let open = s.wait_for_pending(1).await;
+    // Taken once the request waits (it holds the lock only for its check).
+    let guard = s.state.create_lock.lock().await;
     assert_eq!(s.decide(&open[0].id, "approve", None).await.0, 200);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(!held.is_finished());
@@ -1062,4 +1078,143 @@ async fn a_vault_that_cannot_be_read_while_the_create_waited_writes_nothing() {
     .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{r}");
     assert_eq!(fake(&s.state).create_calls(), 0, "nothing was written");
+}
+
+#[tokio::test]
+async fn a_held_create_whose_approval_expired_is_asked_again_with_the_new_id() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_create(&token, body_for(NAME));
+    let old = s.wait_for_pending(1).await[0].id.clone();
+    crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(1));
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approval_pending");
+    let new = resp["approval_id"].as_str().unwrap();
+    assert_ne!(new, old, "the id of an approval that is gone");
+    assert_eq!(s.pending()[0].id, new);
+    assert_eq!(fake(&s.state).create_calls(), 0);
+}
+
+// ── The gate asks again (round 6) ────────────────────────────────────────────
+
+/// A held create whose approval expired, with `change` run on the vault just
+/// before it is asked again. Returns its answer.
+async fn expired_then_changed(
+    s: &Setup,
+    token: &str,
+    change: impl FnOnce(),
+) -> (StatusCode, serde_json::Value) {
+    let held = s.spawn_create(token, body_for(NAME));
+    s.wait_for_pending(1).await;
+    change();
+    crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(1));
+    held.await.unwrap()
+}
+
+#[tokio::test]
+async fn a_backend_lock_found_by_a_prerequisite_locks_the_vault_and_clears_approvals() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    assert!(!s.state.is_locked().await);
+    let (st, r) = expired_then_changed(&s, &token, || fake(&s.state).set_locked(true)).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{r}");
+    assert_eq!(r["error"], "Vault is locked");
+    assert!(r.get("approval_id").is_none(), "{r}");
+    assert!(
+        s.state.is_locked().await,
+        "the lock the prerequisite found is noted like any other"
+    );
+    assert!(s.pending().is_empty());
+    assert_eq!(fake(&s.state).create_calls(), 0);
+}
+
+#[tokio::test]
+async fn a_stale_generation_refusal_does_not_relock_a_vault_unlocked_since() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_create(&token, body_for(NAME));
+    s.wait_for_pending(1).await;
+    // Locked (every approval is cleared and the held request woken) and
+    // unlocked again before the request runs.
+    s.state.set_locked("vault_locked").await;
+    s.state.set_unlocked().await;
+    let (st, r) = held.await.unwrap();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{r}");
+    assert!(
+        !s.state.is_locked().await,
+        "the vault was unlocked since: the stale refusal does not lock it"
+    );
+}
+
+#[tokio::test]
+async fn a_name_taken_after_the_early_check_is_answered_before_any_prompt() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    // The request passes its early checks and waits for the create lock.
+    let guard = s.state.create_lock.lock().await;
+    let held = s.spawn_create(&token, body_for(NAME));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!held.is_finished());
+    // The name is taken in that window.
+    fake(&s.state).add_item(NAME, &["http://127.0.0.1:9"]);
+    drop(guard);
+    let (st, r) = held.await.unwrap();
+    assert_eq!(st, StatusCode::CONFLICT, "{r}");
+    assert_eq!(r["code"], "credential_exists");
+    assert!(s.pending().is_empty(), "no approval was opened");
+    assert!(events_of(&s.state, "approval_requested").is_empty());
+    assert_eq!(fake(&s.state).create_calls(), 0);
+}
+
+#[tokio::test]
+async fn a_collection_changed_while_the_create_waited_is_not_asked_again() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let (st, r) = expired_then_changed(&s, &token, || {
+        let ManagedState::Usable(mut other) = usable() else {
+            unreachable!()
+        };
+        other.id = "another-collection".to_string();
+        fake(&s.state).set_managed(ManagedState::Usable(other));
+    })
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("managed collection changed"),
+        "{r}"
+    );
+    assert!(s.pending().is_empty(), "no approval for the old collection");
+    assert_eq!(fake(&s.state).create_calls(), 0);
+}
+
+#[tokio::test]
+async fn a_collection_turned_off_while_the_create_waited_is_not_asked_again() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let (st, r) = expired_then_changed(&s, &token, || {
+        fake(&s.state).set_managed(ManagedState::Off);
+    })
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{r}");
+    assert_eq!(r["code"], "credential_create_disabled");
+    assert!(s.pending().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_while_a_create_waits_answers_the_open_approval_and_opens_nothing() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_create(&token, body_for(NAME));
+    let id = s.wait_for_pending(1).await[0].id.clone();
+    s.state.approvals.shutdown();
+    let (st, r) = held.await.unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "{r}");
+    assert_eq!(r["code"], "approval_pending");
+    assert_eq!(r["approval_id"], id.as_str());
+    assert_eq!(s.pending().len(), 1, "nothing new was opened");
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
 }

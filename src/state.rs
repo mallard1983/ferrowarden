@@ -26,6 +26,12 @@ pub struct AgentKey {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// What this key may do.
     pub policy: KeyPolicy,
+    /// How many times the key's approvals, and all approvals, had been
+    /// cleared when this snapshot of the key was taken
+    /// ([`crate::approvals::Gens`]). Filled by [`AppState::authenticate`] and
+    /// [`AppState::live_key`], under the lock the key ring is read with; the
+    /// entries of the key ring itself carry the default.
+    pub gens: crate::approvals::Gens,
 }
 
 /// Lock state of the vault.
@@ -180,6 +186,13 @@ impl AppState {
             config.crypto.ssh(),
             &config.ssh.targets,
         );
+        // Every SSH target has a live version from the start: the approval
+        // store compares a request's target version with it. A store that
+        // cannot be read registers none (and `main` refuses to start on it).
+        let approvals = ApprovalStore::default();
+        if let Ok(all) = ssh_targets.list() {
+            approvals.register_targets(all.iter().map(|t| (t.name.as_str(), t.version())));
+        }
         Self {
             config,
             vault,
@@ -194,7 +207,7 @@ impl AppState {
             notify,
             sync_stats: Arc::new(SyncStats::default()),
             sessions: Arc::new(SessionStore::default()),
-            approvals: Arc::new(ApprovalStore::default()),
+            approvals: Arc::new(approvals),
             approvers: Arc::new(approvers),
             ssh_targets: Arc::new(ssh_targets),
             approver_lockouts: Arc::new(std::sync::Mutex::new(crate::ui::lockout::Lockouts::new())),
@@ -205,6 +218,14 @@ impl AppState {
 
     /// Use `notify` as the notifier (the one `main` started).
     pub fn with_notify(mut self, notify: Arc<NotifyHandle>) -> Self {
+        // Before each attempt to send a prompt, the sender checks whether its
+        // approval is gone (decided, expired, cleared) and skips it if so.
+        // The check is not atomic with the delivery: an approval removed
+        // between the check and the send can still have its prompt delivered.
+        let approvals = self.approvals.clone();
+        notify.attach_approvals(Arc::new(move |id| {
+            approvals.get(id, chrono::Utc::now()).is_some()
+        }));
         self.notify = notify;
         self
     }
@@ -229,6 +250,7 @@ impl AppState {
                     name: k.name,
                     created_at: k.created_at,
                     policy,
+                    gens: crate::approvals::Gens::default(),
                 },
             );
         }
@@ -282,7 +304,22 @@ impl AppState {
         let hash = hash_token(token);
         let legacy = legacy_hash_token(token);
         let keys = self.agent_keys.read().await;
-        keys.get(&hash).or_else(|| keys.get(&legacy)).cloned()
+        keys.get(&hash)
+            .or_else(|| keys.get(&legacy))
+            .map(|key| self.snapshot(key))
+    }
+
+    /// `key` as it is now, with the lifecycle generations of its approvals and
+    /// of the vault taken **while the key ring is held** by the caller: a
+    /// revoke or a policy change takes the ring's write lock before it clears
+    /// the key's approvals, so a snapshot that has the old key or policy also
+    /// has the old generation, and the approval store refuses it once the
+    /// clearing has happened ([`crate::approvals::Gens`]).
+    fn snapshot(&self, key: &AgentKey) -> AgentKey {
+        AgentKey {
+            gens: self.approvals.generations(&key.id),
+            ..key.clone()
+        }
     }
 
     /// The key `id` as it is **now** (its policy included), or `None` when it
@@ -290,7 +327,7 @@ impl AppState {
     /// must not act on a policy that has since been changed or removed.
     pub async fn live_key(&self, id: &str) -> Option<AgentKey> {
         let keys = self.agent_keys.read().await;
-        keys.values().find(|k| k.id == id).cloned()
+        keys.values().find(|k| k.id == id).map(|k| self.snapshot(k))
     }
 
     /// Validate the admin key. Uses constant-time comparison.

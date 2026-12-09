@@ -82,8 +82,6 @@ impl SshKeyAccess {
 
     /// The longest grant for this key, in minutes, under the global maximum
     /// (`0`: every use needs its own approval), like any credential's.
-    // Read by the approval gate of SSH runs (#19).
-    #[allow(dead_code)]
     pub fn max_grant_minutes(&self, global_max: u32) -> u32 {
         self.approval_cap.effective(global_max)
     }

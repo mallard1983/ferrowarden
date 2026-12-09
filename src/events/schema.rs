@@ -502,6 +502,7 @@ pub enum Reason {
     SshTargetNotFound,
     SshTargetConflict,
     SshTargetChanged,
+    KeyChanged,
     SshNotAvailable,
     SshCommandForbidden,
     SshPathProtected,
@@ -513,7 +514,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 67] = [
+    pub const ALL: [Reason; 68] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -575,6 +576,7 @@ impl Reason {
         Reason::SshTargetNotFound,
         Reason::SshTargetConflict,
         Reason::SshTargetChanged,
+        Reason::KeyChanged,
         Reason::SshNotAvailable,
         Reason::SshCommandForbidden,
         Reason::SshPathProtected,
@@ -647,6 +649,7 @@ impl Reason {
             Reason::SshTargetNotFound => "ssh_target_not_found",
             Reason::SshTargetConflict => "ssh_target_conflict",
             Reason::SshTargetChanged => "ssh_target_changed",
+            Reason::KeyChanged => "key_changed",
             Reason::SshNotAvailable => "ssh_not_available",
             Reason::SshCommandForbidden => "ssh_command_forbidden",
             Reason::SshPathProtected => "ssh_path_protected",
@@ -769,7 +772,10 @@ impl Reason {
                 "the SSH target clashes with another one, or comes from the configuration file and cannot be changed here"
             }
             Reason::SshTargetChanged => {
-                "the SSH target changed, or was deleted and made again, after the change was based on it"
+                "the SSH target changed, or was deleted and made again, after the change was based on it or while a command on it was being checked"
+            }
+            Reason::KeyChanged => {
+                "the agent key was revoked or its policy changed while the request was being checked"
             }
             Reason::SshNotAvailable => {
                 "SSH execution is not available yet (it needs the hard gate and the exec wrapper)"
@@ -843,11 +849,14 @@ impl From<&FerroError> for Reason {
             FerroError::PolicyChanged => Reason::PolicyChanged,
             FerroError::CredentialChanged(_) => Reason::CredentialChanged,
             FerroError::SshTargetNotFound => Reason::SshTargetNotFound,
-            FerroError::SshTargetChanged => Reason::SshTargetChanged,
+            FerroError::SshTargetChanged | FerroError::SshTargetSuperseded => {
+                Reason::SshTargetChanged
+            }
             FerroError::SshTargetConflict(_) | FerroError::SshTargetReadOnly => {
                 Reason::SshTargetConflict
             }
-            FerroError::SshTargetsBusy => Reason::InternalError,
+            FerroError::AgentKeyChanged => Reason::KeyChanged,
+            FerroError::SshTargetsBusy | FerroError::ShuttingDown => Reason::InternalError,
             FerroError::SshNotAvailable => Reason::SshNotAvailable,
             FerroError::SshCommandForbidden(_) => Reason::SshCommandForbidden,
             FerroError::SshPathProtected => Reason::SshPathProtected,

@@ -26,6 +26,7 @@
 //! from the request.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::approvals::{self, CreateDetail};
@@ -291,6 +292,11 @@ pub struct Progress {
     pub name: Option<String>,
     /// The human decision the create got through, once it has.
     pub approved_by: Option<approvals::ApprovedBy>,
+    /// The approval gate itself refused because the vault was locked (and
+    /// unlocked again) after the request authenticated, not because a vault
+    /// call (a prerequisite included) found it locked: the request says so
+    /// (503) and does not lock the vault again.
+    pub vault_changed: bool,
 }
 
 /// The answer to a create request: names only.
@@ -324,6 +330,22 @@ async fn ensure_absent(state: &AppState, name: &str) -> FerroResult<()> {
     Ok(())
 }
 
+/// The collection the configured name resolves to now must be the one the
+/// human approved (`id`), and usable: the answer is the error of the write
+/// path otherwise (collection changed, turned off, or unavailable).
+async fn ensure_collection(state: &AppState, id: &str) -> FerroResult<()> {
+    match state.vault.managed_collection().await? {
+        ManagedState::Usable(now) if now.id == id => Ok(()),
+        ManagedState::Usable(_) => Err(FerroError::InvalidRequest(
+            crate::vault::model::COLLECTION_CHANGED.to_string(),
+        )),
+        ManagedState::Off => Err(FerroError::CredentialCreateDisabled),
+        ManagedState::Unavailable { problem, .. } => {
+            Err(FerroError::ManagedCollectionUnavailable(problem))
+        }
+    }
+}
+
 /// Run a validated request for `agent` up to and including the write. See the
 /// module documentation for the order. `Err` leaves nothing written, except
 /// when the write itself failed (the vault decides what it kept).
@@ -335,7 +357,7 @@ pub async fn run(
     progress: &mut Progress,
 ) -> FerroResult<Created> {
     let result = run_inner(state, agent, ctx, req, progress).await;
-    if let Err(FerroError::VaultLocked) = &result {
+    if matches!(&result, Err(FerroError::VaultLocked)) && !progress.vault_changed {
         // The vault locked behind our back: say so, like a forward does.
         state.set_locked(state.vault.lock_cause()).await;
     }
@@ -382,20 +404,46 @@ async fn run_inner(
     ensure_absent(state, &name).await?;
 
     // 5. A human approves this one operation. Nothing has been generated.
-    progress.approved_by = Some(
-        approvals::gate_create(
-            state,
-            agent,
-            ctx,
-            &req.fingerprint(&agent.id, &collection.id)?,
-            &req.detail(&collection.name),
-        )
-        .await?,
-    );
+    //
+    // One create at a time from here: the gate hands back the lock when it
+    // lets the request through, taken before the approval is used up. Of two
+    // requests for one name that were both approved, the second sees the
+    // first's item and gets 409: when it lost the approval to the first, the
+    // gate checks the name again, under that lock, before it asks anew
+    // (what it would ask for could never be done).
+    //
+    // A `VaultLocked` the gate answers is its own (the vault was locked and
+    // unlocked again since the request authenticated); one that the
+    // prerequisites found is the backend locked, and is noted like any other.
+    let lock_found = AtomicBool::new(false);
+    let (approved_by, _one_at_a_time) = approvals::gate_create(
+        state,
+        agent,
+        ctx,
+        &req.fingerprint(&agent.id, &collection.id)?,
+        &req.detail(&collection.name),
+        || async {
+            approvals::note_lock_found(
+                &lock_found,
+                async {
+                    fresh(state).await?;
+                    ensure_absent(state, &name).await?;
+                    // Asked again after the wait: the collection must still be
+                    // the one the fingerprint was made for.
+                    ensure_collection(state, &collection.id).await
+                }
+                .await,
+            )
+        },
+    )
+    .await
+    .inspect_err(|e| {
+        progress.vault_changed =
+            matches!(e, FerroError::VaultLocked) && !lock_found.load(Ordering::SeqCst);
+    })?;
+    progress.approved_by = Some(approved_by);
 
-    // 6. One create at a time from here: of two requests for one name that
-    // were both approved, the second sees the first's item and gets 409.
-    let _one_at_a_time = state.create_lock.lock().await;
+    // 6. Again from a fresh copy, under the lock.
     // The key's permission as it is now: the request may have waited a long
     // time for the human and for the lock, and the key may have been revoked
     // or narrowed since (nothing is written then).
@@ -408,21 +456,9 @@ async fn run_inner(
     }
     fresh(state).await?;
     ensure_absent(state, &name).await?;
-    // The collection the configured name resolves to now must be the one the
-    // human approved: the write is bound to its id as well, so no window
+    // The write is bound to the collection's id as well, so no window
     // remains between this check and the write.
-    match state.vault.managed_collection().await? {
-        ManagedState::Usable(now) if now.id == collection.id => {}
-        ManagedState::Usable(_) => {
-            return Err(FerroError::InvalidRequest(
-                crate::vault::model::COLLECTION_CHANGED.to_string(),
-            ))
-        }
-        ManagedState::Off => return Err(FerroError::CredentialCreateDisabled),
-        ManagedState::Unavailable { problem, .. } => {
-            return Err(FerroError::ManagedCollectionUnavailable(problem))
-        }
-    }
+    ensure_collection(state, &collection.id).await?;
 
     let value = generate::generate(req.charset, req.length)?;
     let new = NewLogin {

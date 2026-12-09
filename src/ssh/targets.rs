@@ -889,6 +889,18 @@ pub struct TargetStore {
     /// Serialises this process's use of the file (the file lock serialises
     /// processes; two threads of one process are not excluded by it).
     local: Mutex<()>,
+    /// Held by an admin change from the moment it is made until its
+    /// settlement is done ([`TargetStore::mutation_order`]), so that settlements
+    /// happen in the order the changes were committed.
+    mutation: Mutex<()>,
+    /// How many times a change reached for [`mutation`](Self::mutation) (tests:
+    /// the second of two overlapping changes signals that it is waiting).
+    #[cfg(test)]
+    mutation_attempts: std::sync::atomic::AtomicUsize,
+    /// Signalled by every such attempt, with a stored permit, so that a test
+    /// that is not yet waiting does not miss it.
+    #[cfg(test)]
+    mutation_attempted: tokio::sync::Notify,
     /// Used when there is no file: tests, and a deployment without a data
     /// volume.
     memory: Mutex<Vec<StoredTarget>>,
@@ -965,11 +977,56 @@ impl TargetStore {
             seeds,
             seed_error,
             local: Mutex::new(()),
+            mutation: Mutex::new(()),
+            #[cfg(test)]
+            mutation_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            mutation_attempted: tokio::sync::Notify::new(),
             memory: Mutex::new(Vec::new()),
             gate: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             admin_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             gate_wait: CALL_WAIT,
         }
+    }
+
+    /// Held by the admin API across one change **and** what follows it (the
+    /// removal of the approvals of the version it retired). Two changes of a
+    /// target would otherwise commit in one order and settle in the other, and
+    /// the later settlement would un-retire a version the earlier one
+    /// retired. Used by admin changes only: no read and no agent call waits on
+    /// it, and nothing is awaited under it (the caller is a blocking task).
+    pub fn mutation_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        {
+            // Said before the wait, so that a test can tell that a change is
+            // at the lock without guessing how long that takes.
+            self.mutation_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.mutation_attempted.notify_one();
+        }
+        lock_of(&self.mutation)
+    }
+
+    /// Wait until `n` changes have reached for the mutation-order lock, at
+    /// most `limit`; `false` if they did not (a change that never takes the
+    /// lock never says so).
+    #[cfg(test)]
+    pub(crate) async fn wait_for_mutation_attempts(
+        &self,
+        n: usize,
+        limit: std::time::Duration,
+    ) -> bool {
+        tokio::time::timeout(limit, async {
+            while self
+                .mutation_attempts
+                .load(std::sync::atomic::Ordering::SeqCst)
+                < n
+            {
+                self.mutation_attempted.notified().await;
+            }
+        })
+        .await
+        .is_ok()
     }
 
     /// The same store with its own bound on calls, for the tests.
@@ -986,6 +1043,13 @@ impl TargetStore {
     #[cfg(test)]
     pub(crate) fn stall(&self) -> std::sync::MutexGuard<'_, ()> {
         lock_of(&self.local)
+    }
+
+    /// How many agent calls hold a place now (see
+    /// [`admin_calls_in`](Self::admin_calls_in)).
+    #[cfg(test)]
+    pub(crate) fn agent_calls_in(&self) -> usize {
+        MAX_CALLS - self.gate.available_permits()
     }
 
     /// How many admin calls hold a place now. A call that holds one has been

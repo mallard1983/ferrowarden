@@ -4,7 +4,7 @@
 {% block content %}
 <h1>Approvals</h1>
 {% if let Some(message) = notice %}<p class="alert ok" role="status">{{ message }}</p>{% endif %}
-<p class="muted">An agent that uses a credential marked as needing approval, uses a payment card, or asks to create or rotate a credential, waits here for a decision. Deciding needs a sign-in within the last 10 minutes.</p>
+<p class="muted">An agent that uses a credential marked as needing approval, uses a payment card, runs a command that needs approval on an SSH target, or asks to create or rotate a credential, waits here for a decision. Deciding needs a sign-in within the last 10 minutes.</p>
 <h2>Waiting for a decision ({{ pending.len() }})</h2>
 {% if pending.is_empty() %}
 <p class="muted">Nothing is waiting.</p>
@@ -20,7 +20,7 @@
 <th scope="row">{{ p.key_name }}</th>
 <td data-label="Kind"><code>{{ p.kind }}</code></td>
 <td data-label="Credentials">{% for c in p.credentials %}<code>{{ c.name }}</code> {% endfor %}</td>
-<td data-label="Request">{% if p.is_create %}Create in <code>{{ p.collection }}</code>{% else if p.is_rotate %}Rotate the password, in <code>{{ p.collection }}</code>{% else %}<code>{{ p.method }}</code> {{ p.target }}<code>{{ p.path }}</code>{% if p.is_card %} <span class="badge bad">Card</span> <span class="muted">this one request</span>{% endif %}{% if p.is_once %} <span class="badge bad">Every use</span> <span class="muted">this one request</span>{% endif %}{% endif %}</td>
+<td data-label="Request">{% if p.is_create %}Create in <code>{{ p.collection }}</code>{% else if p.is_rotate %}Rotate the password, in <code>{{ p.collection }}</code>{% else if p.is_ssh %}Run a command on SSH target <code>{{ p.ssh_summary }}</code>{% else %}<code>{{ p.method }}</code> {{ p.target }}<code>{{ p.path }}</code>{% if p.is_card %} <span class="badge bad">Card</span> <span class="muted">this one request</span>{% endif %}{% if p.is_once %} <span class="badge bad">Every use</span> <span class="muted">this one request</span>{% endif %}{% endif %}</td>
 <td data-label="Asked">{{ p.created }}</td>
 <td data-label="Open until">{{ p.expires }}</td>
 <td data-label="Actions"><span class="links"><a href="/ui/approvals/{{ p.id }}">Review</a></span></td>

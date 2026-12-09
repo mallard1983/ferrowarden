@@ -111,6 +111,7 @@ async fn authenticate_returns_none_on_empty_keyring() {
 async fn authenticate_finds_inserted_key() {
     let state = test_state();
     let key = AgentKey {
+        gens: Default::default(),
         id: "test-id".to_string(),
         name: "test-agent".to_string(),
         created_at: chrono::Utc::now(),
@@ -158,6 +159,7 @@ async fn a_key_file_written_by_release_0_3_still_authenticates() {
 async fn authenticate_rejects_wrong_token() {
     let state = test_state();
     let key = AgentKey {
+        gens: Default::default(),
         id: "test-id".to_string(),
         name: "test-agent".to_string(),
         created_at: chrono::Utc::now(),

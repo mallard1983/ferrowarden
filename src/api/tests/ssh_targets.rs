@@ -671,6 +671,163 @@ async fn a_change_whose_request_is_cancelled_is_still_recorded() {
     assert_eq!(admin(&app, "GET", LIST, None).await.1[0]["name"], "t");
 }
 
+/// Two changes of the targets that overlap are settled one after the other,
+/// in the order they were committed: the second one's change does not start
+/// before the first one's settlement is done. Were it otherwise, the settlement
+/// of an earlier version could run after that of a later one and make a
+/// version live again that the later one had retired.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_changes_are_settled_in_the_order_they_were_committed() {
+    use crate::api::ssh_targets::change_and_record;
+    use crate::durability::Durability;
+    use crate::events::{Action, SecurityEvent};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let (_app, state) = app_with_state("");
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let first = {
+        let (state, log) = (state.clone(), log.clone());
+        tokio::spawn(async move {
+            let (op_log, settle_log) = (log.clone(), log);
+            change_and_record(
+                &state,
+                SecurityEvent::new(Action::SshTargetChange),
+                "t",
+                move |_| {
+                    op_log.lock().unwrap().push("change 1");
+                    Ok(((), Durability::Confirmed))
+                },
+                |event, (), _| event,
+                move |_, ()| {
+                    // The settlement of the first change is slow.
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                    settle_log.lock().unwrap().push("settle 1");
+                },
+            )
+            .await
+        })
+    };
+    tokio::task::block_in_place(|| entered_rx.recv_timeout(Duration::from_secs(20)).unwrap());
+    let second = {
+        let (state, log) = (state.clone(), log.clone());
+        tokio::spawn(async move {
+            let (op_log, settle_log) = (log.clone(), log);
+            change_and_record(
+                &state,
+                SecurityEvent::new(Action::SshTargetChange),
+                "t",
+                move |_| {
+                    op_log.lock().unwrap().push("change 2");
+                    Ok(((), Durability::Confirmed))
+                },
+                |event, (), _| event,
+                move |_, ()| settle_log.lock().unwrap().push("settle 2"),
+            )
+            .await
+        })
+    };
+    // The second change is at the mutation-order lock (it says so before it
+    // waits), while the first one's settlement is still held. Were the lock
+    // not taken, the second would never say it, and this fails.
+    assert!(
+        state
+            .ssh_targets
+            .wait_for_mutation_attempts(2, Duration::from_secs(10))
+            .await,
+        "the second change never reached the mutation-order lock"
+    );
+    release_tx.send(()).unwrap();
+    let _ = first.await.unwrap().unwrap();
+    let _ = second.await.unwrap().unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["change 1", "settle 1", "change 2", "settle 2"]
+    );
+}
+
+/// While a change is being made (after the target store changed, before the
+/// settlement), a request for the target at any version is turned away; a
+/// change that fails leaves the old version working.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_being_changed_refuses_every_version_and_a_failed_change_restores() {
+    use crate::approvals::{ssh_target_changed, ClearCause, Stale};
+    use crate::durability::Durability;
+    use crate::events::{Action, SecurityEvent};
+    use crate::ssh::targets::StoreError;
+
+    use crate::api::ssh_targets::change_and_record;
+    let (_app, state) = app_with_state("");
+    state.approvals.ssh_target_changed("t", None, Some("v1"));
+    let gens = state.approvals.generations("k1");
+    let now = chrono::Utc::now();
+    // What a request woken at `version` meets (`Ok`: not stale).
+    let at = |version: &str| {
+        state
+            .approvals
+            .consume_woken("k1", gens, "fp", Some(("t", version)), now)
+            .map(|_| ())
+    };
+    assert!(at("v1").is_ok());
+
+    // A change that succeeds: both versions are refused until it is settled.
+    let during = {
+        let state = state.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let out = seen.clone();
+        let inner = state.clone();
+        let _ = change_and_record(
+            &state,
+            SecurityEvent::new(Action::SshTargetChange),
+            "t",
+            |_| Ok(((), Durability::Confirmed)),
+            |event, (), _| event,
+            move |s, ()| {
+                let now = chrono::Utc::now();
+                let gens = s.approvals.generations("k1");
+                for v in ["v1", "v2"] {
+                    out.lock().unwrap().push(
+                        s.approvals
+                            .consume_woken("k1", gens, "fp", Some(("t", v)), now)
+                            .is_err(),
+                    );
+                }
+                ssh_target_changed(
+                    &inner,
+                    "t",
+                    Some("v1"),
+                    Some("v2"),
+                    ClearCause::SshTargetChange,
+                );
+            },
+        )
+        .await
+        .unwrap();
+        let got = seen.lock().unwrap().clone();
+        got
+    };
+    assert_eq!(during, [true, true], "both versions were refused");
+    assert!(at("v2").is_ok(), "v2 is live once settled");
+    assert!(matches!(at("v1"), Err(Stale::Target)));
+
+    // A change that fails: the live version is as it was.
+    let failed = change_and_record(
+        &state,
+        SecurityEvent::new(Action::SshTargetChange),
+        "t",
+        |_| Err::<((), Durability), _>(StoreError::Busy),
+        |event, (), _| event,
+        |_, ()| unreachable!("a failed change is not settled"),
+    )
+    .await;
+    assert!(failed.is_err());
+    assert!(at("v2").is_ok(), "the old version still works");
+}
+
 // ── The key item ──────────────────────────────────────────────────────────────
 
 #[tokio::test]

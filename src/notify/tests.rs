@@ -37,6 +37,7 @@ fn ctx_from(ip: &str) -> RequestContext {
 
 fn agent(name: &str, id: &str) -> AgentKey {
     AgentKey {
+        gens: Default::default(),
         id: id.into(),
         name: name.into(),
         created_at: chrono::Utc::now(),
@@ -1582,6 +1583,109 @@ async fn an_expired_approval_prompt_is_not_sent() {
 }
 
 #[tokio::test]
+async fn a_prompt_for_an_approval_that_is_gone_is_not_sent() {
+    let r = receiver(vec![], Duration::ZERO).await;
+    let senders = senders::build(&config_for(&r.url), &fast()).unwrap();
+    let hook = senders
+        .iter()
+        .find(|s| s.name() == "webhook")
+        .unwrap()
+        .clone();
+    let later = (chrono::Utc::now() + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let prompt = prompt_expiring(&later);
+    let id = prompt.event.approval.as_ref().unwrap().id.clone();
+
+    // The approval is open: the prompt goes out, and the probe was asked
+    // about this approval's id.
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let (asked, open) = (asked.clone(), open.clone());
+        hook.attach_approvals(Arc::new(move |id| {
+            asked.lock().unwrap().push(id.to_string());
+            open.load(std::sync::atomic::Ordering::Relaxed)
+        }));
+    }
+    assert_eq!(hook.deliver(&prompt, true).await, Ok(200));
+    assert_eq!(r.requests().len(), 1);
+    assert_eq!(*asked.lock().unwrap(), std::slice::from_ref(&id));
+
+    // The approval is gone by the time it would be sent (decided, expired,
+    // cleared): the prompt is dropped, with its link, and counted as skipped.
+    open.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(hook.deliver(&prompt, true).await, Err(SendError::Gone));
+    assert_eq!(r.requests().len(), 1, "nothing more went out");
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let worker = tokio::spawn(senders::run_worker(hook.clone(), rx));
+    tx.send(Arc::new(prompt)).await.unwrap();
+    drop(tx);
+    worker.await.unwrap();
+    let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(count(&hook.skipped), 1);
+    assert_eq!(count(&hook.sent), 0);
+    assert_eq!(count(&hook.failed), 0);
+    assert_eq!(r.requests().len(), 1);
+
+    // A notification that is not an approval prompt never asks.
+    asked.lock().unwrap().clear();
+    assert_eq!(hook.deliver(&Notification::test(), true).await, Ok(200));
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_prompt_for_an_approval_the_store_cleared_is_not_sent_through_the_state() {
+    // The probe `AppState::with_notify` attaches asks the approval store.
+    let r = receiver(vec![], Duration::ZERO).await;
+    let log = Arc::new(EventLog::buffer_only(64));
+    let handle = start_with(&config_for(&r.url), &log, fast()).unwrap();
+    let cfg: crate::config::Config = serde_json::from_value(serde_json::json!({
+        "admin_key": "a".repeat(32),
+        "unlock_mode": "manual"
+    }))
+    .unwrap();
+    let state = crate::state::AppState::new(cfg, log.clone()).with_notify(handle.clone());
+    let ask = crate::approvals::CreateAsk {
+        key_id: "k1",
+        gens: crate::approvals::Gens::default(),
+        key_name: "agent",
+        request_id: "req-1",
+        fingerprint: "fp-1",
+        detail: &crate::approvals::CreateDetail {
+            name: "agent_x".into(),
+            username: None,
+            uris: vec![],
+            charset: "alnum".into(),
+            length: 32,
+            approval_required: false,
+            collection: "c".into(),
+        },
+    };
+    let now = chrono::Utc::now();
+    let check = state
+        .approvals
+        .check_create(&ask, &state.config.approval, now, &crate::approvals::quiet)
+        .unwrap();
+    let id = match check {
+        crate::approvals::Check::Wait { view, .. }
+        | crate::approvals::Check::Pending { view, .. } => view.id,
+        _ => panic!("an approval should be open"),
+    };
+    let later =
+        (now + chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (mut e, _) = engine();
+    let event = approval_requested()
+        .detail("expires_at", later.as_str())
+        .detail("approval_id", id.as_str());
+    let prompt = e.process(Instant::now(), &event).remove(0);
+    let sender = handle.senders[0].clone();
+    assert_eq!(sender.deliver(&prompt, true).await, Ok(200));
+    state.approvals.clear_key("k1");
+    assert_eq!(sender.deliver(&prompt, true).await, Err(SendError::Gone));
+    assert_eq!(r.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn a_prompt_that_expires_while_queued_is_skipped_not_counted_as_sent() {
     let r = receiver(vec![], Duration::ZERO).await;
     let senders = senders::build(&config_for(&r.url), &fast()).unwrap();
@@ -1877,6 +1981,7 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
         create: None,
         rotate: None,
         card: None,
+        ssh: None,
         key_id: "11111111-1111-1111-1111-111111111111".into(),
         key_name: "monitoring-agent".into(),
         items: vec![
@@ -1907,6 +2012,7 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
         expires: now + chrono::Duration::minutes(10),
         max_minutes: 480,
         max_item: None,
+        max_item_label: None,
         via: Vec::new(),
     }
 }
@@ -2151,6 +2257,7 @@ fn create_view() -> crate::approvals::PendingView {
         }),
         rotate: None,
         card: None,
+        ssh: None,
         method: String::new(),
         scheme: String::new(),
         host: String::new(),
@@ -2161,6 +2268,7 @@ fn create_view() -> crate::approvals::PendingView {
         expires: now + chrono::Duration::minutes(10),
         max_minutes: 480,
         max_item: None,
+        max_item_label: None,
         via: Vec::new(),
     }
 }
@@ -2823,10 +2931,105 @@ fn a_send_error_names_its_cause_without_a_url_path_or_token() {
         (SendError::Status(503), "the notifier answered HTTP 503"),
         (SendError::Other, "the request failed"),
         (SendError::Expired, "the approval had expired"),
+        (SendError::Gone, "the approval was no longer open"),
     ];
     for (error, text) in errors {
         assert_eq!(error.to_string(), text);
     }
     assert_eq!(SendError::Status(404).status(), Some(404));
     assert_eq!(SendError::Timeout.status(), None);
+}
+
+// ── SSH-command prompts ───────────────────────────────────────────────────────
+
+fn ssh_view(one_shot: bool) -> crate::approvals::PendingView {
+    use crate::approvals::{ApprovalKind, ApprovalNeed, Reasons, ShownArgv, SshDetail};
+    let mut v = pending_view("");
+    v.id = "c3NoYXBwcm92YWwxMjM0NQ".into();
+    v.kind = ApprovalKind::SshExec;
+    v.method = String::new();
+    v.scheme = "ssh".into();
+    v.host = "docker1-rw".into();
+    v.port = 22;
+    v.url = String::new();
+    v.items = vec![ApprovalNeed {
+        item: "docker1_ssh_rw".into(),
+        reasons: Reasons {
+            vault_field: true,
+            ..Reasons::default()
+        },
+    }];
+    v.max_minutes = if one_shot { 0 } else { 60 };
+    v.max_item = None;
+    v.ssh = Some(SshDetail {
+        target: "docker1-rw".into(),
+        target_version: "v1".into(),
+        host: "docker1.internal.example".into(),
+        port: 22,
+        user: "agent-rw".into(),
+        rule_index: 1,
+        rule: "systemctl restart ARGV_MARKER_RULE".into(),
+        write_rule: one_shot,
+        program: "systemctl".into(),
+        profile: Some("deploy".into()),
+        arg_count: 2,
+        stdin_bytes: 7,
+        argv: one_shot.then(|| {
+            ShownArgv::new(&[
+                "systemctl".to_string(),
+                "restart".to_string(),
+                "ARGV_MARKER_123".to_string(),
+            ])
+        }),
+    });
+    v
+}
+
+#[test]
+fn an_ssh_prompt_names_the_target_rule_and_profile_and_never_the_command() {
+    let link = "https://fw.example.com/approvals/c3NoYXBwcm92YWwxMjM0NQ";
+    for one_shot in [true, false] {
+        let n = create_prompt(&ssh_view(one_shot), Some(link));
+        assert_eq!(n.category, Category::Approval);
+        assert_eq!(n.severity, Severity::High);
+        let m = &n.message;
+        for want in [
+            "SSH target docker1-rw",
+            "rule 1",
+            "program systemctl",
+            "profile deploy",
+            "docker1_ssh_rw",
+            "cannot run SSH commands yet",
+            "ssh_not_available",
+            "Approval c3NoYXBwcm92YWwxMjM0NQ",
+            link,
+        ] {
+            assert!(m.contains(want), "{want}: {m}");
+        }
+        if one_shot {
+            assert!(m.contains("this one command only"), "{m}");
+            assert!(m.contains("write"), "{m}");
+        } else {
+            assert!(m.contains("at most 60 minutes"), "{m}");
+            assert!(m.contains("read"), "{m}");
+        }
+        // The command, the rule's text, the host and the user are not sent.
+        let wire = n.webhook_body().to_string();
+        for text in [m.as_str(), wire.as_str()] {
+            for leaked in [
+                "ARGV_MARKER_123",
+                "ARGV_MARKER_RULE",
+                "docker1.internal.example",
+                "agent-rw",
+                "restart",
+            ] {
+                assert!(!text.contains(leaked), "{leaked}: {text}");
+            }
+        }
+        let a = &n.webhook_body()["event"]["approval"];
+        assert_eq!(a["kind"], "ssh_exec");
+        assert_eq!(a["ssh"]["target"], "docker1-rw");
+        assert_eq!(a["ssh"]["one_shot"], one_shot);
+        assert!(a["ssh"].get("argv").is_none());
+    }
 }
