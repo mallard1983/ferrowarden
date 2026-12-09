@@ -420,14 +420,15 @@ async fn two_identical_requests_held_on_one_approval_create_one_credential() {
     let b = s.spawn_create(&token, body_for(NAME));
     // One approval (the second request reused the first's)...
     let open = s.wait_for_pending(1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_held_requests(&s.state, 2).await;
     assert_eq!(s.pending().len(), 1);
     assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
     s.decide(&open[0].id, "approve", None).await;
 
     // ...so one request used it and the other did not: one credential. The
-    // one that lost is asked again, as a request that arrives now: it is told
-    // about a NEW approval, never the id of the one that is used up.
+    // one that lost finds the name taken by the winner: it is told so
+    // (`credential_exists`), not offered an approval that could never be
+    // used, and never the id of the one that is used up.
     let (ra, rb) = (a.await.unwrap(), b.await.unwrap());
     let (won, lost) = if ra.0 == StatusCode::CREATED {
         (ra, rb)
@@ -435,14 +436,11 @@ async fn two_identical_requests_held_on_one_approval_create_one_credential() {
         (rb, ra)
     };
     assert_eq!(won.0, StatusCode::CREATED, "{won:?} {lost:?}");
-    assert_eq!(lost.0, StatusCode::FORBIDDEN, "{lost:?}");
-    assert_eq!(lost.1["code"], "approval_pending");
-    let new_id = lost.1["approval_id"].as_str().unwrap();
-    assert_ne!(new_id, open[0].id, "the id of an approval that is used up");
-    let now_open = s.pending();
-    assert_eq!(now_open.len(), 1);
-    assert_eq!(now_open[0].id, new_id, "the new approval is the open one");
-    assert_eq!(events_of(&s.state, "approval_requested").len(), 2);
+    assert_eq!(lost.0, StatusCode::CONFLICT, "{lost:?}");
+    assert_eq!(lost.1["code"], "credential_exists");
+    assert!(lost.1.get("approval_id").is_none(), "{lost:?}");
+    assert!(s.pending().is_empty(), "no approval was reopened");
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
     assert_eq!(fake(&s.state).created().len(), 1);
     assert_eq!(fake(&s.state).create_calls(), 1);
 }
@@ -522,8 +520,12 @@ async fn revoking_the_key_clears_its_create_approvals() {
     let (st, _) = admin(&s.app, "DELETE", &format!("/v1/admin/keys/{id}"), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(s.pending().is_empty());
+    // The held request is told why, not offered the id of the approval that
+    // was removed.
     let (st, resp) = held.await.unwrap();
-    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["code"], "key_changed");
+    assert!(resp.get("approval_id").is_none(), "{resp}");
     assert_eq!(fake(&s.state).create_calls(), 0);
 }
 
@@ -1075,4 +1077,20 @@ async fn a_vault_that_cannot_be_read_while_the_create_waited_writes_nothing() {
     .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{r}");
     assert_eq!(fake(&s.state).create_calls(), 0, "nothing was written");
+}
+
+#[tokio::test]
+async fn a_held_create_whose_approval_expired_is_asked_again_with_the_new_id() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_create(&token, body_for(NAME));
+    let old = s.wait_for_pending(1).await[0].id.clone();
+    crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(1));
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approval_pending");
+    let new = resp["approval_id"].as_str().unwrap();
+    assert_ne!(new, old, "the id of an approval that is gone");
+    assert_eq!(s.pending()[0].id, new);
+    assert_eq!(fake(&s.state).create_calls(), 0);
 }

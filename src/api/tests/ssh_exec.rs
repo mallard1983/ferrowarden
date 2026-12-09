@@ -2506,7 +2506,7 @@ async fn the_identical_one_shot_that_lost_the_approval_is_asked_again_with_a_new
     };
     // One approval for both (the second reused the first's).
     let open = wait_for_pending(&s.state, 1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_held_requests(&s.state, 2).await;
     assert_eq!(s.state.approvals.list(chrono::Utc::now()).0.len(), 1);
     assert!(open[0].is_one_shot());
     let (status, _) = decide_as_approver(&s.state, &s.app, &open[0].id, "approve", None).await;
@@ -2871,4 +2871,88 @@ async fn an_approval_request_with_many_long_names_fits_one_datagram() {
     assert_eq!(listed + omitted, 64);
     let len = requested[0].to_string().len();
     assert!(len + 512 <= crate::events::sinks::MAX_UDP_DATAGRAM, "{len}");
+}
+
+// ── A held SSH request is never handed the id of an approval that is gone ────
+
+#[tokio::test]
+async fn a_held_ssh_request_whose_approval_is_cleared_expired_or_whose_grant_is_gone_is_not_given_its_id(
+) {
+    for one_shot in [true, false] {
+        let body = if one_shot {
+            valid()
+        } else {
+            json!({ "target": "docker1-ro", "argv": ["tf", "state", "list"] })
+        };
+        // Cleared undecided: the key changed, the vault locked.
+        for change in ["policy", "lock"] {
+            let s = setup().await;
+            let (key_id, token) = make_agent(&s.app, "agent-c").await;
+            let (app, t, b) = (s.app.clone(), token.clone(), body.clone());
+            let sent = tokio::spawn(async move { exec_as(&app, &t, b).await });
+            wait_for_pending(&s.state, 1).await;
+            if change == "policy" {
+                let (st, _) = admin(
+                    &s.app,
+                    "PATCH",
+                    &format!("/v1/admin/keys/{key_id}"),
+                    Some(r#"{"credentials":["*"],"methods":["GET"]}"#),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+            } else {
+                s.state.set_locked("vault_locked").await;
+            }
+            let (status, j) = sent.await.unwrap();
+            // A locked vault is answered `503` (its body has no code).
+            if change == "lock" {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{j}");
+                assert_eq!(j["error"], "Vault is locked");
+            } else {
+                assert_eq!(
+                    (status, j["code"].as_str()),
+                    (StatusCode::CONFLICT, Some("key_changed")),
+                    "one_shot {one_shot} {change}: {j}"
+                );
+            }
+            assert!(j.get("approval_id").is_none(), "{j}");
+        }
+
+        // Expired while held: asked again, with the new approval's id.
+        let s = setup().await;
+        let (app, token, b) = (s.app.clone(), s.token.clone(), body.clone());
+        let sent = tokio::spawn(async move { exec_as(&app, &token, b).await });
+        let old = wait_for_pending(&s.state, 1).await[0].id.clone();
+        crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(1));
+        let (status, j) = sent.await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "one_shot {one_shot}: {j}");
+        assert_eq!(j["code"], "approval_pending");
+        let new = j["approval_id"].as_str().unwrap();
+        assert_ne!(new, old);
+        assert_eq!(s.state.approvals.list(chrono::Utc::now()).0[0].id, new);
+    }
+
+    // A grant revoked before the woken request used it: asked again.
+    let s = setup().await;
+    let (app, token) = (s.app.clone(), s.token.clone());
+    let body = json!({ "target": "docker1-ro", "argv": ["tf", "state", "list"] });
+    let sent = tokio::spawn(async move { exec_as(&app, &token, body).await });
+    let old = wait_for_pending(&s.state, 1).await[0].id.clone();
+    let by = crate::approvals::Decider {
+        approver: "tester",
+        via: "api",
+    };
+    let now = chrono::Utc::now();
+    let (_, grant) = s
+        .state
+        .approvals
+        .approve(&old, crate::approvals::new_id().unwrap(), 5, &by, now)
+        .unwrap();
+    s.state.approvals.revoke_grant(&grant.id, now).unwrap();
+    let (status, j) = sent.await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "approval_pending");
+    let new = j["approval_id"].as_str().unwrap();
+    assert_ne!(new, old, "the id of an approval that is used up");
+    assert_eq!(s.state.approvals.list(chrono::Utc::now()).0[0].id, new);
 }

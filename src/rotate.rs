@@ -444,22 +444,38 @@ async fn start_inner(
 
     // 6. A human approves this one operation. Nothing has been generated.
     let approved_item = entry.id.clone();
-    progress.approved_by = Some(
-        approvals::gate_rotate(
-            state,
-            agent,
-            ctx,
-            &req.fingerprint(&agent.id, &entry.id, name)?,
-            &req.detail(name, &collection.name),
-        )
-        .await
-        .inspect_err(|e| progress.vault_changed = matches!(e, FerroError::VaultLocked))?,
-    );
+    //
+    // One write at a time from here: the gate hands back the lock when it
+    // lets the request through, taken before the approval is used up. A
+    // request that lost the approval to an identical one checks, under that
+    // lock, that the rotation can still be started before it asks anew (the
+    // winner has started it: `rotation_in_progress`).
+    let (approved_by, _one_at_a_time) = approvals::gate_rotate(
+        state,
+        agent,
+        ctx,
+        &req.fingerprint(&agent.id, &entry.id, name)?,
+        &req.detail(name, &collection.name),
+        || async {
+            fresh(state).await?;
+            let mut scratch = Progress::default();
+            let collection = self::collection(state, &mut scratch).await?;
+            let entry = item(state, name, &collection, &mut scratch).await?;
+            if entry.id != approved_item {
+                return Err(FerroError::VaultItemReplaced);
+            }
+            if entry.has_next {
+                return Err(FerroError::RotationInProgress(name.to_string()));
+            }
+            Ok(())
+        },
+    )
+    .await
+    .inspect_err(|e| progress.vault_changed = matches!(e, FerroError::VaultLocked))?;
+    progress.approved_by = Some(approved_by);
 
-    // 7. One write at a time from here: the item is checked again against a
-    // fresh copy, so that whatever happened while the request waited for the
-    // human is seen.
-    let _one_at_a_time = state.create_lock.lock().await;
+    // 7. The item is checked again against a fresh copy, so that whatever
+    // happened while the request waited for the human is seen.
     // The key's permission as it is now (it may have been revoked or narrowed
     // while the request waited for the human and the lock): nothing is written
     // then.

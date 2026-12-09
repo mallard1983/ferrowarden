@@ -387,21 +387,29 @@ async fn run_inner(
     ensure_absent(state, &name).await?;
 
     // 5. A human approves this one operation. Nothing has been generated.
-    progress.approved_by = Some(
-        approvals::gate_create(
-            state,
-            agent,
-            ctx,
-            &req.fingerprint(&agent.id, &collection.id)?,
-            &req.detail(&collection.name),
-        )
-        .await
-        .inspect_err(|e| progress.vault_changed = matches!(e, FerroError::VaultLocked))?,
-    );
+    //
+    // One create at a time from here: the gate hands back the lock when it
+    // lets the request through, taken before the approval is used up. Of two
+    // requests for one name that were both approved, the second sees the
+    // first's item and gets 409: when it lost the approval to the first, the
+    // gate checks the name again, under that lock, before it asks anew
+    // (what it would ask for could never be done).
+    let (approved_by, _one_at_a_time) = approvals::gate_create(
+        state,
+        agent,
+        ctx,
+        &req.fingerprint(&agent.id, &collection.id)?,
+        &req.detail(&collection.name),
+        || async {
+            fresh(state).await?;
+            ensure_absent(state, &name).await
+        },
+    )
+    .await
+    .inspect_err(|e| progress.vault_changed = matches!(e, FerroError::VaultLocked))?;
+    progress.approved_by = Some(approved_by);
 
-    // 6. One create at a time from here: of two requests for one name that
-    // were both approved, the second sees the first's item and gets 409.
-    let _one_at_a_time = state.create_lock.lock().await;
+    // 6. Again from a fresh copy, under the lock.
     // The key's permission as it is now: the request may have waited a long
     // time for the human and for the lock, and the key may have been revoked
     // or narrowed since (nothing is written then).

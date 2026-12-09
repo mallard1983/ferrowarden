@@ -118,6 +118,21 @@ fn approver_body(state: &AppState, body: Option<&str>) -> Option<String> {
 
 /// A decision `action` on approval `id` through the admin API: an approve gets
 /// a fresh approver's code, a deny takes none.
+/// Wait (at most 10 s) until `n` requests are held on approvals, so that a test
+/// that needs them all registered does not guess how long that takes. Fails if
+/// it never happens.
+async fn wait_for_held_requests(state: &AppState, n: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.approvals.held_requests() < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{n} requests were never held on an approval (now {})",
+            state.approvals.held_requests()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 async fn decide_as_approver(
     state: &AppState,
     app: &Router,

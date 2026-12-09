@@ -1927,3 +1927,118 @@ async fn an_approver_store_that_cannot_be_read_refuses_the_decision_and_counts_n
     assert_eq!(ev["ferrowarden"]["details"]["approval_id"], held.as_str());
     assert_eq!(s.pending().len(), 1);
 }
+
+// ── A held request is never handed the id of an approval that is gone ────────
+
+#[tokio::test]
+async fn a_held_request_whose_approval_is_cleared_undecided_is_told_why() {
+    // The key revoked, its policy changed: `key_changed`; the vault locked:
+    // `vault_locked`. Neither offers an id to approve.
+    for change in ["revoke", "policy", "lock"] {
+        let s = setup(|c| c.approval.wait_secs = 20).await;
+        let (id, token) = s.key("agent-a", "[]").await;
+        let held = spawn_forward(&s, &token, s.payload("sensitive"));
+        s.wait_for_pending(1).await;
+        match change {
+            "revoke" => {
+                let (st, _) = admin(&s.app, "DELETE", &format!("/v1/admin/keys/{id}"), None).await;
+                assert_eq!(st, StatusCode::OK);
+            }
+            "policy" => {
+                let (st, _) = admin(
+                    &s.app,
+                    "PATCH",
+                    &format!("/v1/admin/keys/{id}"),
+                    Some(r#"{"methods":["GET"]}"#),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+            }
+            _ => s.state.set_locked("vault_locked").await,
+        }
+        let (st, resp) = held.await.unwrap();
+        // A locked vault is answered `503` (its body has no code).
+        if change == "lock" {
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+            assert_eq!(resp["error"], "Vault is locked");
+        } else {
+            assert_eq!(
+                (st, resp["code"].as_str()),
+                (StatusCode::CONFLICT, Some("key_changed")),
+                "{change}: {resp}"
+            );
+        }
+        assert!(resp.get("approval_id").is_none(), "{change}: {resp}");
+        assert!(s.pending().is_empty());
+        assert_eq!(s.up.hits(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_held_request_whose_approval_expired_is_asked_again_with_the_new_id() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let held = spawn_forward(&s, &token, s.payload("sensitive"));
+    let old = s.wait_for_pending(1).await[0].id.clone();
+    // The sweep removes the approval (as its time to live ending does).
+    crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(1));
+    assert!(s.pending().is_empty());
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(
+        (st, resp["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("approval_pending")),
+        "{resp}"
+    );
+    let new = resp["approval_id"].as_str().unwrap();
+    assert_ne!(new, old, "the id of an approval that is gone");
+    let open = s.pending();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, new, "the answer names the open approval");
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 2);
+}
+
+#[tokio::test]
+async fn a_wait_that_ends_undecided_keeps_the_id_of_the_approval_still_open() {
+    let s = setup(|_| {}).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    // `wait_secs` is 1: the wait ends with the approval undecided.
+    let (st, resp) = fwd(&s.app, &token, s.payload("sensitive")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    let open = s.pending();
+    assert_eq!(open.len(), 1);
+    assert_eq!(resp["approval_id"], open[0].id.as_str());
+}
+
+#[tokio::test]
+async fn a_grant_revoked_before_the_woken_request_uses_it_asks_again_with_the_new_id() {
+    // The runtime runs one task at a time: nothing but this test runs between
+    // the approval and the revocation, so the waiter is woken by the approval
+    // and finds the grant gone.
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let held = spawn_forward(&s, &token, s.payload("sensitive"));
+    let old = s.wait_for_pending(1).await[0].id.clone();
+    let by = crate::approvals::Decider {
+        approver: "tester",
+        via: "api",
+    };
+    let now = chrono::Utc::now();
+    let (_, grant) = s
+        .state
+        .approvals
+        .approve(&old, crate::approvals::new_id().unwrap(), 5, &by, now)
+        .unwrap();
+    s.state.approvals.revoke_grant(&grant.id, now).unwrap();
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(
+        (st, resp["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("approval_pending")),
+        "{resp}"
+    );
+    let new = resp["approval_id"].as_str().unwrap();
+    assert_ne!(new, old, "the id of an approval that is used up");
+    let open = s.pending();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, new);
+    assert_eq!(s.up.hits(), 0, "nothing was sent");
+}

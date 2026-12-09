@@ -798,26 +798,23 @@ async fn two_identical_requests_held_on_one_approval_start_one_rotation() {
     let a = s.spawn_start(&token, NAME, None);
     let b = s.spawn_start(&token, NAME, None);
     let open = s.wait_for_pending(1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_held_requests(&s.state, 2).await;
     assert_eq!(s.pending().len(), 1);
     s.decide(&open[0].id, "approve", None).await;
     let (ra, rb) = (a.await.unwrap(), b.await.unwrap());
-    // One got through. The other is asked again as a request that arrives
-    // now: a NEW approval, never the id of the one that is used up. Never two
-    // writes.
+    // One got through. The other finds the rotation started by the winner
+    // (`rotation_in_progress`), not an approval that could never be used,
+    // and never the id of the one that is used up. Never two writes.
     let (won, lost) = if ra.0 == StatusCode::ACCEPTED {
         (ra, rb)
     } else {
         (rb, ra)
     };
     assert_eq!(won.0, StatusCode::ACCEPTED, "{won:?} {lost:?}");
-    assert_eq!(lost.0, StatusCode::FORBIDDEN, "{lost:?}");
-    assert_eq!(lost.1["code"], "approval_pending");
-    let new_id = lost.1["approval_id"].as_str().unwrap();
-    assert_ne!(new_id, open[0].id, "the id of an approval that is used up");
-    let now_open = s.pending();
-    assert_eq!(now_open.len(), 1);
-    assert_eq!(now_open[0].id, new_id);
+    assert_eq!(lost.0, StatusCode::CONFLICT, "{lost:?}");
+    assert_eq!(lost.1["code"], "rotation_in_progress");
+    assert!(lost.1.get("approval_id").is_none(), "{lost:?}");
+    assert!(s.pending().is_empty(), "no approval was reopened");
     assert_eq!(fake(&s.state).rotate_calls().len(), 1);
 }
 
@@ -1414,4 +1411,32 @@ async fn a_rotation_someone_else_started_while_the_request_waited_is_a_conflict_
         "{resp}"
     );
     assert_eq!(fake(&s.state).rotate_calls(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_held_rotation_whose_approval_is_cleared_or_expired_is_not_given_its_id() {
+    // The vault locked under the held request: `vault_locked`, no id.
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_start(&token, NAME, None);
+    s.wait_for_pending(1).await;
+    s.state.set_locked("vault_locked").await;
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"], "Vault is locked");
+    assert!(resp.get("approval_id").is_none(), "{resp}");
+
+    // The approval expired under the held request: asked again, with the
+    // new approval's id.
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_start(&token, NAME, None);
+    let old = s.wait_for_pending(1).await[0].id.clone();
+    crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(1));
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approval_pending");
+    let new = resp["approval_id"].as_str().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(s.pending()[0].id, new);
 }

@@ -1583,6 +1583,109 @@ async fn an_expired_approval_prompt_is_not_sent() {
 }
 
 #[tokio::test]
+async fn a_prompt_for_an_approval_that_is_gone_is_not_sent() {
+    let r = receiver(vec![], Duration::ZERO).await;
+    let senders = senders::build(&config_for(&r.url), &fast()).unwrap();
+    let hook = senders
+        .iter()
+        .find(|s| s.name() == "webhook")
+        .unwrap()
+        .clone();
+    let later = (chrono::Utc::now() + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let prompt = prompt_expiring(&later);
+    let id = prompt.event.approval.as_ref().unwrap().id.clone();
+
+    // The approval is open: the prompt goes out, and the probe was asked
+    // about this approval's id.
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let (asked, open) = (asked.clone(), open.clone());
+        hook.attach_approvals(Arc::new(move |id| {
+            asked.lock().unwrap().push(id.to_string());
+            open.load(std::sync::atomic::Ordering::Relaxed)
+        }));
+    }
+    assert_eq!(hook.deliver(&prompt, true).await, Ok(200));
+    assert_eq!(r.requests().len(), 1);
+    assert_eq!(*asked.lock().unwrap(), std::slice::from_ref(&id));
+
+    // The approval is gone by the time it would be sent (decided, expired,
+    // cleared): the prompt is dropped, with its link, and counted as skipped.
+    open.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(hook.deliver(&prompt, true).await, Err(SendError::Gone));
+    assert_eq!(r.requests().len(), 1, "nothing more went out");
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let worker = tokio::spawn(senders::run_worker(hook.clone(), rx));
+    tx.send(Arc::new(prompt)).await.unwrap();
+    drop(tx);
+    worker.await.unwrap();
+    let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(count(&hook.skipped), 1);
+    assert_eq!(count(&hook.sent), 0);
+    assert_eq!(count(&hook.failed), 0);
+    assert_eq!(r.requests().len(), 1);
+
+    // A notification that is not an approval prompt never asks.
+    asked.lock().unwrap().clear();
+    assert_eq!(hook.deliver(&Notification::test(), true).await, Ok(200));
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_prompt_for_an_approval_the_store_cleared_is_not_sent_through_the_state() {
+    // The probe `AppState::with_notify` attaches asks the approval store.
+    let r = receiver(vec![], Duration::ZERO).await;
+    let log = Arc::new(EventLog::buffer_only(64));
+    let handle = start_with(&config_for(&r.url), &log, fast()).unwrap();
+    let cfg: crate::config::Config = serde_json::from_value(serde_json::json!({
+        "admin_key": "a".repeat(32),
+        "unlock_mode": "manual"
+    }))
+    .unwrap();
+    let state = crate::state::AppState::new(cfg, log.clone()).with_notify(handle.clone());
+    let ask = crate::approvals::CreateAsk {
+        key_id: "k1",
+        gens: crate::approvals::Gens::default(),
+        key_name: "agent",
+        request_id: "req-1",
+        fingerprint: "fp-1",
+        detail: &crate::approvals::CreateDetail {
+            name: "agent_x".into(),
+            username: None,
+            uris: vec![],
+            charset: "alnum".into(),
+            length: 32,
+            approval_required: false,
+            collection: "c".into(),
+        },
+    };
+    let now = chrono::Utc::now();
+    let check = state
+        .approvals
+        .check_create(&ask, &state.config.approval, now, &crate::approvals::quiet)
+        .unwrap();
+    let id = match check {
+        crate::approvals::Check::Wait { view, .. }
+        | crate::approvals::Check::Pending { view, .. } => view.id,
+        _ => panic!("an approval should be open"),
+    };
+    let later =
+        (now + chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (mut e, _) = engine();
+    let event = approval_requested()
+        .detail("expires_at", later.as_str())
+        .detail("approval_id", id.as_str());
+    let prompt = e.process(Instant::now(), &event).remove(0);
+    let sender = handle.senders[0].clone();
+    assert_eq!(sender.deliver(&prompt, true).await, Ok(200));
+    state.approvals.clear_key("k1");
+    assert_eq!(sender.deliver(&prompt, true).await, Err(SendError::Gone));
+    assert_eq!(r.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn a_prompt_that_expires_while_queued_is_skipped_not_counted_as_sent() {
     let r = receiver(vec![], Duration::ZERO).await;
     let senders = senders::build(&config_for(&r.url), &fast()).unwrap();
@@ -2828,6 +2931,7 @@ fn a_send_error_names_its_cause_without_a_url_path_or_token() {
         (SendError::Status(503), "the notifier answered HTTP 503"),
         (SendError::Other, "the request failed"),
         (SendError::Expired, "the approval had expired"),
+        (SendError::Gone, "the approval was no longer open"),
     ];
     for (error, text) in errors {
         assert_eq!(error.to_string(), text);

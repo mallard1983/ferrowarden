@@ -3091,6 +3091,12 @@ fn announce_with_a_racing_clear(
     let order: Order = Order::default();
     let racing = std::sync::Mutex::new(None);
     let announce = |view: &PendingView, _link: &LinkToken| {
+        // The announcement runs under the store's lock: the ordering below
+        // is only a guarantee because of that.
+        assert!(
+            matches!(s.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+            "the announcement must run while the store's lock is held"
+        );
         order.lock().unwrap().push(format!("requested {}", view.id));
         let (s, key, order) = (s.clone(), key.to_string(), order.clone());
         *racing.lock().unwrap() = Some(std::thread::spawn(move || {
@@ -3156,7 +3162,13 @@ fn a_clear_racing_the_announcement_of_a_one_shot_approval_comes_after_it() {
 fn a_reused_approval_is_not_announced_again_and_a_refused_check_announces_nothing() {
     let s = store();
     let count = std::cell::Cell::new(0);
-    let announce = |_: &PendingView, _: &LinkToken| count.set(count.get() + 1);
+    let announce = |_: &PendingView, _: &LinkToken| {
+        assert!(matches!(
+            s.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        count.set(count.get() + 1);
+    };
     let a = Ask::new("k1", "https://pve.example.com:8006/x");
     let ask = AskFor {
         key_id: &a.key_id,
@@ -3253,4 +3265,35 @@ fn pending_id_view<G>(c: Check<G>) -> (PendingView, bool, Option<WaiterGuard>) {
         Check::Pending { view, created, .. } => (view, created, None),
         _ => panic!("not opened"),
     }
+}
+
+#[test]
+fn clearing_wakes_a_held_request_with_why_and_a_sweep_with_expired() {
+    let s = store();
+    let a = Ask::new("k1", "https://pve.example.com:8006/x");
+    let wait = |c: Check| match c {
+        Check::Wait { rx, guard, .. } => (rx, guard),
+        _ => panic!("expected a hold"),
+    };
+    let (rx_key, _g1) = wait(a.check(&s, &["pve"], &cfg(), t0()));
+    s.clear_key("k1");
+    assert_eq!(*rx_key.borrow(), Decision::KeyChanged);
+
+    let (rx_vault, _g2) = wait(a.check(&s, &["nas"], &cfg(), t0()));
+    s.clear_all();
+    assert_eq!(*rx_vault.borrow(), Decision::VaultLocked);
+}
+
+#[test]
+fn the_no_notifier_warning_is_noted_once_and_logged_only_when_the_gate_asks() {
+    let s = store();
+    let due = || s.warn_due.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(!due());
+    // Noted under the lock (an atomic flip), once however often it is asked.
+    s.note_no_notifier_once();
+    assert!(due());
+    s.log_due_warning();
+    assert!(!due(), "logged by the gate, after the lock");
+    s.note_no_notifier_once();
+    assert!(!due(), "never due again");
 }

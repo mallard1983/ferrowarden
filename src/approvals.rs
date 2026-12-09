@@ -696,7 +696,14 @@ pub enum Decision {
     Pending,
     Approved,
     Denied,
+    /// The approval ran out (its time to live) and was removed.
     Expired,
+    /// The agent key was revoked or its policy changed: every approval of
+    /// the key was removed, and the request that waited on it must be
+    /// authenticated again.
+    KeyChanged,
+    /// The vault was locked: every approval was removed.
+    VaultLocked,
     /// The SSH target the approval was for changed or was deleted: the
     /// request that waited on it must be sent again, and the approval's id is
     /// of no use to anyone (it was removed).
@@ -1091,8 +1098,12 @@ pub struct Gens {
 pub struct ApprovalStore {
     inner: Mutex<Inner>,
     shutdown: watch::Sender<bool>,
-    /// "No notifier is configured" was logged.
+    /// "No notifier is configured" was noted (the warning is due or logged).
     warned_no_notifier: AtomicBool,
+    /// The warning has been noted and not logged yet: logged by the gate
+    /// ([`ApprovalStore::log_due_warning`]) once the store's lock is
+    /// released. Nothing logs while the lock is held.
+    warn_due: AtomicBool,
 }
 
 impl Default for ApprovalStore {
@@ -1101,6 +1112,7 @@ impl Default for ApprovalStore {
             inner: Mutex::new(Inner::default()),
             shutdown: watch::channel(false).0,
             warned_no_notifier: AtomicBool::new(false),
+            warn_due: AtomicBool::new(false),
         }
     }
 }
@@ -2367,7 +2379,7 @@ impl ApprovalStore {
         let mut inner = self.lock();
         let gen = inner.key_gens.entry(key_id.to_string()).or_insert(0);
         *gen = gen.wrapping_add(1);
-        Self::drain_locked(&mut inner, Decision::Expired, |o| o.key_id == key_id)
+        Self::drain_locked(&mut inner, Decision::KeyChanged, |o| o.key_id == key_id)
     }
 
     /// Remove every approval, grant and denial of every key (SSH ones too),
@@ -2376,7 +2388,7 @@ impl ApprovalStore {
     pub fn clear_all(&self) -> Cleared {
         let mut inner = self.lock();
         inner.vault_gen = inner.vault_gen.wrapping_add(1);
-        Self::drain_locked(&mut inner, Decision::Expired, |_| true)
+        Self::drain_locked(&mut inner, Decision::VaultLocked, |_| true)
     }
 
     /// An SSH target was made, changed or deleted: `retired` is the version
@@ -2430,6 +2442,12 @@ impl ApprovalStore {
         for (name, version) in targets {
             inner.live_targets.insert(name.to_string(), version);
         }
+    }
+
+    /// How many requests are held on an approval now, over all keys.
+    #[cfg(test)]
+    pub fn held_requests(&self) -> usize {
+        self.lock().waiters.values().sum()
     }
 
     /// How many SSH targets have a live version on record.
@@ -2558,9 +2576,27 @@ impl ApprovalStore {
         let _ = self.shutdown.send(true);
     }
 
-    /// Log once that nobody will hear about an approval.
-    fn warn_no_notifier_once(&self) -> bool {
-        !self.warned_no_notifier.swap(true, Ordering::Relaxed)
+    /// Note, once, that nobody will hear about an approval: the warning is
+    /// due. An atomic flip only, so it may run under the store's lock; it
+    /// never logs ([`log_due_warning`](Self::log_due_warning) does, after the
+    /// lock is released).
+    fn note_no_notifier_once(&self) {
+        if !self.warned_no_notifier.swap(true, Ordering::Relaxed) {
+            self.warn_due.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Log the warning [`note_no_notifier_once`](Self::note_no_notifier_once)
+    /// made due, if one is. Called by the gates after every call into the
+    /// store, never while its lock is held.
+    fn log_due_warning(&self) {
+        if self.warn_due.swap(false, Ordering::Relaxed) {
+            tracing::warn!(
+                "An approval is waiting but no notifier is configured: nobody is told. \
+                 Decide in the admin UI (Approvals) or with the admin API, or set up a notifier \
+                 (docs/notifications.md)."
+            );
+        }
     }
 }
 
@@ -2824,76 +2860,117 @@ pub async fn gate(
         limits,
     };
     let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
-    let check =
-        state
-            .approvals
-            .check(&ask, required, &state.config.approval, Utc::now(), &opened)?;
-    gate_grant(state, agent, &Scope::Http(origin.clone()), required, check).await
+    let run = || {
+        checked(state, || {
+            state
+                .approvals
+                .check(&ask, required, &state.config.approval, Utc::now(), &opened)
+        })
+    };
+    gate_grant(state, agent, &Scope::Http(origin.clone()), required, run).await
+}
+
+/// Run a call into the approval store, then log what it made due. The store
+/// calls the announcement under its lock, where nothing may log: the warning
+/// that nobody is told is only noted there, and written here, after the lock
+/// is released.
+fn checked<T>(state: &AppState, call: impl FnOnce() -> T) -> T {
+    let out = call();
+    state.approvals.log_due_warning();
+    out
+}
+
+/// What a check that does not hold the request answers: the decision that
+/// lets it through, or the refusal. An approval opened (or found) that the
+/// request is not held on is answered `approval_pending` with its id.
+fn settle<G>(check: Check<G>) -> FerroResult<G> {
+    match check {
+        Check::Granted(by) => Ok(by),
+        Check::Denied => Err(FerroError::ApprovalDenied),
+        Check::LimitReached => Err(FerroError::ApprovalLimitReached),
+        Check::Superseded => Err(FerroError::SshTargetSuperseded),
+        Check::KeyChanged => Err(FerroError::AgentKeyChanged),
+        Check::VaultLocked => Err(FerroError::VaultLocked),
+        Check::Pending { view, .. } | Check::Wait { view, .. } => {
+            Err(FerroError::ApprovalPending { id: view.id })
+        }
+    }
 }
 
 /// What happens after the store has decided for a request a grant can cover:
 /// the grant, the refusal, or the hold and the re-check once approved. Shared
 /// by [`gate`] (a forward) and [`gate_ssh`] (an SSH command), which differ
 /// only in the [`Scope`].
+///
+/// `run` asks the store. It is called again, without waiting, whenever the
+/// approval the request held on is gone and the request was not told why
+/// (it expired, or the grant it was approved with was revoked or ran out
+/// before the request used it): the request is then asked like one that
+/// arrives now, and gets the answer the check gives, never the id of an
+/// approval that no longer exists.
 async fn gate_grant(
     state: &Arc<AppState>,
     agent: &AgentKey,
     scope: &Scope,
     required: &Required,
-    check: Check,
+    run: impl Fn() -> FerroResult<Check>,
 ) -> FerroResult<Passed> {
     let cfg = &state.config.approval;
     let store = &state.approvals;
-    match check {
-        Check::Granted(by) => Ok(Passed {
-            result: GateResult::GrantedByGrant,
-            by,
-        }),
-        Check::Denied => Err(FerroError::ApprovalDenied),
-        Check::LimitReached => Err(FerroError::ApprovalLimitReached),
-        Check::Superseded => Err(FerroError::SshTargetSuperseded),
-        Check::KeyChanged => Err(FerroError::AgentKeyChanged),
-        Check::VaultLocked => Err(FerroError::VaultLocked),
-        // The prompt of a new approval went out inside the check, under the
-        // store's lock ([`Announce`]).
-        Check::Pending { view, .. } => Err(FerroError::ApprovalPending { id: view.id }),
+    let granted = |by| Passed {
+        result: GateResult::GrantedByGrant,
+        by,
+    };
+    // The prompt of a new approval went out inside the check, under the
+    // store's lock ([`Announce`]).
+    let (view, rx, guard) = match run()? {
         Check::Wait {
             view, rx, guard, ..
-        } => {
-            let waited = wait_for_decision(
-                rx,
-                store.shutdown.subscribe(),
-                Duration::from_secs(cfg.wait_secs),
-            )
-            .await;
-            drop(guard);
-            match waited {
-                Waited::Decision(Decision::Approved) => {
-                    // Re-check: the grant may have been revoked, or cleared
-                    // by a key change, in the instant since it was made.
-                    // The target version being stale is read under the same
-                    // lock: retirement removes the grant, and then the
-                    // answer is that the target changed, not that the
-                    // approval is pending.
-                    match store.covering_grants(&agent.id, agent.gens, scope, required, Utc::now())
-                    {
-                        Ok(Some(by)) => Ok(Passed {
-                            result: GateResult::ApprovedWhileWaiting,
-                            by,
-                        }),
-                        Ok(None) => Err(FerroError::ApprovalPending { id: view.id }),
-                        Err(stale) => Err(stale.error()),
-                    }
-                }
-                Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
-                // The target changed under the held request: its approval is
-                // gone, so no id is offered to approve.
-                Waited::Decision(Decision::Superseded) => Err(FerroError::SshTargetSuperseded),
-                // Undecided, expired, cleared or the process stopping: the
-                // agent retries the same request.
-                Waited::Decision(_) | Waited::Timeout | Waited::Shutdown => {
-                    Err(FerroError::ApprovalPending { id: view.id })
-                }
+        } => (view, rx, guard),
+        other => return settle(other).map(granted),
+    };
+    let waited = wait_for_decision(
+        rx,
+        store.shutdown.subscribe(),
+        Duration::from_secs(cfg.wait_secs),
+    )
+    .await;
+    drop(guard);
+    match waited {
+        Waited::Decision(Decision::Approved) => {
+            // Re-check: the grant may have been revoked, or cleared by a key
+            // change, in the instant since it was made. The target version
+            // being stale is read under the same lock: retirement removes the
+            // grant, and then the answer is that the target changed, not that
+            // the approval is pending.
+            match store.covering_grants(&agent.id, agent.gens, scope, required, Utc::now()) {
+                Ok(Some(by)) => Ok(Passed {
+                    result: GateResult::ApprovedWhileWaiting,
+                    by,
+                }),
+                // The grant is gone again (revoked, or it ran out): the
+                // approval it came from is used up, so the request asks anew.
+                Ok(None) => settle(run()?).map(granted),
+                Err(stale) => Err(stale.error()),
+            }
+        }
+        Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
+        // Cleared under the held request: its approval is gone, so no id is
+        // offered to approve.
+        Waited::Decision(Decision::Superseded) => Err(FerroError::SshTargetSuperseded),
+        Waited::Decision(Decision::KeyChanged) => Err(FerroError::AgentKeyChanged),
+        Waited::Decision(Decision::VaultLocked) => Err(FerroError::VaultLocked),
+        // Ran out and removed: asked again, as a request that arrives now.
+        Waited::Decision(Decision::Expired) => settle(run()?).map(granted),
+        // The wait ended with the approval undecided (or the process is
+        // stopping): the agent retries the same request, on the same
+        // approval, if it is still open; if it was removed meanwhile the
+        // request is asked again.
+        Waited::Decision(Decision::Pending) | Waited::Timeout | Waited::Shutdown => {
+            if store.get(&view.id, Utc::now()).is_some() {
+                Err(FerroError::ApprovalPending { id: view.id })
+            } else {
+                settle(run()?).map(granted)
             }
         }
     }
@@ -2907,13 +2984,25 @@ async fn gate_grant(
 /// is used up), or the refusal: `approval_denied`, `approval_pending` (with the
 /// id to approve) or `approval_limit_reached`. No lock is held while the
 /// request waits.
-pub async fn gate_create(
+///
+/// `prerequisites` re-checks what makes the create impossible (the name is
+/// taken): it runs when this request lost its approval to an identical one,
+/// and its error is the answer, since the winner may have created the
+/// credential already and a new approval could never be used. The returned
+/// guard is the lock that serializes creates and rotations, held from the
+/// moment the approval is used up, so that the loser's re-check sees what the
+/// winner wrote.
+pub async fn gate_create<PF>(
     state: &Arc<AppState>,
     agent: &AgentKey,
     ctx: &RequestContext,
     fingerprint: &str,
     detail: &CreateDetail,
-) -> FerroResult<ApprovedBy> {
+    prerequisites: impl Fn() -> PF,
+) -> FerroResult<(ApprovedBy, OneAtATime)>
+where
+    PF: std::future::Future<Output = FerroResult<()>>,
+{
     let ask = CreateAsk {
         key_id: &agent.id,
         gens: agent.gens,
@@ -2924,24 +3013,42 @@ pub async fn gate_create(
     };
     let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
     let run = || {
-        state
-            .approvals
-            .check_create(&ask, &state.config.approval, Utc::now(), &opened)
+        checked(state, || {
+            state
+                .approvals
+                .check_create(&ask, &state.config.approval, Utc::now(), &opened)
+        })
     };
-    gate_one_shot(state, agent, fingerprint, None, run).await
+    gate_one_shot(
+        state,
+        agent,
+        fingerprint,
+        None,
+        || state.create_lock.clone().lock_owned(),
+        prerequisites,
+        run,
+    )
+    .await
 }
 
 /// The approval gate of `POST /v1/credentials/{name}/rotate`: the same as
 /// [`gate_create`], for starting a rotation. Runs before anything is
 /// generated or written. Committing and aborting do not come here: the
 /// approval of the start covered the rotation.
-pub async fn gate_rotate(
+///
+/// `prerequisites` and the returned guard are those of [`gate_create`]; here
+/// the prerequisite is that no rotation of the item is pending.
+pub async fn gate_rotate<PF>(
     state: &Arc<AppState>,
     agent: &AgentKey,
     ctx: &RequestContext,
     fingerprint: &str,
     detail: &RotateDetail,
-) -> FerroResult<ApprovedBy> {
+    prerequisites: impl Fn() -> PF,
+) -> FerroResult<(ApprovedBy, OneAtATime)>
+where
+    PF: std::future::Future<Output = FerroResult<()>>,
+{
     let ask = RotateAsk {
         key_id: &agent.id,
         gens: agent.gens,
@@ -2952,11 +3059,22 @@ pub async fn gate_rotate(
     };
     let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
     let run = || {
-        state
-            .approvals
-            .check_rotate(&ask, &state.config.approval, Utc::now(), &opened)
+        checked(state, || {
+            state
+                .approvals
+                .check_rotate(&ask, &state.config.approval, Utc::now(), &opened)
+        })
     };
-    gate_one_shot(state, agent, fingerprint, None, run).await
+    gate_one_shot(
+        state,
+        agent,
+        fingerprint,
+        None,
+        || state.create_lock.clone().lock_owned(),
+        prerequisites,
+        run,
+    )
+    .await
 }
 
 /// The approval gate of a forward request that uses a payment card. Runs
@@ -2989,11 +3107,13 @@ pub async fn gate_card_use(
     };
     let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
     let run = || {
-        state
-            .approvals
-            .check_card_use(&ask, &state.config.approval, Utc::now(), &opened)
+        checked(state, || {
+            state
+                .approvals
+                .check_card_use(&ask, &state.config.approval, Utc::now(), &opened)
+        })
     };
-    gate_one_shot(state, agent, fingerprint, None, run).await
+    gate_reopening(state, agent, fingerprint, None, run).await
 }
 
 /// The approval gate of a forward request with an item that needs approval
@@ -3024,11 +3144,13 @@ pub async fn gate_forward_once(
     };
     let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
     let run = || {
-        state
-            .approvals
-            .check_forward_once(&ask, &state.config.approval, Utc::now(), &opened)
+        checked(state, || {
+            state
+                .approvals
+                .check_forward_once(&ask, &state.config.approval, Utc::now(), &opened)
+        })
     };
-    gate_one_shot(state, agent, request.fingerprint, None, run).await
+    gate_reopening(state, agent, request.fingerprint, None, run).await
 }
 
 /// The SSH command a gate decides on.
@@ -3118,15 +3240,17 @@ pub async fn gate_ssh(
         };
         let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
         let run = || {
-            state
-                .approvals
-                .check_ssh_once(&ask, cfg, Utc::now(), &opened)
+            checked(state, || {
+                state
+                    .approvals
+                    .check_ssh_once(&ask, cfg, Utc::now(), &opened)
+            })
         };
         let ssh = Some((
             request.detail.target.as_str(),
             request.detail.target_version.as_str(),
         ));
-        let by = gate_one_shot(state, agent, request.fingerprint, ssh, run).await?;
+        let by = gate_reopening(state, agent, request.fingerprint, ssh, run).await?;
         return Ok(Passed {
             result: GateResult::OneShot,
             by: vec![by],
@@ -3141,93 +3265,138 @@ pub async fn gate_ssh(
         limits: request.limits,
     };
     let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
-    let check = state
-        .approvals
-        .check_ssh(&ask, request.required, cfg, Utc::now(), &opened)?;
-    gate_grant(
+    let run = || {
+        checked(state, || {
+            state
+                .approvals
+                .check_ssh(&ask, request.required, cfg, Utc::now(), &opened)
+        })
+    };
+    gate_grant(state, agent, &request.detail.scope(), request.required, run).await
+}
+
+/// The lock that serializes the creation of credentials and the starting of
+/// rotations, held by a request from the moment its approval is used up
+/// ([`gate_create`], [`gate_rotate`]).
+pub type OneAtATime = tokio::sync::OwnedMutexGuard<()>;
+
+/// [`gate_one_shot`] for the kinds that need nothing of the request when
+/// their approval is lost to an identical one: they are asked again.
+async fn gate_reopening(
+    state: &Arc<AppState>,
+    agent: &AgentKey,
+    fingerprint: &str,
+    ssh: Option<(&str, &str)>,
+    run: impl Fn() -> FerroResult<Check<ApprovedBy>>,
+) -> FerroResult<ApprovedBy> {
+    gate_one_shot(
         state,
         agent,
-        &request.detail.scope(),
-        request.required,
-        check,
+        fingerprint,
+        ssh,
+        || std::future::ready(()),
+        || std::future::ready(Ok(())),
+        run,
     )
     .await
+    .map(|(by, ())| by)
 }
 
 /// What happens for a one-shot operation: `run` asks the store (and opens the
 /// approval, announced under the store's lock), and the request is held until
 /// it is decided.
 ///
-/// `run` is called again, without waiting, when the request was woken by an
-/// approval that another request had used up already (an identical retry got
-/// there first): this one is then asked like any other request. It gets the
-/// answer the check gives (a new approval within the limits, announced as
-/// usual, so `approval_pending` with the **new** id; or `approval_limit_reached`,
-/// `approval_denied`), never the id of the approval that is used up.
-async fn gate_one_shot(
+/// `run` is called again, without waiting, when the approval the request held
+/// on is gone and the request was not told why, so that it is asked like any
+/// other request and never answered with the id of an approval that no longer
+/// exists:
+///
+/// * it was woken by an approval that another request (an identical retry)
+///   used up first, after `prerequisites` was checked: that is for an
+///   operation that can no longer be done once the winner did it (a create
+///   whose name is taken, a rotation already started), and its error is then
+///   the answer. The others pass `|| Ok(())`;
+/// * it expired, or was removed without a decision.
+///
+/// The answer is what the check gives: a new approval within the limits,
+/// announced as usual (`approval_pending` with the **new** id),
+/// `approval_limit_reached`, `approval_denied`. An approval that is still
+/// open when the wait ends keeps its id.
+///
+/// `hold` takes the lock the operation runs under, before the approval is
+/// used up: the loser of two identical requests then runs its prerequisites
+/// after the winner has finished. Its guard is returned with the decision.
+async fn gate_one_shot<H, HF, PF>(
     state: &Arc<AppState>,
     agent: &AgentKey,
     fingerprint: &str,
     // The SSH target and version of an `ssh_exec` one-shot.
     ssh: Option<(&str, &str)>,
+    hold: impl Fn() -> HF,
+    prerequisites: impl Fn() -> PF,
     run: impl Fn() -> FerroResult<Check<ApprovedBy>>,
-) -> FerroResult<ApprovedBy> {
+) -> FerroResult<(ApprovedBy, H)>
+where
+    HF: std::future::Future<Output = H>,
+    PF: std::future::Future<Output = FerroResult<()>>,
+{
     let cfg = &state.config.approval;
     let store = &state.approvals;
-    match run()? {
-        Check::Granted(by) => Ok(by),
-        Check::Denied => Err(FerroError::ApprovalDenied),
-        Check::LimitReached => Err(FerroError::ApprovalLimitReached),
-        Check::Superseded => Err(FerroError::SshTargetSuperseded),
-        Check::KeyChanged => Err(FerroError::AgentKeyChanged),
-        Check::VaultLocked => Err(FerroError::VaultLocked),
-        // The prompt of a new approval went out inside the check, under the
-        // store's lock ([`Announce`]).
-        Check::Pending { view, .. } => Err(FerroError::ApprovalPending { id: view.id }),
+    // The request asks again (it holds no lock yet).
+    let again = || async {
+        let by = settle(run()?)?;
+        FerroResult::Ok((by, hold().await))
+    };
+    // The prompt of a new approval went out inside the check, under the
+    // store's lock ([`Announce`]).
+    let (view, rx, guard) = match run()? {
         Check::Wait {
             view, rx, guard, ..
-        } => {
-            let waited = wait_for_decision(
-                rx,
-                store.shutdown.subscribe(),
-                Duration::from_secs(cfg.wait_secs),
-            )
-            .await;
-            drop(guard);
-            match waited {
-                Waited::Decision(Decision::Approved) => {
-                    // The approval is for one operation: whoever gets to it
-                    // first uses it up. If the key was changed in the
-                    // instant since, this one asks again. An SSH one-shot
-                    // whose target version stopped being the live one meanwhile (the
-                    // retirement removed the approval) is told so, read
-                    // under the same lock as the consumption.
-                    match store.consume_woken(&agent.id, agent.gens, fingerprint, ssh, Utc::now()) {
-                        Ok(Some(by)) => Ok(by),
-                        // Another request (an identical one) used it up
-                        // first, and nothing is stale: this one is asked
-                        // again, as a request that arrives now. Its answer is
-                        // never the id of the approval that is used up.
-                        Ok(None) => match run()? {
-                            Check::Granted(by) => Ok(by),
-                            Check::Denied => Err(FerroError::ApprovalDenied),
-                            Check::LimitReached => Err(FerroError::ApprovalLimitReached),
-                            Check::Superseded => Err(FerroError::SshTargetSuperseded),
-                            Check::KeyChanged => Err(FerroError::AgentKeyChanged),
-                            Check::VaultLocked => Err(FerroError::VaultLocked),
-                            // Not held again: the agent retries.
-                            Check::Pending { view, .. } | Check::Wait { view, .. } => {
-                                Err(FerroError::ApprovalPending { id: view.id })
-                            }
-                        },
-                        Err(stale) => Err(stale.error()),
-                    }
+        } => (view, rx, guard),
+        other => {
+            let by = settle(other)?;
+            return Ok((by, hold().await));
+        }
+    };
+    let waited = wait_for_decision(
+        rx,
+        store.shutdown.subscribe(),
+        Duration::from_secs(cfg.wait_secs),
+    )
+    .await;
+    drop(guard);
+    match waited {
+        Waited::Decision(Decision::Approved) => {
+            // The approval is for one operation: whoever gets to it first
+            // uses it up. If the key was changed in the instant since, this
+            // one asks again. An SSH one-shot whose target version stopped
+            // being the live one meanwhile (the retirement removed the
+            // approval) is told so, read under the same lock as the
+            // consumption.
+            let held = hold().await;
+            match store.consume_woken(&agent.id, agent.gens, fingerprint, ssh, Utc::now()) {
+                Ok(Some(by)) => Ok((by, held)),
+                // Another request (an identical one) used it up first, and
+                // nothing is stale: if the operation cannot be done any more
+                // that is the answer, otherwise this one is asked again, as
+                // a request that arrives now.
+                Ok(None) => {
+                    prerequisites().await?;
+                    settle(run()?).map(|by| (by, held))
                 }
-                Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
-                Waited::Decision(Decision::Superseded) => Err(FerroError::SshTargetSuperseded),
-                Waited::Decision(_) | Waited::Timeout | Waited::Shutdown => {
-                    Err(FerroError::ApprovalPending { id: view.id })
-                }
+                Err(stale) => Err(stale.error()),
+            }
+        }
+        Waited::Decision(Decision::Denied) => Err(FerroError::ApprovalDenied),
+        Waited::Decision(Decision::Superseded) => Err(FerroError::SshTargetSuperseded),
+        Waited::Decision(Decision::KeyChanged) => Err(FerroError::AgentKeyChanged),
+        Waited::Decision(Decision::VaultLocked) => Err(FerroError::VaultLocked),
+        Waited::Decision(Decision::Expired) => again().await,
+        Waited::Decision(Decision::Pending) | Waited::Timeout | Waited::Shutdown => {
+            if store.get(&view.id, Utc::now()).is_some() {
+                Err(FerroError::ApprovalPending { id: view.id })
+            } else {
+                again().await
             }
         }
     }
@@ -3237,13 +3406,13 @@ async fn gate_one_shot(
 /// nobody will be told. The notifier turns the event into the prompt; it gets
 /// the link, which carries the approval's own token, in a copy of the event
 /// that no sink, buffer or metric ever sees ([`EventLog::emit_with_link`]).
+///
+/// Runs under the approval store's lock, so it never logs: the warning is
+/// only noted as due, and the gate logs it once the store call returns
+/// ([`checked`]).
 fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView, token: &LinkToken) {
-    if !state.notify.snapshot().enabled() && state.approvals.warn_no_notifier_once() {
-        tracing::warn!(
-            "An approval is waiting but no notifier is configured: nobody is told. \
-             Decide in the admin UI (Approvals) or with the admin API, or set up a notifier \
-             (docs/notifications.md)."
-        );
+    if !state.notify.snapshot().enabled() {
+        state.approvals.note_no_notifier_once();
     }
     let link = state.config.ui.approval_link(&view.id, token.as_str());
     state

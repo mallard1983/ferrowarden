@@ -283,6 +283,15 @@ impl NotifyHandle {
         }
     }
 
+    /// Let every sender ask `open` whether an approval is still open before
+    /// it sends that approval's prompt (the notifier starts before the
+    /// approval store exists, so this is attached afterwards).
+    pub fn attach_approvals(&self, open: senders::OpenProbe) {
+        for sender in &self.senders {
+            sender.attach_approvals(open.clone());
+        }
+    }
+
     /// Send one test notification to every enabled sender, now, each with the
     /// client's timeout and without retries, and report each result. The rate
     /// limits do not apply to it, except that it can be sent only once per
