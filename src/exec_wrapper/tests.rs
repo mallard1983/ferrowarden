@@ -167,6 +167,9 @@ struct Hooks {
     /// Before `spawn` first looks at the child's report: gets the read end
     /// of the report pipe and the run's deadline.
     before_report: Option<Box<dyn FnOnce(RawFd, Instant) + Send>>,
+    /// Just after `spawn` has looked at the clock and found time left: gets
+    /// the run's deadline.
+    after_sample: Option<Box<dyn FnOnce(Instant) + Send>>,
     /// When the supervisor first sees the leader has exited, before it
     /// drains the pipes.
     at_leader_exit: Option<Box<dyn FnOnce() + Send>>,
@@ -181,6 +184,9 @@ impl Hooks {
         super::run::STALL_START.with(|s| s.set(self.stall_start));
         if let Some(hook) = self.before_report {
             super::run::BEFORE_REPORT.with(|h| *h.borrow_mut() = Some(hook));
+        }
+        if let Some(hook) = self.after_sample {
+            super::run::AFTER_SAMPLE.with(|h| *h.borrow_mut() = Some(hook));
         }
         if let Some(hook) = self.at_leader_exit {
             super::run::AT_LEADER_EXIT.with(|h| *h.borrow_mut() = Some(hook));
@@ -1383,6 +1389,36 @@ fn a_program_that_starts_after_its_time_is_up_and_exits_at_once_has_timed_out() 
     let (exit, timed_out, clean) = run(&h, &r).end();
     assert!(!timed_out && clean);
     assert_eq!(exit, ExitStatus::Code(3));
+}
+
+#[test]
+fn a_deadline_that_passes_after_the_clock_was_read_still_times_the_run_out() {
+    // The wait for the report reads the clock with time left, and is then
+    // held past the deadline before it reads the report's EOF (the program
+    // exec'd, and has exited). The run is still timed out.
+    let h = host();
+    let ready = h._tmp.path().join("quick.ready");
+    let mut r = h.sh(&format!("touch {}; exit 3", ready.display()));
+    r.timeout_ms = 2_000;
+    let wait_ready = ready.clone();
+    let hooks = Hooks {
+        after_sample: Some(Box::new(move |deadline| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !wait_ready.exists() {
+                assert!(Instant::now() < until, "the program never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            while Instant::now() < deadline + Duration::from_millis(50) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })),
+        ..Hooks::default()
+    };
+    let reply = exchange_full(&h.cfg, r.encode().unwrap().to_vec(), hooks);
+    let (exit, timed_out, clean) = reply.end();
+    assert!(timed_out && clean && reply.ok);
+    assert_eq!(exit, ExitStatus::Code(3));
+    assert_eq!(h.live_processes(), 0);
 }
 
 #[test]

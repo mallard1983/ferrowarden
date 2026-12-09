@@ -74,6 +74,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The hook of `AFTER_SAMPLE`: the run's deadline.
+#[cfg(test)]
+pub type AfterSample = Box<dyn FnOnce(Instant)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called once, in this thread, just after `spawn` has looked at the
+    /// clock in its wait for the report and found time left: lets a test hold
+    /// the wrapper across the deadline at that point.
+    pub static AFTER_SAMPLE: std::cell::RefCell<Option<AfterSample>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What starting the program came to.
 pub enum Spawned {
     Started(Child),
@@ -306,12 +319,15 @@ pub fn spawn(
     // report is killed outright.
     let mut report = [0u8; 5];
     let mut got = 0;
-    // The deadline had passed when the last look at the report began.
-    let mut late = false;
     while got < report.len() {
         let now = Instant::now();
         let expired = now >= deadline;
-        late = expired;
+        #[cfg(test)]
+        if !expired {
+            if let Some(hook) = AFTER_SAMPLE.with(|h| h.borrow_mut().take()) {
+                hook(deadline);
+            }
+        }
         let abort = |timed_out: bool| {
             let reaped = kill_and_reap(pid, cfg.grace);
             Ok(Spawned::Aborted(RunOutcome {
@@ -371,7 +387,10 @@ pub fn spawn(
         stdin: Some(in_w),
         stdout: Some(out_r),
         stderr: Some(err_r),
-        startup_expired: late,
+        // Looked at now, when the program is handed on, not when the wait
+        // last looked at the clock: whatever held the wrapper in between
+        // counts against the run's time.
+        startup_expired: Instant::now() >= deadline,
     }))
 }
 
