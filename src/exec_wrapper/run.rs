@@ -268,6 +268,16 @@ pub fn spawn(
     let (out_r, out_w) = sys::pipe().map_err(|_| not_started())?;
     let (err_r, err_w) = sys::pipe().map_err(|_| not_started())?;
     let (report_r, report_w) = sys::pipe().map_err(|_| not_started())?;
+    // The parent's ends are non-blocking before there is a child: an abort
+    // during the start reads and discards what the child writes while it
+    // ends (`kill_and_reap`), and the supervisor reads and writes them
+    // without waiting. A blocking end could hold the abort in a read, before
+    // the grace and the SIGKILL, so a host that refuses the change gets
+    // nothing started. (Each end of a pipe is its own open file: the child's
+    // ends stay blocking.)
+    for fd in [in_w.as_raw_fd(), out_r.as_raw_fd(), err_r.as_raw_fd()] {
+        sys::set_nonblocking(fd).map_err(|_| not_started())?;
+    }
     let close_list = open_fds_above_2();
     let report_fd = report_w.as_raw_fd();
     #[cfg(test)]
@@ -301,12 +311,6 @@ pub fn spawn(
     }
     // The parent keeps only its own ends.
     drop((in_r, out_w, err_w, report_w));
-    // The child's output ends are non-blocking from here on: an abort during
-    // the start reads and discards what the child writes while it ends
-    // (`kill_and_reap`), and the supervisor reads them without waiting.
-    for fd in [in_w.as_raw_fd(), out_r.as_raw_fd(), err_r.as_raw_fd()] {
-        let _ = sys::set_nonblocking(fd);
-    }
 
     #[cfg(test)]
     if let Some(hook) = BEFORE_REPORT.with(|h| h.borrow_mut().take()) {

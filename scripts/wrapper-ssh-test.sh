@@ -136,24 +136,36 @@ usermod -s "$WRAPPER" "$RUN_USER"
 # own rc), and what it prints reaches the client ahead of the first frame, so
 # the reply no longer starts with the stream header.
 # The probe says what it shows on one connection: the noise comes first, and
-# the wrapper's own frame (here the refusal of the empty request) follows it.
-# An sshrc that is already there is not ours to replace: the probe is skipped.
-# (`-L` too: a dangling link is not "missing", and writing through it would
-# create its target.)
-if [[ -e /etc/ssh/sshrc || -L /etc/ssh/sshrc ]]; then
+# the wrapper's own reply (here the refusal of the empty request) follows it
+# whole: the bytes after the noise line are exactly the reply the same
+# request gets without it.
+# It changes /etc/ssh, so it runs only in the disposable container, not on a
+# host allowed by FW_SSH_TEST_ALLOW_HOST. An sshrc that is already there is
+# not ours to replace either (`-L` too: a dangling link is not "missing", and
+# writing through it would create its target).
+ssh_raw() { # file
+  ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no     -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "$KEY" -p "$PORT"     "$RUN_USER@127.0.0.1" </dev/null >"$1" 2>/dev/null || true
+}
+if [[ ! -f /.dockerenv ]]; then
+  echo "skipped: the sshrc probe runs only in the test container"
+elif [[ -e /etc/ssh/sshrc || -L /etc/ssh/sshrc ]]; then
   echo "skipped: /etc/ssh/sshrc exists and is left alone"
 else
+  plain=$(mktemp) noisy=$(mktemp) expected=$(mktemp)
+  ssh_raw "$plain"
   trap 'rm -f /etc/ssh/sshrc' EXIT
   echo 'echo startup-noise' > /etc/ssh/sshrc
-  out=$(ssh_reply)
-  if [[ "$out" == startup-noise* && "${out#startup-noise}" == *bad_request* ]]; then
-    echo "ok: a system sshrc that prints comes before the wrapper's frame (the host must have none)"
-  else
-    echo "FAILED: the startup text did not come before the wrapper's reply (got: $out)" >&2
-    rc=1
-  fi
+  ssh_raw "$noisy"
   rm -f /etc/ssh/sshrc
   trap - EXIT
+  { echo startup-noise; cat "$plain"; } >"$expected"
+  if grep -q bad_request "$plain" && cmp -s "$noisy" "$expected"; then
+    echo "ok: a system sshrc that prints comes before the wrapper's whole reply (the host must have none)"
+  else
+    echo "FAILED: the startup text and the wrapper's reply are not as expected (got: $(tr -c '[:print:]' ' ' <"$noisy"))" >&2
+    rc=1
+  fi
+  rm -f "$plain" "$noisy" "$expected"
 fi
 
 # The good setup again: an empty request is refused for what it is (a bad

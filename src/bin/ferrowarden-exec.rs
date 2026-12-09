@@ -44,16 +44,17 @@ fn main() -> std::process::ExitCode {
     // run user's login shell the wrapper is started by sshd with
     // `-c "<forced command>"`, and anything else means a shell started it.
     let cfg = exec_wrapper::Config::fixed();
+    // Stdin is read on a time limit: a client that sends half a request and
+    // keeps the channel open cannot hold the wrapper.
+    let (mut input, request_read_by) = exec_wrapper::stdin_reader(&cfg);
     let launch = exec_wrapper::Launch {
         protected,
         launched_non_dumpable,
         started_by_sshd: exec_wrapper::login_shell_args(std::env::args_os())
             && exec_wrapper::started_by_sshd(&cfg),
+        request_read_by: Some(request_read_by),
     };
     let stdout = std::io::stdout();
-    // Stdin is read on a time limit: a client that sends half a request and
-    // keeps the channel open cannot hold the wrapper.
-    let mut input = exec_wrapper::stdin_reader(&cfg);
     if exec_wrapper::serve(&cfg, &mut input, stdout.as_raw_fd(), launch) {
         std::process::ExitCode::SUCCESS
     } else {

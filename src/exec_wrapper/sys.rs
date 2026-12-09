@@ -212,18 +212,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Called once, in this thread, after `FdReader::read` has read bytes and
-    /// before the limit is looked at for the last time.
-    pub static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 /// A reader of a blocking descriptor with a time limit on the whole read:
 /// before each `read` it waits for data, with the time that is left, and
 /// past the limit it fails with `TimedOut`, also when the limit passed while
-/// it waited or read: bytes that came late do not reach the caller. A request
+/// it waited (it then reads nothing). A read that has taken bytes returns
+/// them, as `Read` requires (an error means nothing was read), so a read that
+/// ends past the limit can still complete a request: `run_one` judges the
+/// limit again on the whole request (`Launch::request_read_by`). A request
 /// that is sent in part, by a client that keeps the channel open, cannot hold
 /// the wrapper.
 pub struct FdReader {
@@ -238,6 +233,11 @@ impl FdReader {
             fd,
             limit_at: std::time::Instant::now() + limit,
         }
+    }
+
+    /// When the limit ends.
+    pub fn limit_at(&self) -> std::time::Instant {
+        self.limit_at
     }
 }
 
@@ -265,17 +265,7 @@ impl io::Read for FdReader {
                 if std::time::Instant::now() >= self.limit_at {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                let n = read(self.fd, buf)?;
-                #[cfg(test)]
-                if let Some(hook) = AFTER_READ.with(|h| h.borrow_mut().take()) {
-                    hook();
-                }
-                // And once more after the read: bytes that came after the
-                // limit are not handed on.
-                if std::time::Instant::now() >= self.limit_at {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                return Ok(n);
+                return read(self.fd, buf);
             }
         }
     }

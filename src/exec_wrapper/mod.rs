@@ -166,9 +166,12 @@ mod linux {
 
     /// Stdin as the request's source: a read that waits no longer than
     /// `cfg.request_read_limit` in all, then fails (the request is refused
-    /// `bad_request`, as an unreadable one is).
-    pub fn stdin_reader(cfg: &Config) -> impl Read {
-        sys::FdReader::new(libc::STDIN_FILENO, cfg.request_read_limit)
+    /// `bad_request`, as an unreadable one is), and the time the limit ends,
+    /// for [`Launch::request_read_by`].
+    pub fn stdin_reader(cfg: &Config) -> (impl Read, Instant) {
+        let reader = sys::FdReader::new(libc::STDIN_FILENO, cfg.request_read_limit);
+        let by = reader.limit_at();
+        (reader, by)
     }
 
     /// What `main` found out before the request is read, and `serve` refuses
@@ -181,6 +184,12 @@ mod linux {
         pub launched_non_dumpable: bool,
         /// What [`started_by_sshd`] returned.
         pub started_by_sshd: bool,
+        /// When the whole request must have been read: the limit [`stdin_reader`]
+        /// gave the reader. The reader refuses to wait or read past it; this is
+        /// checked once more when the request is complete, so a request whose
+        /// last bytes came late is refused. `None`: no limit (an input that
+        /// cannot stall, as the tests' in-memory requests).
+        pub request_read_by: Option<Instant>,
     }
 
     /// Whether this process was non-dumpable when it started, before anything
@@ -381,6 +390,15 @@ mod linux {
         }
         let request = crate::frame::read_request(&mut input, &RequestLimits::default())
             .map_err(|_| Refusal::new(ReasonCode::BadRequest, MSG_BAD_REQUEST))?;
+        // The reader hands on every byte it read (a read that returns an
+        // error has read nothing), so a read that ended past the limit can
+        // complete a request: the limit is judged here, on the whole request.
+        if launch
+            .request_read_by
+            .is_some_and(|by| Instant::now() >= by)
+        {
+            return Err(Refusal::new(ReasonCode::BadRequest, MSG_BAD_REQUEST).into());
+        }
         check_request(&request)?;
         let not_prepared = || Refusal::new(ReasonCode::HostNotPrepared, MSG_NOT_PREPARED);
         let account = sys::account(uid).ok_or_else(not_prepared)?;

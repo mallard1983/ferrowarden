@@ -220,6 +220,7 @@ fn launch_ok() -> Launch {
         protected: true,
         launched_non_dumpable: true,
         started_by_sshd: true,
+        request_read_by: None,
     }
 }
 
@@ -1588,16 +1589,32 @@ fn a_read_whose_wait_ends_past_the_limit_is_timed_out() {
 }
 
 #[test]
-fn bytes_read_after_the_limit_are_not_handed_on() {
-    use std::io::Read as _;
-    let (r, w) = sys::pipe().unwrap();
-    assert_eq!(sys::write(w.as_raw_fd(), b"abc").unwrap(), 3);
-    let mut buf = [0u8; 8];
-    let mut late = sys::FdReader::new(r.as_raw_fd(), Duration::from_millis(200));
-    let limit_at = Instant::now() + Duration::from_millis(200);
-    sys::AFTER_READ.with(|h| *h.borrow_mut() = Some(sleep_past(limit_at)));
-    let err = late.read(&mut buf).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+fn a_request_completed_after_the_read_limit_is_refused() {
+    // The reader hands on what it has read, so a read that ends past the
+    // limit can complete a request; the limit is judged on the whole request.
+    let h = host();
+    let reply = exchange_as(
+        &h.cfg,
+        h.request(&["/bin/true"]).encode().unwrap().to_vec(),
+        Hooks::default(),
+        Launch {
+            request_read_by: Some(Instant::now()),
+            ..launch_ok()
+        },
+    );
+    assert_eq!(reply.refusal(), ReasonCode::BadRequest);
+    assert_eq!(h.live_processes(), 0);
+    // Control: in time, the same request runs.
+    let reply = exchange_as(
+        &h.cfg,
+        h.request(&["/bin/true"]).encode().unwrap().to_vec(),
+        Hooks::default(),
+        Launch {
+            request_read_by: Some(Instant::now() + Duration::from_secs(60)),
+            ..launch_ok()
+        },
+    );
+    assert!(reply.ok);
 }
 
 #[test]
@@ -1684,6 +1701,22 @@ fn spawn_in_group(script: &str) -> libc::pid_t {
     cmd.spawn().unwrap().id() as libc::pid_t
 }
 
+/// Waits until `pid` has observably exited (a zombie, not yet reaped), and
+/// fails the test at `until`.
+fn wait_until_zombie(pid: libc::pid_t, until: Instant) {
+    loop {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        if stat
+            .rsplit_once(')')
+            .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+        {
+            return;
+        }
+        assert!(Instant::now() < until, "the leader never exited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn an_aborted_start_waits_for_the_group_and_reports_its_exit() {
     // The leader exits at once and leaves a worker that traps TERM, takes
@@ -1705,18 +1738,7 @@ fn an_aborted_start_waits_for_the_group_and_reports_its_exit() {
         assert!(Instant::now() < until, "the worker never became ready");
         std::thread::sleep(Duration::from_millis(5));
     }
-    // The leader has observably exited: a zombie, not yet reaped.
-    loop {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        if stat
-            .rsplit_once(')')
-            .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
-        {
-            break;
-        }
-        assert!(Instant::now() < until, "the leader never exited");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until_zombie(pid, until);
     let started = Instant::now();
     let status = super::run::kill_and_reap(&h.cfg, pid, &[]).expect("the leader is reaped");
     assert!(done.exists(), "the worker was killed before its grace");
@@ -1736,7 +1758,7 @@ fn an_aborted_start_reports_the_signal_that_ended_the_child() {
 #[test]
 fn an_aborted_start_reads_the_output_of_a_child_that_cleans_up() {
     // The leader exits at once; a worker traps TERM and, on it, writes more
-    // than a pipe holds to its stdout before it touches a marker. Nothing
+    // than the pipe holds (`F_GETPIPE_SZ`) to its stdout before it touches a marker. Nothing
     // reads the pipe but `kill_and_reap`: without that the worker blocks in
     // its write and the grace runs out.
     let mut h = host();
@@ -1747,12 +1769,18 @@ fn an_aborted_start_reads_the_output_of_a_child_that_cleans_up() {
     sys::set_nonblocking(out_r.as_raw_fd()).unwrap();
     let (err_r, err_w) = sys::pipe().unwrap();
     sys::set_nonblocking(err_r.as_raw_fd()).unwrap();
+    // More than this pipe holds, whatever the page size: without a reader
+    // the write cannot finish.
+    // SAFETY: fcntl F_GETPIPE_SZ on a pipe end this test owns.
+    let capacity = unsafe { libc::fcntl(out_r.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    assert!(capacity > 0, "F_GETPIPE_SZ failed");
+    let size = 2 * capacity as usize + 1;
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(SH);
     cmd.args([
         "-c",
         &format!(
-            "( trap 'head -c 204800 /dev/zero; touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) & exit 4",
+            "( trap 'head -c {size} /dev/zero; touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) & exit 4",
             done = done.display(),
             ready = ready.display(),
         ),
@@ -1775,6 +1803,7 @@ fn an_aborted_start_reads_the_output_of_a_child_that_cleans_up() {
         assert!(Instant::now() < until, "the worker never became ready");
         std::thread::sleep(Duration::from_millis(5));
     }
+    wait_until_zombie(pid, until);
     let started = Instant::now();
     let status = super::run::kill_and_reap(&h.cfg, pid, &[&out_r, &err_r]).expect("reaped");
     assert!(
