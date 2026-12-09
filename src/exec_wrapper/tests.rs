@@ -178,12 +178,16 @@ struct Hooks {
     /// When the supervisor is about to return, before the sweep after the
     /// run.
     at_supervise_end: Option<Box<dyn FnOnce() + Send>>,
+    /// A sweep entered in the serving thread fails the test before it
+    /// signals anything.
+    forbid_sweep: bool,
 }
 
 impl Hooks {
     /// Installs them in the calling thread.
     fn install(self) {
         super::run::STALL_START.with(|s| s.set(self.stall_start));
+        super::sweep::SWEEP_FORBIDDEN.with(|f| f.set(self.forbid_sweep));
         if let Some(hook) = self.before_report {
             super::run::BEFORE_REPORT.with(|h| *h.borrow_mut() = Some(hook));
         }
@@ -2522,10 +2526,34 @@ mod scan {
         f.add(603, 1, uid(), "Z (zombie)", "systemd");
         f.cgroup(603, &manager_cgroup(uid()));
         assert_eq!(manager_present(&f), Ok(false));
+        // A unit name that only starts like the manager's is not it.
+        f.user(604, 1, "app");
+        f.cgroup(
+            604,
+            &format!(
+                "0::/user.slice/user-{0}.slice/user@{0}.service-x/y
+",
+                uid()
+            ),
+        );
+        assert_eq!(manager_present(&f), Ok(false));
         // A process of the user in the manager's cgroup (v2).
         f.user(700, 1, "dbus-daemon");
         f.cgroup(700, &manager_cgroup(uid()));
         assert_eq!(manager_present(&f), Ok(true));
+        // And one in the manager's own cgroup, not below it.
+        let g = fake();
+        g.own_session(false);
+        g.user(701, 1, "systemd");
+        g.cgroup(
+            701,
+            &format!(
+                "0::/user.slice/user-{0}.slice/user@{0}.service
+",
+                uid()
+            ),
+        );
+        assert_eq!(manager_present(&g), Ok(true));
     }
 
     #[test]
@@ -2581,11 +2609,16 @@ mod scan {
 
     /// A run on a host where the run user has a user manager (a made-up
     /// `/proc` for the check; the program writes a file, to show it did not
-    /// run).
+    /// run). No sweep may be entered: one would fail the test before it
+    /// signalled a pid of the made-up `/proc`, which may exist on the host.
     fn run_with_manager(f: &Fake) -> (Reply, bool) {
         let out = f.h._tmp.path().join("ran");
         let req = f.h.sh(&format!("touch {}", out.display()));
-        let reply = run(&f.h, &req);
+        let hooks = Hooks {
+            forbid_sweep: true,
+            ..Hooks::default()
+        };
+        let reply = exchange_full(&f.h.cfg, req.encode().unwrap().to_vec(), hooks);
         (reply, out.exists())
     }
 
@@ -2608,7 +2641,6 @@ mod scan {
             "the run user has a systemd user manager: exclude the account from pam_systemd and do not enable linger for it"
         );
         assert!(!reply.ok && !ran);
-        assert!(f.root.join("800").exists(), "nothing was swept");
     }
 
     #[test]

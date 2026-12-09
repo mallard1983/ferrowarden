@@ -637,11 +637,16 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
 /// per hierarchy; `0::/path` on cgroup v2) lies inside the systemd user
 /// manager's own cgroup of `uid`: `.../user@<uid>.service/...`.
 fn in_user_manager_cgroup(cgroup: &[u8], uid: u32) -> bool {
-    let needle = format!("/user@{uid}.service/");
+    let unit = format!("/user@{uid}.service");
     String::from_utf8_lossy(cgroup).lines().any(|line| {
-        line.splitn(3, ':')
-            .nth(2)
-            .is_some_and(|path| path.contains(&needle))
+        line.splitn(3, ':').nth(2).is_some_and(|path| {
+            // The unit's own cgroup, or one below it: the name must end at
+            // the end of the path or at a `/` (not `user@1000.service-x`).
+            path.match_indices(&unit).any(|(i, _)| {
+                let rest = &path[i + unit.len()..];
+                rest.is_empty() || rest.starts_with('/')
+            })
+        })
     })
 }
 
@@ -796,6 +801,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Set by a test, in the thread that serves a run: a sweep entered there
+    /// fails the test at once, before it can signal anything (the test's
+    /// made-up `/proc` names pids that exist on the real host).
+    pub static SWEEP_FORBIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Kills what is left of the run user's processes. `me` is this process's
 /// pid. Each pass scans and kills what it found. A pass that found nothing is
 /// not proof that nothing is left: a descendant can fork and exit between
@@ -805,6 +818,11 @@ thread_local! {
 /// (`PASSES`); a sweep with no quiet pass by then, and one whose scan could
 /// not be completed, is not clean.
 pub fn sweep(cfg: &Config, uid: u32, me: u32) -> bool {
+    #[cfg(test)]
+    assert!(
+        !SWEEP_FORBIDDEN.with(|f| f.get()),
+        "a sweep was entered where none may run"
+    );
     for _pass in 1..=PASSES {
         // A scan that cannot be completed knows nothing to kill: look again.
         if let Ok(scanned) = leftovers(cfg, uid, me) {
