@@ -116,6 +116,8 @@ Part 2 of #98 adds, and this part does **not** have:
 - Landlock confinement of the run (a private directory, no write elsewhere) and `no_new_privs`;
 - the `sudo -n -l` check, the read rules' `reads` check, bind files and `SSH_AUTH_SOCK`.
 
+**Not fixed yet: the program can signal its own wrapper** ([#145](https://github.com/mallard1983/ferrowarden/issues/145)). The program runs as the same user as the wrapper. Non-dumpable stops it from reading the wrapper, not from signalling it: signals between processes of one user are always allowed. A program that sends its wrapper `SIGSTOP` keeps it from ever ending the run, so the run is not held to its deadline, and the stopped wrapper keeps the lock, so every later run of that user waits and is refused `target_busy` until an operator ends the stopped wrapper. A program that sends its wrapper `SIGKILL` frees the lock, but nothing ends the program at its deadline, and it runs until the sweep of the next run. Neither the run's time limit nor the sweep after it holds against a program that sets out to escape them. The fix has to enforce the deadline from somewhere the program cannot signal (its own PID namespace, or a supervisor running as another user); #145 weighs the two.
+
 Until then the wrapper is the process machinery only. Do not point a target at it.
 
 ## Tests and fuzzing
