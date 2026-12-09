@@ -310,6 +310,11 @@ pub(super) async fn change_and_record<T: Send + 'static>(
             // approvals of a retired version are removed in the order the
             // versions were retired (see `TargetStore::mutation_order`).
             let _in_order = s.mutation_order();
+            // Marked before the target store changes: the version it makes
+            // is visible to requests before the settlement below records it
+            // as live, and none may pass the gate in between. Cleared by the
+            // settlement, or here when the change failed.
+            let _changing = state.approvals.ssh_target_in_transition(&name);
             let result = op(s);
             match &result {
                 Ok((value, durability)) => {

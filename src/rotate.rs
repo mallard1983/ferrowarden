@@ -52,6 +52,7 @@
 //! overwritten.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::approvals::{self, RotateDetail};
@@ -278,10 +279,10 @@ pub struct Progress {
     pub cache_refreshed: Option<bool>,
     /// The human decision a start got through, once it has.
     pub approved_by: Option<approvals::ApprovedBy>,
-    /// The approval gate refused because the vault was locked (and unlocked
-    /// again) after the request authenticated, not because a vault call
-    /// found it locked: the request says so (503) and does not lock the vault
-    /// again.
+    /// The approval gate itself refused because the vault was locked (and
+    /// unlocked again) after the request authenticated, not because a vault
+    /// call (a prerequisite included) found it locked: the request says so
+    /// (503) and does not lock the vault again.
     pub vault_changed: bool,
 }
 
@@ -450,6 +451,11 @@ async fn start_inner(
     // request that lost the approval to an identical one checks, under that
     // lock, that the rotation can still be started before it asks anew (the
     // winner has started it: `rotation_in_progress`).
+    //
+    // A `VaultLocked` the gate answers is its own (the vault was locked and
+    // unlocked again since the request authenticated); one that the
+    // prerequisites found is the backend locked, and is noted like any other.
+    let lock_found = AtomicBool::new(false);
     let (approved_by, _one_at_a_time) = approvals::gate_rotate(
         state,
         agent,
@@ -457,21 +463,30 @@ async fn start_inner(
         &req.fingerprint(&agent.id, &entry.id, name)?,
         &req.detail(name, &collection.name),
         || async {
-            fresh(state).await?;
-            let mut scratch = Progress::default();
-            let collection = self::collection(state, &mut scratch).await?;
-            let entry = item(state, name, &collection, &mut scratch).await?;
-            if entry.id != approved_item {
-                return Err(FerroError::VaultItemReplaced);
-            }
-            if entry.has_next {
-                return Err(FerroError::RotationInProgress(name.to_string()));
-            }
-            Ok(())
+            approvals::note_lock_found(
+                &lock_found,
+                async {
+                    fresh(state).await?;
+                    let mut scratch = Progress::default();
+                    let collection = self::collection(state, &mut scratch).await?;
+                    let entry = item(state, name, &collection, &mut scratch).await?;
+                    if entry.id != approved_item {
+                        return Err(FerroError::VaultItemReplaced);
+                    }
+                    if entry.has_next {
+                        return Err(FerroError::RotationInProgress(name.to_string()));
+                    }
+                    Ok(())
+                }
+                .await,
+            )
         },
     )
     .await
-    .inspect_err(|e| progress.vault_changed = matches!(e, FerroError::VaultLocked))?;
+    .inspect_err(|e| {
+        progress.vault_changed =
+            matches!(e, FerroError::VaultLocked) && !lock_found.load(Ordering::SeqCst);
+    })?;
     progress.approved_by = Some(approved_by);
 
     // 7. The item is checked again against a fresh copy, so that whatever

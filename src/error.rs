@@ -234,6 +234,14 @@ pub enum FerroError {
     #[error("The agent key changed while the request was being checked; send the request again.")]
     AgentKeyChanged,
 
+    // The process is stopping, and the request's approval was not decided
+    // (and is not open). Nothing was opened, written or run: the request can
+    // be sent again once Ferrowarden is back. Stable code `shutting_down`.
+    #[error(
+        "Ferrowarden is shutting down. Nothing was run; send the request again once it is back."
+    )]
+    ShuttingDown,
+
     // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
     // `ssh_not_available`, `ssh_placeholder_in_argv`, `ssh_refused` and
     // `ssh_failed`.
@@ -351,6 +359,7 @@ impl FerroError {
                 Some("ssh_target_changed")
             }
             FerroError::AgentKeyChanged => Some("key_changed"),
+            FerroError::ShuttingDown => Some("shutting_down"),
             FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
             FerroError::SshNotAvailable => Some("ssh_not_available"),
             FerroError::SshCommandForbidden(_) => Some("ssh_command_forbidden"),
@@ -368,9 +377,9 @@ impl FerroError {
             FerroError::VaultLocked => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::UnlockFailed(_) => (StatusCode::UNAUTHORIZED, self.to_string()),
             FerroError::CredentialNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
-            FerroError::VaultUnavailable | FerroError::SshTargetsBusy => {
-                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
-            }
+            FerroError::VaultUnavailable
+            | FerroError::SshTargetsBusy
+            | FerroError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::AmbiguousCredential(_) => (StatusCode::CONFLICT, self.to_string()),
             FerroError::CredentialHostNotAllowed { .. } => {
                 (StatusCode::FORBIDDEN, self.to_string())

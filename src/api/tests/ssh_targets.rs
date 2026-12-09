@@ -750,6 +750,84 @@ async fn overlapping_changes_are_settled_in_the_order_they_were_committed() {
     );
 }
 
+/// While a change is being made (after the target store changed, before the
+/// settlement), a request for the target at any version is turned away; a
+/// change that fails leaves the old version working.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_being_changed_refuses_every_version_and_a_failed_change_restores() {
+    use crate::approvals::{ssh_target_changed, ClearCause, Stale};
+    use crate::durability::Durability;
+    use crate::events::{Action, SecurityEvent};
+    use crate::ssh::targets::StoreError;
+
+    use crate::api::ssh_targets::change_and_record;
+    let (_app, state) = app_with_state("");
+    state.approvals.ssh_target_changed("t", None, Some("v1"));
+    let gens = state.approvals.generations("k1");
+    let now = chrono::Utc::now();
+    // What a request woken at `version` meets (`Ok`: not stale).
+    let at = |version: &str| {
+        state
+            .approvals
+            .consume_woken("k1", gens, "fp", Some(("t", version)), now)
+            .map(|_| ())
+    };
+    assert!(at("v1").is_ok());
+
+    // A change that succeeds: both versions are refused until it is settled.
+    let during = {
+        let state = state.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let out = seen.clone();
+        let inner = state.clone();
+        let _ = change_and_record(
+            &state,
+            SecurityEvent::new(Action::SshTargetChange),
+            "t",
+            |_| Ok(((), Durability::Confirmed)),
+            |event, (), _| event,
+            move |s, ()| {
+                let now = chrono::Utc::now();
+                let gens = s.approvals.generations("k1");
+                for v in ["v1", "v2"] {
+                    out.lock().unwrap().push(
+                        s.approvals
+                            .consume_woken("k1", gens, "fp", Some(("t", v)), now)
+                            .is_err(),
+                    );
+                }
+                ssh_target_changed(
+                    &inner,
+                    "t",
+                    Some("v1"),
+                    Some("v2"),
+                    ClearCause::SshTargetChange,
+                );
+            },
+        )
+        .await
+        .unwrap();
+        let got = seen.lock().unwrap().clone();
+        got
+    };
+    assert_eq!(during, [true, true], "both versions were refused");
+    assert!(at("v2").is_ok(), "v2 is live once settled");
+    assert!(matches!(at("v1"), Err(Stale::Target)));
+
+    // A change that fails: the live version is as it was.
+    let failed = change_and_record(
+        &state,
+        SecurityEvent::new(Action::SshTargetChange),
+        "t",
+        |_| Err::<((), Durability), _>(StoreError::Busy),
+        |event, (), _| event,
+        |_, ()| unreachable!("a failed change is not settled"),
+    )
+    .await;
+    assert!(failed.is_err());
+    assert!(at("v2").is_ok(), "the old version still works");
+}
+
 // ── The key item ──────────────────────────────────────────────────────────────
 
 #[tokio::test]

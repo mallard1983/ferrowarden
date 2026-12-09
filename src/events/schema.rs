@@ -856,7 +856,7 @@ impl From<&FerroError> for Reason {
                 Reason::SshTargetConflict
             }
             FerroError::AgentKeyChanged => Reason::KeyChanged,
-            FerroError::SshTargetsBusy => Reason::InternalError,
+            FerroError::SshTargetsBusy | FerroError::ShuttingDown => Reason::InternalError,
             FerroError::SshNotAvailable => Reason::SshNotAvailable,
             FerroError::SshCommandForbidden(_) => Reason::SshCommandForbidden,
             FerroError::SshPathProtected => Reason::SshPathProtected,

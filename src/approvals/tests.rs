@@ -3297,3 +3297,109 @@ fn the_no_notifier_warning_is_noted_once_and_logged_only_when_the_gate_asks() {
     s.note_no_notifier_once();
     assert!(!due(), "never due again");
 }
+
+// ── A target that is being changed ───────────────────────────────────────────
+
+#[test]
+fn a_target_in_transition_refuses_every_version_until_it_is_settled() {
+    let s = store();
+    let v1 = ssh_detail_at("docker1", "v1", false);
+    let v2 = ssh_detail_at("docker1", "v2", false);
+    let other = ssh_detail_at("docker2", "v1", false);
+    s.ssh_target_changed("docker1", None, Some("v1"));
+    s.ssh_target_changed("docker2", None, Some("v1"));
+    let (id, _, _g) = pending_id(ssh_check_as_is(&s, "k1", &v1, &["a"], t0()));
+    let grant = approve(&s, &id, 30, t0());
+    let _ = grant;
+
+    let mark = s.ssh_target_in_transition("docker1");
+    // The target store may already show v2; v2 is not live yet. Both are
+    // turned away: no grant, no prompt.
+    for d in [&v1, &v2] {
+        assert!(
+            matches!(
+                ssh_check_as_is(&s, "k1", d, &["a"], t0() + secs(1)),
+                Check::Superseded
+            ),
+            "{}",
+            d.target_version
+        );
+    }
+    let once = ssh_detail_at("docker1", "v2", true);
+    assert!(matches!(
+        ssh_once(&s, "k1", &once, "fp", t0() + secs(1)),
+        Check::Superseded
+    ));
+    // A request woken meanwhile is told the target changed.
+    let gens = s.generations("k1");
+    let scope = v1.scope();
+    assert!(matches!(
+        s.covering_grants("k1", gens, &scope, &req(&["a"]), t0() + secs(1)),
+        Err(Stale::Target)
+    ));
+    assert!(matches!(
+        s.consume_woken("k1", gens, "fp", Some(("docker1", "v1")), t0() + secs(1)),
+        Err(Stale::Target)
+    ));
+    // Another target is not affected.
+    assert!(!matches!(
+        ssh_check_as_is(&s, "k1", &other, &["a"], t0() + secs(1)),
+        Check::Superseded
+    ));
+
+    // Settled: v2 is live, v1 is retired, the mark is gone.
+    s.ssh_target_changed("docker1", Some("v1"), Some("v2"));
+    assert!(!matches!(
+        ssh_check_as_is(&s, "k1", &v2, &["a"], t0() + secs(2)),
+        Check::Superseded
+    ));
+    assert!(matches!(
+        ssh_check_as_is(&s, "k1", &v1, &["a"], t0() + secs(2)),
+        Check::Superseded
+    ));
+    drop(mark);
+    assert!(
+        !matches!(
+            ssh_check_as_is(&s, "k1", &v2, &["a"], t0() + secs(3)),
+            Check::Superseded
+        ),
+        "dropping the mark after the settlement changes nothing"
+    );
+}
+
+#[test]
+fn a_change_that_failed_leaves_the_live_version_as_it_was() {
+    let s = store();
+    let v1 = ssh_detail_at("docker1", "v1", false);
+    s.ssh_target_changed("docker1", None, Some("v1"));
+    let (id, _, _g) = pending_id(ssh_check_as_is(&s, "k1", &v1, &["a"], t0()));
+    approve(&s, &id, 30, t0());
+    {
+        let _mark = s.ssh_target_in_transition("docker1");
+        assert!(matches!(
+            ssh_check_as_is(&s, "k1", &v1, &["a"], t0() + secs(1)),
+            Check::Superseded
+        ));
+        // The mutation failed: the mark is dropped, nothing is settled.
+    }
+    assert!(
+        is_granted(&ssh_check_as_is(&s, "k1", &v1, &["a"], t0() + secs(2))),
+        "the old version and its grant still work"
+    );
+}
+
+#[test]
+fn a_wait_that_ends_in_shutdown_without_an_open_approval_says_so() {
+    let s = store();
+    // An approval that is gone is not named; a retryable error instead.
+    assert!(matches!(
+        super::still_open_or_shutting_down::<()>(&s, "gone".to_string()),
+        Err(FerroError::ShuttingDown)
+    ));
+    let err = FerroError::ShuttingDown;
+    assert_eq!(
+        err.status_code(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(err.create_code(), Some("shutting_down"));
+}

@@ -218,8 +218,10 @@ impl AppState {
 
     /// Use `notify` as the notifier (the one `main` started).
     pub fn with_notify(mut self, notify: Arc<NotifyHandle>) -> Self {
-        // A prompt for an approval that is gone by the time it would be sent
-        // (decided, expired, cleared) is not sent.
+        // Before each attempt to send a prompt, the sender checks whether its
+        // approval is gone (decided, expired, cleared) and skips it if so.
+        // The check is not atomic with the delivery: an approval removed
+        // between the check and the send can still have its prompt delivered.
         let approvals = self.approvals.clone();
         notify.attach_approvals(Arc::new(move |id| {
             approvals.get(id, chrono::Utc::now()).is_some()

@@ -1068,11 +1068,33 @@ struct Inner {
     /// and nothing is evicted. A request for any other version of a target is
     /// refused ([`Check::Superseded`]).
     live_targets: HashMap<String, String>,
+    /// The SSH targets whose change is being made now: from before the target
+    /// store changes until the change is settled ([`TransitionMark`]). While
+    /// a target is here, every version of it is stale, because the store may
+    /// already show a version that [`live_targets`](Self::live_targets) does
+    /// not know yet.
+    changing_targets: HashSet<String>,
     /// How many times each key's approvals were cleared (revoked, policy
     /// changed): see [`Gens`]. A key never cleared is not here (generation 0).
     key_gens: HashMap<String, u64>,
     /// How many times every approval was cleared (the vault locked).
     vault_gen: u64,
+}
+
+/// The mark of an SSH target that is being changed
+/// ([`ApprovalStore::ssh_target_in_transition`]). Dropping it clears the mark
+/// on every path: after the settlement (which has cleared it already), after a
+/// change that failed, or when the thread unwinds.
+#[must_use = "the mark is cleared when it is dropped"]
+pub struct TransitionMark {
+    store: Arc<ApprovalStore>,
+    name: String,
+}
+
+impl Drop for TransitionMark {
+    fn drop(&mut self) {
+        self.store.lock().changing_targets.remove(&self.name);
+    }
 }
 
 /// The lifecycle of what a request was authenticated against: how many times
@@ -2420,6 +2442,8 @@ impl ApprovalStore {
         current: Option<&str>,
     ) -> Cleared {
         let mut inner = self.lock();
+        // The change is settled: the live version below is the answer again.
+        inner.changing_targets.remove(name);
         match current {
             Some(version) => {
                 inner
@@ -2435,6 +2459,25 @@ impl ApprovalStore {
                 o.ssh == Some((name, version))
             }),
             None => Cleared::default(),
+        }
+    }
+
+    /// Mark the SSH target `name` as being changed, before the target store
+    /// is: until the mark is dropped (or the change is settled by
+    /// [`ssh_target_changed`](Self::ssh_target_changed)) every check, wake-up
+    /// and consumption for any version of the target is refused as
+    /// [`Check::Superseded`] / [`Stale::Target`]. The target store publishes
+    /// the new version before the settlement records it as live, and a
+    /// request checked against the retired version in between would get
+    /// through without it. A mutation that fails leaves the live version as
+    /// it was: dropping the mark is all that happens then.
+    ///
+    /// Callers mark one change at a time (`TargetStore::mutation_order`).
+    pub fn ssh_target_in_transition(self: &Arc<Self>, name: &str) -> TransitionMark {
+        self.lock().changing_targets.insert(name.to_string());
+        TransitionMark {
+            store: self.clone(),
+            name: name.to_string(),
         }
     }
 
@@ -2675,9 +2718,11 @@ impl Inner {
     }
 
     /// Is this version of the SSH target not the one it has now (it changed,
-    /// or the target was deleted or is unknown)?
+    /// or the target was deleted or is unknown, or it is being changed right
+    /// now)?
     fn is_stale(&self, target: &str, version: &str) -> bool {
-        self.live_targets.get(target).map(String::as_str) != Some(version)
+        self.changing_targets.contains(target)
+            || self.live_targets.get(target).map(String::as_str) != Some(version)
     }
 
     fn is_denied(
@@ -2966,17 +3011,31 @@ async fn gate_grant(
         Waited::Decision(Decision::VaultLocked) => Err(FerroError::VaultLocked),
         // Ran out and removed: asked again, as a request that arrives now.
         Waited::Decision(Decision::Expired) => settle(run()?).map(granted),
-        // The wait ended with the approval undecided (or the process is
-        // stopping): the agent retries the same request, on the same
-        // approval, if it is still open; if it was removed meanwhile the
-        // request is asked again.
-        Waited::Decision(Decision::Pending) | Waited::Timeout | Waited::Shutdown => {
+        // The wait ended with the approval undecided: the agent retries the
+        // same request, on the same approval, if it is still open; if it was
+        // removed meanwhile the request is asked again.
+        Waited::Decision(Decision::Pending) | Waited::Timeout => {
             if store.get(&view.id, Utc::now()).is_some() {
                 Err(FerroError::ApprovalPending { id: view.id })
             } else {
                 settle(run()?).map(granted)
             }
         }
+        // The process is stopping: nothing is asked again (no prompt, no
+        // lock, no vault call). An approval that is still open keeps its id;
+        // otherwise the request is told to retry once Ferrowarden is back.
+        Waited::Shutdown => still_open_or_shutting_down(store, view.id),
+    }
+}
+
+/// The answer of a request whose wait ended because the process is stopping:
+/// `approval_pending` with the id while the approval is open, otherwise a
+/// retryable [`FerroError::ShuttingDown`] without an approval id.
+fn still_open_or_shutting_down<T>(store: &ApprovalStore, id: String) -> FerroResult<T> {
+    if store.get(&id, Utc::now()).is_some() {
+        Err(FerroError::ApprovalPending { id })
+    } else {
+        Err(FerroError::ShuttingDown)
     }
 }
 
@@ -2990,9 +3049,11 @@ async fn gate_grant(
 /// request waits.
 ///
 /// `prerequisites` re-checks what makes the create impossible (the name is
-/// taken): it runs when this request lost its approval to an identical one,
-/// and its error is the answer, since the winner may have created the
-/// credential already and a new approval could never be used. The returned
+/// taken, the collection is not the one the fingerprint was made for): it
+/// runs under the lock before the first check, and again whenever this
+/// request is asked anew (it lost its approval to an identical one, or the
+/// approval expired), and its error is the answer: the winner may have
+/// created the credential already and a new approval could never be used. The returned
 /// guard is the lock that serializes creates and rotations, held from the
 /// moment the approval is used up, so that the loser's re-check sees what the
 /// winner wrote.
@@ -3279,6 +3340,19 @@ pub async fn gate_ssh(
     gate_grant(state, agent, &request.detail.scope(), request.required, run).await
 }
 
+/// Keeps the answer of a prerequisite, and notes in `found` that it was the
+/// vault being locked. A [`FerroError::VaultLocked`] that comes out of a gate
+/// is the gate's own (the vault was locked and unlocked since the request
+/// authenticated, so nothing is relocked) unless a prerequisite raised it:
+/// that one found the backend locked, and the caller says so
+/// (`AppState::set_locked`) like any other request does.
+pub fn note_lock_found<T>(found: &AtomicBool, result: FerroResult<T>) -> FerroResult<T> {
+    if matches!(result, Err(FerroError::VaultLocked)) {
+        found.store(true, Ordering::SeqCst);
+    }
+    result
+}
+
 /// The lock that serializes the creation of credentials and the starting of
 /// rotations, held by a request from the moment its approval is used up
 /// ([`gate_create`], [`gate_rotate`]).
@@ -3361,8 +3435,12 @@ where
     };
     // The prompt of a new approval went out inside the check, under the
     // store's lock ([`Announce`]). The caller's lock is held for the check
-    // only: never while the request waits for a person.
+    // only: never while the request waits for a person. What makes the
+    // operation impossible is checked under it first, so that a request that
+    // cannot be done opens no prompt (the name may have been taken since the
+    // handler looked).
     let held = hold().await;
+    prerequisites().await?;
     let (view, rx, guard) = match run()? {
         Check::Wait {
             view, rx, guard, ..
@@ -3409,13 +3487,15 @@ where
         Waited::Decision(Decision::KeyChanged) => Err(FerroError::AgentKeyChanged),
         Waited::Decision(Decision::VaultLocked) => Err(FerroError::VaultLocked),
         Waited::Decision(Decision::Expired) => again().await,
-        Waited::Decision(Decision::Pending) | Waited::Timeout | Waited::Shutdown => {
+        Waited::Decision(Decision::Pending) | Waited::Timeout => {
             if store.get(&view.id, Utc::now()).is_some() {
                 Err(FerroError::ApprovalPending { id: view.id })
             } else {
                 again().await
             }
         }
+        // The process is stopping: see `gate_grant`.
+        Waited::Shutdown => still_open_or_shutting_down(store, view.id),
     }
 }
 

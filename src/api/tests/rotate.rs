@@ -1441,3 +1441,50 @@ async fn a_held_rotation_whose_approval_is_cleared_or_expired_is_not_given_its_i
     assert_ne!(new, old);
     assert_eq!(s.pending()[0].id, new);
 }
+
+// ── The gate asks again (round 6) ────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_backend_lock_found_by_a_prerequisite_locks_the_vault() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_start(&token, NAME, None);
+    s.wait_for_pending(1).await;
+    fake(&s.state).set_locked(true);
+    crate::approvals::sweep_once(&s.state, chrono::Utc::now() + chrono::Duration::hours(1));
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"], "Vault is locked");
+    assert!(
+        s.state.is_locked().await,
+        "the lock the prerequisite found is noted like any other"
+    );
+    assert!(s.pending().is_empty());
+    assert_eq!(fake(&s.state).rotate_calls(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_stale_generation_refusal_does_not_relock_a_vault_unlocked_since() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_start(&token, NAME, None);
+    s.wait_for_pending(1).await;
+    s.state.set_locked("vault_locked").await;
+    s.state.set_unlocked().await;
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert!(!s.state.is_locked().await);
+}
+
+#[tokio::test]
+async fn shutdown_while_a_rotation_waits_answers_the_open_approval() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let token = s.key("agent-a").await;
+    let held = s.spawn_start(&token, NAME, None);
+    let id = s.wait_for_pending(1).await[0].id.clone();
+    s.state.approvals.shutdown();
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["approval_id"], id.as_str());
+    assert_eq!(s.pending().len(), 1);
+}
