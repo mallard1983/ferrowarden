@@ -688,6 +688,7 @@ async fn a_hard_coded_refusal_is_403_whatever_the_rules_say_and_holds_no_argv() 
         json!(["bash", "-"]),
         json!(["python3.12", "-c", secret]),
         json!(["find", "/srv", "-exec", secret]),
+        json!(["docker", "exec", secret]),
         json!(["kubectl", "exec", secret]),
         json!(["git", "-c", secret, "log"]),
     ] {
@@ -724,7 +725,13 @@ async fn a_protected_path_in_any_argument_is_403_even_for_a_command_a_rule_allow
     ] {
         let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{argv}: {j}");
-        assert_eq!(j["code"], "ssh_path_protected", "{argv}");
+        // `docker cp` is a hard-coded refusal and is reported first.
+        let code = if argv[0] == "docker" {
+            "ssh_command_forbidden"
+        } else {
+            "ssh_path_protected"
+        };
+        assert_eq!(j["code"], code, "{argv}");
         assert!(!j.to_string().contains(".env"), "{j}");
         n += 1;
     }
@@ -736,7 +743,7 @@ async fn a_protected_path_in_any_argument_is_403_even_for_a_command_a_rule_allow
             .filter(|e| e["event"]["reason"] == wanted)
             .count()
     };
-    assert_eq!(reasons("ssh_path_protected"), n);
+    assert_eq!(reasons("ssh_path_protected"), n - 1);
     for e in &events {
         assert_eq!(e["event"]["type"], json!(["access", "denied"]));
     }
@@ -3074,7 +3081,6 @@ async fn the_container_gate_is_checked_before_the_hard_coded_list_and_the_protec
     for argv in [
         json!(["docker", "ps"]),
         json!(["docker", "logs", "web"]),
-        json!(["docker", "exec", "web", "ls"]),
         json!(["docker", "run", "-v", "data:/d", "alpine"]),
     ] {
         let (status, j) = exec_approved(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
@@ -3122,7 +3128,7 @@ async fn the_vault_endpoint_host_from_the_configuration_is_protected() {
     let (status, j) = exec_as(
         &app,
         &token,
-        json!({ "target": "docker1-ro", "argv": ["docker", "exec", "web", "sh"] }),
+        json!({ "target": "docker1-ro", "argv": ["docker", "run", "--volumes-from", "web", "alpine"] }),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
@@ -3161,13 +3167,13 @@ async fn a_rule_that_names_a_protected_container_is_refused_when_saved_through_t
         &s.app,
         "POST",
         "/v1/admin/ssh/targets",
-        Some(&make("docker exec * **", "gate-ok", "u2").to_string()),
+        Some(&make("docker run **", "gate-ok", "u2").to_string()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{j}");
     let (status, j) = exec(
         &s,
-        json!({ "target": "gate-ok", "argv": ["docker", "exec", "ferrowarden", "sh"] }),
+        json!({ "target": "gate-ok", "argv": ["docker", "run", "--volumes-from", "ferrowarden", "alpine"] }),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{j}");

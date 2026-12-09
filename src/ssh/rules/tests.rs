@@ -503,7 +503,10 @@ fn the_lists_are_what_the_documentation_says() {
     );
     assert_eq!(
         CONTAINER_RUNTIMES,
-        ["kubectl", "crictl", "ctr", "lxc", "incus", "pct", "runc", "crun"]
+        [
+            "docker", "podman", "nerdctl", "kubectl", "crictl", "ctr", "lxc", "incus", "pct",
+            "runc", "crun"
+        ]
     );
     assert_eq!(CONTAINER_VERBS, ["exec", "attach", "debug", "cp"]);
     assert_eq!(

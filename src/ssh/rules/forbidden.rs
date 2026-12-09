@@ -117,16 +117,19 @@ pub const FIND_ACTIONS: &[&str] = &[
     "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
 
-/// The command line tools of container hosts that the container gate
-/// ([`super::containers`], #97) does not read: it knows the argument grammar
-/// of `docker`, `podman`, `nerdctl` and the compose front ends, and refuses
-/// the commands that reach a protected container there, by name. For these
-/// others it cannot tell which container is meant, so the verbs below, which
-/// run a command in, attach to, debug or copy files in and out of a container,
-/// are refused when any argument is one of them: conservative (a container
-/// that is called `exec` makes the same refusal).
+/// Container runtimes and the command line tools of container hosts. The
+/// verbs below run a command in, attach to, debug or copy files in and out of
+/// a container, and so reach into one without any rule naming what is
+/// there. Refused when any argument is one of them: conservative (a container
+/// that is called `exec` makes the same refusal). The container gate
+/// ([`super::containers`], #97) is checked before this list and refuses, by
+/// name, what reaches a protected container in other ways too (`run` with its
+/// volumes or namespaces, `export`, `commit`); this list stays, so that no
+/// rule can run a command inside any container, protected or not: the program
+/// that runs there is one no rule looked at.
 pub const CONTAINER_RUNTIMES: &[&str] = &[
-    "kubectl", "crictl", "ctr", "lxc", "incus", "pct", "runc", "crun",
+    "docker", "podman", "nerdctl", "kubectl", "crictl", "ctr", "lxc", "incus", "pct", "runc",
+    "crun",
 ];
 
 /// The verbs of [`CONTAINER_RUNTIMES`] that are refused wherever they stand
@@ -212,7 +215,7 @@ const ZIP: Reason = "zip with -TT or --unzip-command, which run a program";
 const INTERPRETER: Reason = "a shell or interpreter that is not run as `interpreter /absolute/script`: -c, -e, - or a script on stdin would run text no rule saw";
 const FIND: Reason = "find with an action that runs a program or writes files (-exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf, -fls)";
 const CONTAINER: Reason =
-    "a container tool the container gate does not read, with exec, attach, debug or cp (kubectl, crictl, ctr, lxc, incus, pct, runc, crun)";
+    "a container runtime with exec, attach, debug or cp, which run a command no rule saw inside a container";
 const GIT: Reason =
     "git with an option or subcommand that runs a program (-c, config, --exec-path, --upload-pack, rebase --exec, bisect run, submodule foreach, filter-branch, difftool --extcmd, ...)";
 

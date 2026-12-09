@@ -506,19 +506,15 @@ fn a_rule_that_names_a_protected_container_is_refused_when_saved() {
         );
     }
     // A wildcard where the name would be is allowed: the request is checked.
+    // (`exec`, `attach`, `debug` and `cp` are refused for every container by
+    // the hard-coded list, so no rule that allows them can be saved at all.)
     for allow in [
-        "docker exec * **",
-        "docker exec -it * sh",
-        "docker exec **",
-        "docker cp * *",
-        "docker cp web:/x *",
         "docker run **",
-        "docker compose exec * **",
-        "docker * exec ferrowarden",
+        "docker run --volumes-from * alpine",
         "docker compose run * **",
+        "docker export *",
         "docker logs ferrowarden",
         "docker ps",
-        "docker exec web ls",
     ] {
         Rule::compile(&spec(allow)).unwrap_or_else(|e| panic!("{allow}: {e}"));
     }
@@ -562,17 +558,18 @@ fn the_gate_comes_first_whatever_the_rules_say() {
         );
     }
     // A benign one reaches the rules.
-    assert!(match_rule(&t, &words("docker exec web ls"), false, &fixed).is_ok());
+    assert!(match_rule(&t, &words("docker logs web"), false, &fixed).is_ok());
+    assert!(match_rule(&t, &words("docker run -v data:/d alpine"), false, &fixed).is_ok());
+    // `exec` on a container that is not protected is still the hard-coded
+    // list's: no rule can run a command inside any container.
+    assert!(matches!(
+        match_rule(&t, &words("docker exec web ls"), false, &fixed),
+        Err(Refusal::Forbidden(_))
+    ));
     assert!(match_rule(&t, &words("docker ps"), false, &fixed).is_ok());
     // No rule is still no rule, and the hard-coded list still applies.
     assert_eq!(
-        match_rule(
-            &target(&["ls"]),
-            &words("docker exec web ls"),
-            false,
-            &fixed
-        )
-        .unwrap_err(),
+        match_rule(&target(&["ls"]), &words("docker logs web"), false, &fixed).unwrap_err(),
         Refusal::NoRule
     );
     assert!(matches!(
@@ -582,10 +579,22 @@ fn the_gate_comes_first_whatever_the_rules_say() {
     // The vault host from the configuration reaches match_rule.
     let host = ProtectedNames::from_urls(["https://pw.example.com"]);
     assert_eq!(
-        match_rule(&t, &words("docker exec pw sh"), false, &host).unwrap_err(),
+        match_rule(
+            &t,
+            &words("docker run --volumes-from pw alpine"),
+            false,
+            &host
+        )
+        .unwrap_err(),
         Refusal::ProtectedContainer
     );
-    assert!(match_rule(&t, &words("docker exec pw sh"), false, &fixed).is_ok());
+    assert!(match_rule(
+        &t,
+        &words("docker run --volumes-from pw alpine"),
+        false,
+        &fixed
+    )
+    .is_ok());
 }
 
 // ── The deployment's own names ────────────────────────────────────────────────
