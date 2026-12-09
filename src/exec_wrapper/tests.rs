@@ -1575,6 +1575,16 @@ fn a_read_whose_wait_ends_past_the_limit_is_timed_out() {
     sys::AFTER_POLL.with(|h| *h.borrow_mut() = Some(sleep_past(limit_at)));
     let err = late.read(&mut buf).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    // It was the check after `poll` that refused: the hook ran, and the
+    // bytes were never read (the check after the read would have taken them
+    // first).
+    assert!(
+        sys::AFTER_POLL.with(|h| h.borrow().is_none()),
+        "the hook did not run"
+    );
+    sys::set_nonblocking(r.as_raw_fd()).unwrap();
+    assert_eq!(sys::read(r.as_raw_fd(), &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"def");
 }
 
 #[test]

@@ -138,7 +138,9 @@ usermod -s "$WRAPPER" "$RUN_USER"
 # The probe says what it shows on one connection: the noise comes first, and
 # the wrapper's own frame (here the refusal of the empty request) follows it.
 # An sshrc that is already there is not ours to replace: the probe is skipped.
-if [[ -e /etc/ssh/sshrc ]]; then
+# (`-L` too: a dangling link is not "missing", and writing through it would
+# create its target.)
+if [[ -e /etc/ssh/sshrc || -L /etc/ssh/sshrc ]]; then
   echo "skipped: /etc/ssh/sshrc exists and is left alone"
 else
   trap 'rm -f /etc/ssh/sshrc' EXIT
