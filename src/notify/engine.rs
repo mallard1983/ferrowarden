@@ -255,6 +255,11 @@ impl Engine {
             .unwrap_or_else(|| "unknown".to_string());
 
         let (subject, kind, count, bypass) = match class {
+            // A refused SSH command and a refused forward are limited apart:
+            // a burst of one must not hold back the first of the other.
+            Class::Blocked if event.event.action == Action::SshExec => {
+                (format!("ssh:{key_subject}"), Kind::Blocked, 1, false)
+            }
             Class::Blocked => (key_subject, Kind::Blocked, 1, false),
             Class::Auth(source) => {
                 // Without a source address there is nothing to count by.

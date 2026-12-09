@@ -27,7 +27,7 @@ handler -> EventLog::emit -> ring buffer, event writer -> stdout / file / syslog
 
 | Category | Notifies about | Priority |
 |---|---|---|
-| `blocked` | A forward refused with reason `credential_host_not_allowed`, `session_host_not_allowed`, `target_blocked`, `credential_out_of_scope`, `method_not_allowed` or `reprompt_required`; and an SSH command refused with reason `protected_container` (it would reach inside Ferrowarden, the vault or their containers; the message names the key and says nothing of the command) | high |
+| `blocked` | A forward refused with reason `credential_host_not_allowed`, `session_host_not_allowed`, `target_blocked`, `credential_out_of_scope`, `method_not_allowed` or `reprompt_required`; and an SSH command refused with reason `protected_container` (it would reach inside Ferrowarden, the vault or their containers; the message names the key and says nothing of the command; it is limited apart from the key's blocked forwards, so one never holds back the other) | high |
 | `auth_failure` | **Repeated** failed `agent_auth`, `admin_auth` or admin UI sign-ins from one source IP: at least `auth_failure_threshold` (default 5) within `auth_failure_window_secs` (default 300). Also immediately when the admin UI locks sign-ins out (`login_locked_out`) | high |
 | `vault` | The vault locked; an unlock or a sync failed; and a recovery notice when the vault unlocks again after a lock was notified | high, recovery normal |
 | `admin` | A key was created, revoked or had its policy changed; a successful admin UI sign-in; an agent **created a credential**, or a rotation was **committed or aborted** ([managed-credentials.md](managed-credentials.md): the name and the key, never a password) | normal |

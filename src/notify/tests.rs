@@ -3074,3 +3074,22 @@ fn an_ssh_prompt_names_the_target_rule_and_profile_and_never_the_command() {
         assert!(a["ssh"].get("argv").is_none());
     }
 }
+
+#[test]
+fn a_refused_ssh_command_does_not_take_the_slot_of_a_blocked_forward() {
+    let ssh = SecurityEvent::new(Action::SshExec)
+        .request(&ctx_from("172.20.0.5"))
+        .key(&monitoring_agent())
+        .outcome(Outcome::Failure)
+        .reason(Reason::ProtectedContainer)
+        .status(403);
+    let forward = blocked(Reason::TargetBlocked).key(&monitoring_agent());
+    let (mut e, _) = engine();
+    let t0 = Instant::now();
+    assert_eq!(e.process(t0, &ssh).len(), 1);
+    // Same key, within the interval: the forward is still notified.
+    assert_eq!(e.process(t0, &forward).len(), 1);
+    // And each kind is still limited on its own.
+    assert_eq!(e.process(t0, &ssh).len(), 0);
+    assert_eq!(e.process(t0, &forward).len(), 0);
+}
