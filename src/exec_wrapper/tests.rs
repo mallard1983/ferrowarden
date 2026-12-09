@@ -1407,10 +1407,12 @@ fn wait_for_ready(
 
 #[test]
 fn a_closed_channel_with_an_exec_report_ready_gets_sigterm_and_the_grace() {
-    // The channel is closed before the run starts, and the program has
-    // exec'd and set up its TERM trap by the time the supervisor first looks
-    // (the hook holds it back for that), so the channel's hangup and the
-    // report pipe's EOF are ready in the same poll. The report wins: the
+    // The channel closes once the program has been started (a channel
+    // already closed before the start gets nothing started at all), and the
+    // program has exec'd and set up its TERM trap by the time the wrapper
+    // first looks at the report (the hook holds it back for that, then
+    // closes the channel), so the channel's hangup and the report pipe's EOF
+    // are ready in the same poll. The report wins: the
     // program was started, so it is ended as a started program, with SIGTERM
     // (it says so by touching `done`) and not killed outright as a child
     // still before its exec.
@@ -1424,10 +1426,13 @@ fn a_closed_channel_with_an_exec_report_ready_gets_sigterm_and_the_grace() {
     );
     let bytes = h.sh(&script).encode().unwrap().to_vec();
     let (r, w) = sys::pipe().unwrap();
-    drop(r);
     let cfg = h.cfg.clone();
+    let wait = wait_for_ready(ready, Duration::ZERO);
     let hooks = Hooks {
-        before_report: Some(wait_for_ready(ready, Duration::ZERO)),
+        before_report: Some(Box::new(move |fd, deadline| {
+            wait(fd, deadline);
+            drop(r);
+        })),
         ..Hooks::default()
     };
     let server = std::thread::spawn(move || {
@@ -1588,33 +1593,125 @@ fn a_read_whose_wait_ends_past_the_limit_is_timed_out() {
     assert_eq!(&buf[..3], b"def");
 }
 
+/// A request source that hands on all but the last byte at once, and the
+/// last byte only once `last_after` has passed; it records when it was
+/// first read.
+struct LateTail {
+    bytes: Vec<u8>,
+    pos: usize,
+    last_after: Instant,
+    first_read: Option<Instant>,
+}
+
+impl Read for LateTail {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.first_read.get_or_insert_with(Instant::now);
+        let end = self.bytes.len();
+        if self.pos == end || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = if self.pos + 1 == end {
+            while Instant::now() <= self.last_after {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            1
+        } else {
+            buf.len().min(end - 1 - self.pos)
+        };
+        buf[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Serves a request from `LateTail` with the read limit `by`: whether the
+/// request was refused `bad_request`, and when the source was first read.
+fn serve_late_tail(h: &Host, bytes: Vec<u8>, by: Instant, last_after: Instant) -> (bool, Instant) {
+    let mut input = LateTail {
+        bytes,
+        pos: 0,
+        last_after,
+        first_read: None,
+    };
+    let (r, w) = sys::pipe().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut reader = ResponseReader::new(File::from(r), u64::MAX);
+        let mut refused = false;
+        while let Ok(Some(frame)) = reader.next_frame() {
+            if let ResponseFrame::Refused { reason, .. } = frame {
+                refused = reason == ReasonCode::BadRequest;
+            }
+        }
+        refused
+    });
+    serve(
+        &h.cfg,
+        &mut input,
+        w.as_raw_fd(),
+        Launch {
+            request_read_by: Some(by),
+            ..launch_ok()
+        },
+    );
+    drop(w);
+    (reader.join().unwrap(), input.first_read.unwrap())
+}
+
 #[test]
 fn a_request_completed_after_the_read_limit_is_refused() {
     // The reader hands on what it has read, so a read that ends past the
     // limit can complete a request; the limit is judged on the whole request.
+    // The source starts in time and gives its last byte only after the limit.
     let h = host();
-    let reply = exchange_as(
-        &h.cfg,
-        h.request(&["/bin/true"]).encode().unwrap().to_vec(),
-        Hooks::default(),
-        Launch {
-            request_read_by: Some(Instant::now()),
-            ..launch_ok()
-        },
+    let marker = h._tmp.path().join("ran");
+    let bytes = || {
+        h.request(&["/usr/bin/touch", marker.to_str().unwrap()])
+            .encode()
+            .unwrap()
+            .to_vec()
+    };
+    let by = Instant::now() + Duration::from_millis(300);
+    let (refused, first_read) = serve_late_tail(&h, bytes(), by, by);
+    assert!(first_read < by, "the read did not start before the limit");
+    assert!(
+        refused,
+        "a request completed late was not refused bad_request"
     );
-    assert_eq!(reply.refusal(), ReasonCode::BadRequest);
+    assert!(!marker.exists(), "the late request ran");
     assert_eq!(h.live_processes(), 0);
-    // Control: in time, the same request runs.
-    let reply = exchange_as(
-        &h.cfg,
-        h.request(&["/bin/true"]).encode().unwrap().to_vec(),
-        Hooks::default(),
-        Launch {
-            request_read_by: Some(Instant::now() + Duration::from_secs(60)),
-            ..launch_ok()
-        },
+    // Control: the same source, with the limit after its last byte, runs.
+    let last_after = Instant::now() + Duration::from_millis(300);
+    let (refused, _) = serve_late_tail(
+        &h,
+        bytes(),
+        last_after + Duration::from_secs(60),
+        last_after,
     );
-    assert!(reply.ok);
+    assert!(!refused);
+    assert!(marker.exists(), "the request in time did not run");
+}
+
+#[test]
+fn a_caller_gone_before_the_program_starts_gets_nothing_started() {
+    // The channel is gone before the run gets as far as starting its program
+    // (a caller that hung up just as the lock came free looks the same): the
+    // look right before the start sees it, and nothing runs.
+    let h = host();
+    let marker = h._tmp.path().join("ran");
+    let bytes = h
+        .request(&["/usr/bin/touch", marker.to_str().unwrap()])
+        .encode()
+        .unwrap()
+        .to_vec();
+    let (r, w) = sys::pipe().unwrap();
+    drop(r);
+    let ok = serve(&h.cfg, &mut bytes.as_slice(), w.as_raw_fd(), launch_ok());
+    assert!(!ok);
+    assert!(
+        !marker.exists(),
+        "the program ran for a caller that was gone"
+    );
+    assert_eq!(h.live_processes(), 0);
 }
 
 #[test]
@@ -1780,7 +1877,7 @@ fn an_aborted_start_reads_the_output_of_a_child_that_cleans_up() {
     cmd.args([
         "-c",
         &format!(
-            "( trap 'head -c {size} /dev/zero; touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) & exit 4",
+            "( trap 'head -c {size} /dev/zero && touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) & exit 4",
             done = done.display(),
             ready = ready.display(),
         ),
@@ -3235,4 +3332,22 @@ fn only_the_arguments_sshd_gives_a_login_shell_are_accepted() {
     assert!(!args(&["ferrowarden-exec", "-x", "ferrowarden-exec"]));
     assert!(!args(&["ferrowarden-exec", "-c", "a", "b"]));
     assert!(!args(&[]));
+}
+
+/// Run by scripts/wrapper-ssh-test.sh only (ignored otherwise): the reply
+/// recorded in `FW_EXEC_SSH_TEST_REPLY` is one complete `bad_request`
+/// refusal, decoded to its end, and nothing else.
+#[test]
+#[ignore]
+fn recorded_reply_is_one_bad_request_refusal() {
+    let path = std::env::var("FW_EXEC_SSH_TEST_REPLY").expect("FW_EXEC_SSH_TEST_REPLY is not set");
+    let mut reader = ResponseReader::new(File::open(path).unwrap(), u64::MAX);
+    let Some(ResponseFrame::Refused { reason, .. }) = reader.next_frame().unwrap() else {
+        panic!("the reply is not a refusal")
+    };
+    assert_eq!(reason, ReasonCode::BadRequest);
+    assert!(
+        reader.next_frame().unwrap().is_none(),
+        "more after the refusal"
+    );
 }

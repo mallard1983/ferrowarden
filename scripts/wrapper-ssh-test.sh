@@ -159,7 +159,10 @@ else
   rm -f /etc/ssh/sshrc
   trap - EXIT
   { echo startup-noise; cat "$plain"; } >"$expected"
-  if grep -q bad_request "$plain" && cmp -s "$noisy" "$expected"; then
+  # The baseline itself is decoded to its end: one complete bad_request
+  # refusal and nothing more, so the comparison is against a whole reply.
+  if FW_EXEC_SSH_TEST_REPLY="$plain" "$EXE" --ignored --exact        exec_wrapper::tests::recorded_reply_is_one_bad_request_refusal >/dev/null 2>&1 &&
+     cmp -s "$noisy" "$expected"; then
     echo "ok: a system sshrc that prints comes before the wrapper's whole reply (the host must have none)"
   else
     echo "FAILED: the startup text and the wrapper's reply are not as expected (got: $(tr -c '[:print:]' ' ' <"$noisy"))" >&2

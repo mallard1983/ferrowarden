@@ -428,6 +428,14 @@ mod linux {
         user.remove_marker();
 
         let program = resolve_program(cfg, &request.argv[0])?;
+        // The last look at the channel before anything runs: a caller that
+        // went away while this run waited for the lock (the wait looks only
+        // while the lock is busy, so a hangup just before the lock came free
+        // is seen here) gets nothing started. A hangup after this point ends
+        // the run the usual way; it cannot undo what the program has done.
+        if sys::peer_gone(out_fd, Duration::ZERO) {
+            return Err(Stop::ChannelClosed);
+        }
         let home = account.home.clone();
         let cwd = request.cwd.as_deref().unwrap_or(&home);
         // The run's time counts from here, starting the program included.
