@@ -3093,3 +3093,38 @@ fn a_refused_ssh_command_does_not_take_the_slot_of_a_blocked_forward() {
     assert_eq!(e.process(t0, &ssh).len(), 0);
     assert_eq!(e.process(t0, &forward).len(), 0);
 }
+
+#[test]
+fn refused_ssh_commands_have_their_own_hourly_budget() {
+    let ssh_from = |id: &str| {
+        SecurityEvent::new(Action::SshExec)
+            .request(&ctx_from("172.20.0.5"))
+            .key(&agent("ssh-agent", id))
+            .outcome(Outcome::Failure)
+            .reason(Reason::ProtectedContainer)
+            .status(403)
+    };
+    let mut s = settings(&[Category::Blocked, Category::Vault]);
+    s.max_per_hour = 8;
+    let stats = Arc::new(Stats::default());
+    let mut e = Engine::new(s, stats);
+    let t0 = Instant::now();
+    // Many keys: each passes its own per-subject limit, but together they
+    // get only a quarter of the hour (2 of 8).
+    let sent: usize = (0..20)
+        .map(|i| e.process(t0, &ssh_from(&format!("{i:08}"))).len())
+        .sum();
+    assert_eq!(sent, 2);
+    // The shared budget is untouched: a blocked forward and the rest still go
+    // out, up to its own 8.
+    let forwards: usize = (0..8)
+        .map(|i| {
+            e.process(
+                t0,
+                &blocked(Reason::TargetBlocked).key(&agent("fwd", &format!("f{i:07}"))),
+            )
+            .len()
+        })
+        .sum();
+    assert_eq!(forwards, 8);
+}
