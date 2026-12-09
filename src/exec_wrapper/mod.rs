@@ -66,6 +66,8 @@ const MSG_STARTED_READABLE: &str = "the wrapper was started readable by its user
 const MSG_NOT_LOGIN_SHELL: &str =
     "the wrapper is not the user's login shell: sshd must start it directly";
 #[cfg(target_os = "linux")]
+const MSG_SYSTEM_RC: &str = "the host has /etc/ssh/sshrc: sshd runs it as the run user, with the session's channel open, before the wrapper; remove it";
+#[cfg(target_os = "linux")]
 const MSG_BUSY: &str = "another run of this user is in progress";
 #[cfg(target_os = "linux")]
 const MSG_UNSETTLED: &str = "processes of an earlier run are still alive";
@@ -92,7 +94,8 @@ mod linux {
     use super::{names, run, sweep, sys, Refusal};
     use super::{
         MSG_BAD_REQUEST, MSG_BUSY, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED,
-        MSG_NOT_PROTECTED, MSG_STARTED_READABLE, MSG_UID0, MSG_UNSETTLED, MSG_USER_MANAGER,
+        MSG_NOT_PROTECTED, MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0, MSG_UNSETTLED,
+        MSG_USER_MANAGER,
     };
     use crate::frame::{
         ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, DEFAULT_OUTPUT_CEILING,
@@ -136,6 +139,9 @@ mod linux {
         /// may well have a user manager for the user that runs them, and the
         /// sweep's `proc_root` must stay the real one for the run tests.
         pub manager_proc_root: PathBuf,
+        /// The system `sshrc` of `sshd` (`/etc/ssh/sshrc`), which must not
+        /// exist. Tests point it at a path of their own.
+        pub system_rc: PathBuf,
         /// Stdout plus stderr, in bytes, before the run is cut off.
         pub output_ceiling: u64,
         /// For tests only: when set, the sweep touches only processes whose
@@ -158,11 +164,21 @@ mod linux {
                 grace: GRACE,
                 proc_root: PathBuf::from("/proc"),
                 manager_proc_root: PathBuf::from("/proc"),
+                system_rc: PathBuf::from("/etc/ssh/sshrc"),
                 output_ceiling: DEFAULT_OUTPUT_CEILING,
                 sweep_scope: None,
                 request_read_limit: REQUEST_READ_LIMIT,
             }
         }
+    }
+
+    /// Whether nothing is at `path`, a dangling link included (`sshd` would
+    /// try to run it). An error other than "not there" counts as present.
+    pub(super) fn system_rc_absent(path: &Path) -> bool {
+        matches!(
+            std::fs::symlink_metadata(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
     }
 
     /// Stdin as the request's source: a read that waits no longer than
@@ -384,6 +400,17 @@ mod linux {
         }
         if !launch.protected {
             return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_NOT_PROTECTED).into());
+        }
+        // `sshd` runs a system `sshrc` with `/bin/sh` as the run user, before
+        // the login shell, and gives it the session's stdin and stdout. That
+        // shell is dumpable, so while it runs, another process of the run
+        // user (the program of a run in progress) can open its `fd/0` and
+        // `fd/1` and keep them: the channel this process reads the request
+        // from and writes its frames to. Being non-dumpable here cannot take
+        // back a descriptor opened before. So there must be none, silent or
+        // not; an answer other than "not there" is not taken as one.
+        if !system_rc_absent(&cfg.system_rc) {
+            return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_SYSTEM_RC).into());
         }
         let (uid, euid) = (sys::getuid(), sys::geteuid());
         if let Some(r) = identity_refusal(uid, euid) {

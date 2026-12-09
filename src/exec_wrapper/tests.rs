@@ -74,6 +74,8 @@ fn host() -> Host {
         // Not the real /proc: the machine running the tests may have a user
         // manager for this user, which a real run would be refused for.
         manager_proc_root: no_manager,
+        // The test host's own /etc/ssh/sshrc is not the tests' business.
+        system_rc: tmp.path().join("no-sshrc"),
         output_ceiling: DEFAULT_OUTPUT_CEILING,
         sweep_scope: Some(scope.clone().into_bytes()),
         request_read_limit: Duration::from_secs(30),
@@ -3500,20 +3502,40 @@ fn only_the_arguments_sshd_gives_a_login_shell_are_accepted() {
     assert!(!args(&[]));
 }
 
-/// Run by scripts/wrapper-ssh-test.sh only (ignored otherwise): the reply
-/// recorded in `FW_EXEC_SSH_TEST_REPLY` is one complete `bad_request`
-/// refusal, decoded to its end, and nothing else.
 #[test]
-#[ignore]
-fn recorded_reply_is_one_bad_request_refusal() {
-    let path = std::env::var("FW_EXEC_SSH_TEST_REPLY").expect("FW_EXEC_SSH_TEST_REPLY is not set");
-    let mut reader = ResponseReader::new(File::open(path).unwrap(), u64::MAX);
-    let Some(ResponseFrame::Refused { reason, .. }) = reader.next_frame().unwrap() else {
-        panic!("the reply is not a refusal")
+fn a_system_sshrc_refuses_the_run_before_the_request_is_read() {
+    use std::os::unix::fs::symlink;
+    let expect_refused = |h: &Host| {
+        let out = h._tmp.path().join("ran");
+        let reply = run(h, &h.sh(&format!("touch {}", out.display())));
+        let ResponseFrame::Refused { reason, message } = &reply.last else {
+            panic!("not a refusal: {:?}", reply.last);
+        };
+        assert_eq!(*reason, ReasonCode::HostNotPrepared);
+        assert_eq!(
+            message,
+            "the host has /etc/ssh/sshrc: sshd runs it as the run user, with the session's channel open, before the wrapper; remove it"
+        );
+        assert!(!reply.ok && !out.exists());
     };
-    assert_eq!(reason, ReasonCode::BadRequest);
-    assert!(
-        reader.next_frame().unwrap().is_none(),
-        "more after the refusal"
-    );
+    // One that prints nothing is refused too: what it exposes is the
+    // channel, not only the framing.
+    let mut h = host();
+    h.cfg.system_rc = h._tmp.path().join("sshrc");
+    fs::write(&h.cfg.system_rc, "").unwrap();
+    expect_refused(&h);
+    // A dangling link: sshd would still try it.
+    let mut h = host();
+    h.cfg.system_rc = h._tmp.path().join("sshrc");
+    symlink(h._tmp.path().join("nowhere"), &h.cfg.system_rc).unwrap();
+    expect_refused(&h);
+    // An answer other than "not there" (here: a parent that is a file).
+    let mut h = host();
+    let file = h._tmp.path().join("file");
+    fs::write(&file, "").unwrap();
+    h.cfg.system_rc = file.join("sshrc");
+    expect_refused(&h);
+    // None at all: the run goes ahead.
+    let h = host();
+    ended_ok(&run(&h, &h.request(&["true"])));
 }

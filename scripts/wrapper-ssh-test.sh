@@ -5,7 +5,7 @@
 # requires), and runs the `ssh_session` tests of src/exec_wrapper/tests.rs
 # through `ssh -T`. Then it checks the refusals of a host that is not set up
 # so: a wrapper readable by its user, one behind a shell, and one that a
-# shell execs, and a system sshrc that prints.
+# shell execs, and a system sshrc.
 #
 #   docker run --rm --init -v "$PWD":/src -w /src rust:1-bookworm \
 #     bash scripts/wrapper-ssh-test.sh
@@ -131,44 +131,25 @@ usermod -s /bin/bash "$RUN_USER"
 expect_refusal "a wrapper exec'd by a shell is refused" "not the user's login shell"
 usermod -s "$WRAPPER" "$RUN_USER"
 
-# (iv) the SSH startup must write nothing to stdout: sshd runs the system
-# /etc/ssh/sshrc before the login shell (`restrict` disables only the user's
-# own rc), and what it prints reaches the client ahead of the first frame, so
-# the reply no longer starts with the stream header.
-# The probe says what it shows on one connection: the noise comes first, and
-# the wrapper's own reply (here the refusal of the empty request) follows it
-# whole: the bytes after the noise line are exactly the reply the same
-# request gets without it.
+# (iv) no system sshrc: sshd runs /etc/ssh/sshrc with /bin/sh as the run user,
+# before the login shell, with the session's stdin and stdout (`restrict`
+# disables only the user's own rc). That shell is dumpable, so another process
+# of the run user could open its fd/0 and fd/1 and keep the channel. The
+# wrapper refuses a host that has one, even one that prints nothing.
 # It changes /etc/ssh, so it runs only in the disposable container, not on a
 # host allowed by FW_SSH_TEST_ALLOW_HOST. An sshrc that is already there is
 # not ours to replace either (`-L` too: a dangling link is not "missing", and
 # writing through it would create its target).
-ssh_raw() { # file
-  ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no     -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "$KEY" -p "$PORT"     "$RUN_USER@127.0.0.1" </dev/null >"$1" 2>/dev/null || true
-}
 if [[ ! -f /.dockerenv ]]; then
   echo "skipped: the sshrc probe runs only in the test container"
 elif [[ -e /etc/ssh/sshrc || -L /etc/ssh/sshrc ]]; then
   echo "skipped: /etc/ssh/sshrc exists and is left alone"
 else
-  plain=$(mktemp) noisy=$(mktemp) expected=$(mktemp)
-  ssh_raw "$plain"
   trap 'rm -f /etc/ssh/sshrc' EXIT
-  echo 'echo startup-noise' > /etc/ssh/sshrc
-  ssh_raw "$noisy"
+  echo 'true' > /etc/ssh/sshrc
+  expect_refusal "a host with a system sshrc, even a silent one, is refused" "/etc/ssh/sshrc"
   rm -f /etc/ssh/sshrc
   trap - EXIT
-  { echo startup-noise; cat "$plain"; } >"$expected"
-  # The baseline itself is decoded to its end: one complete bad_request
-  # refusal and nothing more, so the comparison is against a whole reply.
-  if FW_EXEC_SSH_TEST_REPLY="$plain" "$EXE" --ignored --exact        exec_wrapper::tests::recorded_reply_is_one_bad_request_refusal >/dev/null 2>&1 &&
-     cmp -s "$noisy" "$expected"; then
-    echo "ok: a system sshrc that prints comes before the wrapper's whole reply (the host must have none)"
-  else
-    echo "FAILED: the startup text and the wrapper's reply are not as expected (got: $(tr -c '[:print:]' ' ' <"$noisy"))" >&2
-    rc=1
-  fi
-  rm -f "$plain" "$noisy" "$expected"
 fi
 
 # The good setup again: an empty request is refused for what it is (a bad
