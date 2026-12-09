@@ -129,6 +129,8 @@ fn expected_class(action: Action, outcome: Outcome, reason: Option<Reason>) -> O
             )
         )
         .then_some(Class::Blocked),
+        // The container gate (#97): the one SSH refusal that notifies.
+        SshExec if failed && reason == Some(Reason::ProtectedContainer) => Some(Class::Blocked),
         AgentAuth if failed => Some(Class::Auth(AuthSource::Agent)),
         AdminAuth if failed => Some(Class::Auth(AuthSource::Admin)),
         UiLogin if failed && reason == Some(Reason::LoginLockedOut) => Some(Class::LockedOut),
@@ -734,6 +736,45 @@ fn a_blocked_request_reads_like_the_documented_example() {
     assert_eq!(n.event.key_name.as_deref(), Some("monitoring-agent"));
     assert_eq!(n.event.key_id.as_deref(), Some("11111111"));
     assert_eq!(n.event.credentials, ["grafana_service_account"]);
+}
+
+#[test]
+fn a_command_refused_by_the_container_gate_notifies_as_blocked_and_says_nothing_of_it() {
+    let refused = SecurityEvent::new(Action::SshExec)
+        .request(&ctx_from("172.20.0.5"))
+        .key(&monitoring_agent())
+        .credentials(["docker1_ssh"])
+        .detail_str("target", "docker1-ro")
+        .detail("args", 3)
+        .outcome(Outcome::Failure)
+        .reason(Reason::ProtectedContainer)
+        .status(403);
+    assert_eq!(classify(&refused), Some(Class::Blocked));
+    assert_eq!(Class::Blocked.category(), Category::Blocked);
+    let (mut e, _) = engine();
+    let out = e.process(Instant::now(), &refused);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].category, Category::Blocked);
+    assert_eq!(out[0].severity, Severity::High);
+    assert!(
+        out[0].message.starts_with(
+            "Key \"monitoring-agent\" (id 11111111) tried to run an SSH command that reaches inside a protected container or its data. Blocked: Ferrowarden never lets a command reach inside a protected container or its data."
+        ),
+        "{}",
+        out[0].message
+    );
+    // Other SSH refusals stay in the event log.
+    for reason in [
+        Reason::SshCommandForbidden,
+        Reason::SshPathProtected,
+        Reason::SshNoRule,
+        Reason::SshNotAvailable,
+    ] {
+        let other = SecurityEvent::new(Action::SshExec)
+            .outcome(Outcome::Failure)
+            .reason(reason);
+        assert_eq!(classify(&other), None, "{reason:?}");
+    }
 }
 
 #[test]

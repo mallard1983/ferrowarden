@@ -506,6 +506,7 @@ pub enum Reason {
     SshNotAvailable,
     SshCommandForbidden,
     SshPathProtected,
+    ProtectedContainer,
     SshNoRule,
     SshRefused,
     SshFailed,
@@ -514,7 +515,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 68] = [
+    pub const ALL: [Reason; 69] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -580,6 +581,7 @@ impl Reason {
         Reason::SshNotAvailable,
         Reason::SshCommandForbidden,
         Reason::SshPathProtected,
+        Reason::ProtectedContainer,
         Reason::SshNoRule,
         Reason::SshRefused,
         Reason::SshFailed,
@@ -653,6 +655,7 @@ impl Reason {
             Reason::SshNotAvailable => "ssh_not_available",
             Reason::SshCommandForbidden => "ssh_command_forbidden",
             Reason::SshPathProtected => "ssh_path_protected",
+            Reason::ProtectedContainer => "protected_container",
             Reason::SshNoRule => "ssh_no_rule",
             Reason::SshRefused => "ssh_refused",
             Reason::SshFailed => "ssh_failed",
@@ -697,6 +700,7 @@ impl Reason {
                 | Reason::SshNotAvailable
                 | Reason::SshCommandForbidden
                 | Reason::SshPathProtected
+                | Reason::ProtectedContainer
                 | Reason::SshNoRule
                 | Reason::SshRefused
         )
@@ -784,6 +788,9 @@ impl Reason {
                 "the command is one of the forms Ferrowarden never allows, whatever the rules say"
             }
             Reason::SshPathProtected => "an argument of the command names a protected path",
+            Reason::ProtectedContainer => {
+                "the command would reach inside a protected container or its data, which is never allowed"
+            }
             Reason::SshNoRule => "no rule of the SSH target allows the command",
             Reason::SshRefused => "the wrapper on the target ran nothing",
             Reason::SshFailed => "the SSH run could not be made or finished",
@@ -860,6 +867,7 @@ impl From<&FerroError> for Reason {
             FerroError::SshNotAvailable => Reason::SshNotAvailable,
             FerroError::SshCommandForbidden(_) => Reason::SshCommandForbidden,
             FerroError::SshPathProtected => Reason::SshPathProtected,
+            FerroError::SshProtectedContainer => Reason::ProtectedContainer,
             FerroError::SshNoRule(_) => Reason::SshNoRule,
             FerroError::SshPlaceholderInArgv => Reason::InvalidRequest,
             FerroError::SshRefused { .. } => Reason::SshRefused,

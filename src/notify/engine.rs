@@ -108,6 +108,15 @@ pub fn classify(event: &SecurityEvent) -> Option<Class> {
             | Reason::RepromptRequired => Some(Class::Blocked),
             _ => None,
         },
+        // A command that would reach inside Ferrowarden, the vault or their
+        // containers (the container gate, #97): the one refusal of an SSH
+        // command that notifies, in the same category as a blocked forward
+        // (the `blocked` category is the refusals by a policy; there is no
+        // separate security category). Every other SSH refusal is in the
+        // event log only.
+        Action::SshExec if failed && e.reason == Some(Reason::ProtectedContainer) => {
+            Some(Class::Blocked)
+        }
         Action::AgentAuth if failed => Some(Class::Auth(AuthSource::Agent)),
         Action::AdminAuth if failed => Some(Class::Auth(AuthSource::Admin)),
         Action::UiLogin => match (e.outcome, e.reason) {

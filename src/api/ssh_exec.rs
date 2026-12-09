@@ -23,7 +23,10 @@
 //! 5. the target exists;
 //! 6. the agent key's policy allows the target's key item, and every
 //!    credential in stdin;
-//! 7. the rules ([`rules::match_rule`]), in this order: the hard-coded
+//! 7. the rules ([`rules::match_rule`]), in this order: the container gate
+//!    (`protected_container`, #97 layer 1: a command that would reach inside
+//!    Ferrowarden, the vault or their containers, before any rule is looked
+//!    at, never held for approval), the hard-coded
 //!    refusals (`ssh_command_forbidden`), the target's protected paths
 //!    (`ssh_path_protected`), then the target's rules, first match wins (no
 //!    match is `ssh_no_rule`);
@@ -323,7 +326,13 @@ async fn admit(
 
     // Nothing has been fetched, and the vault has not been asked for the SSH
     // key. The rules decide next.
-    let rule = match rules::match_rule(&target, &payload.argv, payload.stdin.is_some()) {
+    // The container gate knows the vault endpoint's host from the
+    // configuration, besides the fixed names.
+    let names = rules::ProtectedNames::from_urls([
+        state.config.vault.url.as_str(),
+        state.config.vault.kv.address.as_str(),
+    ]);
+    let rule = match rules::match_rule(&target, &payload.argv, payload.stdin.is_some(), &names) {
         Err(refusal) => return Err(refusal.into_error(&target)),
         Ok(rule) => rule,
     };

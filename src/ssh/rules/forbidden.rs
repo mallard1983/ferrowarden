@@ -12,8 +12,8 @@
 //! whatever it is told to run. The list is conservative on purpose: a form
 //! that is refused wrongly costs the operator a more specific rule, a form
 //! that is allowed wrongly costs a command nobody approved. It is also not
-//! the whole defence: the container gate (#97) and the wrapper on the target
-//! (#98) hold whatever is listed here.
+//! the whole defence: the container gate ([`super::containers`], #97) and the
+//! wrapper on the target (#98) hold whatever is listed here.
 //!
 //! A program is compared by its **base name** (`/usr/bin/bash` is `bash`), so
 //! a path cannot dodge the list. Only the file name is compared, so a link
@@ -117,15 +117,16 @@ pub const FIND_ACTIONS: &[&str] = &[
     "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
 
-/// Container runtimes and the command line tools of container hosts. The
-/// verbs below run a command in, attach to, debug or copy files in and out of
-/// a container, and so reach into one without any rule naming what is
-/// there. Refused when any argument is one of them: conservative (a container
-/// that is called `exec` makes the same refusal). The real container gate,
-/// which knows which containers are protected, is #97.
+/// The command line tools of container hosts that the container gate
+/// ([`super::containers`], #97) does not read: it knows the argument grammar
+/// of `docker`, `podman`, `nerdctl` and the compose front ends, and refuses
+/// the commands that reach a protected container there, by name. For these
+/// others it cannot tell which container is meant, so the verbs below, which
+/// run a command in, attach to, debug or copy files in and out of a container,
+/// are refused when any argument is one of them: conservative (a container
+/// that is called `exec` makes the same refusal).
 pub const CONTAINER_RUNTIMES: &[&str] = &[
-    "docker", "podman", "nerdctl", "kubectl", "crictl", "ctr", "lxc", "incus", "pct", "runc",
-    "crun",
+    "kubectl", "crictl", "ctr", "lxc", "incus", "pct", "runc", "crun",
 ];
 
 /// The verbs of [`CONTAINER_RUNTIMES`] that are refused wherever they stand
@@ -211,7 +212,7 @@ const ZIP: Reason = "zip with -TT or --unzip-command, which run a program";
 const INTERPRETER: Reason = "a shell or interpreter that is not run as `interpreter /absolute/script`: -c, -e, - or a script on stdin would run text no rule saw";
 const FIND: Reason = "find with an action that runs a program or writes files (-exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf, -fls)";
 const CONTAINER: Reason =
-    "a container runtime with exec, attach, debug or cp (the container gate is #97)";
+    "a container tool the container gate does not read, with exec, attach, debug or cp (kubectl, crictl, ctr, lxc, incus, pct, runc, crun)";
 const GIT: Reason =
     "git with an option or subcommand that runs a program (-c, config, --exec-path, --upload-pack, rebase --exec, bisect run, submodule foreach, filter-branch, difftool --extcmd, ...)";
 

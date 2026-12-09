@@ -249,7 +249,7 @@ pub enum FerroError {
     SshNotAvailable,
 
     // The rule engine (#19). Stable codes `ssh_command_forbidden`,
-    // `ssh_path_protected` and `ssh_no_rule`, all 403. None of the messages
+    // `ssh_path_protected`, `protected_container` and `ssh_no_rule`, all 403. None of the messages
     // holds any text of the request's argv: it may hold a secret an agent
     // typed, and a refusal is logged and shown.
     #[error("That command is one Ferrowarden never allows, whatever the rules of the target say ({0}). Nothing was run and nothing was sent to the target.")]
@@ -257,6 +257,12 @@ pub enum FerroError {
 
     #[error("An argument of the command names a path that the target protects. Nothing was run and nothing was sent to the target.")]
     SshPathProtected,
+
+    // The container gate (#97, layer 1): the command would reach inside
+    // Ferrowarden, the vault or a container of their deployment, or its
+    // data. Code `protected_container`, 403. Nothing of the request is in it.
+    #[error("That command would reach inside a protected container or its data (Ferrowarden, the vault, or the containers of their deployment), which Ferrowarden never allows, whatever the rules of the target say and whatever anyone approves. Nothing was run and nothing was sent to the target.")]
+    SshProtectedContainer,
 
     #[error("No rule of SSH target {0} allows this command: a target allows only what one of its rules names. Ask the operator to add a rule. Nothing was run and nothing was sent to the target.")]
     SshNoRule(String),
@@ -364,6 +370,7 @@ impl FerroError {
             FerroError::SshNotAvailable => Some("ssh_not_available"),
             FerroError::SshCommandForbidden(_) => Some("ssh_command_forbidden"),
             FerroError::SshPathProtected => Some("ssh_path_protected"),
+            FerroError::SshProtectedContainer => Some("protected_container"),
             FerroError::SshNoRule(_) => Some("ssh_no_rule"),
             FerroError::SshPlaceholderInArgv => Some("ssh_placeholder_in_argv"),
             FerroError::SshRefused { .. } => Some("ssh_refused"),
@@ -395,6 +402,7 @@ impl FerroError {
             | FerroError::MethodNotAllowed(_)
             | FerroError::SshCommandForbidden(_)
             | FerroError::SshPathProtected
+            | FerroError::SshProtectedContainer
             | FerroError::SshNoRule(_) => (StatusCode::FORBIDDEN, self.to_string()),
             FerroError::ForwardFailed(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             FerroError::InvalidTargetUrl(_) => (StatusCode::BAD_REQUEST, self.to_string()),

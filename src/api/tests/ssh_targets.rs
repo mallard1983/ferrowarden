@@ -1116,6 +1116,11 @@ async fn a_rule_or_pattern_that_is_refused_is_a_400_that_names_the_entry_and_cha
         ),
         (
             "rules",
+            json!([{ "allow": "docker exec ferrowarden **" }]),
+            "rules[0]: this rule would allow a command Ferrowarden never allows: it would reach inside a protected container",
+        ),
+        (
+            "rules",
             json!([{ "allow": "bash -c id" }]),
             "shell or interpreter",
         ),

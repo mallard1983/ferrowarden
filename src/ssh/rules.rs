@@ -10,6 +10,16 @@
 //! [`match_rule`] decides, in this order, so that the answer is the first
 //! thing wrong with the request:
 //!
+//! 0. **The container gate** ([`containers`], #97 layer 1): a command that
+//!    would get inside Ferrowarden, the vault or a container of their
+//!    deployment (`exec`, `attach`, `cp`, `export`, `commit`, `debug`, a
+//!    `run` that shares their volumes or namespaces, `nsenter`), by name.
+//!    Fixed and not configurable, checked **before everything else** so that
+//!    no rule (`allow = "docker **"`), no profile and no approval can pass
+//!    it: it never opens an approval. The refusal is `protected_container`.
+//!    A rule that already names a protected container is refused when it is
+//!    saved. IDs, PIDs and links are not resolved here: that is the
+//!    wrapper's (#98).
 //! 1. **The hard-coded refusals** ([`forbidden`]): shells with `-c`, program
 //!    runners, `sudo`, `find -exec` and the like. They are not configurable,
 //!    are checked on the concrete argv (so a wildcard cannot fill in a
@@ -27,9 +37,10 @@
 //! ends in `ssh_not_available` for a command a rule allows, and has no code
 //! that calls the run path (`ssh::exec::run`). Two things stand between a
 //! rule and a host: the hard gate (#97), the checks that hold whatever the
-//! rules say (a command that would enter a protected container, a run user
-//! that is uid 0), and the `ferrowarden-exec` wrapper (#98), which enforces
-//! the same limits where the command runs. A rule names a profile
+//! rules say (layer 1, the container gate above, is built; layer 2 is the
+//! wrapper's, with a run user that is uid 0 refused too), and the
+//! `ferrowarden-exec` wrapper (#98), which enforces the same limits where
+//! the command runs. A rule names a profile
 //! ([`super::profiles`]: environment, working directory), and the handler
 //! decides, for a match, whether the request would be held for approval
 //! ([`super::approval`]); the hold itself and the run come after. There
@@ -42,6 +53,7 @@
 //! The refusals are fixed text; what the audit event learns of a match is the
 //! rule (its index, the program as the rule names it, and its kind).
 
+mod containers;
 mod forbidden;
 mod lang;
 mod paths;
@@ -50,6 +62,7 @@ use serde::{Deserialize, Serialize};
 
 pub use paths::{cwd_is_protected, parse_all as parse_protected, PathPattern};
 
+pub use containers::ProtectedNames;
 use forbidden::{check_request, check_rule};
 use lang::{tokenize, Tok};
 use paths::names_protected_path;
@@ -137,6 +150,9 @@ impl Rule {
             );
         }
         let pattern = tokenize(&spec.allow)?;
+        containers::check_rule(&pattern).map_err(|why| {
+            format!("this rule would allow a command Ferrowarden never allows: {why}")
+        })?;
         check_rule(&pattern, spec.stdin).map_err(|why| {
             format!("this rule would allow a command Ferrowarden never allows: {why}")
         })?;
@@ -216,6 +232,9 @@ pub struct RuleMatch {
 pub enum Refusal {
     /// One of the hard-coded refusals: which one.
     Forbidden(&'static str),
+    /// The command would reach inside Ferrowarden, the vault or their
+    /// containers, or their data (the container gate, [`containers`]).
+    ProtectedContainer,
     /// An argument names a protected path of the target.
     Protected,
     /// No rule of the target allows it.
@@ -227,6 +246,7 @@ impl Refusal {
     pub fn into_error(self, target: &Target) -> FerroError {
         match self {
             Refusal::Forbidden(why) => FerroError::SshCommandForbidden(why),
+            Refusal::ProtectedContainer => FerroError::SshProtectedContainer,
             Refusal::Protected => FerroError::SshPathProtected,
             Refusal::NoRule => FerroError::SshNoRule(target.name.clone()),
         }
@@ -240,7 +260,13 @@ impl Refusal {
 /// point, but a literal secret an agent typed there is not recognisable as
 /// one, so `argv` may hold one: a rule may match on it, but nothing may
 /// record or print any of it, the program included.
-pub fn match_rule(target: &Target, argv: &[String], has_stdin: bool) -> Result<RuleMatch, Refusal> {
+pub fn match_rule(
+    target: &Target,
+    argv: &[String],
+    has_stdin: bool,
+    names: &ProtectedNames,
+) -> Result<RuleMatch, Refusal> {
+    containers::check_request(argv, names).map_err(|_| Refusal::ProtectedContainer)?;
     check_request(argv, has_stdin).map_err(Refusal::Forbidden)?;
     if names_protected_path(&target.protected, argv) {
         return Err(Refusal::Protected);
