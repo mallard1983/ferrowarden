@@ -34,7 +34,7 @@ Every step that fails before the program starts ends with ONE `refused` frame wh
 12. **Sweep**, still holding the lock (below).
 13. **End frame**: the exit code or signal, `timed_out`, `ended_cleanly`. When a run ends the output the program wrote before it ended is still sent.
 
-**A broken stream gets nothing more.** If a write to the channel fails or stalls partway (the deadline passes inside a frame, the reader has gone), the stream may hold half a frame, and anything appended would read as its continuation. The wrapper then writes nothing else, not even the end frame: it sends `SIGKILL` to the group at once (no `SIGTERM` grace), sweeps, writes the marker if the sweep is not clean, and exits non-zero. The reader sees a truncated stream, which is an error, never a valid end.
+**A broken stream gets nothing more.** If a write to the channel fails or stalls partway (the deadline passes inside a frame, the reader has gone), the stream may hold half a frame, and anything appended would read as its continuation. The wrapper then writes nothing else, not even the end frame. It ends the run the way it does for a closed channel (a failed write, a stalled write and a hangup that `poll` sees all take the same path): `SIGTERM` to the group, the grace (a program like `terraform` needs it to release its state lock), then `SIGKILL`; it sweeps, writes the marker if the sweep is not clean, and exits non-zero. The reader sees a truncated stream, which is an error, never a valid end.
 
 ## The state directory
 

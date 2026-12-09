@@ -232,7 +232,7 @@ mod linux {
         let broken: sys::Broken = Rc::new(Cell::new(false));
         let mut writer =
             ResponseWriter::new(sys::FdWriter::new(out_fd, deadline.clone(), broken.clone()));
-        let result = run_one(cfg, input, out_fd, &mut writer, &deadline, &broken);
+        let result = run_one(cfg, input, out_fd, &mut writer, &deadline);
         // The last frame has the grace to get out, whatever the run did.
         deadline.set(Some(Instant::now() + cfg.grace));
         match result {
@@ -257,7 +257,6 @@ mod linux {
         out_fd: RawFd,
         writer: &mut ResponseWriter<sys::FdWriter>,
         deadline: &sys::Deadline,
-        broken: &sys::Broken,
     ) -> Result<ResponseFrame, Stop> {
         let (uid, euid) = (sys::getuid(), sys::geteuid());
         if let Some(r) = identity_refusal(uid, euid) {
@@ -295,7 +294,7 @@ mod linux {
         let cwd = request.cwd.as_deref().unwrap_or(&home);
         // The run's time counts from here, starting the program included.
         let run_deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
-        let mut session = run::Session::new(writer, cfg.output_ceiling, broken.clone());
+        let mut session = run::Session::new(writer, cfg.output_ceiling);
         let outcome =
             match run::spawn(cfg, &request, &account, &program, cwd, out_fd, run_deadline)? {
                 run::Spawned::Started(child) => run::supervise(

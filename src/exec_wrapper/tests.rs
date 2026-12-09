@@ -1218,3 +1218,30 @@ fn a_hung_up_channel_does_not_make_the_supervisor_spin() {
     assert!(loops < 300, "{loops} passes in {took:?}");
     assert_eq!(h.live_processes(), 0);
 }
+
+#[test]
+fn a_stalled_write_ends_the_run_with_sigterm_and_the_grace() {
+    let h = host();
+    let done = h._tmp.path().join("released");
+    let script = format!(
+        "trap 'touch {}; exit 0' TERM; while :; do head -c 100000 /dev/zero; done",
+        done.display()
+    );
+    let mut req = h.sh(&script);
+    req.timeout_ms = 1000;
+    let bytes = req.encode().unwrap().to_vec();
+    let (r, w) = sys::pipe().unwrap();
+    let cfg = h.cfg.clone();
+    let server = std::thread::spawn(move || {
+        let mut input = &bytes[..];
+        let ok = serve(&cfg, &mut input, w.as_raw_fd());
+        drop(w);
+        ok
+    });
+    // The reader never reads: the write stalls, and the run must still get
+    // its SIGTERM (and time to release what it holds) before any SIGKILL.
+    assert!(!server.join().unwrap());
+    drop(r);
+    assert!(done.exists(), "the program was not given SIGTERM first");
+    assert_eq!(h.live_processes(), 0);
+}

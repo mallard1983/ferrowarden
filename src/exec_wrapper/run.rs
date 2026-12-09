@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use super::sys::{self, Account, Broken, Deadline};
+use super::sys::{self, Account, Deadline};
 use super::{Config, Refusal};
 use crate::frame::{ExitStatus, FrameError, ReasonCode, Request, ResponseWriter};
 
@@ -78,16 +78,10 @@ pub struct Session<'a> {
     channel_closed: bool,
     ceiling_hit: bool,
     write_stalled: bool,
-    /// A write failed: the stream may hold half a frame (see `FdWriter`).
-    broken: Broken,
 }
 
 impl<'a> Session<'a> {
-    pub fn new(
-        writer: &'a mut ResponseWriter<sys::FdWriter>,
-        ceiling: u64,
-        broken: Broken,
-    ) -> Self {
+    pub fn new(writer: &'a mut ResponseWriter<sys::FdWriter>, ceiling: u64) -> Self {
         Self {
             writer,
             total: 0,
@@ -95,7 +89,6 @@ impl<'a> Session<'a> {
             channel_closed: false,
             ceiling_hit: false,
             write_stalled: false,
-            broken,
         }
     }
 
@@ -569,14 +562,6 @@ pub fn supervise(
         }
 
         let now = Instant::now();
-        // A broken stream cannot be continued, so nothing is gained by a
-        // polite end: the group is killed now.
-        if session.broken.get() && !matches!(kill, Kill::Killed(_)) {
-            signal_group(child.pid, libc::SIGKILL);
-            child.stdout = None;
-            child.stderr = None;
-            kill = Kill::Killed(now);
-        }
         match kill {
             Kill::None => {
                 let stop = if session.ceiling_hit || session.channel_closed {
