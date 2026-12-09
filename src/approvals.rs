@@ -3342,20 +3342,29 @@ where
 {
     let cfg = &state.config.approval;
     let store = &state.approvals;
-    // The request asks again (it holds no lock yet).
+    // The request asks again (it holds no lock yet). The caller's lock is
+    // taken before the check, so an approved operation is used up only by
+    // a request that holds it: a request that loses the race finds the
+    // winner's work done when it checks the prerequisites.
     let again = || async {
+        let held = hold().await;
         let by = settle(run()?)?;
-        FerroResult::Ok((by, hold().await))
+        FerroResult::Ok((by, held))
     };
     // The prompt of a new approval went out inside the check, under the
-    // store's lock ([`Announce`]).
+    // store's lock ([`Announce`]). The caller's lock is held for the check
+    // only: never while the request waits for a person.
+    let held = hold().await;
     let (view, rx, guard) = match run()? {
         Check::Wait {
             view, rx, guard, ..
-        } => (view, rx, guard),
+        } => {
+            drop(held);
+            (view, rx, guard)
+        }
         other => {
             let by = settle(other)?;
-            return Ok((by, hold().await));
+            return Ok((by, held));
         }
     };
     let waited = wait_for_decision(

@@ -1230,9 +1230,10 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let guard = s.state.create_lock.lock().await;
     let held = s.spawn_start(token, NAME, None);
     let open = s.wait_for_pending(1).await;
+    // Taken once the request waits (it holds the lock only for its check).
+    let guard = s.state.create_lock.lock().await;
     assert_eq!(s.decide(&open[0].id, "approve", None).await.0, 200);
     // The request has its approval and waits for the lock.
     tokio::time::sleep(Duration::from_millis(300)).await;
