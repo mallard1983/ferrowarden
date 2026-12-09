@@ -192,6 +192,8 @@ fn the_refused_names_are_pinned() {
             "SSH_AUTH_SOCK",
             "HOME",
             "TMPDIR",
+            "USER",
+            "LOGNAME",
         ]
     );
     assert_eq!(
@@ -470,13 +472,12 @@ fn the_wrapper_refuses_exactly_the_names_profiles_refuse() {
         let name = format!("{prefix}X");
         assert!(wrapper_names::is_refused_name(name.as_bytes()), "{name}");
     }
-    // The names the wrapper sets are its own: refused in a request, and a
-    // profile that pins one of them would fail at run time. Those that
-    // profiles do not already refuse are listed here so a change is seen.
+    // The names the wrapper sets are its own: refused in a request, so a
+    // profile must refuse them too, or it would be saved and fail at run time.
     let extra: Vec<&str> = wrapper_names::WRAPPER_SET
         .iter()
         .copied()
         .filter(|n| !is_refused(n))
         .collect();
-    assert_eq!(extra, ["USER", "LOGNAME", "LANG"]);
+    assert!(extra.is_empty(), "{extra:?}");
 }

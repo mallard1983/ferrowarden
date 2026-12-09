@@ -9,9 +9,10 @@
 #![allow(dead_code)]
 
 /// Names the wrapper sets itself, after clearing the environment. A request
-/// may not set them: the run's `PATH`, `HOME`, `USER`, `LOGNAME` and `LANG`
-/// are the wrapper's, never the profile's.
-pub const WRAPPER_SET: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "LANG"];
+/// may not set them: the run's `PATH`, `HOME`, `USER` and `LOGNAME` are the
+/// wrapper's, never the profile's. (`LANG` is set to `C.UTF-8` only when the
+/// request does not set it: a locale is the profile's to choose.)
+pub const WRAPPER_SET: &[&str] = &["PATH", "HOME", "USER", "LOGNAME"];
 
 /// A copy of `ssh::profiles::REFUSED_NAMES`: variables that make a program run
 /// other code or change what it loads. Ferrowarden refuses them when a
@@ -54,6 +55,8 @@ pub const REFUSED_NAMES: &[&str] = &[
     "SSH_AUTH_SOCK",
     "HOME",
     "TMPDIR",
+    "USER",
+    "LOGNAME",
 ];
 
 /// A copy of `ssh::profiles::REFUSED_PREFIXES`.
@@ -84,7 +87,6 @@ mod tests {
             "HOME",
             "USER",
             "LOGNAME",
-            "LANG",
             "LD_PRELOAD",
             "ld_library_path",
             "GIT_CONFIG_COUNT",

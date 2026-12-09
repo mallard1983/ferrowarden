@@ -94,6 +94,8 @@ pub const REFUSED_NAMES: &[&str] = &[
     "SSH_AUTH_SOCK",
     "HOME",
     "TMPDIR",
+    "USER",
+    "LOGNAME",
 ];
 
 /// Prefixes of variables no profile sets (the same rule as

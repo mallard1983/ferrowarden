@@ -199,7 +199,6 @@ fn a_request_may_not_set_what_the_wrapper_owns_or_refuses() {
         "HOME",
         "USER",
         "LOGNAME",
-        "LANG",
         "LD_PRELOAD",
         "BASH_ENV",
     ] {
@@ -242,6 +241,18 @@ fn a_bare_program_name_is_found_only_on_the_fixed_path() {
 }
 
 // ---- the start of a run ----
+
+#[test]
+fn a_locale_the_request_sets_replaces_the_default_once() {
+    let h = host();
+    let mut r = h.request(&["/usr/bin/env"]);
+    r.env.push(EnvVar::new("LANG", "de_DE.UTF-8"));
+    let reply = run(&h, &r);
+    ended_ok(&reply);
+    let text = reply.stdout_text();
+    let langs: Vec<&str> = text.lines().filter(|l| l.starts_with("LANG=")).collect();
+    assert_eq!(langs, ["LANG=de_DE.UTF-8"]);
+}
 
 #[test]
 fn what_the_request_sets_reaches_the_program_and_nothing_else_does() {

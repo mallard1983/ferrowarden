@@ -120,7 +120,9 @@ impl EnvBlock {
         block.push(b"HOME", &account.home);
         block.push(b"USER", &account.name);
         block.push(b"LOGNAME", &account.name);
-        block.push(b"LANG", b"C.UTF-8");
+        if !request.env.iter().any(|v| v.name == b"LANG") {
+            block.push(b"LANG", b"C.UTF-8");
+        }
         for var in &request.env {
             block.push(&var.name, &var.value);
         }
