@@ -31,7 +31,8 @@ mod tests;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    launched_non_dumpable, protect_process, serve, started_by_sshd, stdin_reader, Config, Launch,
+    launched_non_dumpable, login_shell_args, protect_process, serve, started_by_sshd, stdin_reader,
+    Config, Launch,
 };
 
 /// A refusal: the reason Ferrowarden acts on and a fixed sentence.
@@ -217,6 +218,18 @@ mod linux {
     /// request goes. Anything that cannot be read is "no".
     pub fn started_by_sshd(cfg: &Config) -> bool {
         sweep::parent_is_session_root(cfg, sys::getuid(), std::process::id())
+    }
+
+    /// Whether the arguments are the ones `sshd` gives a login shell for a
+    /// command: a name, `-c`, and the command, exactly. A shell that `exec`s
+    /// the wrapper as its last command (`bash -c ferrowarden-exec` does) runs
+    /// it as the same process, with the session process as its parent, so
+    /// [`started_by_sshd`] cannot see it; it passes the forced command's own
+    /// words instead, `ferrowarden-exec` alone, and that is refused here. Only
+    /// the shape is looked at: the command string itself is not read.
+    pub fn login_shell_args<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> bool {
+        let args: Vec<_> = args.into_iter().collect();
+        args.len() == 3 && args[1] == "-c"
     }
 
     /// Whether this identity may run anything. Root, as the real or the

@@ -3,8 +3,9 @@
 # ferrowarden-exec, installs it as the run user's login shell (root-owned,
 # mode 0711, with the root-owned authorized_keys the wrapper's sweep
 # requires), and runs the `ssh_session` tests of src/exec_wrapper/tests.rs
-# through `ssh -T`. Then it checks the two refusals of a host that is not
-# set up so: a wrapper readable by its user, and one behind a shell.
+# through `ssh -T`. Then it checks the refusals of a host that is not set up
+# so: a wrapper readable by its user, one behind a shell, and one that a
+# shell execs.
 #
 #   docker run --rm --init -v "$PWD":/src -w /src rust:1-bookworm \
 #     bash scripts/wrapper-ssh-test.sh
@@ -120,10 +121,14 @@ expect_refusal "a wrapper readable by its user is refused" "started readable by 
 chmod 0711 "$WRAPPER"
 
 # (ii) behind a shell: the run user's login shell is /bin/sh (dash, which stays
-# between sshd and the wrapper; see docs/ferrowarden-exec.md for a shell that
-# execs it).
+# between sshd and the wrapper: the parent is not a session root).
 usermod -s /bin/sh "$RUN_USER"
 expect_refusal "a wrapper behind a shell is refused" "not the user's login shell"
+# (iii) a shell that execs the wrapper as its last command (bash does): the
+# parent is the session root, but the wrapper gets the forced command's words,
+# not `-c <command>`.
+usermod -s /bin/bash "$RUN_USER"
+expect_refusal "a wrapper exec'd by a shell is refused" "not the user's login shell"
 usermod -s "$WRAPPER" "$RUN_USER"
 
 # The good setup again: an empty request is refused for what it is (a bad

@@ -39,15 +39,16 @@ fn main() -> std::process::ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    // Arguments and SSH_ORIGINAL_COMMAND are not read: nothing the caller
-    // can pass changes a path or a limit. (As the run user's login shell,
-    // sshd starts the wrapper with `-c "<forced command>"`; that is ignored
-    // too, like any other argument.)
+    // SSH_ORIGINAL_COMMAND is not read, and of the arguments only their
+    // shape: nothing the caller can pass changes a path or a limit. As the
+    // run user's login shell the wrapper is started by sshd with
+    // `-c "<forced command>"`, and anything else means a shell started it.
     let cfg = exec_wrapper::Config::fixed();
     let launch = exec_wrapper::Launch {
         protected,
         launched_non_dumpable,
-        started_by_sshd: exec_wrapper::started_by_sshd(&cfg),
+        started_by_sshd: exec_wrapper::login_shell_args(std::env::args_os())
+            && exec_wrapper::started_by_sshd(&cfg),
     };
     let stdout = std::io::stdout();
     // Stdin is read on a time limit: a client that sends half a request and

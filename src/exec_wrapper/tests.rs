@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use super::linux::{
-    check_request, identity_refusal, launched_non_dumpable, protect_process, resolve_program,
-    serve, Config, Launch, FIXED_PATH,
+    check_request, identity_refusal, launched_non_dumpable, login_shell_args, protect_process,
+    resolve_program, serve, Config, Launch, FIXED_PATH,
 };
 use super::sys;
 use crate::frame::{
@@ -2954,4 +2954,21 @@ mod ssh_session {
             .status();
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+/// `sshd` starts a login shell with a name, `-c` and the command; a shell
+/// that `exec`s the one-word forced command passes no arguments at all.
+#[test]
+fn only_the_arguments_sshd_gives_a_login_shell_are_accepted() {
+    let args = |a: &[&str]| login_shell_args(a.iter().map(std::ffi::OsString::from));
+    assert!(args(&["ferrowarden-exec", "-c", "ferrowarden-exec"]));
+    assert!(args(&["ferrowarden-exec", "-c", "anything"]));
+    // `bash -c ferrowarden-exec`, which execs it as the same process.
+    assert!(!args(&["ferrowarden-exec"]));
+    // An interactive login.
+    assert!(!args(&["-ferrowarden-exec"]));
+    assert!(!args(&["ferrowarden-exec", "-c"]));
+    assert!(!args(&["ferrowarden-exec", "-x", "ferrowarden-exec"]));
+    assert!(!args(&["ferrowarden-exec", "-c", "a", "b"]));
+    assert!(!args(&[]));
 }
