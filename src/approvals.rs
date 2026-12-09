@@ -1235,8 +1235,12 @@ pub struct CardAsk<'a> {
 /// and tell the notifier ([`announce`]). It is called **while the store's lock
 /// is held**, right after the approval is inserted, so that no clear can come
 /// between the two: whatever removes the approval runs after its announcement
-/// and records `approval_expired` after `approval_requested`, and a link is
-/// never sent for an approval that is gone already. That is only possible
+/// and records `approval_expired` after `approval_requested`, and the prompt
+/// is never queued for an approval that is gone already. (Delivery comes
+/// later: the sender checks that the approval is still open before each
+/// attempt and skips it if not, but that check is not atomic with the send,
+/// so a prompt can still go out for an approval removed in between.) That is
+/// only possible
 /// because it never blocks: it writes the event to the ring buffer, hands it
 /// to bounded queues with `try_send` and logs one warning, and it never takes
 /// the store's lock again.
@@ -3348,6 +3352,10 @@ where
     // winner's work done when it checks the prerequisites.
     let again = || async {
         let held = hold().await;
+        // The operation may have been done meanwhile by a request that used
+        // the approval: then that is the answer, not a new approval that
+        // could never be used.
+        prerequisites().await?;
         let by = settle(run()?)?;
         FerroResult::Ok((by, held))
     };
