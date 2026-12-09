@@ -198,16 +198,28 @@ impl ProtectedNames {
 
 /// Does `hay` hold `needle` as a whole word: the characters on each side, if
 /// any, are not letters or digits (`stack-traefik-1` holds `traefik`;
-/// `traefiker` does not).
+/// `traefiker` does not). Every occurrence is tried, overlapping ones
+/// included: a needle such as `a-a` that fails at one place can still stand
+/// whole one character later (`xa-a-a`).
 fn has_whole(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     let bytes = hay.as_bytes();
-    hay.match_indices(needle).any(|(start, found)| {
+    let mut from = 0;
+    while let Some(found) = hay.get(from..).and_then(|rest| rest.find(needle)) {
+        let start = from + found;
         let before = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
         let after = bytes
-            .get(start + found.len())
+            .get(start + needle.len())
             .is_none_or(|b| !b.is_ascii_alphanumeric());
-        before && after
-    })
+        if before && after {
+            return true;
+        }
+        // The next character boundary after `start`.
+        from = start + hay[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// One word of what is checked: a request's argument, or a rule's literal.

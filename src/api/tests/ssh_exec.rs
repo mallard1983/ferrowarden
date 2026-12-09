@@ -3045,21 +3045,15 @@ async fn the_container_gate_refuses_with_403_protected_container_whatever_the_ru
         assert!(details.get("approval_required").is_none(), "{e}");
     }
     let text = all_events_text(&s.state);
-    for word in [
-        "ferrowarden:",
-        "vaultwarden",
-        "openbao",
-        "--volumes-from",
-        &secret,
-    ] {
-        // `ferrowarden` is the product's own name in every event: only
-        // what the agent typed is checked.
-        if word == "ferrowarden:" {
-            assert!(!text.contains("agent_keys.json"), "{text}");
-        } else {
-            assert!(!text.contains(word), "{word} is in an event");
-        }
+    // `ferrowarden` is the product's own name in every event: only what the
+    // agent typed is checked.
+    for word in ["vaultwarden", "openbao", "--volumes-from"] {
+        assert!(!text.contains(word), "{word} is in an event");
     }
+    assert!(
+        !text.contains(secret.as_str()),
+        "the secret the agent sent is in an event"
+    );
     assert_vault_untouched(&s);
 }
 

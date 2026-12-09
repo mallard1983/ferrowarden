@@ -698,3 +698,22 @@ fn the_services_and_volumes_that_hold_the_secrets_are_labelled() {
         assert!(labelled > 0, "{file}: nothing is labelled");
     }
 }
+
+#[test]
+fn a_whole_word_match_is_found_after_an_overlapping_one_that_is_not() {
+    // `match_indices` would give only the first `a-a` of `xa-a-a`, which is
+    // not whole; the one that starts two characters later is.
+    assert!(has_whole("xa-a-a", "a-a"));
+    assert!(has_whole("stack-a-a-1", "a-a"));
+    assert!(!has_whole("xa-a-ax", "a-a"));
+    assert!(has_whole("stack-traefik-1", "traefik"));
+    assert!(!has_whole("traefiker", "traefik"));
+    assert!(!has_whole("anything", ""));
+    // A configured host that overlaps itself is still found.
+    let names = ProtectedNames::from_urls(["https://a-a.example"]);
+    assert!(names.is_protected("xa-a-a"));
+    assert_eq!(
+        check_request(&words("docker run --volumes-from xa-a-a alpine"), &names),
+        Err(PROTECTED)
+    );
+}
