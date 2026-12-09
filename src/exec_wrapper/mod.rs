@@ -4,9 +4,9 @@
 //! does not.
 //!
 //! One run, in order: refuse uid 0, read the request, check what it sets,
-//! take the run user's lock, settle any earlier leftover, find the program,
-//! start it, relay its output, end it if it must end, sweep what it left,
-//! and say how it ended. Every refusal before the program starts is ONE
+//! take the run user's lock, sweep (a run never starts while a leftover of
+//! the user can be alive), find the program, start it, relay its output, end
+//! it if it must end, sweep what it left, and say how it ended. Every refusal before the program starts is ONE
 //! `refused` frame with a fixed reason and a fixed message: nothing of the
 //! request (argv, environment, paths) is ever repeated back or logged.
 //!
@@ -96,6 +96,17 @@ mod linux {
         "/sbin",
         "/bin",
     ];
+    /// Where `sshd` and its session programs live, by distribution and
+    /// version. Fixed in the binary.
+    pub const SSH_BINARIES: [&str; 7] = [
+        "/usr/sbin/sshd",
+        "/usr/lib/openssh/sshd-session",
+        "/usr/libexec/openssh/sshd-session",
+        "/usr/lib/ssh/sshd-session",
+        "/usr/libexec/sshd-session",
+        "/usr/lib/openssh/sshd-auth",
+        "/usr/libexec/openssh/sshd-auth",
+    ];
     /// Between SIGTERM and SIGKILL, and the time allowed to write the last
     /// frames of a run.
     pub const GRACE: Duration = Duration::from_secs(10);
@@ -120,6 +131,10 @@ mod linux {
         /// never kill another process of the user running the tests. `main`
         /// leaves it unset.
         pub sweep_scope: Option<Vec<u8>>,
+        /// The `sshd` binaries that count as SSH session machinery for the
+        /// sweep's exemptions. Only those that exist, are regular files and
+        /// belong to `state_owner` are used. Tests name their own binary.
+        pub ssh_binaries: Vec<PathBuf>,
     }
 
     impl Config {
@@ -133,6 +148,7 @@ mod linux {
                 proc_root: PathBuf::from("/proc"),
                 output_ceiling: DEFAULT_OUTPUT_CEILING,
                 sweep_scope: None,
+                ssh_binaries: SSH_BINARIES.iter().map(PathBuf::from).collect(),
             }
         }
     }
@@ -213,11 +229,16 @@ mod linux {
         // the wrapper past the run's limit (`sys::FdWriter`).
         let _ = sys::set_nonblocking(out_fd);
         let deadline: sys::Deadline = Rc::new(Cell::new(None));
-        let mut writer = ResponseWriter::new(sys::FdWriter::new(out_fd, deadline.clone()));
-        let result = run_one(cfg, input, out_fd, &mut writer, &deadline);
+        let broken: sys::Broken = Rc::new(Cell::new(false));
+        let mut writer =
+            ResponseWriter::new(sys::FdWriter::new(out_fd, deadline.clone(), broken.clone()));
+        let result = run_one(cfg, input, out_fd, &mut writer, &deadline, &broken);
         // The last frame has the grace to get out, whatever the run did.
         deadline.set(Some(Instant::now() + cfg.grace));
         match result {
+            // A stream with half a frame in it gets nothing more, not even
+            // the end frame (the writer would refuse it as well).
+            Ok(_) if broken.get() => false,
             Ok(end) => writer.send(&end).is_ok(),
             Err(Stop::Refused(r)) => {
                 let _ = writer.send(&ResponseFrame::Refused {
@@ -236,6 +257,7 @@ mod linux {
         out_fd: RawFd,
         writer: &mut ResponseWriter<sys::FdWriter>,
         deadline: &sys::Deadline,
+        broken: &sys::Broken,
     ) -> Result<ResponseFrame, Stop> {
         let (uid, euid) = (sys::getuid(), sys::geteuid());
         if let Some(r) = identity_refusal(uid, euid) {
@@ -258,30 +280,39 @@ mod linux {
         }
         // From here until `user` is dropped, no other run of this user runs.
 
-        if user.marker_exists() {
-            if !sweep::sweep(cfg, uid) {
-                return Err(Refusal::new(ReasonCode::Unsettled, MSG_UNSETTLED).into());
-            }
-            user.remove_marker();
+        // Sweep first, always: whether the last run recorded anything (a
+        // marker, or even an end frame) is not to be trusted, so no run
+        // starts while a leftover of the user can be alive. The marker only
+        // reports what the sweep found.
+        if !sweep::sweep(cfg, uid) {
+            user.create_marker();
+            return Err(Refusal::new(ReasonCode::Unsettled, MSG_UNSETTLED).into());
         }
+        user.remove_marker();
 
         let program = resolve_program(cfg, &request.argv[0])?;
         let home = account.home.clone();
         let cwd = request.cwd.as_deref().unwrap_or(&home);
-        let child = run::spawn(cfg, &request, &account, &program, cwd)?;
-
-        let mut session = run::Session::new(writer, cfg.output_ceiling);
-        let outcome = run::supervise(
-            cfg,
-            child,
-            &request.stdin,
-            Duration::from_millis(request.timeout_ms),
-            out_fd,
-            deadline,
-            &mut session,
-        );
+        // The run's time counts from here, starting the program included.
+        let run_deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
+        let mut session = run::Session::new(writer, cfg.output_ceiling, broken.clone());
+        let outcome =
+            match run::spawn(cfg, &request, &account, &program, cwd, out_fd, run_deadline)? {
+                run::Spawned::Started(child) => run::supervise(
+                    cfg,
+                    child,
+                    &request.stdin,
+                    run_deadline,
+                    out_fd,
+                    deadline,
+                    &mut session,
+                ),
+                run::Spawned::Aborted(outcome) => outcome,
+            };
         let clean = sweep::sweep(cfg, uid) && outcome.reaped;
         if !clean {
+            // Best effort, and not a gap when it fails: the next run sweeps
+            // before it starts, marker or not.
             user.create_marker();
         }
         Ok(ResponseFrame::End {

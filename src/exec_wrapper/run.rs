@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use super::sys::{self, Account, Deadline};
+use super::sys::{self, Account, Broken, Deadline};
 use super::{Config, Refusal};
 use crate::frame::{ExitStatus, FrameError, ReasonCode, Request, ResponseWriter};
 
@@ -39,6 +39,29 @@ pub struct Child {
     stderr: Option<OwnedFd>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Passes of the supervisor's loop in this thread, for the test that
+    /// checks it sleeps while it waits.
+    pub static LOOPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next children of this thread stop before they report, as one
+    /// stuck in `chdir` on a dead mount would.
+    pub static STALL_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What starting the program came to.
+pub enum Spawned {
+    Started(Child),
+    /// The child did not report within the run's time, or the channel closed
+    /// while it was starting: it has been killed (and reaped if the kernel
+    /// let it go), and the run is over.
+    Aborted(RunOutcome),
+}
+
 /// How a run ended, as far as the wrapper saw it.
 pub struct RunOutcome {
     pub exit: ExitStatus,
@@ -55,10 +78,16 @@ pub struct Session<'a> {
     channel_closed: bool,
     ceiling_hit: bool,
     write_stalled: bool,
+    /// A write failed: the stream may hold half a frame (see `FdWriter`).
+    broken: Broken,
 }
 
 impl<'a> Session<'a> {
-    pub fn new(writer: &'a mut ResponseWriter<sys::FdWriter>, ceiling: u64) -> Self {
+    pub fn new(
+        writer: &'a mut ResponseWriter<sys::FdWriter>,
+        ceiling: u64,
+        broken: Broken,
+    ) -> Self {
         Self {
             writer,
             total: 0,
@@ -66,6 +95,7 @@ impl<'a> Session<'a> {
             channel_closed: false,
             ceiling_hit: false,
             write_stalled: false,
+            broken,
         }
     }
 
@@ -183,14 +213,18 @@ fn not_started() -> Refusal {
 }
 
 /// Starts the program. A failure to change directory or to execute comes
-/// back as a refusal: nothing ran.
+/// back as a refusal: nothing ran. The wait for the child's report is part of
+/// the run: it ends at the run's `deadline` or when the channel `out_fd`
+/// closes, and the child is then killed.
 pub fn spawn(
     cfg: &Config,
     request: &Request,
     account: &Account,
     program: &[u8],
     cwd: &[u8],
-) -> Result<Child, Refusal> {
+    out_fd: RawFd,
+    deadline: Instant,
+) -> Result<Spawned, Refusal> {
     let program = cstring(program)?;
     let cwd = cstring(cwd)?;
     let argv: Vec<CString> = request
@@ -209,6 +243,10 @@ pub fn spawn(
     let (report_r, report_w) = sys::pipe().map_err(|_| not_started())?;
     let close_list = open_fds_above_2();
     let report_fd = report_w.as_raw_fd();
+    #[cfg(test)]
+    let stall = STALL_START.with(|s| s.get());
+    #[cfg(not(test))]
+    let stall = false;
 
     // SAFETY: fork. In the child only async-signal-safe calls are made, on
     // memory prepared above, until execve or _exit (see `child_exec`).
@@ -221,8 +259,11 @@ pub fn spawn(
         // nothing in this process runs but this call.
         unsafe {
             child_exec(
-                [in_r.as_raw_fd(), out_w.as_raw_fd(), err_w.as_raw_fd()],
-                report_fd,
+                &ChildFds {
+                    stdio: [in_r.as_raw_fd(), out_w.as_raw_fd(), err_w.as_raw_fd()],
+                    report_fd,
+                    stall,
+                },
                 &close_list,
                 cwd.as_ptr(),
                 program.as_ptr(),
@@ -235,10 +276,34 @@ pub fn spawn(
     drop((in_r, out_w, err_w, report_w));
 
     // The child's report: nothing (the pipe closes on a successful exec), or
-    // five bytes naming the step that failed and the errno.
+    // five bytes naming the step that failed and the errno. A child that is
+    // stuck before it execs (a `chdir` on a hung mount, say) must not hold
+    // the wrapper: the wait has the run's deadline and watches the channel.
     let mut report = [0u8; 5];
     let mut got = 0;
     while got < report.len() {
+        let now = Instant::now();
+        let abort = |timed_out: bool| {
+            let reaped = kill_and_reap(pid, cfg.grace);
+            Ok(Spawned::Aborted(RunOutcome {
+                exit: ExitStatus::Signal(libc::SIGKILL as u8),
+                timed_out,
+                reaped,
+            }))
+        };
+        if now >= deadline {
+            return abort(true);
+        }
+        let mut p = [
+            sys::pollfd(report_r.as_raw_fd(), libc::POLLIN),
+            sys::pollfd(out_fd, 0),
+        ];
+        if sys::poll(&mut p, (deadline - now).min(TICK)).is_err() || p[1].revents & sys::GONE != 0 {
+            return abort(false);
+        }
+        if p[0].revents == 0 {
+            continue;
+        }
         match sys::read(report_r.as_raw_fd(), &mut report[got..]) {
             Ok(0) => break,
             Ok(n) => got += n,
@@ -247,9 +312,7 @@ pub fn spawn(
     }
     if got > 0 {
         // The child failed before it ran anything and exits at once.
-        let mut status = 0;
-        // SAFETY: waiting for our own child.
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        kill_and_reap(pid, cfg.grace);
         let errno = i32::from_be_bytes([report[1], report[2], report[3], report[4]]);
         return Err(match (report[0], errno) {
             (STAGE_CHDIR, _) => Refusal::new(ReasonCode::CwdUnavailable, super::MSG_CWD),
@@ -262,12 +325,47 @@ pub fn spawn(
     for fd in [in_w.as_raw_fd(), out_r.as_raw_fd(), err_r.as_raw_fd()] {
         let _ = sys::set_nonblocking(fd);
     }
-    Ok(Child {
+    Ok(Spawned::Started(Child {
         pid,
         stdin: Some(in_w),
         stdout: Some(out_r),
         stderr: Some(err_r),
-    })
+    }))
+}
+
+/// SIGKILL to a child that has not exec'd (or has failed to): to its group,
+/// in case it already called `setsid`, and to the process itself. Then
+/// waits for it, for at most `wait`: a process in uninterruptible sleep may
+/// not die, and the wrapper must not hang on it. Returns whether it was
+/// reaped. What is left of it is for the sweep and the marker.
+fn kill_and_reap(pid: libc::pid_t, wait: Duration) -> bool {
+    // SAFETY: SIGKILL to our own child's group and to the child, which is
+    // not yet reaped here, so neither id can belong to anything else (an
+    // ESRCH, for a group that does not exist yet, is fine).
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+        libc::kill(pid, libc::SIGKILL);
+    }
+    let give_up = Instant::now() + wait;
+    loop {
+        if try_wait(pid).is_some() {
+            return true;
+        }
+        if Instant::now() >= give_up {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The descriptors the child sets up, and the tests' hook.
+struct ChildFds {
+    /// The pipe ends that become its stdin, stdout and stderr.
+    stdio: [RawFd; 3],
+    /// Where it reports a failed step.
+    report_fd: RawFd,
+    /// Tests only (false in the binary): stop before reporting anything.
+    stall: bool,
 }
 
 /// What the child does between `fork` and `execve`. Only async-signal-safe
@@ -277,8 +375,7 @@ pub fn spawn(
 /// Call in the forked child only. The pointers must be valid C strings and
 /// NULL-terminated arrays that outlive the call.
 unsafe fn child_exec(
-    stdio: [RawFd; 3],
-    report_fd: RawFd,
+    fds: &ChildFds,
     close_list: &[RawFd],
     cwd: *const libc::c_char,
     program: *const libc::c_char,
@@ -298,21 +395,26 @@ unsafe fn child_exec(
     libc::sigemptyset(&mut set);
     libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
 
-    for (target, from) in stdio.iter().enumerate() {
+    for (target, from) in fds.stdio.iter().enumerate() {
         if libc::dup2(*from, target as RawFd) < 0 {
-            fail(report_fd, STAGE_SETUP);
+            fail(fds.report_fd, STAGE_SETUP);
         }
     }
     for &fd in close_list {
-        if fd != report_fd {
+        if fd != fds.report_fd {
             libc::close(fd);
         }
     }
+    // Tests only (`stall` is false in the binary): wait here for a signal
+    // that never comes, until the parent kills this process.
+    while std::ptr::read_volatile(&fds.stall) {
+        libc::pause();
+    }
     if libc::chdir(cwd) != 0 {
-        fail(report_fd, STAGE_CHDIR);
+        fail(fds.report_fd, STAGE_CHDIR);
     }
     libc::execve(program, argv, envp);
-    fail(report_fd, STAGE_EXEC)
+    fail(fds.report_fd, STAGE_EXEC)
 }
 
 /// Tells the parent which step failed and with what errno, and exits.
@@ -382,12 +484,11 @@ pub fn supervise(
     cfg: &Config,
     mut child: Child,
     stdin: &[u8],
-    timeout: Duration,
+    deadline: Instant,
     out_fd: RawFd,
     write_deadline: &Deadline,
     session: &mut Session,
 ) -> RunOutcome {
-    let deadline = Instant::now() + timeout;
     write_deadline.set(Some(deadline));
     let mut buf = Zeroizing::new(vec![0u8; READ_CHUNK]);
     let mut fed = 0usize;
@@ -399,8 +500,13 @@ pub fn supervise(
     let mut status: Option<libc::c_int> = None;
 
     loop {
+        #[cfg(test)]
+        LOOPS.with(|n| n.set(n.get() + 1));
         let mut fds = [
-            sys::pollfd(out_fd, 0),
+            // Once the hangup is recorded the descriptor is not watched any
+            // more: `poll` would report it at once, every time, and the loop
+            // would spin instead of sleeping.
+            sys::pollfd(if session.channel_closed { -1 } else { out_fd }, 0),
             sys::pollfd(
                 child.stdout.as_ref().map_or(-1, |f| f.as_raw_fd()),
                 libc::POLLIN,
@@ -463,6 +569,14 @@ pub fn supervise(
         }
 
         let now = Instant::now();
+        // A broken stream cannot be continued, so nothing is gained by a
+        // polite end: the group is killed now.
+        if session.broken.get() && !matches!(kill, Kill::Killed(_)) {
+            signal_group(child.pid, libc::SIGKILL);
+            child.stdout = None;
+            child.stderr = None;
+            kill = Kill::Killed(now);
+        }
         match kill {
             Kill::None => {
                 let stop = if session.ceiling_hit || session.channel_closed {

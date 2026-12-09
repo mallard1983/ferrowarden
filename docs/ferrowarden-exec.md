@@ -22,44 +22,52 @@ Every step that fails before the program starts ends with ONE `refused` frame wh
 3. **Read the request** from stdin with the default limits (8 MiB, 1,024 arguments, 1,024 variables). A request that is malformed, incomplete, over a limit or without `timeout_ms` is refused `bad_request`.
 4. **Check what the request sets.** A variable the wrapper sets itself (`PATH`, `HOME`, `USER`, `LOGNAME`), one of the names Ferrowarden refuses in a profile (`LD_*`, `BASH_ENV`, `GIT_CONFIG*`, `SSH_AUTH_SOCK` and the rest of `ssh::profiles::REFUSED_NAMES`, compared without regard to case), a name set twice, or a `cwd` that is not absolute: `bad_request`. The list is a copy in `src/exec_wrapper/names.rs`, and a test in the server crate fails if it differs from the profiles' list.
 5. **Take the run user's lock** (below), waiting up to `timeout_ms`; `target_busy` when it is not free by then. While waiting, a channel that Ferrowarden has closed ends the wait.
-6. **Settle an earlier leftover.** If the `unsettled` marker exists, sweep first. Processes of the user left: `unsettled`. None: remove the marker and go on.
+6. **Settle any earlier leftover.** Sweep, always, holding the lock (below). A run never starts while a leftover of the user can be alive, whether or not an earlier run recorded anything: the wrapper does not trust the absence of the `unsettled` marker, since the earlier wrapper may have died before it wrote one, or been unable to. Processes of the user left, or a scan that could not be completed: the marker is written (best effort) and the request is refused `unsettled`. None: the marker is removed if it is there, and the run goes on.
 7. **Find the program.** An `argv[0]` with a `/` is used as it is. Otherwise it is looked up in the fixed `PATH` only (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), first executable regular file; none is `program_not_found`. The program's `argv[0]` stays as sent.
-8. **Start it** with `fork` and `execve`. No shell. In the child: `setsid` (a new session and process group, so the whole run can be signalled), every signal back to its default (Rust ignores `SIGPIPE`, and an ignored signal survives `exec`), the signal mask cleared, stdin, stdout and stderr on pipes, every other descriptor closed, `chdir` to `cwd` (absolute) or the user's home. A `chdir` that fails is `cwd_unavailable`; an `execve` that fails with "no such file" is `program_not_found`, any other failure `exec_failed`. In these cases nothing ran.
+8. **Start it** with `fork` and `execve`. No shell. The run's time (`timeout_ms`) counts from here, so the wait for the child's report of a failed `chdir` or `execve` has the same deadline, and ends early if the channel closes. A child that has not reported by then (stuck in the kernel on a dead mount, say) is sent `SIGKILL`, to its group and to itself, and waited for at most the grace; the run is then reported as timed out (or, if the channel closed, ended without a frame), and the sweep and the marker deal with a child that is still there. In the child: `setsid` (a new session and process group, so the whole run can be signalled), every signal back to its default (Rust ignores `SIGPIPE`, and an ignored signal survives `exec`), the signal mask cleared, stdin, stdout and stderr on pipes, every other descriptor closed, `chdir` to `cwd` (absolute) or the user's home. A `chdir` that fails is `cwd_unavailable`; an `execve` that fails with "no such file" is `program_not_found`, any other failure `exec_failed`. In these cases nothing ran.
 9. **The environment** is cleared, then set to: `PATH` (the fixed one), `HOME`, `USER` and `LOGNAME` (from the account database for the uid), `LANG=C.UTF-8` unless the request sets `LANG`, then the request's variables. Values are kept in a buffer that is wiped when the wrapper drops it.
 10. **Relay.** The request's stdin is written to the program as it takes it, in the same loop that reads its stdout and stderr (`poll`), so a large input cannot deadlock against a program that writes before it reads. Output goes out as frames of at most 64 KiB, in order within each stream.
 11. **End it when it must end.** The program is sent `SIGTERM` to its group, then `SIGKILL` after 10 seconds, and reaped, when:
     - `timeout_ms` has passed since it started (the end frame says `timed_out`); the wrapper does not rely on Ferrowarden closing the channel;
-    - the channel closed (a write fails, or `poll` on stdout reports an error or hangup): Ferrowarden is gone, and the wrapper stops relaying output;
+    - the channel closed (a write fails, or `poll` on stdout reports an error or hangup): Ferrowarden is gone, and the wrapper stops relaying output (and stops watching the closed channel, so it sleeps in `poll` while the grace runs out);
     - stdout and stderr together passed the ceiling of 16 MiB. The wrapper sends exactly one byte past it and no more, so the reader sees the ceiling passed and withholds the output whole, as the design says, and the run is ended.
 12. **Sweep**, still holding the lock (below).
 13. **End frame**: the exit code or signal, `timed_out`, `ended_cleanly`. When a run ends the output the program wrote before it ended is still sent.
 
+**A broken stream gets nothing more.** If a write to the channel fails or stalls partway (the deadline passes inside a frame, the reader has gone), the stream may hold half a frame, and anything appended would read as its continuation. The wrapper then writes nothing else, not even the end frame: it sends `SIGKILL` to the group at once (no `SIGTERM` grace), sweeps, writes the marker if the sweep is not clean, and exits non-zero. The reader sees a truncated stream, which is an error, never a valid end.
+
 ## The state directory
 
-Runs of one user never overlap: every run takes an exclusive `flock` and holds it until the program and the sweep have ended. The wrapper runs as the run user, so the lock and the marker must live where that user can create them, while the user must not be able to replace the directory they are in. Install creates:
+Runs of one user never overlap: every run takes an exclusive `flock` and holds it until the program and the sweep have ended. The lock is a file the run user cannot unlink or replace: a lock file in a directory that user owns could be removed while a run holds it, and the next wrapper would create and lock a new file, overlapping the first run. So install makes the lock file, as root, in a directory of root's, and the wrapper only opens it. The marker is the one thing the wrapper creates as the run user, so it lives in the user's own directory. Install creates:
 
 ```text
-/run/ferrowarden-exec/            owner root, mode 0755 (no group or other write)
-/run/ferrowarden-exec/<uid>/      owner <uid>, mode 0700, one for each run user
-/run/ferrowarden-exec/<uid>/lock       made by the wrapper if missing
-/run/ferrowarden-exec/<uid>/unsettled  made and removed by the wrapper
+/run/ferrowarden-exec/               owner root, mode 0755 (no group or other write)
+/run/ferrowarden-exec/locks/         owner root, mode 0755
+/run/ferrowarden-exec/locks/<uid>    owner root, mode 0644, an empty regular file, one for each run user
+/run/ferrowarden-exec/<uid>/         owner <uid>, mode 0700, one for each run user
+/run/ferrowarden-exec/<uid>/unsettled   made and removed by the wrapper
 ```
 
-`/run` is a tmpfs, so install (or a `tmpfiles.d` entry) makes these at every boot. The wrapper checks, with no link followed, that the top directory is a directory owned by root and not writable by group or other, that `<uid>/` is a directory owned by the run user with no group or other access, and that the lock file is a regular file of the run user; otherwise `host_not_prepared`. The lock file is opened without following links and close-on-exec, and the program never inherits it.
+`/run` is a tmpfs, so install (or a `tmpfiles.d` entry) makes these at every boot. The wrapper checks, with no link followed, that the top directory and `locks/` are directories owned by root and not writable by group or other, that `<uid>/` is a directory owned by the run user with no group or other access, and that `locks/<uid>` is a regular file owned by root, not writable by group or other, with a link count of 1; otherwise `host_not_prepared`. The lock file is opened read-only (`flock` needs no write access), never created by the wrapper, without following links and close-on-exec, and the program never inherits it.
 
-A run user can delete its own `unsettled` marker or hold its own lock. Holding the lock only stops its own runs. Deleting the marker makes the next run skip the sweep it would have started with; the sweep after every run still finds whatever is left, so the cost is a leftover found one run later, not a run that overlaps another.
+A run user can hold its own lock, which only stops its own runs. It cannot unlink or replace the lock. It can delete its own `unsettled` marker, which changes nothing: the marker is informational, a record of what the last sweep found (`ended_cleanly: false`, or a run refused `unsettled`). No decision reads it, because every run sweeps before it starts.
 
 ## The sweep
 
-After every run, while the lock is held, the wrapper looks for processes of the run user (the real uid in `/proc/*/status`) and sends them `SIGKILL`, scanning and killing up to six times (30 ms apart), because a process can fork between the scan and the kill. Left alone:
+Before every run and after it, while the lock is held, the wrapper looks for processes of the run user (the real uid in `/proc/*/status`) and sends them `SIGKILL`, scanning and killing up to six times (30 ms apart), because a process can fork between the scan and the kill. Left alone:
 
-- the wrapper's own process and its ancestors (its `sshd` session);
-- other `ferrowarden-exec` processes of the user (the same executable as this one, compared by device and inode) and their ancestors: those are runs queued for the lock, and their sessions.
-- zombies, which hold nothing and which only their parent can remove.
+- the wrapper's own process;
+- other `ferrowarden-exec` processes of the user (the same executable as this one, compared by device and inode) **whose parent is SSH session machinery**: runs queued for the lock;
+- SSH session machinery that is an ancestor of this process or of such a queued wrapper, walking up only while the process is SSH session machinery.
+- zombies, which hold nothing and which only their parent can remove. A thread group whose leader is a zombie is skipped only if every one of its threads is dead too; a live thread makes it a leftover.
 
-`ended_cleanly` is false when a process remained after the last pass (or the program could not be reaped); the wrapper then creates the `unsettled` marker, and each following run is refused `unsettled` until a sweep finds nothing. A run user belongs to one target and logs in only through the wrapper, so any other process of it is a leftover, one that daemonised (`setsid`, a double fork) included.
+SSH session machinery is a process whose executable has the device and inode of one of these, as present on the host (it exists, is a regular file and is owned by root): `/usr/sbin/sshd`, `/usr/lib/openssh/sshd-session`, `/usr/libexec/openssh/sshd-session`, `/usr/lib/ssh/sshd-session`, `/usr/libexec/sshd-session`, `/usr/lib/openssh/sshd-auth`, `/usr/libexec/openssh/sshd-auth`. A `ferrowarden-exec` that something else started (a leftover daemon of the run user) is not exempt, and neither is its parent: both are swept. A process that is the wrapper's ancestor but not SSH machinery (the shell of a user who ran the binary by hand) is swept too.
 
-**The limit of the exclusion:** a leftover that executes `ferrowarden-exec` itself survives the sweep, because the wrapper cannot tell it from a queued run. It then waits for a request on its stdin, which nothing sends, and holds no lock and no resource of the run.
+A scan that cannot be completed is not a clean one: if `/proc` cannot be opened, or the status of a process cannot be read for a reason other than the process having ended, the sweep reports leftovers remaining. Before a run that refuses it `unsettled`; after a run it makes `ended_cleanly` false. An incomplete scan never removes the marker.
+
+`ended_cleanly` is false when a process remained after the last pass (or the program could not be reaped); the wrapper then creates the `unsettled` marker (best effort: a failed write is no gap, since the next run sweeps before it starts anyway), and each following run is refused `unsettled` for as long as a sweep still finds a leftover. A run user belongs to one target and logs in only through the wrapper, so any other process of it is a leftover, one that daemonised (`setsid`, a double fork) included.
+
+**The limit of the exclusion:** a leftover that runs one of those `sshd` binaries itself, as the parent of a `ferrowarden-exec` process or as the session above one, survives the sweep, because the wrapper cannot tell it from the real machinery. A leftover that only executes `ferrowarden-exec` does not: its parent is not `sshd`, so it is swept.
 
 ## Refusal reasons
 
@@ -94,6 +102,6 @@ Until then the wrapper is the process machinery only. Do not point a target at i
 
 ## Tests and fuzzing
 
-`cargo test` runs the wrapper's tests on Linux (in CI's Ubuntu job; they are `cfg(target_os = "linux")`): real runs through the same entry point the binary uses, in this process, as the user running the tests, with a state directory of their own. A test that runs as root fails, because the wrapper refuses uid 0. The sweep in a test is limited to processes that carry the test's own environment entry, so running the tests never kills another process of your user; the installed binary has no such limit.
+`cargo test` runs the wrapper's tests on Linux (in CI's Ubuntu job; they are `cfg(target_os = "linux")`): real runs through the same entry point the binary uses, in this process, as the user running the tests, with a state directory of their own. A test that runs as root fails, because the wrapper refuses uid 0. The sweep in a test is limited to processes that carry the test's own environment entry, so running the tests never kills another process of your user; the installed binary has no such limit. The sweep's exemptions (which processes count as SSH machinery, and what a leftover wrapper or a zombie leader is) are tested against made-up `/proc` trees, so they do not depend on what runs on the test host.
 
 The reader of requests is tested with 100,000 mutated requests (bit flips, truncations, huge length fields, swapped tags) in `cargo test`, and has a `cargo-fuzz` target in `fuzz/` ([fuzz/README.md](../fuzz/README.md)).

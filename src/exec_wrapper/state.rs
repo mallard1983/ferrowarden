@@ -1,18 +1,24 @@
-//! The run user's state: the directory install prepares, the lock that keeps
-//! runs of one user from overlapping, and the `unsettled` marker.
+//! The run user's state: the lock that keeps runs of one user from
+//! overlapping, and the `unsettled` marker.
 //!
 //! ```text
 //! /run/ferrowarden-exec/          root, 0755 (not group or other writable)
+//! /run/ferrowarden-exec/locks/    root, 0755
+//! /run/ferrowarden-exec/locks/<uid>      root, 0644, a regular file install made
 //! /run/ferrowarden-exec/<uid>/    the run user, 0700
-//! /run/ferrowarden-exec/<uid>/lock       flock target, made by the wrapper
-//! /run/ferrowarden-exec/<uid>/unsettled  marker, made and removed by the wrapper
+//! /run/ferrowarden-exec/<uid>/unsettled  informational marker, made and removed by the wrapper
 //! ```
 //!
-//! The wrapper runs as the run user, so it can only create files in a
-//! directory that user owns: that is why the per-user directory exists, and
-//! why the top directory being root's matters (the run user cannot swap its
-//! own directory for another, or for a link). The wrapper checks both
-//! before it uses them and refuses `host_not_prepared` otherwise.
+//! The lock is where the run user cannot touch it. A lock file in a
+//! directory the run user owns could be unlinked while a run holds it, and
+//! the next wrapper would then create and lock a new file, overlapping the
+//! first run. So the lock is a file that install made, owned by root, in a
+//! directory owned by root: the wrapper only opens it (read-only; `flock`
+//! does not need write access) and never creates it. The marker is the one
+//! thing the wrapper must create as the run user, so it lives in the user's
+//! own directory, whose parent is root's (the run user cannot swap its
+//! directory for another, or for a link). The wrapper checks all of it
+//! before it uses it and refuses `host_not_prepared` otherwise.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -23,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use super::{sys, Config};
 
-pub const LOCK_FILE: &str = "lock";
+pub const LOCKS_DIR: &str = "locks";
 pub const MARKER_FILE: &str = "unsettled";
 
 /// Why the state could not be used.
@@ -46,28 +52,39 @@ pub struct UserState {
 
 /// Checks the directories and opens the lock file (without locking it).
 pub fn open(cfg: &Config, uid: u32) -> Result<UserState, StateError> {
-    let top = fs::symlink_metadata(&cfg.state_dir).map_err(|_| StateError::NotPrepared)?;
-    if !top.is_dir() || top.uid() != cfg.state_owner || top.mode() & 0o022 != 0 {
-        return Err(StateError::NotPrepared);
-    }
+    let not_prepared = |_| StateError::NotPrepared;
+    // Root's (or, in tests, the test's) directories, which the run user
+    // cannot write to: a directory, no link, no group or other write.
+    let root_dir = |path: &PathBuf| -> Result<(), StateError> {
+        let m = fs::symlink_metadata(path).map_err(not_prepared)?;
+        if !m.is_dir() || m.uid() != cfg.state_owner || m.mode() & 0o022 != 0 {
+            return Err(StateError::NotPrepared);
+        }
+        Ok(())
+    };
+    root_dir(&cfg.state_dir)?;
+    let locks = cfg.state_dir.join(LOCKS_DIR);
+    root_dir(&locks)?;
     let dir = cfg.state_dir.join(uid.to_string());
-    let own = fs::symlink_metadata(&dir).map_err(|_| StateError::NotPrepared)?;
+    let own = fs::symlink_metadata(&dir).map_err(not_prepared)?;
     if !own.is_dir() || own.uid() != uid || own.mode() & 0o077 != 0 {
         return Err(StateError::NotPrepared);
     }
     // data-inventory: exec-state-lock
     let file = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        // Never follow a link, and never leak the descriptor into a run.
+        // Never created here, never followed if it is a link, and never
+        // leaked into a run.
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dir.join(LOCK_FILE))
-        .map_err(|_| StateError::NotPrepared)?;
-    let meta = file.metadata().map_err(|_| StateError::NotPrepared)?;
-    if !meta.is_file() || meta.uid() != uid {
+        .open(locks.join(uid.to_string()))
+        .map_err(not_prepared)?;
+    let meta = file.metadata().map_err(not_prepared)?;
+    if !meta.is_file()
+        || meta.uid() != cfg.state_owner
+        || meta.mode() & 0o022 != 0
+        // A second name for the file could be one the run user can reach.
+        || meta.nlink() != 1
+    {
         return Err(StateError::NotPrepared);
     }
     Ok(UserState { dir, file })
@@ -99,12 +116,11 @@ impl UserState {
         }
     }
 
-    pub fn marker_exists(&self) -> bool {
-        fs::symlink_metadata(self.dir.join(MARKER_FILE)).is_ok()
-    }
-
-    /// Marks the user unsettled. A failure is ignored: the run's answer says
-    /// `ended_cleanly = false` either way, and the next run's sweep looks.
+    /// Leaves the `unsettled` marker: what a run that did not end cleanly (or
+    /// that was refused because a leftover survived) says about the user. It
+    /// is informational. Nothing reads it to decide anything: every run
+    /// sweeps before it starts, so a failed write (or a user who deletes the
+    /// marker) is not a gap.
     pub fn create_marker(&self) {
         // data-inventory: exec-state-unsettled
         let _ = OpenOptions::new()

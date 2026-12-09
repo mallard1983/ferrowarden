@@ -177,18 +177,32 @@ pub fn write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
 /// writer and whoever sets it.
 pub type Deadline = Rc<Cell<Option<Instant>>>;
 
+/// Set when a write to the response channel has failed: part of a frame may
+/// be out, so the stream cannot be continued.
+pub type Broken = Rc<Cell<bool>>;
+
 /// Writes to the response channel (stdout of the wrapper). The descriptor is
 /// non-blocking, so a reader that stops reading cannot hold the wrapper past
 /// the run's own limit: a write that cannot finish by the deadline fails with
 /// `TimedOut`. A closed channel fails with `BrokenPipe`.
+///
+/// The first failed write breaks the stream for good: it may have left half
+/// a frame behind, and nothing may be written after that (a later frame, or
+/// the stream header again, would read as a valid continuation). Every write
+/// after it fails at once, without writing.
 pub struct FdWriter {
     fd: RawFd,
     deadline: Deadline,
+    broken: Broken,
 }
 
 impl FdWriter {
-    pub fn new(fd: RawFd, deadline: Deadline) -> Self {
-        Self { fd, deadline }
+    pub fn new(fd: RawFd, deadline: Deadline, broken: Broken) -> Self {
+        Self {
+            fd,
+            deadline,
+            broken,
+        }
     }
 
     fn wait_writable(&self) -> io::Result<()> {
@@ -217,11 +231,18 @@ impl FdWriter {
 
 impl Write for FdWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.broken.get() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         loop {
-            match write(self.fd, &buf[..buf.len().min(1 << 20)]) {
+            let step = match write(self.fd, &buf[..buf.len().min(1 << 20)]) {
                 Ok(n) => return Ok(n),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait_writable()?,
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait_writable(),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = step {
+                self.broken.set(true);
+                return Err(e);
             }
         }
     }
