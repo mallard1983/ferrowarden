@@ -54,6 +54,15 @@ thread_local! {
     pub static STALL_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How long `spawn` waits, in this thread, before it first looks at the
+    /// child's report: long enough for the child to have exec'd, so a test
+    /// can have the report and a closed channel ready in the same poll.
+    pub static BEFORE_REPORT: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+}
+
 /// What starting the program came to.
 pub enum Spawned {
     Started(Child),
@@ -269,6 +278,9 @@ pub fn spawn(
     // The parent keeps only its own ends.
     drop((in_r, out_w, err_w, report_w));
 
+    #[cfg(test)]
+    std::thread::sleep(BEFORE_REPORT.with(|d| d.get()));
+
     // The child's report: nothing (the pipe closes on a successful exec), or
     // five bytes naming the step that failed and the errno. A child that is
     // stuck before it execs (a `chdir` on a hung mount, say) must not hold
@@ -292,16 +304,23 @@ pub fn spawn(
             sys::pollfd(report_r.as_raw_fd(), libc::POLLIN),
             sys::pollfd(out_fd, 0),
         ];
-        if sys::poll(&mut p, (deadline - now).min(TICK)).is_err() || p[1].revents & sys::GONE != 0 {
+        if sys::poll(&mut p, (deadline - now).min(TICK)).is_err() {
             return abort(false);
         }
-        if p[0].revents == 0 {
+        // The report comes before the channel: when both are ready, a
+        // program that was exec'd is a started program (the supervisor ends
+        // it with SIGTERM and the grace, as it would on a channel that closes
+        // later), and only a child still before its exec is killed outright.
+        if p[0].revents != 0 {
+            match sys::read(report_r.as_raw_fd(), &mut report[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(_) => break,
+            }
             continue;
         }
-        match sys::read(report_r.as_raw_fd(), &mut report[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(_) => break,
+        if p[1].revents & sys::GONE != 0 {
+            return abort(false);
         }
     }
     if got > 0 {
@@ -689,11 +708,15 @@ fn supervise_run(
                         timed_out = false;
                         break;
                     }
+                    // The grace starts when the signal goes out, not when
+                    // this pass began (a long drain before it must not eat
+                    // it).
+                    let sent = Instant::now();
                     signal_group(child.pid, libc::SIGTERM);
                     // What it still writes while it ends gets the grace to go
                     // out, and no longer.
-                    write_deadline.set(Some(now + cfg.grace));
-                    kill = Kill::Term(now);
+                    write_deadline.set(Some(sent + cfg.grace));
+                    kill = Kill::Term(sent);
                 }
             }
             Kill::Term(at) => {

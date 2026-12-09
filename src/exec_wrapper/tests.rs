@@ -10,7 +10,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -45,13 +45,14 @@ fn host() -> Host {
     let own = state.join(uid().to_string());
     fs::create_dir(&own).unwrap();
     fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
-    // What install makes: root's `locks` directory and the user's lock file.
+    // What install makes: root's `locks` directory and the user's lock file
+    // (the run user's, 0600).
     let locks = state.join("locks");
     fs::create_dir(&locks).unwrap();
     fs::set_permissions(&locks, fs::Permissions::from_mode(0o755)).unwrap();
     let lock = locks.join(uid().to_string());
     fs::write(&lock, "").unwrap();
-    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
     let scope = format!(
         "FW_TEST_SCOPE={}-{}",
         std::process::id(),
@@ -627,29 +628,31 @@ fn a_worker_that_outlives_the_leader_gets_its_grace() {
 
 #[test]
 fn output_past_the_ceiling_with_the_leader_gone_still_signals_the_group() {
-    // The leader sends more than the ceiling and exits at once, so by the
-    // time the relay has seen the ceiling passed the leader is (usually)
-    // already gone. A worker it left holds the pipes, and must be sent
-    // SIGTERM (it says so by touching `done`), not just swept. Its own
-    // stderr is not the relay's (the relay has stopped reading it, so a
-    // shell's "Terminated" notice would be a SIGPIPE).
+    // The leader exits at once and is not reaped before the supervisor's
+    // last signal, so it stays a zombie. A worker it left holds the pipes: it
+    // waits until the leader is a zombie (or gone), and only then writes past
+    // the ceiling, so the ceiling is always crossed with the leader already
+    // gone. The worker must be sent SIGTERM (it says so by touching `done`),
+    // not just swept. Its own stderr is /dev/null (the relay has stopped
+    // reading the real one, so a shell's "Terminated" notice would be a
+    // SIGPIPE), but it keeps the pipe open on fd 3: otherwise the leader's
+    // exit would close the last stderr writer, and the hangup would wake the
+    // relay at once to find the leader gone before the worker writes. The
+    // wait and the write are shell builtins, so the gap between the leader's
+    // end and the worker's write is as short as it can be.
     let mut h = host();
     h.cfg.output_ceiling = 5000;
     let done = h._tmp.path().join("worker.done");
     let ready = h._tmp.path().join("worker.ready");
     let script = format!(
-        "( trap 'touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) 2>/dev/null &          while [ ! -e {ready} ]; do sleep 0.01; done; head -c 20000 /dev/zero; exit 0",
+        "leader=$$; big=$(yes x | head -c 6000);          ( exec 3>&2 2>/dev/null; trap 'touch {done}; exit 0' TERM; touch {ready};            while read -r _ _ state _ < /proc/$leader/stat 2>/dev/null && [ \"$state\" != Z ]; do :; done;            printf %s \"$big\"; while :; do sleep 0.05; done ) &          while [ ! -e {ready} ]; do sleep 0.01; done; exit 0",
         done = done.display(),
         ready = ready.display()
     );
     let started = Instant::now();
     let reply = run(&h, &h.sh(&script));
     let (exit, timed_out, clean) = reply.end();
-    // The leader exited by itself, or the relay was quicker than it.
-    assert!(
-        matches!(exit, ExitStatus::Code(0) | ExitStatus::Signal(15 | 13)),
-        "{exit:?}"
-    );
+    assert_eq!(exit, ExitStatus::Code(0));
     assert!(!timed_out && clean);
     assert!(done.exists(), "the worker was not given SIGTERM");
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -939,7 +942,8 @@ fn a_state_directory_that_is_not_as_install_leaves_it_is_not_used() {
     assert_eq!(ok(&h).refusal(), ReasonCode::HostNotPrepared);
 
     // The lock, which install makes and the wrapper never creates: missing,
-    // a link, writable by group or other, a second name for it, or a
+    // a link, open to group or other in any way (a run user's lock that any
+    // local user could `flock` would keep it out), a second name for it, or a
     // directory.
     let lock_of = |h: &Host| h.cfg.state_dir.join("locks").join(uid().to_string());
     let h = host();
@@ -949,7 +953,7 @@ fn a_state_directory_that_is_not_as_install_leaves_it_is_not_used() {
     std::os::unix::fs::symlink("/etc/hostname", lock_of(&h)).unwrap();
     assert_eq!(ok(&h).refusal(), ReasonCode::HostNotPrepared);
 
-    for mode in [0o664, 0o646, 0o666] {
+    for mode in [0o644, 0o640, 0o604, 0o664, 0o646, 0o666, 0o060, 0o006] {
         let h = host();
         fs::set_permissions(lock_of(&h), fs::Permissions::from_mode(mode)).unwrap();
         assert_eq!(ok(&h).refusal(), ReasonCode::HostNotPrepared, "{mode:o}");
@@ -992,12 +996,18 @@ fn a_state_directory_that_is_not_as_install_leaves_it_is_not_used() {
 #[test]
 fn a_run_user_that_unlinks_its_lock_cannot_overlap_runs() {
     // The lock is where the run user cannot unlink it, so the file a second
-    // run locks is the file the first holds. On a host `locks/` is root's and
-    // 0755; here the test user owns it, so it is made unwritable (0555) to
-    // stand for "not the run user's to change", which the wrapper accepts.
+    // run locks is the file the first holds. The run user owns the file (0600,
+    // as install makes it) but not `locks/`: on a host that is root's and
+    // 0755, here the test user owns it, so it is made unwritable (0555) to
+    // stand for "no write access for the run user", which the wrapper accepts.
     let h = host();
     let locks = h.cfg.state_dir.join("locks");
     let lock = locks.join(uid().to_string());
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(&lock).unwrap();
+        assert_eq!((m.uid(), m.mode() & 0o777), (uid(), 0o600));
+    }
     fs::set_permissions(&locks, fs::Permissions::from_mode(0o555)).unwrap();
     let unlinked = fs::remove_file(&lock);
     assert_eq!(
@@ -1055,6 +1065,80 @@ fn the_lock_and_marker_are_not_inherited_by_the_program() {
         "{}",
         reply.stdout_text()
     );
+}
+
+#[test]
+fn a_fifo_in_place_of_the_marker_never_holds_the_lock_or_the_refusal() {
+    let mut h = host();
+    let Some(make) = proc_that_cannot_be_killed(&mut h) else {
+        return;
+    };
+    // A leftover that appears during the run: it ends unclean (the marker is
+    // written), and every run after it is refused `unsettled` (the marker is
+    // written again).
+    let reply = run(&h, &h.sh(&make));
+    assert_eq!(reply.end(), (ExitStatus::Code(0), false, false));
+    let marker = h.cfg.state_dir.join(uid().to_string()).join("unsettled");
+    // The run user can put anything at that path. A FIFO makes a write-only
+    // open wait for a reader.
+    fs::remove_file(&marker).unwrap();
+    let c = std::ffi::CString::new(marker.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo on a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let try_runs = |h: &Host| {
+        for _ in 0..2 {
+            let bytes = run_bytes(h, &["true"]);
+            let cfg = h.cfg.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(exchange(&cfg, bytes).refusal());
+            });
+            // Promptly: the lock is free again for the next run, too.
+            let refusal = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the wrapper blocked on the marker");
+            assert_eq!(refusal, ReasonCode::Unsettled);
+        }
+    };
+    try_runs(&h);
+    // With a reader on the FIFO the open succeeds, and still nothing waits.
+    let reader = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&marker)
+        .unwrap();
+    try_runs(&h);
+    drop(reader);
+}
+
+#[test]
+fn a_closed_channel_with_an_exec_report_ready_gets_sigterm_and_the_grace() {
+    // The channel is closed before the run starts, and the program has
+    // exec'd by the time the supervisor first looks (the hook holds it back
+    // for that), so the channel's hangup and the report pipe's EOF are ready
+    // in the same poll. The report wins: the program was started, so it is
+    // ended as a started program, with SIGTERM (it says so by touching
+    // `done`) and not killed outright as a child still before its exec.
+    let h = host();
+    let done = h._tmp.path().join("term.done");
+    // (Its stderr is /dev/null: the relay has closed the real one, and the
+    // shell's notice that `sleep` was terminated would be a SIGPIPE.)
+    let script = format!(
+        "exec 2>/dev/null; trap 'touch {}; exit 0' TERM; while :; do sleep 0.05; done",
+        done.display()
+    );
+    let bytes = h.sh(&script).encode().unwrap().to_vec();
+    let (r, w) = sys::pipe().unwrap();
+    drop(r);
+    let cfg = h.cfg.clone();
+    let server = std::thread::spawn(move || {
+        super::run::BEFORE_REPORT.with(|d| d.set(Duration::from_millis(500)));
+        let mut input = &bytes[..];
+        serve(&cfg, &mut input, w.as_raw_fd())
+    });
+    assert!(!server.join().unwrap(), "there was nobody to tell");
+    assert!(done.exists(), "the program was killed, not sent SIGTERM");
+    assert_eq!(h.live_processes(), 0);
 }
 
 // ---- a scan that is complete, and what it exempts ----
@@ -1175,13 +1259,67 @@ mod scan {
     }
 
     #[test]
-    fn a_process_of_our_own_session_that_is_not_our_chain_is_swept() {
+    fn a_stray_child_of_our_own_channel_process_is_swept() {
         let f = fake();
         f.own_session(true);
-        // A leftover under the same session process, and under the shell.
-        f.user(110, 100, "leftover");
+        // Under the shell that runs the forced command (our channel process),
+        // but not under this process: a leftover of our own channel, which
+        // cannot happen with a forced command, and is stricter than it needs
+        // to be.
         f.user(111, 101, "leftover");
-        assert_eq!(f.found(), [110, 111]);
+        f.user(112, 111, "leftover-child");
+        assert_eq!(f.found(), [111, 112]);
+        // With no shell, this process is the channel process itself, and
+        // nothing can be a stray under it that is not under this process.
+        let f = fake();
+        f.own_session(false);
+        f.user(110, f.me, "descendant");
+        assert_eq!(f.found(), [110]);
+    }
+
+    #[test]
+    fn another_channel_of_our_own_connection_is_exempt() {
+        for with_shell in [false, true] {
+            let f = fake();
+            f.own_session(with_shell);
+            // OpenSSH forks one child of the session process per session
+            // channel: a second channel on the same session process (a
+            // multiplexed command, queued behind this run) with its shell and
+            // wrapper, one wrapper with no shell, and what a channel's
+            // program started.
+            f.user(120, 100, "bash");
+            f.user(121, 120, "ferrowarden-exec");
+            f.user(122, 100, "ferrowarden-exec");
+            f.user(123, 121, "child-of-the-other-wrapper");
+            // And this run's own descendants are still swept.
+            f.user(300, f.me, "sleep");
+            assert_eq!(f.found(), [300], "shell: {with_shell}");
+        }
+    }
+
+    #[test]
+    fn a_long_chain_is_classified_in_linear_time() {
+        let f = fake();
+        f.own_session(false);
+        const N: u32 = 5_000;
+        // One chain that ends at init (swept, all of it), and one that ends
+        // under another channel of our connection (exempt, all of it).
+        for i in 0..N {
+            f.user(10_000 + i, if i == 0 { 1 } else { 10_000 + i - 1 }, "chain");
+            f.user(
+                20_000 + i,
+                if i == 0 { 100 } else { 20_000 + i - 1 },
+                "chain",
+            );
+        }
+        let started = Instant::now();
+        let found = f.found();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(found, (10_000..10_000 + N).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1565,7 +1703,13 @@ mod ssh_session {
     /// One request over its own SSH session. A stream that ends without a
     /// final frame (a session killed, a dropped channel) panics.
     fn ssh_run(t: &Target, req: &Request) -> Reply {
+        ssh_run_with(t, req, &[])
+    }
+
+    /// `ssh_run` with more `ssh` arguments (a multiplexed connection, say).
+    fn ssh_run_with(t: &Target, req: &Request, extra: &[String]) -> Reply {
         let mut child = Command::new("ssh")
+            .args(extra)
             .args(["-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"])
             .args(["-o", "StrictHostKeyChecking=no"])
             .args(["-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"])
@@ -1670,35 +1814,233 @@ mod ssh_session {
         stray.wait().unwrap();
     }
 
+    /// The uid of the run user.
+    fn run_uid(t: &Target) -> u32 {
+        let out = Command::new("id").args(["-u", &t.user]).output().unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// The `Uid:` (real) and `PPid:` and `Name:` of a process, if it is there.
+    fn status_of(pid: &str) -> Option<(u32, u32, String)> {
+        let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let field = |n: &str| text.lines().find_map(|l| l.strip_prefix(n)).map(str::trim);
+        let uid = field("Uid:")?.split_whitespace().next()?.parse().ok()?;
+        Some((
+            uid,
+            field("PPid:")?.parse().ok()?,
+            field("Name:")?.to_string(),
+        ))
+    }
+
+    /// How many live SSH sessions (root `sshd*` > process of the user) the
+    /// user has.
+    fn session_roots(uid: u32) -> usize {
+        fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| status_of(e.file_name().to_str()?))
+            .filter(|(u, ppid, _)| {
+                *u == uid
+                    && status_of(&ppid.to_string())
+                        .is_some_and(|(pu, _, name)| pu == 0 && name.starts_with("sshd"))
+            })
+            .count()
+    }
+
+    /// The `ferrowarden-exec` processes of the user (`comm` holds at most 15
+    /// characters), with the number of times each has gone to sleep so far
+    /// (`voluntary_ctxt_switches` of its status).
+    fn wrappers(uid: u32) -> Vec<(u32, u64)> {
+        let mut v = Vec::new();
+        for e in fs::read_dir("/proc").unwrap().flatten() {
+            let Some(pid) = e.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some((u, _, name)) = status_of(&pid) else {
+                continue;
+            };
+            if u != uid || name != "ferrowarden-exe" {
+                continue;
+            }
+            let text = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let sleeps = text
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            if let Ok(pid) = pid.parse() {
+                v.push((pid, sleeps));
+            }
+        }
+        v
+    }
+
+    fn has_children(pid: u32) -> bool {
+        fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| status_of(e.file_name().to_str()?))
+            .any(|(_, ppid, _)| ppid == pid)
+    }
+
+    /// How many wrappers of the user are in the wait for the lock. That is
+    /// not visible from outside (the lock is polled, not blocked on, and the
+    /// descriptors of another user's process are not readable without
+    /// `CAP_SYS_PTRACE`), so it is inferred: a wrapper with no program of its
+    /// own (A's has the shell it runs) that goes to sleep over and over in
+    /// 150 ms is the lock loop's 25 ms naps; one still reading its request
+    /// from the channel is asleep and does not wake.
+    fn wrappers_waiting_for_the_lock(uid: u32) -> usize {
+        let before = wrappers(uid);
+        std::thread::sleep(Duration::from_millis(150));
+        wrappers(uid)
+            .into_iter()
+            .filter(|(pid, sleeps)| {
+                !has_children(*pid)
+                    && before
+                        .iter()
+                        .any(|(p, earlier)| p == pid && sleeps >= &(earlier + 3))
+            })
+            .count()
+    }
+
+    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let give_up = Instant::now() + Duration::from_secs(15);
+        while !cond() {
+            assert!(Instant::now() < give_up, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A runs and holds the lock until released; B1 asks for it and gives up
+    /// (a proper refusal); B2 waits behind A. When B2's wrapper is at the
+    /// lock, A is released and finishes; its sweep, after its run, then
+    /// happens while B2's wrapper is queued, and B2 must still run and answer.
+    /// The order is fixed by barriers, not by sleeps: A's program waits for a
+    /// release file; B1 is released from the lock by its own timeout; A is
+    /// released only after B1 has been refused `target_busy` and B2's wrapper
+    /// is observed in the lock loop (`wrappers_waiting_for_the_lock`: it has read
+    /// its request and is polling the `flock` that A holds), over two
+    /// stretches of 150 ms.
+    ///
+    /// `extra`: more `ssh` arguments for every client; with a connection
+    /// multiplexed over one `sshd` session process, `shared` is true, and the
+    /// test checks that the three requests do share one session root.
+    fn queued_behind_a_held_lock(t: &Target, extra: &[String], shared: bool) {
+        let t = std::sync::Arc::new(Target {
+            user: t.user.clone(),
+            port: t.port.clone(),
+            key: t.key.clone(),
+        });
+        let uid = run_uid(&t);
+        let extra: std::sync::Arc<Vec<String>> = std::sync::Arc::new(extra.to_vec());
+        // A directory the run user can read, for the release file.
+        let dir = std::env::temp_dir().join(format!("fw-release-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let release = dir.join("release");
+
+        let a = {
+            let (t, extra) = (t.clone(), extra.clone());
+            let script = format!(
+                "while [ ! -e {} ]; do sleep 0.05; done; echo A",
+                release.display()
+            );
+            std::thread::spawn(move || ssh_run_with(&t, &sh(&script, 30_000), &extra))
+        };
+        // A holds the lock once its wrapper has the lock file open and its
+        // program is running (A is the only wrapper so far).
+        wait_until("A's program", || user_processes(&t, "fw-release-"));
+        assert_eq!(wrappers(uid).len(), 1, "A's wrapper, and no other");
+        let b1 = {
+            let (t, extra) = (t.clone(), extra.clone());
+            std::thread::spawn(move || ssh_run_with(&t, &request(&["echo", "B1"], 800), &extra))
+        };
+        let b2 = {
+            let (t, extra) = (t.clone(), extra.clone());
+            std::thread::spawn(move || ssh_run_with(&t, &request(&["echo", "B2"], 25_000), &extra))
+        };
+        // B1 is refused as busy (and its wrapper is gone: the stream ended).
+        let b1 = b1.join().unwrap();
+        assert_eq!(b1.refusal(), ReasonCode::TargetBusy);
+        // B2's wrapper is queued behind A's.
+        wait_until("B2's wrapper in the wait for the lock", || {
+            wrappers_waiting_for_the_lock(uid) == 1
+        });
+        // And a further stretch inside it (this call takes 150 ms itself).
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(wrappers_waiting_for_the_lock(uid), 1);
+        assert_eq!(wrappers(uid).len(), 2, "A's wrapper and B2's");
+        if shared {
+            assert_eq!(
+                session_roots(uid),
+                1,
+                "the requests did not share a connection"
+            );
+        }
+        // Now A may finish: its sweep after the run runs with B2 queued.
+        fs::write(&release, "").unwrap();
+        let a = a.join().unwrap();
+        ended_ok(&a);
+        assert_eq!(a.stdout_text(), "A\n");
+        let b2 = b2.join().unwrap();
+        ended_ok(&b2);
+        assert_eq!(b2.stdout_text(), "B2\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore = "needs sshd: scripts/wrapper-ssh-test.sh"]
     fn sessions_queued_for_the_lock_survive_the_sweep_of_the_run_ahead_of_them() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let t = std::sync::Arc::new(target());
-        // A holds the lock for a few seconds.
-        let a = {
-            let t = t.clone();
-            std::thread::spawn(move || ssh_run(&t, &sh("sleep 3; echo A", 20_000)))
-        };
-        std::thread::sleep(Duration::from_millis(1000));
-        // B1 gives up waiting (a proper refusal, not a dropped channel), B2
-        // waits for A and then runs.
-        let b1 = {
-            let t = t.clone();
-            std::thread::spawn(move || ssh_run(&t, &request(&["echo", "B1"], 800)))
-        };
-        let b2 = {
-            let t = t.clone();
-            std::thread::spawn(move || ssh_run(&t, &request(&["echo", "B2"], 15_000)))
-        };
-        let a = a.join().unwrap();
-        ended_ok(&a);
-        assert_eq!(a.stdout_text(), "A\n");
-        let b1 = b1.join().unwrap();
-        assert_eq!(b1.refusal(), ReasonCode::TargetBusy);
-        // A's sweep, after its run, ran while B2's wrapper was queued.
-        let b2 = b2.join().unwrap();
-        ended_ok(&b2);
-        assert_eq!(b2.stdout_text(), "B2\n");
+        queued_behind_a_held_lock(&target(), &[], false);
+    }
+
+    #[test]
+    #[ignore = "needs sshd: scripts/wrapper-ssh-test.sh"]
+    fn a_session_queued_on_the_same_connection_survives_the_sweep_of_the_run_ahead() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = target();
+        // OpenSSH connection sharing: every request is a session channel of
+        // one `sshd` session process, each with a shell of its own (the child
+        // of the session process) that runs the forced command. A's sweep must
+        // leave B2's channel alone, though it reaches the same session root
+        // that A's own chain does.
+        let dir = std::env::temp_dir().join(format!("fw-mux-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let sock = dir.join("cm");
+        let extra: Vec<String> = [
+            "-o".to_string(),
+            "ControlMaster=auto".into(),
+            "-o".into(),
+            format!("ControlPath={}", sock.display()),
+            "-o".into(),
+            "ControlPersist=120".into(),
+        ]
+        .to_vec();
+        // The first client sets the connection up; the others use it.
+        let reply = ssh_run_with(&t, &request(&["echo", "master"], 20_000), &extra);
+        ended_ok(&reply);
+        assert!(
+            sock.exists(),
+            "no control socket: the connection is not shared"
+        );
+        queued_behind_a_held_lock(&t, &extra, true);
+        // The shared connection is the one thing left: close it.
+        let _ = Command::new("ssh")
+            .args(["-O", "exit", "-o"])
+            .arg(format!("ControlPath={}", sock.display()))
+            .args(["-p", &t.port])
+            .arg(format!("{}@127.0.0.1", t.user))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

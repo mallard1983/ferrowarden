@@ -53,7 +53,7 @@ chmod 0644 "/etc/ssh/authorized_keys/$RUN_USER"
 # The state directory, as install makes it.
 rm -rf /run/ferrowarden-exec
 install -d -o root -g root -m 0755 /run/ferrowarden-exec /run/ferrowarden-exec/locks
-install -o root -g root -m 0644 /dev/null "/run/ferrowarden-exec/locks/$RUN_UID"
+install -o "$RUN_USER" -g "$RUN_USER" -m 0600 /dev/null "/run/ferrowarden-exec/locks/$RUN_UID"
 install -d -o "$RUN_USER" -g "$RUN_USER" -m 0700 "/run/ferrowarden-exec/$RUN_UID"
 
 # sshd, on a loopback port of its own.

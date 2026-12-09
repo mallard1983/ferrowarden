@@ -4,21 +4,26 @@
 //! ```text
 //! /run/ferrowarden-exec/          root, 0755 (not group or other writable)
 //! /run/ferrowarden-exec/locks/    root, 0755
-//! /run/ferrowarden-exec/locks/<uid>      root, 0644, a regular file install made
+//! /run/ferrowarden-exec/locks/<uid>      the run user, 0600, a regular file install made
 //! /run/ferrowarden-exec/<uid>/    the run user, 0700
 //! /run/ferrowarden-exec/<uid>/unsettled  informational marker, made and removed by the wrapper
 //! ```
 //!
-//! The lock is where the run user cannot touch it. A lock file in a
+//! The lock is where the run user cannot replace it. A lock file in a
 //! directory the run user owns could be unlinked while a run holds it, and
 //! the next wrapper would then create and lock a new file, overlapping the
-//! first run. So the lock is a file that install made, owned by root, in a
-//! directory owned by root: the wrapper only opens it (read-only; `flock`
-//! does not need write access) and never creates it. The marker is the one
-//! thing the wrapper must create as the run user, so it lives in the user's
-//! own directory, whose parent is root's (the run user cannot swap its
-//! directory for another, or for a link). The wrapper checks all of it
-//! before it uses it and refuses `host_not_prepared` otherwise.
+//! first run. So the lock is a file that install made, in a directory owned
+//! by root (the run user has no write access to it, so it can neither unlink
+//! nor replace the file): the wrapper only opens it (read-only; `flock` does
+//! not need write access) and never creates it. The file belongs to the run
+//! user and is 0600, so no other local user can `flock` it and keep the run
+//! user out (a 0644 file could be locked by anyone who can read it). The run
+//! user can change its own file's mode, which only hurts itself: the next
+//! run is then refused `host_not_prepared`. The marker is the one thing the
+//! wrapper must create as the run user, so it lives in the user's own
+//! directory, whose parent is root's (the run user cannot swap its directory
+//! for another, or for a link). The wrapper checks all of it before it uses
+//! it and refuses `host_not_prepared` otherwise.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -82,8 +87,8 @@ pub fn open(cfg: &Config, uid: u32) -> Result<UserState, StateError> {
         .map_err(not_prepared)?;
     let meta = file.metadata().map_err(not_prepared)?;
     if !meta.is_file()
-        || meta.uid() != cfg.state_owner
-        || meta.mode() & 0o022 != 0
+        || meta.uid() != uid
+        || meta.mode() & 0o077 != 0
         // A second name for the file could be one the run user can reach.
         || meta.nlink() != 1
     {
@@ -122,16 +127,24 @@ impl UserState {
     /// that was refused because a leftover survived) says about the user. It
     /// is informational. Nothing reads it to decide anything: every run
     /// sweeps before it starts, so a failed write (or a user who deletes the
-    /// marker) is not a gap.
+    /// marker) is not a gap. It lives in a directory the run user owns, so it
+    /// must never be in the way of anything: the open does not wait (a FIFO
+    /// put there would block a write-only open for a reader), does not follow
+    /// a link, and every failure is ignored.
     pub fn create_marker(&self) {
         // data-inventory: exec-state-unsettled
-        let _ = OpenOptions::new()
+        let Ok(file) = OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(self.dir.join(MARKER_FILE));
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(self.dir.join(MARKER_FILE))
+        else {
+            return;
+        };
+        // Something that is not a regular file (a FIFO with a reader, a
+        // device) is not written to or kept open: the file is closed here.
+        drop(file);
     }
 
     pub fn remove_marker(&self) {
