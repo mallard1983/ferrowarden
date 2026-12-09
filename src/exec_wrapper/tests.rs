@@ -12,7 +12,8 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
@@ -75,6 +76,7 @@ fn host() -> Host {
         sweep_scope: Some(scope.clone().into_bytes()),
         systemd_binaries: Vec::new(),
         yama_ptrace_scope: yama,
+        request_read_limit: Duration::from_secs(30),
     };
     Host {
         _tmp: tmp,
@@ -1401,8 +1403,11 @@ fn a_deadline_that_passes_after_the_clock_was_read_still_times_the_run_out() {
     let mut r = h.sh(&format!("touch {}; exit 3", ready.display()));
     r.timeout_ms = 2_000;
     let wait_ready = ready.clone();
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_in_hook = ran.clone();
     let hooks = Hooks {
         after_sample: Some(Box::new(move |deadline| {
+            ran_in_hook.store(true, Ordering::SeqCst);
             let until = Instant::now() + Duration::from_secs(10);
             while !wait_ready.exists() {
                 assert!(Instant::now() < until, "the program never started");
@@ -1415,9 +1420,102 @@ fn a_deadline_that_passes_after_the_clock_was_read_still_times_the_run_out() {
         ..Hooks::default()
     };
     let reply = exchange_full(&h.cfg, r.encode().unwrap().to_vec(), hooks);
+    assert!(ran.load(Ordering::SeqCst), "the hook never ran");
     let (exit, timed_out, clean) = reply.end();
     assert!(timed_out && clean && reply.ok);
     assert_eq!(exit, ExitStatus::Code(3));
+    assert_eq!(h.live_processes(), 0);
+}
+
+#[test]
+fn a_request_that_stops_part_way_is_refused_at_the_read_limit() {
+    // The write end stays open with half a request in the pipe: the reader
+    // would wait for ever. With a limit of 300 ms the refusal comes at once.
+    let mut h = host();
+    h.cfg.request_read_limit = Duration::from_millis(300);
+    let bytes = run_bytes(&h, &["true"]);
+    let (req_r, req_w) = sys::pipe().unwrap();
+    let half = &bytes[..bytes.len() / 2];
+    assert_eq!(sys::write(req_w.as_raw_fd(), half).unwrap(), half.len());
+    let (r, w) = sys::pipe().unwrap();
+    let cfg = h.cfg.clone();
+    let started = Instant::now();
+    let server = std::thread::spawn(move || {
+        let mut input = sys::FdReader::new(req_r.as_raw_fd(), cfg.request_read_limit);
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
+        drop(w);
+        ok
+    });
+    let mut reader = ResponseReader::new(File::from(r), u64::MAX);
+    let frame = reader.next_frame().unwrap().unwrap();
+    let took = started.elapsed();
+    assert!(!server.join().unwrap());
+    match frame {
+        ResponseFrame::Refused { reason, .. } => assert_eq!(reason, ReasonCode::BadRequest),
+        other => panic!("not a refusal: {other:?}"),
+    }
+    assert!(took >= Duration::from_millis(250), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // `req_w` was open all along.
+    drop(req_w);
+}
+
+#[test]
+fn a_child_stuck_before_its_exec_is_ended_and_reaped_in_bounded_time() {
+    // The child stops before it reports and ignores nothing: the deadline's
+    // SIGTERM ends it at once, well inside the grace.
+    let mut h = host();
+    h.cfg.grace = Duration::from_secs(5);
+    let mut r = h.request(&["true"]);
+    r.timeout_ms = 300;
+    let started = Instant::now();
+    let reply = exchange_with(&h.cfg, r.encode().unwrap().to_vec(), true);
+    let (exit, timed_out, _) = reply.end();
+    assert_eq!(exit, ExitStatus::Signal(9));
+    assert!(timed_out);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(h.live_processes(), 0);
+}
+
+#[test]
+fn a_late_start_with_the_leader_gone_still_ends_the_workers_with_sigterm() {
+    // The program starts after its time is up and its leader exits at once,
+    // leaving a worker in the group. The run is timed out and the worker is
+    // ended like any timeout's: SIGTERM first (it says so by touching a
+    // file), not only the sweep's SIGKILL.
+    let mut h = host();
+    h.cfg.grace = Duration::from_secs(3);
+    let ready = h._tmp.path().join("late.ready");
+    let done = h._tmp.path().join("late.done");
+    let mut r = h.sh(&format!(
+        "( trap 'touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) &          while [ ! -e {ready} ]; do sleep 0.01; done; exit 3",
+        done = done.display(),
+        ready = ready.display(),
+    ));
+    r.timeout_ms = 2_000;
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_in_hook = ran.clone();
+    let wait_ready = ready.clone();
+    let hooks = Hooks {
+        after_sample: Some(Box::new(move |deadline| {
+            ran_in_hook.store(true, Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(10);
+            while !wait_ready.exists() {
+                assert!(Instant::now() < until, "the program never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            while Instant::now() < deadline + Duration::from_millis(50) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })),
+        ..Hooks::default()
+    };
+    let reply = exchange_full(&h.cfg, r.encode().unwrap().to_vec(), hooks);
+    assert!(ran.load(Ordering::SeqCst), "the hook never ran");
+    let (exit, timed_out, clean) = reply.end();
+    assert!(timed_out && clean && reply.ok);
+    assert_eq!(exit, ExitStatus::Code(3));
+    assert!(done.exists(), "the worker got no SIGTERM");
     assert_eq!(h.live_processes(), 0);
 }
 
@@ -2070,14 +2168,16 @@ mod scan {
     }
 
     #[test]
-    fn only_a_vanishing_known_to_be_the_run_users_spoils_a_pass() {
+    fn only_a_vanishing_known_to_be_another_users_is_ignored() {
         let u = uid();
         assert!(sweep::vanish_counts(Some(u), u));
-        // Another user's, a non-dumpable one (root's directory), or one whose
-        // owner could not be read.
+        // A root-owned directory (root's process, a non-dumpable one, one
+        // already detached) and an owner that could not be read cannot be
+        // attributed.
+        assert!(sweep::vanish_counts(Some(0), u));
+        assert!(sweep::vanish_counts(None, u));
+        // Another non-root user's is ignored.
         assert!(!sweep::vanish_counts(Some(u + 1), u));
-        assert!(!sweep::vanish_counts(Some(0), u));
-        assert!(!sweep::vanish_counts(None, u));
         // An entry that cannot be opened at all (gone before the open, here
         // a dangling link) is not attributable: ignored.
         let f = fake();
@@ -2092,9 +2192,10 @@ mod scan {
     fn a_process_of_another_user_that_ended_mid_read_does_not_spoil_a_pass() {
         let f = fake();
         f.own_session(false);
-        // Another user's process whose `stat` is not read at all (only the
-        // run user's are), so there is nothing to vanish.
+        // Another user's process. Its `stat` is gone, `status` is there: a scanner that read `stat`
+        // of other users would fail.
         f.add(400, 1, uid() + 1, S, "other");
+        fs::remove_file(f.root.join("400/stat")).unwrap();
         assert!(!f.pass().vanished);
         assert!(sweep::sweep(&f.h.cfg, uid(), ME));
     }

@@ -114,8 +114,9 @@ pub(super) struct Leftover {
 pub(super) struct Pass {
     /// The processes to kill.
     pub found: Vec<Leftover>,
-    /// A process **known to be the run user's** ended while it was being read
-    /// (its directory's owner, or its `status`, says so), so the pass cannot
+    /// A process ended while it was being read, and it is not known to be
+    /// another non-root user's (its directory's owner says whose it was; root
+    /// or unknown cannot be attributed, so it counts), so the pass cannot
     /// vouch that nothing escaped it: a process can fork and exit between two
     /// reads. The pass is not quiet. A pid that ended before its directory
     /// could be opened is not attributable and is ignored: a run-user process
@@ -235,7 +236,9 @@ pub(super) fn open_proc_dir(root: &Path, pid: u32) -> Result<Option<OwnedFd>, In
 }
 
 /// The owner of an opened `/proc/PID` directory: the process's effective user
-/// if it is dumpable, root if it is not. `None` if it cannot be read.
+/// if it is dumpable, root if it is not or once its task has been detached,
+/// so root says nothing about whose process it was. `None` if it cannot be
+/// read.
 fn dir_owner(dir: &OwnedFd) -> Option<u32> {
     // SAFETY: fstat on a descriptor that `dir` keeps open, with a zeroed
     // `stat` (plain data) that it fills in.
@@ -245,10 +248,16 @@ fn dir_owner(dir: &OwnedFd) -> Option<u32> {
 }
 
 /// Whether a process that ended before its `status` was read counts against
-/// the pass: only if it is known to be the run user's. Other users' processes
-/// come and go on a busy host, and a pass must not fail for them.
+/// the pass: unless its directory's owner is known to be ANOTHER non-root
+/// user. Other users' processes come and go on a busy host, and a pass must
+/// not fail for them. A directory owned by root says nothing about whose
+/// process it was: it is root's own, or the process was not dumpable (the
+/// wrapper, an `sshd` session process) or had been detached already. So root,
+/// and an owner that could not be read, count. The window per process is
+/// microseconds, so a root process ending inside it costs one extra pass at
+/// most.
 pub(super) fn vanish_counts(owner: Option<u32>, uid: u32) -> bool {
-    owner == Some(uid)
+    owner.is_none_or(|o| o == 0 || o == uid)
 }
 
 /// The content of one file of an opened `/proc/PID` (`openat`). `Ok(None)`:
@@ -333,10 +342,13 @@ fn scan(root: &Path, uid: u32) -> Result<(HashMap<u32, Proc>, bool), Incomplete>
         let Some(dir) = open_proc_dir(root, pid)? else {
             continue;
         };
+        // Read while the process is still there: once it has ended, its
+        // directory's owner can no longer be read.
+        let owner = dir_owner(&dir);
         let Some(status) = read_at(&dir, c"status")? else {
-            // Ended since the directory was opened: it spoils the pass only
-            // if it was the run user's (the directory's owner).
-            vanished |= vanish_counts(dir_owner(&dir), uid);
+            // Ended since the directory was opened: it spoils the pass unless
+            // it is known to have been another user's.
+            vanished |= vanish_counts(owner, uid);
             continue;
         };
         let mut p = parse_status(&status)?;

@@ -315,8 +315,9 @@ pub fn spawn(
     // At the deadline the report is looked at once more, without waiting: a
     // child that has exec'd (EOF) is a started program, which the supervisor
     // ends at once (its time is up) with SIGTERM and the grace; one that has
-    // failed gets the refusal its report names; only a child with nothing to
-    // report is killed outright.
+    // failed gets the refusal its report names; a child with nothing to
+    // report is sent SIGTERM and, after the grace, SIGKILL (`kill_and_reap`),
+    // so one that exec'd since the last look still has the grace.
     let mut report = [0u8; 5];
     let mut got = 0;
     while got < report.len() {
@@ -351,7 +352,7 @@ pub fn spawn(
         // The report comes before the channel: when both are ready, a
         // program that was exec'd is a started program (the supervisor ends
         // it with SIGTERM and the grace, as it would on a channel that closes
-        // later), and only a child still before its exec is killed outright.
+        // later), and only a child still before its exec is ended here.
         if p[0].revents != 0 {
             match sys::read(report_r.as_raw_fd(), &mut report[got..]) {
                 Ok(0) => break,
@@ -394,29 +395,35 @@ pub fn spawn(
     }))
 }
 
-/// SIGKILL to a child that has not exec'd (or has failed to): to its group,
-/// in case it already called `setsid`, and to the process itself. Then
-/// waits for it, for at most `wait`: a process in uninterruptible sleep may
-/// not die, and the wrapper must not hang on it. Returns whether it was
-/// reaped. What is left of it is for the sweep and the marker.
+/// Ends a child that has not reported: SIGTERM to its group, in case it
+/// already called `setsid`, and to the process itself; it is waited for, for
+/// at most `wait`; then SIGKILL the same way and another wait of at most
+/// `wait`. A child still before its `execve` has the default action and dies
+/// at once; one that exec'd just before the signal is a started program and
+/// has the grace. A process in uninterruptible sleep may not die, and the
+/// wrapper must not hang on it. Returns whether it was reaped. What is left
+/// of it is for the sweep and the marker.
 fn kill_and_reap(pid: libc::pid_t, wait: Duration) -> bool {
-    // SAFETY: SIGKILL to our own child's group and to the child, which is
-    // not yet reaped here, so neither id can belong to anything else (an
-    // ESRCH, for a group that does not exist yet, is fine).
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-        libc::kill(pid, libc::SIGKILL);
-    }
-    let give_up = Instant::now() + wait;
-    loop {
-        if try_wait(pid).is_some() {
-            return true;
+    for sig in [libc::SIGTERM, libc::SIGKILL] {
+        // SAFETY: a signal to our own child's group and to the child, which
+        // is not yet reaped here, so neither id can belong to anything else
+        // (an ESRCH, for a group that does not exist yet, is fine).
+        unsafe {
+            libc::kill(-pid, sig);
+            libc::kill(pid, sig);
         }
-        if Instant::now() >= give_up {
-            return false;
+        let give_up = Instant::now() + wait;
+        loop {
+            if try_wait(pid).is_some() {
+                return true;
+            }
+            if Instant::now() >= give_up {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
+    false
 }
 
 /// The descriptors the child sets up, and the tests' hook.
@@ -755,7 +762,9 @@ fn supervise_run(
                     // pipes: take it, whatever holds the other ends open.
                     // That can be what breaks the channel.
                     drain(&child, &mut buf, session);
-                    if !session.ceiling_hit && !session.stalled_or_closed() {
+                    // A program that started late is timed out: if members of
+                    // its group are left, they are ended like any timeout's.
+                    if !startup_expired && !session.ceiling_hit && !session.stalled_or_closed() {
                         break;
                     }
                 }
@@ -766,7 +775,7 @@ fn supervise_run(
                     // SIGPIPE in the cleanup SIGTERM starts: the pipes close
                     // when the group is gone.
                     true
-                } else if session.write_stalled || (!exited && now >= deadline) {
+                } else if startup_expired || session.write_stalled || (!exited && now >= deadline) {
                     timed_out = true;
                     true
                 } else {

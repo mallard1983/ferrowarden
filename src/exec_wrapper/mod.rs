@@ -29,7 +29,7 @@ mod sys;
 mod tests;
 
 #[cfg(target_os = "linux")]
-pub use linux::{protect_process, serve, Config};
+pub use linux::{protect_process, serve, stdin_reader, Config};
 
 /// A refusal: the reason Ferrowarden acts on and a fixed sentence.
 #[cfg(target_os = "linux")]
@@ -106,6 +106,9 @@ mod linux {
     pub const SYSTEMD_BINARIES: [&str; 2] = ["/usr/lib/systemd/systemd", "/lib/systemd/systemd"];
     /// Where the kernel's Yama setting is. Fixed in the binary.
     pub const YAMA_PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
+    /// The time allowed to read the request, in all. A client that sends part
+    /// of it and keeps the channel open is refused `bad_request` at the limit.
+    pub const REQUEST_READ_LIMIT: Duration = Duration::from_secs(30);
     /// Between SIGTERM and SIGKILL, and the time allowed to write the last
     /// frames of a run.
     pub const GRACE: Duration = Duration::from_secs(10);
@@ -138,6 +141,9 @@ mod linux {
         /// only where it reads 1 or higher (see `ptrace_restricted`). Tests
         /// name their own.
         pub yama_ptrace_scope: PathBuf,
+        /// The time allowed to read the request from stdin (see
+        /// [`stdin_reader`]). Tests set a short one.
+        pub request_read_limit: Duration,
     }
 
     impl Config {
@@ -153,8 +159,16 @@ mod linux {
                 sweep_scope: None,
                 systemd_binaries: SYSTEMD_BINARIES.iter().map(PathBuf::from).collect(),
                 yama_ptrace_scope: PathBuf::from(YAMA_PTRACE_SCOPE),
+                request_read_limit: REQUEST_READ_LIMIT,
             }
         }
+    }
+
+    /// Stdin as the request's source: a read that waits no longer than
+    /// `cfg.request_read_limit` in all, then fails (the request is refused
+    /// `bad_request`, as an unreadable one is).
+    pub fn stdin_reader(cfg: &Config) -> impl Read {
+        sys::FdReader::new(libc::STDIN_FILENO, cfg.request_read_limit)
     }
 
     /// Makes this process non-dumpable (`PR_SET_DUMPABLE` 0): a process of the

@@ -195,6 +195,45 @@ pub fn peer_gone(fd: RawFd, wait: Duration) -> bool {
     poll(&mut p, wait).is_ok() && p[0].revents & GONE != 0
 }
 
+/// A reader of a blocking descriptor with a time limit on the whole read:
+/// before each `read` it waits for data, with the time that is left, and
+/// past the limit it fails with `TimedOut`. A request that is sent in part,
+/// by a client that keeps the channel open, cannot hold the wrapper.
+pub struct FdReader {
+    fd: RawFd,
+    limit_at: std::time::Instant,
+}
+
+impl FdReader {
+    /// A reader of `fd` whose limit runs from now.
+    pub fn new(fd: RawFd, limit: Duration) -> Self {
+        FdReader {
+            fd,
+            limit_at: std::time::Instant::now() + limit,
+        }
+    }
+}
+
+impl io::Read for FdReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let left = self
+                .limit_at
+                .saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let mut p = [pollfd(self.fd, libc::POLLIN)];
+            poll(&mut p, left)?;
+            // Hangup and error are read too: the read reports end of file or
+            // the error itself.
+            if p[0].revents != 0 {
+                return read(self.fd, buf);
+            }
+        }
+    }
+}
+
 /// One `read` into `buf`, without a loop: the number of bytes, or the error
 /// (`WouldBlock` on an empty non-blocking descriptor).
 pub fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {

@@ -37,9 +37,10 @@ fn main() -> std::process::ExitCode {
     // Arguments and SSH_ORIGINAL_COMMAND are not read: nothing the caller
     // can pass changes a path or a limit.
     let cfg = exec_wrapper::Config::fixed();
-    let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut input = stdin.lock();
+    // Stdin is read on a time limit: a client that sends half a request and
+    // keeps the channel open cannot hold the wrapper.
+    let mut input = exec_wrapper::stdin_reader(&cfg);
     if exec_wrapper::serve(&cfg, &mut input, stdout.as_raw_fd(), protected) {
         std::process::ExitCode::SUCCESS
     } else {
