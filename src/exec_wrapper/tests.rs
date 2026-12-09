@@ -1550,6 +1550,46 @@ fn a_read_past_its_limit_is_timed_out_even_with_data_ready() {
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
 }
 
+/// Holds the caller until `limit_at` has passed.
+fn sleep_past(limit_at: Instant) -> Box<dyn FnOnce()> {
+    Box::new(move || {
+        while Instant::now() <= limit_at {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+}
+
+#[test]
+fn a_read_whose_wait_ends_past_the_limit_is_timed_out() {
+    use std::io::Read as _;
+    let (r, w) = sys::pipe().unwrap();
+    assert_eq!(sys::write(w.as_raw_fd(), b"abc").unwrap(), 3);
+    let mut buf = [0u8; 8];
+    // Control: no hook, the bytes come back.
+    let mut timely = sys::FdReader::new(r.as_raw_fd(), Duration::from_millis(200));
+    assert_eq!(timely.read(&mut buf).unwrap(), 3);
+    // The poll reports data in time, but the wait runs past the limit.
+    assert_eq!(sys::write(w.as_raw_fd(), b"def").unwrap(), 3);
+    let mut late = sys::FdReader::new(r.as_raw_fd(), Duration::from_millis(200));
+    let limit_at = Instant::now() + Duration::from_millis(200);
+    sys::AFTER_POLL.with(|h| *h.borrow_mut() = Some(sleep_past(limit_at)));
+    let err = late.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn bytes_read_after_the_limit_are_not_handed_on() {
+    use std::io::Read as _;
+    let (r, w) = sys::pipe().unwrap();
+    assert_eq!(sys::write(w.as_raw_fd(), b"abc").unwrap(), 3);
+    let mut buf = [0u8; 8];
+    let mut late = sys::FdReader::new(r.as_raw_fd(), Duration::from_millis(200));
+    let limit_at = Instant::now() + Duration::from_millis(200);
+    sys::AFTER_READ.with(|h| *h.borrow_mut() = Some(sleep_past(limit_at)));
+    let err = late.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}
+
 #[test]
 fn a_request_that_stops_part_way_is_refused_at_the_read_limit() {
     // The write end stays open with half a request in the pipe: the reader
@@ -1655,8 +1695,20 @@ fn an_aborted_start_waits_for_the_group_and_reports_its_exit() {
         assert!(Instant::now() < until, "the worker never became ready");
         std::thread::sleep(Duration::from_millis(5));
     }
+    // The leader has observably exited: a zombie, not yet reaped.
+    loop {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        if stat
+            .rsplit_once(')')
+            .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "the leader never exited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let started = Instant::now();
-    let status = super::run::kill_and_reap(&h.cfg, pid).expect("the leader is reaped");
+    let status = super::run::kill_and_reap(&h.cfg, pid, &[]).expect("the leader is reaped");
     assert!(done.exists(), "the worker was killed before its grace");
     assert_eq!(super::run::exit_of(status), ExitStatus::Code(4));
     assert!(started.elapsed() < Duration::from_secs(4));
@@ -1667,8 +1719,60 @@ fn an_aborted_start_reports_the_signal_that_ended_the_child() {
     let mut h = host();
     h.cfg.grace = Duration::from_secs(5);
     let pid = spawn_in_group("while :; do sleep 0.05; done");
-    let status = super::run::kill_and_reap(&h.cfg, pid).expect("reaped");
+    let status = super::run::kill_and_reap(&h.cfg, pid, &[]).expect("reaped");
     assert_eq!(super::run::exit_of(status), ExitStatus::Signal(15));
+}
+
+#[test]
+fn an_aborted_start_reads_the_output_of_a_child_that_cleans_up() {
+    // The leader exits at once; a worker traps TERM and, on it, writes more
+    // than a pipe holds to its stdout before it touches a marker. Nothing
+    // reads the pipe but `kill_and_reap`: without that the worker blocks in
+    // its write and the grace runs out.
+    let mut h = host();
+    h.cfg.grace = Duration::from_secs(5);
+    let ready = h._tmp.path().join("drain.ready");
+    let done = h._tmp.path().join("drain.done");
+    let (out_r, out_w) = sys::pipe().unwrap();
+    sys::set_nonblocking(out_r.as_raw_fd()).unwrap();
+    let (err_r, err_w) = sys::pipe().unwrap();
+    sys::set_nonblocking(err_r.as_raw_fd()).unwrap();
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(SH);
+    cmd.args([
+        "-c",
+        &format!(
+            "( trap 'head -c 204800 /dev/zero; touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) & exit 4",
+            done = done.display(),
+            ready = ready.display(),
+        ),
+    ]);
+    cmd.stdout(std::process::Stdio::from(out_w));
+    cmd.stderr(std::process::Stdio::from(err_w));
+    // SAFETY: only `setsid`, which is async-signal-safe, runs before the exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let pid = cmd.spawn().unwrap().id() as libc::pid_t;
+    // The command holds the write ends until it is dropped: only the group
+    // has them from here on.
+    drop(cmd);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < until, "the worker never became ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let status = super::run::kill_and_reap(&h.cfg, pid, &[&out_r, &err_r]).expect("reaped");
+    assert!(
+        done.exists(),
+        "the worker's cleanup did not finish in the grace"
+    );
+    assert_eq!(super::run::exit_of(status), ExitStatus::Code(4));
+    assert!(started.elapsed() < Duration::from_secs(4));
 }
 
 #[test]

@@ -135,15 +135,24 @@ usermod -s "$WRAPPER" "$RUN_USER"
 # /etc/ssh/sshrc before the login shell (`restrict` disables only the user's
 # own rc), and what it prints reaches the client ahead of the first frame, so
 # the reply no longer starts with the stream header.
-echo 'echo startup-noise' > /etc/ssh/sshrc
-out=$(ssh_reply)
-if [[ "$out" == startup-noise* ]]; then
-  echo "ok: a system sshrc that prints breaks the reply (the host must have none)"
+# The probe says what it shows on one connection: the noise comes first, and
+# the wrapper's own frame (here the refusal of the empty request) follows it.
+# An sshrc that is already there is not ours to replace: the probe is skipped.
+if [[ -e /etc/ssh/sshrc ]]; then
+  echo "skipped: /etc/ssh/sshrc exists and is left alone"
 else
-  echo "FAILED: a system sshrc that prints did not reach the client first (got: $out)" >&2
-  rc=1
+  trap 'rm -f /etc/ssh/sshrc' EXIT
+  echo 'echo startup-noise' > /etc/ssh/sshrc
+  out=$(ssh_reply)
+  if [[ "$out" == startup-noise* && "${out#startup-noise}" == *bad_request* ]]; then
+    echo "ok: a system sshrc that prints comes before the wrapper's frame (the host must have none)"
+  else
+    echo "FAILED: the startup text did not come before the wrapper's reply (got: $out)" >&2
+    rc=1
+  fi
+  rm -f /etc/ssh/sshrc
+  trap - EXIT
 fi
-rm -f /etc/ssh/sshrc
 
 # The good setup again: an empty request is refused for what it is (a bad
 # request), not for the host.

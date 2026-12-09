@@ -301,6 +301,12 @@ pub fn spawn(
     }
     // The parent keeps only its own ends.
     drop((in_r, out_w, err_w, report_w));
+    // The child's output ends are non-blocking from here on: an abort during
+    // the start reads and discards what the child writes while it ends
+    // (`kill_and_reap`), and the supervisor reads them without waiting.
+    for fd in [in_w.as_raw_fd(), out_r.as_raw_fd(), err_r.as_raw_fd()] {
+        let _ = sys::set_nonblocking(fd);
+    }
 
     #[cfg(test)]
     if let Some(hook) = BEFORE_REPORT.with(|h| h.borrow_mut().take()) {
@@ -331,7 +337,7 @@ pub fn spawn(
             }
         }
         let abort = |timed_out: bool| {
-            let status = kill_and_reap(cfg, pid);
+            let status = kill_and_reap(cfg, pid, &[&out_r, &err_r]);
             Ok(Spawned::Aborted(RunOutcome {
                 // What the child ended with; SIGKILL for one that could not
                 // be reaped.
@@ -373,7 +379,7 @@ pub fn spawn(
     }
     if got > 0 {
         // The child failed before it ran anything and exits at once.
-        kill_and_reap(cfg, pid);
+        kill_and_reap(cfg, pid, &[&out_r, &err_r]);
         let errno = i32::from_be_bytes([report[1], report[2], report[3], report[4]]);
         return Err(match (report[0], errno) {
             (STAGE_CHDIR, _) => Refusal::new(ReasonCode::CwdUnavailable, super::MSG_CWD),
@@ -382,9 +388,6 @@ pub fn spawn(
             }
             _ => not_started(),
         });
-    }
-    for fd in [in_w.as_raw_fd(), out_r.as_raw_fd(), err_r.as_raw_fd()] {
-        let _ = sys::set_nonblocking(fd);
     }
     Ok(Spawned::Started(Child {
         pid,
@@ -409,10 +412,17 @@ pub fn spawn(
 /// at once; one that exec'd just before the signal is a started program, and
 /// so is what it started: both have the grace, and the post-run sweep does
 /// not find a worker killed before it was over. A process in uninterruptible
-/// sleep may not die, and the wrapper must not hang on it. Returns the wait
-/// status of the leader, or `None` if it could not be reaped. What is left of
-/// it is for the sweep and the marker.
-pub(super) fn kill_and_reap(cfg: &Config, pid: libc::pid_t) -> Option<libc::c_int> {
+/// sleep may not die, and the wrapper must not hang on it. The child's
+/// output pipes, `drain` (non-blocking read ends), are read and discarded on
+/// every pass of the waits: a program that exec'd just before the signal may
+/// write while it cleans up, and a full pipe would hold it until SIGKILL.
+/// Returns the wait status of the leader, or `None` if it could not be
+/// reaped. What is left of it is for the sweep and the marker.
+pub(super) fn kill_and_reap(
+    cfg: &Config,
+    pid: libc::pid_t,
+    drain: &[&OwnedFd],
+) -> Option<libc::c_int> {
     // SAFETY: a signal to our own child's group and to the child, which is
     // not yet reaped here, so neither id can belong to anything else (an
     // ESRCH, for a group that does not exist yet, is fine).
@@ -422,7 +432,11 @@ pub(super) fn kill_and_reap(cfg: &Config, pid: libc::pid_t) -> Option<libc::c_in
     };
     send(libc::SIGTERM);
     let term_end = Instant::now() + cfg.grace;
-    while !(leader_exited(pid) && !group_alive(cfg, pid)) {
+    loop {
+        discard_output(drain);
+        if leader_exited(pid) && !group_alive(cfg, pid) {
+            break;
+        }
         if Instant::now() >= term_end {
             send(libc::SIGKILL);
             break;
@@ -431,6 +445,7 @@ pub(super) fn kill_and_reap(cfg: &Config, pid: libc::pid_t) -> Option<libc::c_in
     }
     let give_up = Instant::now() + cfg.grace;
     loop {
+        discard_output(drain);
         if let Some(status) = try_wait(pid) {
             return Some(status);
         }
@@ -438,6 +453,20 @@ pub(super) fn kill_and_reap(cfg: &Config, pid: libc::pid_t) -> Option<libc::c_in
             return None;
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Reads and drops what is waiting in the non-blocking `fds`: at most a few
+/// buffers from each (a program that never stops writing must not hold the
+/// wait), stopping at end of file or any error, `WouldBlock` included.
+fn discard_output(fds: &[&OwnedFd]) {
+    let mut buf = [0u8; 16 * 1024];
+    for fd in fds {
+        for _ in 0..16 {
+            if !matches!(sys::read(fd.as_raw_fd(), &mut buf), Ok(n) if n > 0) {
+                break;
+            }
+        }
     }
 }
 

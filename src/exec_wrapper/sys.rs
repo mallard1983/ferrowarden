@@ -203,10 +203,29 @@ pub fn peer_gone(fd: RawFd, wait: Duration) -> bool {
     poll(&mut p, wait).is_ok() && p[0].revents & GONE != 0
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called once, in this thread, after `FdReader::read`'s poll has
+    /// reported the descriptor ready and before the limit is looked at
+    /// again: lets a test hold the reader across its limit at that point.
+    pub static AFTER_POLL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called once, in this thread, after `FdReader::read` has read bytes and
+    /// before the limit is looked at for the last time.
+    pub static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// A reader of a blocking descriptor with a time limit on the whole read:
 /// before each `read` it waits for data, with the time that is left, and
-/// past the limit it fails with `TimedOut`. A request that is sent in part,
-/// by a client that keeps the channel open, cannot hold the wrapper.
+/// past the limit it fails with `TimedOut`, also when the limit passed while
+/// it waited or read: bytes that came late do not reach the caller. A request
+/// that is sent in part, by a client that keeps the channel open, cannot hold
+/// the wrapper.
 pub struct FdReader {
     fd: RawFd,
     limit_at: std::time::Instant,
@@ -236,13 +255,27 @@ impl io::Read for FdReader {
             // Hangup and error are read too: the read reports end of file or
             // the error itself.
             if p[0].revents != 0 {
+                #[cfg(test)]
+                if let Some(hook) = AFTER_POLL.with(|h| h.borrow_mut().take()) {
+                    hook();
+                }
                 // The clock is looked at again: a wait that ended past the
                 // limit does not start a read. Bytes that came within the
                 // limit are taken without waiting for end of file.
                 if std::time::Instant::now() >= self.limit_at {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                return read(self.fd, buf);
+                let n = read(self.fd, buf)?;
+                #[cfg(test)]
+                if let Some(hook) = AFTER_READ.with(|h| h.borrow_mut().take()) {
+                    hook();
+                }
+                // And once more after the read: bytes that came after the
+                // limit are not handed on.
+                if std::time::Instant::now() >= self.limit_at {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                return Ok(n);
             }
         }
     }
