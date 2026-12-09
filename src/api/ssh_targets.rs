@@ -246,18 +246,20 @@ pub fn report_config_targets_at_startup(state: &AppState) -> usize {
 }
 
 /// The names of the targets that this build loaded disabled (see
-/// [`Target::disabled`]), sorted. Empty when there are none, and when the store
-/// cannot be read (the log says why, as for any call on it).
-pub async fn disabled_names(state: &Arc<AppState>) -> Vec<String> {
+/// [`Target::disabled`]), sorted. Empty when there are none. `None` when the
+/// store cannot be read (the log says why, as for any call on it): "could not
+/// be checked" is not "none", and must not read as the all-clear.
+pub async fn disabled_names(state: &Arc<AppState>) -> Option<Vec<String>> {
     match targets::blocking_admin(&state.ssh_targets, |s| s.list()).await {
-        Ok(all) => all
-            .into_iter()
-            .filter(|t| t.disabled.is_some())
-            .map(|t| t.name)
-            .collect(),
+        Ok(all) => Some(
+            all.into_iter()
+                .filter(|t| t.disabled.is_some())
+                .map(|t| t.name)
+                .collect(),
+        ),
         Err(e) => {
             log_unavailable(&e);
-            Vec::new()
+            None
         }
     }
 }

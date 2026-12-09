@@ -513,7 +513,7 @@ A version of Ferrowarden may add an entry to a fixed list: the commands no rule 
 
 **After an upgrade, check** that none are:
 
-- `GET /v1/admin/status` has `"ssh_targets_disabled": ["NAME", ...]` (`[]` when none), and the admin UI's status page shows a **Disabled SSH targets** warning;
+- `GET /v1/admin/status` has `"ssh_targets_disabled": ["NAME", ...]` (`[]` when none, `null` when the targets could not be read just then: not known, not none), and the admin UI's status page shows a **Disabled SSH targets** warning (or **Could not be checked**);
 - the start logs a warning for each, naming the target and the entry (`rules[2]: this rule would allow a command Ferrowarden never allows: ...`, or `profile NAME: env may not set ...`), and the `ssh_target_loaded` event of a configured target has `disabled: true` and `disabled_reason`;
 - `GET /v1/admin/ssh/targets` shows the same sentence as `disabled` on the target.
 

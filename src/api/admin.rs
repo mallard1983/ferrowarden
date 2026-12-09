@@ -383,7 +383,8 @@ pub async fn get_status(
         "stores_unconfirmed": crate::durability::unconfirmed(),
         // The SSH targets this version refuses to use, because a rule or a
         // profile of theirs is now one that a fixed list forbids (see
-        // docs/operations.md). Empty when there are none.
+        // docs/operations.md). Empty when there are none; `null` when the
+        // targets cannot be read now, so that cannot pass for none.
         "ssh_targets_disabled": crate::api::ssh_targets::disabled_names(&state).await,
     });
     // The KV backend adds its mount and how long its token has left. Never

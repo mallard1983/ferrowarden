@@ -671,10 +671,63 @@ fn volume_source(spec: &str) -> &str {
     spec.split(':').next().unwrap_or(spec)
 }
 
-/// Does a `--mount` value (`type=volume,source=x,target=/y`) name a
-/// protected source?
+/// The fields of a `--mount` value as the runtimes read it: one CSV record
+/// (Go's `encoding/csv`, which Docker uses). A field that starts with `"` is
+/// quoted, ends at the next lone `"` and may hold `,` and `""` (one quote);
+/// any other field ends at the next `,`. `None` for what that reader would
+/// refuse (a quote inside an unquoted field, text after a closing quote, a
+/// quote that is never closed): a value that cannot be read with certainty is
+/// refused, not guessed at.
+fn mount_fields(value: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut chars = value.chars().peekable();
+    loop {
+        let mut field = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            loop {
+                match chars.next()? {
+                    '"' if chars.peek() == Some(&'"') => {
+                        chars.next();
+                        field.push('"');
+                    }
+                    '"' => break,
+                    c => field.push(c),
+                }
+            }
+            match chars.next() {
+                None => {
+                    fields.push(field);
+                    return Some(fields);
+                }
+                Some(',') => {}
+                Some(_) => return None,
+            }
+        } else {
+            loop {
+                match chars.next() {
+                    None => {
+                        fields.push(field);
+                        return Some(fields);
+                    }
+                    Some(',') => break,
+                    Some('"') => return None,
+                    Some(c) => field.push(c),
+                }
+            }
+        }
+        fields.push(field);
+    }
+}
+
+/// Does a `--mount` value (`type=volume,source=x,target=/y`, its fields
+/// quoted or not) name a protected source? One that cannot be read as the
+/// runtime reads it counts as naming one.
 fn mount_names_protected(value: &str, names: &ProtectedNames) -> bool {
-    value.split(',').any(|field| {
+    let Some(fields) = mount_fields(value) else {
+        return true;
+    };
+    fields.iter().any(|field| {
         field.split_once('=').is_some_and(|(key, v)| {
             matches!(key.trim().to_ascii_lowercase().as_str(), "source" | "src")
                 && names.is_protected(volume_source(v))

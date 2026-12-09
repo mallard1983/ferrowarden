@@ -3737,10 +3737,10 @@ components:
           type: boolean
           description: "`vault.allow_cards`, read at startup only. `false` (the default): cards are never offered to agents and no card value is read. `true`: agents can use cards, each use with a human's approval of that exact request."
         ssh_targets_disabled:
-          type: array
+          type: [array, "null"]
           items:
             type: string
-          description: "The names of the SSH targets this version loaded disabled: a rule or a profile variable of theirs is one that a fixed list of this version refuses (a later build added an entry after the policy was saved). Every request to such a target is answered `409` `ssh_target_disabled`. Empty in the normal state. See `disabled` on the target."
+          description: "`null` when the SSH targets cannot be read at that moment, so whether any is disabled is not known (never read it as none). Otherwise the names of the SSH targets this version loaded disabled: a rule or a profile variable of theirs is one that a fixed list of this version refuses (a later build added an entry after the policy was saved). Every request to such a target is answered `409` `ssh_target_disabled`. Empty in the normal state. See `disabled` on the target."
         stores_unconfirmed:
           type: array
           items:

@@ -717,3 +717,26 @@ fn a_whole_word_match_is_found_after_an_overlapping_one_that_is_not() {
         Err(PROTECTED)
     );
 }
+
+#[test]
+fn a_mount_is_read_as_the_runtime_reads_its_csv() {
+    for line in [
+        "docker run --mount type=volume,\"source=ferrowarden-keys\",target=/x alpine",
+        "docker run --mount \"src=vaultwarden-data\" alpine",
+        "docker run --mount \"type=volume\",\"source=openbao\",\"target=/x\" alpine",
+        "docker run --mount type=volume,\"source=ferrowarden-keys\"\"\",target=/x alpine",
+        // What the reader refuses is refused here too.
+        "docker run --mount type=volume,so\"urce=x alpine",
+        "docker run --mount \"source=x alpine",
+        "docker run --mount \"source=x\"y alpine",
+    ] {
+        assert_refused(line);
+    }
+    for line in [
+        "docker run --mount type=volume,source=data,target=/x alpine",
+        "docker run --mount \"type=bind\",\"source=/srv/app\",target=/app alpine",
+        "docker run --mount type=volume,\"source=a,b\",target=/x alpine",
+    ] {
+        assert_passes(line);
+    }
+}
