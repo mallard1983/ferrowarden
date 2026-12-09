@@ -2034,6 +2034,25 @@ mod scan {
     }
 
     #[test]
+    fn only_a_vanishing_known_to_be_the_run_users_spoils_a_pass() {
+        let u = uid();
+        assert!(sweep::vanish_counts(Some(u), u));
+        // Another user's, a non-dumpable one (root's directory), or one whose
+        // owner could not be read.
+        assert!(!sweep::vanish_counts(Some(u + 1), u));
+        assert!(!sweep::vanish_counts(Some(0), u));
+        assert!(!sweep::vanish_counts(None, u));
+        // An entry that cannot be opened at all (gone before the open, here
+        // a dangling link) is not attributable: ignored.
+        let f = fake();
+        std::os::unix::fs::symlink("/no/such/dir", f.root.join("901")).unwrap();
+        assert!(!f.pass().vanished);
+        // A run-user directory that has lost its files is.
+        fs::create_dir(f.root.join("902")).unwrap();
+        assert!(f.pass().vanished);
+    }
+
+    #[test]
     fn a_process_of_another_user_that_ended_mid_read_does_not_spoil_a_pass() {
         let f = fake();
         f.own_session(false);

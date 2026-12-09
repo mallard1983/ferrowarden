@@ -114,9 +114,14 @@ pub(super) struct Leftover {
 pub(super) struct Pass {
     /// The processes to kill.
     pub found: Vec<Leftover>,
-    /// A process ended while it was being read (or between the listing and
-    /// the first read), so the pass cannot vouch that nothing escaped it: a
-    /// process can fork and exit between two reads. The pass is not quiet.
+    /// A process **known to be the run user's** ended while it was being read
+    /// (its directory's owner, or its `status`, says so), so the pass cannot
+    /// vouch that nothing escaped it: a process can fork and exit between two
+    /// reads. The pass is not quiet. A pid that ended before its directory
+    /// could be opened is not attributable and is ignored: a run-user process
+    /// that lives shorter than the gap between the listing and the open, and
+    /// whose parent does not live on, can be missed by one pass (the sweep of
+    /// every later run still catches anything that persists).
     pub vanished: bool,
 }
 
@@ -229,6 +234,23 @@ pub(super) fn open_proc_dir(root: &Path, pid: u32) -> Result<Option<OwnedFd>, In
     }
 }
 
+/// The owner of an opened `/proc/PID` directory: the process's effective user
+/// if it is dumpable, root if it is not. `None` if it cannot be read.
+fn dir_owner(dir: &OwnedFd) -> Option<u32> {
+    // SAFETY: fstat on a descriptor that `dir` keeps open, with a zeroed
+    // `stat` (plain data) that it fills in.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: as above; `st` is valid for writes.
+    (unsafe { libc::fstat(dir.as_raw_fd(), &mut st) } == 0).then_some(st.st_uid)
+}
+
+/// Whether a process that ended before its `status` was read counts against
+/// the pass: only if it is known to be the run user's. Other users' processes
+/// come and go on a busy host, and a pass must not fail for them.
+pub(super) fn vanish_counts(owner: Option<u32>, uid: u32) -> bool {
+    owner == Some(uid)
+}
+
 /// The content of one file of an opened `/proc/PID` (`openat`). `Ok(None)`:
 /// the process is gone.
 pub(super) fn read_at(dir: &OwnedFd, name: &CStr) -> Result<Option<Vec<u8>>, Incomplete> {
@@ -306,12 +328,15 @@ fn scan(root: &Path, uid: u32) -> Result<(HashMap<u32, Proc>, bool), Incomplete>
         else {
             continue;
         };
+        // A process that ended before its directory could be opened is not
+        // attributable to anyone: ignored (see `Pass::vanished`).
         let Some(dir) = open_proc_dir(root, pid)? else {
-            vanished = true;
             continue;
         };
         let Some(status) = read_at(&dir, c"status")? else {
-            vanished = true;
+            // Ended since the directory was opened: it spoils the pass only
+            // if it was the run user's (the directory's owner).
+            vanished |= vanish_counts(dir_owner(&dir), uid);
             continue;
         };
         let mut p = parse_status(&status)?;
