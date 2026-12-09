@@ -871,12 +871,23 @@ fn a_state_directory_that_is_not_as_install_leaves_it_is_not_used() {
 #[test]
 fn a_run_user_that_unlinks_its_lock_cannot_overlap_runs() {
     // The lock is where the run user cannot unlink it, so the file a second
-    // run locks is the file the first holds. (Here the "run user" is the
-    // test user, who owns the directory it tries in.)
+    // run locks is the file the first holds. On a host `locks/` is root's and
+    // 0755; here the test user owns it, so it is made unwritable (0555) to
+    // stand for "not the run user's to change", which the wrapper accepts.
     let h = host();
+    let locks = h.cfg.state_dir.join("locks");
+    let lock = locks.join(uid().to_string());
+    fs::set_permissions(&locks, fs::Permissions::from_mode(0o555)).unwrap();
+    let unlinked = fs::remove_file(&lock);
+    assert_eq!(
+        unlinked.map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::PermissionDenied)
+    );
+    assert!(lock.is_file());
+    // Nor can another file be put in its place.
+    assert!(File::create(locks.join("other")).is_err());
     let user_dir = h.cfg.state_dir.join(uid().to_string());
-    assert!(fs::remove_file(user_dir.join("lock")).is_err());
-    let held = File::open(h.cfg.state_dir.join("locks").join(uid().to_string())).unwrap();
+    let held = File::open(&lock).unwrap();
     // SAFETY: flock on a descriptor we hold open.
     assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
     let mut r = h.request(&["true"]);
@@ -885,6 +896,8 @@ fn a_run_user_that_unlinks_its_lock_cannot_overlap_runs() {
     // And nothing is made in the user's own directory but the marker.
     let names: Vec<_> = fs::read_dir(&user_dir).unwrap().flatten().collect();
     assert!(names.is_empty(), "{names:?}");
+    // Let the temporary directory be removed.
+    fs::set_permissions(&locks, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
