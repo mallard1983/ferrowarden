@@ -305,6 +305,7 @@ fn every_ferro_error_variant_maps_to_a_reason() {
             Reason::SshTargetConflict,
         ),
         (FerroError::SshTargetReadOnly, Reason::SshTargetConflict),
+        (FerroError::SshTargetDisabled, Reason::SshTargetDisabled),
         (FerroError::SshNotAvailable, Reason::SshNotAvailable),
         (
             FerroError::SshCommandForbidden("x"),
@@ -455,6 +456,7 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::SshTargetNotFound, "ssh_target_not_found"),
         (Reason::SshTargetConflict, "ssh_target_conflict"),
         (Reason::SshTargetChanged, "ssh_target_changed"),
+        (Reason::SshTargetDisabled, "ssh_target_disabled"),
         (Reason::KeyChanged, "key_changed"),
         (Reason::SshNotAvailable, "ssh_not_available"),
         (Reason::SshCommandForbidden, "ssh_command_forbidden"),

@@ -437,6 +437,9 @@ async fn main() -> anyhow::Result<()> {
     // The configuration file's targets, with their policy and version, into
     // the audit stream: they have no change events of their own.
     api::ssh_targets::report_config_targets_at_startup(&state);
+    // A target whose rules or profiles this version refuses starts disabled:
+    // say which, so that an upgrade does not leave one unnoticed.
+    api::ssh_targets::warn_disabled_at_startup(&state);
 
     // An approver that is locked stays locked across restarts: say so, so that
     // a lock is visible even if the event that made it was lost.

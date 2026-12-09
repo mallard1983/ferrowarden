@@ -3173,3 +3173,116 @@ async fn a_rule_that_names_a_protected_container_is_refused_when_saved_through_t
     assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
     assert_eq!(j["code"], "protected_container");
 }
+
+// ── A target whose policy this build refuses ──────────────────────────────────
+
+/// A target of the configuration file with a rule that a fixed list now
+/// refuses, and a write rule that would otherwise be held for approval.
+async fn setup_disabled() -> Setup {
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let spec = crate::ssh::targets::TargetSpec {
+        name: "old".into(),
+        host: "old.lab".into(),
+        port: 22,
+        user: "agent".into(),
+        key: WRITE_KEY_ITEM.into(),
+        host_keys: vec![pin.public_key().to_openssh().unwrap()],
+        profile: None,
+        rules: vec![
+            serde_json::from_value(json!({ "allow": "systemctl restart app" })).unwrap(),
+            serde_json::from_value(json!({ "allow": "bash -c **" })).unwrap(),
+        ],
+        protected_paths: vec![],
+        profiles: Default::default(),
+    };
+    let (app, state) = local_app(move |c| {
+        c.approval.wait_secs = WAIT_SHORT;
+        c.approval.pending_ttl_secs = 60;
+        c.ssh.targets = vec![spec];
+    })
+    .await;
+    let (_, token) = make_agent(&app, "agent-a").await;
+    let mut write_key = CredentialEntry::ssh_key("k2");
+    write_key.approval_required = true;
+    state
+        .credentials
+        .write()
+        .await
+        .insert(WRITE_KEY_ITEM.into(), vec![write_key]);
+    Setup { app, state, token }
+}
+
+#[tokio::test]
+async fn a_request_to_a_disabled_target_is_409_before_anything_is_looked_at() {
+    let s = setup_disabled().await;
+    assert!(s.state.ssh_targets.get("old").unwrap().disabled.is_some());
+    // A command its (valid) write rule allows, which would be held for
+    // approval; one the container gate refuses; one a hard-coded refusal
+    // refuses; one no rule allows; a stdin with a placeholder of a
+    // credential the key may not use: every one gets the same answer.
+    let secret_argument = random_secret();
+    for argv in [
+        json!(["systemctl", "restart", "app"]),
+        json!(["docker", "exec", "ferrowarden", "sh"]),
+        json!(["sudo", "ls"]),
+        json!(["ls", secret_argument]),
+    ] {
+        let (status, j) = exec(&s, json!({ "target": "old", "argv": argv })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{j}");
+        assert_eq!(j["code"], "ssh_target_disabled");
+        let message = j["error"].as_str().unwrap();
+        assert!(
+            message.contains("an administrator must change its rules"),
+            "{message}"
+        );
+        assert!(
+            !message.contains(&secret_argument) && !message.contains("bash"),
+            "{message}"
+        );
+    }
+    // No approval was opened, nobody was asked, nothing was read.
+    assert!(s.state.approvals.list(chrono::Utc::now()).0.is_empty());
+    assert_vault_untouched(&s);
+
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(events.len(), 4);
+    for e in &events {
+        assert_eq!(e["event"]["outcome"], "failure");
+        assert_eq!(e["event"]["reason"], "ssh_target_disabled");
+        assert_eq!(e["http"]["response"]["status_code"], 409);
+        let d = &e["ferrowarden"]["details"];
+        assert_eq!(d["target"], "old");
+        for member in [
+            "rule_index",
+            "approval_required",
+            "approval_result",
+            "target_version",
+        ] {
+            assert!(d.get(member).is_none(), "{member}: {d}");
+        }
+    }
+    let text = all_events_text(&s.state);
+    assert!(!text.contains(&secret_argument), "{text}");
+    // An operator problem, not an attack: it is not a denial.
+    assert_eq!(events[0]["event"]["type"], json!(["access"]));
+    // And not notified: the notifier's table has no row for it.
+    let event = crate::events::SecurityEvent::new(crate::events::Action::SshExec)
+        .outcome(crate::events::Outcome::Failure)
+        .reason(crate::events::Reason::SshTargetDisabled);
+    assert!(crate::notify::engine::classify(&event).is_none());
+}
+
+#[tokio::test]
+async fn the_rule_engine_refuses_a_disabled_target_whatever_calls_it() {
+    let s = setup_disabled().await;
+    let target = s.state.ssh_targets.get("old").unwrap();
+    let names = crate::ssh::rules::ProtectedNames::from_urls(["https://vault.lab"]);
+    let refusal = crate::ssh::rules::match_rule(
+        &target,
+        &["systemctl".to_string(), "restart".into(), "app".into()],
+        false,
+        &names,
+    )
+    .unwrap_err();
+    assert_eq!(refusal, crate::ssh::rules::Refusal::Disabled);
+}

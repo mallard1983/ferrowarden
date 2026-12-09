@@ -41,6 +41,7 @@ fn interpolated_values_are_escaped() {
         },
         ca_renewal_due: Some("<b>2030-01-01</b>".to_string()),
         stores_unconfirmed: vec!["agent_keys", "ssh_targets"],
+        ssh_targets_disabled: vec!["<b>old</b>".to_string()],
         managed: ManagedView {
             configured: true,
             usable: false,
@@ -77,6 +78,8 @@ fn interpolated_values_are_escaped() {
     assert!(page.contains("&#60;b&#62;a@b.test") || page.contains("&lt;b&gt;a@b.test"));
     assert!(!page.contains("<i>h</i>") && !page.contains("<u>x</u>"));
     assert!(page.contains("Internal CA") && !page.contains("<b>2030-01-01</b>"));
+    // A disabled target is named, escaped.
+    assert!(page.contains("Disabled SSH targets") && !page.contains("<b>old</b>"));
 }
 
 #[test]

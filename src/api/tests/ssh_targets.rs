@@ -1589,3 +1589,183 @@ async fn profiles_of_the_configuration_file_are_reported_at_start_in_full() {
     let (_, listed) = admin(&app, "GET", LIST, None).await;
     assert_eq!(listed[0]["profiles"], details(e)["after"]["profiles"]);
 }
+
+// ── A target whose policy this build refuses ──────────────────────────────────
+
+/// A target of the configuration file with a rule that a fixed list refuses
+/// (as one stored by an earlier build might be), beside one that is fine.
+fn with_a_refused_rule(key: &PublicKey) -> impl FnOnce(&mut Config) {
+    let mut refused = TargetSpec {
+        name: "old".into(),
+        host: "old.lab".into(),
+        port: 22,
+        user: "agent".into(),
+        key: "old_key".into(),
+        host_keys: vec![line(key)],
+        profile: None,
+        rules: vec![],
+        protected_paths: vec![],
+        profiles: Default::default(),
+    };
+    refused.rules = vec![
+        serde_json::from_value(json!({"allow": "uptime"})).unwrap(),
+        serde_json::from_value(json!({"allow": "docker run --volumes-from ferrowarden **"}))
+            .unwrap(),
+    ];
+    let mut fine = refused.clone();
+    fine.name = "fine".into();
+    fine.host = "fine.lab".into();
+    fine.rules = vec![serde_json::from_value(json!({"allow": "uptime"})).unwrap()];
+    move |c: &mut Config| {
+        c.ssh = SshConfig {
+            targets_file: None,
+            targets: vec![refused, fine],
+        };
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_target_says_so_in_the_admin_answers_the_status_the_startup_event_and_the_log() {
+    let key = ed25519();
+    let (app, state) = build_configured("", 1000, None, with_a_refused_rule(&key));
+    state.set_unlocked().await;
+    // The start's check passes.
+    state.ssh_targets.check().unwrap();
+
+    let (s, list) = admin(&app, "GET", LIST, None).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let of = |name: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let why = of("old")["disabled"].as_str().unwrap().to_string();
+    assert!(
+        why.starts_with("rules[1]: this rule would allow a command Ferrowarden never allows:"),
+        "{why}"
+    );
+    assert!(of("fine").get("disabled").is_none());
+    // Its policy is shown as written.
+    assert_eq!(
+        of("old")["rules"][1]["allow"],
+        "docker run --volumes-from ferrowarden **"
+    );
+    // The version does not hold the disabled mark: the same target without it
+    // has the same version.
+    let mut plain = state.ssh_targets.get("old").unwrap();
+    let version = plain.version();
+    plain.disabled = None;
+    assert_eq!(plain.version(), version);
+
+    // The status lists it, and lists none when there are none.
+    let (s, status) = admin(&app, "GET", "/v1/admin/status", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(status["ssh_targets_disabled"], json!(["old"]));
+    let (clean, clean_state) = build_configured("", 1000, None, |_| {});
+    let _ = clean_state;
+    let (_, status) = admin(&clean, "GET", "/v1/admin/status", None).await;
+    assert_eq!(status["ssh_targets_disabled"], json!([]));
+
+    // The startup event of the configured target says it is disabled, with
+    // the sentence and nothing of a request; the other one does not.
+    assert_eq!(
+        crate::api::ssh_targets::report_config_targets_at_startup(&state),
+        2
+    );
+    let events = events_of(&state, "ssh_target_loaded");
+    let loaded = |name: &str| {
+        events
+            .iter()
+            .find(|e| details(e)["target"] == name)
+            .map(|e| details(e).clone())
+            .unwrap()
+    };
+    assert_eq!(loaded("old")["disabled"], true);
+    // An event's text member is cut to a bounded length.
+    let reason = loaded("old")["disabled_reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!reason.is_empty() && why.starts_with(&reason), "{reason}");
+    assert!(loaded("fine").get("disabled").is_none());
+    assert_eq!(crate::api::ssh_targets::warn_disabled_at_startup(&state), 1);
+}
+
+#[tokio::test]
+async fn a_change_that_keeps_the_refused_rule_is_a_400_and_one_that_replaces_it_works() {
+    let key = ed25519();
+    // An API target holding a refused rule, as a file written by an earlier
+    // build would: written by hand to the store's file.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ssh_targets.json");
+    let store = crate::ssh::targets::TargetStore::new(
+        Some(path.clone()),
+        crate::tls::Profile::Compatible,
+        &[],
+    );
+    let mut entry = json!({
+        "name": "old", "host": "old.lab", "port": 22, "user": "agent", "key": "k",
+        "host_keys": [key.to_openssh().unwrap()], "created_at": "2026-12-01T00:00:00Z",
+        "rules": [{ "allow": "uptime" }, { "allow": "bash -c **" }],
+    });
+    std::fs::write(&path, json!([entry.clone()]).to_string()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(store.get("old").unwrap().disabled.is_some());
+    // Through the API's own store: the same file.
+    let (app2, state2) = build_configured("", 1000, None, |c: &mut Config| {
+        c.ssh.targets_file = Some(path.clone());
+    });
+    state2.set_unlocked().await;
+    let (s, list) = admin(&app2, "GET", LIST, None).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert!(list[0]["disabled"]
+        .as_str()
+        .unwrap()
+        .starts_with("rules[1]:"));
+
+    let (s, j) = admin(
+        &app2,
+        "PATCH",
+        &format!("{LIST}/old"),
+        Some(&json!({ "user": "other" }).to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+    let message = j["error"].as_str().unwrap();
+    assert!(
+        message.contains("rules[1]") && message.contains("never allows"),
+        "{message}"
+    );
+
+    let (s, j) = admin(
+        &app2,
+        "PATCH",
+        &format!("{LIST}/old"),
+        Some(&json!({ "rules": [{ "allow": "uptime" }] }).to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert!(j.get("disabled").is_none(), "{j}");
+    let (_, status) = admin(&app2, "GET", "/v1/admin/status", None).await;
+    assert_eq!(status["ssh_targets_disabled"], json!([]));
+
+    // A disabled target can be deleted.
+    entry["rules"] = json!([{ "allow": "uptime" }, { "allow": "bash -c **" }]);
+    std::fs::write(&path, json!([entry]).to_string()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (s, j) = admin(&app2, "DELETE", &format!("{LIST}/old"), None).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    let (_, list) = admin(&app2, "GET", LIST, None).await;
+    assert_eq!(list, json!([]));
+}

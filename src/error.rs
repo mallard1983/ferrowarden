@@ -227,6 +227,13 @@ pub enum FerroError {
     #[error("The SSH target changed while the request was being checked; send the request again.")]
     SshTargetSuperseded,
 
+    // A command on an SSH target whose policy this build refuses (a rule or a
+    // profile that a fixed list of this build forbids, loaded disabled).
+    // Stable code `ssh_target_disabled`, 409. Nothing of the request, and not
+    // which rule, is in it: the operator sees that in the target.
+    #[error("This SSH target's policy is refused by this version of Ferrowarden; an administrator must change its rules. Nothing was run and nothing was sent to the target.")]
+    SshTargetDisabled,
+
     // The agent key was revoked, or its policy changed, after the request
     // authenticated and before its approval was opened or used (approval
     // lifecycle generations, `approvals::Gens`). Nothing was opened or run.
@@ -364,6 +371,7 @@ impl FerroError {
             FerroError::SshTargetChanged | FerroError::SshTargetSuperseded => {
                 Some("ssh_target_changed")
             }
+            FerroError::SshTargetDisabled => Some("ssh_target_disabled"),
             FerroError::AgentKeyChanged => Some("key_changed"),
             FerroError::ShuttingDown => Some("shutting_down"),
             FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
@@ -473,6 +481,7 @@ impl FerroError {
             | FerroError::SshTargetReadOnly
             | FerroError::SshTargetChanged
             | FerroError::SshTargetSuperseded
+            | FerroError::SshTargetDisabled
             | FerroError::AgentKeyChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),

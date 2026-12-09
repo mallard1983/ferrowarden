@@ -502,6 +502,7 @@ pub enum Reason {
     SshTargetNotFound,
     SshTargetConflict,
     SshTargetChanged,
+    SshTargetDisabled,
     KeyChanged,
     SshNotAvailable,
     SshCommandForbidden,
@@ -515,7 +516,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 69] = [
+    pub const ALL: [Reason; 70] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -577,6 +578,7 @@ impl Reason {
         Reason::SshTargetNotFound,
         Reason::SshTargetConflict,
         Reason::SshTargetChanged,
+        Reason::SshTargetDisabled,
         Reason::KeyChanged,
         Reason::SshNotAvailable,
         Reason::SshCommandForbidden,
@@ -651,6 +653,7 @@ impl Reason {
             Reason::SshTargetNotFound => "ssh_target_not_found",
             Reason::SshTargetConflict => "ssh_target_conflict",
             Reason::SshTargetChanged => "ssh_target_changed",
+            Reason::SshTargetDisabled => "ssh_target_disabled",
             Reason::KeyChanged => "key_changed",
             Reason::SshNotAvailable => "ssh_not_available",
             Reason::SshCommandForbidden => "ssh_command_forbidden",
@@ -778,6 +781,9 @@ impl Reason {
             Reason::SshTargetChanged => {
                 "the SSH target changed, or was deleted and made again, after the change was based on it or while a command on it was being checked"
             }
+            Reason::SshTargetDisabled => {
+                "the SSH target's policy is refused by this version of Ferrowarden, so it is disabled until an administrator changes its rules"
+            }
             Reason::KeyChanged => {
                 "the agent key was revoked or its policy changed while the request was being checked"
             }
@@ -859,6 +865,7 @@ impl From<&FerroError> for Reason {
             FerroError::SshTargetChanged | FerroError::SshTargetSuperseded => {
                 Reason::SshTargetChanged
             }
+            FerroError::SshTargetDisabled => Reason::SshTargetDisabled,
             FerroError::SshTargetConflict(_) | FerroError::SshTargetReadOnly => {
                 Reason::SshTargetConflict
             }

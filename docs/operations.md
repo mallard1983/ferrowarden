@@ -450,11 +450,12 @@ curl https://<ferrowarden-host>:3000/v1/admin/status \
   "credential_count": 12,
   "agent_key_count": 2,
   "managed_collection": { "configured": false, "usable": false },
-  "stores_unconfirmed": []
+  "stores_unconfirmed": [],
+  "ssh_targets_disabled": []
 }
 ```
 
-`managed_collection` says whether agents can create credentials ([managed-credentials.md](managed-credentials.md)): with a collection set it has its `name`, `id` and `usable`, or the `reason` it cannot be written to. `stores_unconfirmed` is normally empty; see the next section.
+`ssh_targets_disabled` lists the SSH targets this version loaded disabled (see [after an upgrade](#ssh-targets-this-version-refuses-to-use)); it is `[]` normally. `managed_collection` says whether agents can create credentials ([managed-credentials.md](managed-credentials.md)): with a collection set it has its `name`, `id` and `usable`, or the `reason` it cannot be written to. `stores_unconfirmed` is normally empty; see the next section.
 
 ### A save that is not confirmed on disk
 
@@ -506,9 +507,21 @@ The native vault backend (`vault.backend = "native"`, the default) does not have
 
 Ferrowarden signs in and unlocks before it serves anything, and exits if it cannot (the restart policy then tries again). In the bundled Compose file it starts as soon as the Vaultwarden container has started, so a few restarts on first boot are normal. If it keeps failing, check `docker compose logs vaultwarden traefik` (Ferrowarden reaches Vaultwarden through `traefik`, [tls.md](tls.md#the-terminator-in-front-of-vaultwarden)), that `vault.url` is right, and that `vault.ca_file` (`/ca-public/ca.crt`) exists in the container (run `docker compose up -d` so `internal-certs` populates `internal-ca-public`).
 
+### SSH targets this version refuses to use
+
+A version of Ferrowarden may add an entry to a fixed list: the commands no rule can allow, the container gate, or the variables no profile may set. A target saved (or configured) before that, whose rule or profile is now refused, does **not** stop the start. It is **loaded disabled**: every request to it gets `409` `ssh_target_disabled` before anything else is looked at, nothing is run and no approval is opened. Request-time enforcement of the lists is unconditional either way.
+
+**After an upgrade, check** that none are:
+
+- `GET /v1/admin/status` has `"ssh_targets_disabled": ["NAME", ...]` (`[]` when none), and the admin UI's status page shows a **Disabled SSH targets** warning;
+- the start logs a warning for each, naming the target and the entry (`rules[2]: this rule would allow a command Ferrowarden never allows: ...`, or `profile NAME: env may not set ...`), and the `ssh_target_loaded` event of a configured target has `disabled: true` and `disabled_reason`;
+- `GET /v1/admin/ssh/targets` shows the same sentence as `disabled` on the target.
+
+To fix one: for a target the API made, `PATCH /v1/admin/ssh/targets/NAME` with `rules` (or `profiles`) that replace what is refused (a change that leaves it is refused with `400` and the same sentence), or `DELETE` it; for a configured one, change `[[ssh.targets]]` and restart. A disabled target is not an error of `ferrowarden ssh-targets check`.
+
 ### Ferrowarden exits at startup with "ssh targets: ..."
 
-A target, from the configuration file (`[[ssh.targets]]`) or from the targets file the admin API writes (`ssh_targets.json`), fails its checks, and the error names it. The usual cause is a stricter profile: after `[crypto] ssh` (or `[crypto] profile`) is raised, a pinned host key of a type the new profile does not allow (an Ed25519 pin under `cnsa1`, say) makes the target invalid. Ferrowarden does not start without it, because a target that silently went missing would be worse; and the admin API could not repair it anyway, as the store refuses every change while it holds a target it refuses.
+A target, from the configuration file (`[[ssh.targets]]`) or from the targets file the admin API writes (`ssh_targets.json`), fails its checks, and the error names it. (A rule or a profile variable that a fixed list of this version refuses is not such a failure: the target [loads disabled](#ssh-targets-this-version-refuses-to-use).) The usual cause is a stricter profile: after `[crypto] ssh` (or `[crypto] profile`) is raised, a pinned host key of a type the new profile does not allow (an Ed25519 pin under `cnsa1`, say) makes the target invalid. Ferrowarden does not start without it, because a target that silently went missing would be worse; and the admin API could not repair it anyway, as the store refuses every change while it holds a target it refuses.
 
 Check before restarting. Put the new setting in the configuration: `ferrowarden.toml`, or `FERROWARDEN_CRYPTO__SSH` in the `environment:` of the `ferrowarden` service in your Compose file. A line in `.env` alone does not reach the container, because the shipped Compose file does not pass that variable on; to keep the value in `.env`, also add this to the service's `environment:`
 

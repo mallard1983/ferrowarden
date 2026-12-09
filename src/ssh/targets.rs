@@ -202,6 +202,17 @@ pub struct Target {
     /// configuration file's). Part of [`Self::version`], so a change that is
     /// undone later does not bring an old version back.
     pub revision: u64,
+    /// Why this build refuses to use the target: `None` normally. Set only
+    /// when the target was **loaded** ([`Target::from_spec_for_load`]) with a
+    /// rule or a profile that a fixed list of this build refuses (a later
+    /// build added an entry to one of them, after the policy was saved). The
+    /// target is kept as written, so that it can be listed, changed (the
+    /// change must replace what is refused) and deleted, but no request is
+    /// allowed on it ([`rules::match_rule`], and the handler before that).
+    /// A sentence for the operator that names the entry; never any text of a
+    /// request. Not part of [`Self::version`]: it follows from the policy
+    /// and the build.
+    pub disabled: Option<String>,
 }
 
 /// The most a target's policy may take as an event writes it: the JSON of its
@@ -223,6 +234,31 @@ impl Target {
         source: Source,
         created_at: Option<DateTime<Utc>>,
     ) -> Result<Self, String> {
+        Self::build(spec, class, source, created_at, false)
+    }
+
+    /// [`Self::from_spec`] for a target that is **loaded** (the targets file,
+    /// the configuration file), and for those only: a save keeps the strict
+    /// [`Self::from_spec`]. A rule or a profile that the fixed lists of this
+    /// build refuse does not make the target an error: it is kept as written
+    /// and [`Self::disabled`] says why. Every other check is the same, and
+    /// still fails.
+    pub fn from_spec_for_load(
+        spec: &TargetSpec,
+        class: Profile,
+        source: Source,
+        created_at: Option<DateTime<Utc>>,
+    ) -> Result<Self, String> {
+        Self::build(spec, class, source, created_at, true)
+    }
+
+    fn build(
+        spec: &TargetSpec,
+        class: Profile,
+        source: Source,
+        created_at: Option<DateTime<Utc>>,
+        loading: bool,
+    ) -> Result<Self, String> {
         if !valid_name(&spec.name) {
             return Err("a target name is 1 to 64 letters, digits, '-', '_' or '.'".to_string());
         }
@@ -243,9 +279,25 @@ impl Target {
         }
         let profile = effective_profile(class, spec.profile);
         let pins = parse_pins(&spec.host_keys, profile)?;
-        let rules = rules::compile_all(&spec.rules)?;
+        let mut disabled: Option<String> = None;
+        let rules = if loading {
+            let (rules, refused) = rules::compile_all_for_load(&spec.rules)?;
+            disabled = refused;
+            rules
+        } else {
+            rules::compile_all(&spec.rules)?
+        };
         let protected = rules::parse_protected(&spec.protected_paths)?;
-        let profiles = profiles::compile_all(&spec.name, &spec.profiles, &protected)?;
+        let profiles = if loading {
+            let (profiles, refused) =
+                profiles::compile_all_for_load(&spec.name, &spec.profiles, &protected)?;
+            if disabled.is_none() {
+                disabled = refused;
+            }
+            profiles
+        } else {
+            profiles::compile_all(&spec.name, &spec.profiles, &protected)?
+        };
         for (i, rule) in rules.iter().enumerate() {
             if let Some(name) = &rule.profile {
                 if !profiles.contains_key(name) {
@@ -276,6 +328,7 @@ impl Target {
             source,
             created_at,
             revision: 0,
+            disabled,
         })
     }
 
@@ -935,7 +988,9 @@ impl std::fmt::Debug for TargetStore {
 }
 
 /// Check the targets of the configuration file against each other and the
-/// `ssh` class: the errors name the entry.
+/// `ssh` class: the errors name the entry. A rule or a profile that the fixed
+/// lists of this build refuse is not an error: the target is loaded disabled
+/// ([`Target::from_spec_for_load`]).
 pub fn check_seeds(specs: &[TargetSpec], class: Profile) -> Result<Vec<Target>, String> {
     if specs.len() > MAX_TARGETS {
         return Err(format!("ssh.targets has more than {MAX_TARGETS} entries"));
@@ -947,7 +1002,7 @@ pub fn check_seeds(specs: &[TargetSpec], class: Profile) -> Result<Vec<Target>, 
         } else {
             format!("ssh.targets[{i}]")
         };
-        let target = Target::from_spec(spec, class, Source::Config, None)
+        let target = Target::from_spec_for_load(spec, class, Source::Config, None)
             .map_err(|e| format!("{label}: {e}"))?;
         if let Some(why) = clash(&seeds, &target, None) {
             return Err(format!("{label}: {why}"));
@@ -1207,7 +1262,7 @@ impl TargetStore {
                 stored.spec()
             };
             let mut target =
-                Target::from_spec(&spec, self.class, Source::Api, Some(stored.created_at))
+                Target::from_spec_for_load(&spec, self.class, Source::Api, Some(stored.created_at))
                     .map_err(bad)?;
             target.revision = stored.revision;
             // A name, or a host and user, that another target has: whoever

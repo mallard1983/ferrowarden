@@ -20,7 +20,9 @@
 //! 4. no `{{vault:...}}` or `{{session:...}}` in argv (arguments are visible
 //!    to `ps`, to process auditing and to logs on the target: a secret goes in
 //!    stdin), and every placeholder in stdin is well formed;
-//! 5. the target exists;
+//! 5. the target exists, and is not disabled (`ssh_target_disabled`, 409: its
+//!    policy holds a rule or a profile that this build's fixed lists refuse,
+//!    so it was loaded disabled; nothing else of the request is looked at);
 //! 6. the agent key's policy allows the target's key item, and every
 //!    credential in stdin;
 //! 7. the rules ([`rules::match_rule`]), in this order: the container gate
@@ -296,6 +298,15 @@ async fn admit(
     let stdin_placeholders = stdin_placeholders(payload.stdin.as_deref())?;
 
     let target = find_target(state, &payload.target).await?;
+    // A target whose policy this build refuses (a rule or a profile that a
+    // fixed list now forbids, loaded disabled) is refused before anything
+    // else is looked at: before the key's policy, the container gate and the
+    // rules, so that no approval is opened or used, no credential is read and
+    // nothing of the request is recorded. The request is not notified: it is
+    // the operator's to fix, and was logged at startup.
+    if target.disabled.is_some() {
+        return Err(FerroError::SshTargetDisabled);
+    }
 
     // The key's policy decides whether this agent key may use the target's
     // SSH key, as it decides every credential. The refusal names the target

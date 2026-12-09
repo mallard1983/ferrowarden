@@ -177,6 +177,65 @@ pub fn compile_all(
     specs: &BTreeMap<String, ProfileSpec>,
     protected: &[PathPattern],
 ) -> Result<BTreeMap<String, ExecProfile>, String> {
+    let mut refusals = Refusals::strict();
+    compile_with(target, specs, protected, &mut refusals)
+}
+
+/// [`compile_all`] for profiles that are **loaded**: a variable name the
+/// refused list ([`REFUSED_NAMES`], [`REFUSED_PREFIXES`]) holds is not an
+/// error but the second member, the sentence a save would have been refused
+/// with (for the first such name), and the caller treats the target as
+/// disabled. A later build may add a name to the list, and a profile stored
+/// by an earlier one must not stop Ferrowarden from starting. Every other
+/// error is one, as for a save.
+pub fn compile_all_for_load(
+    target: &str,
+    specs: &BTreeMap<String, ProfileSpec>,
+    protected: &[PathPattern],
+) -> Result<(BTreeMap<String, ExecProfile>, Option<String>), String> {
+    let mut refusals = Refusals::lenient();
+    let profiles = compile_with(target, specs, protected, &mut refusals)?;
+    Ok((profiles, refusals.first))
+}
+
+/// What to do with a refused variable name: fail (a save), or note the first
+/// and go on (a load).
+struct Refusals {
+    lenient: bool,
+    first: Option<String>,
+}
+
+impl Refusals {
+    fn strict() -> Self {
+        Self {
+            lenient: false,
+            first: None,
+        }
+    }
+
+    fn lenient() -> Self {
+        Self {
+            lenient: true,
+            first: None,
+        }
+    }
+
+    fn note(&mut self, why: String) -> Result<(), String> {
+        if self.lenient {
+            self.first.get_or_insert(why);
+            Ok(())
+        } else {
+            Err(why)
+        }
+    }
+}
+
+fn compile_with(
+    target: &str,
+    specs: &BTreeMap<String, ProfileSpec>,
+    protected: &[PathPattern],
+    refusals: &mut Refusals,
+) -> Result<BTreeMap<String, ExecProfile>, String> {
     if specs.len() > MAX_PROFILES {
         return Err(format!(
             "target {target}: profiles has more than {MAX_PROFILES} entries"
@@ -189,14 +248,25 @@ pub fn compile_all(
                 "target {target}: a profile name is 1 to 64 letters, digits, '-', '_' or '.'"
             ));
         }
-        let profile = compile(spec, protected)
+        let before = refusals.first.is_some();
+        let profile = compile(spec, protected, refusals)
             .map_err(|why| format!("profile {name} of target {target}: {why}"))?;
+        if !before {
+            if let Some(why) = refusals.first.take() {
+                // Said with the profile it is in, as an error would be.
+                refusals.first = Some(format!("profile {name}: {why}"));
+            }
+        }
         out.insert(name.clone(), profile);
     }
     Ok(out)
 }
 
-fn compile(spec: &ProfileSpec, protected: &[PathPattern]) -> Result<ExecProfile, String> {
+fn compile(
+    spec: &ProfileSpec,
+    protected: &[PathPattern],
+    refusals: &mut Refusals,
+) -> Result<ExecProfile, String> {
     let names = spec.env.len() + spec.pin_env.set.len() + spec.pin_env.unset.len();
     if names > MAX_NAMES {
         return Err(format!(
@@ -206,7 +276,7 @@ fn compile(spec: &ProfileSpec, protected: &[PathPattern]) -> Result<ExecProfile,
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut collected = Collected::default();
     for (name, value) in &spec.env {
-        claim(&mut seen, name, "env")?;
+        claim(&mut seen, name, "env", refusals)?;
         check_value(name, value)?;
         let mut found = Collected::default();
         if placeholder::collect(value, &mut found).is_err() {
@@ -222,7 +292,7 @@ fn compile(spec: &ProfileSpec, protected: &[PathPattern]) -> Result<ExecProfile,
         collected.vault.extend(found.vault);
     }
     for (name, value) in &spec.pin_env.set {
-        claim(&mut seen, name, "pin_env.set")?;
+        claim(&mut seen, name, "pin_env.set", refusals)?;
         check_value(name, value)?;
         let mut found = Collected::default();
         let malformed = placeholder::collect(value, &mut found).is_err();
@@ -263,8 +333,13 @@ fn once<'a>(seen: &mut BTreeSet<&'a str>, name: &'a str) -> Result<(), String> {
 
 /// A name that is set: refused names and bad shapes are errors, and it may
 /// not have been named already.
-fn claim<'a>(seen: &mut BTreeSet<&'a str>, name: &'a str, place: &str) -> Result<(), String> {
-    check_name(name, place)?;
+fn claim<'a>(
+    seen: &mut BTreeSet<&'a str>,
+    name: &'a str,
+    place: &str,
+    refusals: &mut Refusals,
+) -> Result<(), String> {
+    check_name(name, place, refusals)?;
     once(seen, name)
 }
 
@@ -295,12 +370,12 @@ fn check_shape(name: &str, place: &str) -> Result<(), String> {
 /// The shape of a name that is set, and that it is not one of the refused.
 /// The refused list is read first, so a name such as `BASH_FUNC_x%%` is
 /// reported as what it is.
-fn check_name(name: &str, place: &str) -> Result<(), String> {
+fn check_name(name: &str, place: &str, refusals: &mut Refusals) -> Result<(), String> {
     if is_refused(name) {
-        return Err(format!(
+        refusals.note(format!(
             "{place} may not set {}: a variable like it makes a program run other code or change what it loads (LD_*, DYLD_*, BASH_FUNC_*, GIT_CONFIG*, PATH, HOME and the like are never set by a profile)",
             printable(name)
-        ));
+        ))?;
     }
     check_shape(name, place)
 }

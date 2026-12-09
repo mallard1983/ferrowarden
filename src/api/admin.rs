@@ -348,7 +348,8 @@ pub async fn get_audit(
 ///
 /// Return vault lock state, the vault backend, the credential count,
 /// whether payment cards are switched on (`cards_enabled`) and the stores
-/// whose last save is not confirmed on disk (`stores_unconfirmed`).
+/// whose last save is not confirmed on disk (`stores_unconfirmed`) and the
+/// SSH targets this version refuses to use (`ssh_targets_disabled`).
 /// Admin auth required.
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
@@ -380,6 +381,10 @@ pub async fn get_status(
         // directory could not be synced: a power failure may bring the
         // previous version back. Empty when all is confirmed.
         "stores_unconfirmed": crate::durability::unconfirmed(),
+        // The SSH targets this version refuses to use, because a rule or a
+        // profile of theirs is now one that a fixed list forbids (see
+        // docs/operations.md). Empty when there are none.
+        "ssh_targets_disabled": crate::api::ssh_targets::disabled_names(&state).await,
     });
     // The KV backend adds its mount and how long its token has left. Never
     // the token or the address.

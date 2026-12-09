@@ -105,6 +105,10 @@ pub struct StatusPage<'a> {
     /// The stores whose last save is not confirmed on disk
     /// ([`crate::durability::unconfirmed`]); empty when all is confirmed.
     pub stores_unconfirmed: Vec<&'static str>,
+    /// The SSH targets this version refuses to use (a rule or a profile of
+    /// theirs is one that a fixed list now forbids); empty when there are
+    /// none. Names only.
+    pub ssh_targets_disabled: Vec<String>,
 }
 
 /// The rotation reminders on the status page: counts only, never names.
