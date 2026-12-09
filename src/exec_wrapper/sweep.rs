@@ -655,7 +655,7 @@ fn in_user_manager_cgroup(cgroup: &[u8], uid: u32) -> bool {
 /// one process. A process that ends meanwhile is ignored; a scan that cannot
 /// be completed is `Incomplete`, not "no manager".
 pub(super) fn user_manager_present(cfg: &Config, uid: u32) -> Result<bool, Incomplete> {
-    let root = cfg.proc_root.as_path();
+    let root = cfg.manager_proc_root.as_path();
     for entry in fs::read_dir(root).map_err(|_| Incomplete)? {
         let entry = match entry {
             Ok(e) => e,

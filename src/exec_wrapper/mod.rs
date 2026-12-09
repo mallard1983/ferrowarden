@@ -130,6 +130,12 @@ mod linux {
         pub grace: Duration,
         /// Where `/proc` is. Tests point it at a made-up one.
         pub proc_root: PathBuf,
+        /// Where the check for a systemd user manager reads `/proc`: the same
+        /// `/proc` in the binary. Tests point it at an empty or made-up one,
+        /// because the host that runs them (a CI runner, a desktop session)
+        /// may well have a user manager for the user that runs them, and the
+        /// sweep's `proc_root` must stay the real one for the run tests.
+        pub manager_proc_root: PathBuf,
         /// Stdout plus stderr, in bytes, before the run is cut off.
         pub output_ceiling: u64,
         /// For tests only: when set, the sweep touches only processes whose
@@ -151,6 +157,7 @@ mod linux {
                 path_dirs: FIXED_PATH.iter().map(PathBuf::from).collect(),
                 grace: GRACE,
                 proc_root: PathBuf::from("/proc"),
+                manager_proc_root: PathBuf::from("/proc"),
                 output_ceiling: DEFAULT_OUTPUT_CEILING,
                 sweep_scope: None,
                 request_read_limit: REQUEST_READ_LIMIT,

@@ -57,6 +57,9 @@ fn host() -> Host {
     let lock = locks.join(uid().to_string());
     fs::write(&lock, "").unwrap();
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    // An empty /proc for the user-manager check (see `manager_proc_root`).
+    let no_manager = tmp.path().join("no-user-manager");
+    fs::create_dir(&no_manager).unwrap();
     let scope = format!(
         "FW_TEST_SCOPE={}-{}",
         std::process::id(),
@@ -68,6 +71,9 @@ fn host() -> Host {
         path_dirs: FIXED_PATH.iter().map(Into::into).collect(),
         grace: Duration::from_millis(300),
         proc_root: "/proc".into(),
+        // Not the real /proc: the machine running the tests may have a user
+        // manager for this user, which a real run would be refused for.
+        manager_proc_root: no_manager,
         output_ceiling: DEFAULT_OUTPUT_CEILING,
         sweep_scope: Some(scope.clone().into_bytes()),
         request_read_limit: Duration::from_secs(30),
@@ -2031,6 +2037,7 @@ mod scan {
         let other = h._tmp.path().join("other");
         fs::write(&other, "other").unwrap();
         h.cfg.proc_root = root.clone();
+        h.cfg.manager_proc_root = root.clone();
         h.cfg.sweep_scope = None;
         let f = Fake { h, root, other };
         f.add(1, 0, 0, S, "init");
@@ -2568,7 +2575,7 @@ mod scan {
         assert_eq!(manager_present(&f), Ok(false));
         // A `/proc` that cannot be listed.
         let mut g = fake();
-        g.h.cfg.proc_root = g.h._tmp.path().join("absent");
+        g.h.cfg.manager_proc_root = g.h._tmp.path().join("absent");
         assert_eq!(manager_present(&g), Err(Incomplete));
     }
 
