@@ -33,10 +33,17 @@
 //!   itself, but a process posing as a wrapper is exempt only when it sits
 //!   directly in another channel, not below a wrapper; a forced command puts
 //!   nothing of the run's there, so a program of a run cannot reach that
-//!   place. This process's own descendants reach this process first: they are
-//!   never exempt, and neither is a process that reaches this run's channel
-//!   process without passing through this process. A session root is exempt
-//!   itself;
+//!   place. A run whose wrapper **has not started yet** is exempt as well:
+//!   between `sshd` forking a channel's process and that process executing the
+//!   wrapper there is no wrapper to find. So the channel process, and each
+//!   process below it as long as every process on the way down has exactly one
+//!   live child (none, for the last) and none of them is a wrapper, is exempt:
+//!   "sshd fork, shell, (before exec), wrapper" at every stage. A process that
+//!   is a second child anywhere on that line, and everything below a wrapper,
+//!   is swept. This process's own descendants reach this process first: they
+//!   are never exempt, and neither is a process that reaches this run's
+//!   channel process without passing through this process. A session root is
+//!   exempt itself;
 //! - the user's systemd user manager, if there is one: a process whose
 //!   parent is pid 1 and whose executable is the root-owned `systemd`, and
 //!   its direct child `(sd-pam)`. Nothing else under the manager is exempt.
@@ -49,6 +56,12 @@
 //! `sshd*`. What the run user *can* do is open an SSH session of its own,
 //! if it can put a key where `sshd` reads it: `authorized_keys` must be
 //! root-owned (docs/ferrowarden-exec.md).
+//!
+//! The scan opens each `/proc/PID` once, as a directory, and reads `status`
+//! and `stat` through it (`openat`), so the uid, parent, name and start time
+//! of an entry are of one process: a pid that is reused meanwhile fails with
+//! `ENOENT` or `ESRCH` through the old descriptor and is never read in the old
+//! process's place.
 //!
 //! A process is signalled through a `pidfd` opened for it, after its start
 //! time (field 22 of `/proc/PID/stat`) and uid have been read again and found
@@ -68,8 +81,10 @@
 //! pid ends every thread).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::thread;
@@ -77,18 +92,32 @@ use std::time::Duration;
 
 use super::{sys, Config};
 
-/// Passes of scan and kill: a killed process cannot fork again, but a
-/// survivor can have forked between the scan and the kill.
-const PASSES: usize = 6;
+/// Passes of scan and kill at most: a killed process cannot fork again, but a
+/// survivor can have forked between the scan and the kill, and a process can
+/// fork and exit between two reads. The sweep is clean only after a pass that
+/// found nothing and saw nothing vanish (see [`sweep`]); a sweep that has not
+/// had one after this many passes is not clean.
+pub(super) const PASSES: usize = 7;
 const NAP: Duration = Duration::from_millis(30);
 
 /// A process the sweep will kill: its pid, and its start time (`starttime`,
 /// field 22 of `stat`, in clock ticks after boot) as the scan saw it, which
 /// tells the process from a later one that has the same pid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Leftover {
     pub pid: u32,
     pub start: u64,
+}
+
+/// What one pass of the scan found.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Pass {
+    /// The processes to kill.
+    pub found: Vec<Leftover>,
+    /// A process ended while it was being read (or between the listing and
+    /// the first read), so the pass cannot vouch that nothing escaped it: a
+    /// process can fork and exit between two reads. The pass is not quiet.
+    pub vanished: bool,
 }
 
 /// The scan of `/proc` could not be completed.
@@ -102,6 +131,11 @@ struct Proc {
     comm: String,
     /// Dead already: a zombie, or one whose every thread is.
     zombie: bool,
+    /// The start time (`stat`, field 22), read through the same directory
+    /// descriptor as `status`, so it belongs to the process whose uid,
+    /// parent and name were read. 0 for a process the scan has no use for
+    /// the start time of (not of the run user, or dead).
+    start: u64,
 }
 
 /// Where a process's chain of parents leads.
@@ -126,12 +160,15 @@ fn gone(e: &io::Error) -> bool {
 /// The fields of one `status` file the sweep needs. `Ok(None)`: the process
 /// is gone. Anything else that goes wrong makes the scan incomplete.
 fn read_status(path: &Path) -> Result<Option<Proc>, Incomplete> {
-    let text = match fs::read(path) {
-        Ok(t) => t,
-        Err(e) if gone(&e) => return Ok(None),
-        Err(_) => return Err(Incomplete),
-    };
-    let text = String::from_utf8_lossy(&text);
+    match fs::read(path) {
+        Ok(t) => parse_status(&t).map(Some),
+        Err(e) if gone(&e) => Ok(None),
+        Err(_) => Err(Incomplete),
+    }
+}
+
+fn parse_status(text: &[u8]) -> Result<Proc, Incomplete> {
+    let text = String::from_utf8_lossy(text);
     let (mut ppid, mut uid, mut zombie, mut comm) = (None, None, false, String::new());
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("Name:") {
@@ -146,12 +183,13 @@ fn read_status(path: &Path) -> Result<Option<Proc>, Incomplete> {
         }
     }
     match (ppid, uid) {
-        (Some(ppid), Some(uid)) => Ok(Some(Proc {
+        (Some(ppid), Some(uid)) => Ok(Proc {
             ppid,
             uid,
             comm,
             zombie,
-        })),
+            start: 0,
+        }),
         _ => Err(Incomplete),
     }
 }
@@ -160,12 +198,15 @@ fn read_status(path: &Path) -> Result<Option<Proc>, Incomplete> {
 /// from the last `)`, because `comm` can hold spaces and parentheses).
 /// `Ok(None)`: the process is gone.
 fn read_start(root: &Path, pid: u32) -> Result<Option<u64>, Incomplete> {
-    let text = match fs::read(root.join(pid.to_string()).join("stat")) {
-        Ok(t) => t,
-        Err(e) if gone(&e) => return Ok(None),
-        Err(_) => return Err(Incomplete),
-    };
-    let text = String::from_utf8_lossy(&text);
+    match fs::read(root.join(pid.to_string()).join("stat")) {
+        Ok(t) => parse_start(&t).map(Some),
+        Err(e) if gone(&e) => Ok(None),
+        Err(_) => Err(Incomplete),
+    }
+}
+
+fn parse_start(text: &[u8]) -> Result<u64, Incomplete> {
+    let text = String::from_utf8_lossy(text);
     let Some((_, rest)) = text.rsplit_once(')') else {
         return Err(Incomplete);
     };
@@ -173,8 +214,45 @@ fn read_start(root: &Path, pid: u32) -> Result<Option<u64>, Incomplete> {
     rest.split_whitespace()
         .nth(19)
         .and_then(|v| v.parse().ok())
-        .map(Some)
         .ok_or(Incomplete)
+}
+
+/// `/proc/PID` opened as a directory. What is read through it afterwards is
+/// of the process that was there when it was opened: once that process has
+/// ended, its files cannot be opened (`ENOENT` or `ESRCH`), and a new process
+/// that has the same pid is never read in its place. `Ok(None)`: gone.
+pub(super) fn open_proc_dir(root: &Path, pid: u32) -> Result<Option<OwnedFd>, Incomplete> {
+    match fs::File::open(root.join(pid.to_string())) {
+        Ok(f) => Ok(Some(OwnedFd::from(f))),
+        Err(e) if gone(&e) => Ok(None),
+        Err(_) => Err(Incomplete),
+    }
+}
+
+/// The content of one file of an opened `/proc/PID` (`openat`). `Ok(None)`:
+/// the process is gone.
+pub(super) fn read_at(dir: &OwnedFd, name: &CStr) -> Result<Option<Vec<u8>>, Incomplete> {
+    // SAFETY: openat on a descriptor that `dir` keeps open and a valid C
+    // string, with flags only; it returns a new descriptor or -1.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        return if gone(&e) { Ok(None) } else { Err(Incomplete) };
+    }
+    // SAFETY: the call succeeded, so `fd` is a new descriptor that we own.
+    let mut file = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let mut text = Vec::new();
+    match file.read_to_end(&mut text) {
+        Ok(_) => Ok(Some(text)),
+        Err(e) if gone(&e) => Ok(None),
+        Err(_) => Err(Incomplete),
+    }
 }
 
 /// Whether any task (thread) of the group is alive. A group that cannot be
@@ -208,8 +286,13 @@ fn some_task_alive(root: &Path, pid: u32) -> Result<bool, Incomplete> {
     Ok(false)
 }
 
-fn scan(root: &Path) -> Result<HashMap<u32, Proc>, Incomplete> {
+/// Every process, with the start time of those of `uid` that are alive. Each
+/// is read through one open `/proc/PID` directory, so the uid, parent, name
+/// and start time of an entry are of one process. `bool`: some process ended
+/// before it could be read through (see [`Pass::vanished`]).
+fn scan(root: &Path, uid: u32) -> Result<(HashMap<u32, Proc>, bool), Incomplete> {
     let mut all = HashMap::new();
+    let mut vanished = false;
     for entry in fs::read_dir(root).map_err(|_| Incomplete)? {
         let entry = match entry {
             Ok(e) => e,
@@ -223,16 +306,29 @@ fn scan(root: &Path) -> Result<HashMap<u32, Proc>, Incomplete> {
         else {
             continue;
         };
-        // A process that ended since the listing has no status: skipped.
-        if let Some(mut p) = read_status(&entry.path().join("status"))? {
-            if p.zombie {
-                // A dead leader with live threads is a live group.
-                p.zombie = !some_task_alive(root, pid)?;
-            }
-            all.insert(pid, p);
+        let Some(dir) = open_proc_dir(root, pid)? else {
+            vanished = true;
+            continue;
+        };
+        let Some(status) = read_at(&dir, c"status")? else {
+            vanished = true;
+            continue;
+        };
+        let mut p = parse_status(&status)?;
+        if p.zombie {
+            // A dead leader with live threads is a live group.
+            p.zombie = !some_task_alive(root, pid)?;
         }
+        if p.uid == uid && !p.zombie {
+            let Some(stat) = read_at(&dir, c"stat")? else {
+                vanished = true;
+                continue;
+            };
+            p.start = parse_start(&stat)?;
+        }
+        all.insert(pid, p);
     }
-    Ok(all)
+    Ok((all, vanished))
 }
 
 /// The device and inode of what `pid` is running.
@@ -268,11 +364,12 @@ fn comm15(comm: &str) -> &[u8] {
     &comm.as_bytes()[..comm.len().min(15)]
 }
 
-/// Processes of `uid` the sweep would kill, right now.
-pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<Leftover>, Incomplete> {
+/// Processes of `uid` the sweep would kill, right now. `me` is this process's
+/// pid (`std::process::id()`; a test with a made-up `/proc` passes the pid it
+/// gave this process there).
+pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incomplete> {
     let root = cfg.proc_root.as_path();
-    let all = scan(root)?;
-    let me = std::process::id();
+    let (all, vanished) = scan(root, uid)?;
 
     // A session root: a process of the run user whose parent is a root
     // `sshd*` (the post-auth session process of one SSH login).
@@ -430,6 +527,35 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<Leftover>, Incompl
         }
     }
 
+    // What else is exempt in another channel: a queued run whose wrapper has
+    // not started yet. Between `sshd` forking a channel's process and that
+    // process executing `ferrowarden-exec` there is no wrapper to find, only
+    // the channel process, and a shell it may run first. So the channel
+    // process, and each process below it as long as every one on the way
+    // down has exactly one live child, is exempt too. A wrapper ends the
+    // path (what is below one is swept, as above), and so does a process
+    // with two children: the second one is not part of any single line from
+    // `sshd` to a wrapper.
+    let mut kids: HashMap<u32, (u32, u32)> = HashMap::new();
+    for (pid, p) in all.iter().filter(|(_, p)| !p.zombie) {
+        let k = kids.entry(p.ppid).or_insert((0, *pid));
+        k.0 += 1;
+        k.1 = *pid;
+    }
+    let mut line: HashSet<u32> = HashSet::new();
+    for &pid in &candidates {
+        if !matches!(reach(pid), Reach::Channel(c) if c == pid) || Some(pid) == own_channel {
+            continue;
+        }
+        let mut at = pid;
+        while line.insert(at) && !is_wrapper(at) {
+            match kids.get(&at) {
+                Some(&(1, child)) if all[&child].uid == uid => at = child,
+                _ => break,
+            }
+        }
+    }
+
     let mut out = Vec::new();
     for pid in candidates {
         let p = &all[&pid];
@@ -446,7 +572,9 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<Leftover>, Incompl
         // module's docs). A session root is exempt itself.
         let exempt = match reach(pid) {
             Reach::Root => true,
-            Reach::Channel(c) => Some(c) != own_channel && machinery.contains(&pid),
+            Reach::Channel(c) => {
+                Some(c) != own_channel && (machinery.contains(&pid) || line.contains(&pid))
+            }
             Reach::Me | Reach::Nowhere => false,
         };
         if exempt
@@ -457,12 +585,15 @@ pub(super) fn leftovers(cfg: &Config, uid: u32) -> Result<Vec<Leftover>, Incompl
         {
             continue;
         }
-        // A process that has ended since the scan is not a leftover.
-        if let Some(start) = read_start(root, pid)? {
-            out.push(Leftover { pid, start });
-        }
+        out.push(Leftover {
+            pid,
+            start: p.start,
+        });
     }
-    Ok(out)
+    Ok(Pass {
+        found: out,
+        vanished,
+    })
 }
 
 /// Whether any process of the process group `pgid` is alive: one that is not
@@ -559,22 +690,45 @@ pub(super) fn kill_leftover(root: &Path, uid: u32, l: &Leftover, pidfd: bool) ->
     true
 }
 
-/// Kills what is left of the run user's processes. Returns true only when a
-/// complete scan found none after the last pass; a scan that could not be
-/// completed counts as leftovers remaining.
-pub fn sweep(cfg: &Config, uid: u32) -> bool {
-    for _ in 0..PASSES {
-        match leftovers(cfg, uid) {
-            Ok(found) if found.is_empty() => return true,
-            Ok(found) => {
-                for l in found {
-                    kill_leftover(&cfg.proc_root, uid, &l, true);
+/// The hook of `AFTER_SCAN`: gets the number of the pass.
+#[cfg(test)]
+pub type AfterScan = Box<dyn FnMut(usize)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called in this thread after each pass's scan, with the number of the
+    /// pass (from 1), before the sweep decides what to do: lets a test change
+    /// the made-up `/proc` between passes.
+    pub static AFTER_SCAN: std::cell::RefCell<Option<AfterScan>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Kills what is left of the run user's processes. `me` is this process's
+/// pid. Each pass scans and kills what it found. A pass that found nothing is
+/// not proof that nothing is left: a descendant can fork and exit between
+/// two reads of the scan, and its child is then not in what the scan saw. So
+/// the sweep is clean only after a **quiet pass**: one that found nothing to
+/// kill and saw no process end while it was being read. Passes are bounded
+/// (`PASSES`); a sweep with no quiet pass by then, and one whose scan could
+/// not be completed, is not clean.
+pub fn sweep(cfg: &Config, uid: u32, me: u32) -> bool {
+    for _pass in 1..=PASSES {
+        // A scan that cannot be completed knows nothing to kill: look again.
+        if let Ok(scanned) = leftovers(cfg, uid, me) {
+            #[cfg(test)]
+            AFTER_SCAN.with(|h| {
+                if let Some(hook) = h.borrow_mut().as_mut() {
+                    hook(_pass);
                 }
+            });
+            if scanned.found.is_empty() && !scanned.vanished {
+                return true;
             }
-            // Nothing is known to kill; look again.
-            Err(Incomplete) => {}
+            for l in scanned.found {
+                kill_leftover(&cfg.proc_root, uid, &l, true);
+            }
         }
         thread::sleep(NAP);
     }
-    matches!(leftovers(cfg, uid), Ok(v) if v.is_empty())
+    false
 }

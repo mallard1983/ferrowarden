@@ -21,6 +21,12 @@ mod exec_wrapper;
 fn main() -> std::process::ExitCode {
     use std::os::fd::AsRawFd;
 
+    // First of all: the request this process will hold is not to be read
+    // through `ptrace` or `/proc/PID/mem` by another process of the run user.
+    // The host's Yama setting covers the time before this call (see
+    // docs/ferrowarden-exec.md); a failure is refused once the writer exists.
+    let protected = exec_wrapper::protect_process();
+
     // A write to a closed channel must come back as an error the wrapper
     // handles, not kill it. (Rust already ignores SIGPIPE; this does not
     // depend on that.)
@@ -34,7 +40,7 @@ fn main() -> std::process::ExitCode {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut input = stdin.lock();
-    if exec_wrapper::serve(&cfg, &mut input, stdout.as_raw_fd()) {
+    if exec_wrapper::serve(&cfg, &mut input, stdout.as_raw_fd(), protected) {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE

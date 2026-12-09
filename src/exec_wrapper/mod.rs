@@ -29,7 +29,7 @@ mod sys;
 mod tests;
 
 #[cfg(target_os = "linux")]
-pub use linux::{serve, Config};
+pub use linux::{protect_process, serve, Config};
 
 /// A refusal: the reason Ferrowarden acts on and a fixed sentence.
 #[cfg(target_os = "linux")]
@@ -57,6 +57,8 @@ const MSG_NOT_PREPARED: &str = "the host is not prepared for ferrowarden-exec: i
 #[cfg(target_os = "linux")]
 const MSG_NOT_PROTECTED: &str = "the host does not let ferrowarden-exec protect the request it holds from other processes of the run user";
 #[cfg(target_os = "linux")]
+const MSG_NO_YAMA: &str = "the host does not restrict ptrace between processes of one user: kernel.yama.ptrace_scope must be 1 or higher";
+#[cfg(target_os = "linux")]
 const MSG_BUSY: &str = "another run of this user is in progress";
 #[cfg(target_os = "linux")]
 const MSG_UNSETTLED: &str = "processes of an earlier run are still alive";
@@ -80,8 +82,8 @@ mod linux {
     use super::state::{self, StateError};
     use super::{names, run, sweep, sys, Refusal};
     use super::{
-        MSG_BAD_REQUEST, MSG_BUSY, MSG_NOT_FOUND, MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_UID0,
-        MSG_UNSETTLED,
+        MSG_BAD_REQUEST, MSG_BUSY, MSG_NOT_FOUND, MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_NO_YAMA,
+        MSG_UID0, MSG_UNSETTLED,
     };
     use crate::frame::{
         ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, DEFAULT_OUTPUT_CEILING,
@@ -102,6 +104,8 @@ mod linux {
     /// Where the `systemd` that runs a user manager lives, by distribution.
     /// Fixed in the binary.
     pub const SYSTEMD_BINARIES: [&str; 2] = ["/usr/lib/systemd/systemd", "/lib/systemd/systemd"];
+    /// Where the kernel's Yama setting is. Fixed in the binary.
+    pub const YAMA_PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
     /// Between SIGTERM and SIGKILL, and the time allowed to write the last
     /// frames of a run.
     pub const GRACE: Duration = Duration::from_secs(10);
@@ -130,6 +134,10 @@ mod linux {
         /// Only those that exist, are regular files and belong to
         /// `state_owner` are used. Tests name their own.
         pub systemd_binaries: Vec<PathBuf>,
+        /// The file that holds `kernel.yama.ptrace_scope`. The wrapper runs
+        /// only where it reads 1 or higher (see `ptrace_restricted`). Tests
+        /// name their own.
+        pub yama_ptrace_scope: PathBuf,
     }
 
     impl Config {
@@ -144,8 +152,32 @@ mod linux {
                 output_ceiling: DEFAULT_OUTPUT_CEILING,
                 sweep_scope: None,
                 systemd_binaries: SYSTEMD_BINARIES.iter().map(PathBuf::from).collect(),
+                yama_ptrace_scope: PathBuf::from(YAMA_PTRACE_SCOPE),
             }
         }
+    }
+
+    /// Makes this process non-dumpable (`PR_SET_DUMPABLE` 0): a process of the
+    /// same user can then neither `ptrace` it nor open its `/proc/PID/mem`,
+    /// `environ`, `fd` or `exe` afterwards. `main` calls it as its first
+    /// statement and hands the result to [`serve`], which refuses the request
+    /// once the writer exists. False: the host does not let the wrapper do it.
+    pub fn protect_process() -> bool {
+        sys::set_undumpable().is_ok()
+    }
+
+    /// Whether Yama restricts `ptrace` and `/proc/PID/mem` to descendants
+    /// (`kernel.yama.ptrace_scope` 1 or higher). Between `execve` and the
+    /// wrapper's `prctl` another process of the run user could open the
+    /// wrapper's `/proc/PID/mem`; with Yama at 1 it may only do that to its
+    /// own descendants, and the program that is running is never an ancestor
+    /// of a queued wrapper. A file that is missing, cannot be read or holds
+    /// anything but a number of 1 or more is "no".
+    pub fn ptrace_restricted(path: &Path) -> bool {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .is_some_and(|scope| scope >= 1)
     }
 
     /// Whether this identity may run anything. Root, as the real or the
@@ -219,7 +251,9 @@ mod linux {
     /// Serves one request: reads it from `input`, runs it, and writes the
     /// response to `out_fd`. Returns true when the run happened and its end
     /// frame was written (the wrapper then exits 0), false otherwise.
-    pub fn serve(cfg: &Config, input: &mut dyn Read, out_fd: RawFd) -> bool {
+    /// `protected` is what [`protect_process`] returned, called before
+    /// anything else; false is refused as soon as the writer exists.
+    pub fn serve(cfg: &Config, input: &mut dyn Read, out_fd: RawFd, protected: bool) -> bool {
         // A non-blocking channel, so a reader that stops reading cannot hold
         // the wrapper past the run's limit (`sys::FdWriter`).
         let _ = sys::set_nonblocking(out_fd);
@@ -231,7 +265,15 @@ mod linux {
         // end frame is out (see `run_one`): it is dropped last, when this
         // function returns and the wrapper exits.
         let mut held: Option<state::UserState> = None;
-        let result = run_one(cfg, input, out_fd, &mut writer, &deadline, &mut held);
+        let result = run_one(
+            cfg,
+            input,
+            out_fd,
+            protected,
+            &mut writer,
+            &deadline,
+            &mut held,
+        );
         // The last frame has the grace to get out, whatever the run did.
         deadline.set(Some(Instant::now() + cfg.grace));
         let ok = match result {
@@ -259,19 +301,26 @@ mod linux {
         cfg: &Config,
         mut input: &mut dyn Read,
         out_fd: RawFd,
+        protected: bool,
         writer: &mut ResponseWriter<sys::FdWriter>,
         deadline: &sys::Deadline,
         held: &mut Option<state::UserState>,
     ) -> Result<ResponseFrame, Stop> {
-        // First of all, before a byte of the request is read: from here on
-        // this process holds the request (the environment values the program
-        // will get, its stdin) while another process of the run user, an
-        // earlier run's program, may be running, and must not be readable by
-        // it through `ptrace` or `/proc/PID/mem`. The closest refusal is
-        // `host_not_prepared`: the host (a kernel or a sandbox) does not let
-        // the wrapper make itself non-dumpable.
-        if sys::set_undumpable().is_err() {
+        // Before a byte of the request is read: `main` made this process
+        // non-dumpable as its first statement (the request this process holds
+        // from here on, the environment values the program will get and its
+        // stdin, must not be readable through `ptrace` or `/proc/PID/mem` by
+        // another process of the run user, an earlier run's program, say).
+        // The closest refusal for a host that does not let it is
+        // `host_not_prepared`.
+        if !protected {
             return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_NOT_PROTECTED).into());
+        }
+        // The time between `execve` and that call is covered by the host: with
+        // Yama's `ptrace_scope` at 1 or more, a process may open another's
+        // `/proc/PID/mem` only if the other is its descendant.
+        if !ptrace_restricted(&cfg.yama_ptrace_scope) {
+            return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_NO_YAMA).into());
         }
         let (uid, euid) = (sys::getuid(), sys::geteuid());
         if let Some(r) = identity_refusal(uid, euid) {
@@ -301,7 +350,7 @@ mod linux {
         // marker, or even an end frame) is not to be trusted, so no run
         // starts while a leftover of the user can be alive. The marker only
         // reports what the sweep found.
-        if !sweep::sweep(cfg, uid) {
+        if !sweep::sweep(cfg, uid, std::process::id()) {
             user.create_marker();
             return Err(Refusal::new(ReasonCode::Unsettled, MSG_UNSETTLED).into());
         }
@@ -326,7 +375,7 @@ mod linux {
                 ),
                 run::Spawned::Aborted(outcome) => outcome,
             };
-        let clean = sweep::sweep(cfg, uid) && outcome.reaped;
+        let clean = sweep::sweep(cfg, uid, std::process::id()) && outcome.reaped;
         if !clean {
             // Best effort, and not a gap when it fails: the next run sweeps
             // before it starts, marker or not.

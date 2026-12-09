@@ -9,7 +9,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use super::linux::{check_request, identity_refusal, resolve_program, serve, Config, FIXED_PATH};
+use super::linux::{
+    check_request, identity_refusal, protect_process, ptrace_restricted, resolve_program, serve,
+    Config, FIXED_PATH,
+};
 use super::sys;
 use crate::frame::{
     EnvVar, ExitStatus, ReasonCode, Request, ResponseFrame, ResponseReader, DEFAULT_OUTPUT_CEILING,
@@ -53,6 +56,10 @@ fn host() -> Host {
     let lock = locks.join(uid().to_string());
     fs::write(&lock, "").unwrap();
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    // Yama as a host that is prepared has it (the kernel's own file is not
+    // what a test depends on).
+    let yama = tmp.path().join("ptrace_scope");
+    fs::write(&yama, "1\n").unwrap();
     let scope = format!(
         "FW_TEST_SCOPE={}-{}",
         std::process::id(),
@@ -67,6 +74,7 @@ fn host() -> Host {
         output_ceiling: DEFAULT_OUTPUT_CEILING,
         sweep_scope: Some(scope.clone().into_bytes()),
         systemd_binaries: Vec::new(),
+        yama_ptrace_scope: yama,
     };
     Host {
         _tmp: tmp,
@@ -156,8 +164,9 @@ impl Reply {
 struct Hooks {
     /// The program's process stops before it reports.
     stall_start: bool,
-    /// Before `spawn` first looks at the child's report.
-    before_report: Option<Box<dyn FnOnce() + Send>>,
+    /// Before `spawn` first looks at the child's report: gets the read end
+    /// of the report pipe and the run's deadline.
+    before_report: Option<Box<dyn FnOnce(RawFd, Instant) + Send>>,
     /// When the supervisor first sees the leader has exited, before it
     /// drains the pipes.
     at_leader_exit: Option<Box<dyn FnOnce() + Send>>,
@@ -197,12 +206,17 @@ fn exchange_with(cfg: &Config, bytes: Vec<u8>, stall_start: bool) -> Reply {
 }
 
 fn exchange_full(cfg: &Config, bytes: Vec<u8>, hooks: Hooks) -> Reply {
+    exchange_as(cfg, bytes, hooks, true)
+}
+
+/// `protected` is what `main` hands `serve`: whether `protect_process` worked.
+fn exchange_as(cfg: &Config, bytes: Vec<u8>, hooks: Hooks, protected: bool) -> Reply {
     let (r, w) = sys::pipe().unwrap();
     let cfg = cfg.clone();
     let server = std::thread::spawn(move || {
         hooks.install();
         let mut input = &bytes[..];
-        let ok = serve(&cfg, &mut input, w.as_raw_fd());
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), protected);
         drop(w);
         ok
     });
@@ -445,6 +459,8 @@ fn the_wrapper_is_not_dumpable_but_the_program_is() {
     // another matter: `execve` makes it dumpable again, and it can read
     // itself. Here the wrapper is this test process, the program's parent.
     let h = host();
+    // What `main` does first of all.
+    assert!(protect_process());
     let reply = run(
         &h,
         &h.sh("cat /proc/self/environ >/dev/null && echo self-ok;                if true < /proc/$PPID/environ 2>/dev/null; then echo parent-readable;                else echo parent-denied; fi;                if true < /proc/$PPID/mem 2>/dev/null; then echo mem-readable;                else echo mem-denied; fi"),
@@ -453,6 +469,68 @@ fn the_wrapper_is_not_dumpable_but_the_program_is() {
     assert_eq!(reply.stdout_text(), "self-ok\nparent-denied\nmem-denied\n");
     // SAFETY: PR_GET_DUMPABLE takes no pointers.
     assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
+}
+
+#[test]
+fn a_host_that_would_not_make_the_wrapper_non_dumpable_is_refused() {
+    // `main` calls `protect_process` first of all and hands the result to
+    // `serve`, which refuses the request once the writer exists.
+    let h = host();
+    let reply = exchange_as(
+        &h.cfg,
+        h.request(&["/bin/true"]).encode().unwrap().to_vec(),
+        Hooks::default(),
+        false,
+    );
+    assert_eq!(reply.refusal(), ReasonCode::HostNotPrepared);
+    assert!(!reply.ok);
+    assert_eq!(h.live_processes(), 0);
+}
+
+#[test]
+fn a_host_without_yama_ptrace_scope_1_is_refused_host_not_prepared() {
+    // Between `execve` and the wrapper's `prctl` the wrapper is dumpable; the
+    // host's Yama setting is what covers that window.
+    let h = host();
+    let scope = &h.cfg.yama_ptrace_scope;
+    for (content, runs) in [
+        ("0\n", false),
+        ("1\n", true),
+        ("2\n", true),
+        ("3", true),
+        ("", false),
+        ("-1\n", false),
+        ("one\n", false),
+    ] {
+        fs::write(scope, content).unwrap();
+        assert_eq!(ptrace_restricted(scope), runs, "{content:?}");
+        let reply = run(&h, &h.request(&["echo", "ran"]));
+        if runs {
+            ended_ok(&reply);
+            assert_eq!(reply.stdout_text(), "ran\n");
+        } else {
+            let ResponseFrame::Refused { reason, message } = &reply.last else {
+                panic!("not a refusal: {:?}", reply.last)
+            };
+            assert_eq!(*reason, ReasonCode::HostNotPrepared, "{content:?}");
+            assert!(message.contains("ptrace_scope"), "{message}");
+            assert!(!reply.ok && reply.stdout.is_empty());
+        }
+    }
+    // A file that is not there, or that cannot be read as one.
+    fs::remove_file(scope).unwrap();
+    assert!(!ptrace_restricted(scope));
+    assert_eq!(
+        run(&h, &h.request(&["true"])).refusal(),
+        ReasonCode::HostNotPrepared
+    );
+    fs::create_dir(scope).unwrap();
+    assert!(!ptrace_restricted(scope));
+    assert_eq!(
+        run(&h, &h.request(&["true"])).refusal(),
+        ReasonCode::HostNotPrepared
+    );
+    assert_eq!(h.live_processes(), 0);
 }
 
 #[test]
@@ -891,7 +969,7 @@ fn output_past_the_ceiling_is_cut_one_byte_over_and_the_run_ended() {
     let bytes = run_bytes(&h, &["yes"]);
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
-        serve(&cfg, &mut input, w.as_raw_fd());
+        serve(&cfg, &mut input, w.as_raw_fd(), true);
     });
     let mut reader = ResponseReader::new(File::from(r), 5000);
     let outcome = loop {
@@ -917,7 +995,7 @@ fn a_closed_channel_ends_the_run() {
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
         let started = Instant::now();
-        let ok = serve(&cfg, &mut input, w.as_raw_fd());
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
         (ok, started.elapsed())
     });
     // Ferrowarden goes away without reading anything.
@@ -938,7 +1016,7 @@ fn a_closed_channel_while_output_is_flowing_ends_the_run() {
     let bytes = run_bytes(&h, &["yes"]);
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
-        serve(&cfg, &mut input, w.as_raw_fd())
+        serve(&cfg, &mut input, w.as_raw_fd(), true)
     });
     // Read a little, then go away.
     let mut file = File::from(r);
@@ -1199,8 +1277,11 @@ fn a_fifo_in_place_of_the_marker_never_holds_the_lock_or_the_refusal() {
 /// A hook for `Hooks::before_report`: waits (bounded) until the program has
 /// installed its TERM trap and said so by touching `ready`, so that a SIGTERM
 /// sent at once finds the trap in place. Then waits `extra` more.
-fn wait_for_ready(ready: std::path::PathBuf, extra: Duration) -> Box<dyn FnOnce() + Send> {
-    Box::new(move || {
+fn wait_for_ready(
+    ready: std::path::PathBuf,
+    extra: Duration,
+) -> Box<dyn FnOnce(RawFd, Instant) + Send> {
+    Box::new(move |_, _| {
         let until = Instant::now() + Duration::from_secs(10);
         while !ready.exists() {
             assert!(Instant::now() < until, "the program never became ready");
@@ -1238,7 +1319,7 @@ fn a_closed_channel_with_an_exec_report_ready_gets_sigterm_and_the_grace() {
     let server = std::thread::spawn(move || {
         hooks.install();
         let mut input = &bytes[..];
-        serve(&cfg, &mut input, w.as_raw_fd())
+        serve(&cfg, &mut input, w.as_raw_fd(), true)
     });
     assert!(!server.join().unwrap(), "there was nobody to tell");
     assert!(done.exists(), "the program was killed, not sent SIGTERM");
@@ -1277,6 +1358,34 @@ fn a_deadline_that_passes_with_an_exec_report_ready_ends_the_program_with_sigter
 }
 
 #[test]
+fn a_program_that_starts_after_its_time_is_up_and_exits_at_once_has_timed_out() {
+    // The deadline has passed when the child's report (the pipe's EOF, the
+    // program exec'd) is looked at, and the program has already exited, so
+    // the supervisor never sees it run. The run is still timed out, with the
+    // program's own exit status.
+    let h = host();
+    let ready = h._tmp.path().join("quick.ready");
+    let mut r = h.sh(&format!("touch {}; exit 3", ready.display()));
+    r.timeout_ms = 100;
+    let hooks = Hooks {
+        // Past the 100 ms of the request, whatever the program's start took.
+        before_report: Some(wait_for_ready(ready, Duration::from_millis(200))),
+        ..Hooks::default()
+    };
+    let reply = exchange_full(&h.cfg, r.encode().unwrap().to_vec(), hooks);
+    let (exit, timed_out, clean) = reply.end();
+    assert!(timed_out && clean && reply.ok);
+    assert_eq!(exit, ExitStatus::Code(3));
+    assert_eq!(h.live_processes(), 0);
+    // An ordinary run, with the same short time, is not timed out.
+    let mut r = h.sh("exit 3");
+    r.timeout_ms = 5_000;
+    let (exit, timed_out, clean) = run(&h, &r).end();
+    assert!(!timed_out && clean);
+    assert_eq!(exit, ExitStatus::Code(3));
+}
+
+#[test]
 fn a_deadline_that_passes_with_a_failure_report_ready_gives_that_refusal() {
     // The same, for a child that failed before it ran anything: its report
     // is the refusal, not a timeout.
@@ -1284,7 +1393,22 @@ fn a_deadline_that_passes_with_a_failure_report_ready_gives_that_refusal() {
     let mut r = h.request(&["/no/such/program"]);
     r.timeout_ms = 100;
     let hooks = Hooks {
-        before_report: Some(Box::new(|| std::thread::sleep(Duration::from_millis(400)))),
+        // Until the child's failure report is in the pipe (looked at, not
+        // read), then until the run's time is up.
+        before_report: Some(Box::new(|report_fd, deadline| {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut p = [sys::pollfd(report_fd, libc::POLLIN)];
+                sys::poll(&mut p, Duration::from_millis(5)).unwrap();
+                if p[0].revents != 0 {
+                    break;
+                }
+                assert!(Instant::now() < until, "the child never reported");
+            }
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })),
         ..Hooks::default()
     };
     let reply = exchange_full(&h.cfg, r.encode().unwrap().to_vec(), hooks);
@@ -1307,19 +1431,16 @@ mod scan {
         root: PathBuf,
         systemd: PathBuf,
         other: PathBuf,
-        me: u32,
     }
 
     const S: &str = "S (sleeping)";
 
-    /// The pid, in a test's tree, of the process that runs the test. A
-    /// made-up tree is written with pids of the test's own choosing, and the
-    /// real pid of the test process could be any of them: every pid goes
-    /// through `Fake::real`, which gives this process its real pid and
-    /// moves a made-up one that happens to equal it out of the way.
+    /// The pid of the process that runs the sweep, in a test's tree. A
+    /// made-up tree is written with pids of the test's own choosing, so the
+    /// sweep is told which one is "this process" (`leftovers`' `me`) and the
+    /// real pid of the test process, which could be any of them (init's, in a
+    /// container), does not matter.
     const ME: u32 = u32::MAX;
-    /// Where a made-up pid that equals the real one is moved to.
-    const MOVED: u32 = 2_000_000_000;
 
     fn fake() -> Fake {
         let mut h = host();
@@ -1334,13 +1455,11 @@ mod scan {
         h.cfg.proc_root = root.clone();
         h.cfg.sweep_scope = None;
         h.cfg.systemd_binaries = vec![systemd.clone(), h._tmp.path().join("no-such-systemd")];
-        let me = std::process::id();
         let f = Fake {
             h,
             root,
             systemd,
             other,
-            me,
         };
         f.add(1, 0, 0, S, "init");
         f.add(99, 1, 0, S, "sshd");
@@ -1348,36 +1467,12 @@ mod scan {
     }
 
     impl Fake {
-        /// The real pid of a made-up one (`ME` is this process): a made-up
-        /// pid that equals the real one is moved out of the way.
-        fn real(&self, n: u32) -> u32 {
-            if n == ME {
-                self.me
-            } else if n == self.me {
-                n + MOVED
-            } else {
-                n
-            }
-        }
-
-        /// The made-up pid for a real one: the inverse of `real`.
-        fn made_up(&self, pid: u32) -> u32 {
-            if pid == self.me {
-                ME
-            } else if pid == self.me + MOVED {
-                self.me
-            } else {
-                pid
-            }
-        }
-
         fn add(&self, pid: u32, ppid: u32, uid: u32, state: &str, comm: &str) {
             self.add_started(pid, ppid, uid, state, comm, 1000);
         }
 
         /// A process with the start time `start` (`stat`, field 22).
         fn add_started(&self, pid: u32, ppid: u32, uid: u32, state: &str, comm: &str, start: u64) {
-            let (pid, ppid) = (self.real(pid), self.real(ppid));
             let dir = self.root.join(pid.to_string());
             fs::create_dir_all(&dir).unwrap();
             fs::write(
@@ -1405,7 +1500,7 @@ mod scan {
         }
 
         fn exe(&self, pid: u32, exe: &Path) {
-            symlink(exe, self.root.join(self.real(pid).to_string()).join("exe")).unwrap();
+            symlink(exe, self.root.join(pid.to_string()).join("exe")).unwrap();
         }
 
         /// This process, in its own SSH session: root `sshd` (99) > session
@@ -1423,7 +1518,7 @@ mod scan {
         fn task(&self, pid: u32, tid: u32, state: &str) {
             let dir = self
                 .root
-                .join(self.real(pid).to_string())
+                .join(pid.to_string())
                 .join("task")
                 .join(tid.to_string());
             fs::create_dir_all(&dir).unwrap();
@@ -1435,13 +1530,15 @@ mod scan {
             .unwrap();
         }
 
-        /// The made-up pids of what the sweep would kill, in order.
+        /// One pass of the scan, as this process (`ME`).
+        fn pass(&self) -> sweep::Pass {
+            sweep::leftovers(&self.h.cfg, uid(), ME).expect("a complete scan")
+        }
+
+        /// The pids of what the sweep would kill, sorted (the scan lists
+        /// them in no order a test should rely on).
         fn found(&self) -> Vec<u32> {
-            let mut v: Vec<u32> = sweep::leftovers(&self.h.cfg, uid())
-                .expect("a complete scan")
-                .into_iter()
-                .map(|l| self.made_up(l.pid))
-                .collect();
+            let mut v: Vec<u32> = self.pass().found.into_iter().map(|l| l.pid).collect();
             v.sort_unstable();
             v
         }
@@ -1529,12 +1626,15 @@ mod scan {
         let f = fake();
         f.own_session(false);
         // Directly in another channel and not a wrapper: the channel process
-        // itself, with a child (and no wrapper anywhere below), and a shell
-        // with a plain program under it.
+        // itself is exempt (the stage of a queued run before its wrapper
+        // starts), but its two children are not on a single line from it, so
+        // they are swept. The same for a shell with two plain programs.
         f.user(140, 100, "sleep");
         f.user(141, 140, "sleep-child");
+        f.user(142, 140, "sleep-child");
         f.user(150, 100, "bash");
         f.user(151, 150, "sleep");
+        f.user(152, 150, "sleep");
         // A queued wrapper under its shell, which is exempt, next to a
         // sibling that is not a wrapper (swept).
         f.user(160, 100, "bash");
@@ -1544,7 +1644,59 @@ mod scan {
         f.user(170, 100, "bash");
         f.user(171, 170, "bash");
         f.user(172, 171, "ferrowarden-exec");
-        assert_eq!(f.found(), [140, 141, 150, 151, 162]);
+        assert_eq!(f.found(), [141, 142, 151, 152, 162]);
+    }
+
+    #[test]
+    fn a_channel_whose_wrapper_has_not_started_yet_is_exempt_down_a_single_line() {
+        let f = fake();
+        f.own_session(false);
+        // `sshd` has forked the channel's process and it has not executed the
+        // wrapper: it still has `sshd`'s name, and no child.
+        f.user(120, 100, "sshd-session");
+        // The shell that runs the forced command, before it starts anything.
+        f.user(130, 100, "bash");
+        // A shell below a shell, about to start the wrapper.
+        f.user(140, 100, "bash");
+        f.user(141, 140, "bash");
+        f.user(142, 141, "sh");
+        // A dead child does not count as a second one.
+        f.user(150, 100, "bash");
+        f.add(151, 150, uid(), "Z (zombie)", "gone");
+        f.user(152, 150, "sh");
+        // Two children: both swept (and so is what is below them), the
+        // channel process stays.
+        f.user(160, 100, "bash");
+        f.user(161, 160, "sleep");
+        f.user(162, 160, "sleep");
+        f.user(163, 161, "sleep-child");
+        // A wrapper ends the line: its child is swept, and so is what is
+        // below that.
+        f.user(170, 100, "bash");
+        f.user(171, 170, "ferrowarden-exec");
+        f.user(172, 171, "its-child");
+        f.user(173, 172, "its-grandchild");
+        // A wrapper that is a leaf is exempt, as before.
+        f.user(180, 100, "bash");
+        f.user(181, 180, "ferrowarden-exec");
+        assert_eq!(f.found(), [161, 162, 163, 172, 173]);
+    }
+
+    #[test]
+    fn the_single_line_rule_does_not_reach_our_own_channel_or_what_is_not_in_one() {
+        let f = fake();
+        f.own_session(true);
+        // Our own channel process (the shell, 101) is a channel of this run
+        // with a single child (this process): a stray of its is swept, not
+        // exempted by the single-line rule.
+        f.user(111, 101, "leftover");
+        // Not in any channel: a lone process of init's.
+        f.user(500, 1, "bash");
+        // A line that starts under a process that is not a channel process
+        // (a daemon's child) is not one.
+        f.user(510, 1, "daemon");
+        f.user(511, 510, "sh");
+        assert_eq!(f.found(), [111, 500, 510, 511]);
     }
 
     #[test]
@@ -1553,13 +1705,19 @@ mod scan {
         f.own_session(false);
         // The kernel's `Name:` holds 15 bytes at most; ours is longer in the
         // made-up tree, and a real status is already cut.
+        // A wrapper ends the single line below its channel: its child is
+        // swept. What is not a wrapper does not: its only child is exempt.
         f.user(120, 100, "ferrowarden-exe");
+        f.user(121, 120, "child");
         // Another name that starts the same way is not one.
         f.user(130, 100, "ferrowarden-ex");
+        f.user(131, 130, "child");
         f.user(140, 100, "xferrowarden-exe");
+        f.user(141, 140, "child");
         // Another user's `ferrowarden-exe` is not of the run user's.
         f.add(150, 100, uid() + 1, S, "ferrowarden-exe");
-        assert_eq!(f.found(), [130, 140]);
+        f.user(151, 150, "child");
+        assert_eq!(f.found(), [121, 151]);
     }
 
     #[test]
@@ -1743,21 +1901,36 @@ mod scan {
         // leftover.
         f.user(301, ME, "b");
         fs::remove_file(f.root.join("301/stat")).unwrap();
-        let v = sweep::leftovers(&f.h.cfg, uid()).unwrap();
+        let pass = f.pass();
         assert_eq!(
-            v,
+            pass.found,
             [sweep::Leftover {
-                pid: f.real(300),
+                pid: 300,
                 start: 4242
             }]
         );
+        // What ended between the two reads is not a leftover, and the pass
+        // says so: it is not a quiet one.
+        assert!(pass.vanished);
         // A `comm` with spaces and parentheses does not shift the fields.
         f.add_started(302, ME, uid(), S, "a) S 1 (b c", 777);
-        let v = sweep::leftovers(&f.h.cfg, uid()).unwrap();
-        assert_eq!(v.iter().map(|l| l.start).collect::<Vec<_>>(), [4242, 777]);
+        let found: std::collections::HashSet<_> = f.pass().found.into_iter().collect();
+        assert_eq!(
+            found,
+            std::collections::HashSet::from([
+                sweep::Leftover {
+                    pid: 300,
+                    start: 4242
+                },
+                sweep::Leftover {
+                    pid: 302,
+                    start: 777
+                },
+            ])
+        );
         // A `stat` that cannot be read or parsed is an incomplete scan.
         fs::write(f.root.join("302/stat"), "302 (x) S 1\n").unwrap();
-        assert_eq!(sweep::leftovers(&f.h.cfg, uid()), Err(Incomplete));
+        assert_eq!(sweep::leftovers(&f.h.cfg, uid(), ME), Err(Incomplete));
     }
 
     #[test]
@@ -1808,18 +1981,82 @@ mod scan {
         // A status that cannot be read for another reason is.
         fs::create_dir(f.root.join("901")).unwrap();
         fs::create_dir(f.root.join("901/status")).unwrap();
-        assert_eq!(sweep::leftovers(&f.h.cfg, u), Err(Incomplete));
-        assert!(!sweep::sweep(&f.h.cfg, u));
+        assert_eq!(sweep::leftovers(&f.h.cfg, u, ME), Err(Incomplete));
+        assert!(!sweep::sweep(&f.h.cfg, u, ME));
         // So is a /proc that cannot be opened.
         let mut h = host();
         h.cfg.proc_root = h._tmp.path().join("no-proc-here");
-        assert_eq!(sweep::leftovers(&h.cfg, u), Err(Incomplete));
-        assert!(!sweep::sweep(&h.cfg, u));
+        assert_eq!(sweep::leftovers(&h.cfg, u, ME), Err(Incomplete));
+        assert!(!sweep::sweep(&h.cfg, u, ME));
         // And a status without the fields we need.
         let f = fake();
         fs::create_dir(f.root.join("902")).unwrap();
         fs::write(f.root.join("902/status"), "Name:\tx\n").unwrap();
-        assert_eq!(sweep::leftovers(&f.h.cfg, u), Err(Incomplete));
+        assert_eq!(sweep::leftovers(&f.h.cfg, u, ME), Err(Incomplete));
+    }
+
+    #[test]
+    fn a_sweep_is_clean_only_after_a_pass_that_saw_nothing_vanish() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let u = uid();
+        // Nothing there, nothing vanishing: the first pass is quiet.
+        let f = fake();
+        let passes = Rc::new(Cell::new(0usize));
+        let counter = passes.clone();
+        sweep::AFTER_SCAN.with(|h| *h.borrow_mut() = Some(Box::new(move |n| counter.set(n))));
+        assert!(sweep::sweep(&f.h.cfg, u, ME));
+        assert_eq!(passes.get(), 1);
+        // A process that ended since the listing (a directory with no files)
+        // makes a pass not quiet, even though it found nothing to kill: it
+        // could have forked just before. The next pass is the quiet one.
+        let gone = f.root.join("900");
+        fs::create_dir(&gone).unwrap();
+        let (counter, dir) = (passes.clone(), gone.clone());
+        sweep::AFTER_SCAN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |n| {
+                counter.set(n);
+                if n == 1 {
+                    fs::remove_dir(&dir).unwrap();
+                }
+            }));
+        });
+        assert!(sweep::sweep(&f.h.cfg, u, ME));
+        assert_eq!(passes.get(), 2);
+        // If something vanishes on every pass, the passes are bounded, and
+        // the sweep is not clean.
+        fs::create_dir(&gone).unwrap();
+        let counter = passes.clone();
+        sweep::AFTER_SCAN.with(|h| *h.borrow_mut() = Some(Box::new(move |n| counter.set(n))));
+        assert!(!sweep::sweep(&f.h.cfg, u, ME));
+        assert_eq!(passes.get(), sweep::PASSES);
+        sweep::AFTER_SCAN.with(|h| *h.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_process_of_another_user_that_ended_mid_read_does_not_spoil_a_pass() {
+        let f = fake();
+        f.own_session(false);
+        // Another user's process whose `stat` is not read at all (only the
+        // run user's are), so there is nothing to vanish.
+        f.add(400, 1, uid() + 1, S, "other");
+        assert!(!f.pass().vanished);
+        assert!(sweep::sweep(&f.h.cfg, uid(), ME));
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_read_through_the_directory_of_the_old_process() {
+        let f = fake();
+        f.add_started(300, 1, uid(), S, "old", 10);
+        let dir = sweep::open_proc_dir(&f.root, 300).unwrap().unwrap();
+        // The process ends and its pid goes to another one.
+        fs::remove_dir_all(f.root.join("300")).unwrap();
+        f.add_started(300, 1, uid(), S, "new", 20);
+        assert_eq!(sweep::read_at(&dir, c"status"), Ok(None));
+        assert_eq!(sweep::read_at(&dir, c"stat"), Ok(None));
+        // A fresh open reads the new one.
+        let fresh = sweep::open_proc_dir(&f.root, 300).unwrap().unwrap();
+        assert!(sweep::read_at(&fresh, c"stat").unwrap().is_some());
     }
 
     #[test]
@@ -1868,7 +2105,7 @@ fn a_child_stuck_before_it_reports_does_not_outlast_a_closed_channel() {
         super::run::STALL_START.with(|s| s.set(true));
         let mut input = &bytes[..];
         let started = Instant::now();
-        let ok = serve(&cfg, &mut input, w.as_raw_fd());
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
         (ok, started.elapsed())
     });
     std::thread::sleep(Duration::from_millis(300));
@@ -1897,7 +2134,7 @@ fn a_reader_that_stops_mid_frame_gets_nothing_after_the_partial_frame() {
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
         let started = Instant::now();
-        let ok = serve(&cfg, &mut input, w.as_raw_fd());
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
         drop(w);
         (ok, started.elapsed())
     });
@@ -1957,7 +2194,7 @@ fn a_hung_up_channel_does_not_make_the_supervisor_spin() {
         super::run::LOOPS.with(|n| n.set(0));
         let mut input = &bytes[..];
         let started = Instant::now();
-        serve(&cfg, &mut input, w.as_raw_fd());
+        serve(&cfg, &mut input, w.as_raw_fd(), true);
         (super::run::LOOPS.with(|n| n.get()), started.elapsed())
     });
     std::thread::sleep(Duration::from_millis(300));
@@ -1985,7 +2222,7 @@ fn a_stalled_write_ends_the_run_with_sigterm_and_the_grace() {
     let cfg = h.cfg.clone();
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
-        let ok = serve(&cfg, &mut input, w.as_raw_fd());
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
         drop(w);
         ok
     });

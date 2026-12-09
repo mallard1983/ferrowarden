@@ -70,7 +70,9 @@ pub fn account(uid: u32) -> Option<Account> {
 /// `environ`, `fd` or `exe`. The wrapper holds a request it has decoded (its
 /// environment values, its stdin) in memory from the moment it reads it,
 /// possibly for a long wait for the lock, while the previous run's program
-/// (of the same uid) may be running. The program the wrapper starts is not
+/// (of the same uid) may be running. `main` calls this first of all; the time
+/// from `execve` to the call is covered by the host (Yama's `ptrace_scope`,
+/// docs/ferrowarden-exec.md). The program the wrapper starts is not
 /// affected: `execve` of an ordinary (not set-id) file makes a process
 /// dumpable again.
 pub fn set_undumpable() -> io::Result<()> {

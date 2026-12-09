@@ -38,6 +38,10 @@ pub struct Child {
     stdin: Option<OwnedFd>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
+    /// The child's report came in after the run's deadline: the program's
+    /// time was up when it started, so the run is timed out whatever else
+    /// happens (the leader may exit before the supervisor's first look).
+    startup_expired: bool,
 }
 
 #[cfg(test)]
@@ -54,14 +58,19 @@ thread_local! {
     pub static STALL_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The hook of `BEFORE_REPORT`: the report pipe's read end and the deadline.
+#[cfg(test)]
+pub type BeforeReport = Box<dyn FnOnce(RawFd, Instant)>;
+
 #[cfg(test)]
 thread_local! {
     /// Called once, in this thread, after the fork and before `spawn` first
     /// looks at the child's report: lets a test hold the wrapper until the
     /// child has exec'd and done what the test needs of it (and, if it
     /// likes, until the run's time is up), so the report and a closed
-    /// channel can be ready in the same poll.
-    pub static BEFORE_REPORT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    /// channel can be ready in the same poll. It gets the read end of the
+    /// report pipe (to look at, not to read) and the run's deadline.
+    pub static BEFORE_REPORT: std::cell::RefCell<Option<BeforeReport>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -282,7 +291,7 @@ pub fn spawn(
 
     #[cfg(test)]
     if let Some(hook) = BEFORE_REPORT.with(|h| h.borrow_mut().take()) {
-        hook();
+        hook(report_r.as_raw_fd(), deadline);
     }
 
     // The child's report: nothing (the pipe closes on a successful exec), or
@@ -297,9 +306,12 @@ pub fn spawn(
     // report is killed outright.
     let mut report = [0u8; 5];
     let mut got = 0;
+    // The deadline had passed when the last look at the report began.
+    let mut late = false;
     while got < report.len() {
         let now = Instant::now();
         let expired = now >= deadline;
+        late = expired;
         let abort = |timed_out: bool| {
             let reaped = kill_and_reap(pid, cfg.grace);
             Ok(Spawned::Aborted(RunOutcome {
@@ -359,6 +371,7 @@ pub fn spawn(
         stdin: Some(in_w),
         stdout: Some(out_r),
         stderr: Some(err_r),
+        startup_expired: late,
     }))
 }
 
@@ -636,7 +649,10 @@ fn supervise_run(
         child.stdin = None;
     }
     let mut kill = Kill::None;
-    let mut timed_out = false;
+    // A program that started after its time was up has timed out, whatever
+    // the supervisor sees next (the leader may already have exited).
+    let startup_expired = child.startup_expired;
+    let mut timed_out = startup_expired;
     // The leader has exited (and is still unreaped).
     let mut exited = false;
 
@@ -740,7 +756,7 @@ fn supervise_run(
                 if stop {
                     if exited && !group_alive(cfg, child.pid) {
                         // Nothing is left to signal.
-                        timed_out = false;
+                        timed_out = startup_expired;
                         break;
                     }
                     // The grace starts when the signal goes out, not when
