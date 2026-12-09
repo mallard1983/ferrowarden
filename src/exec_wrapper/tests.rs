@@ -70,7 +70,6 @@ fn host() -> Host {
         proc_root: "/proc".into(),
         output_ceiling: DEFAULT_OUTPUT_CEILING,
         sweep_scope: Some(scope.clone().into_bytes()),
-        systemd_binaries: Vec::new(),
         request_read_limit: Duration::from_secs(30),
     };
     Host {
@@ -2008,12 +2007,11 @@ mod scan {
     use super::super::sweep::{self, Incomplete};
     use super::*;
 
-    /// A made-up `/proc`, with a made-up `systemd` executable and one that is
-    /// not. Pid 1 is root's; 99 is a root `sshd`.
+    /// A made-up `/proc`, with a made-up executable to point `exe` at. Pid 1
+    /// is root's; 99 is a root `sshd`.
     struct Fake {
         h: Host,
         root: PathBuf,
-        systemd: PathBuf,
         other: PathBuf,
     }
 
@@ -2030,21 +2028,11 @@ mod scan {
         let mut h = host();
         let root = h._tmp.path().join("fakeproc");
         fs::create_dir(&root).unwrap();
-        let mk = |n: &str| {
-            let p = h._tmp.path().join(n);
-            fs::write(&p, n).unwrap();
-            p
-        };
-        let (systemd, other) = (mk("systemd"), mk("other"));
+        let other = h._tmp.path().join("other");
+        fs::write(&other, "other").unwrap();
         h.cfg.proc_root = root.clone();
         h.cfg.sweep_scope = None;
-        h.cfg.systemd_binaries = vec![systemd.clone(), h._tmp.path().join("no-such-systemd")];
-        let f = Fake {
-            h,
-            root,
-            systemd,
-            other,
-        };
+        let f = Fake { h, root, other };
         f.add(1, 0, 0, S, "init");
         f.add(99, 1, 0, S, "sshd");
         f
@@ -2076,6 +2064,16 @@ mod scan {
                 ),
             )
             .unwrap();
+            // A login session's scope, as a process of one has it (cgroup v2).
+            self.cgroup(
+                pid,
+                &format!("0::/user.slice/user-{uid}.slice/session-1.scope\n"),
+            );
+        }
+
+        /// The content of the process's `cgroup` file.
+        fn cgroup(&self, pid: u32, text: &str) {
+            fs::write(self.root.join(pid.to_string()).join("cgroup"), text).unwrap();
         }
 
         /// A process of the run user that is not a zombie.
@@ -2463,34 +2461,163 @@ mod scan {
     }
 
     #[test]
-    fn the_user_manager_and_its_pam_helper_are_exempt_and_nothing_under_it() {
-        let mut f = fake();
+    fn nothing_is_exempt_for_looking_like_the_user_manager() {
+        let f = fake();
         f.own_session(false);
+        // The user manager, its helper and its services: all swept. A name
+        // or an executable is the process's to set, so none is spared.
         f.user(700, 1, "systemd");
-        f.exe(700, &f.systemd);
         f.user(701, 700, "(sd-pam)");
-        // Services of the manager are swept: run users have no lingering
-        // user services.
         f.user(702, 700, "dbus-daemon");
         f.user(703, 702, "(sd-pam)");
         // The same name under something else.
         f.user(710, 1, "daemon");
         f.user(711, 710, "(sd-pam)");
-        // The manager's executable, but not as init's child.
         f.user(720, 710, "systemd");
-        f.exe(720, &f.systemd);
-        // Init's child with another executable, or none readable.
         f.user(730, 1, "systemd");
         f.exe(730, &f.other);
-        f.user(731, 1, "systemd");
-        assert_eq!(f.found(), [702, 703, 710, 711, 720, 730, 731]);
-        // A `systemd` the expected owner does not own is not one.
-        f.h.cfg.state_owner = uid() + 1;
-        assert_eq!(f.found(), [700, 701, 702, 703, 710, 711, 720, 730, 731]);
-        // Nor is a directory, or a path that is not there.
-        f.h.cfg.state_owner = uid();
-        f.h.cfg.systemd_binaries = vec![f.h._tmp.path().to_path_buf(), "/no/such".into()];
-        assert_eq!(f.found(), [700, 701, 702, 703, 710, 711, 720, 730, 731]);
+        assert_eq!(f.found(), [700, 701, 702, 703, 710, 711, 720, 730]);
+    }
+
+    /// The cgroup of a process the user manager started (cgroup v2).
+    fn manager_cgroup(uid: u32) -> String {
+        format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/init.scope\n")
+    }
+
+    fn manager_present(f: &Fake) -> Result<bool, Incomplete> {
+        sweep::user_manager_present(&f.h.cfg, uid())
+    }
+
+    #[test]
+    fn a_user_manager_is_a_process_of_the_user_in_its_cgroup() {
+        let f = fake();
+        f.own_session(false);
+        assert_eq!(manager_present(&f), Ok(false));
+        // A session scope, and the user's other cgroups, are not it.
+        f.user(500, 1, "app");
+        f.cgroup(500, "0::/user.slice/user-1.slice/session-4.scope\n");
+        f.user(501, 1, "app");
+        f.cgroup(501, "0::/system.slice/ssh.service\n");
+        f.user(502, 1, "app");
+        f.cgroup(502, "");
+        assert_eq!(manager_present(&f), Ok(false));
+        // Another user's manager is not this user's.
+        f.add(600, 1, uid() + 1, S, "systemd");
+        f.cgroup(600, &manager_cgroup(uid() + 1));
+        f.add(601, 1, uid() + 1, S, "systemd");
+        f.cgroup(601, &manager_cgroup(uid()));
+        assert_eq!(manager_present(&f), Ok(false));
+        // A user whose id starts with ours is not ours either.
+        f.user(602, 1, "systemd");
+        f.cgroup(602, &format!("0::/user.slice/user@{}1.service/x\n", uid()));
+        assert_eq!(manager_present(&f), Ok(false));
+        // A zombie of the manager is dead.
+        f.add(603, 1, uid(), "Z (zombie)", "systemd");
+        f.cgroup(603, &manager_cgroup(uid()));
+        assert_eq!(manager_present(&f), Ok(false));
+        // A process of the user in the manager's cgroup (v2).
+        f.user(700, 1, "dbus-daemon");
+        f.cgroup(700, &manager_cgroup(uid()));
+        assert_eq!(manager_present(&f), Ok(true));
+    }
+
+    #[test]
+    fn a_user_manager_is_found_by_any_cgroup_line_and_not_by_a_name() {
+        // Version 1: one line per hierarchy, the manager's in any of them.
+        let f = fake();
+        f.own_session(false);
+        f.user(700, 1, "app");
+        let u = uid();
+        f.cgroup(
+            700,
+            &format!(
+                "12:cpu:/user.slice\n1:name=systemd:/user.slice/user-{u}.slice/user@{u}.service/app.slice/x.service\n0::/\n"
+            ),
+        );
+        assert_eq!(manager_present(&f), Ok(true));
+        // A leftover that is named `systemd`, is init's child and has the
+        // executable of a real one, but sits in a session scope: it cannot
+        // put itself in the manager's cgroup, so it is not one.
+        let f = fake();
+        f.own_session(false);
+        f.user(710, 1, "systemd");
+        f.user(711, 710, "(sd-pam)");
+        f.exe(710, &f.other);
+        assert_eq!(manager_present(&f), Ok(false));
+        // The text the cgroup path is matched in is the path, not the
+        // controllers field.
+        f.user(712, 1, "app");
+        f.cgroup(712, &format!("1:name=/user@{u}.service/:/\n"));
+        assert_eq!(manager_present(&f), Ok(false));
+    }
+
+    #[test]
+    fn a_user_manager_scan_that_cannot_be_completed_is_not_no_manager() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fake();
+        f.own_session(false);
+        f.user(500, 1, "app");
+        // A `cgroup` that cannot be read (as it would not be on a host where
+        // the read fails for a reason other than the process ending).
+        let path = f.root.join("500").join("cgroup");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(manager_present(&f), Err(Incomplete));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        // One whose `cgroup` is gone has ended meanwhile: ignored.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(manager_present(&f), Ok(false));
+        // A `/proc` that cannot be listed.
+        let mut g = fake();
+        g.h.cfg.proc_root = g.h._tmp.path().join("absent");
+        assert_eq!(manager_present(&g), Err(Incomplete));
+    }
+
+    /// A run on a host where the run user has a user manager (a made-up
+    /// `/proc` for the check; the program writes a file, to show it did not
+    /// run).
+    fn run_with_manager(f: &Fake) -> (Reply, bool) {
+        let out = f.h._tmp.path().join("ran");
+        let req = f.h.sh(&format!("touch {}", out.display()));
+        let reply = run(&f.h, &req);
+        (reply, out.exists())
+    }
+
+    #[test]
+    fn a_run_user_with_a_user_manager_is_refused_before_anything_runs() {
+        let f = fake();
+        f.own_session(false);
+        // Something the sweep would kill: it is not swept on a host that is
+        // not prepared.
+        f.user(800, 1, "leftover");
+        f.user(700, 1, "systemd");
+        f.cgroup(700, &manager_cgroup(uid()));
+        let (reply, ran) = run_with_manager(&f);
+        let ResponseFrame::Refused { reason, message } = &reply.last else {
+            panic!("not a refusal: {:?}", reply.last);
+        };
+        assert_eq!(*reason, ReasonCode::HostNotPrepared);
+        assert_eq!(
+            message,
+            "the run user has a systemd user manager: exclude the account from pam_systemd and do not enable linger for it"
+        );
+        assert!(!reply.ok && !ran);
+        assert!(f.root.join("800").exists(), "nothing was swept");
+    }
+
+    #[test]
+    fn a_user_manager_scan_that_cannot_be_completed_refuses_the_run_unsettled() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fake();
+        f.own_session(false);
+        f.user(500, 1, "app");
+        fs::set_permissions(
+            f.root.join("500").join("cgroup"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let (reply, ran) = run_with_manager(&f);
+        assert_eq!(reply.refusal(), ReasonCode::Unsettled);
+        assert!(!ran);
     }
 
     #[test]

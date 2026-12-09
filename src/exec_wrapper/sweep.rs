@@ -44,10 +44,13 @@
 //!   is swept. This process's own descendants reach this process first: they
 //!   are never exempt, and neither is a process that reaches this run's
 //!   channel process without passing through this process. A session root is
-//!   exempt itself;
-//! - the user's systemd user manager, if there is one: a process whose
-//!   parent is pid 1 and whose executable is the root-owned `systemd`, and
-//!   its direct child `(sd-pam)`. Nothing else under the manager is exempt.
+//!   exempt itself.
+//!
+//! Nothing else is spared, a systemd user manager and what it runs included: a
+//! name can be set by the process, so the manager and its `(sd-pam)` helper
+//! cannot be told from a program that took their names. A run user must have
+//! no user manager at all, which [`user_manager_present`] checks before every
+//! run.
 //!
 //! A session root is a process whose real uid is the run user's and whose
 //! **parent has real uid 0 and a `comm` starting with `sshd`** (`sshd`,
@@ -86,7 +89,6 @@ use std::ffi::CStr;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
@@ -369,25 +371,6 @@ fn scan(root: &Path, uid: u32) -> Result<(HashMap<u32, Proc>, bool), Incomplete>
     Ok((all, vanished))
 }
 
-/// The device and inode of what `pid` is running.
-fn exe_id(root: &Path, pid: u32) -> Option<(u64, u64)> {
-    fs::metadata(root.join(pid.to_string()).join("exe"))
-        .ok()
-        .map(|m| (m.dev(), m.ino()))
-}
-
-/// The systemd binaries this host has: configured paths that exist, are
-/// regular files and are owned by `Config::state_owner` (root, outside the
-/// tests).
-fn systemd_binaries(cfg: &Config) -> Vec<(u64, u64)> {
-    cfg.systemd_binaries
-        .iter()
-        .filter_map(|p| fs::metadata(p).ok())
-        .filter(|m| m.is_file() && m.uid() == cfg.state_owner)
-        .map(|m| (m.dev(), m.ino()))
-        .collect()
-}
-
 /// Whether the process's environment holds exactly `entry` (`NAME=value`).
 /// Used only by the tests' scoped sweep.
 fn has_env_entry(root: &Path, pid: u32, entry: &[u8]) -> bool {
@@ -489,20 +472,6 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
         (Some(_), n) if n >= 2 => Some(own_chain[n - 2]),
         _ => None,
     };
-
-    // The user's systemd user manager and its `(sd-pam)`.
-    let systemd = systemd_binaries(cfg);
-    let init_is_root = all.get(&1).is_some_and(|p| p.uid == 0);
-    let managers: HashSet<u32> = all
-        .iter()
-        .filter(|(pid, p)| {
-            p.uid == uid
-                && p.ppid == 1
-                && init_is_root
-                && exe_id(root, **pid).is_some_and(|id| systemd.contains(&id))
-        })
-        .map(|(pid, _)| *pid)
-        .collect();
 
     // Where each process's ancestry leads, filled in along each walk, so the
     // whole classification is linear in the number of processes.
@@ -630,10 +599,7 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
     let mut out = Vec::new();
     for pid in candidates {
         let p = &all[&pid];
-        if own_set.contains(&pid)
-            || managers.contains(&pid)
-            || (p.comm == "(sd-pam)" && managers.contains(&p.ppid))
-        {
+        if own_set.contains(&pid) {
             continue;
         }
         // Another live SSH session of the user, or another channel of ours (a
@@ -665,6 +631,62 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
         found: out,
         vanished,
     })
+}
+
+/// Whether a path of a `cgroup` file (`hierarchy:controllers:path`, one line
+/// per hierarchy; `0::/path` on cgroup v2) lies inside the systemd user
+/// manager's own cgroup of `uid`: `.../user@<uid>.service/...`.
+fn in_user_manager_cgroup(cgroup: &[u8], uid: u32) -> bool {
+    let needle = format!("/user@{uid}.service/");
+    String::from_utf8_lossy(cgroup).lines().any(|line| {
+        line.splitn(3, ':')
+            .nth(2)
+            .is_some_and(|path| path.contains(&needle))
+    })
+}
+
+/// Whether the run user has a systemd user manager: a live process of the
+/// user in the cgroup `user@<uid>.service`, which systemd makes for it. The
+/// cgroup cannot be faked: moving a process into it takes write access to the
+/// `cgroup.procs` of the common ancestor, which belongs to root, so a process
+/// is in it only if systemd put it there. A name or an executable can be set
+/// by the process; this cannot. Each process's `cgroup` is read through the
+/// same opened `/proc/PID` as its `status`, so the user and the cgroup are of
+/// one process. A process that ends meanwhile is ignored; a scan that cannot
+/// be completed is `Incomplete`, not "no manager".
+pub(super) fn user_manager_present(cfg: &Config, uid: u32) -> Result<bool, Incomplete> {
+    let root = cfg.proc_root.as_path();
+    for entry in fs::read_dir(root).map_err(|_| Incomplete)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) if gone(&e) => continue,
+            Err(_) => return Err(Incomplete),
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(dir) = open_proc_dir(root, pid)? else {
+            continue;
+        };
+        let Some(status) = read_at(&dir, c"status")? else {
+            continue;
+        };
+        let p = parse_status(&status)?;
+        if p.uid != uid || (p.zombie && !some_task_alive(root, pid)?) {
+            continue;
+        }
+        let Some(cgroup) = read_at(&dir, c"cgroup")? else {
+            continue;
+        };
+        if in_user_manager_cgroup(&cgroup, uid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether any process of the process group `pgid` is alive: one that is not

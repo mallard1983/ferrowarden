@@ -70,6 +70,8 @@ const MSG_BUSY: &str = "another run of this user is in progress";
 #[cfg(target_os = "linux")]
 const MSG_UNSETTLED: &str = "processes of an earlier run are still alive";
 #[cfg(target_os = "linux")]
+const MSG_USER_MANAGER: &str = "the run user has a systemd user manager: exclude the account from pam_systemd and do not enable linger for it";
+#[cfg(target_os = "linux")]
 const MSG_NOT_FOUND: &str = "the program was not found";
 #[cfg(target_os = "linux")]
 const MSG_EXEC_FAILED: &str = "the program could not be started";
@@ -90,7 +92,7 @@ mod linux {
     use super::{names, run, sweep, sys, Refusal};
     use super::{
         MSG_BAD_REQUEST, MSG_BUSY, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED,
-        MSG_NOT_PROTECTED, MSG_STARTED_READABLE, MSG_UID0, MSG_UNSETTLED,
+        MSG_NOT_PROTECTED, MSG_STARTED_READABLE, MSG_UID0, MSG_UNSETTLED, MSG_USER_MANAGER,
     };
     use crate::frame::{
         ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, DEFAULT_OUTPUT_CEILING,
@@ -108,9 +110,6 @@ mod linux {
         "/sbin",
         "/bin",
     ];
-    /// Where the `systemd` that runs a user manager lives, by distribution.
-    /// Fixed in the binary.
-    pub const SYSTEMD_BINARIES: [&str; 2] = ["/usr/lib/systemd/systemd", "/lib/systemd/systemd"];
     /// The time allowed to read the request, in all. A client that sends part
     /// of it and keeps the channel open is refused `bad_request` at the limit.
     pub const REQUEST_READ_LIMIT: Duration = Duration::from_secs(30);
@@ -138,10 +137,6 @@ mod linux {
         /// never kill another process of the user running the tests. `main`
         /// leaves it unset.
         pub sweep_scope: Option<Vec<u8>>,
-        /// The `systemd` binaries whose user manager the sweep leaves alone.
-        /// Only those that exist, are regular files and belong to
-        /// `state_owner` are used. Tests name their own.
-        pub systemd_binaries: Vec<PathBuf>,
         /// The time allowed to read the request from stdin (see
         /// [`stdin_reader`]). Tests set a short one.
         pub request_read_limit: Duration,
@@ -158,7 +153,6 @@ mod linux {
                 proc_root: PathBuf::from("/proc"),
                 output_ceiling: DEFAULT_OUTPUT_CEILING,
                 sweep_scope: None,
-                systemd_binaries: SYSTEMD_BINARIES.iter().map(PathBuf::from).collect(),
                 request_read_limit: REQUEST_READ_LIMIT,
             }
         }
@@ -416,6 +410,22 @@ mod linux {
         }
         // From here until `serve` drops it, after the end frame, no other run
         // of this user runs.
+
+        // A host where the run user has a systemd user manager is not
+        // prepared: what the manager starts lives outside the run, and the
+        // sweep could not tell it from a program posing as the manager. Under
+        // the lock, and before anything is swept. A scan that cannot be
+        // completed is treated like the sweep's own.
+        match sweep::user_manager_present(cfg, uid) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_USER_MANAGER).into())
+            }
+            Err(sweep::Incomplete) => {
+                user.create_marker();
+                return Err(Refusal::new(ReasonCode::Unsettled, MSG_UNSETTLED).into());
+            }
+        }
 
         // Sweep first, always: whether the last run recorded anything (a
         // marker, or even an end frame) is not to be trusted, so no run
