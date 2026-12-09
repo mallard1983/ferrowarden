@@ -14,6 +14,12 @@ use crate::ssh::targets::{Source, TargetSpec};
 use crate::tls::Profile;
 use russh::keys::{Algorithm, PrivateKey};
 
+/// `match_rule` with only the fixed protected names (the container gate's
+/// tests, which give a host too, are in `containers/tests.rs`).
+fn match_rule(target: &Target, argv: &[String], has_stdin: bool) -> Result<RuleMatch, Refusal> {
+    super::match_rule(target, argv, has_stdin, &ProtectedNames::fixed())
+}
+
 fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }

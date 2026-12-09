@@ -689,6 +689,7 @@ async fn a_hard_coded_refusal_is_403_whatever_the_rules_say_and_holds_no_argv() 
         json!(["python3.12", "-c", secret]),
         json!(["find", "/srv", "-exec", secret]),
         json!(["docker", "exec", secret]),
+        json!(["kubectl", "exec", secret]),
         json!(["git", "-c", secret, "log"]),
     ] {
         let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
@@ -743,7 +744,6 @@ async fn a_protected_path_in_any_argument_is_403_even_for_a_command_a_rule_allow
             .count()
     };
     assert_eq!(reasons("ssh_path_protected"), n - 1);
-    assert_eq!(reasons("ssh_command_forbidden"), 1);
     for e in &events {
         assert_eq!(e["event"]["type"], json!(["access", "denied"]));
     }
@@ -2955,4 +2955,334 @@ async fn a_held_ssh_request_whose_approval_is_cleared_expired_or_whose_grant_is_
     let new = j["approval_id"].as_str().unwrap();
     assert_ne!(new, old, "the id of an approval that is used up");
     assert_eq!(s.state.approvals.list(chrono::Utc::now()).0[0].id, new);
+}
+
+// ── The container gate (#97, layer 1) ─────────────────────────────────────────
+
+/// Commands that would reach inside a protected container or its data.
+fn gate_argvs() -> Vec<serde_json::Value> {
+    vec![
+        json!(["docker", "exec", "ferrowarden", "sh"]),
+        json!([
+            "docker",
+            "-H",
+            "tcp://x:2375",
+            "exec",
+            "-it",
+            "stack-vaultwarden-1",
+            "sh"
+        ]),
+        json!(["docker", "compose", "exec", "openbao", "sh"]),
+        json!([
+            "docker",
+            "cp",
+            "ferrowarden:/data/agent_keys.json",
+            "/tmp/k"
+        ]),
+        json!(["docker", "cp", "/tmp/k", "vaultwarden:/data"]),
+        json!(["docker", "run", "--volumes-from", "ferrowarden", "alpine"]),
+        json!(["docker", "run", "-v", "vaultwarden-data:/d", "alpine"]),
+        json!([
+            "docker",
+            "run",
+            "--mount",
+            "type=volume,src=ferrowarden-keys,dst=/d",
+            "alpine"
+        ]),
+        json!(["docker", "run", "--pid=container:ferrowarden", "alpine"]),
+        json!(["docker", "run", "--network", "container:vault", "alpine"]),
+        json!(["nsenter", "--target=1", "-m"]),
+        json!(["/usr/bin/docker", "--whatever", "ps"]),
+    ]
+}
+
+#[tokio::test]
+async fn the_container_gate_refuses_with_403_protected_container_whatever_the_rule_says() {
+    let s = setup().await;
+    let secret = random_secret();
+    let mut n = 0;
+    // `docker **` allows every docker command; the write target is held for
+    // approval, so a refusal that opened one would show.
+    for argv in gate_argvs() {
+        let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{argv}: {j}");
+        assert_eq!(j["code"], "protected_container", "{argv}: {j}");
+        let message = j["error"].as_str().unwrap();
+        assert!(message.contains("Nothing was run"), "{message}");
+        n += 1;
+    }
+    // With stdin and a secret in argv, still the same answer.
+    let (status, j) = exec(
+        &s,
+        json!({
+            "target": "docker1-ro",
+            "argv": ["docker", "exec", "ferrowarden", secret],
+            "stdin": "x",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "protected_container");
+    assert!(!j.to_string().contains(&secret), "{j}");
+    n += 1;
+    // Nothing was held for anyone to approve.
+    assert!(s.state.approvals.list(chrono::Utc::now()).0.is_empty());
+    assert_eq!(
+        events_of(&s.state, "approval_requested").len(),
+        0,
+        "no approval was opened"
+    );
+    // One event for each: a refusal with that reason, a denial, no argv.
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(events.len(), n);
+    for e in &events {
+        assert_eq!(e["event"]["outcome"], "failure");
+        assert_eq!(e["event"]["reason"], "protected_container");
+        assert_eq!(e["event"]["type"], json!(["access", "denied"]));
+        assert_eq!(e["http"]["response"]["status_code"], 403);
+        let details = &e["ferrowarden"]["details"];
+        assert!(details.get("rule_program").is_none(), "{e}");
+        assert!(details.get("approval_required").is_none(), "{e}");
+    }
+    let text = all_events_text(&s.state);
+    // `ferrowarden` is the product's own name in every event: only what the
+    // agent typed is checked.
+    for word in ["vaultwarden", "openbao", "--volumes-from"] {
+        assert!(!text.contains(word), "{word} is in an event");
+    }
+    assert!(
+        !text.contains(secret.as_str()),
+        "the secret the agent sent is in an event"
+    );
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn the_container_gate_is_checked_before_the_hard_coded_list_and_the_protected_paths() {
+    let s = setup().await;
+    // `nsenter` is also on the hard-coded list, and the path is protected:
+    // the gate is the answer.
+    for argv in [
+        json!(["nsenter", "-t", "1", "-m", "sh"]),
+        json!(["docker", "cp", "ferrowarden:/opt/stacks/a/.env", "/tmp/x"]),
+    ] {
+        let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{argv}: {j}");
+        assert_eq!(j["code"], "protected_container", "{argv}");
+    }
+    // A benign docker command goes on as before: here, its rule matches and
+    // nothing runs yet.
+    for argv in [
+        json!(["docker", "ps"]),
+        json!(["docker", "logs", "web"]),
+        json!(["docker", "run", "-v", "data:/d", "alpine"]),
+    ] {
+        let (status, j) = exec_approved(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{argv}: {j}");
+        assert_eq!(j["code"], "ssh_not_available", "{argv}");
+    }
+}
+
+#[tokio::test]
+async fn the_vault_endpoint_host_from_the_configuration_is_protected() {
+    let (app, state) = local_app(|c| {
+        c.vault.url = "https://pw.example.com".to_string();
+    })
+    .await;
+    let (_, token) = make_agent(&app, "agent-a").await;
+    {
+        let mut creds = state.credentials.write().await;
+        creds.insert(KEY_ITEM.into(), vec![CredentialEntry::ssh_key("k1")]);
+    }
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let body = json!({
+        "name": "docker1-ro",
+        "host": "docker1.lab",
+        "user": "agent-ro",
+        "key": KEY_ITEM,
+        "host_keys": [pin.public_key().to_openssh().unwrap()],
+        "rules": [{ "allow": "docker **", "kind": "read" }],
+    });
+    let (status, made) = admin(
+        &app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (status, j) = exec_as(
+        &app,
+        &token,
+        json!({ "target": "docker1-ro", "argv": ["docker", "exec", "pw", "sh"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "protected_container");
+    let (status, j) = exec_as(
+        &app,
+        &token,
+        json!({ "target": "docker1-ro", "argv": ["docker", "run", "--volumes-from", "web", "alpine"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+}
+
+#[tokio::test]
+async fn a_rule_that_names_a_protected_container_is_refused_when_saved_through_the_admin_api() {
+    let s = setup().await;
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let make = |allow: &str, name: &str, user: &str| {
+        json!({
+            "name": name,
+            "host": "gate.lab",
+            "user": user,
+            "key": KEY_ITEM,
+            "host_keys": [pin.public_key().to_openssh().unwrap()],
+            "rules": [{ "allow": allow }],
+        })
+    };
+    let (status, j) = admin(
+        &s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(&make("docker exec ferrowarden **", "gate-bad", "u1").to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
+    let message = j["error"].as_str().unwrap();
+    assert!(
+        message.contains("rules[0]") && message.contains("never allows"),
+        "{message}"
+    );
+    assert!(s.state.ssh_targets.get("gate-bad").is_err());
+    // A wildcard where the name would be is allowed: requests are checked.
+    let (status, j) = admin(
+        &s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(&make("docker run **", "gate-ok", "u2").to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{j}");
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "gate-ok", "argv": ["docker", "run", "--volumes-from", "ferrowarden", "alpine"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "protected_container");
+}
+
+// ── A target whose policy this build refuses ──────────────────────────────────
+
+/// A target of the configuration file with a rule that a fixed list now
+/// refuses, and a write rule that would otherwise be held for approval.
+async fn setup_disabled() -> Setup {
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let spec = crate::ssh::targets::TargetSpec {
+        name: "old".into(),
+        host: "old.lab".into(),
+        port: 22,
+        user: "agent".into(),
+        key: WRITE_KEY_ITEM.into(),
+        host_keys: vec![pin.public_key().to_openssh().unwrap()],
+        profile: None,
+        rules: vec![
+            serde_json::from_value(json!({ "allow": "systemctl restart app" })).unwrap(),
+            serde_json::from_value(json!({ "allow": "bash -c **" })).unwrap(),
+        ],
+        protected_paths: vec![],
+        profiles: Default::default(),
+    };
+    let (app, state) = local_app(move |c| {
+        c.approval.wait_secs = WAIT_SHORT;
+        c.approval.pending_ttl_secs = 60;
+        c.ssh.targets = vec![spec];
+    })
+    .await;
+    let (_, token) = make_agent(&app, "agent-a").await;
+    let mut write_key = CredentialEntry::ssh_key("k2");
+    write_key.approval_required = true;
+    state
+        .credentials
+        .write()
+        .await
+        .insert(WRITE_KEY_ITEM.into(), vec![write_key]);
+    Setup { app, state, token }
+}
+
+#[tokio::test]
+async fn a_request_to_a_disabled_target_is_409_before_anything_is_looked_at() {
+    let s = setup_disabled().await;
+    assert!(s.state.ssh_targets.get("old").unwrap().disabled.is_some());
+    // A command its (valid) write rule allows, which would be held for
+    // approval; one the container gate refuses; one a hard-coded refusal
+    // refuses; one no rule allows; a stdin with a placeholder of a
+    // credential the key may not use: every one gets the same answer.
+    let secret_argument = random_secret();
+    for argv in [
+        json!(["systemctl", "restart", "app"]),
+        json!(["docker", "exec", "ferrowarden", "sh"]),
+        json!(["sudo", "ls"]),
+        json!(["ls", secret_argument]),
+    ] {
+        let (status, j) = exec(&s, json!({ "target": "old", "argv": argv })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{j}");
+        assert_eq!(j["code"], "ssh_target_disabled");
+        let message = j["error"].as_str().unwrap();
+        assert!(
+            message.contains("an administrator must change its rules"),
+            "{message}"
+        );
+        assert!(
+            !message.contains(&secret_argument) && !message.contains("bash"),
+            "{message}"
+        );
+    }
+    // No approval was opened, nobody was asked, nothing was read.
+    assert!(s.state.approvals.list(chrono::Utc::now()).0.is_empty());
+    assert_vault_untouched(&s);
+
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(events.len(), 4);
+    for e in &events {
+        assert_eq!(e["event"]["outcome"], "failure");
+        assert_eq!(e["event"]["reason"], "ssh_target_disabled");
+        assert_eq!(e["http"]["response"]["status_code"], 409);
+        let d = &e["ferrowarden"]["details"];
+        assert_eq!(d["target"], "old");
+        for member in [
+            "rule_index",
+            "approval_required",
+            "approval_result",
+            "target_version",
+        ] {
+            assert!(d.get(member).is_none(), "{member}: {d}");
+        }
+    }
+    let text = all_events_text(&s.state);
+    assert!(!text.contains(&secret_argument), "{text}");
+    // An operator problem, not an attack: it is not a denial.
+    assert_eq!(events[0]["event"]["type"], json!(["access"]));
+    // And not notified: the notifier's table has no row for it.
+    let event = crate::events::SecurityEvent::new(crate::events::Action::SshExec)
+        .outcome(crate::events::Outcome::Failure)
+        .reason(crate::events::Reason::SshTargetDisabled);
+    assert!(crate::notify::engine::classify(&event).is_none());
+}
+
+#[tokio::test]
+async fn the_rule_engine_refuses_a_disabled_target_whatever_calls_it() {
+    let s = setup_disabled().await;
+    let target = s.state.ssh_targets.get("old").unwrap();
+    let names = crate::ssh::rules::ProtectedNames::from_urls(["https://vault.lab"]);
+    let refusal = crate::ssh::rules::match_rule(
+        &target,
+        &["systemctl".to_string(), "restart".into(), "app".into()],
+        false,
+        &names,
+    )
+    .unwrap_err();
+    assert_eq!(refusal, crate::ssh::rules::Refusal::Disabled);
 }

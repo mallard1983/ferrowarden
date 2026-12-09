@@ -502,10 +502,12 @@ pub enum Reason {
     SshTargetNotFound,
     SshTargetConflict,
     SshTargetChanged,
+    SshTargetDisabled,
     KeyChanged,
     SshNotAvailable,
     SshCommandForbidden,
     SshPathProtected,
+    ProtectedContainer,
     SshNoRule,
     SshRefused,
     SshFailed,
@@ -514,7 +516,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 68] = [
+    pub const ALL: [Reason; 70] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -576,10 +578,12 @@ impl Reason {
         Reason::SshTargetNotFound,
         Reason::SshTargetConflict,
         Reason::SshTargetChanged,
+        Reason::SshTargetDisabled,
         Reason::KeyChanged,
         Reason::SshNotAvailable,
         Reason::SshCommandForbidden,
         Reason::SshPathProtected,
+        Reason::ProtectedContainer,
         Reason::SshNoRule,
         Reason::SshRefused,
         Reason::SshFailed,
@@ -649,10 +653,12 @@ impl Reason {
             Reason::SshTargetNotFound => "ssh_target_not_found",
             Reason::SshTargetConflict => "ssh_target_conflict",
             Reason::SshTargetChanged => "ssh_target_changed",
+            Reason::SshTargetDisabled => "ssh_target_disabled",
             Reason::KeyChanged => "key_changed",
             Reason::SshNotAvailable => "ssh_not_available",
             Reason::SshCommandForbidden => "ssh_command_forbidden",
             Reason::SshPathProtected => "ssh_path_protected",
+            Reason::ProtectedContainer => "protected_container",
             Reason::SshNoRule => "ssh_no_rule",
             Reason::SshRefused => "ssh_refused",
             Reason::SshFailed => "ssh_failed",
@@ -697,6 +703,7 @@ impl Reason {
                 | Reason::SshNotAvailable
                 | Reason::SshCommandForbidden
                 | Reason::SshPathProtected
+                | Reason::ProtectedContainer
                 | Reason::SshNoRule
                 | Reason::SshRefused
         )
@@ -774,6 +781,9 @@ impl Reason {
             Reason::SshTargetChanged => {
                 "the SSH target changed, or was deleted and made again, after the change was based on it or while a command on it was being checked"
             }
+            Reason::SshTargetDisabled => {
+                "the SSH target's policy is refused by this version of Ferrowarden, so it is disabled until an administrator changes its rules"
+            }
             Reason::KeyChanged => {
                 "the agent key was revoked or its policy changed while the request was being checked"
             }
@@ -784,6 +794,9 @@ impl Reason {
                 "the command is one of the forms Ferrowarden never allows, whatever the rules say"
             }
             Reason::SshPathProtected => "an argument of the command names a protected path",
+            Reason::ProtectedContainer => {
+                "the command would reach inside a protected container or its data, which is never allowed"
+            }
             Reason::SshNoRule => "no rule of the SSH target allows the command",
             Reason::SshRefused => "the wrapper on the target ran nothing",
             Reason::SshFailed => "the SSH run could not be made or finished",
@@ -852,6 +865,7 @@ impl From<&FerroError> for Reason {
             FerroError::SshTargetChanged | FerroError::SshTargetSuperseded => {
                 Reason::SshTargetChanged
             }
+            FerroError::SshTargetDisabled => Reason::SshTargetDisabled,
             FerroError::SshTargetConflict(_) | FerroError::SshTargetReadOnly => {
                 Reason::SshTargetConflict
             }
@@ -860,6 +874,7 @@ impl From<&FerroError> for Reason {
             FerroError::SshNotAvailable => Reason::SshNotAvailable,
             FerroError::SshCommandForbidden(_) => Reason::SshCommandForbidden,
             FerroError::SshPathProtected => Reason::SshPathProtected,
+            FerroError::SshProtectedContainer => Reason::ProtectedContainer,
             FerroError::SshNoRule(_) => Reason::SshNoRule,
             FerroError::SshPlaceholderInArgv => Reason::InvalidRequest,
             FerroError::SshRefused { .. } => Reason::SshRefused,

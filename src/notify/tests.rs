@@ -129,6 +129,8 @@ fn expected_class(action: Action, outcome: Outcome, reason: Option<Reason>) -> O
             )
         )
         .then_some(Class::Blocked),
+        // The container gate (#97): the one SSH refusal that notifies.
+        SshExec if failed && reason == Some(Reason::ProtectedContainer) => Some(Class::Blocked),
         AgentAuth if failed => Some(Class::Auth(AuthSource::Agent)),
         AdminAuth if failed => Some(Class::Auth(AuthSource::Admin)),
         UiLogin if failed && reason == Some(Reason::LoginLockedOut) => Some(Class::LockedOut),
@@ -734,6 +736,45 @@ fn a_blocked_request_reads_like_the_documented_example() {
     assert_eq!(n.event.key_name.as_deref(), Some("monitoring-agent"));
     assert_eq!(n.event.key_id.as_deref(), Some("11111111"));
     assert_eq!(n.event.credentials, ["grafana_service_account"]);
+}
+
+#[test]
+fn a_command_refused_by_the_container_gate_notifies_as_blocked_and_says_nothing_of_it() {
+    let refused = SecurityEvent::new(Action::SshExec)
+        .request(&ctx_from("172.20.0.5"))
+        .key(&monitoring_agent())
+        .credentials(["docker1_ssh"])
+        .detail_str("target", "docker1-ro")
+        .detail("args", 3)
+        .outcome(Outcome::Failure)
+        .reason(Reason::ProtectedContainer)
+        .status(403);
+    assert_eq!(classify(&refused), Some(Class::Blocked));
+    assert_eq!(Class::Blocked.category(), Category::Blocked);
+    let (mut e, _) = engine();
+    let out = e.process(Instant::now(), &refused);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].category, Category::Blocked);
+    assert_eq!(out[0].severity, Severity::High);
+    assert!(
+        out[0].message.starts_with(
+            "Key \"monitoring-agent\" (id 11111111) tried to run an SSH command that reaches inside a protected container or its data. Blocked: Ferrowarden never lets a command reach inside a protected container or its data."
+        ),
+        "{}",
+        out[0].message
+    );
+    // Other SSH refusals stay in the event log.
+    for reason in [
+        Reason::SshCommandForbidden,
+        Reason::SshPathProtected,
+        Reason::SshNoRule,
+        Reason::SshNotAvailable,
+    ] {
+        let other = SecurityEvent::new(Action::SshExec)
+            .outcome(Outcome::Failure)
+            .reason(reason);
+        assert_eq!(classify(&other), None, "{reason:?}");
+    }
 }
 
 #[test]
@@ -3032,4 +3073,58 @@ fn an_ssh_prompt_names_the_target_rule_and_profile_and_never_the_command() {
         assert_eq!(a["ssh"]["one_shot"], one_shot);
         assert!(a["ssh"].get("argv").is_none());
     }
+}
+
+#[test]
+fn a_refused_ssh_command_does_not_take_the_slot_of_a_blocked_forward() {
+    let ssh = SecurityEvent::new(Action::SshExec)
+        .request(&ctx_from("172.20.0.5"))
+        .key(&monitoring_agent())
+        .outcome(Outcome::Failure)
+        .reason(Reason::ProtectedContainer)
+        .status(403);
+    let forward = blocked(Reason::TargetBlocked).key(&monitoring_agent());
+    let (mut e, _) = engine();
+    let t0 = Instant::now();
+    assert_eq!(e.process(t0, &ssh).len(), 1);
+    // Same key, within the interval: the forward is still notified.
+    assert_eq!(e.process(t0, &forward).len(), 1);
+    // And each kind is still limited on its own.
+    assert_eq!(e.process(t0, &ssh).len(), 0);
+    assert_eq!(e.process(t0, &forward).len(), 0);
+}
+
+#[test]
+fn refused_ssh_commands_have_their_own_hourly_budget() {
+    let ssh_from = |id: &str| {
+        SecurityEvent::new(Action::SshExec)
+            .request(&ctx_from("172.20.0.5"))
+            .key(&agent("ssh-agent", id))
+            .outcome(Outcome::Failure)
+            .reason(Reason::ProtectedContainer)
+            .status(403)
+    };
+    let mut s = settings(&[Category::Blocked, Category::Vault]);
+    s.max_per_hour = 8;
+    let stats = Arc::new(Stats::default());
+    let mut e = Engine::new(s, stats);
+    let t0 = Instant::now();
+    // Many keys: each passes its own per-subject limit, but together they
+    // get only a quarter of the hour (2 of 8).
+    let sent: usize = (0..20)
+        .map(|i| e.process(t0, &ssh_from(&format!("{i:08}"))).len())
+        .sum();
+    assert_eq!(sent, 2);
+    // The shared budget is untouched: a blocked forward and the rest still go
+    // out, up to its own 8.
+    let forwards: usize = (0..8)
+        .map(|i| {
+            e.process(
+                t0,
+                &blocked(Reason::TargetBlocked).key(&agent("fwd", &format!("f{i:07}"))),
+            )
+            .len()
+        })
+        .sum();
+    assert_eq!(forwards, 8);
 }

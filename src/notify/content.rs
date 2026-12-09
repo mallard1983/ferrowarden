@@ -887,6 +887,9 @@ fn why(reason: Option<&str>) -> &'static str {
         Some("credential_out_of_scope") => "credential not available to this key",
         Some("method_not_allowed") => "method not allowed for this key",
         Some("reprompt_required") => "credential needs a master password re-prompt",
+        Some("protected_container") => {
+            "Ferrowarden never lets a command reach inside a protected container or its data"
+        }
         _ => "refused by policy",
     }
 }
@@ -959,6 +962,14 @@ fn message(kind: &Kind, f: &EventFields) -> String {
     match kind {
         Kind::Blocked => {
             let who = key_phrase(f, "An agent key");
+            // The container gate: an SSH command, no host and no credential
+            // of the agent's own to name, and none of its text is known.
+            if f.reason == Some("protected_container") {
+                return format!(
+                    "{who} tried to run an SSH command that reaches inside a protected container or its data. Blocked: {}.{tail}",
+                    why(f.reason)
+                );
+            }
             let what = match (f.credentials.is_empty(), &f.target_host) {
                 (false, Some(host)) => format!("tried to send {} to {host}", list(&f.credentials)),
                 (false, None) => format!("tried to use {}", list(&f.credentials)),

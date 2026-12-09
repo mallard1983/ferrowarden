@@ -160,6 +160,8 @@ services:
     # release: CI runs the whole suite against the previous minor (1.36.0)
     # with an Argon2id account (TEST_KDF=argon2id). See docs/cicd.md.
     image: vaultwarden/server:${VAULTWARDEN_VERSION:-1.37.5}
+    labels:
+      ferrowarden.protected: "true"
     restart: unless-stopped
     # Hardened as in production: plain HTTP on an unprivileged port behind
     # traefik, so no capabilities and a read-only root filesystem.
@@ -200,6 +202,8 @@ services:
   ferrowarden:
     image: ferrowarden:test
     build: .
+    labels:
+      ferrowarden.protected: "true"
     restart: unless-stopped
     # Hardened exactly like production (docker-compose.yml): scratch image,
     # read-only root filesystem, no capabilities, no privilege escalation.
@@ -333,6 +337,8 @@ services:
   ferrowarden-cards:
     image: ferrowarden:test
     build: .
+    labels:
+      ferrowarden.protected: "true"
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -418,6 +424,8 @@ services:
   ferrowarden-hidden:
     image: ferrowarden:test
     build: .
+    labels:
+      ferrowarden.protected: "true"
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -498,6 +506,8 @@ services:
   #   port 8200 (the tests' root-token calls)
   kv-server:
     image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.3}
+    labels:
+      ferrowarden.protected: "true"
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/kv/entrypoint.sh"]
     # The volume and the certificate are root's; nothing else is needed.
@@ -609,6 +619,8 @@ services:
   ferrowarden-kv:
     image: ferrowarden:test
     build: .
+    labels:
+      ferrowarden.protected: "true"
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -895,17 +907,29 @@ networks:
 
 volumes:
   vaultwarden-test-data:
+    labels:
+      ferrowarden.protected: "true"
   internal-pki:
   # Public CA certificate only (see internal-certs); mounted into ferrowarden.
   internal-ca-public:
   # The Vaultwarden certificate and its key only (see internal-certs), for traefik.
   vaultwarden-tls:
   ferrowarden-keys:
+    labels:
+      ferrowarden.protected: "true"
   ferrowarden-cards-keys:
+    labels:
+      ferrowarden.protected: "true"
   ferrowarden-hidden-keys:
+    labels:
+      ferrowarden.protected: "true"
   ferrowarden-kv-keys:
+    labels:
+      ferrowarden.protected: "true"
   # The KV server's raft storage (initialised and unsealed by kv-setup).
   kv-server-data:
+    labels:
+      ferrowarden.protected: "true"
   # kv-seed-prep's output (the seed as plain files), read by kv-setup.
   kv-seed:
 

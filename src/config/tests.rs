@@ -2735,7 +2735,7 @@ fn startup_refuses_a_profile_that_fails_its_checks_and_names_it() {
     let dir = tempfile::tempdir().unwrap();
     for (extra, why) in [
         (
-            "[ssh.targets.profiles.p]\nenv = { LD_PRELOAD = \"/x\" }\n",
+            "[ssh.targets.profiles.p]\nenv = { \"1BAD\" = \"/x\" }\n",
             "profile p of target t",
         ),
         (
@@ -2769,12 +2769,6 @@ fn startup_refuses_a_rule_the_hard_coded_list_forbids_and_names_it() {
     for (extra, why) in [
         (
             "[[ssh.targets.rules]]
-allow = \"sudo ls\"
-",
-            "rules[0]",
-        ),
-        (
-            "[[ssh.targets.rules]]
 allow = \"ls\"
 [[ssh.targets.rules]]
 allow = \"ls; id\"
@@ -2800,6 +2794,35 @@ allow = \"ls; id\"
             err.contains("ssh.targets[0]") && err.contains(why),
             "{why}: {err}"
         );
+    }
+}
+
+#[test]
+fn startup_accepts_a_rule_or_profile_a_fixed_list_refuses_and_loads_the_target_disabled() {
+    let ed = ssh_pin(russh::keys::Algorithm::Ed25519);
+    let dir = tempfile::tempdir().unwrap();
+    for extra in [
+        "[[ssh.targets.rules]]
+allow = \"sudo ls\"
+",
+        "[[ssh.targets.rules]]
+allow = \"docker run --volumes-from ferrowarden **\"
+",
+        "[ssh.targets.profiles.p]
+env = { LD_PRELOAD = \"/x\" }
+",
+    ] {
+        std::fs::write(
+            dir.path().join("ferrowarden.toml"),
+            ssh_target_toml("t", "t.lab", "agent", &ed, extra),
+        )
+        .unwrap();
+        let mut vars = isolated_base_vars();
+        vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+        let config = load_isolated(dir.path(), &vars).unwrap_or_else(|e| panic!("{extra}: {e}"));
+        let seeds =
+            crate::ssh::targets::check_seeds(&config.ssh.targets, config.crypto.ssh()).unwrap();
+        assert!(seeds[0].disabled.is_some(), "{extra}");
     }
 }
 

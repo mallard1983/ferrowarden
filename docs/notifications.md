@@ -27,7 +27,7 @@ handler -> EventLog::emit -> ring buffer, event writer -> stdout / file / syslog
 
 | Category | Notifies about | Priority |
 |---|---|---|
-| `blocked` | A forward refused with reason `credential_host_not_allowed`, `session_host_not_allowed`, `target_blocked`, `credential_out_of_scope`, `method_not_allowed` or `reprompt_required` | high |
+| `blocked` | A forward refused with reason `credential_host_not_allowed`, `session_host_not_allowed`, `target_blocked`, `credential_out_of_scope`, `method_not_allowed` or `reprompt_required`; and an SSH command refused with reason `protected_container` (it would reach inside Ferrowarden, the vault or their containers; the message names the key and says nothing of the command; it is limited apart from the key's blocked forwards, so one never holds back the other) | high |
 | `auth_failure` | **Repeated** failed `agent_auth`, `admin_auth` or admin UI sign-ins from one source IP: at least `auth_failure_threshold` (default 5) within `auth_failure_window_secs` (default 300). Also immediately when the admin UI locks sign-ins out (`login_locked_out`) | high |
 | `vault` | The vault locked; an unlock or a sync failed; and a recovery notice when the vault unlocks again after a lock was notified | high, recovery normal |
 | `admin` | A key was created, revoked or had its policy changed; a successful admin UI sign-in; an agent **created a credential**, or a rotation was **committed or aborted** ([managed-credentials.md](managed-credentials.md): the name and the key, never a password) | normal |
@@ -41,6 +41,7 @@ A single failed key or password is not an alert; five from one address in five m
 
 - At most **one notification per category and subject** every `min_interval_secs` (default 60). The subject is the key id for `blocked` and `admin`, the source IP for `auth_failure` (a lockout is its own subject), `vault` for the vault and `system` for system notices. Occurrences held back are counted and summarised in the next notification for that subject: *"and 14 more since 12:03 UTC"*.
 - At most **`max_per_hour`** notifications in total (default 60). Beyond that Ferrowarden sends one *"notifications paused, N suppressed"* message and then stays silent until the hour rolls over.
+- **Refused SSH commands** (`protected_container`) have a budget of their own, apart from that one: a quarter of `max_per_hour` (at least 1) each hour, for all keys together. They never use the shared budget, so a burst of them cannot hold back a blocked forward or a vault lock. Past their budget the rest of the hour's are counted as suppressed, with no message; each is still in the event log.
 - The rotation digest is not held back by either limit: it is at most one message a day, however many items it lists, and a reminder that was held back is a rotation that was missed. It counts towards the hourly cap but is not held back by it.
 - The recovery notice after a vault lock is not held back by the per-subject limit, so you always hear that the problem is over. It counts towards the hourly cap but is not held back by it: with `max_per_hour = 1` the lock notice uses the hour's only slot and the recovery notice still goes out.
 - The tables behind these limits are bounded (1024 subjects, 4096 source addresses) and expired entries are pruned, so a flood of distinct keys or addresses cannot grow memory without limit.

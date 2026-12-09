@@ -10,6 +10,16 @@
 //! [`match_rule`] decides, in this order, so that the answer is the first
 //! thing wrong with the request:
 //!
+//! 0. **The container gate** ([`containers`], #97 layer 1): a command that
+//!    would get inside Ferrowarden, the vault or a container of their
+//!    deployment (`exec`, `attach`, `cp`, `export`, `commit`, `debug`, a
+//!    `run` that shares their volumes or namespaces, `nsenter`), by name.
+//!    Fixed and not configurable, checked **before everything else** so that
+//!    no rule (`allow = "docker **"`), no profile and no approval can pass
+//!    it: it never opens an approval. The refusal is `protected_container`.
+//!    A rule that already names a protected container is refused when it is
+//!    saved. IDs, PIDs and links are not resolved here: that is the
+//!    wrapper's (#98).
 //! 1. **The hard-coded refusals** ([`forbidden`]): shells with `-c`, program
 //!    runners, `sudo`, `find -exec` and the like. They are not configurable,
 //!    are checked on the concrete argv (so a wildcard cannot fill in a
@@ -27,9 +37,10 @@
 //! ends in `ssh_not_available` for a command a rule allows, and has no code
 //! that calls the run path (`ssh::exec::run`). Two things stand between a
 //! rule and a host: the hard gate (#97), the checks that hold whatever the
-//! rules say (a command that would enter a protected container, a run user
-//! that is uid 0), and the `ferrowarden-exec` wrapper (#98), which enforces
-//! the same limits where the command runs. A rule names a profile
+//! rules say (layer 1, the container gate above, is built; layer 2 is the
+//! wrapper's, with a run user that is uid 0 refused too), and the
+//! `ferrowarden-exec` wrapper (#98), which enforces the same limits where
+//! the command runs. A rule names a profile
 //! ([`super::profiles`]: environment, working directory), and the handler
 //! decides, for a match, whether the request would be held for approval
 //! ([`super::approval`]); the hold itself and the run come after. There
@@ -42,6 +53,7 @@
 //! The refusals are fixed text; what the audit event learns of a match is the
 //! rule (its index, the program as the rule names it, and its kind).
 
+mod containers;
 mod forbidden;
 mod lang;
 mod paths;
@@ -50,6 +62,7 @@ use serde::{Deserialize, Serialize};
 
 pub use paths::{cwd_is_protected, parse_all as parse_protected, PathPattern};
 
+pub use containers::ProtectedNames;
 use forbidden::{check_request, check_rule};
 use lang::{tokenize, Tok};
 use paths::names_protected_path;
@@ -126,6 +139,25 @@ impl Rule {
     /// Check `spec` and compile it. The error is a sentence for the operator.
     /// A rule the hard-coded list forbids is refused here (see [`forbidden`]).
     pub fn compile(spec: &RuleSpec) -> Result<Self, String> {
+        match Self::compile_for_load(spec)? {
+            (rule, None) => Ok(rule),
+            (_, Some(why)) => Err(why),
+        }
+    }
+
+    /// [`Self::compile`] for a rule that is **loaded** (the targets file, the
+    /// configuration file) rather than saved: every check applies except that
+    /// the fixed lists ([`containers`], [`forbidden`]) do not make it an
+    /// error. The second member is then the sentence a save would have been
+    /// refused with, and the caller must treat the rule's target as disabled
+    /// ([`Target::disabled`]). Any other failure (syntax, `{{`, a bad
+    /// profile name) is an error, as for a save.
+    ///
+    /// Why: a later build may add an entry to a fixed list, and a rule stored
+    /// by an earlier one may now be refused. That must not stop Ferrowarden
+    /// from starting. What stops is use of the target ([`match_rule`]), and
+    /// the check of a request is not affected by this function at all.
+    pub fn compile_for_load(spec: &RuleSpec) -> Result<(Self, Option<String>), String> {
         // A rule is policy: its text is shown by the admin API and recorded
         // in full in the event of every change to its target, as an audit of
         // policy must be. A secret has no place in it, and a placeholder
@@ -137,9 +169,15 @@ impl Rule {
             );
         }
         let pattern = tokenize(&spec.allow)?;
-        check_rule(&pattern, spec.stdin).map_err(|why| {
-            format!("this rule would allow a command Ferrowarden never allows: {why}")
-        })?;
+        let fixed = containers::check_rule(&pattern)
+            .err()
+            .map(|why| why.to_string())
+            .or_else(|| {
+                check_rule(&pattern, spec.stdin)
+                    .err()
+                    .map(|why| why.to_string())
+            })
+            .map(|why| format!("this rule would allow a command Ferrowarden never allows: {why}"));
         if let Some(profile) = &spec.profile {
             if !super::targets::valid_name(profile) {
                 return Err(
@@ -148,13 +186,16 @@ impl Rule {
                 );
             }
         }
-        Ok(Self {
-            allow: spec.allow.clone(),
-            kind: spec.kind.unwrap_or_default(),
-            stdin: spec.stdin,
-            profile: spec.profile.clone(),
-            pattern,
-        })
+        Ok((
+            Self {
+                allow: spec.allow.clone(),
+                kind: spec.kind.unwrap_or_default(),
+                stdin: spec.stdin,
+                profile: spec.profile.clone(),
+                pattern,
+            },
+            fixed,
+        ))
     }
 
     /// The program as the rule names it.
@@ -196,6 +237,25 @@ pub fn compile_all(specs: &[RuleSpec]) -> Result<Vec<Rule>, String> {
         .collect()
 }
 
+/// [`compile_all`] for rules that are loaded ([`Rule::compile_for_load`]): the
+/// rules, and the sentence for the first one the fixed lists refuse (naming
+/// its entry), if any.
+pub fn compile_all_for_load(specs: &[RuleSpec]) -> Result<(Vec<Rule>, Option<String>), String> {
+    if specs.len() > MAX_RULES {
+        return Err(format!("rules has more than {MAX_RULES} entries"));
+    }
+    let mut rules = Vec::with_capacity(specs.len());
+    let mut refused: Option<String> = None;
+    for (i, spec) in specs.iter().enumerate() {
+        let (rule, fixed) = Rule::compile_for_load(spec).map_err(|e| format!("rules[{i}]: {e}"))?;
+        if refused.is_none() {
+            refused = fixed.map(|why| format!("rules[{i}]: {why}"));
+        }
+        rules.push(rule);
+    }
+    Ok((rules, refused))
+}
+
 /// What a matching rule says about a command. What the audit records of a
 /// command is only this: the operator's text, never the agent's argv.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,8 +276,13 @@ pub struct RuleMatch {
 pub enum Refusal {
     /// One of the hard-coded refusals: which one.
     Forbidden(&'static str),
+    /// The command would reach inside Ferrowarden, the vault or their
+    /// containers, or their data (the container gate, [`containers`]).
+    ProtectedContainer,
     /// An argument names a protected path of the target.
     Protected,
+    /// The target's policy is refused by this build ([`Target::disabled`]).
+    Disabled,
     /// No rule of the target allows it.
     NoRule,
 }
@@ -227,7 +292,9 @@ impl Refusal {
     pub fn into_error(self, target: &Target) -> FerroError {
         match self {
             Refusal::Forbidden(why) => FerroError::SshCommandForbidden(why),
+            Refusal::ProtectedContainer => FerroError::SshProtectedContainer,
             Refusal::Protected => FerroError::SshPathProtected,
+            Refusal::Disabled => FerroError::SshTargetDisabled,
             Refusal::NoRule => FerroError::SshNoRule(target.name.clone()),
         }
     }
@@ -240,7 +307,19 @@ impl Refusal {
 /// point, but a literal secret an agent typed there is not recognisable as
 /// one, so `argv` may hold one: a rule may match on it, but nothing may
 /// record or print any of it, the program included.
-pub fn match_rule(target: &Target, argv: &[String], has_stdin: bool) -> Result<RuleMatch, Refusal> {
+pub fn match_rule(
+    target: &Target,
+    argv: &[String],
+    has_stdin: bool,
+    names: &ProtectedNames,
+) -> Result<RuleMatch, Refusal> {
+    // A target whose policy this build refuses matches nothing, whatever the
+    // rules it holds. (The handler refuses it earlier still; this keeps the
+    // rule engine from ever matching one if it is called another way.)
+    if target.disabled.is_some() {
+        return Err(Refusal::Disabled);
+    }
+    containers::check_request(argv, names).map_err(|_| Refusal::ProtectedContainer)?;
     check_request(argv, has_stdin).map_err(Refusal::Forbidden)?;
     if names_protected_path(&target.protected, argv) {
         return Err(Refusal::Protected);

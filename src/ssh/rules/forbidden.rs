@@ -12,8 +12,8 @@
 //! whatever it is told to run. The list is conservative on purpose: a form
 //! that is refused wrongly costs the operator a more specific rule, a form
 //! that is allowed wrongly costs a command nobody approved. It is also not
-//! the whole defence: the container gate (#97) and the wrapper on the target
-//! (#98) hold whatever is listed here.
+//! the whole defence: the container gate ([`super::containers`], #97) and the
+//! wrapper on the target (#98) hold whatever is listed here.
 //!
 //! A program is compared by its **base name** (`/usr/bin/bash` is `bash`), so
 //! a path cannot dodge the list. Only the file name is compared, so a link
@@ -121,8 +121,12 @@ pub const FIND_ACTIONS: &[&str] = &[
 /// verbs below run a command in, attach to, debug or copy files in and out of
 /// a container, and so reach into one without any rule naming what is
 /// there. Refused when any argument is one of them: conservative (a container
-/// that is called `exec` makes the same refusal). The real container gate,
-/// which knows which containers are protected, is #97.
+/// that is called `exec` makes the same refusal). The container gate
+/// ([`super::containers`], #97) is checked before this list and refuses, by
+/// name, what reaches a protected container in other ways too (`run` with its
+/// volumes or namespaces, `export`, `commit`); this list stays, so that no
+/// rule can run a command inside any container, protected or not: the program
+/// that runs there is one no rule looked at.
 pub const CONTAINER_RUNTIMES: &[&str] = &[
     "docker", "podman", "nerdctl", "kubectl", "crictl", "ctr", "lxc", "incus", "pct", "runc",
     "crun",
@@ -211,7 +215,7 @@ const ZIP: Reason = "zip with -TT or --unzip-command, which run a program";
 const INTERPRETER: Reason = "a shell or interpreter that is not run as `interpreter /absolute/script`: -c, -e, - or a script on stdin would run text no rule saw";
 const FIND: Reason = "find with an action that runs a program or writes files (-exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf, -fls)";
 const CONTAINER: Reason =
-    "a container runtime with exec, attach, debug or cp (the container gate is #97)";
+    "a container runtime with exec, attach, debug or cp, which run a command no rule saw inside a container";
 const GIT: Reason =
     "git with an option or subcommand that runs a program (-c, config, --exec-path, --upload-pack, rebase --exec, bisect run, submodule foreach, filter-branch, difftool --extcmd, ...)";
 

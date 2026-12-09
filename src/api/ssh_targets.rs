@@ -151,7 +151,7 @@ async fn key_status(state: &AppState, key: &str) -> (&'static str, Option<&'stat
 /// The JSON of a target for the API.
 async fn view(state: &AppState, t: &Target) -> Value {
     let (key_state, class) = key_status(state, &t.key).await;
-    json!({
+    let mut view = json!({
         "name": t.name,
         "host": t.host,
         "port": t.port,
@@ -173,7 +173,13 @@ async fn view(state: &AppState, t: &Target) -> Value {
         // `unknown`: the vault is locked, so nothing is known yet.
         "key_state": key_state,
         "class": class,
-    })
+    });
+    // Present only for a target this build refuses to use: the sentence says
+    // which entry, and what to change (its rules, or its profiles).
+    if let Some(why) = &t.disabled {
+        view["disabled"] = json!(why);
+    }
+    view
 }
 
 /// What an event says about a target: no key, only fingerprints.
@@ -221,16 +227,66 @@ pub fn report_config_targets_at_startup(state: &AppState) -> usize {
         .iter()
         .filter(|t| t.source == targets::Source::Config)
     {
-        state.events.emit(
-            SecurityEvent::new(Action::SshTargetLoaded)
-                .detail_str("by", "config")
-                .detail_str("target", &t.name)
-                .detail("effective_profile", t.effective_profile(class).name())
-                .detail("after", event_shape(t)),
-        );
+        let mut event = SecurityEvent::new(Action::SshTargetLoaded)
+            .detail_str("by", "config")
+            .detail_str("target", &t.name)
+            .detail("effective_profile", t.effective_profile(class).name())
+            .detail("after", event_shape(t));
+        if let Some(why) = &t.disabled {
+            // This build refuses the target's policy: it is loaded, and
+            // nothing may run on it. Fixed text naming the entry.
+            event = event
+                .detail("disabled", true)
+                .detail_str("disabled_reason", why);
+        }
+        state.events.emit(event);
         reported += 1;
     }
     reported
+}
+
+/// The names of the targets that this build loaded disabled (see
+/// [`Target::disabled`]), sorted. Empty when there are none. `None` when the
+/// store cannot be read (the log says why, as for any call on it): "could not
+/// be checked" is not "none", and must not read as the all-clear.
+pub async fn disabled_names(state: &Arc<AppState>) -> Option<Vec<String>> {
+    match targets::blocking_admin(&state.ssh_targets, |s| s.list()).await {
+        Ok(all) => Some(
+            all.into_iter()
+                .filter(|t| t.disabled.is_some())
+                .map(|t| t.name)
+                .collect(),
+        ),
+        Err(e) => {
+            log_unavailable(&e);
+            None
+        }
+    }
+}
+
+/// At start: one warning for each target that is loaded disabled, naming it
+/// and saying why (fixed text: the entry and the refusal, never a request).
+/// The start goes on; requests to the target are refused until its policy is
+/// changed. Returns how many there are.
+pub fn warn_disabled_at_startup(state: &AppState) -> usize {
+    let listed = match state.ssh_targets.list() {
+        Ok(all) => all,
+        Err(e) => {
+            log_unavailable(&e);
+            return 0;
+        }
+    };
+    let mut disabled = 0;
+    for t in listed {
+        if let Some(why) = &t.disabled {
+            tracing::warn!(
+                "SSH target {} is disabled, and every request to it is refused: {why}. Change its rules or profiles through the admin API (or the configuration file, for a configured target) so that this version of Ferrowarden allows them (docs/operations.md)",
+                name_for_event(&t.name)
+            );
+            disabled += 1;
+        }
+    }
+    disabled
 }
 
 /// A store failure as the error a caller gets. The log has the detail of an

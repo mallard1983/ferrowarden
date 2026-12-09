@@ -1619,11 +1619,6 @@ fn a_rule_in_the_file_that_fails_the_checks_stops_the_store_and_is_named() {
     let pin = ed25519().to_openssh().unwrap();
     for (why, rules, paths) in [
         (
-            "never allows",
-            serde_json::json!([{ "allow": "sudo ls" }]),
-            serde_json::json!([]),
-        ),
-        (
             "rules[0]",
             serde_json::json!([{ "allow": "ls |" }]),
             serde_json::json!([]),
@@ -1662,6 +1657,7 @@ fn configuration_targets_carry_their_rules() {
     assert_eq!(t.protected_path_lines(), ["/opt/x"]);
     let mut bad = with_rules(&["bash -c id"], &[]);
     bad.name = "cfg".into();
+    bad.rules = vec![rule_spec("ls |")];
     let e = check_seeds(&[bad], Profile::Compatible).unwrap_err();
     assert!(e.starts_with("ssh.targets[0] (cfg): rules[0]"), "{e}");
 }
@@ -2037,7 +2033,7 @@ fn a_profile_in_the_file_that_fails_the_checks_stops_the_store_and_is_named() {
     for (why, profiles, rules) in [
         (
             "profile p of target bad",
-            serde_json::json!({ "p": { "env": { "LD_PRELOAD": "x" } } }),
+            serde_json::json!({ "p": { "env": { "1BAD": "x" } } }),
             serde_json::json!([]),
         ),
         (
@@ -2080,7 +2076,7 @@ fn configuration_targets_carry_their_profiles() {
     let mut bad = with_profiles();
     bad.name = "cfg".into();
     bad.profiles
-        .insert("bad".into(), profile_spec(&[("PATH", "/x")], None));
+        .insert("bad".into(), profile_spec(&[("1BAD", "/x")], None));
     let e = check_seeds(&[bad], Profile::Compatible).unwrap_err();
     assert!(
         e.starts_with("ssh.targets[0] (cfg): profile bad of target cfg"),
@@ -2134,4 +2130,290 @@ fn a_target_policy_with_profiles_is_bounded_by_its_json() {
     // 2,000 bytes a variable as JSON: the bound is reached well before 64.
     assert!(fits > 0 && fits < profiles::MAX_NAMES, "{fits}");
     assert!(fits * 1000 < MAX_POLICY_BYTES, "{fits}");
+}
+
+// ── A policy this build refuses loads disabled ────────────────────────────────
+
+/// A rule the fixed lists refuse, and one only the container gate does.
+const FIXED_REFUSED: [&str; 2] = ["bash -c **", "docker run --volumes-from ferrowarden **"];
+
+fn target_with_rules_as_stored(allows: &[&str]) -> serde_json::Value {
+    let pin = ed25519().to_openssh().unwrap();
+    let mut e = entry("old", "old.lab", "agent", std::slice::from_ref(&pin));
+    e["rules"] = allows
+        .iter()
+        .map(|a| serde_json::json!({ "allow": a }))
+        .collect();
+    e
+}
+
+#[test]
+fn a_rule_the_fixed_lists_refuse_loads_disabled_with_the_sentence_a_save_gives() {
+    for allow in FIXED_REFUSED {
+        let s = with_rules(&["ls", allow], &[]);
+        let saved = refused(&s, Profile::Compatible);
+        let t = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).unwrap();
+        let why = t.disabled.as_deref().expect("the target is disabled");
+        // The sentence names the entry and is what a save says of it.
+        assert!(
+            why.starts_with("rules[1]: this rule would allow a command Ferrowarden never allows:")
+        );
+        assert_eq!(why, saved, "{allow}");
+        // The policy is kept as written.
+        assert_eq!(t.rules.len(), 2);
+        assert_eq!(t.rules[1].allow, allow);
+    }
+    // A target with nothing refused is not disabled.
+    let ok = Target::from_spec_for_load(
+        &with_rules(&["ls **"], &[]),
+        Profile::Compatible,
+        Source::Api,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ok.disabled, None);
+    // The first refused entry is the one named.
+    let two = with_rules(&["sudo ls", "bash -c id"], &[]);
+    let t = Target::from_spec_for_load(&two, Profile::Compatible, Source::Api, None).unwrap();
+    assert!(t.disabled.unwrap().starts_with("rules[0]:"));
+}
+
+#[test]
+fn every_other_rule_error_still_fails_a_load() {
+    for (allow, why) in [
+        ("ls |", "rules[0]"),
+        ("ls {{vault:x}}", "may not hold `{{`"),
+        ("", "rules[0]"),
+    ] {
+        let s = with_rules(&[allow], &[]);
+        let e = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None)
+            .expect_err(allow);
+        assert!(e.contains(why), "{allow}: {e}");
+    }
+    // A bad profile name in a rule, an unknown profile, too many rules.
+    let mut s = with_rules(&["ls"], &[]);
+    s.rules[0].profile = Some("no such".into());
+    assert!(Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).is_err());
+    s.rules[0].profile = Some("missing".into());
+    let e = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).unwrap_err();
+    assert!(e.contains("is not a profile of target"), "{e}");
+    let mut many = with_rules(&[], &[]);
+    many.rules = (0..=rules::MAX_RULES).map(|_| rule_spec("ls")).collect();
+    assert!(Target::from_spec_for_load(&many, Profile::Compatible, Source::Api, None).is_err());
+    // A refused rule does not excuse a bad pin or host.
+    let mut s = with_rules(&["bash -c id"], &[]);
+    s.host = "bad host".into();
+    assert!(Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).is_err());
+}
+
+#[test]
+fn a_profile_with_a_refused_variable_loads_disabled() {
+    for (place, spec) in [
+        ("env", profile_spec(&[("LD_PRELOAD", "/x")], None)),
+        ("pin_env.set", {
+            let mut p = ProfileSpec::default();
+            p.pin_env.set.insert("PATH".into(), "/x".into());
+            p
+        }),
+    ] {
+        let mut s = with_rules(&["ls"], &[]);
+        s.profiles = BTreeMap::from([("p".to_string(), spec)]);
+        let saved = refused(&s, Profile::Compatible);
+        assert!(saved.contains(&format!("profile p of target t: {place} may not set")));
+        let t = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).unwrap();
+        let why = t.disabled.as_deref().unwrap();
+        assert!(
+            why.starts_with(&format!("profile p: {place} may not set")),
+            "{why}"
+        );
+        // Kept as written, and the name is not repeated beyond the variable.
+        assert_eq!(t.profiles.len(), 1);
+    }
+    // Removing a refused variable is still fine, and a bad shape still fails.
+    let mut s = with_rules(&["ls"], &[]);
+    let mut p = ProfileSpec::default();
+    p.pin_env.unset.push("LD_PRELOAD".into());
+    s.profiles = BTreeMap::from([("p".to_string(), p)]);
+    let t = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).unwrap();
+    assert_eq!(t.disabled, None);
+    s.profiles = BTreeMap::from([("p".to_string(), profile_spec(&[("1BAD", "x")], None))]);
+    assert!(Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).is_err());
+    s.profiles = BTreeMap::from([("p".to_string(), profile_spec(&[("A", "x")], Some("rel")))]);
+    assert!(Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).is_err());
+}
+
+#[test]
+fn a_rule_refusal_comes_before_a_profile_one_in_the_sentence() {
+    let mut s = with_rules(&["bash -c id"], &[]);
+    s.profiles = BTreeMap::from([("p".to_string(), profile_spec(&[("PATH", "/x")], None))]);
+    let t = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).unwrap();
+    assert!(t.disabled.unwrap().starts_with("rules[0]:"));
+}
+
+#[test]
+fn a_store_whose_file_holds_a_refused_rule_starts_and_the_other_targets_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    let pin = ed25519().to_openssh().unwrap();
+    let mut good = entry("good", "good.lab", "agent", std::slice::from_ref(&pin));
+    good["rules"] = serde_json::json!([{ "allow": "ls **" }]);
+    let docker = target_with_rules_as_stored(&["uptime", FIXED_REFUSED[1]]);
+    let mut shell = entry("shell", "shell.lab", "agent", std::slice::from_ref(&pin));
+    shell["rules"] = serde_json::json!([{ "allow": FIXED_REFUSED[0] }]);
+    write_file(&dir, &serde_json::json!([good, docker, shell]).to_string());
+
+    // The start's check passes.
+    store.check().unwrap();
+    let all = store.list().unwrap();
+    assert_eq!(all.len(), 3);
+    let by = |n: &str| all.iter().find(|t| t.name == n).unwrap();
+    assert_eq!(by("good").disabled, None);
+    assert!(by("old")
+        .disabled
+        .as_deref()
+        .unwrap()
+        .starts_with("rules[1]:"));
+    assert!(by("shell")
+        .disabled
+        .as_deref()
+        .unwrap()
+        .starts_with("rules[0]:"));
+    // A lookup finds the same, and the other targets work as before.
+    assert!(store.get("old").unwrap().disabled.is_some());
+    let good = store.get("good").unwrap();
+    assert_eq!(good.disabled, None);
+    assert_eq!(good.rules[0].allow, "ls **");
+    // The refused rule is still there as written.
+    assert_eq!(store.get("old").unwrap().rules[1].allow, FIXED_REFUSED[1]);
+    // Disabled is not in the version: it is the same however it was loaded.
+    let mut again = store.get("old").unwrap();
+    let version = again.version();
+    again.disabled = None;
+    assert_eq!(again.version(), version);
+
+    // Any other error in the file still stops the store.
+    let mut bad = entry("bad", "bad.lab", "agent", std::slice::from_ref(&pin));
+    bad["rules"] = serde_json::json!([{ "allow": "ls |" }]);
+    write_file(
+        &dir,
+        &serde_json::json!([target_with_rules_as_stored(&[FIXED_REFUSED[0]]), bad]).to_string(),
+    );
+    let err = store.check().unwrap_err();
+    assert!(
+        err.contains("target bad") && err.contains("rules[0]"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_disabled_target_can_be_deleted_and_updated_only_by_replacing_what_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = file_store(&dir);
+    write_file(
+        &dir,
+        &serde_json::json!([target_with_rules_as_stored(&["uptime", FIXED_REFUSED[0]])])
+            .to_string(),
+    );
+    assert!(store.get("old").unwrap().disabled.is_some());
+
+    // A change that leaves the refused rule is refused, and says why.
+    let err = store
+        .update("old", &patch_of(|p| p.user = Some("other".into())))
+        .unwrap_err();
+    match err {
+        StoreError::Invalid(why) => assert!(
+            why.contains("rules[1]") && why.contains("never allows"),
+            "{why}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(store.get("old").unwrap().disabled.is_some());
+
+    // One that replaces the rules clears it, and saves.
+    let (before, after) = store
+        .update(
+            "old",
+            &patch_of(|p| p.rules = Some(vec![rule_spec("uptime"), rule_spec("ls **")])),
+        )
+        .unwrap();
+    assert!(before.disabled.is_some());
+    assert_eq!(after.disabled, None);
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(store.get("old").unwrap().disabled, None);
+    assert_eq!(store.get("old").unwrap().rules.len(), 2);
+
+    // A target that is disabled can be deleted, with the others untouched.
+    let pin = ed25519().to_openssh().unwrap();
+    let mut other = entry("other", "other.lab", "agent", std::slice::from_ref(&pin));
+    other["rules"] = serde_json::json!([{ "allow": "ls" }]);
+    write_file(
+        &dir,
+        &serde_json::json!([target_with_rules_as_stored(&[FIXED_REFUSED[1]]), other]).to_string(),
+    );
+    let gone = store.delete("old").unwrap();
+    assert!(gone.disabled.is_some());
+    assert_eq!(store.list().unwrap().len(), 1);
+    // The refused target kept its policy through a change of another one.
+    write_file(
+        &dir,
+        &serde_json::json!([
+            target_with_rules_as_stored(&[FIXED_REFUSED[1]]),
+            entry("other", "other.lab", "agent", std::slice::from_ref(&pin))
+        ])
+        .to_string(),
+    );
+    store
+        .update("other", &patch_of(|p| p.user = Some("someone".into())))
+        .unwrap();
+    assert_eq!(store.get("old").unwrap().rules[0].allow, FIXED_REFUSED[1]);
+    assert!(store.get("old").unwrap().disabled.is_some());
+}
+
+#[test]
+fn a_create_with_a_refused_rule_or_profile_is_still_refused() {
+    let store = memory_store(Profile::Compatible);
+    for s in [
+        with_rules(&["docker run --volumes-from ferrowarden **"], &[]),
+        with_rules(&["bash -c **"], &[]),
+        {
+            let mut s = with_rules(&["ls"], &[]);
+            s.profiles =
+                BTreeMap::from([("p".to_string(), profile_spec(&[("LD_PRELOAD", "x")], None))]);
+            s
+        },
+    ] {
+        assert!(matches!(
+            store.create(&s, Utc::now()),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    assert!(store.list().unwrap().is_empty());
+}
+
+#[test]
+fn configuration_targets_with_a_refused_rule_load_disabled_and_other_errors_still_fail() {
+    let mut refused_rule = with_rules(&["ls", "sudo ls"], &[]);
+    refused_rule.name = "cfg".into();
+    let seeds = check_seeds(std::slice::from_ref(&refused_rule), Profile::Compatible).unwrap();
+    assert!(seeds[0]
+        .disabled
+        .as_deref()
+        .unwrap()
+        .starts_with("rules[1]:"));
+    let store = seeded(Profile::Compatible, &[refused_rule.clone()]);
+    store.check().unwrap();
+    assert!(store.get("cfg").unwrap().disabled.is_some());
+    // A refused profile variable too.
+    let mut profile = with_rules(&["ls"], &[]);
+    profile.name = "cfg".into();
+    profile.profiles =
+        BTreeMap::from([("p".to_string(), profile_spec(&[("LD_PRELOAD", "x")], None))]);
+    assert!(check_seeds(&[profile], Profile::Compatible).unwrap()[0]
+        .disabled
+        .is_some());
+    // Another error in the same entry is still one, and names it.
+    let mut bad = with_rules(&["sudo ls", "ls |"], &[]);
+    bad.name = "cfg".into();
+    let e = check_seeds(&[bad], Profile::Compatible).unwrap_err();
+    assert!(e.starts_with("ssh.targets[0] (cfg): rules[1]"), "{e}");
 }

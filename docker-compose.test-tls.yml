@@ -27,6 +27,8 @@
 
 services:
   ferrowarden:
+    labels:
+      ferrowarden.protected: "true"
     environment:
       FERROWARDEN_TLS_ENABLED: "true"
       FERROWARDEN_TLS_CERT_FILE: "/run/certs/server.crt"

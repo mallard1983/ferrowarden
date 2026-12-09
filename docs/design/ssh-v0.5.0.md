@@ -128,6 +128,8 @@ Such a rule would let a single allowed command run any other. The list is not th
 
 ### The hard gate: never inside Ferrowarden or the vault
 
+**As built (#97, layer 1: the argv check in Ferrowarden).** `src/ssh/rules/containers.rs`, checked first in `match_rule`, so that no rule or approval passes it; the refusal is `403` `protected_container` and never opens an approval. It differs from the text below in these ways: the protected names are matched by name only (a substring of `ferrowarden`, `vaultwarden`, `openbao`, `bao` or `vault`, whole-word matches of the shipped compose files' services and volumes, and the host of the vault endpoint), since Ferrowarden cannot see labels or IDs; IDs, PIDs and links are layer 2's (the wrapper's); `nsenter` with any target is refused outright; an option the gate does not know before a verb refuses the request; and the hard-coded list still refuses `exec`, `attach`, `debug` and `cp` of every container runtime for every container, so no rule can run a command inside a container; the gate answers first for a protected one. The `ferrowarden.protected` label is on the Ferrowarden, Vaultwarden and KV services and their named volumes in the three shipped compose files. The wrapper's checks, the volume-by-label rule and the access check below are not built.
+
 Some commands are refused in code, whatever the rules, profiles, approvals or configuration say. No setting turns this off. Not even an approver's yes or an `allow = "**"` rule gets past it. A person who needs to work inside Ferrowarden or the vault does it directly, or with an agent that doesn't go through Ferrowarden.
 
 **What is refused:** any command that gets inside a protected container or its data:

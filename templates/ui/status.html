@@ -34,6 +34,16 @@
 <dt>Unconfirmed saves</dt>
 <dd><span class="badge bad">Not confirmed on disk</span> The last save of {% for store in stores_unconfirmed %}<code>{{ store }}</code>{% if !loop.last %}, {% endif %}{% endfor %} was written, but its directory could not be synced. The change is in effect now, but after a power failure the previous version may come back (a revoked agent key, for one). Check the disk; after a restart, check that the change is still there. The next save that is confirmed clears this.</dd>
 {% endif %}
+{% match ssh_targets_disabled %}
+{% when None %}
+<dt>Disabled SSH targets</dt>
+<dd><span class="badge bad">Could not be checked</span> The SSH targets could not be read just now (the log says why), so whether any is disabled is not known. Every SSH request is refused while they cannot be read.</dd>
+{% when Some with (disabled) %}
+{% if !disabled.is_empty() %}
+<dt>Disabled SSH targets</dt>
+<dd><span class="badge bad">Refused by this version</span> {% for name in disabled %}<code>{{ name }}</code>{% if !loop.last %}, {% endif %}{% endfor %}: a rule or a profile of the target is one that this version of Ferrowarden never allows, so the target was loaded disabled and every request to it is refused. Change its rules or profiles through the admin API (<code>GET /v1/admin/ssh/targets</code> says which entry), or in the configuration file for a configured target, so that they pass (<code>docs/operations.md</code>).</dd>
+{% endif %}
+{% endmatch %}
 <dt>Security events dropped</dt>
 <dd>{{ events_dropped }}</dd>
 <dt>Session expires</dt>

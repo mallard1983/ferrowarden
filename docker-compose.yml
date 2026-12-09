@@ -178,6 +178,8 @@ services:
     # Pinned: the version Ferrowarden is tested against (CI also runs 1.36.0).
     # Upgrade deliberately and re-run the tests.
     image: vaultwarden/server:1.37.5
+    labels:
+      ferrowarden.protected: "true"
     restart: unless-stopped
     volumes:
       - vaultwarden-data:/data
@@ -229,6 +231,8 @@ services:
   ferrowarden:
     image: ferrowarden:local
     build: .
+    labels:
+      ferrowarden.protected: "true"
     restart: unless-stopped
     # Hardening (docs/deployment-profiles.md, "Standard"). The image is a
     # static binary on `scratch`: no shell, no curl. Read-only root filesystem,
@@ -458,8 +462,12 @@ networks:
 volumes:
   # Encrypted vault data. Back this up — it contains your credentials.
   vaultwarden-data:
+    labels:
+      ferrowarden.protected: "true"
   # Agent key hashes. Allows keys to survive ferrowarden restarts.
   ferrowarden-keys:
+    labels:
+      ferrowarden.protected: "true"
   # Internal CA + Vaultwarden certificate (created by internal-certs).
   # Holds the CA private key: back it up with the other volumes or let it be
   # regenerated (Ferrowarden picks up the new CA on restart).
