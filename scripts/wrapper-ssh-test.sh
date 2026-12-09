@@ -1,8 +1,10 @@
 #!/bin/bash
 # Runs the wrapper behind a real sshd, in a Debian container: builds
-# ferrowarden-exec, installs it as the forced command of a run user (with the
-# root-owned authorized_keys the wrapper's sweep requires), and runs the
-# `ssh_session` tests of src/exec_wrapper/tests.rs through `ssh -T`.
+# ferrowarden-exec, installs it as the run user's login shell (root-owned,
+# mode 0711, with the root-owned authorized_keys the wrapper's sweep
+# requires), and runs the `ssh_session` tests of src/exec_wrapper/tests.rs
+# through `ssh -T`. Then it checks the two refusals of a host that is not
+# set up so: a wrapper readable by its user, and one behind a shell.
 #
 #   docker run --rm --init -v "$PWD":/src -w /src rust:1-bookworm \
 #     bash scripts/wrapper-ssh-test.sh
@@ -25,16 +27,22 @@ apt-get install -y -qq --no-install-recommends openssh-server openssh-client pro
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/t}"
 cargo build --bin ferrowarden-exec 2>&1 | tail -3
-install -o root -g root -m 0755 "$CARGO_TARGET_DIR/debug/ferrowarden-exec" /usr/local/bin/ferrowarden-exec
+WRAPPER=/usr/local/bin/ferrowarden-exec
+# Execute-only: the kernel makes a process non-dumpable at `execve` of a file
+# its user cannot read, so there is no window before the wrapper's first
+# statement.
+install -o root -g root -m 0711 "$CARGO_TARGET_DIR/debug/ferrowarden-exec" "$WRAPPER"
 cargo test --no-run --bin ferrowarden-exec >/tmp/build.log 2>&1 || { cat /tmp/build.log; exit 1; }
 EXE=$(grep 'Executable unittests' /tmp/build.log | head -1 | sed 's/.*(//; s/)$//')
 [ -x "$EXE" ] || { echo "no test executable" >&2; exit 1; }
 
-# The run user. `*` (not `!`) so that sshd does not treat the account as
-# locked; there is no password to log in with either way.
+# The run user, with the wrapper as its login shell: sshd then starts it
+# directly (`ferrowarden-exec -c "<forced command>"`), with no shell between.
+# `*` (not `!`) so that sshd does not treat the account as locked; there is no
+# password to log in with either way.
 RUN_USER=runner
-id "$RUN_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$RUN_USER"
-usermod -p '*' "$RUN_USER"
+id "$RUN_USER" >/dev/null 2>&1 || useradd -m -s "$WRAPPER" "$RUN_USER"
+usermod -s "$WRAPPER" -p '*' "$RUN_USER"
 RUN_UID=$(id -u "$RUN_USER")
 
 # The client key, and authorized_keys as the wrapper requires it: root-owned,
@@ -45,10 +53,10 @@ KEY=/root/.ssh/id_test
 rm -f "$KEY" "$KEY.pub"
 ssh-keygen -q -t ed25519 -N '' -f "$KEY"
 install -d -o root -g root -m 0755 /etc/ssh/authorized_keys
-printf 'restrict,command="/usr/local/bin/ferrowarden-exec" %s\n' "$(cat "$KEY.pub")" \
-  > "/etc/ssh/authorized_keys/$RUN_USER"
-chown root:root "/etc/ssh/authorized_keys/$RUN_USER"
-chmod 0644 "/etc/ssh/authorized_keys/$RUN_USER"
+AUTH="/etc/ssh/authorized_keys/$RUN_USER"
+printf 'restrict,command="/usr/local/bin/ferrowarden-exec" %s\n' "$(cat "$KEY.pub")" > "$AUTH"
+chown root:root "$AUTH"
+chmod 0644 "$AUTH"
 
 # The state directory, as install makes it.
 rm -rf /run/ferrowarden-exec
@@ -86,5 +94,47 @@ set +e
 FW_EXEC_SSH_TEST_USER="$RUN_USER" FW_EXEC_SSH_TEST_PORT="$PORT" FW_EXEC_SSH_TEST_KEY="$KEY" \
   "$EXE" --ignored --test-threads=1 ssh_session
 rc=$?
+
+# A host that is not set up as install leaves it: the wrapper refuses before it
+# reads a byte of the request, so an empty stdin is enough, and the frame holds
+# the reason and the message as plain text.
+ssh_reply() {
+  ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "$KEY" -p "$PORT" \
+    "$RUN_USER@127.0.0.1" </dev/null 2>/dev/null | tr -c '[:print:]' ' '
+}
+expect_refusal() { # name, message fragment
+  local out
+  out=$(ssh_reply)
+  if [[ "$out" == *host_not_prepared* && "$out" == *"$2"* ]]; then
+    echo "ok: $1"
+  else
+    echo "FAILED: $1 (got: $out)" >&2
+    rc=1
+  fi
+}
+
+# (i) readable by its user (mode 0755): dumpable from `execve` on.
+chmod 0755 "$WRAPPER"
+expect_refusal "a wrapper readable by its user is refused" "started readable by its user"
+chmod 0711 "$WRAPPER"
+
+# (ii) behind a shell: the run user's login shell is /bin/sh (dash, which stays
+# between sshd and the wrapper; see docs/ferrowarden-exec.md for a shell that
+# execs it).
+usermod -s /bin/sh "$RUN_USER"
+expect_refusal "a wrapper behind a shell is refused" "not the user's login shell"
+usermod -s "$WRAPPER" "$RUN_USER"
+
+# The good setup again: an empty request is refused for what it is (a bad
+# request), not for the host.
+out=$(ssh_reply)
+if [[ "$out" == *bad_request* ]]; then
+  echo "ok: the restored setup reads the request"
+else
+  echo "FAILED: the restored setup does not read the request (got: $out)" >&2
+  rc=1
+fi
+
 kill "$(cat /run/sshd_test.pid)" 2>/dev/null
 exit $rc

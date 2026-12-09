@@ -70,11 +70,11 @@ pub fn account(uid: u32) -> Option<Account> {
 /// `environ`, `fd` or `exe`. The wrapper holds a request it has decoded (its
 /// environment values, its stdin) in memory from the moment it reads it,
 /// possibly for a long wait for the lock, while the previous run's program
-/// (of the same uid) may be running. `main` calls this first of all; the time
-/// from `execve` to the call is covered by the host (Yama's `ptrace_scope`,
-/// docs/ferrowarden-exec.md). The program the wrapper starts is not
-/// affected: `execve` of an ordinary (not set-id) file makes a process
-/// dumpable again.
+/// (of the same uid) may be running. `main` calls this second, after
+/// reading how it was started: the time from `execve` to the call is covered
+/// by the wrapper being execute-only (docs/ferrowarden-exec.md). The program
+/// the wrapper starts is not affected: `execve` of an ordinary (not set-id)
+/// readable file makes a process dumpable again.
 pub fn set_undumpable() -> io::Result<()> {
     // SAFETY: prctl with PR_SET_DUMPABLE takes two integer arguments and
     // touches no memory of ours.
@@ -84,6 +84,14 @@ pub fn set_undumpable() -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// The dumpable flag of this process (`PR_GET_DUMPABLE`): 0 (not), 1
+/// (dumpable) or 2 (readable by root only). `None` if the call fails.
+pub fn dumpable() -> Option<i32> {
+    // SAFETY: prctl with PR_GET_DUMPABLE takes no pointers.
+    let rc = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) };
+    (rc >= 0).then_some(rc)
 }
 
 /// A handle on one process (`pidfd_open`, Linux 5.3): signals sent through

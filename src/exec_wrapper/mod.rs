@@ -3,7 +3,8 @@
 //! `ferrowarden-exec` binary compiles this directory; the Ferrowarden server
 //! does not.
 //!
-//! One run, in order: refuse uid 0, read the request, check what it sets,
+//! One run, in order: refuse a wrapper that was started readable or not by
+//! `sshd`, refuse uid 0, read the request, check what it sets,
 //! take the run user's lock, sweep (a run never starts while a leftover of
 //! the user can be alive), find the program, start it, relay its output, end
 //! it if it must end, sweep what it left, and say how it ended. Every refusal before the program starts is ONE
@@ -29,7 +30,9 @@ mod sys;
 mod tests;
 
 #[cfg(target_os = "linux")]
-pub use linux::{protect_process, serve, stdin_reader, Config};
+pub use linux::{
+    launched_non_dumpable, protect_process, serve, started_by_sshd, stdin_reader, Config, Launch,
+};
 
 /// A refusal: the reason Ferrowarden acts on and a fixed sentence.
 #[cfg(target_os = "linux")]
@@ -57,7 +60,10 @@ const MSG_NOT_PREPARED: &str = "the host is not prepared for ferrowarden-exec: i
 #[cfg(target_os = "linux")]
 const MSG_NOT_PROTECTED: &str = "the host does not let ferrowarden-exec protect the request it holds from other processes of the run user";
 #[cfg(target_os = "linux")]
-const MSG_NO_YAMA: &str = "the host does not restrict ptrace between processes of one user: kernel.yama.ptrace_scope must be 1 or higher";
+const MSG_STARTED_READABLE: &str = "the wrapper was started readable by its user: install it owned by root with mode 0711, and keep fs.suid_dumpable at 0 or 2";
+#[cfg(target_os = "linux")]
+const MSG_NOT_LOGIN_SHELL: &str =
+    "the wrapper is not the user's login shell: sshd must start it directly";
 #[cfg(target_os = "linux")]
 const MSG_BUSY: &str = "another run of this user is in progress";
 #[cfg(target_os = "linux")]
@@ -82,8 +88,8 @@ mod linux {
     use super::state::{self, StateError};
     use super::{names, run, sweep, sys, Refusal};
     use super::{
-        MSG_BAD_REQUEST, MSG_BUSY, MSG_NOT_FOUND, MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_NO_YAMA,
-        MSG_UID0, MSG_UNSETTLED,
+        MSG_BAD_REQUEST, MSG_BUSY, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED,
+        MSG_NOT_PROTECTED, MSG_STARTED_READABLE, MSG_UID0, MSG_UNSETTLED,
     };
     use crate::frame::{
         ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, DEFAULT_OUTPUT_CEILING,
@@ -104,8 +110,6 @@ mod linux {
     /// Where the `systemd` that runs a user manager lives, by distribution.
     /// Fixed in the binary.
     pub const SYSTEMD_BINARIES: [&str; 2] = ["/usr/lib/systemd/systemd", "/lib/systemd/systemd"];
-    /// Where the kernel's Yama setting is. Fixed in the binary.
-    pub const YAMA_PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
     /// The time allowed to read the request, in all. A client that sends part
     /// of it and keeps the channel open is refused `bad_request` at the limit.
     pub const REQUEST_READ_LIMIT: Duration = Duration::from_secs(30);
@@ -137,10 +141,6 @@ mod linux {
         /// Only those that exist, are regular files and belong to
         /// `state_owner` are used. Tests name their own.
         pub systemd_binaries: Vec<PathBuf>,
-        /// The file that holds `kernel.yama.ptrace_scope`. The wrapper runs
-        /// only where it reads 1 or higher (see `ptrace_restricted`). Tests
-        /// name their own.
-        pub yama_ptrace_scope: PathBuf,
         /// The time allowed to read the request from stdin (see
         /// [`stdin_reader`]). Tests set a short one.
         pub request_read_limit: Duration,
@@ -158,7 +158,6 @@ mod linux {
                 output_ceiling: DEFAULT_OUTPUT_CEILING,
                 sweep_scope: None,
                 systemd_binaries: SYSTEMD_BINARIES.iter().map(PathBuf::from).collect(),
-                yama_ptrace_scope: PathBuf::from(YAMA_PTRACE_SCOPE),
                 request_read_limit: REQUEST_READ_LIMIT,
             }
         }
@@ -171,27 +170,53 @@ mod linux {
         sys::FdReader::new(libc::STDIN_FILENO, cfg.request_read_limit)
     }
 
+    /// What `main` found out before the request is read, and `serve` refuses
+    /// the request for, once the writer exists, in this order.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Launch {
+        /// What [`protect_process`] returned.
+        pub protected: bool,
+        /// What [`launched_non_dumpable`] returned.
+        pub launched_non_dumpable: bool,
+        /// What [`started_by_sshd`] returned.
+        pub started_by_sshd: bool,
+    }
+
+    /// Whether this process was non-dumpable when it started, before anything
+    /// of its own changed it: `PR_GET_DUMPABLE` is not 1 (`SUID_DUMP_USER`).
+    /// `execve` of a file the caller cannot read makes the process
+    /// non-dumpable (`fs.suid_dumpable` 0, or 2: readable by root only), so
+    /// that is what an installed wrapper (owned by root, mode 0711) is. A
+    /// process that is dumpable from the start could be opened through
+    /// `/proc/PID/fd`, `environ` or `exe` by any process of its user before
+    /// its first statement ran (`fs.suid_dumpable` 1 gives that for any
+    /// file). `main` calls this as its first statement, before
+    /// [`protect_process`]. A call that fails is "no".
+    pub fn launched_non_dumpable() -> bool {
+        sys::dumpable().is_some_and(|d| d != 1)
+    }
+
     /// Makes this process non-dumpable (`PR_SET_DUMPABLE` 0): a process of the
     /// same user can then neither `ptrace` it nor open its `/proc/PID/mem`,
-    /// `environ`, `fd` or `exe` afterwards. `main` calls it as its first
-    /// statement and hands the result to [`serve`], which refuses the request
-    /// once the writer exists. False: the host does not let the wrapper do it.
+    /// `environ`, `fd` or `exe` afterwards. `main` calls it right after
+    /// [`launched_non_dumpable`] and hands the result to [`serve`], which
+    /// refuses the request once the writer exists. It keeps the wrapper
+    /// non-dumpable whatever the kernel decided at `execve`. False: the host
+    /// does not let the wrapper do it.
     pub fn protect_process() -> bool {
         sys::set_undumpable().is_ok()
     }
 
-    /// Whether Yama restricts `ptrace` and `/proc/PID/mem` to descendants
-    /// (`kernel.yama.ptrace_scope` 1 or higher). Between `execve` and the
-    /// wrapper's `prctl` another process of the run user could open the
-    /// wrapper's `/proc/PID/mem`; with Yama at 1 it may only do that to its
-    /// own descendants, and the program that is running is never an ancestor
-    /// of a queued wrapper. A file that is missing, cannot be read or holds
-    /// anything but a number of 1 or more is "no".
-    pub fn ptrace_restricted(path: &Path) -> bool {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| t.trim().parse::<u32>().ok())
-            .is_some_and(|scope| scope >= 1)
+    /// Whether this process's parent is a session root (see `sweep.rs`): a
+    /// process of the run user whose parent is a root `sshd*`. The wrapper is
+    /// the run user's login shell, so `sshd` starts it directly, and its
+    /// parent is the session process. A shell between them makes the parent
+    /// something else. This checks the installation. It is not a security
+    /// boundary: a leftover could pass it only by being the wrapper's parent,
+    /// and then it already holds the wrapper's stdin, where no Ferrowarden
+    /// request goes. Anything that cannot be read is "no".
+    pub fn started_by_sshd(cfg: &Config) -> bool {
+        sweep::parent_is_session_root(cfg, sys::getuid(), std::process::id())
     }
 
     /// Whether this identity may run anything. Root, as the real or the
@@ -265,9 +290,9 @@ mod linux {
     /// Serves one request: reads it from `input`, runs it, and writes the
     /// response to `out_fd`. Returns true when the run happened and its end
     /// frame was written (the wrapper then exits 0), false otherwise.
-    /// `protected` is what [`protect_process`] returned, called before
-    /// anything else; false is refused as soon as the writer exists.
-    pub fn serve(cfg: &Config, input: &mut dyn Read, out_fd: RawFd, protected: bool) -> bool {
+    /// `launch` is what `main` found out before anything else; a check that
+    /// failed is refused as soon as the writer exists.
+    pub fn serve(cfg: &Config, input: &mut dyn Read, out_fd: RawFd, launch: Launch) -> bool {
         // A non-blocking channel, so a reader that stops reading cannot hold
         // the wrapper past the run's limit (`sys::FdWriter`).
         let _ = sys::set_nonblocking(out_fd);
@@ -283,7 +308,7 @@ mod linux {
             cfg,
             input,
             out_fd,
-            protected,
+            launch,
             &mut writer,
             &deadline,
             &mut held,
@@ -315,26 +340,27 @@ mod linux {
         cfg: &Config,
         mut input: &mut dyn Read,
         out_fd: RawFd,
-        protected: bool,
+        launch: Launch,
         writer: &mut ResponseWriter<sys::FdWriter>,
         deadline: &sys::Deadline,
         held: &mut Option<state::UserState>,
     ) -> Result<ResponseFrame, Stop> {
-        // Before a byte of the request is read: `main` made this process
-        // non-dumpable as its first statement (the request this process holds
-        // from here on, the environment values the program will get and its
-        // stdin, must not be readable through `ptrace` or `/proc/PID/mem` by
-        // another process of the run user, an earlier run's program, say).
-        // The closest refusal for a host that does not let it is
-        // `host_not_prepared`.
-        if !protected {
-            return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_NOT_PROTECTED).into());
+        // Before a byte of the request is read: what `main` found out about
+        // how this process was started. The request this process holds from
+        // here on (the environment values the program will get, its stdin)
+        // must not be readable by another process of the run user, an earlier
+        // run's program, say: not through `ptrace` or `/proc/PID/*`, and not
+        // through a handle opened before `main` ran. The closest refusal for a
+        // host that cannot give that is `host_not_prepared`, each with a
+        // message of its own.
+        if !launch.launched_non_dumpable {
+            return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_STARTED_READABLE).into());
         }
-        // The time between `execve` and that call is covered by the host: with
-        // Yama's `ptrace_scope` at 1 or more, a process may open another's
-        // `/proc/PID/mem` only if the other is its descendant.
-        if !ptrace_restricted(&cfg.yama_ptrace_scope) {
-            return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_NO_YAMA).into());
+        if !launch.started_by_sshd {
+            return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_NOT_LOGIN_SHELL).into());
+        }
+        if !launch.protected {
+            return Err(Refusal::new(ReasonCode::HostNotPrepared, MSG_NOT_PROTECTED).into());
         }
         let (uid, euid) = (sys::getuid(), sys::geteuid());
         if let Some(r) = identity_refusal(uid, euid) {

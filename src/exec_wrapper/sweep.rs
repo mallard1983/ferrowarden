@@ -12,8 +12,9 @@
 //! process is not dumpable, so the run user cannot read its `/proc/PID/exe`,
 //! and the wrapper makes itself non-dumpable for the same reason):
 //! - this process and its ancestors up to and including **its** session root
-//!   (the forced command can run under the user's shell: wrapper, shell,
-//!   session root);
+//!   (the wrapper is the run user's login shell, so its parent is the session
+//!   root, and it is itself its channel process; the rule is general: any
+//!   chain of the run user's processes up to the session root is spared);
 //! - in **another channel** than this process's own (another live SSH session
 //!   of this user, or another channel on the same connection: OpenSSH forks
 //!   one child of the session process per session channel, and several
@@ -401,6 +402,28 @@ fn comm15(comm: &str) -> &[u8] {
     &comm.as_bytes()[..comm.len().min(15)]
 }
 
+/// A session root: a process of the run user whose parent is a root `sshd*`
+/// (the post-auth session process of one SSH login).
+fn session_root(all: &HashMap<u32, Proc>, uid: u32, pid: u32) -> bool {
+    all.get(&pid).is_some_and(|p| {
+        p.uid == uid
+            && all
+                .get(&p.ppid)
+                .is_some_and(|parent| parent.uid == 0 && parent.comm.starts_with("sshd"))
+    })
+}
+
+/// Whether the parent of `me` is a session root of `uid`, by the sweep's own
+/// definition (`wrapper -> session root`: `sshd` started `me` directly, no
+/// shell in between). A scan that cannot be completed is "no".
+pub(super) fn parent_is_session_root(cfg: &Config, uid: u32, me: u32) -> bool {
+    let Ok((all, _)) = scan(cfg.proc_root.as_path(), uid) else {
+        return false;
+    };
+    all.get(&me)
+        .is_some_and(|p| session_root(&all, uid, p.ppid))
+}
+
 /// Processes of `uid` the sweep would kill, right now. `me` is this process's
 /// pid (`std::process::id()`; a test with a made-up `/proc` passes the pid it
 /// gave this process there).
@@ -408,16 +431,7 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
     let root = cfg.proc_root.as_path();
     let (all, vanished) = scan(root, uid)?;
 
-    // A session root: a process of the run user whose parent is a root
-    // `sshd*` (the post-auth session process of one SSH login).
-    let is_session_root = |pid: u32| {
-        all.get(&pid).is_some_and(|p| {
-            p.uid == uid
-                && all
-                    .get(&p.ppid)
-                    .is_some_and(|parent| parent.uid == 0 && parent.comm.starts_with("sshd"))
-        })
-    };
+    let is_session_root = |pid: u32| session_root(&all, uid, pid);
     // A wrapper: a process of the run user that has this process's name.
     let own_comm: &[u8] = all.get(&me).map_or(&[], |p| comm15(&p.comm));
     let is_wrapper = |pid: u32| {

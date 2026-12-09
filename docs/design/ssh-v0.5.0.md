@@ -218,7 +218,7 @@ The lists live in source code, with no configuration key, and a test fails if ei
 A secret never goes in argv, because `ps`, process auditing and Wazuh's command monitoring all see argv. Secrets reach the program by one of two routes:
 
 1. **stdin**: the agent's own stdin, with `{{vault:…}}` placeholders substituted inside Ferrowarden, as #17 planned.
-2. **The profile's environment**, through **`ferrowarden-exec`** (which every target runs), a small static Rust binary from this repository that is installed on the target. It runs as the forced command in `authorized_keys` (`restrict,command="/usr/local/bin/ferrowarden-exec"`), and works like this:
+2. **The profile's environment**, through **`ferrowarden-exec`** (which every target runs), a small static Rust binary from this repository that is installed on the target. It is installed execute-only (owner root, mode 0711) and is the run user's login shell, and it runs as the forced command in `authorized_keys` (`restrict,command="/usr/local/bin/ferrowarden-exec"`): `sshd` starts it directly, with no shell between, so it is non-dumpable from `execve` and no other process of the run user can open its stdin, environment or executable through `/proc` (see docs/ferrowarden-exec.md). It works like this:
    - Ferrowarden sends one framed message over the channel's stdin: the argv, the cwd, the environment and the agent's stdin.
    - `SSH_ORIGINAL_COMMAND` is ignored, so sshd's logs and the process list show only `ferrowarden-exec`.
    - The wrapper clears its environment, sets the profile's variables, applies `pin_env`, and runs the program with `execve`. There is no shell and no history.

@@ -21,10 +21,15 @@ mod exec_wrapper;
 fn main() -> std::process::ExitCode {
     use std::os::fd::AsRawFd;
 
-    // First of all: the request this process will hold is not to be read
-    // through `ptrace` or `/proc/PID/mem` by another process of the run user.
-    // The host's Yama setting covers the time before this call (see
-    // docs/ferrowarden-exec.md); a failure is refused once the writer exists.
+    // First of all, before anything changes it: how this process was started.
+    // The kernel makes it non-dumpable at `execve` when the file is
+    // execute-only for its user; that is what covers the time before the call
+    // below (see docs/ferrowarden-exec.md). Dumpable (1) is refused once the
+    // writer exists.
+    let launched_non_dumpable = exec_wrapper::launched_non_dumpable();
+    // Then: the request this process will hold is not to be read through
+    // `ptrace` or `/proc/PID/*` by another process of the run user. A failure
+    // is refused once the writer exists.
     let protected = exec_wrapper::protect_process();
 
     // A write to a closed channel must come back as an error the wrapper
@@ -35,13 +40,20 @@ fn main() -> std::process::ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     // Arguments and SSH_ORIGINAL_COMMAND are not read: nothing the caller
-    // can pass changes a path or a limit.
+    // can pass changes a path or a limit. (As the run user's login shell,
+    // sshd starts the wrapper with `-c "<forced command>"`; that is ignored
+    // too, like any other argument.)
     let cfg = exec_wrapper::Config::fixed();
+    let launch = exec_wrapper::Launch {
+        protected,
+        launched_non_dumpable,
+        started_by_sshd: exec_wrapper::started_by_sshd(&cfg),
+    };
     let stdout = std::io::stdout();
     // Stdin is read on a time limit: a client that sends half a request and
     // keeps the channel open cannot hold the wrapper.
     let mut input = exec_wrapper::stdin_reader(&cfg);
-    if exec_wrapper::serve(&cfg, &mut input, stdout.as_raw_fd(), protected) {
+    if exec_wrapper::serve(&cfg, &mut input, stdout.as_raw_fd(), launch) {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE

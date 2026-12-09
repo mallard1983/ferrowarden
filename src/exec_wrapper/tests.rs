@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use super::linux::{
-    check_request, identity_refusal, protect_process, ptrace_restricted, resolve_program, serve,
-    Config, FIXED_PATH,
+    check_request, identity_refusal, launched_non_dumpable, protect_process, resolve_program,
+    serve, Config, Launch, FIXED_PATH,
 };
 use super::sys;
 use crate::frame::{
@@ -57,10 +57,6 @@ fn host() -> Host {
     let lock = locks.join(uid().to_string());
     fs::write(&lock, "").unwrap();
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
-    // Yama as a host that is prepared has it (the kernel's own file is not
-    // what a test depends on).
-    let yama = tmp.path().join("ptrace_scope");
-    fs::write(&yama, "1\n").unwrap();
     let scope = format!(
         "FW_TEST_SCOPE={}-{}",
         std::process::id(),
@@ -75,7 +71,6 @@ fn host() -> Host {
         output_ceiling: DEFAULT_OUTPUT_CEILING,
         sweep_scope: Some(scope.clone().into_bytes()),
         systemd_binaries: Vec::new(),
-        yama_ptrace_scope: yama,
         request_read_limit: Duration::from_secs(30),
     };
     Host {
@@ -214,17 +209,27 @@ fn exchange_with(cfg: &Config, bytes: Vec<u8>, stall_start: bool) -> Reply {
 }
 
 fn exchange_full(cfg: &Config, bytes: Vec<u8>, hooks: Hooks) -> Reply {
-    exchange_as(cfg, bytes, hooks, true)
+    exchange_as(cfg, bytes, hooks, launch_ok())
 }
 
-/// `protected` is what `main` hands `serve`: whether `protect_process` worked.
-fn exchange_as(cfg: &Config, bytes: Vec<u8>, hooks: Hooks, protected: bool) -> Reply {
+/// What `main` hands `serve` on a host that is prepared: the wrapper started
+/// non-dumpable and by `sshd`, and `protect_process` worked. (This process is
+/// none of these; the checks are tested one by one below.)
+fn launch_ok() -> Launch {
+    Launch {
+        protected: true,
+        launched_non_dumpable: true,
+        started_by_sshd: true,
+    }
+}
+
+fn exchange_as(cfg: &Config, bytes: Vec<u8>, hooks: Hooks, launch: Launch) -> Reply {
     let (r, w) = sys::pipe().unwrap();
     let cfg = cfg.clone();
     let server = std::thread::spawn(move || {
         hooks.install();
         let mut input = &bytes[..];
-        let ok = serve(&cfg, &mut input, w.as_raw_fd(), protected);
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), launch);
         drop(w);
         ok
     });
@@ -479,16 +484,74 @@ fn the_wrapper_is_not_dumpable_but_the_program_is() {
     assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
 }
 
+/// Reads nothing and says so: a request that was never to be read.
+struct NoRead(Arc<AtomicBool>);
+
+impl Read for NoRead {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(0)
+    }
+}
+
+/// The refusal `serve` gives for a launch, and whether it read the request.
+fn refused_launch(h: &Host, launch: Launch) -> (ReasonCode, String, bool) {
+    let (r, w) = sys::pipe().unwrap();
+    let read = Arc::new(AtomicBool::new(false));
+    let ok = serve(&h.cfg, &mut NoRead(read.clone()), w.as_raw_fd(), launch);
+    drop(w);
+    assert!(!ok);
+    let mut reader = ResponseReader::new(File::from(r), u64::MAX);
+    let Some(ResponseFrame::Refused { reason, message }) = reader.next_frame().unwrap() else {
+        panic!("not a refusal")
+    };
+    assert!(reader.next_frame().unwrap().is_none());
+    (reason, message, read.load(Ordering::SeqCst))
+}
+
 #[test]
 fn a_host_that_would_not_make_the_wrapper_non_dumpable_is_refused() {
-    // `main` calls `protect_process` first of all and hands the result to
-    // `serve`, which refuses the request once the writer exists.
+    // `main` calls `protect_process` and hands the result to `serve`, which
+    // refuses the request once the writer exists, before it reads a byte.
     let h = host();
+    let (reason, message, read) = refused_launch(
+        &h,
+        Launch {
+            protected: false,
+            ..launch_ok()
+        },
+    );
+    assert_eq!(reason, ReasonCode::HostNotPrepared);
+    assert!(message.contains("protect the request"), "{message}");
+    assert!(!read);
+    assert_eq!(h.live_processes(), 0);
+}
+
+#[test]
+fn a_wrapper_that_was_started_readable_is_refused_before_the_request_is_read() {
+    let h = host();
+    let (reason, message, read) = refused_launch(
+        &h,
+        Launch {
+            launched_non_dumpable: false,
+            ..launch_ok()
+        },
+    );
+    assert_eq!(reason, ReasonCode::HostNotPrepared);
+    assert!(
+        message.contains("started readable") && message.contains("0711"),
+        "{message}"
+    );
+    assert!(!read);
+    // Through a whole exchange as well: one refusal frame, nothing run.
     let reply = exchange_as(
         &h.cfg,
         h.request(&["/bin/true"]).encode().unwrap().to_vec(),
         Hooks::default(),
-        false,
+        Launch {
+            launched_non_dumpable: false,
+            ..launch_ok()
+        },
     );
     assert_eq!(reply.refusal(), ReasonCode::HostNotPrepared);
     assert!(!reply.ok);
@@ -496,49 +559,86 @@ fn a_host_that_would_not_make_the_wrapper_non_dumpable_is_refused() {
 }
 
 #[test]
-fn a_host_without_yama_ptrace_scope_1_is_refused_host_not_prepared() {
-    // Between `execve` and the wrapper's `prctl` the wrapper is dumpable; the
-    // host's Yama setting is what covers that window.
+fn a_wrapper_that_sshd_did_not_start_directly_is_refused_before_the_request_is_read() {
     let h = host();
-    let scope = &h.cfg.yama_ptrace_scope;
-    for (content, runs) in [
-        ("0\n", false),
-        ("1\n", true),
-        ("2\n", true),
-        ("3", true),
-        ("", false),
-        ("-1\n", false),
-        ("one\n", false),
-    ] {
-        fs::write(scope, content).unwrap();
-        assert_eq!(ptrace_restricted(scope), runs, "{content:?}");
-        let reply = run(&h, &h.request(&["echo", "ran"]));
-        if runs {
-            ended_ok(&reply);
-            assert_eq!(reply.stdout_text(), "ran\n");
-        } else {
-            let ResponseFrame::Refused { reason, message } = &reply.last else {
-                panic!("not a refusal: {:?}", reply.last)
-            };
-            assert_eq!(*reason, ReasonCode::HostNotPrepared, "{content:?}");
-            assert!(message.contains("ptrace_scope"), "{message}");
-            assert!(!reply.ok && reply.stdout.is_empty());
-        }
-    }
-    // A file that is not there, or that cannot be read as one.
-    fs::remove_file(scope).unwrap();
-    assert!(!ptrace_restricted(scope));
-    assert_eq!(
-        run(&h, &h.request(&["true"])).refusal(),
-        ReasonCode::HostNotPrepared
+    let (reason, message, read) = refused_launch(
+        &h,
+        Launch {
+            started_by_sshd: false,
+            ..launch_ok()
+        },
     );
-    fs::create_dir(scope).unwrap();
-    assert!(!ptrace_restricted(scope));
-    assert_eq!(
-        run(&h, &h.request(&["true"])).refusal(),
-        ReasonCode::HostNotPrepared
+    assert_eq!(reason, ReasonCode::HostNotPrepared);
+    assert!(message.contains("login shell"), "{message}");
+    assert!(!read);
+    // The two messages are different, so the operator knows which to fix.
+    let (_, other, _) = refused_launch(
+        &h,
+        Launch {
+            launched_non_dumpable: false,
+            ..launch_ok()
+        },
     );
+    assert_ne!(message, other);
     assert_eq!(h.live_processes(), 0);
+}
+
+/// Run as the child of `a_file_the_user_cannot_read_starts_non_dumpable`: it
+/// says on stderr what `launched_non_dumpable` found, as the first thing this
+/// process did. Anywhere else (no `FW_LAUNCH_PROBE`) it does nothing.
+#[test]
+fn probe_launch_flags() {
+    if std::env::var_os("FW_LAUNCH_PROBE").is_some() {
+        eprintln!("launched_non_dumpable={}", launched_non_dumpable());
+    }
+}
+
+#[test]
+fn a_file_the_user_cannot_read_starts_non_dumpable() {
+    // The kernel makes a process non-dumpable at `execve` of a file its
+    // caller cannot read (with `fs.suid_dumpable` 0 or 2), and that is what an
+    // installed wrapper relies on (owned by root, mode 0711: not readable by
+    // the run user). Here: a copy of this test executable, run as its own
+    // owner, with mode 0755 (readable: dumpable) and with mode 0111 (not
+    // readable by its owner either).
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let probe = |mode: u32| -> String {
+        let copy = tmp.path().join(format!("probe-{mode:o}"));
+        fs::copy(&exe, &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(mode)).unwrap();
+        // Another test's `fork` can hold the copy's write descriptor open for
+        // a moment, and `execve` then fails with `ETXTBSY`: try again.
+        for _ in 0..100 {
+            match std::process::Command::new(&copy)
+                .args(["probe_launch_flags", "--nocapture", "--test-threads=1"])
+                .env("FW_LAUNCH_PROBE", "1")
+                .output()
+            {
+                Ok(out) => return String::from_utf8_lossy(&out.stderr).into_owned(),
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("the copy stayed busy")
+    };
+    let readable = probe(0o755);
+    assert!(
+        readable.contains("launched_non_dumpable=false"),
+        "{readable}"
+    );
+    // A host with `fs.suid_dumpable` 1 gives no protection to any file, and
+    // the wrapper refuses it for that: nothing to check there.
+    let suid_dumpable = fs::read_to_string("/proc/sys/fs/suid_dumpable").unwrap_or_default();
+    if suid_dumpable.trim() != "1" && uid() != 0 {
+        let unreadable = probe(0o111);
+        assert!(
+            unreadable.contains("launched_non_dumpable=true"),
+            "{unreadable}"
+        );
+    }
 }
 
 #[test]
@@ -977,7 +1077,7 @@ fn output_past_the_ceiling_is_cut_one_byte_over_and_the_run_ended() {
     let bytes = run_bytes(&h, &["yes"]);
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
-        serve(&cfg, &mut input, w.as_raw_fd(), true);
+        serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
     });
     let mut reader = ResponseReader::new(File::from(r), 5000);
     let outcome = loop {
@@ -1003,7 +1103,7 @@ fn a_closed_channel_ends_the_run() {
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
         let started = Instant::now();
-        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
         (ok, started.elapsed())
     });
     // Ferrowarden goes away without reading anything.
@@ -1024,7 +1124,7 @@ fn a_closed_channel_while_output_is_flowing_ends_the_run() {
     let bytes = run_bytes(&h, &["yes"]);
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
-        serve(&cfg, &mut input, w.as_raw_fd(), true)
+        serve(&cfg, &mut input, w.as_raw_fd(), launch_ok())
     });
     // Read a little, then go away.
     let mut file = File::from(r);
@@ -1327,7 +1427,7 @@ fn a_closed_channel_with_an_exec_report_ready_gets_sigterm_and_the_grace() {
     let server = std::thread::spawn(move || {
         hooks.install();
         let mut input = &bytes[..];
-        serve(&cfg, &mut input, w.as_raw_fd(), true)
+        serve(&cfg, &mut input, w.as_raw_fd(), launch_ok())
     });
     assert!(!server.join().unwrap(), "there was nobody to tell");
     assert!(done.exists(), "the program was killed, not sent SIGTERM");
@@ -1442,7 +1542,7 @@ fn a_request_that_stops_part_way_is_refused_at_the_read_limit() {
     let started = Instant::now();
     let server = std::thread::spawn(move || {
         let mut input = sys::FdReader::new(req_r.as_raw_fd(), cfg.request_read_limit);
-        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
         drop(w);
         ok
     });
@@ -1692,6 +1792,41 @@ mod scan {
             f.add(400, 1, uid() + 1, S, "other-user");
             assert_eq!(f.found(), [300, 301, 302], "shell: {with_shell}");
         }
+    }
+
+    #[test]
+    fn the_wrapper_must_be_a_child_of_a_session_root() {
+        let parent_ok = |f: &Fake| sweep::parent_is_session_root(&f.h.cfg, uid(), ME);
+        // The login shell: `sshd` starts the wrapper directly, so its parent
+        // is the session process.
+        let f = fake();
+        f.own_session(false);
+        assert!(parent_ok(&f));
+        // Behind a shell: the parent is the shell, a child of the session
+        // root (a session root itself no more than the wrapper is).
+        let f = fake();
+        f.own_session(true);
+        assert!(!parent_ok(&f));
+        // Started by init, or by a daemon of the user.
+        let f = fake();
+        f.user(ME, 1, "ferrowarden-exec");
+        assert!(!parent_ok(&f));
+        let f = fake();
+        f.user(510, 1, "daemon");
+        f.user(ME, 510, "ferrowarden-exec");
+        assert!(!parent_ok(&f));
+        // A parent that is root's own and called `sshd` is not a session root
+        // (the parent's parent must be a root `sshd*`).
+        let f = fake();
+        f.add(98, 1, 0, S, "sshd");
+        f.add(97, 98, 0, S, "sshd-session");
+        f.user(ME, 97, "ferrowarden-exec");
+        assert!(!parent_ok(&f));
+        // A tree that cannot be read at all, or without this process.
+        let f = fake();
+        assert!(!parent_ok(&f));
+        fs::remove_dir_all(&f.root).unwrap();
+        assert!(!parent_ok(&f));
     }
 
     #[test]
@@ -2261,7 +2396,7 @@ fn a_child_stuck_before_it_reports_does_not_outlast_a_closed_channel() {
         super::run::STALL_START.with(|s| s.set(true));
         let mut input = &bytes[..];
         let started = Instant::now();
-        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
         (ok, started.elapsed())
     });
     std::thread::sleep(Duration::from_millis(300));
@@ -2290,7 +2425,7 @@ fn a_reader_that_stops_mid_frame_gets_nothing_after_the_partial_frame() {
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
         let started = Instant::now();
-        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
         drop(w);
         (ok, started.elapsed())
     });
@@ -2350,7 +2485,7 @@ fn a_hung_up_channel_does_not_make_the_supervisor_spin() {
         super::run::LOOPS.with(|n| n.set(0));
         let mut input = &bytes[..];
         let started = Instant::now();
-        serve(&cfg, &mut input, w.as_raw_fd(), true);
+        serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
         (super::run::LOOPS.with(|n| n.get()), started.elapsed())
     });
     std::thread::sleep(Duration::from_millis(300));
@@ -2378,7 +2513,7 @@ fn a_stalled_write_ends_the_run_with_sigterm_and_the_grace() {
     let cfg = h.cfg.clone();
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
-        let ok = serve(&cfg, &mut input, w.as_raw_fd(), true);
+        let ok = serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
         drop(w);
         ok
     });
@@ -2712,13 +2847,19 @@ mod ssh_session {
 
         let a = {
             let (t, extra) = (t.clone(), extra.clone());
-            // After the release, A's program tries to open the environment of
-            // every wrapper of its user (its own, and B2's, which holds
-            // B2's request while it waits): none may be readable.
+            // After the release, A's program tries to open the environment,
+            // the stdin and stdout and the executable of every wrapper of its
+            // user (its own, and B2's, which holds B2's request while it
+            // waits; both are processes of the same user): each open must fail
+            // with EACCES, and not with some other error (`fd/0` of a socket
+            // would fail with ENXIO even if it were allowed).
             let script = format!(
                 "while [ ! -e {} ]; do sleep 0.05; done; \
                  for p in $(pgrep -x ferrowarden-exe); do \
-                 if true < /proc/$p/environ 2>/dev/null; then echo readable; fi; done; echo A",
+                 for f in environ fd/0 fd/1 exe; do \
+                 e=$( {{ true < /proc/$p/$f; }} 2>&1 ); \
+                 case \"$e\" in *'Permission denied'*) ;; *) echo \"$f: $e\";; esac; \
+                 done; done; echo A",
                 release.display()
             );
             std::thread::spawn(move || ssh_run_with(&t, &sh(&script, 30_000), &extra))
