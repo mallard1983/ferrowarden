@@ -236,6 +236,12 @@ impl io::Read for FdReader {
             // Hangup and error are read too: the read reports end of file or
             // the error itself.
             if p[0].revents != 0 {
+                // The clock is looked at again: a wait that ended past the
+                // limit does not start a read. Bytes that came within the
+                // limit are taken without waiting for end of file.
+                if std::time::Instant::now() >= self.limit_at {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 return read(self.fd, buf);
             }
         }

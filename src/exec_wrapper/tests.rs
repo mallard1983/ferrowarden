@@ -601,8 +601,13 @@ fn a_file_the_user_cannot_read_starts_non_dumpable() {
     // the run user). Here: a copy of this test executable, run as its own
     // owner, with mode 0755 (readable: dumpable) and with mode 0111 (not
     // readable by its owner either).
-    let tmp = tempfile::tempdir().unwrap();
+    // The copies are made next to the test executable, on a filesystem that
+    // can execute (the temporary directory may be mounted `noexec`).
     let exe = std::env::current_exe().unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("fw-probe-")
+        .tempdir_in(exe.parent().unwrap())
+        .unwrap();
     let probe = |mode: u32| -> String {
         let copy = tmp.path().join(format!("probe-{mode:o}"));
         fs::copy(&exe, &copy).unwrap();
@@ -1528,6 +1533,24 @@ fn a_deadline_that_passes_after_the_clock_was_read_still_times_the_run_out() {
 }
 
 #[test]
+fn a_read_past_its_limit_is_timed_out_even_with_data_ready() {
+    use std::io::Read as _;
+    let (r, w) = sys::pipe().unwrap();
+    assert_eq!(sys::write(w.as_raw_fd(), b"abc").unwrap(), 3);
+    // Data within the limit is taken at once, without waiting for end of
+    // file (the write end is still open).
+    let mut buf = [0u8; 8];
+    let mut within = sys::FdReader::new(r.as_raw_fd(), Duration::from_secs(10));
+    assert_eq!(within.read(&mut buf).unwrap(), 3);
+    // Data is ready again, but the limit has passed: not read.
+    assert_eq!(sys::write(w.as_raw_fd(), b"def").unwrap(), 3);
+    let mut past = sys::FdReader::new(r.as_raw_fd(), Duration::ZERO);
+    std::thread::sleep(Duration::from_millis(5));
+    let err = past.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[test]
 fn a_request_that_stops_part_way_is_refused_at_the_read_limit() {
     // The write end stays open with half a request in the pipe: the reader
     // would wait for ever. With a limit of 300 ms the refusal comes at once.
@@ -1546,10 +1569,27 @@ fn a_request_that_stops_part_way_is_refused_at_the_read_limit() {
         drop(w);
         ok
     });
-    let mut reader = ResponseReader::new(File::from(r), u64::MAX);
-    let frame = reader.next_frame().unwrap().unwrap();
+    // The reply is waited for on a helper thread and with a deadline of the
+    // test's own: if the limit does not work, the server thread stays in its
+    // read, so the request pipe is closed (which ends it) before the test
+    // fails, and nothing hangs.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let helper = std::thread::spawn(move || {
+        let mut reader = ResponseReader::new(File::from(r), u64::MAX);
+        let _ = tx.send(reader.next_frame().unwrap().unwrap());
+    });
+    let frame = match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(frame) => frame,
+        Err(_) => {
+            drop(req_w);
+            let _ = server.join();
+            let _ = helper.join();
+            panic!("no reply within 10 s: the request read has no limit");
+        }
+    };
     let took = started.elapsed();
     assert!(!server.join().unwrap());
+    helper.join().unwrap();
     match frame {
         ResponseFrame::Refused { reason, .. } => assert_eq!(reason, ReasonCode::BadRequest),
         other => panic!("not a refusal: {other:?}"),
@@ -1571,10 +1611,64 @@ fn a_child_stuck_before_its_exec_is_ended_and_reaped_in_bounded_time() {
     let started = Instant::now();
     let reply = exchange_with(&h.cfg, r.encode().unwrap().to_vec(), true);
     let (exit, timed_out, _) = reply.end();
-    assert_eq!(exit, ExitStatus::Signal(9));
+    // What the child ended with: the SIGTERM, not a SIGKILL that was not sent.
+    assert_eq!(exit, ExitStatus::Signal(15));
     assert!(timed_out);
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(h.live_processes(), 0);
+}
+
+/// A process in a new session and group (as the wrapper's child is), started
+/// by this process and not waited for.
+fn spawn_in_group(script: &str) -> libc::pid_t {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(SH);
+    cmd.args(["-c", script]);
+    // SAFETY: only `setsid`, which is async-signal-safe, runs before the exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().unwrap().id() as libc::pid_t
+}
+
+#[test]
+fn an_aborted_start_waits_for_the_group_and_reports_its_exit() {
+    // The leader exits at once and leaves a worker that traps TERM, takes
+    // 200 ms to clean up, and says so by touching a file. The abort must not
+    // return (and so must not let the sweep SIGKILL the worker) before the
+    // worker has had its grace. The leader's status is the one that comes
+    // back.
+    let mut h = host();
+    h.cfg.grace = Duration::from_secs(5);
+    let ready = h._tmp.path().join("abort.ready");
+    let done = h._tmp.path().join("abort.done");
+    let pid = spawn_in_group(&format!(
+        "( trap 'sleep 0.2; touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) & exit 4",
+        done = done.display(),
+        ready = ready.display(),
+    ));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < until, "the worker never became ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let status = super::run::kill_and_reap(&h.cfg, pid).expect("the leader is reaped");
+    assert!(done.exists(), "the worker was killed before its grace");
+    assert_eq!(super::run::exit_of(status), ExitStatus::Code(4));
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn an_aborted_start_reports_the_signal_that_ended_the_child() {
+    let mut h = host();
+    h.cfg.grace = Duration::from_secs(5);
+    let pid = spawn_in_group("while :; do sleep 0.05; done");
+    let status = super::run::kill_and_reap(&h.cfg, pid).expect("reaped");
+    assert_eq!(super::run::exit_of(status), ExitStatus::Signal(15));
 }
 
 #[test]
@@ -1587,8 +1681,10 @@ fn a_late_start_with_the_leader_gone_still_ends_the_workers_with_sigterm() {
     h.cfg.grace = Duration::from_secs(3);
     let ready = h._tmp.path().join("late.ready");
     let done = h._tmp.path().join("late.done");
+    let leader = h._tmp.path().join("late.leader");
     let mut r = h.sh(&format!(
-        "( trap 'touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) &          while [ ! -e {ready} ]; do sleep 0.01; done; exit 3",
+        "echo $$ > {leader}.tmp; mv {leader}.tmp {leader}; ( trap 'touch {done}; exit 0' TERM; touch {ready}; while :; do sleep 0.05; done ) &          while [ ! -e {ready} ]; do sleep 0.01; done; exit 3",
+        leader = leader.display(),
         done = done.display(),
         ready = ready.display(),
     ));
@@ -1602,6 +1698,20 @@ fn a_late_start_with_the_leader_gone_still_ends_the_workers_with_sigterm() {
             let until = Instant::now() + Duration::from_secs(10);
             while !wait_ready.exists() {
                 assert!(Instant::now() < until, "the program never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The leader has observably exited: a zombie (nothing reaps it
+            // until the supervisor has looked).
+            let pid: u32 = fs::read_to_string(&leader).unwrap().trim().parse().unwrap();
+            loop {
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                if stat
+                    .rsplit_once(')')
+                    .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+                {
+                    break;
+                }
+                assert!(Instant::now() < until, "the leader never exited");
                 std::thread::sleep(Duration::from_millis(5));
             }
             while Instant::now() < deadline + Duration::from_millis(50) {
@@ -1802,6 +1912,16 @@ mod scan {
         let f = fake();
         f.own_session(false);
         assert!(parent_ok(&f));
+        // An unrelated process whose entry cannot be read (its `status` is
+        // not a file here) is not on the line, and does not matter.
+        fs::create_dir_all(f.root.join("700").join("status")).unwrap();
+        assert!(parent_ok(&f));
+        // One of the three that cannot be read: not a session root.
+        let f = fake();
+        f.own_session(false);
+        fs::remove_file(f.root.join("100").join("status")).unwrap();
+        fs::create_dir(f.root.join("100").join("status")).unwrap();
+        assert!(!parent_ok(&f));
         // Behind a shell: the parent is the shell, a child of the session
         // root (a session root itself no more than the wrapper is).
         let f = fake();
@@ -2374,11 +2494,12 @@ fn a_child_stuck_before_it_reports_is_killed_at_the_deadline() {
     let cfg = h.cfg.clone();
     let started = Instant::now();
     let reply = exchange_with(&cfg, bytes, true);
-    // Killed and reaped, so the run is over, timed out, and clean.
+    // Ended by the SIGTERM and reaped, so the run is over, timed out, and
+    // clean.
     let (exit, timed_out, clean) = reply.end();
     assert_eq!(
         (exit, timed_out, clean),
-        (ExitStatus::Signal(9), true, true)
+        (ExitStatus::Signal(15), true, true)
     );
     assert!(started.elapsed() >= Duration::from_millis(500));
     assert!(started.elapsed() < Duration::from_secs(5));

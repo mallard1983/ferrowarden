@@ -316,8 +316,9 @@ pub fn spawn(
     // child that has exec'd (EOF) is a started program, which the supervisor
     // ends at once (its time is up) with SIGTERM and the grace; one that has
     // failed gets the refusal its report names; a child with nothing to
-    // report is sent SIGTERM and, after the grace, SIGKILL (`kill_and_reap`),
-    // so one that exec'd since the last look still has the grace.
+    // report is sent SIGTERM and given the grace, with its group, as the
+    // supervisor does (`kill_and_reap`), so one that exec'd since the last
+    // look, and whatever it started, still has the grace.
     let mut report = [0u8; 5];
     let mut got = 0;
     while got < report.len() {
@@ -330,11 +331,13 @@ pub fn spawn(
             }
         }
         let abort = |timed_out: bool| {
-            let reaped = kill_and_reap(pid, cfg.grace);
+            let status = kill_and_reap(cfg, pid);
             Ok(Spawned::Aborted(RunOutcome {
-                exit: ExitStatus::Signal(libc::SIGKILL as u8),
+                // What the child ended with; SIGKILL for one that could not
+                // be reaped.
+                exit: status.map_or(ExitStatus::Signal(libc::SIGKILL as u8), exit_of),
                 timed_out,
-                reaped,
+                reaped: status.is_some(),
             }))
         };
         let wait = if expired {
@@ -370,7 +373,7 @@ pub fn spawn(
     }
     if got > 0 {
         // The child failed before it ran anything and exits at once.
-        kill_and_reap(pid, cfg.grace);
+        kill_and_reap(cfg, pid);
         let errno = i32::from_be_bytes([report[1], report[2], report[3], report[4]]);
         return Err(match (report[0], errno) {
             (STAGE_CHDIR, _) => Refusal::new(ReasonCode::CwdUnavailable, super::MSG_CWD),
@@ -395,35 +398,47 @@ pub fn spawn(
     }))
 }
 
-/// Ends a child that has not reported: SIGTERM to its group, in case it
-/// already called `setsid`, and to the process itself; it is waited for, for
-/// at most `wait`; then SIGKILL the same way and another wait of at most
-/// `wait`. A child still before its `execve` has the default action and dies
-/// at once; one that exec'd just before the signal is a started program and
-/// has the grace. A process in uninterruptible sleep may not die, and the
-/// wrapper must not hang on it. Returns whether it was reaped. What is left
-/// of it is for the sweep and the marker.
-fn kill_and_reap(pid: libc::pid_t, wait: Duration) -> bool {
-    for sig in [libc::SIGTERM, libc::SIGKILL] {
-        // SAFETY: a signal to our own child's group and to the child, which
-        // is not yet reaped here, so neither id can belong to anything else
-        // (an ESRCH, for a group that does not exist yet, is fine).
-        unsafe {
-            libc::kill(-pid, sig);
-            libc::kill(pid, sig);
+/// Ends a child that has not reported, the way the supervisor ends a run:
+/// SIGTERM to its group, in case it already called `setsid`, and to the
+/// process itself. The leader is watched without being reaped (`waitid` with
+/// `WNOWAIT`), so that its group id stays its own; the wait ends when the
+/// leader has exited and no member of the group is alive, or when the grace,
+/// counted from the SIGTERM, is over. Then SIGKILL, the same way, if
+/// anything is left, and a wait of at most the grace for the leader to be
+/// reaped. A child still before its `execve` has the default action and dies
+/// at once; one that exec'd just before the signal is a started program, and
+/// so is what it started: both have the grace, and the post-run sweep does
+/// not find a worker killed before it was over. A process in uninterruptible
+/// sleep may not die, and the wrapper must not hang on it. Returns the wait
+/// status of the leader, or `None` if it could not be reaped. What is left of
+/// it is for the sweep and the marker.
+pub(super) fn kill_and_reap(cfg: &Config, pid: libc::pid_t) -> Option<libc::c_int> {
+    // SAFETY: a signal to our own child's group and to the child, which is
+    // not yet reaped here, so neither id can belong to anything else (an
+    // ESRCH, for a group that does not exist yet, is fine).
+    let send = |sig| unsafe {
+        libc::kill(-pid, sig);
+        libc::kill(pid, sig);
+    };
+    send(libc::SIGTERM);
+    let term_end = Instant::now() + cfg.grace;
+    while !(leader_exited(pid) && !group_alive(cfg, pid)) {
+        if Instant::now() >= term_end {
+            send(libc::SIGKILL);
+            break;
         }
-        let give_up = Instant::now() + wait;
-        loop {
-            if try_wait(pid).is_some() {
-                return true;
-            }
-            if Instant::now() >= give_up {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    false
+    let give_up = Instant::now() + cfg.grace;
+    loop {
+        if let Some(status) = try_wait(pid) {
+            return Some(status);
+        }
+        if Instant::now() >= give_up {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The descriptors the child sets up, and the tests' hook.
@@ -522,7 +537,7 @@ fn try_wait(pid: libc::pid_t) -> Option<libc::c_int> {
     (rc != 0).then_some(status)
 }
 
-fn exit_of(status: libc::c_int) -> ExitStatus {
+pub(super) fn exit_of(status: libc::c_int) -> ExitStatus {
     if libc::WIFSIGNALED(status) {
         ExitStatus::Signal(u8::try_from(libc::WTERMSIG(status)).unwrap_or(255).max(1))
     } else {

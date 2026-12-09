@@ -403,25 +403,45 @@ fn comm15(comm: &str) -> &[u8] {
 }
 
 /// A session root: a process of the run user whose parent is a root `sshd*`
-/// (the post-auth session process of one SSH login).
+/// (the post-auth session process of one SSH login). Given the process and
+/// its parent.
+fn is_session_root(p: &Proc, parent: &Proc, uid: u32) -> bool {
+    p.uid == uid && parent.uid == 0 && parent.comm.starts_with("sshd")
+}
+
+/// The same, for a process in a scan.
 fn session_root(all: &HashMap<u32, Proc>, uid: u32, pid: u32) -> bool {
     all.get(&pid).is_some_and(|p| {
-        p.uid == uid
-            && all
-                .get(&p.ppid)
-                .is_some_and(|parent| parent.uid == 0 && parent.comm.starts_with("sshd"))
+        all.get(&p.ppid)
+            .is_some_and(|parent| is_session_root(p, parent, uid))
     })
+}
+
+/// One process's `status`, read through its opened `/proc/PID`. `None`: it
+/// is gone or cannot be read.
+fn read_proc(root: &Path, pid: u32) -> Option<Proc> {
+    let dir = open_proc_dir(root, pid).ok()??;
+    let text = read_at(&dir, c"status").ok()??;
+    parse_status(&text).ok()
 }
 
 /// Whether the parent of `me` is a session root of `uid`, by the sweep's own
 /// definition (`wrapper -> session root`: `sshd` started `me` directly, no
-/// shell in between). A scan that cannot be completed is "no".
+/// shell in between). Only the three processes of that line are read (`me`,
+/// its parent and its grandparent), so an unrelated entry that cannot be read
+/// does not matter; if one of the three is missing or unreadable, it is "no".
 pub(super) fn parent_is_session_root(cfg: &Config, uid: u32, me: u32) -> bool {
-    let Ok((all, _)) = scan(cfg.proc_root.as_path(), uid) else {
+    let root = cfg.proc_root.as_path();
+    let Some(own) = read_proc(root, me) else {
         return false;
     };
-    all.get(&me)
-        .is_some_and(|p| session_root(&all, uid, p.ppid))
+    let Some(parent) = read_proc(root, own.ppid) else {
+        return false;
+    };
+    let Some(grandparent) = read_proc(root, parent.ppid) else {
+        return false;
+    };
+    is_session_root(&parent, &grandparent, uid)
 }
 
 /// Processes of `uid` the sweep would kill, right now. `me` is this process's

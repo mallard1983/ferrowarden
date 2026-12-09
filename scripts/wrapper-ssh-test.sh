@@ -5,7 +5,7 @@
 # requires), and runs the `ssh_session` tests of src/exec_wrapper/tests.rs
 # through `ssh -T`. Then it checks the refusals of a host that is not set up
 # so: a wrapper readable by its user, one behind a shell, and one that a
-# shell execs.
+# shell execs, and a system sshrc that prints.
 #
 #   docker run --rm --init -v "$PWD":/src -w /src rust:1-bookworm \
 #     bash scripts/wrapper-ssh-test.sh
@@ -130,6 +130,20 @@ expect_refusal "a wrapper behind a shell is refused" "not the user's login shell
 usermod -s /bin/bash "$RUN_USER"
 expect_refusal "a wrapper exec'd by a shell is refused" "not the user's login shell"
 usermod -s "$WRAPPER" "$RUN_USER"
+
+# (iv) the SSH startup must write nothing to stdout: sshd runs the system
+# /etc/ssh/sshrc before the login shell (`restrict` disables only the user's
+# own rc), and what it prints reaches the client ahead of the first frame, so
+# the reply no longer starts with the stream header.
+echo 'echo startup-noise' > /etc/ssh/sshrc
+out=$(ssh_reply)
+if [[ "$out" == startup-noise* ]]; then
+  echo "ok: a system sshrc that prints breaks the reply (the host must have none)"
+else
+  echo "FAILED: a system sshrc that prints did not reach the client first (got: $out)" >&2
+  rc=1
+fi
+rm -f /etc/ssh/sshrc
 
 # The good setup again: an empty request is refused for what it is (a bad
 # request), not for the host.
