@@ -1,0 +1,232 @@
+//! The thin layer over libc that the rest of the wrapper uses: pipes, `poll`,
+//! a writer for the response channel that cannot block past a deadline, and
+//! the account lookup. Every `unsafe` block is one libc call with its
+//! reason.
+
+use std::cell::Cell;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// The run user, as `getpwuid_r` knows them.
+pub struct Account {
+    pub name: Vec<u8>,
+    pub home: Vec<u8>,
+}
+
+pub fn getuid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
+pub fn geteuid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Looks the user up in the account database. `None` when there is no entry.
+pub fn account(uid: u32) -> Option<Account> {
+    let mut buf = vec![0u8; 1024];
+    loop {
+        // SAFETY: passwd is plain data that getpwuid_r fills in; zeroed is a
+        // valid starting value for it.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd` and `result` are valid for writes, and `buf` is a
+        // buffer of the length passed with it. The strings `pwd` points at
+        // live in `buf`, which outlives their copy below.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            let doubled = buf.len() * 2;
+            buf.resize(doubled, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: on success pw_name and pw_dir point at NUL-terminated
+        // strings inside `buf`.
+        let (name, home) = unsafe {
+            (
+                std::ffi::CStr::from_ptr(pwd.pw_name).to_bytes().to_vec(),
+                std::ffi::CStr::from_ptr(pwd.pw_dir).to_bytes().to_vec(),
+            )
+        };
+        return Some(Account { name, home });
+    }
+}
+
+/// A pipe with both ends close-on-exec and above fd 2, so that duplicating
+/// them onto 0, 1 and 2 can never collide with them.
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pipe2 succeeded, so both are open descriptors we own.
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    Ok((high(r)?, high(w)?))
+}
+
+/// `fd` itself, or a duplicate above fd 2 when it is 0, 1 or 2.
+fn high(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() > 2 {
+        return Ok(fd);
+    }
+    // SAFETY: F_DUPFD_CLOEXEC on an open descriptor.
+    let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if dup < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl returned a new descriptor that we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+}
+
+pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: F_GETFL on a descriptor the caller holds open.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: F_SETFL with flags just read.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `poll` for at most `timeout`. An interrupted call returns with no events.
+pub fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: `fds` is a valid slice of pollfd, and its length is passed.
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    if rc < 0 {
+        let e = io::Error::last_os_error();
+        for f in fds.iter_mut() {
+            f.revents = 0;
+        }
+        return if e.kind() == io::ErrorKind::Interrupted {
+            Ok(())
+        } else {
+            Err(e)
+        };
+    }
+    Ok(())
+}
+
+pub fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }
+}
+
+/// Events that say the other end of a channel is gone.
+pub const GONE: libc::c_short = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+
+/// True when the peer of `fd` has closed it (a read end of the channel that
+/// we write to). Checked without waiting.
+pub fn peer_gone(fd: RawFd, wait: Duration) -> bool {
+    let mut p = [pollfd(fd, 0)];
+    poll(&mut p, wait).is_ok() && p[0].revents & GONE != 0
+}
+
+/// One `read` into `buf`, without a loop: the number of bytes, or the error
+/// (`WouldBlock` on an empty non-blocking descriptor).
+pub fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is valid for writes of its own length.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// One `write` of at most `buf.len()` bytes, retried only when interrupted.
+pub fn write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is valid for reads of its own length.
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// The time by which a write to the channel must be done, shared between the
+/// writer and whoever sets it.
+pub type Deadline = Rc<Cell<Option<Instant>>>;
+
+/// Writes to the response channel (stdout of the wrapper). The descriptor is
+/// non-blocking, so a reader that stops reading cannot hold the wrapper past
+/// the run's own limit: a write that cannot finish by the deadline fails with
+/// `TimedOut`. A closed channel fails with `BrokenPipe`.
+pub struct FdWriter {
+    fd: RawFd,
+    deadline: Deadline,
+}
+
+impl FdWriter {
+    pub fn new(fd: RawFd, deadline: Deadline) -> Self {
+        Self { fd, deadline }
+    }
+
+    fn wait_writable(&self) -> io::Result<()> {
+        loop {
+            let wait = match self.deadline.get() {
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    (d - now).min(Duration::from_millis(100))
+                }
+                None => Duration::from_millis(100),
+            };
+            let mut p = [pollfd(self.fd, libc::POLLOUT)];
+            poll(&mut p, wait)?;
+            if p[0].revents & GONE != 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if p[0].revents & libc::POLLOUT != 0 {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl Write for FdWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            match write(self.fd, &buf[..buf.len().min(1 << 20)]) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait_writable()?,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

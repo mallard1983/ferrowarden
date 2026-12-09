@@ -36,6 +36,7 @@
 //! | 0x02 | cwd   | 0 or 1 | a non-empty path, no NUL bytes |
 //! | 0x03 | env   | any    | `name_len: u32, name, value`: the name is non-empty with no `=` or NUL; the value has no NUL |
 //! | 0x04 | stdin | 0 or 1 | the bytes for the program's stdin (empty when absent) |
+//! | 0x05 | timeout_ms | exactly 1; **required** | `u64`, 8 bytes: the run's wall-clock limit in milliseconds, 1 to [`MAX_TIMEOUT_MS`] (an hour). The wrapper waits at most this long for the run user's lock, and ends the run at the limit |
 //!
 //! **Response**: the header, then frames until exactly one *final* frame.
 //! A frame is `type: u8, len: u32, payload: len bytes`:
@@ -65,7 +66,7 @@
 //! ticket for helpers, a bind-file path and its expected SHA-384, a git key)
 //! gets a required tag, and an older wrapper refuses the whole request rather
 //! than run it without the check. Something that is only advice gets an
-//! optional tag. Tags 0x05 to 0x0f in a request are reserved for those later
+//! optional tag. Tags 0x06 to 0x0f in a request are reserved for those later
 //! fields; until one is defined here it is an unknown required tag and is
 //! refused. Anything that changes what a known tag means needs a new version.
 //!
@@ -108,6 +109,9 @@ pub const DEFAULT_MAX_REQUEST: usize = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_ARGV: usize = 1024;
 /// Most environment entries.
 pub const DEFAULT_MAX_ENV: usize = 1024;
+/// Longest run a request may ask for, in milliseconds: an hour (the same
+/// bound as `ssh::exec::MAX_TIMEOUT_SECS`).
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
 /// Stdout plus stderr a run may produce: the design's hard ceiling.
 pub const DEFAULT_OUTPUT_CEILING: u64 = 16 * 1024 * 1024;
 /// Longest `reason` of a refusal.
@@ -128,6 +132,7 @@ mod tag {
     pub const CWD: u8 = 0x02;
     pub const ENV: u8 = 0x03;
     pub const STDIN: u8 = 0x04;
+    pub const TIMEOUT_MS: u8 = 0x05;
     pub const EXIT: u8 = 0x01;
     pub const TIMED_OUT: u8 = 0x02;
     pub const ENDED_CLEANLY: u8 = 0x03;
@@ -189,6 +194,8 @@ pub enum FrameError {
     BadEnvName { index: usize },
     #[error("malformed {what}")]
     Malformed { what: &'static str },
+    #[error("the timeout of {ms} ms is outside 1 to {MAX_TIMEOUT_MS}")]
+    BadTimeout { ms: u64 },
     #[error("{what} is not valid UTF-8")]
     NotUtf8 { what: &'static str },
     #[error("an empty output frame")]
@@ -359,6 +366,10 @@ pub struct Request {
     pub cwd: Option<Vec<u8>>,
     pub env: Vec<EnvVar>,
     pub stdin: Zeroizing<Vec<u8>>,
+    /// The run's wall-clock limit in milliseconds, 1 to [`MAX_TIMEOUT_MS`].
+    /// The wrapper takes it as the longest it waits for the run user's lock
+    /// and as the longest the program runs.
+    pub timeout_ms: u64,
 }
 
 impl fmt::Debug for Request {
@@ -377,6 +388,7 @@ impl fmt::Debug for Request {
             )
             .field("env", &self.env)
             .field("stdin_len", &self.stdin.len())
+            .field("timeout_ms", &self.timeout_ms)
             .finish()
     }
 }
@@ -438,6 +450,11 @@ impl Request {
                 });
             }
         }
+        if self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS {
+            return Err(FrameError::BadTimeout {
+                ms: self.timeout_ms,
+            });
+        }
         Ok(())
     }
 
@@ -481,6 +498,7 @@ impl Request {
         }
         // Stdin is always sent, even empty, so the receiver never has to guess.
         put_field(&mut out, tag::STDIN, &self.stdin)?;
+        put_field(&mut out, tag::TIMEOUT_MS, &self.timeout_ms.to_be_bytes())?;
         // What was written is what the length said; a difference would be a
         // mistake in `body_len`, and a message that lies about its length is
         // not sent.
@@ -512,7 +530,8 @@ impl Request {
                 .checked_add(4)?;
             total = total.checked_add(field(value)?)?;
         }
-        total.checked_add(field(self.stdin.len())?)
+        total = total.checked_add(field(self.stdin.len())?)?;
+        total.checked_add(field(8)?)
     }
 
     /// Parses a whole message held in memory. Bytes after it are an error.
@@ -532,6 +551,7 @@ impl Request {
         let mut cwd = None;
         let mut env: Vec<EnvVar> = Vec::new();
         let mut stdin = None;
+        let mut timeout_ms = None;
         let mut fields = Fields {
             rest: body,
             what: "request field",
@@ -584,6 +604,14 @@ impl Request {
                         return Err(FrameError::DuplicateField { tag: t });
                     }
                 }
+                tag::TIMEOUT_MS => {
+                    let bytes: [u8; 8] = value
+                        .try_into()
+                        .map_err(|_| FrameError::Malformed { what: "timeout_ms" })?;
+                    if timeout_ms.replace(u64::from_be_bytes(bytes)).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
                 t if is_optional(t) => {} // A newer sender's advice: safe to ignore.
                 t => return Err(FrameError::UnknownRequiredTag { tag: t }),
             }
@@ -593,8 +621,16 @@ impl Request {
             cwd,
             env,
             stdin: stdin.unwrap_or_default(),
+            // A stand-in when absent, so the content of the rest is judged
+            // first; the absence is refused right after.
+            timeout_ms: timeout_ms.unwrap_or(1),
         };
         req.validate(limits)?;
+        if timeout_ms.is_none() {
+            return Err(FrameError::MissingField {
+                what: "request timeout_ms",
+            });
+        }
         Ok(req)
     }
 }
@@ -651,8 +687,21 @@ pub enum ReasonCode {
     ProtectedContainer,
     /// The run user is uid 0.
     Uid0,
-    /// The request was malformed or over a wrapper limit.
+    /// The request was malformed or over a wrapper limit, or set an
+    /// environment name the wrapper owns or refuses.
     BadRequest,
+    /// The host is not set up the way `ferrowarden-exec` needs (its state
+    /// directory is missing or has the wrong owner or mode).
+    HostNotPrepared,
+    /// The program was not found on the wrapper's fixed `PATH` (or at the
+    /// absolute path given). Nothing ran.
+    ProgramNotFound,
+    /// The program was found but could not be executed. Nothing ran.
+    ExecFailed,
+    /// The `cwd` of the request is not a directory the run user can enter.
+    CwdUnavailable,
+    /// The wrapper was built for an operating system it does not support.
+    UnsupportedOs,
     Other(String),
 }
 
@@ -664,6 +713,11 @@ impl ReasonCode {
             ReasonCode::ProtectedContainer => "protected_container",
             ReasonCode::Uid0 => "uid0",
             ReasonCode::BadRequest => "bad_request",
+            ReasonCode::HostNotPrepared => "host_not_prepared",
+            ReasonCode::ProgramNotFound => "program_not_found",
+            ReasonCode::ExecFailed => "exec_failed",
+            ReasonCode::CwdUnavailable => "cwd_unavailable",
+            ReasonCode::UnsupportedOs => "unsupported_os",
             ReasonCode::Other(s) => s,
         }
     }
@@ -675,6 +729,11 @@ impl ReasonCode {
             "protected_container" => ReasonCode::ProtectedContainer,
             "uid0" => ReasonCode::Uid0,
             "bad_request" => ReasonCode::BadRequest,
+            "host_not_prepared" => ReasonCode::HostNotPrepared,
+            "program_not_found" => ReasonCode::ProgramNotFound,
+            "exec_failed" => ReasonCode::ExecFailed,
+            "cwd_unavailable" => ReasonCode::CwdUnavailable,
+            "unsupported_os" => ReasonCode::UnsupportedOs,
             other => ReasonCode::Other(other.to_string()),
         }
     }
@@ -1219,5 +1278,8 @@ impl<W: Write> ResponseWriter<W> {
     }
 }
 
+// An explicit path: the wrapper binary includes this file with `#[path]`, and
+// a module found that way would otherwise look for `tests.rs` beside it.
 #[cfg(test)]
+#[path = "frame/tests.rs"]
 mod tests;

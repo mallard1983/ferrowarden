@@ -278,6 +278,16 @@ struct End {
     ended_cleanly: bool,
 }
 
+/// The run's limit as the wrapper takes it: milliseconds, within what the
+/// protocol allows. The wrapper waits that long for the run user's lock and
+/// ends the program at that limit on its own, whether or not this side is
+/// still there to close the channel.
+fn wrapper_timeout_ms(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, super::frame::MAX_TIMEOUT_MS)
+}
+
 /// Run `request` on `target` as the user of `key`.
 ///
 /// `secrets` is every value that was substituted into the request: it is
@@ -302,6 +312,7 @@ pub async fn run(
         cwd: None,
         env: Vec::new(),
         stdin: request.stdin,
+        timeout_ms: wrapper_timeout_ms(opts.timeout),
     }
     .encode()
     .map_err(ExecError::Request)?;

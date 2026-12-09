@@ -1,0 +1,99 @@
+# ferrowarden-exec
+
+`ferrowarden-exec` is the program that every SSH target runs as its forced command. Ferrowarden connects over SSH, sends it one framed request, and reads the answer; the program is started by `ferrowarden-exec`, never by a shell, with an environment that Ferrowarden built. It is a small Linux program from this repository (`src/bin/ferrowarden-exec.rs`) that does not contain the Ferrowarden server.
+
+**Status.** This page describes the core of the wrapper (#98, part 1). **Ferrowarden does not run commands yet**: `POST /v1/ssh/exec` still answers `501` `ssh_not_available`, and the host checks listed under [What is not checked yet](#what-is-not-checked-yet) are not built. Nothing here is installed by a release yet. The design is in [design/ssh-v0.5.0.md](design/ssh-v0.5.0.md).
+
+## What it is for
+
+- The argument list of a command is visible to `ps`, to process accounting and to audit logs; a secret in it is leaked. The wrapper takes the environment and stdin from the request, so a secret reaches the program without appearing on any command line, and `sshd` shows only `ferrowarden-exec`.
+- A run user belongs to one target, and `ferrowarden-exec` is the only thing it can run. The wrapper makes runs of that user one at a time, ends every process a run started, and reports how the run ended.
+
+## The protocol
+
+One request in on stdin, frames out on stdout. The format is `src/ssh/frame.rs`, which both Ferrowarden and the wrapper compile, so they cannot drift apart. Its module comment is the specification: the fields (`argv`, `cwd`, `env`, `stdin` and the required `timeout_ms`), the response frames (`stdout`, `stderr`, `end`, `refused`), the limits, and how the format grows. Ferrowarden sends the run's time limit as `timeout_ms` (1 to 3,600,000, an hour); the wrapper refuses a request without it.
+
+## One run
+
+Every step that fails before the program starts ends with ONE `refused` frame whose reason and message are fixed texts: nothing of the request (argument, variable, path) is ever in a refusal, a log or a panic. The wrapper exits 0 when it sent an `end` frame and non-zero otherwise.
+
+1. **Nothing from the caller's side steers it.** Arguments and `SSH_ORIGINAL_COMMAND` are ignored; no environment variable changes any path. The state directory, the search path and the limits are constants of the binary. (A run user's own processes can execute the binary directly, so nothing the caller controls may move a path.) `SIGPIPE` is ignored, so a closed channel is an error the wrapper handles.
+2. **Not root.** A real or effective uid of 0 is refused: `uid0`.
+3. **Read the request** from stdin with the default limits (8 MiB, 1,024 arguments, 1,024 variables). A request that is malformed, incomplete, over a limit or without `timeout_ms` is refused `bad_request`.
+4. **Check what the request sets.** A variable the wrapper sets itself (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`), one of the names Ferrowarden refuses in a profile (`LD_*`, `BASH_ENV`, `GIT_CONFIG*`, `SSH_AUTH_SOCK` and the rest of `ssh::profiles::REFUSED_NAMES`, compared without regard to case), a name set twice, or a `cwd` that is not absolute: `bad_request`. The list is a copy in `src/exec_wrapper/names.rs`, and a test in the server crate fails if it differs from the profiles' list.
+5. **Take the run user's lock** (below), waiting up to `timeout_ms`; `target_busy` when it is not free by then. While waiting, a channel that Ferrowarden has closed ends the wait.
+6. **Settle an earlier leftover.** If the `unsettled` marker exists, sweep first. Processes of the user left: `unsettled`. None: remove the marker and go on.
+7. **Find the program.** An `argv[0]` with a `/` is used as it is. Otherwise it is looked up in the fixed `PATH` only (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), first executable regular file; none is `program_not_found`. The program's `argv[0]` stays as sent.
+8. **Start it** with `fork` and `execve`. No shell. In the child: `setsid` (a new session and process group, so the whole run can be signalled), every signal back to its default (Rust ignores `SIGPIPE`, and an ignored signal survives `exec`), the signal mask cleared, stdin, stdout and stderr on pipes, every other descriptor closed, `chdir` to `cwd` (absolute) or the user's home. A `chdir` that fails is `cwd_unavailable`; an `execve` that fails with "no such file" is `program_not_found`, any other failure `exec_failed`. In these cases nothing ran.
+9. **The environment** is cleared, then set to: `PATH` (the fixed one), `HOME`, `USER` and `LOGNAME` (from the account database for the uid), `LANG=C.UTF-8`, then the request's variables. Values are kept in a buffer that is wiped when the wrapper drops it.
+10. **Relay.** The request's stdin is written to the program as it takes it, in the same loop that reads its stdout and stderr (`poll`), so a large input cannot deadlock against a program that writes before it reads. Output goes out as frames of at most 64 KiB, in order within each stream.
+11. **End it when it must end.** The program is sent `SIGTERM` to its group, then `SIGKILL` after 10 seconds, and reaped, when:
+    - `timeout_ms` has passed since it started (the end frame says `timed_out`); the wrapper does not rely on Ferrowarden closing the channel;
+    - the channel closed (a write fails, or `poll` on stdout reports an error or hangup): Ferrowarden is gone, and the wrapper stops relaying output;
+    - stdout and stderr together passed the ceiling of 16 MiB. The wrapper sends exactly one byte past it and no more, so the reader sees the ceiling passed and withholds the output whole, as the design says, and the run is ended.
+12. **Sweep**, still holding the lock (below).
+13. **End frame**: the exit code or signal, `timed_out`, `ended_cleanly`. When a run ends the output the program wrote before it ended is still sent.
+
+## The state directory
+
+Runs of one user never overlap: every run takes an exclusive `flock` and holds it until the program and the sweep have ended. The wrapper runs as the run user, so the lock and the marker must live where that user can create them, while the user must not be able to replace the directory they are in. Install creates:
+
+```text
+/run/ferrowarden-exec/            owner root, mode 0755 (no group or other write)
+/run/ferrowarden-exec/<uid>/      owner <uid>, mode 0700, one for each run user
+/run/ferrowarden-exec/<uid>/lock       made by the wrapper if missing
+/run/ferrowarden-exec/<uid>/unsettled  made and removed by the wrapper
+```
+
+`/run` is a tmpfs, so install (or a `tmpfiles.d` entry) makes these at every boot. The wrapper checks, with no link followed, that the top directory is a directory owned by root and not writable by group or other, that `<uid>/` is a directory owned by the run user with no group or other access, and that the lock file is a regular file of the run user; otherwise `host_not_prepared`. The lock file is opened without following links and close-on-exec, and the program never inherits it.
+
+A run user can delete its own `unsettled` marker or hold its own lock. Holding the lock only stops its own runs. Deleting the marker makes the next run skip the sweep it would have started with; the sweep after every run still finds whatever is left, so the cost is a leftover found one run later, not a run that overlaps another.
+
+## The sweep
+
+After every run, while the lock is held, the wrapper looks for processes of the run user (the real uid in `/proc/*/status`) and sends them `SIGKILL`, scanning and killing up to six times (30 ms apart), because a process can fork between the scan and the kill. Left alone:
+
+- the wrapper's own process and its ancestors (its `sshd` session);
+- other `ferrowarden-exec` processes of the user (the same executable as this one, compared by device and inode) and their ancestors: those are runs queued for the lock, and their sessions.
+- zombies, which hold nothing and which only their parent can remove.
+
+`ended_cleanly` is false when a process remained after the last pass (or the program could not be reaped); the wrapper then creates the `unsettled` marker, and each following run is refused `unsettled` until a sweep finds nothing. A run user belongs to one target and logs in only through the wrapper, so any other process of it is a leftover, one that daemonised (`setsid`, a double fork) included.
+
+**The limit of the exclusion:** a leftover that executes `ferrowarden-exec` itself survives the sweep, because the wrapper cannot tell it from a queued run. It then waits for a request on its stdin, which nothing sends, and holds no lock and no resource of the run.
+
+## Refusal reasons
+
+| Reason | Meaning | Ferrowarden answers |
+|---|---|---|
+| `uid0` | the wrapper runs as root | 403 `ssh_refused` |
+| `bad_request` | unreadable request, over a limit, no `timeout_ms`, a refused or doubled variable name, a relative `cwd` | 502 |
+| `host_not_prepared` | the state directory (or the run user's account) is not as install leaves it | 502 |
+| `target_busy` | the lock was not free within `timeout_ms` | 409 |
+| `unsettled` | a leftover of an earlier run is still alive | 409 |
+| `program_not_found` | the program is not on the fixed `PATH`, or not at the absolute path | 502 |
+| `exec_failed` | the program was found but could not be executed | 502 |
+| `cwd_unavailable` | the run user cannot enter `cwd` | 502 |
+| `unsupported_os` | built for an operating system other than Linux (the program only writes this and exits non-zero) | 502 |
+
+`protected_container` is also a reason in the protocol; the wrapper does not give it yet.
+
+## Limits
+
+The request is 8 MiB at most, with 1,024 arguments and 1,024 variables; every length is checked before anything is allocated. Output is 16 MiB (stdout and stderr together) and 64 KiB to a frame. The grace between `SIGTERM` and `SIGKILL` is 10 seconds, and so is the time allowed to write the last frames of a run. `timeout_ms` is at most an hour. A process that the kernel will not let go (it stays in an uninterruptible state after `SIGKILL`) is waited for 5 seconds, then reported as not cleanly ended.
+
+## What is not checked yet
+
+Part 2 of #98 adds, and this part does **not** have:
+
+- the runtime-access check (that the run user cannot reach a container runtime's socket);
+- protected paths on the host (that the run user cannot open them) and the protected-container resolution of the hard gate;
+- Landlock confinement of the run (a private directory, no write elsewhere) and `no_new_privs`;
+- the `sudo -n -l` check, the read rules' `reads` check, bind files and `SSH_AUTH_SOCK`.
+
+Until then the wrapper is the process machinery only. Do not point a target at it.
+
+## Tests and fuzzing
+
+`cargo test` runs the wrapper's tests on Linux (in CI's Ubuntu job; they are `cfg(target_os = "linux")`): real runs through the same entry point the binary uses, in this process, as the user running the tests, with a state directory of their own. A test that runs as root fails, because the wrapper refuses uid 0. The sweep in a test is limited to processes that carry the test's own environment entry, so running the tests never kills another process of your user; the installed binary has no such limit.
+
+The reader of requests is tested with 100,000 mutated requests (bit flips, truncations, huge length fields, swapped tags) in `cargo test`, and has a `cargo-fuzz` target in `fuzz/` ([fuzz/README.md](../fuzz/README.md)).

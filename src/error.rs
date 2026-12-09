@@ -428,8 +428,12 @@ impl FerroError {
                     "target_busy" | "unsettled" => StatusCode::CONFLICT,
                     // A rule of the wrapper said no.
                     "protected_container" | "uid0" => StatusCode::FORBIDDEN,
-                    // Anything else (a request the wrapper could not read
-                    // included) is a failure of the exchange, not of the agent.
+                    // Anything else is a failure of the exchange, not of the
+                    // agent: `bad_request` (a request the wrapper could not
+                    // read), `host_not_prepared`, `unsupported_os`,
+                    // `program_not_found`, `exec_failed`, `cwd_unavailable`
+                    // (docs/ferrowarden-exec.md), and any reason a newer
+                    // wrapper adds.
                     _ => StatusCode::BAD_GATEWAY,
                 },
                 self.to_string(),

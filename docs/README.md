@@ -67,6 +67,7 @@ Read these in order to decide whether to run it.
 |---|---|
 | [CI/CD](cicd.md) | How are changes tested and releases built, and what do I check before a release? |
 | [Release notes](release-notes/) | What changed in each release and what must I do to upgrade? (One file per release.) |
+| [ferrowarden-exec](ferrowarden-exec.md) | What does the forced command on an SSH target do, in what order, what does it refuse, and what does it not check yet? |
 | [SSH design for v0.5.0](design/ssh-v0.5.0.md) | How will agents run commands and local tools over SSH without keys or secrets, and what is refused whatever the configuration says? |
 | [Audits](audits/) | What did a review of the whole code base find, and what was done about each finding? (One file per audit.) |
 | [Diagrams](diagrams/) | Which figure is used where, what its shapes and colours mean, and how do I change one? |

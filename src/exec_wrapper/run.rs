@@ -1,0 +1,527 @@
+//! Starting the program and relaying its output.
+//!
+//! The program is started with `fork` and `execve`: no shell, a cleared
+//! environment, a new session (so the whole run is one process group), pipes
+//! for stdin, stdout and stderr, and no other descriptor. Everything the child
+//! needs is built before the fork, because a child of a process that may have
+//! other threads (the tests) may only call async-signal-safe functions until
+//! it execs.
+
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
+
+use zeroize::Zeroizing;
+
+use super::sys::{self, Account, Deadline};
+use super::{Config, Refusal};
+use crate::frame::{ExitStatus, FrameError, ReasonCode, Request, ResponseWriter};
+
+/// The largest read from a pipe, so also the largest output frame.
+const READ_CHUNK: usize = 64 * 1024;
+/// How long the loop sleeps in `poll` at most, which bounds how late an exit,
+/// a timeout or a hangup is noticed.
+const TICK: Duration = Duration::from_millis(20);
+/// After SIGKILL, how long to wait for the child to be reaped before giving
+/// up on it (a process stuck in the kernel cannot be killed).
+const HARD_WAIT: Duration = Duration::from_secs(5);
+
+const STAGE_SETUP: u8 = 0;
+const STAGE_CHDIR: u8 = 1;
+const STAGE_EXEC: u8 = 2;
+
+/// A started program: its process id (also its process group) and the parent
+/// ends of its pipes.
+pub struct Child {
+    pid: libc::pid_t,
+    stdin: Option<OwnedFd>,
+    stdout: Option<OwnedFd>,
+    stderr: Option<OwnedFd>,
+}
+
+/// How a run ended, as far as the wrapper saw it.
+pub struct RunOutcome {
+    pub exit: ExitStatus,
+    pub timed_out: bool,
+    /// The child was reaped. False only if it could not be killed.
+    pub reaped: bool,
+}
+
+/// The relay's state: how much output went out, and what has stopped it.
+pub struct Session<'a> {
+    writer: &'a mut ResponseWriter<sys::FdWriter>,
+    total: u64,
+    ceiling: u64,
+    channel_closed: bool,
+    ceiling_hit: bool,
+    write_stalled: bool,
+}
+
+impl<'a> Session<'a> {
+    pub fn new(writer: &'a mut ResponseWriter<sys::FdWriter>, ceiling: u64) -> Self {
+        Self {
+            writer,
+            total: 0,
+            ceiling,
+            channel_closed: false,
+            ceiling_hit: false,
+            write_stalled: false,
+        }
+    }
+
+    /// Sends output as frames. The first byte past the ceiling is sent (so the
+    /// reader sees the ceiling passed and withholds the output whole) and
+    /// nothing after it.
+    fn forward(&mut self, stderr: bool, data: &[u8]) {
+        if self.channel_closed || self.ceiling_hit || data.is_empty() {
+            return;
+        }
+        let room = self.ceiling.saturating_add(1) - self.total;
+        let take = data.len().min(usize::try_from(room).unwrap_or(usize::MAX));
+        match self.writer.send_output(stderr, &data[..take]) {
+            Ok(()) => {
+                self.total += take as u64;
+                if self.total > self.ceiling {
+                    self.ceiling_hit = true;
+                }
+            }
+            Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                self.write_stalled = true;
+            }
+            Err(_) => self.channel_closed = true,
+        }
+    }
+
+    pub fn stalled_or_closed(&self) -> bool {
+        self.channel_closed || self.write_stalled
+    }
+}
+
+/// The environment of the run, as one block of `NAME=value\0` entries that is
+/// wiped when dropped, and the offset of each entry.
+struct EnvBlock {
+    bytes: Zeroizing<Vec<u8>>,
+    starts: Vec<usize>,
+}
+
+impl EnvBlock {
+    fn new(cfg: &Config, account: &Account, request: &Request) -> Self {
+        let mut block = EnvBlock {
+            bytes: Zeroizing::new(Vec::new()),
+            starts: Vec::new(),
+        };
+        let path = cfg
+            .path_dirs
+            .iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":");
+        block.push(b"PATH", path.as_bytes());
+        block.push(b"HOME", &account.home);
+        block.push(b"USER", &account.name);
+        block.push(b"LOGNAME", &account.name);
+        block.push(b"LANG", b"C.UTF-8");
+        for var in &request.env {
+            block.push(&var.name, &var.value);
+        }
+        block
+    }
+
+    fn push(&mut self, name: &[u8], value: &[u8]) {
+        self.starts.push(self.bytes.len());
+        self.bytes.extend_from_slice(name);
+        self.bytes.push(b'=');
+        self.bytes.extend_from_slice(value);
+        self.bytes.push(0);
+    }
+
+    /// The `envp` array. It points into `self.bytes`, which must not change
+    /// while the pointers are used.
+    fn pointers(&self) -> Vec<*const libc::c_char> {
+        let base = self.bytes.as_ptr();
+        let mut v: Vec<*const libc::c_char> = self
+            .starts
+            // SAFETY: each start is an offset of an entry inside `bytes`.
+            .iter()
+            .map(|&s| unsafe { base.add(s) }.cast())
+            .collect();
+        v.push(std::ptr::null());
+        v
+    }
+}
+
+/// The descriptors above 2 that this process has open now, for the child to
+/// close. Everything the wrapper opens is close-on-exec already; this covers
+/// what it inherited (sshd's own, say). It is read before the fork because the
+/// child may not allocate.
+fn open_fds_above_2() -> Vec<RawFd> {
+    let mut v = Vec::new();
+    if let Ok(dir) = std::fs::read_dir("/proc/self/fd") {
+        for entry in dir.flatten() {
+            if let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<RawFd>().ok())
+            {
+                if fd > 2 {
+                    v.push(fd);
+                }
+            }
+        }
+    }
+    v
+}
+
+fn cstring(bytes: &[u8]) -> Result<CString, Refusal> {
+    CString::new(bytes).map_err(|_| Refusal::new(ReasonCode::BadRequest, super::MSG_BAD_REQUEST))
+}
+
+fn not_started() -> Refusal {
+    Refusal::new(ReasonCode::ExecFailed, super::MSG_EXEC_FAILED)
+}
+
+/// Starts the program. A failure to change directory or to execute comes
+/// back as a refusal: nothing ran.
+pub fn spawn(
+    cfg: &Config,
+    request: &Request,
+    account: &Account,
+    program: &[u8],
+    cwd: &[u8],
+) -> Result<Child, Refusal> {
+    let program = cstring(program)?;
+    let cwd = cstring(cwd)?;
+    let argv: Vec<CString> = request
+        .argv
+        .iter()
+        .map(|a| cstring(a))
+        .collect::<Result<_, _>>()?;
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+    let env = EnvBlock::new(cfg, account, request);
+    let env_ptrs = env.pointers();
+
+    let (in_r, in_w) = sys::pipe().map_err(|_| not_started())?;
+    let (out_r, out_w) = sys::pipe().map_err(|_| not_started())?;
+    let (err_r, err_w) = sys::pipe().map_err(|_| not_started())?;
+    let (report_r, report_w) = sys::pipe().map_err(|_| not_started())?;
+    let close_list = open_fds_above_2();
+    let report_fd = report_w.as_raw_fd();
+
+    // SAFETY: fork. In the child only async-signal-safe calls are made, on
+    // memory prepared above, until execve or _exit (see `child_exec`).
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(not_started());
+    }
+    if pid == 0 {
+        // SAFETY: we are the child; every pointer is valid and stays so, as
+        // nothing in this process runs but this call.
+        unsafe {
+            child_exec(
+                [in_r.as_raw_fd(), out_w.as_raw_fd(), err_w.as_raw_fd()],
+                report_fd,
+                &close_list,
+                cwd.as_ptr(),
+                program.as_ptr(),
+                argv_ptrs.as_ptr(),
+                env_ptrs.as_ptr(),
+            )
+        }
+    }
+    // The parent keeps only its own ends.
+    drop((in_r, out_w, err_w, report_w));
+
+    // The child's report: nothing (the pipe closes on a successful exec), or
+    // five bytes naming the step that failed and the errno.
+    let mut report = [0u8; 5];
+    let mut got = 0;
+    while got < report.len() {
+        match sys::read(report_r.as_raw_fd(), &mut report[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => break,
+        }
+    }
+    if got > 0 {
+        // The child failed before it ran anything and exits at once.
+        let mut status = 0;
+        // SAFETY: waiting for our own child.
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        let errno = i32::from_be_bytes([report[1], report[2], report[3], report[4]]);
+        return Err(match (report[0], errno) {
+            (STAGE_CHDIR, _) => Refusal::new(ReasonCode::CwdUnavailable, super::MSG_CWD),
+            (STAGE_EXEC, libc::ENOENT | libc::ENOTDIR) => {
+                Refusal::new(ReasonCode::ProgramNotFound, super::MSG_NOT_FOUND)
+            }
+            _ => not_started(),
+        });
+    }
+    for fd in [in_w.as_raw_fd(), out_r.as_raw_fd(), err_r.as_raw_fd()] {
+        let _ = sys::set_nonblocking(fd);
+    }
+    Ok(Child {
+        pid,
+        stdin: Some(in_w),
+        stdout: Some(out_r),
+        stderr: Some(err_r),
+    })
+}
+
+/// What the child does between `fork` and `execve`. Only async-signal-safe
+/// libc calls: no allocation, no locks, no panics.
+///
+/// # Safety
+/// Call in the forked child only. The pointers must be valid C strings and
+/// NULL-terminated arrays that outlive the call.
+unsafe fn child_exec(
+    stdio: [RawFd; 3],
+    report_fd: RawFd,
+    close_list: &[RawFd],
+    cwd: *const libc::c_char,
+    program: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+) -> ! {
+    libc::setsid();
+    // Rust ignores SIGPIPE in the wrapper, and an ignored signal stays
+    // ignored across exec: restore the defaults for every signal, and unblock
+    // all of them.
+    for sig in 1..32 {
+        if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+    }
+    let mut set: libc::sigset_t = std::mem::zeroed();
+    libc::sigemptyset(&mut set);
+    libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+
+    for (target, from) in stdio.iter().enumerate() {
+        if libc::dup2(*from, target as RawFd) < 0 {
+            fail(report_fd, STAGE_SETUP);
+        }
+    }
+    for &fd in close_list {
+        if fd != report_fd {
+            libc::close(fd);
+        }
+    }
+    if libc::chdir(cwd) != 0 {
+        fail(report_fd, STAGE_CHDIR);
+    }
+    libc::execve(program, argv, envp);
+    fail(report_fd, STAGE_EXEC)
+}
+
+/// Tells the parent which step failed and with what errno, and exits.
+///
+/// # Safety
+/// Child only; async-signal-safe calls only.
+unsafe fn fail(report_fd: RawFd, stage: u8) -> ! {
+    let errno = (*libc::__errno_location()).to_be_bytes();
+    let msg = [stage, errno[0], errno[1], errno[2], errno[3]];
+    libc::write(report_fd, msg.as_ptr().cast(), msg.len());
+    libc::_exit(127)
+}
+
+#[derive(Clone, Copy)]
+enum Kill {
+    /// Nothing sent yet.
+    None,
+    /// SIGTERM sent at this time; SIGKILL follows after the grace.
+    Term(Instant),
+    /// SIGKILL sent at this time.
+    Killed(Instant),
+}
+
+fn signal_group(pid: libc::pid_t, sig: libc::c_int) {
+    // SAFETY: a signal to the process group of our own child, which is still
+    // unreaped, so the group id cannot belong to anything else.
+    unsafe {
+        libc::kill(-pid, sig);
+    }
+}
+
+fn try_wait(pid: libc::pid_t) -> Option<libc::c_int> {
+    let mut status = 0;
+    // SAFETY: non-blocking wait on our own child.
+    let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    // An error (the child is gone some other way) is taken as the end too.
+    (rc != 0).then_some(status)
+}
+
+fn exit_of(status: libc::c_int) -> ExitStatus {
+    if libc::WIFSIGNALED(status) {
+        ExitStatus::Signal(u8::try_from(libc::WTERMSIG(status)).unwrap_or(255).max(1))
+    } else {
+        ExitStatus::Code(u8::try_from(libc::WEXITSTATUS(status)).unwrap_or(255))
+    }
+}
+
+/// One read from a pipe into the session. Returns false when the pipe is
+/// finished (EOF or a real error) and should be closed.
+fn pump(fd: &OwnedFd, stderr: bool, buf: &mut [u8], session: &mut Session) -> bool {
+    match sys::read(fd.as_raw_fd(), buf) {
+        Ok(0) => false,
+        Ok(n) => {
+            session.forward(stderr, &buf[..n]);
+            true
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+    }
+}
+
+/// Relays the program's output until it ends, and ends it if the run's time
+/// is up, the channel closes or the output passes the ceiling.
+///
+/// Stdin is fed from `stdin` as the program takes it, in the same loop, so a
+/// large input cannot deadlock against a program that writes before it reads.
+pub fn supervise(
+    cfg: &Config,
+    mut child: Child,
+    stdin: &[u8],
+    timeout: Duration,
+    out_fd: RawFd,
+    write_deadline: &Deadline,
+    session: &mut Session,
+) -> RunOutcome {
+    let deadline = Instant::now() + timeout;
+    write_deadline.set(Some(deadline));
+    let mut buf = Zeroizing::new(vec![0u8; READ_CHUNK]);
+    let mut fed = 0usize;
+    if stdin.is_empty() {
+        child.stdin = None;
+    }
+    let mut kill = Kill::None;
+    let mut timed_out = false;
+    let mut status: Option<libc::c_int> = None;
+
+    loop {
+        let mut fds = [
+            sys::pollfd(out_fd, 0),
+            sys::pollfd(
+                child.stdout.as_ref().map_or(-1, |f| f.as_raw_fd()),
+                libc::POLLIN,
+            ),
+            sys::pollfd(
+                child.stderr.as_ref().map_or(-1, |f| f.as_raw_fd()),
+                libc::POLLIN,
+            ),
+            sys::pollfd(
+                child.stdin.as_ref().map_or(-1, |f| f.as_raw_fd()),
+                libc::POLLOUT,
+            ),
+        ];
+        if sys::poll(&mut fds, TICK).is_err() {
+            // poll itself failing is not something to retry in a loop.
+            session.channel_closed = true;
+        }
+        if fds[0].revents & sys::GONE != 0 {
+            session.channel_closed = true;
+        }
+        if fds[1].revents != 0 {
+            if let Some(f) = &child.stdout {
+                if !pump(f, false, &mut buf, session) {
+                    child.stdout = None;
+                }
+            }
+        }
+        if fds[2].revents != 0 {
+            if let Some(f) = &child.stderr {
+                if !pump(f, true, &mut buf, session) {
+                    child.stderr = None;
+                }
+            }
+        }
+        if fds[3].revents != 0 {
+            let done = match &child.stdin {
+                Some(f) if fds[3].revents & libc::POLLOUT != 0 => {
+                    let end = stdin.len().min(fed + READ_CHUNK);
+                    match sys::write(f.as_raw_fd(), &stdin[fed..end]) {
+                        Ok(n) => {
+                            fed += n;
+                            fed >= stdin.len()
+                        }
+                        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+                    }
+                }
+                // POLLERR or POLLHUP: the program closed its stdin.
+                _ => true,
+            };
+            if done {
+                child.stdin = None;
+            }
+        }
+
+        if status.is_none() {
+            status = try_wait(child.pid);
+        }
+        if status.is_some() {
+            break;
+        }
+
+        let now = Instant::now();
+        match kill {
+            Kill::None => {
+                let stop = if session.ceiling_hit || session.channel_closed {
+                    // Nobody wants more output: stop reading it, and the
+                    // program gets SIGPIPE on its next write.
+                    child.stdout = None;
+                    child.stderr = None;
+                    true
+                } else if session.write_stalled || now >= deadline {
+                    timed_out = true;
+                    true
+                } else {
+                    false
+                };
+                if stop {
+                    signal_group(child.pid, libc::SIGTERM);
+                    // What it still writes while it ends gets the grace to go
+                    // out, and no longer.
+                    write_deadline.set(Some(now + cfg.grace));
+                    kill = Kill::Term(now);
+                }
+            }
+            Kill::Term(at) if now >= at + cfg.grace => {
+                signal_group(child.pid, libc::SIGKILL);
+                kill = Kill::Killed(now);
+            }
+            Kill::Killed(at) if now >= at + HARD_WAIT => {
+                // A process the kernel will not let go. The sweep and the
+                // marker deal with what that means.
+                return RunOutcome {
+                    exit: ExitStatus::Signal(libc::SIGKILL as u8),
+                    timed_out,
+                    reaped: false,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    // The program has ended. What it wrote before is still in the pipes: take
+    // it, whatever holds the other ends open.
+    if !matches!(kill, Kill::None) {
+        write_deadline.set(Some(Instant::now() + cfg.grace));
+    }
+    for (pipe, is_stderr) in [(child.stdout.take(), false), (child.stderr.take(), true)] {
+        let Some(fd) = pipe else { continue };
+        while !session.ceiling_hit && !session.stalled_or_closed() {
+            // Only what is in the pipe now: a writer that still holds the
+            // other end (a daemon) must not keep this waiting.
+            let mut p = [sys::pollfd(fd.as_raw_fd(), libc::POLLIN)];
+            if sys::poll(&mut p, Duration::ZERO).is_err() || p[0].revents == 0 {
+                break;
+            }
+            if !pump(&fd, is_stderr, &mut buf, session) {
+                break;
+            }
+        }
+    }
+    RunOutcome {
+        exit: exit_of(status.unwrap_or(0)),
+        timed_out,
+        reaped: true,
+    }
+}

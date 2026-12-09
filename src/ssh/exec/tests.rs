@@ -422,6 +422,8 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
     assert_eq!(&*seen[0].stdin, stdin.as_bytes());
     assert!(seen[0].cwd.is_none());
     assert!(seen[0].env.is_empty());
+    // The run's limit travels to the wrapper, which bounds the run itself.
+    assert_eq!(seen[0].timeout_ms, 20_000);
     // The command of the exec request is empty: the forced command is what
     // runs, and nothing the agent sent is on its command line.
     assert_eq!(
@@ -444,6 +446,7 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
         cwd: None,
         env: Vec::new(),
         stdin: Zeroizing::new(stdin.as_bytes().to_vec()),
+        timeout_ms: wrapper_timeout_ms(opts(1 << 16).timeout),
     }
     .encode()
     .unwrap()
@@ -1178,4 +1181,15 @@ fn text_is_cut_on_a_character_boundary() {
     assert_eq!(cut_text("a\u{e9}b", 2), ("a", true));
     assert_eq!(cut_text("a\u{e9}b", 3), ("a\u{e9}", true));
     assert_eq!(cut_text("", 0), ("", false));
+}
+
+#[test]
+fn the_limit_sent_to_the_wrapper_stays_within_the_protocol() {
+    assert_eq!(wrapper_timeout_ms(Duration::from_secs(120)), 120_000);
+    assert_eq!(wrapper_timeout_ms(Duration::ZERO), 1);
+    assert_eq!(wrapper_timeout_ms(Duration::from_micros(10)), 1);
+    assert_eq!(
+        wrapper_timeout_ms(Duration::from_secs(86_400)),
+        crate::ssh::frame::MAX_TIMEOUT_MS
+    );
 }
