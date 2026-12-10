@@ -2841,12 +2841,15 @@ mod scan {
         assert!(sweep::vanish_counts(None, u));
         // Another non-root user's is ignored.
         assert!(!sweep::vanish_counts(Some(u + 1), u));
-        // An entry that cannot be opened at all (gone before the open, here
-        // a dangling link) is not attributable: ignored.
+        // An entry that cannot be opened at all (gone between the listing
+        // and the open, here a dangling link) cannot be attributed: it
+        // counts, since it may have forked a child the listing had passed.
         let f = fake();
-        std::os::unix::fs::symlink("/no/such/dir", f.root.join("901")).unwrap();
         assert!(!f.pass().vanished);
-        // A run-user directory that has lost its files is.
+        std::os::unix::fs::symlink("/no/such/dir", f.root.join("901")).unwrap();
+        assert!(f.pass().vanished);
+        // So does a directory that has lost its files.
+        let f = fake();
         fs::create_dir(f.root.join("902")).unwrap();
         assert!(f.pass().vanished);
     }

@@ -122,10 +122,11 @@ pub(super) struct Pass {
     /// or unknown cannot be attributed, so it counts), so the pass cannot
     /// vouch that nothing escaped it: a process can fork and exit between two
     /// reads. The pass is not quiet. A pid that ended before its directory
-    /// could be opened is not attributable and is ignored: a run-user process
-    /// that lives shorter than the gap between the listing and the open, and
-    /// whose parent does not live on, can be missed by one pass (the sweep of
-    /// every later run still catches anything that persists).
+    /// could be opened counts too: nothing about it can be read, so it may
+    /// have been the run user's. That is what makes a quiet pass a proof: a
+    /// process of the run user that is not listed was forked during the
+    /// listing by one that was, and that one was either found (not quiet) or
+    /// ended while it was being read, before or after the open (not quiet).
     pub vanished: bool,
 }
 
@@ -252,7 +253,8 @@ fn dir_owner(dir: &OwnedFd) -> Option<u32> {
 
 /// Whether a process that ended before its `status` was read counts against
 /// the pass: unless its directory's owner is known to be ANOTHER non-root
-/// user. Other users' processes come and go on a busy host, and a pass must
+/// user (`None`: the owner could not be read, or the directory could not even
+/// be opened). Other users' processes come and go on a busy host, and a pass must
 /// not fail for them. A directory owned by root says nothing about whose
 /// process it was: it is root's own, or the process was not dumpable (the
 /// wrapper, an `sshd` session process) or had been detached already. So root,
@@ -340,9 +342,10 @@ fn scan(root: &Path, uid: u32) -> Result<(HashMap<u32, Proc>, bool), Incomplete>
         else {
             continue;
         };
-        // A process that ended before its directory could be opened is not
-        // attributable to anyone: ignored (see `Pass::vanished`).
+        // A process that ended before its directory could be opened cannot
+        // be attributed to anyone, so it counts (see `Pass::vanished`).
         let Some(dir) = open_proc_dir(root, pid)? else {
+            vanished |= vanish_counts(None, uid);
             continue;
         };
         // Read while the process is still there: once it has ended, its
