@@ -1164,40 +1164,19 @@ fn a_daemon_config_file_on_the_command_line_is_read_too() {
 }
 
 #[test]
-fn the_default_daemon_json_counts_only_where_a_daemon_may_read_it() {
+fn the_default_daemon_json_counts_even_when_running_daemons_name_another() {
+    // A dockerd started later, by socket activation or by hand, reads the
+    // default file: a TCP host in it fails whatever the running ones read.
     let dir = tempfile::tempdir().unwrap();
     let unix = dir.path().join("unix.json");
     fs::write(&unix, r#"{"hosts":["unix:///run/docker.sock"]}"#).unwrap();
     let unix = unix.to_str().unwrap();
-    let tcp_default = Some(r#"{"hosts":["tcp://0.0.0.0:2375"]}"#);
-    // Every running dockerd names its own file: the default one is unused.
     assert_eq!(
         local_only(
             |p| add_proc(p, 9, "dockerd", &["dockerd", "--config-file", unix]),
-            tcp_default
-        ),
-        Ok(true)
-    );
-    // One that names none reads the default file.
-    assert_eq!(
-        local_only(
-            |p| {
-                add_proc(p, 9, "dockerd", &["dockerd", "--config-file", unix]);
-                add_proc(p, 10, "dockerd", &["dockerd", "-H", "unix:///b"]);
-            },
-            tcp_default
+            Some(r#"{"hosts":["tcp://0.0.0.0:2375"]}"#)
         ),
         Ok(false)
-    );
-    // None running: the next start may read it.
-    assert_eq!(local_only(|_| {}, tcp_default), Ok(false));
-    // Nor is an unused default file that cannot be parsed judged.
-    assert_eq!(
-        local_only(
-            |p| add_proc(p, 9, "dockerd", &["dockerd", "--config-file", unix]),
-            Some("not json")
-        ),
-        Ok(true)
     );
 }
 
