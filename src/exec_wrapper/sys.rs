@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 pub struct Account {
     pub name: Vec<u8>,
     pub home: Vec<u8>,
+    /// The primary group.
+    pub gid: u32,
 }
 
 pub fn getuid() -> u32 {
@@ -61,7 +63,11 @@ pub fn account(uid: u32) -> Option<Account> {
                 std::ffi::CStr::from_ptr(pwd.pw_dir).to_bytes().to_vec(),
             )
         };
-        return Some(Account { name, home });
+        return Some(Account {
+            name,
+            home,
+            gid: pwd.pw_gid,
+        });
     }
 }
 

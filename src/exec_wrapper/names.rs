@@ -57,6 +57,14 @@ pub const REFUSED_NAMES: &[&str] = &[
     "TMPDIR",
     "USER",
     "LOGNAME",
+    // A container runtime's address: the wrapper checks the runtimes the run
+    // user can reach at their fixed sockets, so a run must not be pointed at
+    // another one (docs/design/ssh-v0.5.0.md, "The hard gate").
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+    "CONTAINERD_ADDRESS",
 ];
 
 /// A copy of `ssh::profiles::REFUSED_PREFIXES`.

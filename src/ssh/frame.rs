@@ -37,6 +37,8 @@
 //! | 0x03 | env   | any    | `name_len: u32, name, value`: the name is non-empty with no `=` or NUL; the value has no NUL |
 //! | 0x04 | stdin | 0 or 1 | the bytes for the program's stdin (empty when absent) |
 //! | 0x05 | timeout_ms | exactly 1; **required** | `u64`, 8 bytes: the run's wall-clock limit in milliseconds, 1 to [`MAX_TIMEOUT_MS`] (an hour). The wrapper waits at most this long for the run user's lock, and ends the run at the limit |
+//! | 0x06 | kind  | exactly 1; **required** | `u8`: 0 for a read target, 1 for a write target ([`TargetKind`]). The wrapper holds a read target's user to more (no container runtime it can reach at all) |
+//! | 0x07 | protected | 0 to [`MAX_PROTECTED`] | one of the target's protected path patterns, as the target stores it: absolute, at most [`MAX_PROTECTED_LEN`] bytes, no NUL. The wrapper checks on the host that the run user cannot open any path a pattern matches |
 //!
 //! **Response**: the header, then frames until exactly one *final* frame.
 //! A frame is `type: u8, len: u32, payload: len bytes`:
@@ -66,7 +68,7 @@
 //! ticket for helpers, a bind-file path and its expected SHA-384, a git key)
 //! gets a required tag, and an older wrapper refuses the whole request rather
 //! than run it without the check. Something that is only advice gets an
-//! optional tag. Tags 0x06 to 0x0f in a request are reserved for those later
+//! optional tag. Tags 0x08 to 0x0f in a request are reserved for those later
 //! fields; until one is defined here it is an unknown required tag and is
 //! refused. Anything that changes what a known tag means needs a new version.
 //!
@@ -114,6 +116,11 @@ pub const DEFAULT_MAX_ENV: usize = 1024;
 pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
 /// Stdout plus stderr a run may produce: the design's hard ceiling.
 pub const DEFAULT_OUTPUT_CEILING: u64 = 16 * 1024 * 1024;
+/// Most protected path patterns in a request.
+pub const MAX_PROTECTED: usize = 1024;
+/// Longest protected path pattern, in bytes: the longest path Linux takes
+/// (`PATH_MAX`), as for the patterns a target stores.
+pub const MAX_PROTECTED_LEN: usize = 4096;
 /// Longest `reason` of a refusal.
 pub const MAX_REASON: usize = 1024;
 /// Longest `message` of a refusal.
@@ -133,6 +140,8 @@ mod tag {
     pub const ENV: u8 = 0x03;
     pub const STDIN: u8 = 0x04;
     pub const TIMEOUT_MS: u8 = 0x05;
+    pub const KIND: u8 = 0x06;
+    pub const PROTECTED: u8 = 0x07;
     pub const EXIT: u8 = 0x01;
     pub const TIMED_OUT: u8 = 0x02;
     pub const ENDED_CLEANLY: u8 = 0x03;
@@ -357,6 +366,32 @@ impl fmt::Debug for EnvVar {
     }
 }
 
+/// Which side of the read/write split a target is on (docs/design/ssh-v0.5.0.md,
+/// "Targets"): the class of its SSH key item. A read target's user is held to
+/// more on the host than a write target's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Read,
+    Write,
+}
+
+impl TargetKind {
+    fn to_byte(self) -> u8 {
+        match self {
+            TargetKind::Read => 0,
+            TargetKind::Write => 1,
+        }
+    }
+
+    fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(TargetKind::Read),
+            1 => Some(TargetKind::Write),
+            _ => None,
+        }
+    }
+}
+
 /// The one message Ferrowarden sends: what to run and what to give it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
@@ -370,6 +405,11 @@ pub struct Request {
     /// The wrapper takes it as the longest it waits for the run user's lock
     /// and as the longest the program runs.
     pub timeout_ms: u64,
+    /// The target's side of the read/write split.
+    pub kind: TargetKind,
+    /// The target's protected path patterns, as it stores them. Policy, not
+    /// secrets: they are recorded in the target's change events.
+    pub protected: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for Request {
@@ -389,6 +429,8 @@ impl fmt::Debug for Request {
             .field("env", &self.env)
             .field("stdin_len", &self.stdin.len())
             .field("timeout_ms", &self.timeout_ms)
+            .field("kind", &self.kind)
+            .field("protected_len", &self.protected.len())
             .finish()
     }
 }
@@ -455,6 +497,25 @@ impl Request {
                 ms: self.timeout_ms,
             });
         }
+        if self.protected.len() > MAX_PROTECTED {
+            return Err(FrameError::TooMany {
+                what: "protected path patterns",
+                count: self.protected.len(),
+                max: MAX_PROTECTED,
+            });
+        }
+        for p in &self.protected {
+            if p.contains(&0) {
+                return Err(FrameError::Nul {
+                    what: "a protected path pattern",
+                });
+            }
+            if p.first() != Some(&b'/') || p.len() > MAX_PROTECTED_LEN {
+                return Err(FrameError::Malformed {
+                    what: "protected path pattern: not absolute, or longer than a path",
+                });
+            }
+        }
         Ok(())
     }
 
@@ -499,6 +560,10 @@ impl Request {
         // Stdin is always sent, even empty, so the receiver never has to guess.
         put_field(&mut out, tag::STDIN, &self.stdin)?;
         put_field(&mut out, tag::TIMEOUT_MS, &self.timeout_ms.to_be_bytes())?;
+        put_field(&mut out, tag::KIND, &[self.kind.to_byte()])?;
+        for p in &self.protected {
+            put_field(&mut out, tag::PROTECTED, p)?;
+        }
         // What was written is what the length said; a difference would be a
         // mistake in `body_len`, and a message that lies about its length is
         // not sent.
@@ -531,7 +596,12 @@ impl Request {
             total = total.checked_add(field(value)?)?;
         }
         total = total.checked_add(field(self.stdin.len())?)?;
-        total.checked_add(field(8)?)
+        total = total.checked_add(field(8)?)?;
+        total = total.checked_add(field(1)?)?;
+        for p in &self.protected {
+            total = total.checked_add(field(p.len())?)?;
+        }
+        Some(total)
     }
 
     /// Parses a whole message held in memory. Bytes after it are an error.
@@ -552,6 +622,8 @@ impl Request {
         let mut env: Vec<EnvVar> = Vec::new();
         let mut stdin = None;
         let mut timeout_ms = None;
+        let mut kind = None;
+        let mut protected: Vec<Vec<u8>> = Vec::new();
         let mut fields = Fields {
             rest: body,
             what: "request field",
@@ -612,6 +684,26 @@ impl Request {
                         return Err(FrameError::DuplicateField { tag: t });
                     }
                 }
+                tag::KIND => {
+                    let k = match value {
+                        [b] => TargetKind::from_byte(*b),
+                        _ => None,
+                    }
+                    .ok_or(FrameError::Malformed { what: "kind" })?;
+                    if kind.replace(k).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
+                tag::PROTECTED => {
+                    if protected.len() >= MAX_PROTECTED {
+                        return Err(FrameError::TooMany {
+                            what: "protected path patterns",
+                            count: protected.len() + 1,
+                            max: MAX_PROTECTED,
+                        });
+                    }
+                    protected.push(value.to_vec());
+                }
                 t if is_optional(t) => {} // A newer sender's advice: safe to ignore.
                 t => return Err(FrameError::UnknownRequiredTag { tag: t }),
             }
@@ -624,11 +716,19 @@ impl Request {
             // A stand-in when absent, so the content of the rest is judged
             // first; the absence is refused right after.
             timeout_ms: timeout_ms.unwrap_or(1),
+            // The same for the kind: the stricter one stands in.
+            kind: kind.unwrap_or(TargetKind::Read),
+            protected,
         };
         req.validate(limits)?;
         if timeout_ms.is_none() {
             return Err(FrameError::MissingField {
                 what: "request timeout_ms",
+            });
+        }
+        if kind.is_none() {
+            return Err(FrameError::MissingField {
+                what: "request kind",
             });
         }
         Ok(req)

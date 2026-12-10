@@ -3,7 +3,8 @@
 # ferrowarden-exec, installs it as the run user's login shell (root-owned,
 # mode 0711, with the root-owned authorized_keys the wrapper's sweep
 # requires), and runs the `ssh_session` tests of src/exec_wrapper/tests.rs
-# through `ssh -T`. Then it checks the refusals of a host that is not set up
+# through `ssh -T` (protected files included, made root's under /srv). Then
+# it checks the refusals of a host that is not set up
 # so: a wrapper readable by its user, one behind a shell, and one that a
 # shell execs, and a system sshrc.
 #
@@ -91,8 +92,19 @@ for _ in $(seq 50); do
 done
 
 echo "sshd $(/usr/sbin/sshd -V 2>&1 | head -1) on 127.0.0.1:$PORT, run user $RUN_USER ($RUN_UID)"
+# Protected files for the protected-path test, owned by root as write-file
+# leaves them: app/.env the run user cannot read, open/.env one it can. The
+# value is a stand-in, not a secret.
+PROTECTED=$(mktemp -d /srv/fw-protected.XXXXXX)
+chmod 0755 "$PROTECTED"
+install -d -o root -g root -m 0755 "$PROTECTED/app" "$PROTECTED/open"
+printf 'PASSWORD=fw-test-stand-in-value\n' > "$PROTECTED/app/.env"
+chmod 0600 "$PROTECTED/app/.env"
+install -o root -g root -m 0644 "$PROTECTED/app/.env" "$PROTECTED/open/.env"
+
 set +e
 FW_EXEC_SSH_TEST_USER="$RUN_USER" FW_EXEC_SSH_TEST_PORT="$PORT" FW_EXEC_SSH_TEST_KEY="$KEY" \
+  FW_EXEC_SSH_TEST_PROTECTED="$PROTECTED" \
   "$EXE" --ignored --test-threads=1 ssh_session
 rc=$?
 

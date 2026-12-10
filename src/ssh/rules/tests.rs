@@ -1606,3 +1606,83 @@ fn a_protected_cwd_is_the_path_or_under_it_and_nothing_else() {
     }
     assert!(!cwd_is_protected(&[], "/anything"));
 }
+
+/// The wrapper (`ferrowarden-exec`) reads the same patterns on the host, with
+/// a parser of its own in a file that is included here to compare the two: a
+/// pattern one accepts and the other refuses, or reads as other components,
+/// fails this test.
+#[path = "../../exec_wrapper/pattern.rs"]
+mod wrapper_pattern;
+
+#[test]
+fn the_wrapper_reads_protected_patterns_as_ferrowarden_does() {
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+    use wrapper_pattern::Comp;
+
+    let check = |text: &str| {
+        let ours = PathPattern::parse(text);
+        let theirs = wrapper_pattern::parse(text.as_bytes());
+        assert_eq!(ours.is_ok(), theirs.is_some(), "{text:?}");
+        if let Some(p) = theirs {
+            // The components the wrapper walks are the ones the text names,
+            // with empty ones and trailing `**` dropped.
+            let mut expect: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).collect();
+            while expect.last() == Some(&"**") {
+                expect.pop();
+            }
+            let got: Vec<&str> = p
+                .comps()
+                .iter()
+                .map(|c| match c {
+                    Comp::Lit(s) => s.as_str(),
+                    Comp::One => "*",
+                    Comp::Any => "**",
+                })
+                .collect();
+            assert_eq!(got, expect, "{text:?}");
+        }
+    };
+    for text in [
+        "/opt/x",
+        "/opt/stacks/*/.env",
+        "/srv/**/secrets/**",
+        "/**/secrets",
+        "/a/b/",
+        "//a//b",
+        "/opt/a b/c",
+        "/opt/a?",
+        "",
+        "opt/x",
+        "./x",
+        "/opt/./x",
+        "/opt/../x",
+        "/opt/x/..",
+        "/opt/*.env",
+        "/opt/a*",
+        "/opt/***",
+        "/",
+        "/**",
+        "/**/**",
+        "/opt/\0",
+        "/opt/\n",
+        "/opt/\u{7f}",
+        "/opt/\u{85}",
+        "/caf\u{e9}/x",
+    ] {
+        check(text);
+    }
+    check(&format!("/{}", "a".repeat(MAX_PATTERN_BYTES - 1)));
+    check(&format!("/{}", "a".repeat(MAX_PATTERN_BYTES)));
+    assert_eq!(wrapper_pattern::MAX_PATTERN_BYTES, MAX_PATTERN_BYTES);
+    // Text built from the characters that matter, at random.
+    let alphabet = ["/", "*", ".", "a", "b", " ", "\n", "\0", "\u{e9}", "?"];
+    let mut rng = StdRng::seed_from_u64(98);
+    for _ in 0..20_000 {
+        let len = rng.random_range(0..12);
+        let text: String = (0..len)
+            .map(|_| alphabet[rng.random_range(0..alphabet.len())])
+            .collect();
+        check(&text);
+    }
+}

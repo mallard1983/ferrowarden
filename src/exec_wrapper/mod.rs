@@ -19,7 +19,11 @@
 pub mod names;
 
 #[cfg(target_os = "linux")]
+mod protected;
+#[cfg(target_os = "linux")]
 mod run;
+#[cfg(target_os = "linux")]
+mod runtime;
 #[cfg(target_os = "linux")]
 mod state;
 #[cfg(target_os = "linux")]
@@ -79,6 +83,24 @@ const MSG_NOT_FOUND: &str = "the program was not found";
 const MSG_EXEC_FAILED: &str = "the program could not be started";
 #[cfg(target_os = "linux")]
 const MSG_CWD: &str = "the working directory is not available to the run user";
+#[cfg(target_os = "linux")]
+const MSG_CHECK_INCOMPLETE: &str =
+    "ferrowarden-exec could not complete its checks of the host's container runtimes and protected paths";
+#[cfg(target_os = "linux")]
+const MSG_DAEMON_HOSTS: &str = "a container runtime on this host serves its API on more than a local unix socket: remove its tcp hosts";
+#[cfg(target_os = "linux")]
+const MSG_RUNTIME_READ: &str =
+    "the run user of a read target can reach a container runtime: it must reach none";
+#[cfg(target_os = "linux")]
+const MSG_RUNTIME_UNLISTABLE: &str = "the run user can reach a container runtime whose containers ferrowarden-exec cannot list (containerd, CRI-O or BuildKit)";
+#[cfg(target_os = "linux")]
+const MSG_RUNTIME_PROTECTED: &str = "the run user can reach a container runtime that runs or holds a protected container or volume (Ferrowarden, its vault, or their data)";
+#[cfg(target_os = "linux")]
+const MSG_RUNTIME_PROTECTED_HOST: &str = "the run user can reach a container runtime other than its own rootless one, on a target that has protected paths";
+#[cfg(target_os = "linux")]
+const MSG_PROTECTED_OPEN: &str = "the run user can open a protected path: make it owned by another user, mode 0600 (or 0640 with a group the run user is not in)";
+#[cfg(target_os = "linux")]
+const MSG_PROTECTED_SUBIDS: &str = "a protected path can be read through the run user's rootless containers: it, or a directory above it, is owned by or grants access to one of the run user's subordinate IDs";
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -91,14 +113,17 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use super::state::{self, StateError};
-    use super::{names, run, sweep, sys, Refusal};
+    use super::{names, protected, run, runtime, sweep, sys, Refusal};
     use super::{
-        MSG_BAD_REQUEST, MSG_BUSY, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED,
-        MSG_NOT_PROTECTED, MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0, MSG_UNSETTLED,
+        MSG_BAD_REQUEST, MSG_BUSY, MSG_CHECK_INCOMPLETE, MSG_DAEMON_HOSTS, MSG_NOT_FOUND,
+        MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN,
+        MSG_PROTECTED_SUBIDS, MSG_RUNTIME_PROTECTED, MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ,
+        MSG_RUNTIME_UNLISTABLE, MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0, MSG_UNSETTLED,
         MSG_USER_MANAGER,
     };
     use crate::frame::{
-        ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, DEFAULT_OUTPUT_CEILING,
+        ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, TargetKind,
+        DEFAULT_OUTPUT_CEILING,
     };
 
     /// Where the per-user state lives. Fixed in the binary.
@@ -119,6 +144,10 @@ mod linux {
     /// Between SIGTERM and SIGKILL, and the time allowed to write the last
     /// frames of a run.
     pub const GRACE: Duration = Duration::from_secs(10);
+    /// The longest the runtime checks may take: finding the sockets, and
+    /// listing a runtime's containers and volumes (each runtime has this
+    /// much). A runtime that does not answer in it refuses the run.
+    pub const RUNTIME_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Everything about the host that the wrapper reads from outside itself.
     #[derive(Clone)]
@@ -152,6 +181,24 @@ mod linux {
         /// The time allowed to read the request from stdin (see
         /// [`stdin_reader`]). Tests set a short one.
         pub request_read_limit: Duration,
+        /// The sockets of container runtimes to try. `None`: the fixed list
+        /// for the run user ([`runtime::candidates`]). Tests give their own,
+        /// so a runtime on the machine running them does not refuse them.
+        pub runtime_sockets: Option<Vec<PathBuf>>,
+        /// The table of listening unix sockets (`/proc/net/unix`), searched
+        /// for runtime sockets in places the fixed list does not name.
+        pub net_unix: PathBuf,
+        /// Where the daemon check looks for a running `dockerd` or `podman
+        /// system service` (`/proc`).
+        pub daemon_proc_root: PathBuf,
+        /// Docker's daemon configuration (`/etc/docker/daemon.json`).
+        pub daemon_json: PathBuf,
+        /// `/etc/subuid` and `/etc/subgid`: the IDs the run user's rootless
+        /// containers act as.
+        pub subuid: PathBuf,
+        pub subgid: PathBuf,
+        /// See [`RUNTIME_TIMEOUT`].
+        pub runtime_timeout: Duration,
     }
 
     impl Config {
@@ -168,6 +215,13 @@ mod linux {
                 output_ceiling: DEFAULT_OUTPUT_CEILING,
                 sweep_scope: None,
                 request_read_limit: REQUEST_READ_LIMIT,
+                runtime_sockets: None,
+                net_unix: PathBuf::from("/proc/net/unix"),
+                daemon_proc_root: PathBuf::from("/proc"),
+                daemon_json: PathBuf::from("/etc/docker/daemon.json"),
+                subuid: PathBuf::from("/etc/subuid"),
+                subgid: PathBuf::from("/etc/subgid"),
+                runtime_timeout: RUNTIME_TIMEOUT,
             }
         }
     }
@@ -265,9 +319,10 @@ mod linux {
     }
 
     /// What a request may not do, beyond what the wire format already checks:
-    /// set a name the wrapper owns or refuses, set a name twice, or name a
-    /// working directory that is not absolute.
-    pub fn check_request(request: &Request) -> Result<(), Refusal> {
+    /// set a name the wrapper owns or refuses, set a name twice, name a
+    /// working directory that is not absolute, or send a protected path
+    /// pattern that the target could not have stored. Gives the patterns.
+    pub fn check_request(request: &Request) -> Result<Vec<protected::Pattern>, Refusal> {
         let bad = || Refusal::new(ReasonCode::BadRequest, MSG_BAD_REQUEST);
         let mut seen: Vec<&[u8]> = Vec::with_capacity(request.env.len());
         for var in &request.env {
@@ -279,6 +334,96 @@ mod linux {
         if let Some(cwd) = &request.cwd {
             if cwd.first() != Some(&b'/') {
                 return Err(bad());
+            }
+        }
+        request
+            .protected
+            .iter()
+            .map(|p| protected::parse(p))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(bad)
+    }
+
+    /// The host checks of the hard gate (docs/design/ssh-v0.5.0.md, "The hard
+    /// gate" and "Protected paths"), before every run, as the run user and
+    /// holding its lock. Anything that cannot be completed refuses the run.
+    ///
+    /// 1. No container runtime on the host serves its API beyond a local unix
+    ///    socket: a TCP endpoint is a runtime the socket checks cannot see.
+    /// 2. The runtimes the run user can reach. A read target's user may reach
+    ///    none: a container writes files outside the run's confinement. A
+    ///    runtime that runs or holds a protected container or volume refuses
+    ///    every run, and one whose containers cannot be listed too.
+    /// 3. On a target with protected paths, a runtime run by root or another
+    ///    user is root on the host, and could mount any of them: refused. The
+    ///    run user's own rootless runtime is allowed if none of its
+    ///    subordinate IDs can read them. And the run user itself must not be
+    ///    able to open any path a pattern matches.
+    pub(super) fn host_checks(
+        cfg: &Config,
+        request: &Request,
+        patterns: &[protected::Pattern],
+        uid: u32,
+        account: &sys::Account,
+    ) -> Result<(), Refusal> {
+        let refuse = |m| Refusal::new(ReasonCode::HostNotPrepared, m);
+        let incomplete = || refuse(MSG_CHECK_INCOMPLETE);
+
+        if !runtime::daemons_local_only(&cfg.daemon_proc_root, &cfg.daemon_json)
+            .map_err(|_| incomplete())?
+        {
+            return Err(refuse(MSG_DAEMON_HOSTS));
+        }
+
+        let candidates = match &cfg.runtime_sockets {
+            Some(list) => list.clone(),
+            None => runtime::candidates(uid),
+        };
+        let runtimes = runtime::reachable(uid, &candidates, &cfg.net_unix, cfg.runtime_timeout)
+            .map_err(|_| incomplete())?;
+        if request.kind == TargetKind::Read && !runtimes.is_empty() {
+            return Err(refuse(MSG_RUNTIME_READ));
+        }
+        for rt in &runtimes {
+            if matches!(rt.api, runtime::Api::Unlistable) {
+                return Err(refuse(MSG_RUNTIME_UNLISTABLE));
+            }
+            if runtime::holds_protected(rt, cfg.runtime_timeout).map_err(|_| incomplete())? {
+                return Err(Refusal::new(
+                    ReasonCode::ProtectedContainer,
+                    MSG_RUNTIME_PROTECTED,
+                ));
+            }
+        }
+
+        if patterns.is_empty() {
+            return Ok(());
+        }
+        if runtimes
+            .iter()
+            .any(|rt| matches!(rt.owner, runtime::Owner::Other))
+        {
+            return Err(refuse(MSG_RUNTIME_PROTECTED_HOST));
+        }
+        let paths = protected::expand(patterns, Path::new("/")).map_err(|_| incomplete())?;
+        if protected::first_open(&paths)
+            .map_err(|_| incomplete())?
+            .is_some()
+        {
+            return Err(refuse(MSG_PROTECTED_OPEN));
+        }
+        if !runtimes.is_empty() {
+            // Only the run user's own rootless runtime is left: its
+            // containers act as the run user's subordinate IDs.
+            let groups =
+                protected::groups_of(&account.name, account.gid).map_err(|_| incomplete())?;
+            let ids = protected::ids(uid, &account.name, &groups, &cfg.subuid, &cfg.subgid)
+                .map_err(|_| incomplete())?;
+            if protected::first_reachable_by(&paths, &ids)
+                .map_err(|_| incomplete())?
+                .is_some()
+            {
+                return Err(refuse(MSG_PROTECTED_SUBIDS));
             }
         }
         Ok(())
@@ -427,7 +572,7 @@ mod linux {
         {
             return Err(Refusal::new(ReasonCode::BadRequest, MSG_BAD_REQUEST).into());
         }
-        check_request(&request)?;
+        let patterns = check_request(&request)?;
         let not_prepared = || Refusal::new(ReasonCode::HostNotPrepared, MSG_NOT_PREPARED);
         let account = sys::account(uid).ok_or_else(not_prepared)?;
 
@@ -470,6 +615,10 @@ mod linux {
             return Err(Refusal::new(ReasonCode::Unsettled, MSG_UNSETTLED).into());
         }
         user.remove_marker();
+
+        // The hard gate's checks on the host, now that no leftover of the
+        // user is alive to change what they look at.
+        host_checks(cfg, &request, &patterns, uid, &account)?;
 
         let program = resolve_program(cfg, &request.argv[0])?;
         // The last look at the channel before anything runs: a caller that

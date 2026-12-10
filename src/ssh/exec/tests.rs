@@ -377,6 +377,32 @@ async fn run_on(
 // ── The request arrives as sent ───────────────────────────────────────────────
 
 #[tokio::test]
+async fn the_wrapper_is_told_the_targets_kind_and_protected_paths() {
+    let server = serve(true, |_req| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    let mut target_spec = target_for(&server, &server.host_key).to_spec();
+    target_spec.protected_paths = vec!["/opt/stacks/*/.env".into(), "/srv/**/secrets".into()];
+    let target = Target::from_spec(&target_spec, Profile::Compatible, Source::Api, None).unwrap();
+    let mut key = user_key().await;
+    // The key item of a write target carries `ferrowarden_approval`.
+    key.access.approval_required = true;
+    run(
+        &target,
+        &key,
+        command(&["/bin/true"], b""),
+        &[],
+        &opts(1 << 16),
+    )
+    .await
+    .unwrap();
+    let seen = server.seen.requests.lock().unwrap();
+    assert_eq!(seen[0].kind, TargetKind::Write);
+    assert_eq!(
+        seen[0].protected,
+        vec![b"/opt/stacks/*/.env".to_vec(), b"/srv/**/secrets".to_vec()]
+    );
+}
+
+#[tokio::test]
 async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
     let server = serve(true, |req| {
         // Echo what the wrapper was given, so the answer proves the request.
@@ -424,6 +450,10 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
     assert!(seen[0].env.is_empty());
     // The run's limit travels to the wrapper, which bounds the run itself.
     assert_eq!(seen[0].timeout_ms, 20_000);
+    // A key item without `ferrowarden_approval` is a read target's, and the
+    // wrapper is told so; this target protects nothing.
+    assert_eq!(seen[0].kind, TargetKind::Read);
+    assert!(seen[0].protected.is_empty());
     // The command of the exec request is empty: the forced command is what
     // runs, and nothing the agent sent is on its command line.
     assert_eq!(
@@ -447,6 +477,8 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
         env: Vec::new(),
         stdin: Zeroizing::new(stdin.as_bytes().to_vec()),
         timeout_ms: wrapper_timeout_ms(opts(1 << 16).timeout),
+        kind: TargetKind::Write,
+        protected: Vec::new(),
     }
     .encode()
     .unwrap()
