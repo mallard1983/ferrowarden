@@ -877,7 +877,7 @@ fn fake_systemd(dir: &Path, sockets: &str, services: &[(&str, String)]) -> Syste
     }
     let write = |name: &str, body: &str| {
         let p = root.join(name);
-        fs::write(&p, format!("#!/bin/sh\nd=$(dirname -- \"$0\")\nenv > \"$d/env\"\necho \"$@\" >> \"$d/args\"\n{body}")).unwrap();
+        fs::write(&p, format!("#!/bin/sh\nd=$(dirname -- \"$0\")\nenv > \"$d/env-$(basename -- \"$0\")\"\necho \"$@\" >> \"$d/args\"\n{body}")).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
@@ -1326,6 +1326,38 @@ fn a_tool_that_fails_is_slow_or_is_missing_is_incomplete() {
 }
 
 #[test]
+fn one_deadline_bounds_the_whole_scan() {
+    // Three services each answer in 0.4 s; the scan has 0.6 s in all, so
+    // it runs out before the third, though no one call took that long.
+    let dir = tempfile::tempdir().unwrap();
+    let sockets = "Id=a.socket\nListen=[::]:1 (Stream)\nTriggers=a.service\n\nId=b.socket\nListen=[::]:2 (Stream)\nTriggers=b.service\n\nId=c.socket\nListen=[::]:3 (Stream)\nTriggers=c.service\n";
+    let ssh = exec_start("/usr/sbin/sshd", &["sshd"]);
+    let mut systemd = fake_systemd(
+        dir.path(),
+        sockets,
+        &[
+            ("a.service", ssh.clone()),
+            ("b.service", ssh.clone()),
+            ("c.service", ssh),
+        ],
+    );
+    let busctl = systemd.busctl[0].clone();
+    let body = fs::read_to_string(&busctl).unwrap();
+    fs::write(&busctl, body.replace("cat ", "sleep 0.4\ncat ")).unwrap();
+    systemd.timeout = Duration::from_millis(600);
+    let started = std::time::Instant::now();
+    assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
+    assert!(
+        started.elapsed() < Duration::from_millis(1100),
+        "{:?}",
+        started.elapsed()
+    );
+    // With time enough, the same scan completes.
+    systemd.timeout = Duration::from_secs(5);
+    assert_eq!(with_systemd(false, &systemd), Ok(true));
+}
+
+#[test]
 fn the_tools_get_no_environment_of_the_run_users() {
     let dir = tempfile::tempdir().unwrap();
     let systemd = fake_systemd(dir.path(), SHIPPED, &[sshd()]);
@@ -1333,8 +1365,12 @@ fn the_tools_get_no_environment_of_the_run_users() {
     // cleared; nothing else here reads it.
     std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/not-the-bus");
     assert_eq!(with_systemd(false, &systemd), Ok(true));
-    let env = fs::read_to_string(dir.path().join("systemd/env")).unwrap();
-    assert!(!env.contains("DBUS_SYSTEM_BUS_ADDRESS"), "{env}");
+    // Each tool records its own environment.
+    for tool in ["systemctl", "busctl"] {
+        let env = fs::read_to_string(dir.path().join(format!("systemd/env-{tool}"))).unwrap();
+        assert!(!env.contains("DBUS_SYSTEM_BUS_ADDRESS"), "{tool}: {env}");
+        assert!(env.contains("LC_ALL=C"), "{tool}: {env}");
+    }
     let args = fs::read_to_string(dir.path().join("systemd/args")).unwrap();
     assert!(
         args.contains("show --no-pager --property=Id,Listen,Triggers -- *.socket"),

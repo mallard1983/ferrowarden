@@ -966,7 +966,7 @@ pub(crate) struct Systemd {
     pub systemctl: Vec<PathBuf>,
     /// Where `busctl` may be, first found is used.
     pub busctl: Vec<PathBuf>,
-    /// Bounds each call.
+    /// Bounds the whole scan: every call it makes.
     pub timeout: Duration,
 }
 
@@ -1002,16 +1002,16 @@ const TEMPLATE_PROBE: &str = "ferrowarden-exec-check";
 /// Runs the first of `candidates` that exists with `args` and returns what
 /// it printed. The environment is cleared, so no variable of the run user's
 /// (`DBUS_SYSTEM_BUS_ADDRESS`, `SYSTEMD_*`) can point it at another bus or
-/// change its output. `timeout` bounds both the process and its output: a
+/// change its output. `deadline` bounds both the process and its output: a
 /// descendant still holding the pipe does not hold the wrapper.
 fn run_tool(
     candidates: &[PathBuf],
     args: &[&str],
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Vec<u8>, Incomplete> {
     use std::process::{Command, Stdio};
     let program = candidates.iter().find(|p| p.is_file()).ok_or(Incomplete)?;
-    let deadline = Instant::now() + timeout;
+    remaining(deadline)?;
     let mut child = Command::new(program)
         .args(args)
         .env_clear()
@@ -1060,7 +1060,10 @@ fn run_tool(
 /// asked for, since their values (addresses and unit names) cannot hold a
 /// line break, so every line is one `key=value`; anything else is
 /// `Incomplete`.
-fn socket_records(systemd: &Systemd) -> Result<Vec<HashMap<String, Vec<String>>>, Incomplete> {
+fn socket_records(
+    systemd: &Systemd,
+    deadline: Instant,
+) -> Result<Vec<HashMap<String, Vec<String>>>, Incomplete> {
     let data = run_tool(
         &systemd.systemctl,
         &[
@@ -1070,7 +1073,7 @@ fn socket_records(systemd: &Systemd) -> Result<Vec<HashMap<String, Vec<String>>>
             "--",
             "*.socket",
         ],
-        systemd.timeout,
+        deadline,
     )?;
     let text = std::str::from_utf8(&data).map_err(|_| Incomplete)?;
     let mut records = Vec::new();
@@ -1120,7 +1123,7 @@ struct ExecStartProperty {
 /// paths come from systemd over D-Bus as JSON, exactly as systemd resolved
 /// them (no display text to split). A service systemd does not know has no
 /// program to run.
-fn runtime_service(systemd: &Systemd, name: &str) -> Result<bool, Incomplete> {
+fn runtime_service(systemd: &Systemd, name: &str, deadline: Instant) -> Result<bool, Incomplete> {
     if RUNTIME_SERVICES.contains(&name) {
         return Ok(true);
     }
@@ -1136,7 +1139,7 @@ fn runtime_service(systemd: &Systemd, name: &str) -> Result<bool, Incomplete> {
             "org.freedesktop.systemd1.Service",
             "ExecStart",
         ],
-        systemd.timeout,
+        deadline,
     )?;
     let prop: ExecStartProperty = serde_json::from_slice(&data).map_err(|_| Incomplete)?;
     if !prop.kind.starts_with("a(sasb") {
@@ -1192,8 +1195,10 @@ fn socket_units_local(systemd: &Systemd, uses_fd: bool) -> Result<bool, Incomple
         }
         Err(_) => return Err(Incomplete),
     }
+    // One deadline for the whole scan, however many services it asks about.
+    let deadline = Instant::now() + systemd.timeout;
     let mut sockets = Vec::new();
-    for record in socket_records(systemd)? {
+    for record in socket_records(systemd, deadline)? {
         let id = record.get("Id").and_then(|v| v.first()).ok_or(Incomplete)?;
         let mut services: Vec<String> = record
             .get("Triggers")
@@ -1239,7 +1244,7 @@ fn socket_units_local(systemd: &Systemd, uses_fd: bool) -> Result<bool, Incomple
                 let r = match classified.get(s) {
                     Some(r) => *r,
                     None => {
-                        let r = runtime_service(systemd, s)?;
+                        let r = runtime_service(systemd, s, deadline)?;
                         classified.insert(s.clone(), r);
                         r
                     }
