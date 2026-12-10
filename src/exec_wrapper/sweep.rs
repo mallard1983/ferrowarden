@@ -298,8 +298,12 @@ pub(super) fn read_at(dir: &OwnedFd, name: &CStr) -> Result<Option<Vec<u8>>, Inc
     }
 }
 
-/// Whether any task (thread) of the group is alive. A group that cannot be
-/// listed because the process is gone has none.
+/// Whether any task (thread) of the group is alive, or may be. A group that
+/// cannot be listed because the process is gone has none. A task that ends
+/// while the tasks are listed counts as alive: before it ended it may have
+/// started a thread that the listing had already passed, so the group is
+/// not known to be dead (it is then found, signalled, and the pass is not
+/// quiet; a group that is really dead reads the same way twice).
 fn some_task_alive(root: &Path, pid: u32) -> Result<bool, Incomplete> {
     let dir = match fs::read_dir(root.join(pid.to_string()).join("task")) {
         Ok(d) => d,
@@ -309,7 +313,7 @@ fn some_task_alive(root: &Path, pid: u32) -> Result<bool, Incomplete> {
     for entry in dir {
         let entry = match entry {
             Ok(e) => e,
-            Err(e) if gone(&e) => continue,
+            Err(e) if gone(&e) => return Ok(true),
             Err(_) => return Err(Incomplete),
         };
         if entry
@@ -320,10 +324,10 @@ fn some_task_alive(root: &Path, pid: u32) -> Result<bool, Incomplete> {
         {
             continue;
         }
-        if let Some(t) = read_status(&entry.path().join("status"))? {
-            if !t.zombie {
-                return Ok(true);
-            }
+        match read_status(&entry.path().join("status"))? {
+            Some(t) if t.zombie => {}
+            // Alive, or ended since it was listed.
+            _ => return Ok(true),
         }
     }
     Ok(false)
@@ -606,9 +610,13 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
         }
     }
 
+    // A scoped sweep (the tests' real-/proc runs) cannot tell its own dead
+    // from those of other tests running at the same time: a dead process
+    // has no environment left to read the scope in. It leaves them out; the
+    // made-up `/proc` tests, which have no scope, cover this.
     let dead = all
         .iter()
-        .filter(|(_, p)| p.uid == uid && p.zombie)
+        .filter(|(_, p)| p.uid == uid && p.zombie && cfg.sweep_scope.is_none())
         .map(|(&pid, p)| Leftover {
             pid,
             start: p.start,

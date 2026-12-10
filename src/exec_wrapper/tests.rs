@@ -2680,13 +2680,19 @@ mod scan {
         f.add(600, 1, u, "Z (zombie)", "mt");
         f.task(600, 600, "Z (zombie)");
         f.task(600, 601, "S (sleeping)");
-        // Every thread a zombie, or gone, or a dead leader that cannot be
-        // listed any more: nothing to kill.
+        // Every thread a zombie, or a dead leader that cannot be listed any
+        // more: nothing to kill.
         f.add(700, 1, u, "Z (zombie)", "mt");
         f.task(700, 700, "Z (zombie)");
         f.task(700, 701, "X (dead)");
         f.add(800, 1, u, "Z (zombie)", "mt");
-        assert_eq!(f.found(), [600]);
+        // A thread that ended while the tasks were listed (its directory has
+        // no files left) may have started one the listing had passed: the
+        // group is not known to be dead, and is a leftover.
+        f.add(900, 1, u, "Z (zombie)", "mt");
+        f.task(900, 900, "Z (zombie)");
+        fs::create_dir_all(f.root.join("900/task/901")).unwrap();
+        assert_eq!(f.found(), [600, 900]);
     }
 
     #[test]
