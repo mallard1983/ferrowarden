@@ -839,35 +839,55 @@ fn local_only(setup: impl FnOnce(&Path), daemon_json: Option<&str>) -> Result<bo
     daemons_local_only(
         &proc_root,
         &dj,
-        &fake_systemd(dir.path(), SHIPPED, SHIPPED_SERVICES),
+        &fake_systemd(dir.path(), SHIPPED, &[sshd()]),
     )
 }
 
 /// What `systemctl show` says on a host with Docker's shipped units.
 const SHIPPED: &str = "Id=docker.socket\nListen=/run/docker.sock (Stream)\nTriggers=docker.service\n\nId=ssh.socket\nListen=[::]:22 (Stream)\nTriggers=ssh.service\n";
-const SHIPPED_SERVICES: &str = "Id=docker.service\nExecStart={ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// ; ignore_errors=no }\n\nId=ssh.service\nExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D ; ignore_errors=no }\n";
 
-/// A host booted with systemd whose `systemctl` (a script under `dir`)
-/// answers the socket question with `sockets` and the service one with
-/// `services`, and writes its environment to `dir/systemctl-env`.
-fn fake_systemd(dir: &Path, sockets: &str, services: &str) -> Systemd {
+/// What `busctl --json=short get-property ... ExecStart` says for a service
+/// that runs `program` with `argv`.
+fn exec_start(program: &str, argv: &[&str]) -> String {
+    serde_json::json!({
+        "type": "a(sasbttttuii)",
+        "data": [[program, argv, false, 0, 0, 0, 0, 0, 0, 0]],
+    })
+    .to_string()
+}
+
+fn sshd() -> (&'static str, String) {
+    ("ssh.service", exec_start("/usr/sbin/sshd", &["sshd", "-D"]))
+}
+
+/// A host booted with systemd whose `systemctl` answers with `sockets` and
+/// whose `busctl` answers each of `services` (unit name, JSON) and fails
+/// for any other. Both are scripts under `dir/systemd`; they find their
+/// answers next to themselves (from `$0`), and record their environment
+/// and arguments there.
+fn fake_systemd(dir: &Path, sockets: &str, services: &[(&str, String)]) -> Systemd {
     let root = dir.join("systemd");
     fs::create_dir_all(root.join("booted")).unwrap();
+    fs::create_dir_all(root.join("units")).unwrap();
     fs::write(root.join("sockets"), sockets).unwrap();
-    fs::write(root.join("services"), services).unwrap();
-    let script = root.join("systemctl");
-    fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nenv > '{r}/env'\necho \"$@\" >> '{r}/args'\ncase \"$3\" in\n  --property=Id,Listen,Triggers) cat '{r}/sockets' ;;\n  *) cat '{r}/services' ;;\nesac\n",
-            r = root.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, json) in services {
+        let label = unit_object_path(name);
+        let label = label.rsplit('/').next().unwrap();
+        fs::write(root.join("units").join(label), json).unwrap();
+    }
+    let write = |name: &str, body: &str| {
+        let p = root.join(name);
+        fs::write(&p, format!("#!/bin/sh\nd=$(dirname -- \"$0\")\nenv > \"$d/env\"\necho \"$@\" >> \"$d/args\"\n{body}")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let systemctl = write("systemctl", "cat \"$d/sockets\"\n");
+    // $5 is the object path; its last component names the answer.
+    let busctl = write("busctl", "cat \"$d/units/${5##*/}\" 2>/dev/null\n");
     Systemd {
         booted: root.join("booted"),
-        systemctl: vec![root.join("missing-systemctl"), script],
+        systemctl: vec![root.join("missing-systemctl"), systemctl],
+        busctl: vec![busctl],
         timeout: SHORT,
     }
 }
@@ -876,6 +896,7 @@ fn not_booted() -> Systemd {
     Systemd {
         booted: PathBuf::from("/nonexistent/booted"),
         systemctl: Vec::new(),
+        busctl: Vec::new(),
         timeout: SHORT,
     }
 }
@@ -1158,7 +1179,7 @@ fn with_systemd(dockerd_fd: bool, systemd: &Systemd) -> Result<bool, Incomplete>
     daemons_local_only(&proc_root, &dir.path().join("dj"), systemd)
 }
 
-fn judge(dockerd_fd: bool, sockets: &str, services: &str) -> Result<bool, Incomplete> {
+fn judge(dockerd_fd: bool, sockets: &str, services: &[(&str, String)]) -> Result<bool, Incomplete> {
     let dir = tempfile::tempdir().unwrap();
     with_systemd(dockerd_fd, &fake_systemd(dir.path(), sockets, services))
 }
@@ -1166,8 +1187,8 @@ fn judge(dockerd_fd: bool, sockets: &str, services: &str) -> Result<bool, Incomp
 #[test]
 fn the_shipped_socket_units_are_local_and_other_services_are_not_judged() {
     // ssh.socket on port 22 is not a runtime's.
-    assert_eq!(judge(true, SHIPPED, SHIPPED_SERVICES), Ok(true));
-    assert_eq!(judge(false, SHIPPED, SHIPPED_SERVICES), Ok(true));
+    assert_eq!(judge(true, SHIPPED, &[sshd()]), Ok(true));
+    assert_eq!(judge(false, SHIPPED, &[sshd()]), Ok(true));
 }
 
 #[test]
@@ -1179,20 +1200,15 @@ fn a_runtime_socket_that_listens_beyond_a_local_socket_is_not_local() {
         "route 0 (Netlink)",
     ] {
         let sockets = format!("Id=docker.socket\nListen=/run/docker.sock (Stream)\nListen={listen}\nTriggers=docker.service\n");
-        assert_eq!(
-            judge(true, &sockets, SHIPPED_SERVICES),
-            Ok(false),
-            "{listen}"
-        );
-        assert_eq!(
-            judge(false, &sockets, SHIPPED_SERVICES),
-            Ok(false),
-            "{listen}"
-        );
+        assert_eq!(judge(true, &sockets, &[]), Ok(false), "{listen}");
+        assert_eq!(judge(false, &sockets, &[]), Ok(false), "{listen}");
     }
     // Abstract sockets, FIFOs and special files are local.
     let sockets = "Id=docker.socket\nListen=@docker (Stream)\nListen=/run/x (FIFO)\nTriggers=docker.service\n";
-    assert_eq!(judge(true, sockets, SHIPPED_SERVICES), Ok(true));
+    assert_eq!(judge(true, sockets, &[]), Ok(true));
+    // A runtime socket whose listeners are not reported cannot be judged.
+    let sockets = "Id=docker.socket\nTriggers=docker.service\n";
+    assert_eq!(judge(false, sockets, &[]), Err(Incomplete));
 }
 
 #[test]
@@ -1201,43 +1217,92 @@ fn a_socket_of_any_name_whose_service_runs_a_runtime_is_judged() {
     let sockets = format!(
         "{SHIPPED}\nId=api@blue.socket\nListen=[::]:2375 (Stream)\nTriggers=docker.service\n"
     );
-    assert_eq!(judge(true, &sockets, SHIPPED_SERVICES), Ok(false));
-    // One whose own service runs dockerd or podman, as systemd resolved it
-    // (quotes and prefixes are gone from `path=`).
-    for path in ["/usr/bin/dockerd", "/opt/my dir/podman"] {
+    assert_eq!(judge(true, &sockets, &[sshd()]), Ok(false));
+    // One whose own service runs dockerd or podman, as systemd resolved it:
+    // the path comes whole from JSON, spaces, ` ;` and all.
+    for path in [
+        "/usr/bin/dockerd",
+        "/opt/my dir/podman",
+        "/opt/a ;b/dockerd",
+    ] {
         let sockets = "Id=api.socket\nListen=[::]:2375 (Stream)\nTriggers=api.service\n";
-        let services =
-            format!("Id=api.service\nExecStart={{ path={path} ; argv[]=x ; ignore_errors=no }}\n");
+        let services = [("api.service", exec_start(path, &["x"]))];
         assert_eq!(judge(false, sockets, &services), Ok(false), "{path}");
     }
+    // An argument with a line break in another service's command changes
+    // nothing: it is a JSON string, not a line of output.
+    let services = [
+        sshd(),
+        (
+            "api.service",
+            exec_start("/usr/bin/socat", &["socat", "a\nb=c"]),
+        ),
+    ];
+    let sockets =
+        format!("{SHIPPED}\nId=api.socket\nListen=[::]:8080 (Stream)\nTriggers=api.service\n");
+    assert_eq!(judge(true, &sockets, &services), Ok(true));
     // An `Accept=yes` socket names no service: an instance of its template
     // is asked about.
-    let sockets = "Id=dapi.socket\nListen=[::]:2375 (Stream)\nTriggers=\n";
-    let services = "Id=dapi@ferrowarden-exec-check.service\nExecStart={ path=/usr/bin/dockerd ; argv[]=dockerd ; }\n";
-    assert_eq!(judge(false, sockets, services), Ok(false));
-    let services = "Id=dapi@ferrowarden-exec-check.service\nExecStart={ path=/usr/sbin/sshd ; argv[]=sshd -i ; }\n";
-    assert_eq!(judge(false, sockets, services), Ok(true));
+    let sockets = "Id=dapi.socket\nListen=[::]:2375 (Stream)\n";
+    let probe = "dapi@ferrowarden-exec-check.service";
+    assert_eq!(
+        judge(
+            false,
+            sockets,
+            &[(probe, exec_start("/usr/bin/dockerd", &["dockerd"]))]
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        judge(
+            false,
+            sockets,
+            &[(probe, exec_start("/usr/sbin/sshd", &["sshd", "-i"]))]
+        ),
+        Ok(true)
+    );
+    // An entry with no program, or another type, cannot be classified.
+    let sockets = "Id=api.socket\nListen=[::]:2375 (Stream)\nTriggers=api.service\n";
+    for bad in [
+        r#"{"type":"a(sasbttttuii)","data":[[]]}"#,
+        r#"{"type":"a(sasbttttuii)","data":[[7]]}"#,
+        r#"{"type":"s","data":"x"}"#,
+        "not json",
+    ] {
+        assert_eq!(
+            judge(false, sockets, &[("api.service", bad.to_owned())]),
+            Err(Incomplete),
+            "{bad}"
+        );
+    }
+    // A service systemd does not answer for: cannot be classified either.
+    assert_eq!(judge(false, sockets, &[]), Err(Incomplete));
 }
 
 #[test]
 fn fd_with_no_runtime_socket_or_no_systemd_cannot_be_judged() {
     let ssh_only = "Id=ssh.socket\nListen=[::]:22 (Stream)\nTriggers=ssh.service\n";
-    assert_eq!(judge(true, ssh_only, SHIPPED_SERVICES), Err(Incomplete));
-    assert_eq!(judge(false, ssh_only, SHIPPED_SERVICES), Ok(true));
-    assert_eq!(judge(true, "", ""), Err(Incomplete));
-    assert_eq!(judge(false, "", ""), Ok(true));
+    assert_eq!(judge(true, ssh_only, &[sshd()]), Err(Incomplete));
+    assert_eq!(judge(false, ssh_only, &[sshd()]), Ok(true));
+    assert_eq!(judge(true, "", &[]), Err(Incomplete));
+    assert_eq!(judge(false, "", &[]), Ok(true));
     assert_eq!(with_systemd(true, &not_booted()), Err(Incomplete));
     assert_eq!(with_systemd(false, &not_booted()), Ok(true));
 }
 
 #[test]
-fn a_systemctl_that_fails_is_slow_or_is_missing_is_incomplete() {
+fn a_tool_that_fails_is_slow_or_is_missing_is_incomplete() {
     let dir = tempfile::tempdir().unwrap();
-    let mut systemd = fake_systemd(dir.path(), SHIPPED, SHIPPED_SERVICES);
+    let mut systemd = fake_systemd(dir.path(), SHIPPED, &[sshd()]);
     let script = systemd.systemctl[1].clone();
     // Missing on a host booted with systemd.
     let missing = Systemd {
         systemctl: Vec::new(),
+        ..systemd.clone()
+    };
+    assert_eq!(with_systemd(false, &missing), Err(Incomplete));
+    let missing = Systemd {
+        busctl: Vec::new(),
         ..systemd.clone()
     };
     assert_eq!(with_systemd(false, &missing), Err(Incomplete));
@@ -1247,18 +1312,23 @@ fn a_systemctl_that_fails_is_slow_or_is_missing_is_incomplete() {
     // Prints what is not `key=value`.
     fs::write(&script, "#!/bin/sh\necho garbage\n").unwrap();
     assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
+    systemd.timeout = Duration::from_millis(300);
     // Does not answer in time.
     fs::write(&script, "#!/bin/sh\nexec sleep 10\n").unwrap();
-    systemd.timeout = Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // Exits, but leaves a child holding its output open.
+    fs::write(&script, "#!/bin/sh\nsleep 10 &\nexit 0\n").unwrap();
     let started = std::time::Instant::now();
     assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
-fn systemctl_gets_no_environment_of_the_run_users() {
+fn the_tools_get_no_environment_of_the_run_users() {
     let dir = tempfile::tempdir().unwrap();
-    let systemd = fake_systemd(dir.path(), SHIPPED, SHIPPED_SERVICES);
+    let systemd = fake_systemd(dir.path(), SHIPPED, &[sshd()]);
     // Every child of this process inherits it unless its environment is
     // cleared; nothing else here reads it.
     std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/not-the-bus");
@@ -1271,7 +1341,23 @@ fn systemctl_gets_no_environment_of_the_run_users() {
         "{args}"
     );
     assert!(
-        args.contains("--property=Id,ExecStart -- docker.service ssh.service"),
+        args.contains("--system --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/ssh_2eservice org.freedesktop.systemd1.Service ExecStart"),
         "{args}"
+    );
+}
+
+#[test]
+fn unit_names_become_object_paths_as_systemd_writes_them() {
+    assert_eq!(
+        unit_object_path("docker.service"),
+        "/org/freedesktop/systemd1/unit/docker_2eservice"
+    );
+    assert_eq!(
+        unit_object_path("a-b@c.service"),
+        "/org/freedesktop/systemd1/unit/a_2db_40c_2eservice"
+    );
+    assert_eq!(
+        unit_object_path("1x.service"),
+        "/org/freedesktop/systemd1/unit/_31x_2eservice"
     );
 }

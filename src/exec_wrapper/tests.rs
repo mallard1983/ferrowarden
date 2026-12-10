@@ -102,6 +102,7 @@ fn host() -> Host {
         systemd: super::runtime::Systemd {
             booted: tmp.path().join("not-booted"),
             systemctl: Vec::new(),
+            busctl: Vec::new(),
             timeout: Duration::from_secs(5),
         },
         subuid: tmp.path().join("no-subuid"),

@@ -964,7 +964,9 @@ pub(crate) struct Systemd {
     pub booted: PathBuf,
     /// Where `systemctl` may be, first found is used.
     pub systemctl: Vec<PathBuf>,
-    /// Bounds each `systemctl` call.
+    /// Where `busctl` may be, first found is used.
+    pub busctl: Vec<PathBuf>,
+    /// Bounds each call.
     pub timeout: Duration,
 }
 
@@ -975,6 +977,10 @@ impl Systemd {
             systemctl: vec![
                 PathBuf::from("/usr/bin/systemctl"),
                 PathBuf::from("/bin/systemctl"),
+            ],
+            busctl: vec![
+                PathBuf::from("/usr/bin/busctl"),
+                PathBuf::from("/bin/busctl"),
             ],
             timeout,
         }
@@ -987,31 +993,27 @@ const RUNTIME_SERVICES: &[&str] = &["docker.service", "podman.service"];
 /// The programs that serve a runtime's API.
 const RUNTIME_PROGRAMS: &[&str] = &["dockerd", "podman"];
 
-/// Most bytes read from one `systemctl show`.
-const SYSTEMCTL_MAX: usize = 4 * 1024 * 1024;
+/// Most bytes read from one tool.
+const TOOL_MAX: usize = 4 * 1024 * 1024;
 
 /// The instance name used to ask about a template service.
 const TEMPLATE_PROBE: &str = "ferrowarden-exec-check";
 
-/// `systemctl show --property=<props> -- <units>`: the records it prints,
-/// one map of property to values per unit. The environment is cleared, so
-/// no variable of the run user's (`DBUS_SYSTEM_BUS_ADDRESS`, `SYSTEMD_*`)
-/// can point it at another bus or change its output.
-fn systemctl_show(
-    systemd: &Systemd,
-    props: &str,
-    units: &[String],
-) -> Result<Vec<HashMap<String, Vec<String>>>, Incomplete> {
+/// Runs the first of `candidates` that exists with `args` and returns what
+/// it printed. The environment is cleared, so no variable of the run user's
+/// (`DBUS_SYSTEM_BUS_ADDRESS`, `SYSTEMD_*`) can point it at another bus or
+/// change its output. `timeout` bounds both the process and its output: a
+/// descendant still holding the pipe does not hold the wrapper.
+fn run_tool(
+    candidates: &[PathBuf],
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, Incomplete> {
     use std::process::{Command, Stdio};
-    let program = systemd
-        .systemctl
-        .iter()
-        .find(|p| p.is_file())
-        .ok_or(Incomplete)?;
-    let deadline = Instant::now() + systemd.timeout;
+    let program = candidates.iter().find(|p| p.is_file()).ok_or(Incomplete)?;
+    let deadline = Instant::now() + timeout;
     let mut child = Command::new(program)
-        .args(["show", "--no-pager", &format!("--property={props}"), "--"])
-        .args(units)
+        .args(args)
         .env_clear()
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -1020,12 +1022,14 @@ fn systemctl_show(
         .spawn()
         .map_err(|_| Incomplete)?;
     let mut stdout = child.stdout.take().ok_or(Incomplete)?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut data = Vec::new();
-        (&mut stdout)
-            .take(SYSTEMCTL_MAX as u64 + 1)
+        let r = (&mut stdout)
+            .take(TOOL_MAX as u64 + 1)
             .read_to_end(&mut data)
-            .map(|_| data)
+            .map(|_| data);
+        let _ = tx.send(r);
     });
     let status = loop {
         match child.try_wait() {
@@ -1040,13 +1044,34 @@ fn systemctl_show(
             }
         }
     };
-    let data = reader
-        .join()
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let data = rx
+        .recv_timeout(wait)
         .map_err(|_| Incomplete)?
         .map_err(|_| Incomplete)?;
-    if !status.success() || data.len() > SYSTEMCTL_MAX {
+    if !status.success() || data.len() > TOOL_MAX {
         return Err(Incomplete);
     }
+    Ok(data)
+}
+
+/// `systemctl show --property=Id,Listen,Triggers -- *.socket`: one map of
+/// property to values per loaded socket unit. Only these properties are
+/// asked for, since their values (addresses and unit names) cannot hold a
+/// line break, so every line is one `key=value`; anything else is
+/// `Incomplete`.
+fn socket_records(systemd: &Systemd) -> Result<Vec<HashMap<String, Vec<String>>>, Incomplete> {
+    let data = run_tool(
+        &systemd.systemctl,
+        &[
+            "show",
+            "--no-pager",
+            "--property=Id,Listen,Triggers",
+            "--",
+            "*.socket",
+        ],
+        systemd.timeout,
+    )?;
     let text = std::str::from_utf8(&data).map_err(|_| Incomplete)?;
     let mut records = Vec::new();
     let mut record: HashMap<String, Vec<String>> = HashMap::new();
@@ -1066,37 +1091,99 @@ fn systemctl_show(
     Ok(records)
 }
 
-/// Whether a `Listen=` value of `systemctl show` is a local socket: a path
-/// (a unix socket, FIFO or special file) or an abstract socket. systemd
-/// prints each listener as `<address> (<type>)`; a port, an IP address,
-/// `vsock:` or a netlink family is not local.
+/// A unit's D-Bus object path: its name with every byte that is not an
+/// ASCII letter or digit (and a leading digit) written `_xx` in hex, as
+/// systemd does (`sd_bus_path_encode`).
+pub(super) fn unit_object_path(name: &str) -> String {
+    let mut out = String::from("/org/freedesktop/systemd1/unit/");
+    for (i, b) in name.bytes().enumerate() {
+        if b.is_ascii_alphabetic() || (b.is_ascii_digit() && i > 0) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("_{b:02x}"));
+        }
+    }
+    out
+}
+
+/// The `ExecStart` property of a service, as `busctl --json=short` gives
+/// it: `{"type":"a(sasbttttuii)","data":[[path, argv, ...], ...]}`.
+#[derive(Deserialize)]
+struct ExecStartProperty {
+    #[serde(rename = "type")]
+    kind: String,
+    data: Vec<Vec<serde_json::Value>>,
+}
+
+/// Whether service `name` runs a runtime: one of [`RUNTIME_SERVICES`], or
+/// one whose `ExecStart` program is one of [`RUNTIME_PROGRAMS`]. The program
+/// paths come from systemd over D-Bus as JSON, exactly as systemd resolved
+/// them (no display text to split). A service systemd does not know has no
+/// program to run.
+fn runtime_service(systemd: &Systemd, name: &str) -> Result<bool, Incomplete> {
+    if RUNTIME_SERVICES.contains(&name) {
+        return Ok(true);
+    }
+    let path = unit_object_path(name);
+    let data = run_tool(
+        &systemd.busctl,
+        &[
+            "--system",
+            "--json=short",
+            "get-property",
+            "org.freedesktop.systemd1",
+            &path,
+            "org.freedesktop.systemd1.Service",
+            "ExecStart",
+        ],
+        systemd.timeout,
+    )?;
+    let prop: ExecStartProperty = serde_json::from_slice(&data).map_err(|_| Incomplete)?;
+    if !prop.kind.starts_with("a(sasb") {
+        return Err(Incomplete);
+    }
+    let mut runs = false;
+    for entry in &prop.data {
+        // The first member of each entry is the program's path.
+        let program = entry
+            .first()
+            .and_then(serde_json::Value::as_str)
+            .ok_or(Incomplete)?;
+        runs |= RUNTIME_PROGRAMS.contains(&program.rsplit('/').next().unwrap_or(""));
+    }
+    Ok(runs)
+}
+
+/// Whether a `Listen=` address is a local socket: a path (a unix socket,
+/// FIFO or special file) or an abstract socket. A port, an IP address,
+/// `vsock:` or a netlink family is not.
 fn local_listener(value: &str) -> bool {
     value.starts_with('/') || value.starts_with('@')
 }
 
-/// The program of each `ExecStart=` value of `systemctl show`
-/// (`{ path=/usr/bin/dockerd ; argv[]=... }`): systemd's own reading of the
-/// line, with quotes, prefixes and specifiers already resolved.
-fn exec_paths(values: &[String]) -> impl Iterator<Item = &str> {
-    values.iter().filter_map(|v| {
-        let rest = &v[v.find("path=")? + 5..];
-        Some(rest.split(" ;").next().unwrap_or(rest).trim())
-    })
+/// One loaded socket unit: what it listens on and which services it starts.
+struct SocketUnit {
+    listens: Option<Vec<String>>,
+    services: Vec<String>,
 }
 
 /// Whether every socket that systemd holds for a runtime listens only
-/// locally. systemd is asked (`systemctl show`) for every loaded socket
-/// unit, with what it listens on and which service it starts: its effective
-/// configuration, with every unit directory, generator, drop-in, template
-/// instance and specifier applied, rather than a reading of the files. A
-/// socket serves a runtime when the service it starts (its `Triggers=`; for
-/// an `Accept=yes` socket, an instance of `<name>@.service`) is
-/// `docker.service` or `podman.service`, or runs `dockerd` or `podman`.
-/// Sockets of other services (an `ssh.socket` on port 22) are not judged.
+/// locally. systemd is asked for every loaded socket unit (`systemctl
+/// show`), with what it listens on and which service it starts: its
+/// effective configuration, with every unit directory, generator, drop-in,
+/// template instance and specifier applied, rather than a reading of the
+/// files. A socket serves a runtime when the service it starts (its
+/// `Triggers`; for an `Accept=yes` socket, an instance of `<name>@.service`)
+/// is `docker.service` or `podman.service`, or runs `dockerd` or `podman`
+/// ([`runtime_service`], asked only where it matters: a socket that
+/// listens beyond a local socket, or a daemon told `fd://` with no runtime
+/// socket found by name). Sockets of other services (an `ssh.socket` on
+/// port 22) are not judged; a runtime socket whose listeners are not
+/// reported cannot be.
 ///
 /// On a host not booted with systemd there are no such sockets, but then a
 /// daemon told `fd://` has listeners this cannot see. On one booted with it,
-/// a `systemctl` that cannot be asked (no system bus) is `Incomplete`.
+/// a tool that cannot be asked (no system bus) is `Incomplete`.
 fn socket_units_local(systemd: &Systemd, uses_fd: bool) -> Result<bool, Incomplete> {
     match std::fs::symlink_metadata(&systemd.booted) {
         Ok(_) => {}
@@ -1105,57 +1192,72 @@ fn socket_units_local(systemd: &Systemd, uses_fd: bool) -> Result<bool, Incomple
         }
         Err(_) => return Err(Incomplete),
     }
-    let sockets = systemctl_show(systemd, "Id,Listen,Triggers", &["*.socket".to_owned()])?;
-    // The service each socket starts.
-    let mut wanted: Vec<(usize, Vec<String>)> = Vec::new();
-    let mut services: Vec<String> = Vec::new();
-    for (i, socket) in sockets.iter().enumerate() {
-        let id = socket.get("Id").and_then(|v| v.first()).ok_or(Incomplete)?;
-        let mut of: Vec<String> = socket
+    let mut sockets = Vec::new();
+    for record in socket_records(systemd)? {
+        let id = record.get("Id").and_then(|v| v.first()).ok_or(Incomplete)?;
+        let mut services: Vec<String> = record
             .get("Triggers")
             .into_iter()
             .flatten()
             .flat_map(|v| v.split_whitespace())
             .map(str::to_owned)
             .collect();
-        if of.is_empty() {
+        if services.is_empty() {
             let stem = id.strip_suffix(".socket").ok_or(Incomplete)?;
-            of.push(format!("{stem}@{TEMPLATE_PROBE}.service"));
+            services.push(format!("{stem}@{TEMPLATE_PROBE}.service"));
         }
-        for s in &of {
-            if !services.contains(s) {
-                services.push(s.clone());
-            }
-        }
-        wanted.push((i, of));
+        let listens = record.get("Listen").map(|v| {
+            v.iter()
+                .map(|l| {
+                    l.rsplit_once(" (")
+                        .map_or(l.as_str(), |(a, _)| a)
+                        .to_owned()
+                })
+                .collect()
+        });
+        sockets.push(SocketUnit { listens, services });
     }
-    if services.is_empty() {
-        return if uses_fd { Err(Incomplete) } else { Ok(true) };
-    }
-    let mut runtime: HashSet<String> = HashSet::new();
-    for svc in systemctl_show(systemd, "Id,ExecStart", &services)? {
-        let Some(id) = svc.get("Id").and_then(|v| v.first()) else {
-            continue;
-        };
-        let runs = exec_paths(svc.get("ExecStart").map_or(&[][..], Vec::as_slice))
-            .any(|p| RUNTIME_PROGRAMS.contains(&p.rsplit('/').next().unwrap_or("")));
-        if RUNTIME_SERVICES.contains(&id.as_str()) || runs {
-            runtime.insert(id.clone());
-        }
-    }
-    // A template instance comes back under its own id.
-    let is_runtime = |s: &String| RUNTIME_SERVICES.contains(&s.as_str()) || runtime.contains(s);
+    let by_name = |u: &SocketUnit| {
+        u.services
+            .iter()
+            .any(|s| RUNTIME_SERVICES.contains(&s.as_str()))
+    };
+    let remote = |u: &SocketUnit| {
+        u.listens
+            .as_ref()
+            .is_none_or(|l| l.iter().any(|a| !local_listener(a)))
+    };
+    let fd_unresolved = uses_fd && !sockets.iter().any(by_name);
+    let mut classified: HashMap<String, bool> = HashMap::new();
     let mut found = false;
-    for (i, of) in wanted {
-        if !of.iter().any(is_runtime) {
+    for unit in &sockets {
+        let runtime = if by_name(unit) {
+            true
+        } else if remote(unit) || fd_unresolved {
+            let mut any = false;
+            for s in &unit.services {
+                let r = match classified.get(s) {
+                    Some(r) => *r,
+                    None => {
+                        let r = runtime_service(systemd, s)?;
+                        classified.insert(s.clone(), r);
+                        r
+                    }
+                };
+                any |= r;
+            }
+            any
+        } else {
+            false
+        };
+        if !runtime {
             continue;
         }
         found = true;
-        let listens = sockets[i].get("Listen").into_iter().flatten();
-        if listens
-            .map(|v| v.rsplit_once(" (").map_or(v.as_str(), |(a, _)| a))
-            .any(|a| !local_listener(a))
-        {
+        let Some(listens) = &unit.listens else {
+            return Err(Incomplete);
+        };
+        if listens.iter().any(|a| !local_listener(a)) {
             return Ok(false);
         }
     }
