@@ -1048,11 +1048,16 @@ fn run_tool(
             }
         }
     };
-    let wait = deadline.saturating_duration_since(Instant::now());
-    let data = rx
-        .recv_timeout(wait)
-        .map_err(|_| Incomplete)?
-        .map_err(|_| Incomplete)?;
+    // The output, in short waits, so a hangup is seen here too (a
+    // descendant may hold the pipe after the tool itself has exited).
+    let data = loop {
+        let left = remaining(deadline)?;
+        match rx.recv_timeout(left.min(Duration::from_millis(5))) {
+            Ok(r) => break r.map_err(|_| Incomplete)?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gone() => {}
+            Err(_) => return Err(Incomplete),
+        }
+    };
     if !status.success() || data.len() > TOOL_MAX {
         return Err(Incomplete);
     }

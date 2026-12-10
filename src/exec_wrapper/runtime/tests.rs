@@ -1380,6 +1380,21 @@ fn a_caller_that_hangs_up_stops_the_scan() {
         "{:?}",
         started.elapsed()
     );
+
+    // The same while it waits for output a descendant holds open after
+    // systemctl itself has exited.
+    fs::write(&systemd.systemctl[1], "#!/bin/sh\nsleep 10 &\nexit 0\n").unwrap();
+    let started = std::time::Instant::now();
+    let gone = || started.elapsed() > Duration::from_millis(200);
+    assert_eq!(
+        daemons_local_only(&proc_root, &dir.path().join("dj"), &systemd, &gone),
+        Err(Incomplete)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
