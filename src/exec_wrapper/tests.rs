@@ -3763,6 +3763,17 @@ fn refused_checked(h: &Host, kind: TargetKind, protected: &[&Path]) -> (ReasonCo
 /// `volumes` (JSON text), one request per connection, for as long as the
 /// test runs.
 fn fake_docker(dir: &Path, containers: &'static str, volumes: &'static str) -> PathBuf {
+    fake_docker_with(dir, containers, volumes, || {})
+}
+
+/// [`fake_docker`] that calls `on_connect` as each connection comes in, as
+/// systemd starts a socket-activated daemon on the first one.
+fn fake_docker_with(
+    dir: &Path,
+    containers: &'static str,
+    volumes: &'static str,
+    on_connect: impl Fn() + Send + 'static,
+) -> PathBuf {
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixListener;
     let path = dir.join("docker.sock");
@@ -3770,6 +3781,7 @@ fn fake_docker(dir: &Path, containers: &'static str, volumes: &'static str) -> P
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { return };
+            on_connect();
             let mut req = Vec::new();
             let mut buf = [0u8; 1024];
             while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -3865,6 +3877,24 @@ fn a_read_target_may_reach_no_runtime_at_all() {
     let (reply, ran) = run_checked(&h, TargetKind::Write, &[]);
     ended_ok(&reply);
     assert!(ran);
+}
+
+#[test]
+fn a_daemon_the_runtime_check_starts_is_judged_too() {
+    // A socket-activated dockerd starts on the first connection: one that
+    // serves TCP is not in /proc when the daemons are first judged.
+    let mut h = host();
+    let pid = h.cfg.daemon_proc_root.join("40");
+    let sock = fake_docker_with(h._tmp.path(), NO_CONTAINERS, NO_VOLUMES, move || {
+        if fs::create_dir(&pid).is_ok() {
+            fs::write(pid.join("comm"), "dockerd\n").unwrap();
+            fs::write(pid.join("cmdline"), "dockerd\0-H\0tcp://0.0.0.0:2375\0").unwrap();
+        }
+    });
+    h.cfg.runtime_sockets = Some(vec![sock]);
+    let (reason, message) = refused_checked(&h, TargetKind::Write, &[]);
+    assert_eq!(reason, ReasonCode::HostNotPrepared);
+    assert_eq!(message, MSG_DAEMON_HOSTS);
 }
 
 #[test]

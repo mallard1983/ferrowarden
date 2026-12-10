@@ -372,12 +372,22 @@ mod linux {
     ) -> Result<(), Refusal> {
         let refuse = |m| Refusal::new(ReasonCode::HostNotPrepared, m);
         let incomplete = || refuse(MSG_CHECK_INCOMPLETE);
-
-        if !runtime::daemons_local_only(&cfg.daemon_proc_root, &cfg.daemon_json, &cfg.systemd, gone)
+        let daemons_local = || {
+            if runtime::daemons_local_only(
+                &cfg.daemon_proc_root,
+                &cfg.daemon_json,
+                &cfg.systemd,
+                gone,
+            )
             .map_err(|_| incomplete())?
-        {
-            return Err(refuse(MSG_DAEMON_HOSTS));
-        }
+            {
+                Ok(())
+            } else {
+                Err(refuse(MSG_DAEMON_HOSTS))
+            }
+        };
+
+        daemons_local()?;
 
         let candidates = match &cfg.runtime_sockets {
             Some(list) => list.clone(),
@@ -398,6 +408,13 @@ mod linux {
                     MSG_RUNTIME_PROTECTED,
                 ));
             }
+        }
+        // Connecting to a runtime socket that systemd holds starts the
+        // daemon behind it, whose command line was not there to judge
+        // before. Each runtime has answered by now, so such a daemon runs:
+        // judge the daemons again.
+        if !runtimes.is_empty() {
+            daemons_local()?;
         }
 
         if patterns.is_empty() {
