@@ -2831,6 +2831,97 @@ mod scan {
     }
 
     #[test]
+    fn a_pass_is_quiet_only_if_its_dead_were_dead_in_the_pass_before() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let u = uid();
+        let count_passes = |passes: &Rc<Cell<usize>>| {
+            let counter = passes.clone();
+            sweep::AFTER_SCAN.with(|h| *h.borrow_mut() = Some(Box::new(move |n| counter.set(n))));
+        };
+        let passes = Rc::new(Cell::new(0usize));
+        // A dead process of the run user is not killed, but it is reported:
+        // it may have forked, just before it died, a child that the listing
+        // had passed already.
+        let f = fake();
+        f.add(600, 1, u, "Z (zombie)", "gone");
+        let pass = f.pass();
+        assert!(pass.found.is_empty() && !pass.vanished);
+        assert_eq!(
+            pass.dead,
+            [sweep::Leftover {
+                pid: 600,
+                start: 1000
+            }]
+        );
+        // So the first pass that sees it is not quiet; the next, which sees
+        // the same dead process again, is (dead then, it could not fork).
+        count_passes(&passes);
+        assert!(sweep::sweep(&f.h.cfg, u, ME));
+        assert_eq!(passes.get(), 2);
+        // Another user's dead process does not matter.
+        let g = fake();
+        g.add(600, 1, u + 1, "Z (zombie)", "gone");
+        assert!(g.pass().dead.is_empty());
+        assert!(sweep::sweep(&g.h.cfg, u, ME));
+        assert_eq!(passes.get(), 1);
+        // A pid that died again with another start time is a new death.
+        let (counter, fk) = (passes.clone(), f.root.clone());
+        sweep::AFTER_SCAN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |n| {
+                counter.set(n);
+                if n == 1 {
+                    let stat = fk.join("600/stat");
+                    let old = fs::read_to_string(&stat).unwrap();
+                    fs::write(
+                        &stat,
+                        old.replace(
+                            " 1000
+", " 2000
+",
+                        ),
+                    )
+                    .unwrap();
+                }
+            }));
+        });
+        assert!(sweep::sweep(&f.h.cfg, u, ME));
+        assert_eq!(passes.get(), 3);
+        // A new death in every pass: bounded, and not clean.
+        let (counter, fk) = (passes.clone(), f.root.clone());
+        sweep::AFTER_SCAN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |n| {
+                counter.set(n);
+                let dir = fk.join((700 + n).to_string());
+                fs::create_dir(&dir).unwrap();
+                fs::write(
+                    dir.join("status"),
+                    format!(
+                        "Name:	gone
+State:	Z (zombie)
+PPid:	1
+Uid:	{u}	{u}	{u}	{u}
+"
+                    ),
+                )
+                .unwrap();
+                fs::write(
+                    dir.join("stat"),
+                    format!(
+                        "{} (gone) Z 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1000
+",
+                        700 + n
+                    ),
+                )
+                .unwrap();
+            }));
+        });
+        assert!(!sweep::sweep(&f.h.cfg, u, ME));
+        assert_eq!(passes.get(), sweep::PASSES);
+        sweep::AFTER_SCAN.with(|h| *h.borrow_mut() = None);
+    }
+
+    #[test]
     fn only_a_vanishing_known_to_be_another_users_is_ignored() {
         let u = uid();
         assert!(sweep::vanish_counts(Some(u), u));
@@ -3541,4 +3632,19 @@ fn a_system_sshrc_refuses_the_run_before_the_request_is_read() {
     // None at all: the run goes ahead.
     let h = host();
     ended_ok(&run(&h, &h.request(&["true"])));
+}
+
+#[test]
+fn nothing_in_a_run_can_gain_privileges() {
+    // no_new_privs, inherited by everything the program starts: a set-id
+    // binary or a file capability cannot change the ids of a process of the
+    // run, so each keeps the run user's real and effective uid.
+    let h = host();
+    let reply = run(&h, &h.sh("grep NoNewPrivs /proc/self/status"));
+    ended_ok(&reply);
+    assert_eq!(
+        String::from_utf8_lossy(&reply.stdout),
+        "NoNewPrivs:	1
+"
+    );
 }

@@ -128,6 +128,13 @@ pub(super) struct Pass {
     /// listing by one that was, and that one was either found (not quiet) or
     /// ended while it was being read, before or after the open (not quiet).
     pub vanished: bool,
+    /// The run user's dead processes (zombies, and groups whose every
+    /// thread is), with their start times. A process listed alive that
+    /// forks and then dies before it is read is read as one of these, and
+    /// its child may lie where the listing had already passed: so [`sweep`]
+    /// takes a pass as quiet only if each of these was dead in the pass
+    /// before it too (a process dead then could not fork since).
+    pub dead: Vec<Leftover>,
 }
 
 /// The scan of `/proc` could not be completed.
@@ -144,7 +151,7 @@ struct Proc {
     /// The start time (`stat`, field 22), read through the same directory
     /// descriptor as `status`, so it belongs to the process whose uid,
     /// parent and name were read. 0 for a process the scan has no use for
-    /// the start time of (not of the run user, or dead).
+    /// the start time of (not of the run user).
     start: u64,
 }
 
@@ -322,7 +329,7 @@ fn some_task_alive(root: &Path, pid: u32) -> Result<bool, Incomplete> {
     Ok(false)
 }
 
-/// Every process, with the start time of those of `uid` that are alive. Each
+/// Every process, with the start time of those of `uid`. Each
 /// is read through one open `/proc/PID` directory, so the uid, parent, name
 /// and start time of an entry are of one process. `bool`: some process ended
 /// before it could be read through (see [`Pass::vanished`]).
@@ -362,7 +369,7 @@ fn scan(root: &Path, uid: u32) -> Result<(HashMap<u32, Proc>, bool), Incomplete>
             // A dead leader with live threads is a live group.
             p.zombie = !some_task_alive(root, pid)?;
         }
-        if p.uid == uid && !p.zombie {
+        if p.uid == uid {
             let Some(stat) = read_at(&dir, c"stat")? else {
                 vanished = true;
                 continue;
@@ -599,6 +606,14 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
         }
     }
 
+    let dead = all
+        .iter()
+        .filter(|(_, p)| p.uid == uid && p.zombie)
+        .map(|(&pid, p)| Leftover {
+            pid,
+            start: p.start,
+        })
+        .collect();
     let mut out = Vec::new();
     for pid in candidates {
         let p = &all[&pid];
@@ -633,6 +648,7 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
     Ok(Pass {
         found: out,
         vanished,
+        dead,
     })
 }
 
@@ -826,6 +842,8 @@ pub fn sweep(cfg: &Config, uid: u32, me: u32) -> bool {
         !SWEEP_FORBIDDEN.with(|f| f.get()),
         "a sweep was entered where none may run"
     );
+    // The run user's dead processes in the last complete pass.
+    let mut dead_before: HashSet<Leftover> = HashSet::new();
     for _pass in 1..=PASSES {
         // A scan that cannot be completed knows nothing to kill: look again.
         if let Ok(scanned) = leftovers(cfg, uid, me) {
@@ -835,9 +853,11 @@ pub fn sweep(cfg: &Config, uid: u32, me: u32) -> bool {
                     hook(_pass);
                 }
             });
-            if scanned.found.is_empty() && !scanned.vanished {
+            let no_new_dead = scanned.dead.iter().all(|d| dead_before.contains(d));
+            if scanned.found.is_empty() && !scanned.vanished && no_new_dead {
                 return true;
             }
+            dead_before = scanned.dead.iter().copied().collect();
             for l in scanned.found {
                 kill_leftover(&cfg.proc_root, uid, &l, true);
             }

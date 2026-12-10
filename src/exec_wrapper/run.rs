@@ -526,6 +526,13 @@ unsafe fn child_exec(
     while std::ptr::read_volatile(&fds.stall) {
         libc::pause();
     }
+    // No set-user-ID, set-group-ID or file capability takes effect from
+    // here down: nothing the run starts can change its ids, so every process
+    // of the run keeps the run user's real uid (what the sweep looks for) and
+    // effective uid (what the owner of its `/proc` entry says).
+    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0) != 0 {
+        fail(fds.report_fd, STAGE_SETUP);
+    }
     if libc::chdir(cwd) != 0 {
         fail(fds.report_fd, STAGE_CHDIR);
     }
