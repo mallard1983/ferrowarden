@@ -128,6 +128,8 @@ Part 2 of #98 adds, and this part does **not** have:
 
 **Not fixed yet: the program can signal its own wrapper** ([#145](https://github.com/mallard1983/ferrowarden/issues/145)). The program runs as the same user as the wrapper. Non-dumpable stops it from reading the wrapper, not from signalling it: signals between processes of one user are always allowed. A program that sends its wrapper `SIGSTOP` keeps it from ever ending the run, so the run is not held to its deadline, and the stopped wrapper keeps the lock, so every later run of that user waits and is refused `target_busy` until an operator ends the stopped wrapper. A program that sends its wrapper `SIGKILL` frees the lock, but nothing ends the program at its deadline, and it runs until the sweep of the next run. Neither the run's time limit nor the sweep after it holds against a program that sets out to escape them. The fix has to enforce the deadline from somewhere the program cannot signal (its own PID namespace, or a supervisor running as another user); #145 weighs the two.
 
+The same holds for the SSH session itself: the `sshd` process that serves the login after authentication runs as the run user, so the program can stop or kill it too. That stalls or ends every channel of that connection, other runs queued on it included (the sweep spares that process from being killed by a run, not from being signalled by one). A fix for [#145](https://github.com/mallard1983/ferrowarden/issues/145) has to put that process out of the program's reach as well.
+
 Until then the wrapper is the process machinery only. Do not point a target at it.
 
 ## Tests and fuzzing
