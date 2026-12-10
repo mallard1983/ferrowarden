@@ -821,7 +821,13 @@ fn daemon_json_local(
 }
 
 /// Whether `dockerd`'s command line gives only local `-H`/`--host` values.
-fn dockerd_args_local(args: &[&[u8]], uses_fd: &mut bool) -> Result<bool, Incomplete> {
+/// `named_config` is set when it names a `--config-file`, in place of the
+/// default one.
+fn dockerd_args_local(
+    args: &[&[u8]],
+    uses_fd: &mut bool,
+    named_config: &mut bool,
+) -> Result<bool, Incomplete> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
@@ -836,6 +842,7 @@ fn dockerd_args_local(args: &[&[u8]], uses_fd: &mut bool) -> Result<bool, Incomp
             arg.strip_prefix(b"--config-file=")
         };
         if let Some(config) = config {
+            *named_config = true;
             // Relative to the daemon's working directory, which is not ours
             // to know.
             if config.first() != Some(&b'/') {
@@ -885,10 +892,16 @@ fn podman_args_local(args: &[&[u8]]) -> bool {
 }
 
 /// Whether every API endpoint the host's Docker and Podman daemons serve is
-/// a local unix socket: no `tcp://` in `daemon_json`, in the `-H`/`--host`
-/// of a running `dockerd`, or in the arguments of a running
+/// a local unix socket: no `tcp://` in the `-H`/`--host` or `--config-file`
+/// of a running `dockerd`, in the arguments of a running
 /// `podman system service` (found by scanning `proc_root`, normally
-/// `/proc`). A TCP endpoint is a runtime the socket checks cannot see.
+/// `/proc`), or in `daemon_json`, the default configuration file. A TCP
+/// endpoint is a runtime the socket checks cannot see.
+///
+/// The default file counts when a running `dockerd` names no other, and
+/// when none runs: the next start (systemd's, on the first connection to
+/// its socket) may read it. When every running `dockerd` names its own,
+/// the default file is not what any daemon serves, and is not judged.
 ///
 /// A process that exits during the scan is skipped. A `/proc` mounted with
 /// `hidepid=invisible` (2) hides every other user's process, a root `dockerd`
@@ -903,9 +916,8 @@ pub(super) fn daemons_local_only(
     gone: &dyn Fn() -> bool,
 ) -> Result<bool, Incomplete> {
     let mut uses_fd = false;
-    if !daemon_json_local(daemon_json, true, &mut uses_fd)? {
-        return Ok(false);
-    }
+    let mut dockerd_seen = false;
+    let mut default_read = false;
     match std::fs::symlink_metadata(proc_root.join("1")) {
         Ok(_) => {}
         Err(_) => return Err(Incomplete),
@@ -943,13 +955,20 @@ pub(super) fn daemons_local_only(
             args.pop();
         }
         let local = if comm == b"dockerd" {
-            dockerd_args_local(&args, &mut uses_fd)?
+            dockerd_seen = true;
+            let mut named_config = false;
+            let local = dockerd_args_local(&args, &mut uses_fd, &mut named_config)?;
+            default_read |= !named_config;
+            local
         } else {
             podman_args_local(&args)
         };
         if !local {
             return Ok(false);
         }
+    }
+    if (default_read || !dockerd_seen) && !daemon_json_local(daemon_json, true, &mut uses_fd)? {
+        return Ok(false);
     }
     // The sockets systemd opens for the runtimes. Whether or not the daemon
     // runs now: systemd listens itself and starts the daemon on the first
