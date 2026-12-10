@@ -193,9 +193,8 @@ mod linux {
         pub daemon_proc_root: PathBuf,
         /// Docker's daemon configuration (`/etc/docker/daemon.json`).
         pub daemon_json: PathBuf,
-        /// Where systemd's system units are ([`runtime::SYSTEMD_UNIT_DIRS`]):
-        /// the runtimes' socket units are read from there.
-        pub systemd_unit_dirs: Vec<PathBuf>,
+        /// How to ask systemd about the sockets it holds for the runtimes.
+        pub systemd: runtime::Systemd,
         /// `/etc/subuid` and `/etc/subgid`: the IDs the run user's rootless
         /// containers act as.
         pub subuid: PathBuf,
@@ -222,10 +221,7 @@ mod linux {
                 net_unix: PathBuf::from("/proc/net/unix"),
                 daemon_proc_root: PathBuf::from("/proc"),
                 daemon_json: PathBuf::from("/etc/docker/daemon.json"),
-                systemd_unit_dirs: runtime::SYSTEMD_UNIT_DIRS
-                    .iter()
-                    .map(PathBuf::from)
-                    .collect(),
+                systemd: runtime::Systemd::host(RUNTIME_TIMEOUT),
                 subuid: PathBuf::from("/etc/subuid"),
                 subgid: PathBuf::from("/etc/subgid"),
                 runtime_timeout: RUNTIME_TIMEOUT,
@@ -376,12 +372,8 @@ mod linux {
         let refuse = |m| Refusal::new(ReasonCode::HostNotPrepared, m);
         let incomplete = || refuse(MSG_CHECK_INCOMPLETE);
 
-        if !runtime::daemons_local_only(
-            &cfg.daemon_proc_root,
-            &cfg.daemon_json,
-            &cfg.systemd_unit_dirs,
-        )
-        .map_err(|_| incomplete())?
+        if !runtime::daemons_local_only(&cfg.daemon_proc_root, &cfg.daemon_json, &cfg.systemd)
+            .map_err(|_| incomplete())?
         {
             return Err(refuse(MSG_DAEMON_HOSTS));
         }

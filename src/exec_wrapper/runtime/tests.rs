@@ -836,19 +836,48 @@ fn local_only(setup: impl FnOnce(&Path), daemon_json: Option<&str>) -> Result<bo
     if let Some(text) = daemon_json {
         fs::write(&dj, text).unwrap();
     }
-    daemons_local_only(&proc_root, &dj, &[local_docker_socket_unit(dir.path())])
+    daemons_local_only(
+        &proc_root,
+        &dj,
+        &fake_systemd(dir.path(), SHIPPED, SHIPPED_SERVICES),
+    )
 }
 
-/// A unit directory with the `docker.socket` Docker ships: one unix socket.
-fn local_docker_socket_unit(dir: &Path) -> PathBuf {
-    let units = dir.join("units");
-    fs::create_dir_all(&units).unwrap();
+/// What `systemctl show` says on a host with Docker's shipped units.
+const SHIPPED: &str = "Id=docker.socket\nListen=/run/docker.sock (Stream)\nTriggers=docker.service\n\nId=ssh.socket\nListen=[::]:22 (Stream)\nTriggers=ssh.service\n";
+const SHIPPED_SERVICES: &str = "Id=docker.service\nExecStart={ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// ; ignore_errors=no }\n\nId=ssh.service\nExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D ; ignore_errors=no }\n";
+
+/// A host booted with systemd whose `systemctl` (a script under `dir`)
+/// answers the socket question with `sockets` and the service one with
+/// `services`, and writes its environment to `dir/systemctl-env`.
+fn fake_systemd(dir: &Path, sockets: &str, services: &str) -> Systemd {
+    let root = dir.join("systemd");
+    fs::create_dir_all(root.join("booted")).unwrap();
+    fs::write(root.join("sockets"), sockets).unwrap();
+    fs::write(root.join("services"), services).unwrap();
+    let script = root.join("systemctl");
     fs::write(
-        units.join("docker.socket"),
-        "[Unit]\nDescription=Docker Socket for the API\n\n[Socket]\nListenStream=/run/docker.sock\nSocketMode=0660\nSocketUser=root\nSocketGroup=docker\n",
+        &script,
+        format!(
+            "#!/bin/sh\nenv > '{r}/env'\necho \"$@\" >> '{r}/args'\ncase \"$3\" in\n  --property=Id,Listen,Triggers) cat '{r}/sockets' ;;\n  *) cat '{r}/services' ;;\nesac\n",
+            r = root.display()
+        ),
     )
     .unwrap();
-    units
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    Systemd {
+        booted: root.join("booted"),
+        systemctl: vec![root.join("missing-systemctl"), script],
+        timeout: SHORT,
+    }
+}
+
+fn not_booted() -> Systemd {
+    Systemd {
+        booted: PathBuf::from("/nonexistent/booted"),
+        systemctl: Vec::new(),
+        timeout: SHORT,
+    }
 }
 
 #[test]
@@ -990,12 +1019,18 @@ fn unreadable_or_oversize_daemon_json_is_incomplete() {
     // A directory where the file should be: read fails with EISDIR.
     let dj = dir.path().join("daemon.json");
     fs::create_dir(&dj).unwrap();
-    assert_eq!(daemons_local_only(&proc_root, &dj, &[]), Err(Incomplete));
+    assert_eq!(
+        daemons_local_only(&proc_root, &dj, &not_booted()),
+        Err(Incomplete)
+    );
 
     let big = dir.path().join("big.json");
     let f = fs::File::create(&big).unwrap();
     f.set_len(DAEMON_JSON_MAX as u64 + 1).unwrap();
-    assert_eq!(daemons_local_only(&proc_root, &big, &[]), Err(Incomplete));
+    assert_eq!(
+        daemons_local_only(&proc_root, &big, &not_booted()),
+        Err(Incomplete)
+    );
 }
 
 #[test]
@@ -1031,7 +1066,11 @@ fn vanished_processes_are_skipped_but_other_errors_are_not() {
     // A missing proc root cannot be judged.
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(
-        daemons_local_only(&dir.path().join("none"), &dir.path().join("dj"), &[]),
+        daemons_local_only(
+            &dir.path().join("none"),
+            &dir.path().join("dj"),
+            &not_booted()
+        ),
         Err(Incomplete)
     );
 }
@@ -1060,7 +1099,7 @@ fn a_proc_that_hides_other_users_processes_is_incomplete() {
     fs::create_dir(&proc_root).unwrap();
     add_proc(&proc_root, 4242, "bash", &["-bash"]);
     assert_eq!(
-        daemons_local_only(&proc_root, &dir.path().join("dj"), &[]),
+        daemons_local_only(&proc_root, &dir.path().join("dj"), &not_booted()),
         Err(Incomplete)
     );
 }
@@ -1102,8 +1141,8 @@ fn a_daemon_config_file_on_the_command_line_is_read_too() {
 }
 
 /// `daemons_local_only` on a `/proc` with pid 1 and, when `dockerd_fd`, a
-/// `dockerd -H fd://`, against these unit directories.
-fn with_units(dockerd_fd: bool, units: &[PathBuf]) -> Result<bool, Incomplete> {
+/// `dockerd -H fd://`, with this systemd.
+fn with_systemd(dockerd_fd: bool, systemd: &Systemd) -> Result<bool, Incomplete> {
     let dir = tempfile::tempdir().unwrap();
     let proc_root = dir.path().join("proc");
     fs::create_dir(&proc_root).unwrap();
@@ -1116,201 +1155,123 @@ fn with_units(dockerd_fd: bool, units: &[PathBuf]) -> Result<bool, Incomplete> {
             &["/usr/bin/dockerd", "-H", "fd://"],
         );
     }
-    daemons_local_only(&proc_root, &dir.path().join("dj"), units)
+    daemons_local_only(&proc_root, &dir.path().join("dj"), systemd)
+}
+
+fn judge(dockerd_fd: bool, sockets: &str, services: &str) -> Result<bool, Incomplete> {
+    let dir = tempfile::tempdir().unwrap();
+    with_systemd(dockerd_fd, &fake_systemd(dir.path(), sockets, services))
 }
 
 #[test]
-fn a_socket_unit_that_listens_on_tcp_is_not_local() {
+fn the_shipped_socket_units_are_local_and_other_services_are_not_judged() {
+    // ssh.socket on port 22 is not a runtime's.
+    assert_eq!(judge(true, SHIPPED, SHIPPED_SERVICES), Ok(true));
+    assert_eq!(judge(false, SHIPPED, SHIPPED_SERVICES), Ok(true));
+}
+
+#[test]
+fn a_runtime_socket_that_listens_beyond_a_local_socket_is_not_local() {
+    for listen in [
+        "[::]:2375 (Stream)",
+        "0.0.0.0:2375 (Stream)",
+        "vsock:2:2375 (Stream)",
+        "route 0 (Netlink)",
+    ] {
+        let sockets = format!("Id=docker.socket\nListen=/run/docker.sock (Stream)\nListen={listen}\nTriggers=docker.service\n");
+        assert_eq!(
+            judge(true, &sockets, SHIPPED_SERVICES),
+            Ok(false),
+            "{listen}"
+        );
+        assert_eq!(
+            judge(false, &sockets, SHIPPED_SERVICES),
+            Ok(false),
+            "{listen}"
+        );
+    }
+    // Abstract sockets, FIFOs and special files are local.
+    let sockets = "Id=docker.socket\nListen=@docker (Stream)\nListen=/run/x (FIFO)\nTriggers=docker.service\n";
+    assert_eq!(judge(true, sockets, SHIPPED_SERVICES), Ok(true));
+}
+
+#[test]
+fn a_socket_of_any_name_whose_service_runs_a_runtime_is_judged() {
+    // Another socket unit (an instance, say) starting docker.service.
+    let sockets = format!(
+        "{SHIPPED}\nId=api@blue.socket\nListen=[::]:2375 (Stream)\nTriggers=docker.service\n"
+    );
+    assert_eq!(judge(true, &sockets, SHIPPED_SERVICES), Ok(false));
+    // One whose own service runs dockerd or podman, as systemd resolved it
+    // (quotes and prefixes are gone from `path=`).
+    for path in ["/usr/bin/dockerd", "/opt/my dir/podman"] {
+        let sockets = "Id=api.socket\nListen=[::]:2375 (Stream)\nTriggers=api.service\n";
+        let services =
+            format!("Id=api.service\nExecStart={{ path={path} ; argv[]=x ; ignore_errors=no }}\n");
+        assert_eq!(judge(false, sockets, &services), Ok(false), "{path}");
+    }
+    // An `Accept=yes` socket names no service: an instance of its template
+    // is asked about.
+    let sockets = "Id=dapi.socket\nListen=[::]:2375 (Stream)\nTriggers=\n";
+    let services = "Id=dapi@ferrowarden-exec-check.service\nExecStart={ path=/usr/bin/dockerd ; argv[]=dockerd ; }\n";
+    assert_eq!(judge(false, sockets, services), Ok(false));
+    let services = "Id=dapi@ferrowarden-exec-check.service\nExecStart={ path=/usr/sbin/sshd ; argv[]=sshd -i ; }\n";
+    assert_eq!(judge(false, sockets, services), Ok(true));
+}
+
+#[test]
+fn fd_with_no_runtime_socket_or_no_systemd_cannot_be_judged() {
+    let ssh_only = "Id=ssh.socket\nListen=[::]:22 (Stream)\nTriggers=ssh.service\n";
+    assert_eq!(judge(true, ssh_only, SHIPPED_SERVICES), Err(Incomplete));
+    assert_eq!(judge(false, ssh_only, SHIPPED_SERVICES), Ok(true));
+    assert_eq!(judge(true, "", ""), Err(Incomplete));
+    assert_eq!(judge(false, "", ""), Ok(true));
+    assert_eq!(with_systemd(true, &not_booted()), Err(Incomplete));
+    assert_eq!(with_systemd(false, &not_booted()), Ok(true));
+}
+
+#[test]
+fn a_systemctl_that_fails_is_slow_or_is_missing_is_incomplete() {
     let dir = tempfile::tempdir().unwrap();
-    let write = |name: &str, unit: &str, text: &str| {
-        let d = dir.path().join(name);
-        fs::create_dir_all(&d).unwrap();
-        let file = d.join(unit);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, text).unwrap();
-        d
+    let mut systemd = fake_systemd(dir.path(), SHIPPED, SHIPPED_SERVICES);
+    let script = systemd.systemctl[1].clone();
+    // Missing on a host booted with systemd.
+    let missing = Systemd {
+        systemctl: Vec::new(),
+        ..systemd.clone()
     };
-    // The shipped unit: fine, with the daemon or without it.
-    let shipped = local_docker_socket_unit(dir.path());
-    assert_eq!(with_units(true, std::slice::from_ref(&shipped)), Ok(true));
-    assert_eq!(with_units(false, std::slice::from_ref(&shipped)), Ok(true));
-    // `fd://` with no unit to say what it was handed: cannot be judged.
-    assert_eq!(with_units(true, &[]), Err(Incomplete));
-    assert_eq!(with_units(false, &[]), Ok(true));
-    // A TCP listener in the unit, in any form; systemd listens whether or
-    // not the daemon runs.
-    for value in ["2375", "0.0.0.0:2375", "[::]:2375", "vsock:2:2375"] {
-        let d = write(
-            &format!("tcp-{}", value.replace([':', '[', ']', '.'], "_")),
-            "docker.socket",
-            &format!("[Socket]\nListenStream=/run/docker.sock\nListenStream={value}\n"),
-        );
-        assert_eq!(
-            with_units(true, std::slice::from_ref(&d)),
-            Ok(false),
-            "{value}"
-        );
-        assert_eq!(
-            with_units(false, std::slice::from_ref(&d)),
-            Ok(false),
-            "{value}"
-        );
-    }
-    // ... or added by a drop-in in another directory.
-    let drop_in = write(
-        "drop",
-        "docker.socket.d/tcp.conf",
-        "[Socket]\nListenStream=\nListenStream=127.0.0.1:2375\n",
-    );
-    assert_eq!(with_units(true, &[shipped.clone(), drop_in]), Ok(false));
-    // Podman's socket unit is held to the same.
-    let podman = write("pod", "podman.socket", "[Socket]\nListenStream=8080\n");
-    assert_eq!(with_units(false, &[podman]), Ok(false));
-    let podman = write(
-        "pod2",
-        "podman.socket",
-        "[Socket]\nListenStream=%t/podman/podman.sock\n",
-    );
-    assert_eq!(with_units(false, &[podman]), Ok(true));
-    // A masked unit (a link to /dev/null) holds nothing: a daemon told
-    // `fd://` with only that has no listeners that can be judged.
-    let masked = dir.path().join("masked");
-    fs::create_dir_all(&masked).unwrap();
-    std::os::unix::fs::symlink("/dev/null", masked.join("docker.socket")).unwrap();
-    assert_eq!(
-        with_units(true, std::slice::from_ref(&masked)),
-        Err(Incomplete)
-    );
-    assert_eq!(with_units(true, &[masked, shipped]), Ok(true));
-}
-
-/// A unit directory under `root` named `name` with these files.
-fn unit_dir(root: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
-    let d = root.join(name);
-    for (file, text) in files {
-        let p = d.join(file);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, text).unwrap();
-    }
-    d
+    assert_eq!(with_systemd(false, &missing), Err(Incomplete));
+    // Fails (no system bus, say).
+    fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+    assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
+    // Prints what is not `key=value`.
+    fs::write(&script, "#!/bin/sh\necho garbage\n").unwrap();
+    assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
+    // Does not answer in time.
+    fs::write(&script, "#!/bin/sh\nexec sleep 10\n").unwrap();
+    systemd.timeout = Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
-fn any_socket_unit_that_serves_a_runtime_is_judged() {
+fn systemctl_gets_no_environment_of_the_run_users() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let shipped = local_docker_socket_unit(root);
-    // Another socket unit handing docker.service a TCP listener.
-    let extra = unit_dir(
-        root,
-        "extra",
-        &[(
-            "docker-tcp.socket",
-            "[Socket]\nListenStream=0.0.0.0:2375\nService=docker.service\n",
-        )],
+    let systemd = fake_systemd(dir.path(), SHIPPED, SHIPPED_SERVICES);
+    // Every child of this process inherits it unless its environment is
+    // cleared; nothing else here reads it.
+    std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/not-the-bus");
+    assert_eq!(with_systemd(false, &systemd), Ok(true));
+    let env = fs::read_to_string(dir.path().join("systemd/env")).unwrap();
+    assert!(!env.contains("DBUS_SYSTEM_BUS_ADDRESS"), "{env}");
+    let args = fs::read_to_string(dir.path().join("systemd/args")).unwrap();
+    assert!(
+        args.contains("show --no-pager --property=Id,Listen,Triggers -- *.socket"),
+        "{args}"
     );
-    assert_eq!(with_units(true, &[shipped.clone(), extra]), Ok(false));
-    // One whose own service runs dockerd (or podman).
-    for program in [
-        "/usr/bin/dockerd -H fd://",
-        "-/usr/bin/podman system service",
-    ] {
-        let d = unit_dir(
-            root,
-            &format!("own-{}", program.len()),
-            &[
-                ("api.socket", "[Socket]\nListenStream=2375\n"),
-                ("api.service", &format!("[Service]\nExecStart={program}\n")),
-            ],
-        );
-        assert_eq!(
-            with_units(false, &[shipped.clone(), d]),
-            Ok(false),
-            "{program}"
-        );
-    }
-    // A template service (`Accept=yes`) is found as `<name>@.service`.
-    let d = unit_dir(
-        root,
-        "tpl",
-        &[
-            ("dapi.socket", "[Socket]\nListenStream=2375\nAccept=yes\n"),
-            ("dapi@.service", "[Service]\nExecStart=/usr/bin/dockerd\n"),
-        ],
+    assert!(
+        args.contains("--property=Id,ExecStart -- docker.service ssh.service"),
+        "{args}"
     );
-    assert_eq!(with_units(false, &[d]), Ok(false));
-    // A socket unit of another service (ssh on port 22) is not judged.
-    let ssh = unit_dir(
-        root,
-        "ssh",
-        &[
-            ("ssh.socket", "[Socket]\nListenStream=22\nAccept=no\n"),
-            ("ssh.service", "[Service]\nExecStart=/usr/sbin/sshd -D\n"),
-        ],
-    );
-    assert_eq!(with_units(true, &[shipped.clone(), ssh]), Ok(true));
-    // `fd://` with only other services' socket units: cannot be judged.
-    let ssh_only = unit_dir(
-        root,
-        "ssh2",
-        &[("ssh.socket", "[Socket]\nListenStream=22\n")],
-    );
-    assert_eq!(with_units(true, &[ssh_only]), Err(Incomplete));
-}
-
-#[test]
-fn every_drop_in_and_unit_directory_counts() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let shipped = local_docker_socket_unit(root);
-    // A type-wide drop-in applies to every socket unit.
-    let typewide = unit_dir(
-        root,
-        "typewide",
-        &[(
-            "socket.d/tcp.conf",
-            "[Socket]\nListenStream=\nListenStream=127.0.0.1:2375\n",
-        )],
-    );
-    assert_eq!(with_units(false, &[shipped.clone(), typewide]), Ok(false));
-    // So does a prefix drop-in of a name with dashes.
-    let prefix = unit_dir(
-        root,
-        "prefix",
-        &[
-            (
-                "docker-api.socket",
-                "[Socket]\nListenStream=/run/d.sock\nService=docker.service\n",
-            ),
-            ("docker-.socket.d/tcp.conf", "[Socket]\nListenStream=2375\n"),
-        ],
-    );
-    assert_eq!(with_units(false, &[shipped.clone(), prefix]), Ok(false));
-    // A generated unit counts as one in /etc does.
-    let generated = unit_dir(
-        root,
-        "generator",
-        &[("podman.socket", "[Socket]\nListenStream=127.0.0.1:8080\n")],
-    );
-    assert_eq!(with_units(false, &[generated, shipped.clone()]), Ok(false));
-    // A value continued on the next line cannot be read.
-    let cont = unit_dir(
-        root,
-        "cont",
-        &[(
-            "docker.socket.d/x.conf",
-            "[Socket]\nListenStream=/run/a \\\n  2375\n",
-        )],
-    );
-    assert_eq!(with_units(false, &[shipped, cont]), Err(Incomplete));
-    // The real list holds the generator and control directories.
-    for d in [
-        "/run/systemd/generator",
-        "/run/systemd/generator.early",
-        "/run/systemd/generator.late",
-        "/run/systemd/transient",
-        "/etc/systemd/system.control",
-    ] {
-        assert!(SYSTEMD_UNIT_DIRS.contains(&d), "{d}");
-    }
 }

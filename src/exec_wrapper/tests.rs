@@ -99,7 +99,11 @@ fn host() -> Host {
         net_unix,
         daemon_proc_root: daemon_proc,
         daemon_json: tmp.path().join("no-daemon.json"),
-        systemd_unit_dirs: vec![tmp.path().join("no-units")],
+        systemd: super::runtime::Systemd {
+            booted: tmp.path().join("not-booted"),
+            systemctl: Vec::new(),
+            timeout: Duration::from_secs(5),
+        },
         subuid: tmp.path().join("no-subuid"),
         subgid: tmp.path().join("no-subgid"),
         runtime_timeout: Duration::from_secs(5),
