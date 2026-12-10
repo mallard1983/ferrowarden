@@ -11,6 +11,7 @@ fn sample_request() -> Request {
             EnvVar::new("EMPTY", ""),
         ],
         stdin: Zeroizing::new(b"hello\0binary\xff".to_vec()),
+        timeout_ms: 120_000,
     }
 }
 
@@ -93,6 +94,7 @@ fn minimal_request_round_trips() {
         cwd: None,
         env: vec![],
         stdin: Zeroizing::new(vec![]),
+        timeout_ms: 1,
     };
     assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
 }
@@ -131,6 +133,11 @@ fn every_response_frame_round_trips() {
         ReasonCode::ProtectedContainer,
         ReasonCode::Uid0,
         ReasonCode::BadRequest,
+        ReasonCode::HostNotPrepared,
+        ReasonCode::ProgramNotFound,
+        ReasonCode::ExecFailed,
+        ReasonCode::CwdUnavailable,
+        ReasonCode::UnsupportedOs,
         ReasonCode::Other("something new".into()),
     ];
     for reason in reasons {
@@ -175,14 +182,15 @@ fn bad_magic_and_version_are_refused() {
 #[test]
 fn request_unknown_tags_follow_the_top_bit_rule() {
     let mut body = field(tag::ARGV, b"/bin/true");
-    body.extend(field(0x05, b"reserved for a ticket"));
+    body.extend(field(0x06, b"reserved for a ticket"));
     assert!(matches!(
         decode_req(&raw_request(&body)),
-        Err(FrameError::UnknownRequiredTag { tag: 0x05 })
+        Err(FrameError::UnknownRequiredTag { tag: 0x06 })
     ));
 
     // The same field with the optional bit is ignored.
     let mut body = field(tag::ARGV, b"/bin/true");
+    body.extend(field(tag::TIMEOUT_MS, &1000u64.to_be_bytes()));
     body.extend(field(0x85, b"advice"));
     let req = decode_req(&raw_request(&body)).unwrap();
     assert_eq!(req.argv, vec![b"/bin/true".to_vec()]);
@@ -508,19 +516,21 @@ fn a_request_over_the_body_limit_is_refused_by_its_size_alone() {
         max_body: 1024,
         ..RequestLimits::default()
     };
-    // The empty argv-less request is one stdin field: 5 bytes and the value.
+    // The body: an argv field (6), a stdin field (5 and the value) and the
+    // timeout field (13).
     let at_limit = Request {
         argv: vec![b"x".to_vec()],
         cwd: None,
         env: Vec::new(),
-        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5]),
+        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5 - 13]),
+        timeout_ms: 1000,
     };
     assert_eq!(
         at_limit.encode_with(&limits).unwrap().len(),
         HEADER_LEN + 4 + 1024
     );
     let over = Request {
-        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5 + 1]),
+        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5 - 13 + 1]),
         ..at_limit
     };
     assert!(matches!(
@@ -755,4 +765,172 @@ fn random_and_mutated_input_never_panics() {
             assert_eq!(frames, expected);
         }
     }
+}
+
+/// The body of a valid request with only the timeout field set.
+fn body_with_timeout(value: &[u8]) -> Vec<u8> {
+    let mut body = field(tag::ARGV, b"/bin/true");
+    body.extend(field(tag::TIMEOUT_MS, value));
+    body
+}
+
+#[test]
+fn the_timeout_is_a_required_field_in_range() {
+    // Present and in range.
+    let req = decode_req(&raw_request(&body_with_timeout(
+        &3_600_000u64.to_be_bytes(),
+    )))
+    .unwrap();
+    assert_eq!(req.timeout_ms, MAX_TIMEOUT_MS);
+    let req = decode_req(&raw_request(&body_with_timeout(&1u64.to_be_bytes()))).unwrap();
+    assert_eq!(req.timeout_ms, 1);
+
+    // Absent: refused, as the wrapper must not run a request without a limit.
+    assert!(matches!(
+        decode_req(&raw_request(&field(tag::ARGV, b"/bin/true"))),
+        Err(FrameError::MissingField { .. })
+    ));
+    // Out of range, on the wire and on encode.
+    for ms in [0u64, MAX_TIMEOUT_MS + 1, u64::MAX] {
+        assert!(
+            matches!(
+                decode_req(&raw_request(&body_with_timeout(&ms.to_be_bytes()))),
+                Err(FrameError::BadTimeout { .. })
+            ),
+            "{ms}"
+        );
+        let mut req = sample_request();
+        req.timeout_ms = ms;
+        assert!(matches!(req.encode(), Err(FrameError::BadTimeout { .. })));
+    }
+    // The wrong width.
+    for len in [0usize, 4, 7, 9] {
+        assert!(
+            matches!(
+                decode_req(&raw_request(&body_with_timeout(&vec![1u8; len]))),
+                Err(FrameError::Malformed { .. })
+            ),
+            "{len}"
+        );
+    }
+    // Twice.
+    let mut body = body_with_timeout(&5u64.to_be_bytes());
+    body.extend(field(tag::TIMEOUT_MS, &6u64.to_be_bytes()));
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::DuplicateField {
+            tag: tag::TIMEOUT_MS
+        })
+    ));
+}
+
+/// xorshift64*: a few lines instead of a dependency, for the test below.
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// A reader that counts how much was asked of it, to show that the request
+/// reader never reads past what the header declared.
+struct Counting<'a> {
+    data: &'a [u8],
+    read: usize,
+}
+
+impl Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.data.len());
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        self.read += n;
+        Ok(n)
+    }
+}
+
+/// 100,000 mutations of valid encoded requests (bit flips, truncations, huge
+/// length fields, swapped tags, inserted and removed bytes) go through
+/// `read_request` with the default limits: none panics, and none reads more
+/// than the header and the declared body. The reader checks every length
+/// against its limit before it allocates, so memory is bounded by
+/// construction; the counting reader shows the read side of that.
+#[test]
+fn mutated_requests_never_panic_the_reader() {
+    let limits = RequestLimits::default();
+    let mut with_env = sample_request();
+    with_env.env.push(EnvVar::new("TOKEN", "x".repeat(300)));
+    let seeds = [
+        sample_request().encode().unwrap().to_vec(),
+        with_env.encode().unwrap().to_vec(),
+        Request {
+            argv: vec![b"/bin/true".to_vec()],
+            cwd: None,
+            env: vec![],
+            stdin: Zeroizing::new(vec![]),
+            timeout_ms: 1,
+        }
+        .encode()
+        .unwrap()
+        .to_vec(),
+    ];
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let (mut accepted, mut refused) = (0u32, 0u32);
+    for round in 0..100_000u32 {
+        let mut m = seeds[rng.below(seeds.len())].clone();
+        for _ in 0..1 + rng.below(3) {
+            if m.is_empty() {
+                break;
+            }
+            let i = rng.below(m.len());
+            match rng.below(7) {
+                // A bit flip.
+                0 => m[i] ^= 1 << rng.below(8),
+                // A random byte.
+                1 => m[i] = rng.next() as u8,
+                // A truncation.
+                2 => m.truncate(i),
+                // The body length, or any four bytes, set huge.
+                3 => {
+                    let at = if rng.below(2) == 0 { 6 } else { i };
+                    if at + 4 <= m.len() {
+                        m[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+                    }
+                }
+                // The tag of the field starting at the body (or anywhere).
+                4 => {
+                    let at = if rng.below(2) == 0 { 10 } else { i };
+                    if at < m.len() {
+                        m[at] = rng.below(0x10) as u8;
+                    }
+                }
+                5 => m.insert(i, rng.next() as u8),
+                _ => {
+                    m.remove(i);
+                }
+            }
+        }
+        let mut reader = Counting { data: &m, read: 0 };
+        match read_request(&mut reader, &limits) {
+            Ok(_) => accepted += 1,
+            Err(_) => refused += 1,
+        }
+        // Never past the 10-byte head and a body the limit allows.
+        assert!(
+            reader.read <= HEADER_LEN + 4 + limits.max_body,
+            "round {round}"
+        );
+    }
+    // Both outcomes happen, so the mutations are neither all harmless nor all fatal.
+    assert!(accepted > 0 && refused > 0, "{accepted} {refused}");
 }

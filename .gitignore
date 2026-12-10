@@ -29,3 +29,9 @@ certs/*
 .DS_Store
 Thumbs.db
 __pycache__/
+
+# The fuzzing crate (fuzz/README.md) builds in its own workspace.
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/Cargo.lock

@@ -9,7 +9,8 @@ readme = "README.md"
 keywords = ["vaultwarden", "bitwarden", "credentials", "proxy", "ai-agents"]
 categories = ["web-programming::http-server", "authentication"]
 
-# Two binaries: the proxy and the MCP bridge for agent harnesses (docs/mcp.md).
+# Three binaries: the proxy, the MCP bridge for agent harnesses (docs/mcp.md)
+# and the SSH exec wrapper (below).
 # The bridge is a thin HTTP client of a running Ferrowarden; it never starts
 # the proxy or reads vault state.
 # cargo-machete matches `use` lines against package names, and rustls-webpki
@@ -24,6 +25,13 @@ path = "src/main.rs"
 [[bin]]
 name = "ferrowarden-mcp"
 path = "src/bin/ferrowarden-mcp.rs"
+
+# The forced command of every SSH target (docs/ferrowarden-exec.md). It does
+# not link the server: it includes src/ssh/frame.rs and src/exec_wrapper/ by
+# path, and needs std, libc, zeroize and thiserror only.
+[[bin]]
+name = "ferrowarden-exec"
+path = "src/bin/ferrowarden-exec.rs"
 
 [dependencies]
 # Async runtime

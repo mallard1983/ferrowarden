@@ -1,0 +1,25 @@
+[package]
+name = "ferrowarden-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "FSL-1.1-ALv2"
+
+# Its own workspace: the main build never compiles this crate, and
+# `libfuzzer-sys` (Apache-2.0 OR MIT) is not a dependency of Ferrowarden.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zeroize = "1"
+thiserror = "2"
+
+[[bin]]
+name = "read_request"
+path = "fuzz_targets/read_request.rs"
+test = false
+doc = false
+bench = false

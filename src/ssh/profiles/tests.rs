@@ -192,6 +192,8 @@ fn the_refused_names_are_pinned() {
             "SSH_AUTH_SOCK",
             "HOME",
             "TMPDIR",
+            "USER",
+            "LOGNAME",
         ]
     );
     assert_eq!(
@@ -445,4 +447,37 @@ fn a_profile_is_read_as_strictly_as_a_request() {
     assert!(parse(serde_json::json!({ "env": null })).is_err());
     assert!(parse(serde_json::json!({ "pin_env": { "x": 1 } })).is_err());
     assert!(parse(serde_json::json!({ "env": { "A": 1 } })).is_err());
+}
+
+/// The wrapper (`ferrowarden-exec`) refuses these names again on its side. It
+/// cannot import this module, so it keeps its own copy of the lists, in a file
+/// that is included here to compare them: a name added to one and not the
+/// other fails this test.
+#[path = "../../exec_wrapper/names.rs"]
+mod wrapper_names;
+
+#[test]
+fn the_wrapper_refuses_exactly_the_names_profiles_refuse() {
+    assert_eq!(wrapper_names::REFUSED_NAMES, REFUSED_NAMES);
+    assert_eq!(wrapper_names::REFUSED_PREFIXES, REFUSED_PREFIXES);
+    // Whatever a profile may not set, the wrapper does not accept, in any case.
+    for name in REFUSED_NAMES {
+        assert!(wrapper_names::is_refused_name(name.as_bytes()), "{name}");
+        assert!(
+            wrapper_names::is_refused_name(name.to_ascii_lowercase().as_bytes()),
+            "{name}"
+        );
+    }
+    for prefix in REFUSED_PREFIXES {
+        let name = format!("{prefix}X");
+        assert!(wrapper_names::is_refused_name(name.as_bytes()), "{name}");
+    }
+    // The names the wrapper sets are its own: refused in a request, so a
+    // profile must refuse them too, or it would be saved and fail at run time.
+    let extra: Vec<&str> = wrapper_names::WRAPPER_SET
+        .iter()
+        .copied()
+        .filter(|n| !is_refused(n))
+        .collect();
+    assert!(extra.is_empty(), "{extra:?}");
 }
