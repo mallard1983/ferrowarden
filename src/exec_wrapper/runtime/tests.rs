@@ -1172,10 +1172,145 @@ fn a_socket_unit_that_listens_on_tcp_is_not_local() {
         "[Socket]\nListenStream=%t/podman/podman.sock\n",
     );
     assert_eq!(with_units(false, &[podman]), Ok(true));
-    // The first directory that has the unit wins; a masked unit (a link to
-    // /dev/null) is not a regular file and cannot be judged.
+    // A masked unit (a link to /dev/null) holds nothing: a daemon told
+    // `fd://` with only that has no listeners that can be judged.
     let masked = dir.path().join("masked");
     fs::create_dir_all(&masked).unwrap();
     std::os::unix::fs::symlink("/dev/null", masked.join("docker.socket")).unwrap();
-    assert_eq!(with_units(true, &[masked, shipped]), Err(Incomplete));
+    assert_eq!(
+        with_units(true, std::slice::from_ref(&masked)),
+        Err(Incomplete)
+    );
+    assert_eq!(with_units(true, &[masked, shipped]), Ok(true));
+}
+
+/// A unit directory under `root` named `name` with these files.
+fn unit_dir(root: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let d = root.join(name);
+    for (file, text) in files {
+        let p = d.join(file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    d
+}
+
+#[test]
+fn any_socket_unit_that_serves_a_runtime_is_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shipped = local_docker_socket_unit(root);
+    // Another socket unit handing docker.service a TCP listener.
+    let extra = unit_dir(
+        root,
+        "extra",
+        &[(
+            "docker-tcp.socket",
+            "[Socket]\nListenStream=0.0.0.0:2375\nService=docker.service\n",
+        )],
+    );
+    assert_eq!(with_units(true, &[shipped.clone(), extra]), Ok(false));
+    // One whose own service runs dockerd (or podman).
+    for program in [
+        "/usr/bin/dockerd -H fd://",
+        "-/usr/bin/podman system service",
+    ] {
+        let d = unit_dir(
+            root,
+            &format!("own-{}", program.len()),
+            &[
+                ("api.socket", "[Socket]\nListenStream=2375\n"),
+                ("api.service", &format!("[Service]\nExecStart={program}\n")),
+            ],
+        );
+        assert_eq!(
+            with_units(false, &[shipped.clone(), d]),
+            Ok(false),
+            "{program}"
+        );
+    }
+    // A template service (`Accept=yes`) is found as `<name>@.service`.
+    let d = unit_dir(
+        root,
+        "tpl",
+        &[
+            ("dapi.socket", "[Socket]\nListenStream=2375\nAccept=yes\n"),
+            ("dapi@.service", "[Service]\nExecStart=/usr/bin/dockerd\n"),
+        ],
+    );
+    assert_eq!(with_units(false, &[d]), Ok(false));
+    // A socket unit of another service (ssh on port 22) is not judged.
+    let ssh = unit_dir(
+        root,
+        "ssh",
+        &[
+            ("ssh.socket", "[Socket]\nListenStream=22\nAccept=no\n"),
+            ("ssh.service", "[Service]\nExecStart=/usr/sbin/sshd -D\n"),
+        ],
+    );
+    assert_eq!(with_units(true, &[shipped.clone(), ssh]), Ok(true));
+    // `fd://` with only other services' socket units: cannot be judged.
+    let ssh_only = unit_dir(
+        root,
+        "ssh2",
+        &[("ssh.socket", "[Socket]\nListenStream=22\n")],
+    );
+    assert_eq!(with_units(true, &[ssh_only]), Err(Incomplete));
+}
+
+#[test]
+fn every_drop_in_and_unit_directory_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shipped = local_docker_socket_unit(root);
+    // A type-wide drop-in applies to every socket unit.
+    let typewide = unit_dir(
+        root,
+        "typewide",
+        &[(
+            "socket.d/tcp.conf",
+            "[Socket]\nListenStream=\nListenStream=127.0.0.1:2375\n",
+        )],
+    );
+    assert_eq!(with_units(false, &[shipped.clone(), typewide]), Ok(false));
+    // So does a prefix drop-in of a name with dashes.
+    let prefix = unit_dir(
+        root,
+        "prefix",
+        &[
+            (
+                "docker-api.socket",
+                "[Socket]\nListenStream=/run/d.sock\nService=docker.service\n",
+            ),
+            ("docker-.socket.d/tcp.conf", "[Socket]\nListenStream=2375\n"),
+        ],
+    );
+    assert_eq!(with_units(false, &[shipped.clone(), prefix]), Ok(false));
+    // A generated unit counts as one in /etc does.
+    let generated = unit_dir(
+        root,
+        "generator",
+        &[("podman.socket", "[Socket]\nListenStream=127.0.0.1:8080\n")],
+    );
+    assert_eq!(with_units(false, &[generated, shipped.clone()]), Ok(false));
+    // A value continued on the next line cannot be read.
+    let cont = unit_dir(
+        root,
+        "cont",
+        &[(
+            "docker.socket.d/x.conf",
+            "[Socket]\nListenStream=/run/a \\\n  2375\n",
+        )],
+    );
+    assert_eq!(with_units(false, &[shipped, cont]), Err(Incomplete));
+    // The real list holds the generator and control directories.
+    for d in [
+        "/run/systemd/generator",
+        "/run/systemd/generator.early",
+        "/run/systemd/generator.late",
+        "/run/systemd/transient",
+        "/etc/systemd/system.control",
+    ] {
+        assert!(SYSTEMD_UNIT_DIRS.contains(&d), "{d}");
+    }
 }

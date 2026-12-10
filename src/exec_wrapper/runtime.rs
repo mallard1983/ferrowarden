@@ -23,6 +23,7 @@ use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -953,87 +954,228 @@ pub(super) fn daemons_local_only(
     // The sockets systemd opens for the runtimes. Whether or not the daemon
     // runs now: systemd listens itself and starts the daemon on the first
     // connection, so a TCP `ListenStream=` is an API whatever the daemon's
-    // own `hosts` say. A daemon told `fd://` must have its unit found.
-    for (unit, required) in [("docker.socket", uses_fd), ("podman.socket", false)] {
-        if !socket_unit_local(unit, unit_dirs, required)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    // own `hosts` say.
+    socket_units_local(unit_dirs, uses_fd)
 }
-
-/// Where systemd looks for system units, most important first.
+/// Where systemd looks for system units, most important first: the control
+/// and transient directories, the generators', the administrator's, the
+/// runtime's and the vendor's (`systemd.unit(5)`). Every one is read: a unit
+/// in any of them, or a drop-in for it, may add a listener.
 pub(super) const SYSTEMD_UNIT_DIRS: &[&str] = &[
+    "/etc/systemd/system.control",
+    "/run/systemd/system.control",
+    "/run/systemd/transient",
+    "/run/systemd/generator.early",
     "/etc/systemd/system",
+    "/etc/systemd/system.attached",
     "/run/systemd/system",
+    "/run/systemd/system.attached",
+    "/run/systemd/generator",
     "/usr/local/lib/systemd/system",
     "/usr/lib/systemd/system",
     "/lib/systemd/system",
+    "/run/systemd/generator.late",
 ];
 
-/// Most drop-in files read for one unit.
-pub(super) const MAX_DROP_INS: usize = 256;
+/// Most unit files (units and drop-ins) read in one check.
+pub(super) const MAX_UNIT_FILES: usize = 4096;
 
-/// Whether every listener of the socket unit `unit` is a local socket: each
-/// `Listen*=` value of its unit file (the first one found in `dirs`) and of
-/// every drop-in (`<unit>.d/*.conf` in any of `dirs`) is a path (`/…`, or
-/// `%t/` or `%T/` for systemd's runtime directory) or an abstract socket
-/// (`@…`). Anything else (a port, an address, `vsock:`, a netlink family)
-/// is not. Every drop-in counts, even one another overrides: that can only
-/// refuse more. A unit that is not there is fine unless `required` (a daemon
-/// was told `fd://`, so its listeners came from somewhere).
-fn socket_unit_local(unit: &str, dirs: &[PathBuf], required: bool) -> Result<bool, Incomplete> {
-    let mut files = Vec::new();
-    if let Some(main) = dirs
-        .iter()
-        .map(|d| d.join(unit))
-        .find(|p| p.symlink_metadata().is_ok())
-    {
-        files.push(main);
-    } else if required {
-        return Err(Incomplete);
+/// The services of the runtimes themselves.
+const RUNTIME_SERVICES: &[&str] = &["docker.service", "podman.service"];
+
+/// The programs that serve a runtime's API.
+const RUNTIME_PROGRAMS: &[&[u8]] = &[b"dockerd", b"podman"];
+
+/// Reads unit files within one budget of [`MAX_UNIT_FILES`].
+struct Units<'a> {
+    dirs: &'a [PathBuf],
+    files: usize,
+}
+
+impl Units<'_> {
+    fn count(&mut self) -> Result<(), Incomplete> {
+        self.files += 1;
+        if self.files > MAX_UNIT_FILES {
+            return Err(Incomplete);
+        }
+        Ok(())
     }
-    for dir in dirs {
-        let drop_ins = dir.join(format!("{unit}.d"));
-        let entries = match std::fs::read_dir(&drop_ins) {
-            Ok(e) => e,
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => continue,
+
+    /// The entries of one directory, none if it is not there.
+    fn entries(&mut self, dir: &Path) -> Result<Vec<PathBuf>, Incomplete> {
+        let list = match std::fs::read_dir(dir) {
+            Ok(l) => l,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                return Ok(Vec::new())
+            }
             Err(_) => return Err(Incomplete),
         };
-        for entry in entries {
-            let path = entry.map_err(|_| Incomplete)?.path();
-            if path.extension().is_some_and(|e| e == "conf") {
-                files.push(path);
+        let mut out = Vec::new();
+        for entry in list {
+            self.count()?;
+            out.push(entry.map_err(|_| Incomplete)?.path());
+        }
+        Ok(out)
+    }
+
+    /// The names of every socket unit in any of the directories.
+    fn socket_names(&mut self) -> Result<std::collections::BTreeSet<String>, Incomplete> {
+        let mut names = std::collections::BTreeSet::new();
+        for dir in self.dirs {
+            for path in self.entries(dir)? {
+                if let Some(name) = path.file_name().and_then(OsStr::to_str) {
+                    if name.ends_with(".socket") {
+                        names.insert(name.to_owned());
+                    }
+                }
             }
-            if files.len() > MAX_DROP_INS {
-                return Err(Incomplete);
+        }
+        Ok(names)
+    }
+
+    /// The `key=value` settings of unit `name`: of its file in every
+    /// directory that has one, and of every drop-in that applies to it
+    /// (`<name>.d/`, the prefix ones of a name with dashes, `<type>.d/`).
+    /// systemd uses the first file found and lets drop-ins replace values,
+    /// but taking them all can only find more, never less. A masked file (a
+    /// link to `/dev/null`) and a dangling link hold nothing.
+    fn settings(&mut self, name: &str) -> Result<Vec<(String, String)>, Incomplete> {
+        let mut files = Vec::new();
+        for dir in self.dirs {
+            files.push(dir.join(name));
+        }
+        for d in drop_in_dirs(name) {
+            for dir in self.dirs {
+                for path in self.entries(&dir.join(&d))? {
+                    if path.extension().is_some_and(|e| e == "conf") {
+                        files.push(path);
+                    }
+                }
             }
+        }
+        let mut out = Vec::new();
+        for file in files {
+            match std::fs::metadata(&file) {
+                Ok(md) if md.is_file() => {}
+                Ok(md) if md.file_type().is_char_device() => continue,
+                Ok(_) => return Err(Incomplete),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                    continue
+                }
+                Err(_) => return Err(Incomplete),
+            }
+            self.count()?;
+            let data = read_capped(&file, DAEMON_JSON_MAX).map_err(|_| Incomplete)?;
+            let text = std::str::from_utf8(&data).map_err(|_| Incomplete)?;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with(['#', ';', '[']) {
+                    continue;
+                }
+                // A value continued on the next line is not read here.
+                if line.ends_with('\\') {
+                    return Err(Incomplete);
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    out.push((k.trim().to_owned(), v.trim().to_owned()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether service `name` is a runtime's: one of [`RUNTIME_SERVICES`],
+    /// or one whose `ExecStart=` runs one of [`RUNTIME_PROGRAMS`].
+    fn runtime_service(&mut self, name: &str) -> Result<bool, Incomplete> {
+        if RUNTIME_SERVICES.contains(&name) {
+            return Ok(true);
+        }
+        Ok(self.settings(name)?.iter().any(|(k, v)| {
+            k == "ExecStart" && {
+                let program = v
+                    .trim_start_matches(['@', '-', ':', '+', '!', '|'])
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                let base = program.rsplit('/').next().unwrap_or("");
+                RUNTIME_PROGRAMS.contains(&base.as_bytes())
+            }
+        }))
+    }
+}
+
+/// The drop-in directories that apply to unit `name`, most specific first:
+/// `a-b-c.socket.d`, then `a-b-.socket.d`, `a-.socket.d`, then `socket.d`.
+fn drop_in_dirs(name: &str) -> Vec<String> {
+    let mut out = vec![format!("{name}.d")];
+    if let Some((stem, kind)) = name.rsplit_once('.') {
+        for (i, _) in stem
+            .match_indices('-')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            out.push(format!("{}.{kind}.d", &stem[..=i]));
+        }
+        out.push(format!("{kind}.d"));
+    }
+    out
+}
+
+/// Whether a `Listen*=` value is a local socket: a path (`/…`, or `%t/` or
+/// `%T/` for systemd's runtime directory) or an abstract socket (`@…`).
+/// Anything else (a port, an address, `vsock:`, a netlink family) is not.
+fn local_listener(value: &str) -> bool {
+    value.starts_with('/')
+        || value.starts_with('@')
+        || value.starts_with("%t/")
+        || value.starts_with("%T/")
+}
+
+/// Whether every socket unit that serves a runtime listens only locally.
+/// Every `*.socket` unit in `dirs` is read with its drop-ins; it serves a
+/// runtime when one of its services (each `Service=`, and the default
+/// `<name>.service` and `<name>@.service`) is a runtime's. Socket units of
+/// other services (an `ssh.socket` on port 22) are not judged. A daemon told
+/// `fd://` must have a runtime socket unit to be found, or its listeners came
+/// from somewhere this cannot see.
+fn socket_units_local(dirs: &[PathBuf], uses_fd: bool) -> Result<bool, Incomplete> {
+    let mut units = Units { dirs, files: 0 };
+    let mut found = false;
+    for name in units.socket_names()? {
+        let settings = units.settings(&name)?;
+        if settings.is_empty() {
+            continue;
+        }
+        let stem = name.strip_suffix(".socket").unwrap_or(&name);
+        let mut services = vec![format!("{stem}.service"), format!("{stem}@.service")];
+        services.extend(
+            settings
+                .iter()
+                .filter(|(k, _)| k == "Service")
+                .map(|(_, v)| v.clone()),
+        );
+        let mut runtime = false;
+        for service in &services {
+            if units.runtime_service(service)? {
+                runtime = true;
+                break;
+            }
+        }
+        if !runtime {
+            continue;
+        }
+        found = true;
+        let remote = settings
+            .iter()
+            .filter(|(k, v)| k.starts_with("Listen") && !v.is_empty())
+            .any(|(_, v)| !local_listener(v));
+        if remote {
+            return Ok(false);
         }
     }
-    for file in files {
-        let data = read_capped(&file, DAEMON_JSON_MAX).map_err(|_| Incomplete)?;
-        let text = std::str::from_utf8(&data).map_err(|_| Incomplete)?;
-        for line in text.lines() {
-            let line = line.trim();
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            if !key.trim_end().starts_with("Listen") {
-                continue;
-            }
-            let value = value.trim();
-            // An empty value clears the list: nothing to judge.
-            if value.is_empty() {
-                continue;
-            }
-            let local = value.starts_with('/')
-                || value.starts_with('@')
-                || value.starts_with("%t/")
-                || value.starts_with("%T/");
-            if !local {
-                return Ok(false);
-            }
-        }
+    if uses_fd && !found {
+        return Err(Incomplete);
     }
     Ok(true)
 }
