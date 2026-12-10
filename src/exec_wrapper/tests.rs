@@ -99,6 +99,7 @@ fn host() -> Host {
         net_unix,
         daemon_proc_root: daemon_proc,
         daemon_json: tmp.path().join("no-daemon.json"),
+        systemd_unit_dirs: vec![tmp.path().join("no-units")],
         subuid: tmp.path().join("no-subuid"),
         subgid: tmp.path().join("no-subgid"),
         runtime_timeout: Duration::from_secs(5),
@@ -3306,7 +3307,11 @@ mod ssh_session {
             "{:?}",
             reply.last
         );
-        assert!(!reply.stdout_text().contains("stand-in"));
+        // The search ran and its output came back: the readable file's line,
+        // and nothing of the protected one.
+        let out = reply.stdout_text();
+        assert!(out.contains("fw-test-readable-line"), "{out:?}");
+        assert!(!out.contains("stand-in"), "{out:?}");
         // Once one the pattern matches is readable, no run happens.
         let mut req = request(&["true"], 20_000);
         req.protected = vec![format!("{dir}/*/.env").into_bytes()];
@@ -3728,7 +3733,8 @@ fn run_checked(h: &Host, kind: TargetKind, protected: &[&Path]) -> (Reply, bool)
         "ran-{}",
         CHECKED_RUNS.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut req = h.sh(&format!("touch {}", out.display()));
+    // The marker is one argv element: no shell splits it.
+    let mut req = h.request(&["touch", out.to_str().expect("a UTF-8 temp path")]);
     req.kind = kind;
     req.protected = protected
         .iter()

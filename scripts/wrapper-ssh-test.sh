@@ -93,14 +93,17 @@ done
 
 echo "sshd $(/usr/sbin/sshd -V 2>&1 | head -1) on 127.0.0.1:$PORT, run user $RUN_USER ($RUN_UID)"
 # Protected files for the protected-path test, owned by root as write-file
-# leaves them: app/.env the run user cannot read, open/.env one it can. The
-# value is a stand-in, not a secret.
+# leaves them: app/.env the run user cannot read, open/.env one it can, and
+# app/readme a readable file for the search to find. The value is a
+# stand-in, not a secret.
 PROTECTED=$(mktemp -d /srv/fw-protected.XXXXXX)
 chmod 0755 "$PROTECTED"
 install -d -o root -g root -m 0755 "$PROTECTED/app" "$PROTECTED/open"
 printf 'PASSWORD=fw-test-stand-in-value\n' > "$PROTECTED/app/.env"
 chmod 0600 "$PROTECTED/app/.env"
 install -o root -g root -m 0644 "$PROTECTED/app/.env" "$PROTECTED/open/.env"
+printf 'fw-test-readable-line\n' > "$PROTECTED/app/readme"
+chmod 0644 "$PROTECTED/app/readme"
 
 set +e
 FW_EXEC_SSH_TEST_USER="$RUN_USER" FW_EXEC_SSH_TEST_PORT="$PORT" FW_EXEC_SSH_TEST_KEY="$KEY" \

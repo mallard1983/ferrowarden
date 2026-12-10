@@ -60,6 +60,9 @@ pub(super) struct Runtime {
     pub path: PathBuf,
     pub owner: Owner,
     pub api: Api,
+    /// The uid `SO_PEERCRED` gave for the listener: every later connection
+    /// to `path` must show the same, so what is listed is what was judged.
+    pub peer: u32,
 }
 
 /// Well-known socket paths. `{uid}` is the run user's uid; [`candidates`]
@@ -259,7 +262,16 @@ fn peer_uid(fd: &OwnedFd) -> Result<u32, Incomplete> {
 /// is an `InvalidData` error with no OS errno, so callers can tell it from
 /// a missing file.
 fn read_capped(path: &Path, max: usize) -> io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+    // Non-blocking, so a FIFO put where a file is expected cannot hold the
+    // wrapper (and the run user's lock) in `open`; then only a regular file
+    // is read. (`/proc` files are regular files.)
+    let file = super::sys::open_read_nonblocking(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut data = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut data)?;
     if data.len() > max {
@@ -374,14 +386,21 @@ pub(super) fn reachable(
         let Some(fd) = connect_unix(&path, remaining(deadline)?)? else {
             continue;
         };
-        let owner = if peer_uid(&fd)? == uid {
+        let peer = peer_uid(&fd)?;
+        let owner = if peer == uid {
             Owner::Own
         } else {
             Owner::Other
         };
-        // `fd` closes here: `holds_protected` opens its own connections.
+        // `fd` closes here: `holds_protected` opens its own connections, and
+        // checks that each one is served by the same uid.
         let api = api_of(&path);
-        out.push(Runtime { path, owner, api });
+        out.push(Runtime {
+            path,
+            owner,
+            api,
+            peer,
+        });
     }
     Ok(out)
 }
@@ -396,16 +415,20 @@ struct Response {
     body: Vec<u8>,
 }
 
-/// One `GET` over the unix socket at `sock`, HTTP/1.0, one request per
+/// One `GET` over the runtime's unix socket, HTTP/1.0, one request per
 /// connection, read to EOF. `deadline` bounds connect, write and every read;
-/// `cap` bounds the bytes read.
+/// `cap` bounds the bytes read. A listener served by another uid than the
+/// one [`reachable`] judged (the socket was replaced since) is `Incomplete`.
 fn http_get(
-    sock: &Path,
+    rt: &Runtime,
     target: &str,
     deadline: Instant,
     cap: usize,
 ) -> Result<Response, Incomplete> {
-    let fd = connect_unix(sock, remaining(deadline)?)?.ok_or(Incomplete)?;
+    let fd = connect_unix(&rt.path, remaining(deadline)?)?.ok_or(Incomplete)?;
+    if peer_uid(&fd)? != rt.peer {
+        return Err(Incomplete);
+    }
     let mut stream = UnixStream::from(fd);
     stream
         .set_write_timeout(Some(remaining(deadline)?))
@@ -542,12 +565,12 @@ fn decode_chunked(data: &[u8], cap: usize) -> Result<Vec<u8>, Incomplete> {
 
 /// `GET target`, which must answer 200 with JSON of type `T`.
 fn get_json<T: serde::de::DeserializeOwned>(
-    sock: &Path,
+    rt: &Runtime,
     target: &str,
     deadline: Instant,
     cap: usize,
 ) -> Result<T, Incomplete> {
-    let resp = http_get(sock, target, deadline, cap)?;
+    let resp = http_get(rt, target, deadline, cap)?;
     if resp.status != 200 {
         return Err(Incomplete);
     }
@@ -656,12 +679,12 @@ pub(super) fn volume_name_protected(name: &str) -> bool {
 /// digests of that image. An image the daemon no longer knows (404) has no
 /// names, so only labels decide for its containers.
 fn image_names(
-    sock: &Path,
+    rt: &Runtime,
     id: &str,
     deadline: Instant,
     cap: usize,
 ) -> Result<Vec<String>, Incomplete> {
-    let resp = http_get(sock, &format!("/images/{id}/json"), deadline, cap)?;
+    let resp = http_get(rt, &format!("/images/{id}/json"), deadline, cap)?;
     match resp.status {
         404 => Ok(Vec::new()),
         200 => {
@@ -695,12 +718,13 @@ fn holds_protected_with(rt: &Runtime, deadline: Instant, cap: usize) -> Result<b
     if rt.api != Api::Docker {
         return Err(Incomplete);
     }
-    let sock = rt.path.as_path();
-
     let containers: Option<Vec<ContainerEntry>> =
-        get_json(sock, "/containers/json?all=1", deadline, cap)?;
-    let mut image_cache: HashMap<String, Vec<String>> = HashMap::new();
+        get_json(rt, "/containers/json?all=1", deadline, cap)?;
+    // Whether each image id is protected, worked out once for all the
+    // containers that use it.
+    let mut image_cache: HashMap<String, bool> = HashMap::new();
     for c in containers.unwrap_or_default() {
+        remaining(deadline)?;
         if label_protected(&c.labels) {
             return Ok(true);
         }
@@ -718,16 +742,29 @@ fn holds_protected_with(rt: &Runtime, deadline: Instant, cap: usize) -> Result<b
             Some(i) if is_image_id(i) => i,
             _ => image,
         };
-        if !image_cache.contains_key(id) {
-            let names = image_names(sock, id, deadline, cap)?;
-            image_cache.insert(id.to_owned(), names);
-        }
-        if image_cache[id].iter().any(|n| is_protected_image(n)) {
+        let protected = match image_cache.get(id) {
+            Some(p) => *p,
+            None => {
+                let names = image_names(rt, id, deadline, cap)?;
+                let p = names.iter().any(|n| is_protected_image(n));
+                image_cache.insert(id.to_owned(), p);
+                p
+            }
+        };
+        if protected {
             return Ok(true);
         }
     }
 
-    let volumes: VolumeList = get_json(sock, "/volumes", deadline, cap)?;
+    // `Volumes` is `null` for none; a body without the member at all is not
+    // an answer to this question.
+    let volumes: serde_json::Value = get_json(rt, "/volumes", deadline, cap)?;
+    let member = volumes
+        .as_object()
+        .and_then(|o| o.get("Volumes"))
+        .ok_or(Incomplete)?;
+    let volumes: VolumeList =
+        serde_json::from_value(serde_json::json!({ "Volumes": member })).map_err(|_| Incomplete)?;
     for v in volumes.volumes.unwrap_or_default() {
         if label_protected(&v.labels) || volume_name_protected(v.name.as_deref().unwrap_or("")) {
             return Ok(true);
@@ -741,17 +778,31 @@ fn holds_protected_with(rt: &Runtime, deadline: Instant, cap: usize) -> Result<b
 // ---------------------------------------------------------------------------
 
 /// A host the daemon listens on that stays on this machine.
-fn local_host(h: &str) -> bool {
+///
+/// `fd://` is a socket systemd handed over, which may as well be TCP: a host
+/// that uses one sets `uses_fd`, and the socket unit is checked after.
+fn local_host(h: &str, uses_fd: &mut bool) -> bool {
+    if h.starts_with("fd://") {
+        *uses_fd = true;
+    }
     h.starts_with("unix://") || h.starts_with("fd://")
 }
 
 /// Whether the daemon's `hosts` in `daemon.json` are all local. A missing
 /// file says nothing; one that is there must be an object whose `hosts`
 /// (if present) is an array of local host strings.
-fn daemon_json_local(path: &Path) -> Result<bool, Incomplete> {
+///
+/// `missing_ok`: the default file may be absent (the daemon then has no
+/// configuration file); a `--config-file` a running daemon names may not,
+/// since the daemon read its hosts from it and they cannot be seen now.
+fn daemon_json_local(
+    path: &Path,
+    missing_ok: bool,
+    uses_fd: &mut bool,
+) -> Result<bool, Incomplete> {
     let data = match read_capped(path, DAEMON_JSON_MAX) {
         Ok(d) => d,
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(true),
+        Err(e) if missing_ok && e.raw_os_error() == Some(libc::ENOENT) => return Ok(true),
         Err(_) => return Err(Incomplete),
     };
     let value: serde_json::Value = serde_json::from_slice(&data).map_err(|_| Incomplete)?;
@@ -764,11 +815,13 @@ fn daemon_json_local(path: &Path) -> Result<bool, Incomplete> {
     let Some(hosts) = hosts.as_array() else {
         return Ok(false);
     };
-    Ok(hosts.iter().all(|h| h.as_str().is_some_and(local_host)))
+    Ok(hosts
+        .iter()
+        .all(|h| h.as_str().is_some_and(|h| local_host(h, uses_fd))))
 }
 
 /// Whether `dockerd`'s command line gives only local `-H`/`--host` values.
-fn dockerd_args_local(args: &[&[u8]]) -> Result<bool, Incomplete> {
+fn dockerd_args_local(args: &[&[u8]], uses_fd: &mut bool) -> Result<bool, Incomplete> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
@@ -788,7 +841,11 @@ fn dockerd_args_local(args: &[&[u8]]) -> Result<bool, Incomplete> {
             if config.first() != Some(&b'/') {
                 return Err(Incomplete);
             }
-            if !daemon_json_local(Path::new(std::ffi::OsStr::from_bytes(config)))? {
+            if !daemon_json_local(
+                Path::new(std::ffi::OsStr::from_bytes(config)),
+                false,
+                uses_fd,
+            )? {
                 return Ok(false);
             }
             continue;
@@ -806,6 +863,9 @@ fn dockerd_args_local(args: &[&[u8]]) -> Result<bool, Incomplete> {
         } else {
             continue;
         };
+        if host.starts_with(b"fd://") {
+            *uses_fd = true;
+        }
         if !(host.starts_with(b"unix://") || host.starts_with(b"fd://")) {
             return Ok(false);
         }
@@ -836,8 +896,13 @@ fn podman_args_local(args: &[&[u8]]) -> bool {
 /// recognised by pid 1 being absent, and the check is `Incomplete`. With
 /// `hidepid=noaccess` (1) the entries show but cannot be read, which is
 /// `Incomplete` below.
-pub(super) fn daemons_local_only(proc_root: &Path, daemon_json: &Path) -> Result<bool, Incomplete> {
-    if !daemon_json_local(daemon_json)? {
+pub(super) fn daemons_local_only(
+    proc_root: &Path,
+    daemon_json: &Path,
+    unit_dirs: &[PathBuf],
+) -> Result<bool, Incomplete> {
+    let mut uses_fd = false;
+    if !daemon_json_local(daemon_json, true, &mut uses_fd)? {
         return Ok(false);
     }
     match std::fs::symlink_metadata(proc_root.join("1")) {
@@ -877,12 +942,97 @@ pub(super) fn daemons_local_only(proc_root: &Path, daemon_json: &Path) -> Result
             args.pop();
         }
         let local = if comm == b"dockerd" {
-            dockerd_args_local(&args)?
+            dockerd_args_local(&args, &mut uses_fd)?
         } else {
             podman_args_local(&args)
         };
         if !local {
             return Ok(false);
+        }
+    }
+    // The sockets systemd opens for the runtimes. Whether or not the daemon
+    // runs now: systemd listens itself and starts the daemon on the first
+    // connection, so a TCP `ListenStream=` is an API whatever the daemon's
+    // own `hosts` say. A daemon told `fd://` must have its unit found.
+    for (unit, required) in [("docker.socket", uses_fd), ("podman.socket", false)] {
+        if !socket_unit_local(unit, unit_dirs, required)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Where systemd looks for system units, most important first.
+pub(super) const SYSTEMD_UNIT_DIRS: &[&str] = &[
+    "/etc/systemd/system",
+    "/run/systemd/system",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
+
+/// Most drop-in files read for one unit.
+pub(super) const MAX_DROP_INS: usize = 256;
+
+/// Whether every listener of the socket unit `unit` is a local socket: each
+/// `Listen*=` value of its unit file (the first one found in `dirs`) and of
+/// every drop-in (`<unit>.d/*.conf` in any of `dirs`) is a path (`/…`, or
+/// `%t/` or `%T/` for systemd's runtime directory) or an abstract socket
+/// (`@…`). Anything else (a port, an address, `vsock:`, a netlink family)
+/// is not. Every drop-in counts, even one another overrides: that can only
+/// refuse more. A unit that is not there is fine unless `required` (a daemon
+/// was told `fd://`, so its listeners came from somewhere).
+fn socket_unit_local(unit: &str, dirs: &[PathBuf], required: bool) -> Result<bool, Incomplete> {
+    let mut files = Vec::new();
+    if let Some(main) = dirs
+        .iter()
+        .map(|d| d.join(unit))
+        .find(|p| p.symlink_metadata().is_ok())
+    {
+        files.push(main);
+    } else if required {
+        return Err(Incomplete);
+    }
+    for dir in dirs {
+        let drop_ins = dir.join(format!("{unit}.d"));
+        let entries = match std::fs::read_dir(&drop_ins) {
+            Ok(e) => e,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => continue,
+            Err(_) => return Err(Incomplete),
+        };
+        for entry in entries {
+            let path = entry.map_err(|_| Incomplete)?.path();
+            if path.extension().is_some_and(|e| e == "conf") {
+                files.push(path);
+            }
+            if files.len() > MAX_DROP_INS {
+                return Err(Incomplete);
+            }
+        }
+    }
+    for file in files {
+        let data = read_capped(&file, DAEMON_JSON_MAX).map_err(|_| Incomplete)?;
+        let text = std::str::from_utf8(&data).map_err(|_| Incomplete)?;
+        for line in text.lines() {
+            let line = line.trim();
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if !key.trim_end().starts_with("Listen") {
+                continue;
+            }
+            let value = value.trim();
+            // An empty value clears the list: nothing to judge.
+            if value.is_empty() {
+                continue;
+            }
+            let local = value.starts_with('/')
+                || value.starts_with('@')
+                || value.starts_with("%t/")
+                || value.starts_with("%T/");
+            if !local {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

@@ -31,13 +31,13 @@ use pattern::{parse as parse_pattern, Comp};
 pub(super) struct Incomplete;
 
 /// Directory entries (and named paths) looked at, across all patterns of one
-/// [`expand`]. A tree bigger than this is not walked to its end: the run is
+/// [`expansion`]. A tree bigger than this is not walked to its end: the run is
 /// refused rather than left half checked.
 pub(super) const MAX_ENTRIES: usize = 200_000;
 /// How deep a walk goes, in components, so a deep tree (or a loop that the
 /// visited set misses) ends in a refusal and not in a stack overflow.
 pub(super) const MAX_DEPTH: usize = 64;
-/// The time one [`expand`] may take, in all.
+/// The time one [`expansion`] may take, in all.
 pub(super) const EXPAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest `subuid` or `subgid` file that is read. A larger one is not
 /// understood.
@@ -99,23 +99,36 @@ fn may(path: &Path, mode: libc::c_int) -> Result<bool, Incomplete> {
 
 /// What `stat` (following links) says about a path.
 enum Probe {
-    /// Not there, or not reachable by this user.
+    /// Not there.
     Gone,
+    /// A directory on the way cannot be searched by this user.
+    Denied,
     Found(Metadata),
 }
 
 /// `stat` as the walk needs it: `ENOENT` and `ENOTDIR` mean no such path,
-/// `EACCES` means a directory on the way cannot be searched, `ELOOP` a link
-/// that never ends; none of those can be opened. Anything else is
-/// [`Incomplete`].
+/// `ELOOP` a link that never ends, `EACCES` that a directory on the way
+/// cannot be searched; none of those can be opened by this user. Anything
+/// else is [`Incomplete`].
 fn probe(path: &Path) -> Result<Probe, Incomplete> {
     match std::fs::metadata(path) {
         Ok(md) => Ok(Probe::Found(md)),
         Err(e) => match errno(&e) {
-            libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ELOOP => Ok(Probe::Gone),
+            libc::ENOENT | libc::ENOTDIR | libc::ELOOP => Ok(Probe::Gone),
+            libc::EACCES => Ok(Probe::Denied),
             _ => Err(Incomplete),
         },
     }
+}
+
+/// What a walk found: the paths the patterns match that the run user can
+/// reach, and the directories it stopped at because the run user cannot
+/// search them. Behind such a directory there may be more matches, which the
+/// run user cannot open, but its rootless containers might: they act as
+/// other IDs, so [`first_reachable_by`] looks at these directories too.
+pub(super) struct Expansion {
+    pub paths: Vec<PathBuf>,
+    pub blocked: Vec<PathBuf>,
 }
 
 /// One walk of the patterns.
@@ -129,9 +142,29 @@ struct Walk {
     seen: HashSet<(u64, u64, usize)>,
     found: Vec<PathBuf>,
     found_set: HashSet<PathBuf>,
+    blocked: Vec<PathBuf>,
+    blocked_set: HashSet<PathBuf>,
 }
 
 impl Walk {
+    /// `probe`, noting the directory the run user could not search (the
+    /// parent: every directory above it was searched on the way here).
+    fn probe(&mut self, path: &Path) -> Result<Probe, Incomplete> {
+        let p = probe(path)?;
+        if let Probe::Denied = p {
+            if let Some(parent) = path.parent() {
+                self.block(parent);
+            }
+        }
+        Ok(p)
+    }
+
+    fn block(&mut self, dir: &Path) {
+        if self.blocked_set.insert(dir.to_path_buf()) {
+            self.blocked.push(dir.to_path_buf());
+        }
+    }
+
     /// Count one more thing looked at, and stop when a bound is passed.
     fn tick(&mut self) -> Result<(), Incomplete> {
         self.entries += 1;
@@ -157,6 +190,7 @@ impl Walk {
                         if may(dir, libc::X_OK)? {
                             Err(Incomplete)
                         } else {
+                            self.block(dir);
                             Ok(None)
                         }
                     }
@@ -189,7 +223,7 @@ impl Walk {
             // The whole pattern matched: what it names is protected, with
             // everything under it (`first_open` looks at a directory as a
             // whole).
-            if let Probe::Found(_) = probe(path)? {
+            if let Probe::Found(_) = self.probe(path)? {
                 if self.found_set.insert(path.to_path_buf()) {
                     self.found.push(path.to_path_buf());
                 }
@@ -199,7 +233,7 @@ impl Walk {
         match &comps[idx] {
             Comp::Lit(name) => {
                 let child = path.join(name);
-                if let Probe::Found(_) = probe(&child)? {
+                if let Probe::Found(_) = self.probe(&child)? {
                     self.step(&child, comps, idx + 1, depth + 1)?;
                 }
             }
@@ -211,7 +245,7 @@ impl Walk {
                 }
             }
             Comp::Any => {
-                if let Probe::Found(md) = probe(path)? {
+                if let Probe::Found(md) = self.probe(path)? {
                     if md.is_dir() {
                         self.any(path, &md, comps, idx, depth)?;
                     }
@@ -245,7 +279,7 @@ impl Walk {
         };
         for name in names {
             let child = dir.join(name);
-            if let Probe::Found(child_md) = probe(&child)? {
+            if let Probe::Found(child_md) = self.probe(&child)? {
                 if child_md.is_dir() {
                     self.any(&child, &child_md, comps, idx, depth + 1)?;
                 }
@@ -257,17 +291,18 @@ impl Walk {
 
 /// The existing paths that any of `patterns` names, which the run user (this
 /// process) can reach by path, that is, it can search every directory on the
-/// way. `root` is `/` in the binary; tests pass a made-up tree.
-pub(super) fn expand(patterns: &[Pattern], root: &Path) -> Result<Vec<PathBuf>, Incomplete> {
-    expand_with(patterns, root, Limits::DEFAULT)
+/// way, and the directories it could not enter. `root` is `/` in the binary;
+/// tests pass a made-up tree.
+pub(super) fn expansion(patterns: &[Pattern], root: &Path) -> Result<Expansion, Incomplete> {
+    expansion_with(patterns, root, Limits::DEFAULT)
 }
 
-/// [`expand`] with its limits given.
-pub(super) fn expand_with(
+/// [`expansion`] with its limits given.
+pub(super) fn expansion_with(
     patterns: &[Pattern],
     root: &Path,
     limits: Limits,
-) -> Result<Vec<PathBuf>, Incomplete> {
+) -> Result<Expansion, Incomplete> {
     let mut walk = Walk {
         limits,
         started: Instant::now(),
@@ -275,12 +310,17 @@ pub(super) fn expand_with(
         seen: HashSet::new(),
         found: Vec::new(),
         found_set: HashSet::new(),
+        blocked: Vec::new(),
+        blocked_set: HashSet::new(),
     };
     for pattern in patterns {
         walk.seen.clear();
         walk.step(root, pattern.comps(), 0, 0)?;
     }
-    Ok(walk.found)
+    Ok(Expansion {
+        paths: walk.found,
+        blocked: walk.blocked,
+    })
 }
 
 /// The index of the first of `paths` that the run user (this process) can
@@ -295,7 +335,8 @@ pub(super) fn first_open(paths: &[PathBuf]) -> Result<Option<usize>, Incomplete>
         }
         let is_dir = match probe(path)? {
             Probe::Found(md) => md.is_dir(),
-            Probe::Gone => false,
+            // Gone, or out of reach since it was found: it cannot be opened.
+            Probe::Gone | Probe::Denied => false,
         };
         if is_dir && may(path, libc::X_OK)? {
             return Ok(Some(i));

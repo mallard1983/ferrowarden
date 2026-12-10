@@ -84,6 +84,7 @@ fn docker(path: PathBuf) -> Runtime {
         path,
         owner: Owner::Own,
         api: Api::Docker,
+        peer: my_uid(),
     }
 }
 
@@ -119,7 +120,47 @@ fn nothing_protected() {
 #[test]
 fn empty_and_null_lists_hold_nothing() {
     assert_eq!(holds("[]", r#"{"Volumes":null}"#, vec![]), Ok(false));
-    assert_eq!(holds("null", "{}", vec![]), Ok(false));
+    assert_eq!(holds("null", r#"{"Volumes":[]}"#, vec![]), Ok(false));
+}
+
+#[test]
+fn a_volume_answer_without_its_member_is_incomplete() {
+    // Docker and Podman send `"Volumes": null` for none: a body without the
+    // member does not say there are none.
+    assert_eq!(holds("[]", "{}", vec![]), Err(Incomplete));
+    assert_eq!(holds("[]", r#"{"Warnings":null}"#, vec![]), Err(Incomplete));
+    assert_eq!(holds("[]", "[]", vec![]), Err(Incomplete));
+}
+
+#[test]
+fn a_listener_served_by_another_uid_than_the_one_judged_is_incomplete() {
+    // The socket was replaced between `reachable` and the listing: the
+    // listing is not taken from a listener whose owner was never judged.
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("docker.sock");
+    serve(
+        &sock,
+        vec![
+            ("/containers/json?all=1", ok("[]")),
+            ("/volumes", ok(NO_VOLUMES)),
+        ],
+    );
+    let mut rt = docker(sock);
+    assert_eq!(holds_protected(&rt, SHORT), Ok(false));
+    rt.peer = my_uid().wrapping_add(1);
+    assert_eq!(holds_protected(&rt, SHORT), Err(Incomplete));
+}
+
+#[test]
+fn a_fifo_where_a_file_is_expected_is_not_waited_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("daemon.json");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: mkfifo on a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let started = std::time::Instant::now();
+    assert!(read_capped(&fifo, 1024).is_err());
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -466,6 +507,7 @@ fn unlistable_and_vanished_runtimes_are_incomplete() {
         path: sock,
         owner: Owner::Own,
         api: Api::Unlistable,
+        peer: my_uid(),
     };
     assert_eq!(holds_protected(&rt, SHORT), Err(Incomplete));
     // A socket that was reachable a moment ago and is gone.
@@ -561,7 +603,8 @@ fn listening_socket_of_ours_is_own_and_docker() {
         vec![Runtime {
             path: sock,
             owner: Owner::Own,
-            api: Api::Docker
+            api: Api::Docker,
+            peer: my_uid(),
         }]
     );
 }
@@ -584,7 +627,8 @@ fn owner_other_when_the_uid_differs() {
         vec![Runtime {
             path: sock,
             owner: Owner::Other,
-            api: Api::Unlistable
+            api: Api::Unlistable,
+            peer: my_uid(),
         }]
     );
 }
@@ -792,7 +836,19 @@ fn local_only(setup: impl FnOnce(&Path), daemon_json: Option<&str>) -> Result<bo
     if let Some(text) = daemon_json {
         fs::write(&dj, text).unwrap();
     }
-    daemons_local_only(&proc_root, &dj)
+    daemons_local_only(&proc_root, &dj, &[local_docker_socket_unit(dir.path())])
+}
+
+/// A unit directory with the `docker.socket` Docker ships: one unix socket.
+fn local_docker_socket_unit(dir: &Path) -> PathBuf {
+    let units = dir.join("units");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(
+        units.join("docker.socket"),
+        "[Unit]\nDescription=Docker Socket for the API\n\n[Socket]\nListenStream=/run/docker.sock\nSocketMode=0660\nSocketUser=root\nSocketGroup=docker\n",
+    )
+    .unwrap();
+    units
 }
 
 #[test]
@@ -934,12 +990,12 @@ fn unreadable_or_oversize_daemon_json_is_incomplete() {
     // A directory where the file should be: read fails with EISDIR.
     let dj = dir.path().join("daemon.json");
     fs::create_dir(&dj).unwrap();
-    assert_eq!(daemons_local_only(&proc_root, &dj), Err(Incomplete));
+    assert_eq!(daemons_local_only(&proc_root, &dj, &[]), Err(Incomplete));
 
     let big = dir.path().join("big.json");
     let f = fs::File::create(&big).unwrap();
     f.set_len(DAEMON_JSON_MAX as u64 + 1).unwrap();
-    assert_eq!(daemons_local_only(&proc_root, &big), Err(Incomplete));
+    assert_eq!(daemons_local_only(&proc_root, &big, &[]), Err(Incomplete));
 }
 
 #[test]
@@ -975,7 +1031,7 @@ fn vanished_processes_are_skipped_but_other_errors_are_not() {
     // A missing proc root cannot be judged.
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(
-        daemons_local_only(&dir.path().join("none"), &dir.path().join("dj")),
+        daemons_local_only(&dir.path().join("none"), &dir.path().join("dj"), &[]),
         Err(Incomplete)
     );
 }
@@ -1004,7 +1060,7 @@ fn a_proc_that_hides_other_users_processes_is_incomplete() {
     fs::create_dir(&proc_root).unwrap();
     add_proc(&proc_root, 4242, "bash", &["-bash"]);
     assert_eq!(
-        daemons_local_only(&proc_root, &dir.path().join("dj")),
+        daemons_local_only(&proc_root, &dir.path().join("dj"), &[]),
         Err(Incomplete)
     );
 }
@@ -1034,12 +1090,92 @@ fn a_daemon_config_file_on_the_command_line_is_read_too() {
     assert_eq!(with(dockerd(&["--config-file", tcp])), Ok(false));
     assert_eq!(with(dockerd(&[&format!("--config-file={tcp}")])), Ok(false));
     assert_eq!(with(dockerd(&["--config-file", unix])), Ok(true));
-    // A missing file adds nothing, as for the default one.
+    // A missing file: the daemon read its hosts from it, and they cannot be
+    // seen now (the default file may be missing; a named one may not).
     assert_eq!(
         with(dockerd(&["--config-file", "/nonexistent/x.json"])),
-        Ok(true)
+        Err(Incomplete)
     );
     // Relative, or with no value: not ours to resolve.
     assert_eq!(with(dockerd(&["--config-file", "d.json"])), Err(Incomplete));
     assert_eq!(with(dockerd(&["--config-file"])), Err(Incomplete));
+}
+
+/// `daemons_local_only` on a `/proc` with pid 1 and, when `dockerd_fd`, a
+/// `dockerd -H fd://`, against these unit directories.
+fn with_units(dockerd_fd: bool, units: &[PathBuf]) -> Result<bool, Incomplete> {
+    let dir = tempfile::tempdir().unwrap();
+    let proc_root = dir.path().join("proc");
+    fs::create_dir(&proc_root).unwrap();
+    add_proc(&proc_root, 1, "init", &["/sbin/init"]);
+    if dockerd_fd {
+        add_proc(
+            &proc_root,
+            7,
+            "dockerd",
+            &["/usr/bin/dockerd", "-H", "fd://"],
+        );
+    }
+    daemons_local_only(&proc_root, &dir.path().join("dj"), units)
+}
+
+#[test]
+fn a_socket_unit_that_listens_on_tcp_is_not_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, unit: &str, text: &str| {
+        let d = dir.path().join(name);
+        fs::create_dir_all(&d).unwrap();
+        let file = d.join(unit);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+        d
+    };
+    // The shipped unit: fine, with the daemon or without it.
+    let shipped = local_docker_socket_unit(dir.path());
+    assert_eq!(with_units(true, std::slice::from_ref(&shipped)), Ok(true));
+    assert_eq!(with_units(false, std::slice::from_ref(&shipped)), Ok(true));
+    // `fd://` with no unit to say what it was handed: cannot be judged.
+    assert_eq!(with_units(true, &[]), Err(Incomplete));
+    assert_eq!(with_units(false, &[]), Ok(true));
+    // A TCP listener in the unit, in any form; systemd listens whether or
+    // not the daemon runs.
+    for value in ["2375", "0.0.0.0:2375", "[::]:2375", "vsock:2:2375"] {
+        let d = write(
+            &format!("tcp-{}", value.replace([':', '[', ']', '.'], "_")),
+            "docker.socket",
+            &format!("[Socket]\nListenStream=/run/docker.sock\nListenStream={value}\n"),
+        );
+        assert_eq!(
+            with_units(true, std::slice::from_ref(&d)),
+            Ok(false),
+            "{value}"
+        );
+        assert_eq!(
+            with_units(false, std::slice::from_ref(&d)),
+            Ok(false),
+            "{value}"
+        );
+    }
+    // ... or added by a drop-in in another directory.
+    let drop_in = write(
+        "drop",
+        "docker.socket.d/tcp.conf",
+        "[Socket]\nListenStream=\nListenStream=127.0.0.1:2375\n",
+    );
+    assert_eq!(with_units(true, &[shipped.clone(), drop_in]), Ok(false));
+    // Podman's socket unit is held to the same.
+    let podman = write("pod", "podman.socket", "[Socket]\nListenStream=8080\n");
+    assert_eq!(with_units(false, &[podman]), Ok(false));
+    let podman = write(
+        "pod2",
+        "podman.socket",
+        "[Socket]\nListenStream=%t/podman/podman.sock\n",
+    );
+    assert_eq!(with_units(false, &[podman]), Ok(true));
+    // The first directory that has the unit wins; a masked unit (a link to
+    // /dev/null) is not a regular file and cannot be judged.
+    let masked = dir.path().join("masked");
+    fs::create_dir_all(&masked).unwrap();
+    std::os::unix::fs::symlink("/dev/null", masked.join("docker.socket")).unwrap();
+    assert_eq!(with_units(true, &[masked, shipped]), Err(Incomplete));
 }

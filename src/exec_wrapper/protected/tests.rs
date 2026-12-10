@@ -4,6 +4,19 @@ use crate::exec_wrapper::sys;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
+/// The paths an expansion found.
+fn expand(patterns: &[Pattern], root: &Path) -> Result<Vec<PathBuf>, Incomplete> {
+    expansion(patterns, root).map(|e| e.paths)
+}
+
+fn expand_with(
+    patterns: &[Pattern],
+    root: &Path,
+    limits: Limits,
+) -> Result<Vec<PathBuf>, Incomplete> {
+    expansion_with(patterns, root, limits).map(|e| e.paths)
+}
+
 fn pats(list: &[&str]) -> Vec<Pattern> {
     list.iter()
         .map(|p| parse(p.as_bytes()).unwrap_or_else(|| panic!("pattern {p} must parse")))
@@ -793,4 +806,38 @@ fn xattr_of_a_plain_file_is_none_or_a_valid_acl() {
         xattr(&f, "system.posix_acl_default").unwrap().map(|_| ()),
         None
     );
+}
+
+#[test]
+fn a_directory_the_run_user_cannot_search_is_reported_for_the_subid_check() {
+    if is_root() {
+        return;
+    }
+    // `app` is the run user's own but mode 0: the run user cannot search
+    // it, yet its subordinate IDs (or `podman unshare`) may own what is in
+    // it. The walk must name it, so the subid check can look at it.
+    let t = tempfile::tempdir().unwrap();
+    let app = t.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join(".env"), b"x").unwrap();
+    mode(&app, 0o000);
+    for p in ["/app/.env", "/**/.env", "/*/.env"] {
+        let got = expansion(&pats(&[p]), t.path()).unwrap();
+        assert!(got.paths.is_empty(), "{p}");
+        assert_eq!(got.blocked, vec![app.clone()], "{p}");
+    }
+    let me = u64::from(sys::getuid());
+    let mine = Ids::from_ranges(vec![(me, me + 1)], vec![]);
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&app), &mine),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&app), &nobody()),
+        Ok(None)
+    );
+    // A pattern that does not lead into it does not report it.
+    let got = expansion(&pats(&["/other/.env"]), t.path()).unwrap();
+    assert!(got.blocked.is_empty());
+    mode(&app, 0o700);
 }
