@@ -840,6 +840,7 @@ fn local_only(setup: impl FnOnce(&Path), daemon_json: Option<&str>) -> Result<bo
         &proc_root,
         &dj,
         &fake_systemd(dir.path(), SHIPPED, &[sshd()]),
+        &|| false,
     )
 }
 
@@ -1041,7 +1042,7 @@ fn unreadable_or_oversize_daemon_json_is_incomplete() {
     let dj = dir.path().join("daemon.json");
     fs::create_dir(&dj).unwrap();
     assert_eq!(
-        daemons_local_only(&proc_root, &dj, &not_booted()),
+        daemons_local_only(&proc_root, &dj, &not_booted(), &|| false),
         Err(Incomplete)
     );
 
@@ -1049,7 +1050,7 @@ fn unreadable_or_oversize_daemon_json_is_incomplete() {
     let f = fs::File::create(&big).unwrap();
     f.set_len(DAEMON_JSON_MAX as u64 + 1).unwrap();
     assert_eq!(
-        daemons_local_only(&proc_root, &big, &not_booted()),
+        daemons_local_only(&proc_root, &big, &not_booted(), &|| false),
         Err(Incomplete)
     );
 }
@@ -1090,7 +1091,8 @@ fn vanished_processes_are_skipped_but_other_errors_are_not() {
         daemons_local_only(
             &dir.path().join("none"),
             &dir.path().join("dj"),
-            &not_booted()
+            &not_booted(),
+            &|| false,
         ),
         Err(Incomplete)
     );
@@ -1120,7 +1122,7 @@ fn a_proc_that_hides_other_users_processes_is_incomplete() {
     fs::create_dir(&proc_root).unwrap();
     add_proc(&proc_root, 4242, "bash", &["-bash"]);
     assert_eq!(
-        daemons_local_only(&proc_root, &dir.path().join("dj"), &not_booted()),
+        daemons_local_only(&proc_root, &dir.path().join("dj"), &not_booted(), &|| false),
         Err(Incomplete)
     );
 }
@@ -1176,7 +1178,7 @@ fn with_systemd(dockerd_fd: bool, systemd: &Systemd) -> Result<bool, Incomplete>
             &["/usr/bin/dockerd", "-H", "fd://"],
         );
     }
-    daemons_local_only(&proc_root, &dir.path().join("dj"), systemd)
+    daemons_local_only(&proc_root, &dir.path().join("dj"), systemd, &|| false)
 }
 
 fn judge(dockerd_fd: bool, sockets: &str, services: &[(&str, String)]) -> Result<bool, Incomplete> {
@@ -1355,6 +1357,29 @@ fn one_deadline_bounds_the_whole_scan() {
     // With time enough, the same scan completes.
     systemd.timeout = Duration::from_secs(5);
     assert_eq!(with_systemd(false, &systemd), Ok(true));
+}
+
+#[test]
+fn a_caller_that_hangs_up_stops_the_scan() {
+    // systemctl would take 10 s and the scan may take 5; the caller hangs
+    // up after 0.2 s, and the scan stops there.
+    let dir = tempfile::tempdir().unwrap();
+    let systemd = fake_systemd(dir.path(), SHIPPED, &[sshd()]);
+    fs::write(&systemd.systemctl[1], "#!/bin/sh\nexec sleep 10\n").unwrap();
+    let proc_root = dir.path().join("proc");
+    fs::create_dir(&proc_root).unwrap();
+    add_proc(&proc_root, 1, "init", &["/sbin/init"]);
+    let started = std::time::Instant::now();
+    let gone = || started.elapsed() > Duration::from_millis(200);
+    assert_eq!(
+        daemons_local_only(&proc_root, &dir.path().join("dj"), &systemd, &gone),
+        Err(Incomplete)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

@@ -368,11 +368,12 @@ mod linux {
         patterns: &[protected::Pattern],
         uid: u32,
         account: &sys::Account,
+        gone: &dyn Fn() -> bool,
     ) -> Result<(), Refusal> {
         let refuse = |m| Refusal::new(ReasonCode::HostNotPrepared, m);
         let incomplete = || refuse(MSG_CHECK_INCOMPLETE);
 
-        if !runtime::daemons_local_only(&cfg.daemon_proc_root, &cfg.daemon_json, &cfg.systemd)
+        if !runtime::daemons_local_only(&cfg.daemon_proc_root, &cfg.daemon_json, &cfg.systemd, gone)
             .map_err(|_| incomplete())?
         {
             return Err(refuse(MSG_DAEMON_HOSTS));
@@ -628,7 +629,15 @@ mod linux {
 
         // The hard gate's checks on the host, now that no leftover of the
         // user is alive to change what they look at.
-        host_checks(cfg, &request, &patterns, uid, &account)?;
+        // The checks can take a while (systemd, the runtimes): a caller that
+        // hangs up meanwhile stops the systemd scan, and is not answered.
+        let gone = || sys::peer_gone(out_fd, Duration::ZERO);
+        if let Err(refusal) = host_checks(cfg, &request, &patterns, uid, &account, &gone) {
+            if gone() {
+                return Err(Stop::ChannelClosed);
+            }
+            return Err(refusal.into());
+        }
 
         let program = resolve_program(cfg, &request.argv[0])?;
         // The last look at the channel before anything runs: a caller that

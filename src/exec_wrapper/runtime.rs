@@ -900,6 +900,7 @@ pub(super) fn daemons_local_only(
     proc_root: &Path,
     daemon_json: &Path,
     systemd: &Systemd,
+    gone: &dyn Fn() -> bool,
 ) -> Result<bool, Incomplete> {
     let mut uses_fd = false;
     if !daemon_json_local(daemon_json, true, &mut uses_fd)? {
@@ -954,7 +955,7 @@ pub(super) fn daemons_local_only(
     // runs now: systemd listens itself and starts the daemon on the first
     // connection, so a TCP `ListenStream=` is an API whatever the daemon's
     // own `hosts` say.
-    socket_units_local(systemd, uses_fd)
+    socket_units_local(systemd, uses_fd, gone)
 }
 /// How to ask systemd about its socket units.
 #[derive(Debug, Clone)]
@@ -1003,11 +1004,14 @@ const TEMPLATE_PROBE: &str = "ferrowarden-exec-check";
 /// it printed. The environment is cleared, so no variable of the run user's
 /// (`DBUS_SYSTEM_BUS_ADDRESS`, `SYSTEMD_*`) can point it at another bus or
 /// change its output. `deadline` bounds both the process and its output: a
-/// descendant still holding the pipe does not hold the wrapper.
+/// descendant still holding the pipe does not hold the wrapper. `gone` is
+/// asked while it waits: once the caller has hung up, the tool is stopped
+/// and the answer is `Incomplete` (the caller tells the two apart).
 fn run_tool(
     candidates: &[PathBuf],
     args: &[&str],
     deadline: Instant,
+    gone: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, Incomplete> {
     use std::process::{Command, Stdio};
     let program = candidates.iter().find(|p| p.is_file()).ok_or(Incomplete)?;
@@ -1034,7 +1038,7 @@ fn run_tool(
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
+            Ok(None) if Instant::now() < deadline && !gone() => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             _ => {
@@ -1063,6 +1067,7 @@ fn run_tool(
 fn socket_records(
     systemd: &Systemd,
     deadline: Instant,
+    gone: &dyn Fn() -> bool,
 ) -> Result<Vec<HashMap<String, Vec<String>>>, Incomplete> {
     let data = run_tool(
         &systemd.systemctl,
@@ -1074,6 +1079,7 @@ fn socket_records(
             "*.socket",
         ],
         deadline,
+        gone,
     )?;
     let text = std::str::from_utf8(&data).map_err(|_| Incomplete)?;
     let mut records = Vec::new();
@@ -1123,7 +1129,12 @@ struct ExecStartProperty {
 /// paths come from systemd over D-Bus as JSON, exactly as systemd resolved
 /// them (no display text to split). A service systemd does not know has no
 /// program to run.
-fn runtime_service(systemd: &Systemd, name: &str, deadline: Instant) -> Result<bool, Incomplete> {
+fn runtime_service(
+    systemd: &Systemd,
+    name: &str,
+    deadline: Instant,
+    gone: &dyn Fn() -> bool,
+) -> Result<bool, Incomplete> {
     if RUNTIME_SERVICES.contains(&name) {
         return Ok(true);
     }
@@ -1140,6 +1151,7 @@ fn runtime_service(systemd: &Systemd, name: &str, deadline: Instant) -> Result<b
             "ExecStart",
         ],
         deadline,
+        gone,
     )?;
     let prop: ExecStartProperty = serde_json::from_slice(&data).map_err(|_| Incomplete)?;
     if !prop.kind.starts_with("a(sasb") {
@@ -1187,7 +1199,11 @@ struct SocketUnit {
 /// On a host not booted with systemd there are no such sockets, but then a
 /// daemon told `fd://` has listeners this cannot see. On one booted with it,
 /// a tool that cannot be asked (no system bus) is `Incomplete`.
-fn socket_units_local(systemd: &Systemd, uses_fd: bool) -> Result<bool, Incomplete> {
+fn socket_units_local(
+    systemd: &Systemd,
+    uses_fd: bool,
+    gone: &dyn Fn() -> bool,
+) -> Result<bool, Incomplete> {
     match std::fs::symlink_metadata(&systemd.booted) {
         Ok(_) => {}
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
@@ -1198,7 +1214,7 @@ fn socket_units_local(systemd: &Systemd, uses_fd: bool) -> Result<bool, Incomple
     // One deadline for the whole scan, however many services it asks about.
     let deadline = Instant::now() + systemd.timeout;
     let mut sockets = Vec::new();
-    for record in socket_records(systemd, deadline)? {
+    for record in socket_records(systemd, deadline, gone)? {
         let id = record.get("Id").and_then(|v| v.first()).ok_or(Incomplete)?;
         let mut services: Vec<String> = record
             .get("Triggers")
@@ -1244,7 +1260,7 @@ fn socket_units_local(systemd: &Systemd, uses_fd: bool) -> Result<bool, Incomple
                 let r = match classified.get(s) {
                     Some(r) => *r,
                     None => {
-                        let r = runtime_service(systemd, s, deadline)?;
+                        let r = runtime_service(systemd, s, deadline, gone)?;
                         classified.insert(s.clone(), r);
                         r
                     }
