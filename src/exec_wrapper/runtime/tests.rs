@@ -276,6 +276,23 @@ fn compose_sibling_of_a_protected_container() {
 }
 
 #[test]
+fn a_project_named_like_a_secrets_store_is_protected_without_a_container() {
+    // `vault_data` matches no name pattern; its project does.
+    for project in ["vault", "vaultwarden", "my-vault", "ferrowarden"] {
+        let v = format!(
+            r#"{{"Volumes":[{{"Name":"data","Labels":{{"com.docker.compose.project":"{project}"}}}}]}}"#
+        );
+        assert_eq!(holds("[]", &v, vec![]), Ok(true), "{project}");
+        let c = format!(
+            r#"[{{"Image":"alpine","Labels":{{"com.docker.compose.project":"{project}"}}}}]"#
+        );
+        assert_eq!(holds(&c, NO_VOLUMES, vec![]), Ok(true), "{project}");
+    }
+    let v = r#"{"Volumes":[{"Name":"data","Labels":{"com.docker.compose.project":"vaulted"}}]}"#;
+    assert_eq!(holds("[]", v, vec![]), Ok(false));
+}
+
+#[test]
 fn volume_by_label() {
     let v = r#"{"Volumes":[{"Name":"x","Labels":{"ferrowarden.protected":"true"}}]}"#;
     assert_eq!(holds("[]", v, vec![]), Ok(true));
