@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 pub struct Account {
     pub name: Vec<u8>,
     pub home: Vec<u8>,
+    /// The primary group.
+    pub gid: u32,
 }
 
 pub fn getuid() -> u32 {
@@ -61,7 +63,11 @@ pub fn account(uid: u32) -> Option<Account> {
                 std::ffi::CStr::from_ptr(pwd.pw_dir).to_bytes().to_vec(),
             )
         };
-        return Some(Account { name, home });
+        return Some(Account {
+            name,
+            home,
+            gid: pwd.pw_gid,
+        });
     }
 }
 
@@ -92,6 +98,28 @@ pub fn dumpable() -> Option<i32> {
     // SAFETY: prctl with PR_GET_DUMPABLE takes no pointers.
     let rc = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) };
     (rc >= 0).then_some(rc)
+}
+
+/// Opens `path` to read it, without blocking (`O_RDONLY | O_NONBLOCK |
+/// O_CLOEXEC`): a FIFO with no writer, put where a file is expected, opens
+/// at once instead of holding the caller in `open`. The caller checks what
+/// it opened before reading.
+pub fn open_read_nonblocking(path: &std::path::Path) -> io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: open on a valid C string; only read flags.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `fd` is a new descriptor that we own.
+    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
 /// A handle on one process (`pidfd_open`, Linux 5.3): signals sent through

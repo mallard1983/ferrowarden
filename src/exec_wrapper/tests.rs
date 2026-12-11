@@ -24,7 +24,8 @@ use super::linux::{
 };
 use super::sys;
 use crate::frame::{
-    EnvVar, ExitStatus, ReasonCode, Request, ResponseFrame, ResponseReader, DEFAULT_OUTPUT_CEILING,
+    EnvVar, ExitStatus, ReasonCode, Request, ResponseFrame, ResponseReader, TargetKind,
+    DEFAULT_OUTPUT_CEILING,
 };
 
 const SH: &str = "/bin/sh";
@@ -60,6 +61,19 @@ fn host() -> Host {
     // An empty /proc for the user-manager check (see `manager_proc_root`).
     let no_manager = tmp.path().join("no-user-manager");
     fs::create_dir(&no_manager).unwrap();
+    // A /proc for the daemon check with only pid 1 in it: the real one may
+    // show a dockerd serving TCP on the machine running the tests.
+    let daemon_proc = tmp.path().join("daemon-proc");
+    fs::create_dir_all(daemon_proc.join("1")).unwrap();
+    fs::write(daemon_proc.join("1/comm"), "init\n").unwrap();
+    fs::write(daemon_proc.join("1/cmdline"), "/sbin/init\0").unwrap();
+    // No listening sockets beyond the ones a test names.
+    let net_unix = tmp.path().join("net-unix");
+    fs::write(
+        &net_unix,
+        "Num       RefCount Protocol Flags    Type St Inode Path\n",
+    )
+    .unwrap();
     let scope = format!(
         "FW_TEST_SCOPE={}-{}",
         std::process::id(),
@@ -79,6 +93,21 @@ fn host() -> Host {
         output_ceiling: DEFAULT_OUTPUT_CEILING,
         sweep_scope: Some(scope.clone().into_bytes()),
         request_read_limit: Duration::from_secs(30),
+        // No runtime unless a test gives one: the machine running the tests
+        // may let this user reach Docker.
+        runtime_sockets: Some(Vec::new()),
+        net_unix,
+        daemon_proc_root: daemon_proc,
+        daemon_json: tmp.path().join("no-daemon.json"),
+        systemd: super::runtime::Systemd {
+            booted: tmp.path().join("not-booted"),
+            systemctl: Vec::new(),
+            busctl: Vec::new(),
+            timeout: Duration::from_secs(5),
+        },
+        subuid: tmp.path().join("no-subuid"),
+        subgid: tmp.path().join("no-subgid"),
+        runtime_timeout: Duration::from_secs(5),
     };
     Host {
         _tmp: tmp,
@@ -96,6 +125,8 @@ impl Host {
             env: vec![EnvVar::new(name, value)],
             stdin: Zeroizing::new(Vec::new()),
             timeout_ms: 20_000,
+            kind: TargetKind::Write,
+            protected: Vec::new(),
         }
     }
 
@@ -3200,6 +3231,8 @@ mod ssh_session {
             env: Vec::new(),
             stdin: Zeroizing::new(Vec::new()),
             timeout_ms,
+            kind: TargetKind::Write,
+            protected: Vec::new(),
         }
     }
 
@@ -3261,6 +3294,38 @@ mod ssh_session {
             .status()
             .unwrap()
             .success()
+    }
+
+    #[test]
+    #[ignore = "needs sshd: scripts/wrapper-ssh-test.sh"]
+    fn a_protected_file_is_out_of_reach_and_refuses_runs_once_readable_over_ssh() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = target();
+        let dir = std::env::var("FW_EXEC_SSH_TEST_PROTECTED").expect("FW_EXEC_SSH_TEST_PROTECTED");
+        // The design's test: a permitted recursive search over a directory
+        // that holds a protected file returns no part of it.
+        let mut req = request(&["grep", "-r", ".", &format!("{dir}/app")], 20_000);
+        req.protected = vec![format!("{dir}/app/.env").into_bytes()];
+        let reply = ssh_run(&t, &req);
+        assert!(
+            matches!(reply.last, ResponseFrame::End { .. }),
+            "{:?}",
+            reply.last
+        );
+        // The search ran and its output came back: the readable file's line,
+        // and nothing of the protected one.
+        let out = reply.stdout_text();
+        assert!(out.contains("fw-test-readable-line"), "{out:?}");
+        assert!(!out.contains("stand-in"), "{out:?}");
+        // Once one the pattern matches is readable, no run happens.
+        let mut req = request(&["true"], 20_000);
+        req.protected = vec![format!("{dir}/*/.env").into_bytes()];
+        let reply = ssh_run(&t, &req);
+        let ResponseFrame::Refused { reason, message } = &reply.last else {
+            panic!("not a refusal: {:?}", reply.last);
+        };
+        assert_eq!(*reason, ReasonCode::HostNotPrepared);
+        assert!(message.contains("can open a protected path"), "{message}");
     }
 
     #[test]
@@ -3653,4 +3718,280 @@ fn nothing_in_a_run_can_gain_privileges() {
         "NoNewPrivs:	1
 "
     );
+}
+
+// ── The host checks (#98, part 2a) ───────────────────────────────────────────
+
+use super::{
+    MSG_CHECK_INCOMPLETE, MSG_DAEMON_HOSTS, MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS,
+    MSG_RUNTIME_PROTECTED, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE,
+};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::PathBuf;
+
+static CHECKED_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// A run of `touch <marker>` on `h` with `kind` and `protected`: the reply,
+/// and whether the program ran.
+fn run_checked(h: &Host, kind: TargetKind, protected: &[&Path]) -> (Reply, bool) {
+    let out = h._tmp.path().join(format!(
+        "ran-{}",
+        CHECKED_RUNS.fetch_add(1, Ordering::Relaxed)
+    ));
+    // The marker is one argv element: no shell splits it.
+    let mut req = h.request(&["touch", out.to_str().expect("a UTF-8 temp path")]);
+    req.kind = kind;
+    req.protected = protected
+        .iter()
+        .map(|p| p.as_os_str().as_bytes().to_vec())
+        .collect();
+    let reply = run(h, &req);
+    (reply, out.exists())
+}
+
+/// The refusal of a run that must not happen: its reason and message.
+fn refused_checked(h: &Host, kind: TargetKind, protected: &[&Path]) -> (ReasonCode, String) {
+    let (reply, ran) = run_checked(h, kind, protected);
+    assert!(!ran && !reply.ok, "the program ran: {:?}", reply.last);
+    let ResponseFrame::Refused { reason, message } = reply.last else {
+        panic!("not a refusal: {:?}", reply.last);
+    };
+    (reason, message)
+}
+
+/// A made-up Docker API on `dir/docker.sock` that lists `containers` and
+/// `volumes` (JSON text), one request per connection, for as long as the
+/// test runs.
+fn fake_docker(dir: &Path, containers: &'static str, volumes: &'static str) -> PathBuf {
+    fake_docker_with(dir, containers, volumes, || {})
+}
+
+/// [`fake_docker`] that calls `on_connect` as each connection comes in, as
+/// systemd starts a socket-activated daemon on the first one.
+fn fake_docker_with(
+    dir: &Path,
+    containers: &'static str,
+    volumes: &'static str,
+    on_connect: impl Fn() + Send + 'static,
+) -> PathBuf {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    let path = dir.join("docker.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            on_connect();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match conn.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&req);
+            let body = if text.starts_with("GET /containers/json") {
+                containers
+            } else if text.starts_with("GET /volumes") {
+                volumes
+            } else {
+                ""
+            };
+            let status = if body.is_empty() {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let _ = write!(
+                conn,
+                "HTTP/1.0 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    path
+}
+
+const NO_CONTAINERS: &str = "[]";
+const NO_VOLUMES: &str = r#"{"Volumes":[]}"#;
+const VAULT_RUNNING: &str =
+    r#"[{"Id":"a1","Image":"vaultwarden/server:1.36.0","ImageID":"sha256:00","Labels":{}}]"#;
+
+#[test]
+fn a_host_with_nothing_to_find_runs_the_program() {
+    let h = host();
+    for kind in [TargetKind::Read, TargetKind::Write] {
+        let (reply, ran) = run_checked(&h, kind, &[]);
+        ended_ok(&reply);
+        assert!(ran);
+    }
+}
+
+#[test]
+fn a_protected_path_the_run_user_can_open_refuses_the_run() {
+    let h = host();
+    let secret = h._tmp.path().join("stack/.env");
+    fs::create_dir_all(secret.parent().unwrap()).unwrap();
+    fs::write(&secret, "PASSWORD=x").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    // The run user owns it here, so it can open it: refused, for the exact
+    // path and for a pattern that matches it.
+    let pattern = h._tmp.path().join("*/.env");
+    for p in [secret.as_path(), pattern.as_path()] {
+        let (reason, message) = refused_checked(&h, TargetKind::Write, &[p]);
+        assert_eq!(reason, ReasonCode::HostNotPrepared);
+        assert_eq!(message, MSG_PROTECTED_OPEN);
+    }
+    // A directory pattern covers what is under it: a searchable one is
+    // refused.
+    let (_, message) = refused_checked(&h, TargetKind::Read, &[secret.parent().unwrap()]);
+    assert_eq!(message, MSG_PROTECTED_OPEN);
+    // Made unreadable (as a file another user owns is), the run goes ahead;
+    // so does a pattern that matches nothing.
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    let nothing = h._tmp.path().join("nothing/**/.env");
+    let (reply, ran) = run_checked(&h, TargetKind::Write, &[&secret, &nothing]);
+    ended_ok(&reply);
+    assert!(ran);
+}
+
+#[test]
+fn a_pattern_the_target_could_not_have_stored_is_a_bad_request() {
+    let h = host();
+    for bad in ["/a/../b", "/x*y", "/", "/**"] {
+        let (reason, _) = refused_checked(&h, TargetKind::Write, &[Path::new(bad)]);
+        assert_eq!(reason, ReasonCode::BadRequest, "{bad}");
+    }
+}
+
+#[test]
+fn a_read_target_may_reach_no_runtime_at_all() {
+    let mut h = host();
+    let sock = fake_docker(h._tmp.path(), NO_CONTAINERS, NO_VOLUMES);
+    h.cfg.runtime_sockets = Some(vec![sock]);
+    let (reason, message) = refused_checked(&h, TargetKind::Read, &[]);
+    assert_eq!(reason, ReasonCode::HostNotPrepared);
+    assert_eq!(message, MSG_RUNTIME_READ);
+    // A write target with nothing protected may.
+    let (reply, ran) = run_checked(&h, TargetKind::Write, &[]);
+    ended_ok(&reply);
+    assert!(ran);
+}
+
+#[test]
+fn a_daemon_the_runtime_check_starts_is_judged_too() {
+    // A socket-activated dockerd starts on the first connection: one that
+    // serves TCP is not in /proc when the daemons are first judged.
+    let mut h = host();
+    let pid = h.cfg.daemon_proc_root.join("40");
+    let sock = fake_docker_with(h._tmp.path(), NO_CONTAINERS, NO_VOLUMES, move || {
+        if fs::create_dir(&pid).is_ok() {
+            fs::write(pid.join("comm"), "dockerd\n").unwrap();
+            fs::write(pid.join("cmdline"), "dockerd\0-H\0tcp://0.0.0.0:2375\0").unwrap();
+        }
+    });
+    h.cfg.runtime_sockets = Some(vec![sock]);
+    let (reason, message) = refused_checked(&h, TargetKind::Write, &[]);
+    assert_eq!(reason, ReasonCode::HostNotPrepared);
+    assert_eq!(message, MSG_DAEMON_HOSTS);
+}
+
+#[test]
+fn a_runtime_that_runs_a_protected_container_refuses_every_run() {
+    let mut h = host();
+    let sock = fake_docker(h._tmp.path(), VAULT_RUNNING, NO_VOLUMES);
+    h.cfg.runtime_sockets = Some(vec![sock]);
+    let (reason, message) = refused_checked(&h, TargetKind::Write, &[]);
+    assert_eq!(reason, ReasonCode::ProtectedContainer);
+    assert_eq!(message, MSG_RUNTIME_PROTECTED);
+
+    // A volume of the vault left after its container is gone counts too.
+    let mut h = host();
+    let sock = fake_docker(
+        h._tmp.path(),
+        NO_CONTAINERS,
+        r#"{"Volumes":[{"Name":"vaultwarden_data","Labels":{}}]}"#,
+    );
+    h.cfg.runtime_sockets = Some(vec![sock]);
+    let (reason, _) = refused_checked(&h, TargetKind::Write, &[]);
+    assert_eq!(reason, ReasonCode::ProtectedContainer);
+}
+
+#[test]
+fn a_runtime_that_cannot_be_listed_or_does_not_answer_refuses_the_run() {
+    use std::os::unix::net::UnixListener;
+    // containerd speaks no Docker API.
+    let mut h = host();
+    let sock = h._tmp.path().join("containerd.sock");
+    let _listener = UnixListener::bind(&sock).unwrap();
+    h.cfg.runtime_sockets = Some(vec![sock]);
+    let (_, message) = refused_checked(&h, TargetKind::Write, &[]);
+    assert_eq!(message, MSG_RUNTIME_UNLISTABLE);
+    // A docker.sock that accepts and never answers.
+    let mut h = host();
+    let sock = h._tmp.path().join("docker.sock");
+    let _listener = UnixListener::bind(&sock).unwrap();
+    h.cfg.runtime_sockets = Some(vec![sock]);
+    h.cfg.runtime_timeout = Duration::from_millis(300);
+    let (reason, message) = refused_checked(&h, TargetKind::Write, &[]);
+    assert_eq!(reason, ReasonCode::HostNotPrepared);
+    assert_eq!(message, MSG_CHECK_INCOMPLETE);
+}
+
+#[test]
+fn on_a_target_with_protected_paths_the_own_runtime_is_held_to_the_subordinate_ids() {
+    // The fake runtime is served by this process, so it is the run user's
+    // own (rootless). A protected file the run user owns is reachable by
+    // its rootless containers even at mode 0, which the run user alone could
+    // not open.
+    let mut h = host();
+    let sock = fake_docker(h._tmp.path(), NO_CONTAINERS, NO_VOLUMES);
+    h.cfg.runtime_sockets = Some(vec![sock]);
+    let secret = h._tmp.path().join("acme.json");
+    fs::write(&secret, "{}").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    let (reason, message) = refused_checked(&h, TargetKind::Write, &[&secret]);
+    assert_eq!(reason, ReasonCode::HostNotPrepared);
+    assert_eq!(message, MSG_PROTECTED_SUBIDS);
+    // A pattern that matches nothing leaves nothing to reach.
+    let nothing = h._tmp.path().join("none.json");
+    let (reply, ran) = run_checked(&h, TargetKind::Write, &[&nothing]);
+    ended_ok(&reply);
+    assert!(ran);
+}
+
+#[test]
+fn a_runtime_serving_tcp_refuses_every_run() {
+    let h = host();
+    let pid = h.cfg.daemon_proc_root.join("4321");
+    fs::create_dir(&pid).unwrap();
+    fs::write(pid.join("comm"), "dockerd\n").unwrap();
+    fs::write(
+        pid.join("cmdline"),
+        "/usr/bin/dockerd\0-H\0tcp://0.0.0.0:2375\0",
+    )
+    .unwrap();
+    let (reason, message) = refused_checked(&h, TargetKind::Write, &[]);
+    assert_eq!(reason, ReasonCode::HostNotPrepared);
+    assert_eq!(message, MSG_DAEMON_HOSTS);
+    // In the daemon's configuration file too.
+    let h = host();
+    fs::write(&h.cfg.daemon_json, r#"{"hosts":["tcp://127.0.0.1:2375"]}"#).unwrap();
+    let (_, message) = refused_checked(&h, TargetKind::Read, &[]);
+    assert_eq!(message, MSG_DAEMON_HOSTS);
+}
+
+#[test]
+fn a_host_check_that_cannot_be_completed_refuses_the_run() {
+    // A /proc that hides other users' processes.
+    let h = host();
+    fs::remove_dir_all(h.cfg.daemon_proc_root.join("1")).unwrap();
+    let (_, message) = refused_checked(&h, TargetKind::Write, &[]);
+    assert_eq!(message, MSG_CHECK_INCOMPLETE);
+    // A socket table that cannot be read.
+    let mut h2 = host();
+    h2.cfg.net_unix = h2._tmp.path().join("missing");
+    let (_, message) = refused_checked(&h2, TargetKind::Write, &[]);
+    assert_eq!(message, MSG_CHECK_INCOMPLETE);
 }

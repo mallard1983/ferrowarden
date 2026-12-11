@@ -52,7 +52,7 @@ use russh::{ChannelMsg, Disconnect};
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
-use super::frame::{ExitStatus, FrameError, Request, ResponseDecoder, ResponseFrame};
+use super::frame::{ExitStatus, FrameError, Request, ResponseDecoder, ResponseFrame, TargetKind};
 use super::targets::Target;
 use super::{connect, Negotiated, Params, SshError, TargetClass};
 use crate::error::FerroError;
@@ -313,6 +313,15 @@ pub async fn run(
         env: Vec::new(),
         stdin: request.stdin,
         timeout_ms: wrapper_timeout_ms(opts.timeout),
+        kind: match key.access.class() {
+            KeyClass::Read => TargetKind::Read,
+            KeyClass::Write => TargetKind::Write,
+        },
+        protected: target
+            .protected_path_lines()
+            .into_iter()
+            .map(String::into_bytes)
+            .collect(),
     }
     .encode()
     .map_err(ExecError::Request)?;

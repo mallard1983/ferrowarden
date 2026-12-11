@@ -194,6 +194,11 @@ fn the_refused_names_are_pinned() {
             "TMPDIR",
             "USER",
             "LOGNAME",
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "CONTAINER_HOST",
+            "CONTAINER_CONNECTION",
+            "CONTAINERD_ADDRESS",
         ]
     );
     assert_eq!(

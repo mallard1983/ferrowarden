@@ -1,0 +1,843 @@
+use super::pattern::Comp;
+use super::*;
+use crate::exec_wrapper::sys;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+
+/// The paths an expansion found.
+fn expand(patterns: &[Pattern], root: &Path) -> Result<Vec<PathBuf>, Incomplete> {
+    expansion(patterns, root).map(|e| e.paths)
+}
+
+fn expand_with(
+    patterns: &[Pattern],
+    root: &Path,
+    limits: Limits,
+) -> Result<Vec<PathBuf>, Incomplete> {
+    expansion_with(patterns, root, limits).map(|e| e.paths)
+}
+
+fn pats(list: &[&str]) -> Vec<Pattern> {
+    list.iter()
+        .map(|p| parse(p.as_bytes()).unwrap_or_else(|| panic!("pattern {p} must parse")))
+        .collect()
+}
+
+fn comps(p: &str) -> Vec<Comp> {
+    parse(p.as_bytes()).expect("valid").comps().to_vec()
+}
+
+fn lit(s: &str) -> Comp {
+    Comp::Lit(s.to_string())
+}
+
+/// The found paths below `root`, sorted, as `/`-led strings.
+fn rel(root: &Path, found: Vec<PathBuf>) -> Vec<String> {
+    let mut v: Vec<String> = found
+        .iter()
+        .map(|p| format!("/{}", p.strip_prefix(root).expect("under root").display()))
+        .collect();
+    v.sort();
+    v
+}
+
+fn put(root: &Path, path: &str) {
+    let full = root.join(path);
+    fs::create_dir_all(full.parent().unwrap()).unwrap();
+    fs::write(full, b"x").unwrap();
+}
+
+fn mode(path: &Path, m: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(m)).unwrap();
+}
+
+fn is_root() -> bool {
+    sys::geteuid() == 0
+}
+
+/// The tree most expand tests use.
+fn tree() -> tempfile::TempDir {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    put(r, "opt/stacks/a/.env");
+    put(r, "opt/stacks/a/f");
+    put(r, "opt/stacks/b/.env");
+    fs::create_dir_all(r.join("opt/stacks/c")).unwrap();
+    put(r, "srv/secrets");
+    put(r, "srv/x/secrets/k");
+    put(r, "srv/y/z/secrets/k");
+    t
+}
+
+// ---- the pattern grammar ----
+
+#[test]
+fn pattern_valid() {
+    assert_eq!(
+        comps("/opt/stacks/*/.env"),
+        vec![lit("opt"), lit("stacks"), Comp::One, lit(".env")]
+    );
+    assert_eq!(
+        comps("/srv/**/secrets"),
+        vec![lit("srv"), Comp::Any, lit("secrets")]
+    );
+    // Empty components are dropped, as paths.rs does.
+    assert_eq!(comps("//opt//x/"), vec![lit("opt"), lit("x")]);
+    // Trailing `**` components are dropped.
+    assert_eq!(comps("/a/**"), vec![lit("a")]);
+    assert_eq!(comps("/a/**/**"), vec![lit("a")]);
+    assert_eq!(comps("/**/a/**"), vec![Comp::Any, lit("a")]);
+    assert_eq!(comps("/*"), vec![Comp::One]);
+    // Dots inside a name are fine.
+    assert_eq!(
+        comps("/.env/..x/y.."),
+        vec![lit(".env"), lit("..x"), lit("y..")]
+    );
+}
+
+#[test]
+fn pattern_invalid() {
+    for bad in [
+        "",
+        "x",
+        "a/b",
+        "*",
+        "/",
+        "//",
+        "/**",
+        "/**/**",
+        "/a/./b",
+        "/a/../b",
+        "/a/.",
+        "/a/..",
+        "/a/b*",
+        "/a/*b",
+        "/a/a*b",
+        "/a/***",
+        "/a/**b",
+        "/a/b**",
+        "/a\0b",
+        "/a\nb",
+        "/a\tb",
+        "/a\x7fb",
+        "/a\u{85}b",
+    ] {
+        assert!(parse(bad.as_bytes()).is_none(), "{bad:?} must be refused");
+    }
+    // Not UTF-8: paths.rs reads its patterns as text.
+    assert!(parse(b"/a/\xff").is_none());
+}
+
+#[test]
+fn pattern_length_limit() {
+    let ok = format!("/{}", "a".repeat(4095));
+    assert_eq!(ok.len(), 4096);
+    assert!(parse(ok.as_bytes()).is_some());
+    let long = format!("/{}", "a".repeat(4096));
+    assert!(parse(long.as_bytes()).is_none());
+}
+
+// ---- expand ----
+
+#[test]
+fn expand_literal() {
+    let t = tree();
+    let got = expand(&pats(&["/opt/stacks/a/.env"]), t.path()).unwrap();
+    assert_eq!(rel(t.path(), got), ["/opt/stacks/a/.env"]);
+    let none = expand(
+        &pats(&["/opt/stacks/a/missing", "/nope/x", "/opt/stacks/a/f/x"]),
+        t.path(),
+    )
+    .unwrap();
+    assert!(none.is_empty());
+}
+
+#[test]
+fn expand_names_a_directory() {
+    let t = tree();
+    let got = expand(&pats(&["/srv/x"]), t.path()).unwrap();
+    assert_eq!(rel(t.path(), got), ["/srv/x"]);
+}
+
+#[test]
+fn expand_star_includes_dotfiles() {
+    let t = tree();
+    let got = expand(&pats(&["/opt/stacks/a/*"]), t.path()).unwrap();
+    assert_eq!(
+        rel(t.path(), got),
+        ["/opt/stacks/a/.env", "/opt/stacks/a/f"]
+    );
+    let got = expand(&pats(&["/opt/stacks/*/.env"]), t.path()).unwrap();
+    assert_eq!(
+        rel(t.path(), got),
+        ["/opt/stacks/a/.env", "/opt/stacks/b/.env"]
+    );
+}
+
+#[test]
+fn expand_star_over_a_file_matches_nothing() {
+    let t = tree();
+    let got = expand(&pats(&["/opt/stacks/a/f/*"]), t.path()).unwrap();
+    assert!(got.is_empty());
+}
+
+#[test]
+fn expand_double_star_in_the_middle() {
+    let t = tree();
+    let got = expand(&pats(&["/srv/**/secrets"]), t.path()).unwrap();
+    assert_eq!(
+        rel(t.path(), got),
+        ["/srv/secrets", "/srv/x/secrets", "/srv/y/z/secrets"]
+    );
+}
+
+#[test]
+fn expand_double_star_at_the_start() {
+    let t = tree();
+    let got = expand(&pats(&["/**/.env"]), t.path()).unwrap();
+    assert_eq!(
+        rel(t.path(), got),
+        ["/opt/stacks/a/.env", "/opt/stacks/b/.env"]
+    );
+}
+
+#[test]
+fn expand_trailing_double_star_names_the_directory() {
+    let t = tree();
+    let got = expand(&pats(&["/srv/x/**"]), t.path()).unwrap();
+    assert_eq!(rel(t.path(), got), ["/srv/x"]);
+}
+
+#[test]
+fn expand_follows_a_symlinked_directory() {
+    let t = tree();
+    symlink(t.path().join("opt/stacks"), t.path().join("link")).unwrap();
+    let got = expand(&pats(&["/link/a/.env"]), t.path()).unwrap();
+    assert_eq!(rel(t.path(), got), ["/link/a/.env"]);
+    let got = expand(&pats(&["/link/*/.env"]), t.path()).unwrap();
+    assert_eq!(rel(t.path(), got), ["/link/a/.env", "/link/b/.env"]);
+}
+
+#[test]
+fn expand_double_star_follows_a_link_to_a_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    put(other.path(), "deep/.env");
+    symlink(other.path(), t.path().join("via")).unwrap();
+    let got = expand(&pats(&["/**/.env"]), t.path()).unwrap();
+    assert_eq!(rel(t.path(), got), ["/via/deep/.env"]);
+}
+
+#[test]
+fn expand_ends_on_a_symlink_loop() {
+    let t = tree();
+    // opt/stacks/a/up -> opt/stacks, and a link to the root itself.
+    symlink(
+        t.path().join("opt/stacks"),
+        t.path().join("opt/stacks/a/up"),
+    )
+    .unwrap();
+    symlink(t.path(), t.path().join("srv/again")).unwrap();
+    let got = expand(&pats(&["/**/.env"]), t.path()).unwrap();
+    let got = rel(t.path(), got);
+    assert!(got.contains(&"/opt/stacks/a/.env".to_string()), "{got:?}");
+    // A link that never ends is not an error and not a result.
+    symlink(t.path().join("self"), t.path().join("self")).unwrap();
+    assert!(expand(&pats(&["/**/.env"]), t.path()).is_ok());
+    assert!(expand(&pats(&["/self"]), t.path()).unwrap().is_empty());
+}
+
+#[test]
+fn expand_dangling_link_is_not_a_result() {
+    let t = tree();
+    symlink(
+        t.path().join("gone"),
+        t.path().join("opt/stacks/a/dangling"),
+    )
+    .unwrap();
+    let got = expand(&pats(&["/opt/stacks/a/*"]), t.path()).unwrap();
+    assert_eq!(
+        rel(t.path(), got),
+        ["/opt/stacks/a/.env", "/opt/stacks/a/f"]
+    );
+}
+
+#[test]
+fn expand_searchable_but_unlistable_directory_is_incomplete() {
+    if is_root() {
+        return;
+    }
+    let t = tree();
+    let d = t.path().join("locked");
+    fs::create_dir_all(d.join("inner")).unwrap();
+    mode(&d, 0o311);
+    let star = expand(&pats(&["/locked/*"]), t.path());
+    let any = expand(&pats(&["/locked/**/x"]), t.path());
+    // A literal name through it can still be opened, and is found.
+    let lit_found = expand(&pats(&["/locked/inner"]), t.path());
+    mode(&d, 0o700);
+    assert_eq!(star, Err(Incomplete));
+    assert_eq!(any, Err(Incomplete));
+    assert_eq!(rel(t.path(), lit_found.unwrap()), ["/locked/inner"]);
+}
+
+#[test]
+fn expand_unsearchable_directory_hides_what_is_below() {
+    if is_root() {
+        return;
+    }
+    let t = tree();
+    let d = t.path().join("sealed");
+    put(t.path(), "sealed/x");
+    mode(&d, 0o000);
+    let lit_ = expand(&pats(&["/sealed/x"]), t.path());
+    let star = expand(&pats(&["/sealed/*"]), t.path());
+    let any = expand(&pats(&["/sealed/**/x"]), t.path());
+    let top = expand(&pats(&["/*/x"]), t.path());
+    let named = expand(&pats(&["/sealed"]), t.path());
+    mode(&d, 0o700);
+    assert!(lit_.unwrap().is_empty());
+    assert!(star.unwrap().is_empty());
+    assert!(any.unwrap().is_empty());
+    // Only `srv/x` matches; nothing comes from under `sealed`.
+    assert_eq!(rel(t.path(), top.unwrap()), ["/srv/x"]);
+    // The directory itself is reachable by path; first_open judges it.
+    assert_eq!(rel(t.path(), named.unwrap()), ["/sealed"]);
+}
+
+#[test]
+fn expand_entry_bound_is_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    for i in 0..50 {
+        put(t.path(), &format!("d/f{i}"));
+    }
+    let small = Limits {
+        max_entries: 10,
+        ..Limits::DEFAULT
+    };
+    assert_eq!(
+        expand_with(&pats(&["/d/*"]), t.path(), small),
+        Err(Incomplete)
+    );
+    let big = Limits {
+        max_entries: 1000,
+        ..Limits::DEFAULT
+    };
+    assert_eq!(
+        expand_with(&pats(&["/d/*"]), t.path(), big).unwrap().len(),
+        50
+    );
+}
+
+#[test]
+fn expand_entry_bound_counts_all_patterns() {
+    let t = tempfile::tempdir().unwrap();
+    for i in 0..8 {
+        put(t.path(), &format!("d/f{i}"));
+    }
+    let limits = Limits {
+        max_entries: 30,
+        ..Limits::DEFAULT
+    };
+    let one = pats(&["/d/*"]);
+    assert!(expand_with(&one, t.path(), limits).is_ok());
+    let many = pats(&["/d/*", "/d/*", "/d/*", "/d/*"]);
+    assert_eq!(expand_with(&many, t.path(), limits), Err(Incomplete));
+}
+
+#[test]
+fn expand_depth_bound_is_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    put(t.path(), "a/b/c/d/e/f/g/h/x");
+    let shallow = Limits {
+        max_depth: 3,
+        ..Limits::DEFAULT
+    };
+    assert_eq!(
+        expand_with(&pats(&["/**/x"]), t.path(), shallow),
+        Err(Incomplete)
+    );
+    assert_eq!(
+        expand_with(&pats(&["/a/b/c/d/e/f/g/h/x"]), t.path(), shallow),
+        Err(Incomplete)
+    );
+    let found = expand(&pats(&["/**/x"]), t.path()).unwrap();
+    assert_eq!(rel(t.path(), found), ["/a/b/c/d/e/f/g/h/x"]);
+}
+
+#[test]
+fn expand_timeout_is_incomplete() {
+    let t = tree();
+    let zero = Limits {
+        timeout: Duration::ZERO,
+        ..Limits::DEFAULT
+    };
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(
+        expand_with(&pats(&["/**/.env"]), t.path(), zero),
+        Err(Incomplete)
+    );
+}
+
+#[test]
+fn expand_deduplicates_across_patterns() {
+    let t = tree();
+    let got = expand(
+        &pats(&["/opt/stacks/a/.env", "/opt/stacks/*/.env", "/**/.env"]),
+        t.path(),
+    )
+    .unwrap();
+    assert_eq!(
+        rel(t.path(), got),
+        ["/opt/stacks/a/.env", "/opt/stacks/b/.env"]
+    );
+}
+
+// ---- first_open ----
+
+#[test]
+fn first_open_files() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let open = t.path().join("open");
+    let shut = t.path().join("shut");
+    fs::write(&open, b"x").unwrap();
+    fs::write(&shut, b"x").unwrap();
+    mode(&open, 0o600);
+    mode(&shut, 0o000);
+    assert_eq!(first_open(std::slice::from_ref(&shut)), Ok(None));
+    assert_eq!(first_open(&[shut.clone(), open.clone()]), Ok(Some(1)));
+    assert_eq!(first_open(&[open, shut]), Ok(Some(0)));
+    assert_eq!(first_open(&[]), Ok(None));
+}
+
+#[test]
+fn first_open_directories() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let rw = t.path().join("rw");
+    let search = t.path().join("search");
+    let list = t.path().join("list");
+    let shut = t.path().join("shut");
+    for d in [&rw, &search, &list, &shut] {
+        fs::create_dir(d).unwrap();
+    }
+    mode(&rw, 0o700);
+    // Searchable but not readable: names under it can still be opened.
+    mode(&search, 0o311);
+    // Readable but not searchable.
+    mode(&list, 0o477);
+    mode(&shut, 0o000);
+    let r = |p: &PathBuf| first_open(std::slice::from_ref(p));
+    let (a, b, c, d) = (r(&rw), r(&search), r(&list), r(&shut));
+    for p in [&rw, &search, &list, &shut] {
+        mode(p, 0o700);
+    }
+    assert_eq!(a, Ok(Some(0)));
+    assert_eq!(b, Ok(Some(0)));
+    assert_eq!(c, Ok(Some(0)));
+    assert_eq!(d, Ok(None));
+}
+
+#[test]
+fn first_open_vanished_and_unreachable_are_not_open() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let sealed = t.path().join("sealed");
+    put(t.path(), "sealed/f");
+    let missing = t.path().join("missing");
+    let under_file = t.path().join("sealed/f/x");
+    let inside = sealed.join("f");
+    mode(&sealed, 0o000);
+    let got = first_open(&[missing, under_file, inside]);
+    mode(&sealed, 0o700);
+    assert_eq!(got, Ok(None));
+}
+
+#[test]
+fn first_open_does_not_open_a_fifo() {
+    // A FIFO with nobody on the other end would block `open`.
+    let t = tempfile::tempdir().unwrap();
+    let f = t.path().join("fifo");
+    let c = CString::new(f.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    assert_eq!(first_open(&[f]), Ok(Some(0)));
+}
+
+// ---- ids ----
+
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, text).unwrap();
+    p
+}
+
+#[test]
+fn ids_by_name_and_by_uid() {
+    let t = tempfile::tempdir().unwrap();
+    let su = write(
+        t.path(),
+        "subuid",
+        "other:300000:1000\nalice:100000:65536\n\n1000:200000:10\nalice:500000:5\n",
+    );
+    let sg = write(t.path(), "subgid", "alice:700000:100\n");
+    let got = ids(1000, b"alice", &[1000, 27], &su, &sg).unwrap();
+    assert_eq!(
+        got,
+        Ids::from_ranges(
+            vec![
+                (1000, 1001),
+                (100000, 165536),
+                (200000, 200010),
+                (500000, 500005)
+            ],
+            vec![(1000, 1001), (27, 28), (700000, 700100)],
+        )
+    );
+    assert!(got.has_uid(1000) && got.has_uid(100000) && got.has_uid(165535));
+    assert!(!got.has_uid(165536) && !got.has_uid(99999) && !got.has_uid(300000));
+    assert!(got.has_gid(27) && got.has_gid(700099) && !got.has_gid(700100));
+}
+
+#[test]
+fn ids_other_user_only() {
+    let t = tempfile::tempdir().unwrap();
+    let su = write(t.path(), "subuid", "bob:100000:65536\n");
+    let sg = write(t.path(), "subgid", "bob:100000:65536\n");
+    let got = ids(1000, b"alice", &[1000], &su, &sg).unwrap();
+    assert!(!got.has_uid(100000));
+    assert!(!got.has_gid(100000));
+}
+
+#[test]
+fn ids_missing_files_have_no_ranges() {
+    let t = tempfile::tempdir().unwrap();
+    let got = ids(
+        1000,
+        b"alice",
+        &[5],
+        &t.path().join("no-subuid"),
+        &t.path().join("no-subgid"),
+    )
+    .unwrap();
+    assert_eq!(got, Ids::from_ranges(vec![(1000, 1001)], vec![(5, 6)]));
+}
+
+#[test]
+fn ids_malformed_is_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    let ok = write(t.path(), "ok", "alice:1:2\n");
+    for (i, bad) in [
+        "alice:1\n",
+        "alice:1:2:3\n",
+        "alice:x:2\n",
+        "alice:1:-2\n",
+        "alice:1:\n",
+        "alice::2\n",
+        "alice:1:2\nbob:zz:1\n",
+        "alice:18446744073709551615:2\n",
+        "alice:99999999999999999999:1\n",
+        "# comment\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = write(t.path(), &format!("bad{i}"), bad);
+        assert_eq!(ids(1, b"alice", &[], &p, &ok), Err(Incomplete), "{bad:?}");
+        assert_eq!(ids(1, b"alice", &[], &ok, &p), Err(Incomplete), "{bad:?}");
+    }
+}
+
+#[test]
+fn ids_unreadable_or_huge_file_is_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    let ok = write(t.path(), "ok", "alice:1:2\n");
+    // A directory where the file should be.
+    let dir = t.path().join("dir");
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(ids(1, b"alice", &[], &dir, &ok), Err(Incomplete));
+    let big = write(t.path(), "big", &"x".repeat(MAX_SUBID_BYTES as usize + 1));
+    assert_eq!(ids(1, b"alice", &[], &big, &ok), Err(Incomplete));
+}
+
+#[test]
+fn groups_of_the_current_user() {
+    // SAFETY: getgid has no preconditions and cannot fail.
+    let gid = unsafe { libc::getgid() };
+    let name = sys::account(sys::getuid())
+        .expect("the test user has an account")
+        .name;
+    let got = groups_of(&name, gid).unwrap();
+    assert!(got.contains(&gid), "{got:?}");
+    assert_eq!(groups_of(b"bad\0name", gid), Err(Incomplete));
+}
+
+// ---- first_reachable_by ----
+
+/// Ids that name none of the ids of the files a test creates.
+fn nobody() -> Ids {
+    Ids::from_ranges(
+        vec![(4_000_000_000, 4_000_000_001)],
+        vec![(4_000_000_000, 4_000_000_001)],
+    )
+}
+
+fn file(dir: &Path, name: &str, m: u32) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, b"x").unwrap();
+    mode(&p, m);
+    p
+}
+
+#[test]
+fn reachable_by_the_owner() {
+    let t = tempfile::tempdir().unwrap();
+    let f = file(t.path(), "f", 0o600);
+    let me = u64::from(sys::getuid());
+    let ids = Ids::from_ranges(vec![(me, me + 1)], vec![]);
+    assert_eq!(first_reachable_by(&[f], &ids), Ok(Some(0)));
+}
+
+#[test]
+fn reachable_by_mode_bits() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let private = file(t.path(), "private", 0o600);
+    let other = file(t.path(), "other", 0o604);
+    let group = file(t.path(), "group", 0o640);
+    let gid = u64::from(fs::metadata(&group).unwrap().gid());
+    let in_group = Ids::from_ranges(vec![(4_000_000_000, 4_000_000_001)], vec![(gid, gid + 1)]);
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&private), &nobody()),
+        Ok(None)
+    );
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&other), &nobody()),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&group), &nobody()),
+        Ok(None)
+    );
+    assert_eq!(first_reachable_by(&[group], &in_group), Ok(Some(0)));
+    // The group is in the set, but the file gives its group nothing.
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&private), &in_group),
+        Ok(None)
+    );
+    // The index is that of the first reachable path.
+    let list = [private.clone(), private, other];
+    assert_eq!(first_reachable_by(&list, &nobody()), Ok(Some(2)));
+}
+
+#[test]
+fn reachable_by_the_owner_of_a_directory_above() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let f = file(t.path(), "f", 0o600);
+    let me = u64::from(sys::getuid());
+    let mine = Ids::from_ranges(vec![(me, me + 1)], vec![]);
+    // The file's own owner is me, so use a subdirectory of someone else's:
+    // `/` is owned by root, which is what this set names.
+    let root_only = Ids::from_ranges(vec![(0, 1)], vec![]);
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&f), &root_only),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&f), &mine),
+        Ok(Some(0))
+    );
+    assert_eq!(first_reachable_by(&[f], &nobody()), Ok(None));
+}
+
+#[test]
+fn reachable_resolves_links() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let f = file(t.path(), "f", 0o604);
+    let l = t.path().join("l");
+    symlink(&f, &l).unwrap();
+    // A link's own mode is 0777; the target's is what counts.
+    let private = file(t.path(), "p", 0o600);
+    let lp = t.path().join("lp");
+    symlink(&private, &lp).unwrap();
+    assert_eq!(first_reachable_by(&[l], &nobody()), Ok(Some(0)));
+    assert_eq!(first_reachable_by(&[lp], &nobody()), Ok(None));
+}
+
+#[test]
+fn reachable_skips_what_vanished_and_fails_on_the_unreadable() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let gone = t.path().join("gone");
+    let f = file(t.path(), "f", 0o604);
+    assert_eq!(first_reachable_by(&[gone, f], &nobody()), Ok(Some(1)));
+    let sealed = t.path().join("sealed");
+    fs::create_dir(&sealed).unwrap();
+    let inner = file(&sealed, "x", 0o600);
+    mode(&sealed, 0o000);
+    let got = first_reachable_by(&[inner], &nobody());
+    mode(&sealed, 0o700);
+    assert_eq!(got, Err(Incomplete));
+}
+
+#[test]
+fn reachable_directory_mode_and_default_acl_query() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("d");
+    fs::create_dir(&d).unwrap();
+    mode(&d, 0o705);
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&d), &nobody()),
+        Ok(Some(0))
+    );
+    mode(&d, 0o700);
+    // The attribute may or may not be supported where the test runs; either
+    // way the answer is the same: nothing is granted.
+    assert_eq!(first_reachable_by(&[d], &nobody()), Ok(None));
+}
+
+// ---- ACL attributes ----
+
+fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+    let mut b = 2u32.to_le_bytes().to_vec();
+    for &(tag, perm, id) in entries {
+        b.extend(tag.to_le_bytes());
+        b.extend(perm.to_le_bytes());
+        b.extend(id.to_le_bytes());
+    }
+    b
+}
+
+fn ids_1000_and_group_50() -> Ids {
+    Ids::from_ranges(vec![(1000, 1001), (100000, 100010)], vec![(50, 51)])
+}
+
+const NONE: u32 = 0xffff_ffff;
+
+#[test]
+fn acl_user_entry() {
+    let i = ids_1000_and_group_50();
+    let base = [
+        (0x01, 6, NONE),
+        (0x04, 0, NONE),
+        (0x10, 7, NONE),
+        (0x20, 0, NONE),
+    ];
+    let mut e = base.to_vec();
+    assert_eq!(acl_reaches(&acl(&e), &i), Ok(false));
+    e.push((0x02, 4, 1000));
+    assert_eq!(acl_reaches(&acl(&e), &i), Ok(true));
+    let mut e = base.to_vec();
+    e.push((0x02, 4, 100005));
+    assert_eq!(acl_reaches(&acl(&e), &i), Ok(true));
+    let mut e = base.to_vec();
+    e.push((0x02, 4, 1001));
+    assert_eq!(acl_reaches(&acl(&e), &i), Ok(false));
+    let mut e = base.to_vec();
+    e.push((0x02, 0, 1000));
+    assert_eq!(acl_reaches(&acl(&e), &i), Ok(false));
+}
+
+#[test]
+fn acl_group_entry() {
+    let i = ids_1000_and_group_50();
+    assert_eq!(acl_reaches(&acl(&[(0x08, 1, 50)]), &i), Ok(true));
+    assert_eq!(acl_reaches(&acl(&[(0x08, 1, 51)]), &i), Ok(false));
+    assert_eq!(acl_reaches(&acl(&[(0x08, 0, 50)]), &i), Ok(false));
+    // A user entry for an id that is only a group id grants nothing.
+    assert_eq!(acl_reaches(&acl(&[(0x02, 7, 50)]), &i), Ok(false));
+    assert_eq!(acl_reaches(&acl(&[(0x08, 7, 1000)]), &i), Ok(false));
+    // A later matching entry is found.
+    assert_eq!(
+        acl_reaches(&acl(&[(0x08, 7, 1), (0x02, 7, 2), (0x08, 4, 50)]), &i),
+        Ok(true)
+    );
+}
+
+#[test]
+fn acl_malformed_is_incomplete() {
+    let i = ids_1000_and_group_50();
+    assert_eq!(acl_reaches(&[], &i), Err(Incomplete));
+    assert_eq!(acl_reaches(&[2, 0, 0], &i), Err(Incomplete));
+    // Wrong version.
+    let mut v = acl(&[(0x02, 4, 1000)]);
+    v[0] = 1;
+    assert_eq!(acl_reaches(&v, &i), Err(Incomplete));
+    // A cut-off entry.
+    let mut v = acl(&[(0x02, 4, 1000)]);
+    v.pop();
+    assert_eq!(acl_reaches(&v, &i), Err(Incomplete));
+    // An unknown tag.
+    assert_eq!(acl_reaches(&acl(&[(0x40, 4, 1000)]), &i), Err(Incomplete));
+    // Header only: no entries, nothing granted.
+    assert_eq!(acl_reaches(&acl(&[]), &i), Ok(false));
+}
+
+#[test]
+fn xattr_of_a_plain_file_is_none_or_a_valid_acl() {
+    let t = tempfile::tempdir().unwrap();
+    let f = file(t.path(), "f", 0o600);
+    // Depending on the file system: no attribute, or a minimal ACL.
+    match xattr(&f, "system.posix_acl_access").unwrap() {
+        None => {}
+        Some(b) => assert!(acl_reaches(&b, &nobody()).is_ok()),
+    }
+    assert_eq!(
+        xattr(&f, "system.posix_acl_default").unwrap().map(|_| ()),
+        None
+    );
+}
+
+#[test]
+fn a_directory_the_run_user_cannot_search_is_reported_for_the_subid_check() {
+    if is_root() {
+        return;
+    }
+    // `app` is the run user's own but mode 0: the run user cannot search
+    // it, yet its subordinate IDs (or `podman unshare`) may own what is in
+    // it. The walk must name it, so the subid check can look at it.
+    let t = tempfile::tempdir().unwrap();
+    let app = t.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join(".env"), b"x").unwrap();
+    mode(&app, 0o000);
+    for p in ["/app/.env", "/**/.env", "/*/.env"] {
+        let got = expansion(&pats(&[p]), t.path()).unwrap();
+        assert!(got.paths.is_empty(), "{p}");
+        assert_eq!(got.blocked, vec![app.clone()], "{p}");
+    }
+    let me = u64::from(sys::getuid());
+    let mine = Ids::from_ranges(vec![(me, me + 1)], vec![]);
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&app), &mine),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        first_reachable_by(std::slice::from_ref(&app), &nobody()),
+        Ok(None)
+    );
+    // A pattern that does not lead into it does not report it.
+    let got = expansion(&pats(&["/other/.env"]), t.path()).unwrap();
+    assert!(got.blocked.is_empty());
+    mode(&app, 0o700);
+}

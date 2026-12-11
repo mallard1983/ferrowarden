@@ -12,6 +12,8 @@ fn sample_request() -> Request {
         ],
         stdin: Zeroizing::new(b"hello\0binary\xff".to_vec()),
         timeout_ms: 120_000,
+        kind: TargetKind::Write,
+        protected: Vec::new(),
     }
 }
 
@@ -95,6 +97,8 @@ fn minimal_request_round_trips() {
         env: vec![],
         stdin: Zeroizing::new(vec![]),
         timeout_ms: 1,
+        kind: TargetKind::Write,
+        protected: Vec::new(),
     };
     assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
 }
@@ -182,15 +186,16 @@ fn bad_magic_and_version_are_refused() {
 #[test]
 fn request_unknown_tags_follow_the_top_bit_rule() {
     let mut body = field(tag::ARGV, b"/bin/true");
-    body.extend(field(0x06, b"reserved for a ticket"));
+    body.extend(field(0x08, b"reserved for a ticket"));
     assert!(matches!(
         decode_req(&raw_request(&body)),
-        Err(FrameError::UnknownRequiredTag { tag: 0x06 })
+        Err(FrameError::UnknownRequiredTag { tag: 0x08 })
     ));
 
     // The same field with the optional bit is ignored.
     let mut body = field(tag::ARGV, b"/bin/true");
     body.extend(field(tag::TIMEOUT_MS, &1000u64.to_be_bytes()));
+    body.extend(field(tag::KIND, &[1]));
     body.extend(field(0x85, b"advice"));
     let req = decode_req(&raw_request(&body)).unwrap();
     assert_eq!(req.argv, vec![b"/bin/true".to_vec()]);
@@ -516,21 +521,23 @@ fn a_request_over_the_body_limit_is_refused_by_its_size_alone() {
         max_body: 1024,
         ..RequestLimits::default()
     };
-    // The body: an argv field (6), a stdin field (5 and the value) and the
-    // timeout field (13).
+    // The body: an argv field (6), a stdin field (5 and the value), the
+    // timeout field (13) and the kind field (6).
     let at_limit = Request {
         argv: vec![b"x".to_vec()],
         cwd: None,
         env: Vec::new(),
-        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5 - 13]),
+        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5 - 13 - 6]),
         timeout_ms: 1000,
+        kind: TargetKind::Write,
+        protected: Vec::new(),
     };
     assert_eq!(
         at_limit.encode_with(&limits).unwrap().len(),
         HEADER_LEN + 4 + 1024
     );
     let over = Request {
-        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5 - 13 + 1]),
+        stdin: Zeroizing::new(vec![b'a'; 1024 - 6 - 5 - 13 - 6 + 1]),
         ..at_limit
     };
     assert!(matches!(
@@ -767,11 +774,92 @@ fn random_and_mutated_input_never_panics() {
     }
 }
 
-/// The body of a valid request with only the timeout field set.
+/// The body of a valid request with only the required fields: argv, this
+/// timeout and the kind.
 fn body_with_timeout(value: &[u8]) -> Vec<u8> {
     let mut body = field(tag::ARGV, b"/bin/true");
     body.extend(field(tag::TIMEOUT_MS, value));
+    body.extend(field(tag::KIND, &[0]));
     body
+}
+
+#[test]
+fn the_kind_is_a_required_field_of_one_known_byte() {
+    let mut body = field(tag::ARGV, b"/bin/true");
+    body.extend(field(tag::TIMEOUT_MS, &1000u64.to_be_bytes()));
+    // Absent: refused, so an older sender's request never runs without it.
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::MissingField {
+            what: "request kind"
+        })
+    ));
+    for (byte, kind) in [(0u8, TargetKind::Read), (1, TargetKind::Write)] {
+        let mut b = body.clone();
+        b.extend(field(tag::KIND, &[byte]));
+        assert_eq!(decode_req(&raw_request(&b)).unwrap().kind, kind);
+        let mut req = sample_request();
+        req.kind = kind;
+        assert_eq!(decode_req(&req.encode().unwrap()).unwrap().kind, kind);
+    }
+    // Another value, another width, or twice.
+    for value in [&[2u8][..], &[255], &[], &[0, 0]] {
+        let mut b = body.clone();
+        b.extend(field(tag::KIND, value));
+        assert!(
+            matches!(
+                decode_req(&raw_request(&b)),
+                Err(FrameError::Malformed { what: "kind" })
+            ),
+            "{value:?}"
+        );
+    }
+    let mut b = body.clone();
+    b.extend(field(tag::KIND, &[0]));
+    b.extend(field(tag::KIND, &[1]));
+    assert!(matches!(
+        decode_req(&raw_request(&b)),
+        Err(FrameError::DuplicateField { tag: 0x06 })
+    ));
+}
+
+#[test]
+fn protected_patterns_round_trip_within_their_limits() {
+    let mut req = sample_request();
+    req.protected = vec![b"/opt/stacks/*/.env".to_vec(), b"/srv/**/secrets".to_vec()];
+    let back = decode_req(&req.encode().unwrap()).unwrap();
+    assert_eq!(back.protected, req.protected);
+    assert!(sample_request().protected.is_empty());
+
+    // As many as the limit, each as long as a path.
+    req.protected = vec![vec![b'/'; MAX_PROTECTED_LEN]; MAX_PROTECTED];
+    assert_eq!(
+        decode_req(&req.encode().unwrap()).unwrap().protected.len(),
+        MAX_PROTECTED
+    );
+
+    // One more, on encode and on the wire.
+    req.protected.push(b"/x".to_vec());
+    assert!(matches!(req.encode(), Err(FrameError::TooMany { .. })));
+    let mut body = body_with_timeout(&1000u64.to_be_bytes());
+    for _ in 0..=MAX_PROTECTED {
+        body.extend(field(tag::PROTECTED, b"/x"));
+    }
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::TooMany { .. })
+    ));
+
+    // Relative, empty, too long, or with a NUL.
+    let long = vec![b'/'; MAX_PROTECTED_LEN + 1];
+    for bad in [&b"etc/x"[..], b"", &long, b"/a\0b".as_slice()] {
+        let mut req = sample_request();
+        req.protected = vec![bad.to_vec()];
+        assert!(req.encode().is_err(), "{bad:?}");
+        let mut body = body_with_timeout(&1000u64.to_be_bytes());
+        body.extend(field(tag::PROTECTED, bad));
+        assert!(decode_req(&raw_request(&body)).is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -879,6 +967,8 @@ fn mutated_requests_never_panic_the_reader() {
             env: vec![],
             stdin: Zeroizing::new(vec![]),
             timeout_ms: 1,
+            kind: TargetKind::Write,
+            protected: Vec::new(),
         }
         .encode()
         .unwrap()
