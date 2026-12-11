@@ -199,7 +199,19 @@ fn remove_leftover(path: &Path) -> Result<(), RunDirError> {
     };
     let result = if meta.is_dir() {
         // data-inventory: exec-run-dir
-        fs::remove_dir_all(path)
+        match fs::remove_dir_all(path) {
+            // A run can leave directories it took its own rights away from
+            // (`chmod 500`, or a Go module cache, which is read-only by
+            // design): nothing can be unlinked in them. They are the run
+            // user's, as is this process, so their rights are given back,
+            // and the removal is tried once more.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                make_removable(path);
+                // data-inventory: exec-run-dir
+                fs::remove_dir_all(path)
+            }
+            other => other,
+        }
     } else {
         // data-inventory: exec-run-dir
         fs::remove_file(path)
@@ -208,6 +220,32 @@ fn remove_leftover(path: &Path) -> Result<(), RunDirError> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(RunDirError),
+    }
+}
+
+/// Gives every directory in the tree at `root` mode 0700, so that it can be
+/// listed and what is in it unlinked. Links are not followed (a link's mode
+/// is never changed, and a directory is only entered by its real entry), and
+/// the walk keeps its own list rather than recursing, so a deep tree cannot
+/// exhaust the stack. Failures are left to the removal that follows, which
+/// reports them.
+fn make_removable(root: &Path) {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            _ => continue,
+        }
+        // data-inventory: exec-run-dir
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(entry.path());
+            }
+        }
     }
 }
 

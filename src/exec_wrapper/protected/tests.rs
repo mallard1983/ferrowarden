@@ -841,3 +841,104 @@ fn a_directory_the_run_user_cannot_search_is_reported_for_the_subid_check() {
     assert!(got.blocked.is_empty());
     mode(&app, 0o700);
 }
+
+// ---- the effective write of an access ACL ----
+
+/// An access ACL: owner rw, owning group `group`, `extra`, a mask of `mask`
+/// and "other" `other`.
+fn access_acl(group: u16, mask: u16, other: u16, extra: &[(u16, u16, u32)]) -> Vec<u8> {
+    let mut e = vec![(0x01, 6, NONE), (0x04, group, NONE)];
+    e.extend_from_slice(extra);
+    e.extend([(0x10, mask, NONE), (0x20, other, NONE)]);
+    acl(&e)
+}
+
+#[test]
+fn acl_named_user_with_write_is_limited_by_a_read_only_mask() {
+    let i = ids_1000_and_group_50();
+    let user = [(0x02, 2, 1000)];
+    assert_eq!(
+        acl_write_reaches(&access_acl(4, 4, 0, &user), &i, 7),
+        Ok(false)
+    );
+    assert_eq!(
+        acl_write_reaches(&access_acl(4, 6, 0, &user), &i, 7),
+        Ok(true)
+    );
+}
+
+#[test]
+fn acl_owning_group_is_its_entry_not_the_mask() {
+    let i = ids_1000_and_group_50();
+    // The mask is rw because a named user (not one of the IDs) has write;
+    // the IDs match only the owning group, which is read-only.
+    let other_user = [(0x02, 6, 2000)];
+    assert_eq!(
+        acl_write_reaches(&access_acl(4, 6, 0, &other_user), &i, 50),
+        Ok(false)
+    );
+    // The same group entry with write, within the mask.
+    assert_eq!(
+        acl_write_reaches(&access_acl(2, 6, 0, &other_user), &i, 50),
+        Ok(true)
+    );
+    // Not their group: the entry does not apply.
+    assert_eq!(
+        acl_write_reaches(&access_acl(6, 6, 0, &other_user), &i, 51),
+        Ok(false)
+    );
+}
+
+#[test]
+fn acl_named_group_with_write_and_mask_write_reaches() {
+    let i = ids_1000_and_group_50();
+    assert_eq!(
+        acl_write_reaches(&access_acl(4, 6, 0, &[(0x08, 2, 50)]), &i, 7),
+        Ok(true)
+    );
+    assert_eq!(
+        acl_write_reaches(&access_acl(4, 4, 0, &[(0x08, 2, 50)]), &i, 7),
+        Ok(false)
+    );
+    assert_eq!(
+        acl_write_reaches(&access_acl(4, 6, 0, &[(0x08, 2, 51)]), &i, 7),
+        Ok(false)
+    );
+}
+
+#[test]
+fn acl_other_write_reaches_whatever_the_mask() {
+    let i = ids_1000_and_group_50();
+    assert_eq!(
+        acl_write_reaches(&access_acl(4, 4, 2, &[]), &i, 7),
+        Ok(true)
+    );
+    assert_eq!(
+        acl_write_reaches(&access_acl(4, 4, 4, &[]), &i, 7),
+        Ok(false)
+    );
+}
+
+#[test]
+fn acl_without_a_mask_limits_nothing() {
+    let i = ids_1000_and_group_50();
+    let no_mask = acl(&[
+        (0x01, 6, NONE),
+        (0x02, 2, 1000),
+        (0x04, 4, NONE),
+        (0x20, 0, NONE),
+    ]);
+    assert_eq!(acl_write_reaches(&no_mask, &i, 7), Ok(true));
+}
+
+#[test]
+fn acl_write_malformed_or_unknown_tag_is_incomplete() {
+    let i = ids_1000_and_group_50();
+    assert_eq!(acl_write_reaches(&[], &i, 7), Err(Incomplete));
+    assert_eq!(acl_write_reaches(&[2, 0, 0, 0, 1], &i, 7), Err(Incomplete));
+    assert_eq!(acl_write_reaches(&[3, 0, 0, 0], &i, 7), Err(Incomplete));
+    assert_eq!(
+        acl_write_reaches(&access_acl(4, 6, 0, &[(0x40, 2, 1)]), &i, 7),
+        Err(Incomplete)
+    );
+}

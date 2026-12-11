@@ -147,7 +147,8 @@ fn sticky_writable_ancestor_passes_for_a_child_it_does_not_own() {
     // The real /tmp: root's, sticky, writable by all.
     let md = fs::metadata("/tmp").unwrap();
     assert!(md.mode() & STICKY != 0 && md.mode() & WRITE_OTHER != 0);
-    let t = tempfile::tempdir().unwrap();
+    // In /tmp itself, not where $TMPDIR points.
+    let t = tempfile::tempdir_in("/tmp").unwrap();
     let path = t.path().to_str().unwrap().to_string();
     // The tempdir is tester's, which these IDs do not include: passes.
     assert_eq!(first_changeable(&[pb(&path)], &[], &ids_none()), Ok(None));
@@ -366,7 +367,9 @@ fn acl_write_for_an_id_is_changeable() {
 }
 
 #[test]
-fn default_acl_of_a_directory_counts() {
+fn default_acl_of_a_directory_does_not_count() {
+    // It governs what is created below, which needs write on the directory
+    // itself, and that is checked on its own.
     let t = tree();
     let d = t.path().join("a/b");
     if !set_acl(
@@ -376,8 +379,38 @@ fn default_acl_of_a_directory_counts() {
     ) {
         return;
     }
+    assert_eq!(run(t.path(), &["/a"], &[], &ids_none()), Ok(None));
+}
+
+#[test]
+fn a_read_only_mask_limits_a_named_user_with_write() {
+    let t = tree();
+    let f = t.path().join("a/b/f");
+    // The named user is one of the IDs (`FAR`). The mask (7 in `acl`) is the
+    // group bits; make it read-only.
+    let mut v = acl(&[(0x02, 2, 4_000_000)]);
+    // The mask entry is the one before the last (sorted by tag).
+    let at = v.len() - 16 + 2;
+    v[at] = 4;
+    if !set_acl(&f, "system.posix_acl_access", &v) {
+        return;
+    }
+    assert_eq!(run(t.path(), &["/a"], &[], &ids_none()), Ok(None));
+}
+
+#[test]
+fn the_group_bits_are_the_mask_not_the_owning_groups_rights() {
+    let t = tree();
+    let f = t.path().join("a/b/f");
+    // The owning group has read and execute only; a named user that is not
+    // one of the IDs has write, which makes the mask (the file's group bits)
+    // rwx. The IDs match only the owning group.
+    if !set_acl(&f, "system.posix_acl_access", &acl(&[(0x02, 2, 3_000_000)])) {
+        return;
+    }
     assert_eq!(
-        run(t.path(), &["/a"], &[], &ids_none()),
-        Ok(Some(pb("/a/b")))
+        run(t.path(), &["/a"], &[], &ids_with_gid()),
+        Ok(None),
+        "the IDs match only the owning group"
     );
 }

@@ -44,8 +44,6 @@ pub(super) const MAX_SYMLINKS: usize = 40;
 const WRITE_OTHER: u32 = 0o002;
 const WRITE_GROUP: u32 = 0o020;
 const STICKY: u32 = 0o1000;
-/// The write bit of an ACL entry's permission.
-const ACL_WRITE: u16 = 2;
 
 /// The limits of one check. Tests pass small ones.
 #[derive(Debug, Clone, Copy)]
@@ -135,22 +133,20 @@ impl Check<'_> {
     }
 
     /// Whether any write permission of the (not symlink) entry reaches the
-    /// IDs: mode bits, or an ACL entry (for a directory, its default ACL
-    /// too: what it hands down).
+    /// IDs. With an access ACL its group bits are the mask, so the ACL is
+    /// worked out entry by entry (and "other" counts as in the mode);
+    /// without one the mode bits decide. A default ACL is not asked: it
+    /// governs what is created below a directory, which needs write on the
+    /// directory itself, and that is this check.
     fn writable(&self, logical: &Path, md: &Metadata) -> Result<bool, Stop> {
-        if mode_write_reaches(md.mode(), md.gid(), self.ids) {
+        if md.mode() & WRITE_OTHER != 0 {
             return Ok(true);
         }
         let real = self.real(logical);
-        if protected::acl_grants(&real, "system.posix_acl_access", self.ids, ACL_WRITE)? {
-            return Ok(true);
+        match protected::acl_effective_write(&real, self.ids, md.gid())? {
+            Some(reaches) => Ok(reaches),
+            None => Ok(mode_write_reaches(md.mode(), md.gid(), self.ids)),
         }
-        if md.is_dir()
-            && protected::acl_grants(&real, "system.posix_acl_default", self.ids, ACL_WRITE)?
-        {
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// The entry itself: its owner can change it (and chmod it back); a

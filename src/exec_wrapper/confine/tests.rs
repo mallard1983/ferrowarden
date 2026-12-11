@@ -22,9 +22,11 @@ fn cs(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 
-/// A private directory (`<tmp>/run`) in a directory of its own.
+/// A private directory (`<tmp>/run`) in a directory of its own, made in
+/// `/tmp` and not where `$TMPDIR` points, so the directories above it are
+/// few and a ruleset can be built for it on any host.
 fn private() -> (tempfile::TempDir, std::path::PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let run = tmp.path().join("run");
     fs::create_dir(&run).unwrap();
     (tmp, run)
@@ -133,10 +135,21 @@ fn the_abi_is_a_small_number_or_nothing() {
 fn a_kernel_below_the_needed_abi_is_unavailable_and_the_rest_is_not() {
     let (_tmp, run) = private();
     let a = abi();
-    assert_eq!(read_run(&run, false).is_ok(), a >= 3);
-    assert_eq!(read_run(&run, true).is_ok(), a >= 4);
+    // The kernel decision first: below ABI 3 nothing is built, and a
+    // no-connect run needs ABI 4.
+    let plain = read_run(&run, false);
+    let no_connect = read_run(&run, true);
     if a < 3 {
-        assert_eq!(read_run(&run, false).err(), Some(Unavailable::Kernel));
+        assert_eq!(plain.err(), Some(Unavailable::Kernel));
+    } else {
+        // The private directory is in a small directory of `/tmp`, so
+        // building the ruleset is not what fails here.
+        assert!(plain.is_ok(), "ABI {a}: {:?}", plain.err());
+    }
+    if a < 4 {
+        assert_eq!(no_connect.err(), Some(Unavailable::Kernel));
+    } else {
+        assert!(no_connect.is_ok(), "ABI {a}: {:?}", no_connect.err());
     }
 }
 
@@ -240,6 +253,7 @@ fn a_program_in_the_private_directory_cannot_be_executed_and_a_system_one_can() 
     fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
     let (copy, system) = (c(&copy), cs("/bin/true"));
     // Without the confinement the copy runs, so the denial is the ruleset's.
+    // A host that will not run it (a `noexec` mount) cannot show that.
     // SAFETY: fork and wait for a child that only execs.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
@@ -248,7 +262,13 @@ fn a_program_in_the_private_directory_cannot_be_executed_and_a_system_one_can() 
     let mut status = 0;
     // SAFETY: waits for our own child.
     unsafe { libc::waitpid(pid, &mut status, 0) };
-    assert_eq!(libc::WEXITSTATUS(status), 0, "the copy runs unconfined");
+    let control = libc::WEXITSTATUS(status);
+    if control != 0 {
+        eprintln!(
+            "skipped: the copy does not run unconfined here (errno {control}), e.g. a noexec mount"
+        );
+        return;
+    }
 
     let rs = read_run(&run, false).unwrap();
     assert_eq!(confined(&rs, || exec(&copy)), libc::EACCES);

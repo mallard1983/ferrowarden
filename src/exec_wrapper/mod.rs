@@ -713,7 +713,16 @@ mod linux {
         // changed: the paths it reads, and every program it starts. Before
         // the private directory is made, so a refusal leaves nothing behind.
         if read {
-            reads_check(cfg, &request, &program, &prepare_programs, uid, &account)?;
+            let cwd = request.cwd.as_deref().unwrap_or(&account.home);
+            reads_check(
+                cfg,
+                &request,
+                cwd,
+                &program,
+                &prepare_programs,
+                uid,
+                &account,
+            )?;
         }
         //
         // The last look at the channel before anything runs: a caller that
@@ -775,12 +784,22 @@ mod linux {
     fn reads_check(
         cfg: &Config,
         request: &Request,
+        cwd: &[u8],
         program: &[u8],
         prepare_programs: &[Vec<u8>],
         uid: u32,
         account: &sys::Account,
     ) -> Result<(), Refusal> {
-        let path = |b: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(b));
+        // A program named with a relative path (`./bin/check`) is started
+        // from the run's working directory, so that is where it is checked.
+        let path = |b: &[u8]| {
+            let p = PathBuf::from(std::ffi::OsStr::from_bytes(b));
+            if p.is_absolute() {
+                p
+            } else {
+                Path::new(std::ffi::OsStr::from_bytes(cwd)).join(p)
+            }
+        };
         let incomplete = || Refusal::new(ReasonCode::ReadsChangeable, MSG_READS_INCOMPLETE);
         let groups = protected::groups_of(&account.name, account.gid).map_err(|_| incomplete())?;
         let ids = protected::ids(uid, &account.name, &groups, &cfg.subuid, &cfg.subgid)
@@ -953,6 +972,21 @@ mod linux {
             if !succeeded {
                 return Ok(Executed {
                     outcome,
+                    clean,
+                    failed_prepare: index,
+                });
+            }
+            // The sweep takes time of its own, and a channel can close while
+            // it runs: the next command is started only with time left and
+            // someone to answer. (A child execs as soon as it is forked, so
+            // the start would be too late to look.)
+            let expired = Instant::now() >= plan.run_deadline;
+            if expired || sys::peer_gone(plan.out_fd, Duration::ZERO) {
+                return Ok(Executed {
+                    outcome: run::RunOutcome {
+                        timed_out: expired,
+                        ..outcome
+                    },
                     clean,
                     failed_prepare: index,
                 });

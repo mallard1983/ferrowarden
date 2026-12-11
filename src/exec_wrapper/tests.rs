@@ -4049,6 +4049,17 @@ fn a_read_run_whose_reads_the_run_user_can_change_is_refused() {
     let mut req = read_sh(&h, "");
     req.argv = vec![tool.as_os_str().as_bytes().to_vec()];
     assert_eq!(run(&h, &req).refusal(), ReasonCode::ReadsChangeable);
+    // A relative program is checked where it is started from: the working
+    // directory.
+    let mut req = read_sh(&h, "");
+    req.argv = vec![b"./tool".to_vec()];
+    req.cwd = Some(h._tmp.path().as_os_str().as_bytes().to_vec());
+    assert_eq!(run(&h, &req).refusal(), ReasonCode::ReadsChangeable);
+    let mut req = read_sh(&h, "");
+    req.argv = vec![b"./echo".to_vec(), b"root's".to_vec()];
+    req.cwd = Some(b"/bin".to_vec());
+    let reply = run(&h, &req);
+    assert_eq!(reply.stdout_text(), "root's\n");
     // A write run is not checked.
     let mut req = h.request(&[tool.to_str().unwrap()]);
     req.kind = TargetKind::Write;
@@ -4171,6 +4182,24 @@ fn a_request_that_carries_what_the_run_directory_decides_is_a_bad_request() {
             assert!(reply.stdout.is_empty());
         }
     }
+}
+
+#[test]
+fn a_run_that_locks_its_own_directories_still_has_them_removed() {
+    let h = host();
+    // What `chmod` and a Go module cache leave: directories nothing can be
+    // unlinked in, or not even listed.
+    let script = "mkdir -p \"$TMPDIR/d/e/f\" \"$TF_DATA_DIR/g\" && touch \"$TMPDIR/d/e/f/x\" \
+                  && chmod 500 \"$TMPDIR/d/e\" && chmod 000 \"$TMPDIR/d\" \"$TF_DATA_DIR/g\" \
+                  && echo locked";
+    let reply = run(&h, &h.sh(script));
+    ended_ok(&reply);
+    assert_eq!(reply.stdout_text(), "locked\n");
+    assert!(!run_dir(&h).exists());
+    // And the next run starts as usual.
+    let reply = run(&h, &h.sh("echo ran"));
+    ended_ok(&reply);
+    assert_eq!(reply.stdout_text(), "ran\n");
 }
 
 #[test]
