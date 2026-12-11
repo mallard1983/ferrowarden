@@ -191,7 +191,7 @@ impl UserState {
 
 /// Removes whatever is at `path`: a directory with its content, any other
 /// thing by unlinking it. Nothing is followed. Not being there is fine.
-fn remove_leftover(path: &Path) -> Result<(), RunDirError> {
+pub(super) fn remove_leftover(path: &Path) -> Result<(), RunDirError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -252,6 +252,14 @@ fn make_removable(root: &Path) {
 /// A new directory of mode 0700, made exclusively: it fails if anything is
 /// there. The mode is set again after, because the process's umask can only
 /// have taken bits away.
+/// [`make_private_dir`] at `path` after removing whatever is there (without
+/// following a link): a directory below the run's private directory that
+/// an earlier command of the same run may have put something in.
+pub(super) fn fresh_private_dir(path: &Path) -> Result<(), RunDirError> {
+    remove_leftover(path)?;
+    make_private_dir(path)
+}
+
 pub(super) fn make_private_dir(path: &Path) -> Result<(), RunDirError> {
     // data-inventory: exec-run-dir
     fs::create_dir(path).map_err(|_| RunDirError)?;

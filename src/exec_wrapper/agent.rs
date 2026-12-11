@@ -25,10 +25,14 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use super::run::{fixed_path, open_fds_above_2};
-use super::state::RUN_HOME;
+use super::state::{fresh_private_dir, RUN_HOME};
 use super::{sys, Config};
 
-/// The agent's socket, in the private directory.
+/// The directory of the agent's socket, in the private directory. It is made
+/// afresh for the agent, after the `prepare` commands, so nothing one of them
+/// left there (a link to another socket, a file in the way) is used.
+const SOCKET_DIR: &str = "agent";
+/// The agent's socket, in [`SOCKET_DIR`].
 const SOCKET_FILE: &str = "agent.sock";
 /// How long the agent has to start listening.
 const SOCKET_WAIT: Duration = Duration::from_secs(5);
@@ -179,7 +183,9 @@ impl Agent {
         key: &[u8],
         deadline: Instant,
     ) -> Result<Agent, Failed> {
-        let socket = run_dir.join(SOCKET_FILE);
+        let dir = run_dir.join(SOCKET_DIR);
+        fresh_private_dir(&dir).map_err(|_| Failed)?;
+        let socket = dir.join(SOCKET_FILE);
         let mut cmd = command(
             cfg,
             &cfg.ssh_agent,
@@ -242,14 +248,17 @@ impl Agent {
         // Closed when `feed` returns: ssh-add reads to the end of the key.
         feed(OwnedFd::from(stdin), key, until)?;
         loop {
+            // The time is looked at first: a load that ends after it is not
+            // taken, so the main command never starts later than it may.
+            let late = Instant::now() >= until;
             if let Some(status) = add.exited() {
-                return if status.success() {
+                return if status.success() && !late {
                     Ok(())
                 } else {
                     Err(Failed)
                 };
             }
-            if add.reaped || Instant::now() >= until {
+            if add.reaped || late {
                 return Err(Failed);
             }
             std::thread::sleep(TICK);

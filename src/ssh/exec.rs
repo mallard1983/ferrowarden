@@ -308,6 +308,23 @@ fn wrapper_timeout_ms(timeout: Duration) -> u64 {
         .clamp(1, super::frame::MAX_TIMEOUT_MS)
 }
 
+/// The texts of a git key the output is scrubbed of: the key whole, and each
+/// line of its body (the armour lines are not secret, and lines this short
+/// would match too much).
+fn git_key_texts(key: Option<&[u8]>) -> Vec<Zeroizing<String>> {
+    let Some(text) = key.and_then(|k| std::str::from_utf8(k).ok()) else {
+        return Vec::new();
+    };
+    let mut out = vec![Zeroizing::new(text.trim().to_string())];
+    out.extend(
+        text.lines()
+            .map(str::trim)
+            .filter(|l| l.len() >= 16 && !l.starts_with("-----"))
+            .map(|l| Zeroizing::new(l.to_string())),
+    );
+    out
+}
+
 /// Run `request` on `target` as the user of `key`.
 ///
 /// `secrets` is every value that was substituted into the request: it is
@@ -327,6 +344,13 @@ pub async fn run(
     opts: &Options,
 ) -> Result<ExecOutcome, ExecError> {
     let started = Instant::now();
+    // The git key is a value the run was given, so the output is scrubbed of
+    // it as of every other: whole, and each line of its body, since a program
+    // that prints it may print it a line at a time.
+    let key_texts = git_key_texts(request.git_key.as_deref().map(|k| &k[..]));
+    let mut all: Vec<Secret<'_>> = secrets.to_vec();
+    all.extend(key_texts.iter().map(|t| Secret::redacted(t)));
+    let secrets: &[Secret<'_>] = &all;
     let encoded = Request {
         argv: request.argv,
         cwd: None,

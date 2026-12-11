@@ -21,7 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha384};
@@ -111,8 +111,15 @@ fn create_new(path: &Path, mode: u32) -> Result<File, Failed> {
         .open(path)
         .map_err(|_| Failed)?;
     // data-inventory: exec-bind-copy, exec-bind-out
-    file.set_permissions(fs::Permissions::from_mode(mode))
-        .map_err(|_| Failed)?;
+    if file
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .is_err()
+    {
+        // It was made here, so it is ours to remove.
+        // data-inventory: exec-bind-copy, exec-bind-out
+        let _ = fs::remove_file(path);
+        return Err(Failed);
+    }
     Ok(file)
 }
 
@@ -140,6 +147,36 @@ pub fn copy_approved(
         return Err(Failed);
     }
     Ok(copy)
+}
+
+/// Hashes the copy at `copy` again and checks it is still `approved`: after
+/// the `prepare` commands, which run as the run user in the same private
+/// directory and so could have changed it. Nothing of the run user is alive
+/// between this and the main command's start (each command is swept), so
+/// what is checked here is what the main command reads.
+pub fn verify_copy(copy: &Path, approved: &[u8; SHA384_LEN]) -> Result<(), Failed> {
+    let (mut file, len) = open_regular(copy)?;
+    let mut hasher = Sha384::new();
+    let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
+    let mut total = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Failed),
+        };
+        total += n as u64;
+        if total > len {
+            return Err(Failed);
+        }
+        hasher.update(&buf[..n]);
+    }
+    let got: [u8; SHA384_LEN] = hasher.finalize().into();
+    if total != len || got != *approved {
+        return Err(Failed);
+    }
+    Ok(())
 }
 
 /// Makes the directory a `makes_bind_file` is written in, and gives the path
@@ -186,52 +223,93 @@ pub fn substitute(argv: &[Vec<u8>], path: &[u8], with: &[u8]) -> Option<Vec<Vec<
     found.then_some(out)
 }
 
-/// Copies the file the main command made, `produced`, over `destination`, and
-/// gives its SHA-384. The copy is written to a temporary file in the
-/// destination's directory and renamed over it: a link at the destination is
-/// replaced, not followed, and a reader sees the old file or the new one,
-/// never half of one. On any failure the temporary file is removed and the
-/// destination is as it was, except that a failure to sync the directory
-/// after the rename leaves the new file in place with no hash given: nothing
-/// then vouches for it.
-pub fn deliver(produced: &Path, destination: &[u8]) -> Result<[u8; SHA384_LEN], Failed> {
+/// A file the main command made, copied next to its destination and hashed,
+/// not yet in place: [`Staged::commit`] renames it over the destination, and
+/// dropping it removes it. The run's private directory is removed between
+/// the two, so that a run that does not end cleanly replaces nothing.
+pub struct Staged {
+    tmp: PathBuf,
+    destination: PathBuf,
+    hash: [u8; SHA384_LEN],
+    done: bool,
+}
+
+/// How many names are tried for the temporary file before giving up.
+const STAGE_TRIES: u32 = 16;
+
+/// Copies `produced` into a new temporary file in `destination`'s directory,
+/// hashing it. The directory must be set-group-ID, so the file gets the
+/// directory's group (the write target's user reads it through that group)
+/// rather than the run user's own; one that is not gives no file. The
+/// temporary file has a name of its own (`.<name>.<pid>.<n>.ferrowarden-new`,
+/// made exclusively), so nothing that is already in the directory is touched.
+pub fn stage(produced: &Path, destination: &[u8]) -> Result<Staged, Failed> {
     let name = file_name(destination)?;
     let destination = Path::new(OsStr::from_bytes(destination));
     let dir = destination.parent().ok_or(Failed)?;
-    let (mut src, len) = open_regular(produced)?;
-
-    let mut tmp_name = OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(NEW_SUFFIX);
-    let tmp = dir.join(tmp_name);
-    // A leftover of a run that died here. `unlink` does not follow a link, and
-    // what is not there is fine; anything else that is in the way makes the
-    // exclusive create below fail.
-    // data-inventory: exec-bind-out
-    let _ = fs::remove_file(&tmp);
-
-    let mut dst = create_new(&tmp, DELIVERED_MODE)?;
-    let written = copy_hashed(&mut src, len, &mut dst).and_then(|hash| {
-        dst.sync_all().map_err(|_| Failed)?;
-        Ok(hash)
-    });
-    drop(dst);
-    let hash = match written {
-        Ok(hash) => hash,
-        Err(failed) => {
-            // data-inventory: exec-bind-out
-            let _ = fs::remove_file(&tmp);
-            return Err(failed);
-        }
-    };
-    // data-inventory: exec-bind-out
-    if fs::rename(&tmp, destination).is_err() {
-        // data-inventory: exec-bind-out
-        let _ = fs::remove_file(&tmp);
+    let dir_meta = fs::metadata(dir).map_err(|_| Failed)?;
+    if !dir_meta.is_dir() || dir_meta.mode() & libc::S_ISGID == 0 {
         return Err(Failed);
     }
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|_| Failed)?;
-    Ok(hash)
+    let (mut src, len) = open_regular(produced)?;
+
+    let mut made = None;
+    for n in 0..STAGE_TRIES {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{}.{n}{NEW_SUFFIX}", std::process::id()));
+        let tmp = dir.join(tmp_name);
+        match create_new(&tmp, DELIVERED_MODE) {
+            Ok(file) => {
+                made = Some((tmp, file));
+                break;
+            }
+            // Taken (or not makeable): the next name.
+            Err(Failed) => continue,
+        }
+    }
+    let (tmp, mut dst) = made.ok_or(Failed)?;
+    let mut staged = Staged {
+        tmp,
+        destination: destination.to_path_buf(),
+        hash: [0; SHA384_LEN],
+        done: false,
+    };
+    // From here on, dropping `staged` removes the temporary file.
+    let meta = dst.metadata().map_err(|_| Failed)?;
+    if meta.gid() != dir_meta.gid() {
+        return Err(Failed);
+    }
+    staged.hash = copy_hashed(&mut src, len, &mut dst)?;
+    dst.sync_all().map_err(|_| Failed)?;
+    Ok(staged)
+}
+
+impl Staged {
+    /// Renames the staged file over the destination (a link there is
+    /// replaced, not followed, and a reader sees the old file or the new one,
+    /// never half of one), syncs the directory, and gives the hash. A failure
+    /// to sync the directory after the rename leaves the new file in place
+    /// with no hash given: nothing then vouches for it, and the destination
+    /// is no longer the old file either.
+    pub fn commit(mut self) -> Result<[u8; SHA384_LEN], Failed> {
+        // data-inventory: exec-bind-out
+        fs::rename(&self.tmp, &self.destination).map_err(|_| Failed)?;
+        self.done = true;
+        let dir = self.destination.parent().ok_or(Failed)?;
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| Failed)?;
+        Ok(self.hash)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.done {
+            // Ours: made exclusively above.
+            // data-inventory: exec-bind-out
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
 }

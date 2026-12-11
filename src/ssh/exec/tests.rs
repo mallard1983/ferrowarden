@@ -1323,3 +1323,31 @@ fn the_limit_sent_to_the_wrapper_stays_within_the_protocol() {
         crate::ssh::frame::MAX_TIMEOUT_MS
     );
 }
+
+#[tokio::test]
+async fn a_git_key_the_program_prints_is_scrubbed_whole_and_line_by_line() {
+    // A key-shaped text: armour and two body lines, made in the test.
+    let (a, b) = (random_secret(), random_secret());
+    let key = format!(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{a}\n{b}\n-----END OPENSSH PRIVATE KEY-----\n"
+    );
+    let server = serve(true, |req| {
+        // The program prints the key it was given, whole and a line apart.
+        let text = String::from_utf8(req.git_key.as_ref().unwrap().to_vec()).unwrap();
+        let second = text.lines().nth(2).unwrap().to_string();
+        Reply::frames(&[
+            ResponseFrame::stdout(text.as_bytes()),
+            ResponseFrame::stderr(format!("line: {second}\n").as_bytes()),
+            end(ExitStatus::Code(0)),
+        ])
+    })
+    .await;
+    let mut request = command(&["git", "fetch"], b"");
+    request.git_key = Some(Zeroizing::new(key.into_bytes()));
+    let outcome = run_on(&server, request, &[], &opts(1 << 16)).await.unwrap();
+    for body in [&outcome.stdout.body, &outcome.stderr.body] {
+        assert!(!body.contains(&a), "{body}");
+        assert!(!body.contains(&b), "{body}");
+    }
+    assert!(outcome.stderr.body.contains("[REDACTED]"));
+}

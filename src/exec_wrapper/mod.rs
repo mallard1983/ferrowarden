@@ -130,6 +130,8 @@ const MSG_BIND_FILE_ARGV: &str = "the main command does not name the bind file's
 #[cfg(target_os = "linux")]
 const MSG_GIT_KEY: &str = "the git key could not be loaded into a private ssh-agent (ssh-agent or ssh-add missing or failing, or the key unreadable): nothing ran";
 #[cfg(target_os = "linux")]
+const MSG_GIT_KEY_TIME: &str = "the run's time ran out while the git key was being loaded into a private ssh-agent: nothing ran";
+#[cfg(target_os = "linux")]
 const MSG_PROTECTED_SUBIDS: &str = "a protected path can be read through the run user's rootless containers: it, or a directory above it, is owned by or grants access to one of the run user's subordinate IDs";
 
 #[cfg(target_os = "linux")]
@@ -146,11 +148,12 @@ mod linux {
     use super::{agent, bind, confine, names, protected, reads, run, runtime, sweep, sys, Refusal};
     use super::{
         MSG_BAD_REQUEST, MSG_BIND_FILE_ARGV, MSG_BIND_FILE_CHANGED, MSG_BUSY, MSG_CHECK_INCOMPLETE,
-        MSG_CONFINE_INCOMPLETE, MSG_CONFINE_KERNEL, MSG_DAEMON_HOSTS, MSG_GIT_KEY, MSG_NOT_FOUND,
-        MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN,
-        MSG_PROTECTED_SUBIDS, MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE, MSG_RUNTIME_PROTECTED,
-        MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR,
-        MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0, MSG_UNSETTLED, MSG_USER_MANAGER,
+        MSG_CONFINE_INCOMPLETE, MSG_CONFINE_KERNEL, MSG_DAEMON_HOSTS, MSG_GIT_KEY,
+        MSG_GIT_KEY_TIME, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED, MSG_NOT_PROTECTED,
+        MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS, MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE,
+        MSG_RUNTIME_PROTECTED, MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ,
+        MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR, MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0,
+        MSG_UNSETTLED, MSG_USER_MANAGER,
     };
     use crate::frame::{
         ExitStatus, ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, TargetKind,
@@ -780,7 +783,7 @@ mod linux {
             cwd,
             program: &program,
             prepare_programs: &prepare_programs,
-            main_argv: &bound.argv,
+            bound: &bound,
             read,
             run_deadline,
         };
@@ -792,14 +795,18 @@ mod linux {
         // directory, and no process of the run user is alive now to change the
         // file between the hash and the rename. A failure gives no hash and
         // leaves the run as it ended.
-        let bind_file_sha384 = match (&executed, &bound.made) {
+        //
+        // It is staged next to its destination first, and put in place only
+        // once the private directory is gone and the run is known to have
+        // ended cleanly: a run that did not replaces nothing.
+        let staged = match (&executed, &bound.made) {
             (Ok(e), Some((produced, destination)))
                 if e.outcome.exit == ExitStatus::Code(0)
                     && !e.outcome.timed_out
                     && e.clean
                     && e.failed_prepare.is_none() =>
             {
-                bind::deliver(produced, destination).ok()
+                bind::stage(produced, destination).ok()
             }
             _ => None,
         };
@@ -809,6 +816,8 @@ mod linux {
         let removed = user.remove_run_dir().is_ok();
         let executed = executed?;
         let clean = executed.clean && removed;
+        // Dropped (and so removed) when the run did not end cleanly.
+        let bind_file_sha384 = staged.filter(|_| clean).and_then(|s| s.commit().ok());
         if !clean {
             // Best effort, and not a gap when it fails: the next run sweeps
             // before it starts, marker or not.
@@ -831,6 +840,9 @@ mod linux {
         /// For a `makes_bind_file`: the file the command writes, in the
         /// private directory, and the destination it is delivered to.
         made: Option<(PathBuf, Vec<u8>)>,
+        /// For a `bind_file`: the copy and the hash it was approved with, to
+        /// check again after the `prepare` commands.
+        copy: Option<(PathBuf, [u8; crate::frame::SHA384_LEN])>,
     }
 
     /// Checks and copies the `bind_file`, or makes ready the directory of a
@@ -846,7 +858,11 @@ mod linux {
                 bind::copy_approved(run_dir, &file.path, &file.sha384).map_err(|_| changed())?;
             let argv = bind::substitute(&request.argv, &file.path, copy.as_os_str().as_bytes())
                 .ok_or_else(no_arg)?;
-            return Ok(Bound { argv, made: None });
+            return Ok(Bound {
+                argv,
+                made: None,
+                copy: Some((copy, file.sha384)),
+            });
         }
         if let Some(destination) = &request.makes_bind_file {
             let produced = bind::make_out(run_dir, destination)
@@ -857,11 +873,13 @@ mod linux {
             return Ok(Bound {
                 argv,
                 made: Some((produced, destination.clone())),
+                copy: None,
             });
         }
         Ok(Bound {
             argv: request.argv.clone(),
             made: None,
+            copy: None,
         })
     }
 
@@ -928,7 +946,8 @@ mod linux {
         prepare_programs: &'a [Vec<u8>],
         /// The main command's arguments, with a bind file's path replaced
         /// (the request's own, when there is none).
-        main_argv: &'a [Vec<u8>],
+        /// The bind file fields as they came to before anything ran.
+        bound: &'a Bound,
         /// The target is a read target: the run is confined and has its home
         /// in the private directory.
         read: bool,
@@ -1107,6 +1126,31 @@ mod linux {
                 });
             }
         }
+        // The `prepare` commands ran as the run user in the same private
+        // directory: what the main command is given there is made sure of
+        // again. The approved copy must still hash to what was approved, and
+        // the directory the main command writes its file in starts empty, so
+        // that no `prepare` command can have left the file it delivers.
+        if started_any {
+            let copy_ok = plan
+                .bound
+                .copy
+                .as_ref()
+                .is_none_or(|(copy, sha)| bind::verify_copy(copy, sha).is_ok());
+            let out_ok = plan.bound.made.as_ref().is_none_or(|(produced, _)| {
+                produced
+                    .parent()
+                    .is_some_and(|dir| state::fresh_private_dir(dir).is_ok())
+            });
+            if !(copy_ok && out_ok) {
+                let clean = sweep::sweep(cfg, plan.uid, std::process::id());
+                return Ok(Executed {
+                    outcome: not_started(),
+                    clean,
+                    failed_prepare: None,
+                });
+            }
+        }
         // The git key's agent: started once everything that came before has
         // run, so that no `prepare` command (and nothing earlier) can reach it,
         // and ended again before the final sweep (below). A failure ends
@@ -1116,13 +1160,24 @@ mod linux {
             None => None,
             Some(key) => match agent::Agent::start(cfg, plan.run_dir, key, plan.run_deadline) {
                 Ok(agent) => Some(agent),
+                // The run's time can run out while the key is loaded: that is
+                // a timeout, not a key that cannot be used.
                 Err(agent::Failed) if !started_any => {
-                    return Err(Refusal::new(ReasonCode::GitKeyUnusable, MSG_GIT_KEY))
+                    let message = if Instant::now() >= plan.run_deadline {
+                        MSG_GIT_KEY_TIME
+                    } else {
+                        MSG_GIT_KEY
+                    };
+                    return Err(Refusal::new(ReasonCode::GitKeyUnusable, message));
                 }
                 Err(agent::Failed) => {
+                    let timed_out = Instant::now() >= plan.run_deadline;
                     let clean = sweep::sweep(cfg, plan.uid, std::process::id());
                     return Ok(Executed {
-                        outcome: not_started(),
+                        outcome: run::RunOutcome {
+                            timed_out,
+                            ..not_started()
+                        },
                         clean,
                         failed_prepare: None,
                     });
@@ -1133,7 +1188,7 @@ mod linux {
             cfg,
             plan,
             &Step {
-                argv: plan.main_argv,
+                argv: &plan.bound.argv,
                 program: plan.program,
                 ssh_auth_sock: agent.as_ref().map(agent::Agent::socket),
             },

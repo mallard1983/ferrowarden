@@ -4616,11 +4616,60 @@ mod bind_and_git {
 
     // -- makes_bind_file --
 
-    /// A destination in a directory of its own.
+    /// A destination in a directory of its own, set-group-ID as install
+    /// makes the plans directory.
     fn destination(h: &Host) -> PathBuf {
         let dir = h._tmp.path().join("plans");
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o2750)).unwrap();
         dir.join("plan.out")
+    }
+
+    #[test]
+    fn a_destination_directory_that_is_not_set_group_id_gives_no_hash() {
+        let h = host();
+        let dest = destination(&h);
+        fs::set_permissions(dest.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(&dest, b"old").unwrap();
+        let reply = run(&h, &makes_request(&h, &dest, "printf new > \"$1\""));
+        ended_ok(&reply);
+        assert_eq!(bind_hash(&reply), None);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        // Nothing staged is left either.
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_file_a_prepare_command_leaves_is_not_delivered() {
+        let h = host();
+        let dest = destination(&h);
+        // The prepare command writes where the main command's file goes;
+        // the main command exits 0 without writing it.
+        let mut req = makes_request(&h, &dest, "exit 0");
+        let out = run_dir(&h).join("out/plan.out");
+        req.prepare = vec![prepare(
+            &[SH, "-c", &format!("printf planted > '{}'", out.display())],
+            false,
+        )];
+        let reply = run(&h, &req);
+        ended_ok(&reply);
+        assert_eq!(bind_hash(&reply), None);
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn a_prepare_command_that_changes_the_approved_copy_stops_the_run() {
+        let h = host();
+        let (path, hash) = plan_file(&h, b"approved");
+        let mut req = bind_request(&h, &path, hash, "echo main-ran");
+        let copy = run_dir(&h).join("bind/plan.bin");
+        req.prepare = vec![prepare(
+            &[SH, "-c", &format!("printf other > '{}'", copy.display())],
+            false,
+        )];
+        let reply = run(&h, &req);
+        assert_eq!(reply.end().0, ExitStatus::Code(127));
+        assert!(!reply.stdout_text().contains("main-ran"));
     }
 
     fn makes_request(h: &Host, dest: &Path, script: &str) -> Request {
@@ -4702,8 +4751,12 @@ mod bind_and_git {
         // And a link where the temporary file goes.
         let victim = h._tmp.path().join("victim");
         fs::write(&victim, b"keep").unwrap();
-        std::os::unix::fs::symlink(&victim, dest.with_file_name(".plan.out.ferrowarden-new"))
-            .unwrap();
+        // The first name the wrapper tries is taken by a link: it is left
+        // alone, and the next name is used.
+        let first = format!(".plan.out.{}.0.ferrowarden-new", std::process::id());
+        std::os::unix::fs::symlink(&victim, dest.with_file_name(&first)).unwrap();
+        // A file of the old fixed name is not the wrapper's to remove.
+        fs::write(dest.with_file_name(".plan.out.ferrowarden-new"), b"other").unwrap();
         let reply = run(&h, &makes_request(&h, &dest, "printf made > \"$1\""));
         ended_ok(&reply);
         assert_eq!(bind_hash(&reply), Some(sha384(b"made")));
@@ -4714,6 +4767,14 @@ mod bind_and_git {
         assert_eq!(fs::read(&dest).unwrap(), b"made");
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(dest.with_file_name(&first))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read(dest.with_file_name(".plan.out.ferrowarden-new")).unwrap(),
+            b"other"
+        );
     }
 
     #[test]
@@ -4807,7 +4868,7 @@ mod bind_and_git {
             ended_ok(&reply);
             let out = reply.stdout_text();
             assert!(out.contains(&fingerprint), "{kind:?}: {out}");
-            let sock = run_dir(&h).join("agent.sock");
+            let sock = run_dir(&h).join("agent").join("agent.sock");
             assert!(out.contains(&format!("sock={}\n", sock.display())), "{out}");
             assert_eq!(agents_alive(&h), 0);
             assert!(!run_dir(&h).exists());
