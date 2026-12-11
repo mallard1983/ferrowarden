@@ -99,6 +99,11 @@ pub struct ExecRequest {
     /// Stdin as it will be sent: placeholders already replaced
     /// ([`substitute_stdin`]).
     pub stdin: Zeroizing<Vec<u8>>,
+    /// The paths the run reads ([`super::frame::Request::reads`]): 1 or more
+    /// for a read target's key, none for a write target's.
+    pub reads: Vec<Vec<u8>>,
+    /// Commands to run before `argv`, in order, in the same run.
+    pub prepare: Vec<super::frame::Prepare>,
 }
 
 /// How a run is bounded.
@@ -322,6 +327,8 @@ pub async fn run(
             .into_iter()
             .map(String::into_bytes)
             .collect(),
+        reads: request.reads,
+        prepare: request.prepare,
     }
     .encode()
     .map_err(ExecError::Request)?;

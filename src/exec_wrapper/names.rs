@@ -55,6 +55,7 @@ pub const REFUSED_NAMES: &[&str] = &[
     "SSH_AUTH_SOCK",
     "HOME",
     "TMPDIR",
+    "TF_DATA_DIR",
     "USER",
     "LOGNAME",
     // A container runtime's address: the wrapper checks the runtimes the run
@@ -68,7 +69,7 @@ pub const REFUSED_NAMES: &[&str] = &[
 ];
 
 /// A copy of `ssh::profiles::REFUSED_PREFIXES`.
-pub const REFUSED_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "GIT_CONFIG"];
+pub const REFUSED_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "GIT_CONFIG", "TF_CLI_ARGS"];
 
 /// True when a request may not set this name: one the wrapper sets, or one of
 /// the refused names and prefixes. The comparison ignores case, as the
@@ -102,10 +103,19 @@ mod tests {
             "BASH_ENV",
             "SSH_AUTH_SOCK",
             "TMPDIR",
+            "TF_DATA_DIR",
+            "TF_CLI_ARGS_init",
         ] {
             assert!(is_refused_name(name.as_bytes()), "{name}");
         }
-        for name in ["API_KEY", "TOKEN", "GIT_TERMINAL_PROMPT", "LDAP_URI", "X"] {
+        for name in [
+            "API_KEY",
+            "TOKEN",
+            "GIT_TERMINAL_PROMPT",
+            "LDAP_URI",
+            "X",
+            "TF_LOG",
+        ] {
             assert!(!is_refused_name(name.as_bytes()), "{name}");
         }
     }

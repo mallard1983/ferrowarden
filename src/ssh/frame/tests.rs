@@ -14,6 +14,8 @@ fn sample_request() -> Request {
         timeout_ms: 120_000,
         kind: TargetKind::Write,
         protected: Vec::new(),
+        reads: Vec::new(),
+        prepare: Vec::new(),
     }
 }
 
@@ -23,6 +25,7 @@ fn end_frame() -> ResponseFrame {
         timed_out: false,
         ended_cleanly: true,
         bind_file_sha384: None,
+        failed_prepare: None,
     }
 }
 
@@ -99,6 +102,8 @@ fn minimal_request_round_trips() {
         timeout_ms: 1,
         kind: TargetKind::Write,
         protected: Vec::new(),
+        reads: Vec::new(),
+        prepare: Vec::new(),
     };
     assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
 }
@@ -114,6 +119,7 @@ fn every_response_frame_round_trips() {
             timed_out: true,
             ended_cleanly: false,
             bind_file_sha384: Some([7u8; SHA384_LEN]),
+            failed_prepare: None,
         },
     ];
     assert_eq!(decode_all(&stream(&frames), 1000).unwrap(), frames);
@@ -124,6 +130,7 @@ fn every_response_frame_round_trips() {
             timed_out: false,
             ended_cleanly: true,
             bind_file_sha384: None,
+            failed_prepare: None,
         };
         assert_eq!(
             decode_all(&stream(std::slice::from_ref(&f)), 10).unwrap(),
@@ -142,6 +149,8 @@ fn every_response_frame_round_trips() {
         ReasonCode::ExecFailed,
         ReasonCode::CwdUnavailable,
         ReasonCode::UnsupportedOs,
+        ReasonCode::ConfinementUnavailable,
+        ReasonCode::ReadsChangeable,
         ReasonCode::Other("something new".into()),
     ];
     for reason in reasons {
@@ -186,10 +195,10 @@ fn bad_magic_and_version_are_refused() {
 #[test]
 fn request_unknown_tags_follow_the_top_bit_rule() {
     let mut body = field(tag::ARGV, b"/bin/true");
-    body.extend(field(0x08, b"reserved for a ticket"));
+    body.extend(field(0x0a, b"reserved for a ticket"));
     assert!(matches!(
         decode_req(&raw_request(&body)),
-        Err(FrameError::UnknownRequiredTag { tag: 0x08 })
+        Err(FrameError::UnknownRequiredTag { tag: 0x0a })
     ));
 
     // The same field with the optional bit is ignored.
@@ -531,6 +540,8 @@ fn a_request_over_the_body_limit_is_refused_by_its_size_alone() {
         timeout_ms: 1000,
         kind: TargetKind::Write,
         protected: Vec::new(),
+        reads: Vec::new(),
+        prepare: Vec::new(),
     };
     assert_eq!(
         at_limit.encode_with(&limits).unwrap().len(),
@@ -617,6 +628,7 @@ fn incremental_decoder_matches_whole_buffer_decode() {
             timed_out: false,
             ended_cleanly: true,
             bind_file_sha384: Some([1u8; SHA384_LEN]),
+            failed_prepare: None,
         },
     ];
     let bytes = stream(&frames);
@@ -709,6 +721,7 @@ fn random_and_mutated_input_never_panics() {
             timed_out: true,
             ended_cleanly: true,
             bind_file_sha384: Some([5u8; SHA384_LEN]),
+            failed_prepare: None,
         },
     ]);
     let valid_refused = stream(&[ResponseFrame::Refused {
@@ -779,7 +792,7 @@ fn random_and_mutated_input_never_panics() {
 fn body_with_timeout(value: &[u8]) -> Vec<u8> {
     let mut body = field(tag::ARGV, b"/bin/true");
     body.extend(field(tag::TIMEOUT_MS, value));
-    body.extend(field(tag::KIND, &[0]));
+    body.extend(field(tag::KIND, &[1]));
     body
 }
 
@@ -797,9 +810,14 @@ fn the_kind_is_a_required_field_of_one_known_byte() {
     for (byte, kind) in [(0u8, TargetKind::Read), (1, TargetKind::Write)] {
         let mut b = body.clone();
         b.extend(field(tag::KIND, &[byte]));
-        assert_eq!(decode_req(&raw_request(&b)).unwrap().kind, kind);
         let mut req = sample_request();
         req.kind = kind;
+        // A read target's request lists what it reads; a write target's does not.
+        if kind == TargetKind::Read {
+            b.extend(field(tag::READS, b"/srv/app"));
+            req.reads = vec![b"/srv/app".to_vec()];
+        }
+        assert_eq!(decode_req(&raw_request(&b)).unwrap().kind, kind);
         assert_eq!(decode_req(&req.encode().unwrap()).unwrap().kind, kind);
     }
     // Another value, another width, or twice.
@@ -969,6 +987,8 @@ fn mutated_requests_never_panic_the_reader() {
             timeout_ms: 1,
             kind: TargetKind::Write,
             protected: Vec::new(),
+            reads: Vec::new(),
+            prepare: Vec::new(),
         }
         .encode()
         .unwrap()
@@ -1023,4 +1043,472 @@ fn mutated_requests_never_panic_the_reader() {
     }
     // Both outcomes happen, so the mutations are neither all harmless nor all fatal.
     assert!(accepted > 0 && refused > 0, "{accepted} {refused}");
+}
+
+// ── reads, prepare and failed_prepare (#98 part 2b) ───────────────────────────
+
+fn a_read_request() -> Request {
+    Request {
+        kind: TargetKind::Read,
+        reads: vec![b"/srv/app".to_vec(), b"/opt/x/y.tf".to_vec()],
+        ..sample_request()
+    }
+}
+
+fn prepare(argv: &[&str], may_connect: bool) -> Prepare {
+    Prepare {
+        argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
+        may_connect,
+    }
+}
+
+/// The value of a `prepare` field.
+fn prepare_value(flags: u8, args: &[&[u8]]) -> Vec<u8> {
+    let mut v = vec![flags];
+    v.extend_from_slice(&(args.len() as u32).to_be_bytes());
+    for a in args {
+        v.extend_from_slice(&(a.len() as u32).to_be_bytes());
+        v.extend_from_slice(a);
+    }
+    v
+}
+
+/// A valid write request body with one more field.
+fn write_body_with(extra: Vec<u8>) -> Vec<u8> {
+    let mut body = body_with_timeout(&1000u64.to_be_bytes());
+    body.extend(extra);
+    body
+}
+
+#[test]
+fn reads_round_trip_in_order() {
+    let req = a_read_request();
+    let back = decode_req(&req.encode().unwrap()).unwrap();
+    assert_eq!(back, req);
+    assert_eq!(
+        back.reads,
+        vec![b"/srv/app".to_vec(), b"/opt/x/y.tf".to_vec()]
+    );
+    // Through the blocking reader too.
+    let bytes = req.encode().unwrap();
+    let mut cursor = &bytes[..];
+    assert_eq!(
+        read_request(&mut cursor, &RequestLimits::default()).unwrap(),
+        req
+    );
+}
+
+#[test]
+fn a_read_request_has_at_least_one_reads_path_and_a_write_request_none() {
+    // Read with none: refused by both ends.
+    let mut req = a_read_request();
+    req.reads.clear();
+    assert!(matches!(req.encode(), Err(FrameError::Malformed { .. })));
+    let mut body = body_with_timeout(&1000u64.to_be_bytes());
+    body.truncate(body.len() - 6);
+    body.extend(field(tag::KIND, &[0]));
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::Malformed { .. })
+    ));
+    // Write with some: refused by both ends.
+    let mut req = sample_request();
+    req.reads = vec![b"/srv".to_vec()];
+    assert!(matches!(req.encode(), Err(FrameError::Malformed { .. })));
+    let body = write_body_with(field(tag::READS, b"/srv"));
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::Malformed { .. })
+    ));
+    // The pair that fits each.
+    a_read_request().encode().unwrap();
+    sample_request().encode().unwrap();
+    // The absent kind is still reported as absent, with or without reads.
+    for reads in [false, true] {
+        let mut body = field(tag::ARGV, b"/bin/true");
+        body.extend(field(tag::TIMEOUT_MS, &1000u64.to_be_bytes()));
+        if reads {
+            body.extend(field(tag::READS, b"/srv"));
+        }
+        assert!(matches!(
+            decode_req(&raw_request(&body)),
+            Err(FrameError::MissingField {
+                what: "request kind"
+            })
+        ));
+    }
+}
+
+#[test]
+fn each_reads_path_is_checked_by_the_encoder_and_the_decoder() {
+    let long = {
+        let mut p = vec![b'/'];
+        p.extend(vec![b'a'; MAX_PROTECTED_LEN]);
+        p
+    };
+    let bad: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"srv".to_vec(),
+        b"./srv".to_vec(),
+        b"/".to_vec(),
+        b"//".to_vec(),
+        b"/srv/".to_vec(),
+        b"/srv//x".to_vec(),
+        b"//srv".to_vec(),
+        b"/srv/./x".to_vec(),
+        b"/srv/.".to_vec(),
+        b"/srv/..".to_vec(),
+        b"/../srv".to_vec(),
+        b"/srv/a\0b".to_vec(),
+        long,
+    ];
+    for p in &bad {
+        let mut req = a_read_request();
+        req.reads = vec![b"/ok".to_vec(), p.clone()];
+        assert!(req.encode().is_err(), "{p:?}");
+        let mut body = write_body_with(field(tag::READS, b"/ok"));
+        body.extend(field(tag::READS, p));
+        // The body is for a write request; the read check is first anyway.
+        assert!(decode_req(&raw_request(&body)).is_err(), "{p:?}");
+        let mut body = body_with_timeout(&1000u64.to_be_bytes());
+        body.truncate(body.len() - 6);
+        body.extend(field(tag::KIND, &[0]));
+        body.extend(field(tag::READS, b"/ok"));
+        body.extend(field(tag::READS, p));
+        assert!(
+            matches!(
+                decode_req(&raw_request(&body)),
+                Err(FrameError::Malformed { .. } | FrameError::Nul { .. })
+            ),
+            "{p:?}"
+        );
+    }
+    // Dots inside a name are fine, and so is the longest path.
+    let mut longest = vec![b'/'];
+    longest.extend(vec![b'a'; MAX_PROTECTED_LEN - 1]);
+    let mut req = a_read_request();
+    req.reads = vec![b"/a/..b/c../.d".to_vec(), longest];
+    assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
+    // NUL is its own error.
+    assert!(matches!(
+        validate_read_path(b"/a\0"),
+        Err(FrameError::Nul { .. })
+    ));
+}
+
+#[test]
+fn reads_has_at_most_256_paths() {
+    let mut req = a_read_request();
+    req.reads = (0..MAX_READS)
+        .map(|i| format!("/d/{i}").into_bytes())
+        .collect();
+    assert_eq!(MAX_READS, 256);
+    assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
+    req.reads.push(b"/one/more".to_vec());
+    assert!(matches!(
+        req.encode(),
+        Err(FrameError::TooMany {
+            what: "reads paths",
+            ..
+        })
+    ));
+    // The decoder stops at the limit while reading, before the rest is kept.
+    let mut body = body_with_timeout(&1000u64.to_be_bytes());
+    body.truncate(body.len() - 6);
+    body.extend(field(tag::KIND, &[0]));
+    for _ in 0..=MAX_READS {
+        body.extend(field(tag::READS, b"/a"));
+    }
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::TooMany {
+            what: "reads paths",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn prepare_commands_round_trip_in_order_with_their_flag() {
+    let mut req = sample_request();
+    req.prepare = vec![
+        prepare(&["terraform", "init", "-get=false"], true),
+        prepare(&["make", "", "caf\u{e9}"], false),
+        prepare(&["/bin/true"], false),
+    ];
+    let back = decode_req(&req.encode().unwrap()).unwrap();
+    assert_eq!(back, req);
+    // Allowed on a read request too.
+    let mut read = a_read_request();
+    read.prepare = req.prepare.clone();
+    assert_eq!(decode_req(&read.encode().unwrap()).unwrap(), read);
+    // The flag byte on the wire: bit 0 only.
+    let bytes = req.encode().unwrap();
+    let needle = [tag::PREPARE, 0, 0, 0, 0x28, 1];
+    assert!(bytes.windows(needle.len()).any(|w| w == needle));
+}
+
+#[test]
+fn prepare_has_at_most_eight_commands() {
+    assert_eq!(MAX_PREPARE, 8);
+    let mut req = sample_request();
+    req.prepare = vec![prepare(&["true"], false); MAX_PREPARE];
+    assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
+    req.prepare.push(prepare(&["true"], false));
+    assert!(matches!(
+        req.encode(),
+        Err(FrameError::TooMany {
+            what: "prepare commands",
+            ..
+        })
+    ));
+    let mut extra = Vec::new();
+    for _ in 0..=MAX_PREPARE {
+        extra.extend(field(tag::PREPARE, &prepare_value(0, &[b"true"])));
+    }
+    assert!(matches!(
+        decode_req(&raw_request(&write_body_with(extra))),
+        Err(FrameError::TooMany {
+            what: "prepare commands",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_prepare_command_is_checked_by_the_encoder_and_the_decoder() {
+    let refused = |value: Vec<u8>, what: &str| {
+        let r = decode_req(&raw_request(&write_body_with(field(tag::PREPARE, &value))));
+        assert!(r.is_err(), "{what}");
+        r.unwrap_err()
+    };
+    // No argument.
+    assert!(matches!(
+        refused(prepare_value(0, &[]), "count 0"),
+        FrameError::EmptyArgv
+    ));
+    // An empty program.
+    assert!(matches!(
+        refused(prepare_value(0, &[b"", b"x"]), "empty program"),
+        FrameError::Malformed { .. }
+    ));
+    // A NUL in any argument.
+    assert!(matches!(
+        refused(prepare_value(0, &[b"ok", b"a\0b"]), "nul"),
+        FrameError::Nul { .. }
+    ));
+    // Any flag bit but bit 0.
+    for flags in [0x02u8, 0x04, 0x80, 0xff, 0x03] {
+        assert!(matches!(
+            refused(prepare_value(flags, &[b"true"]), "flags"),
+            FrameError::Malformed { .. }
+        ));
+    }
+    // More arguments than the request's argv limit: from the count alone.
+    let limits = RequestLimits {
+        max_argv: 3,
+        ..RequestLimits::default()
+    };
+    let four = prepare_value(0, &[b"a", b"b", b"c", b"d"]);
+    let body = write_body_with(field(tag::PREPARE, &four));
+    assert!(matches!(
+        Request::decode(&raw_request(&body), &limits),
+        Err(FrameError::TooMany {
+            what: "prepare argv elements",
+            ..
+        })
+    ));
+    let mut req = sample_request();
+    req.prepare = vec![prepare(&["a", "b", "c", "d"], false)];
+    assert!(matches!(
+        req.encode_with(&limits),
+        Err(FrameError::TooMany { .. })
+    ));
+    let three = prepare_value(0, &[b"a", b"b", b"c"]);
+    Request::decode(
+        &raw_request(&write_body_with(field(tag::PREPARE, &three))),
+        &limits,
+    )
+    .unwrap();
+    // The encoder refuses the same shapes.
+    for argv in [
+        vec![],
+        vec![b"".to_vec()],
+        vec![b"a".to_vec(), b"b\0".to_vec()],
+    ] {
+        let mut req = sample_request();
+        req.prepare = vec![Prepare {
+            argv,
+            may_connect: false,
+        }];
+        assert!(req.encode().is_err());
+    }
+}
+
+#[test]
+fn a_prepare_length_is_checked_against_the_bytes_left_before_anything_is_made() {
+    // A count the value cannot hold, with the biggest count the limit allows.
+    let mut v = vec![0u8];
+    v.extend_from_slice(&(DEFAULT_MAX_ARGV as u32).to_be_bytes());
+    v.extend_from_slice(&[0, 0, 0, 0]);
+    // A count above the limit.
+    let mut huge = vec![0u8];
+    huge.extend_from_slice(&u32::MAX.to_be_bytes());
+    // An argument longer than what is left, and a length of u32::MAX.
+    let mut long = prepare_value(0, &[b"abc"]);
+    long[5..9].copy_from_slice(&4u32.to_be_bytes());
+    let mut max_len = prepare_value(0, &[b"abc"]);
+    max_len[5..9].copy_from_slice(&u32::MAX.to_be_bytes());
+    // Bytes after the last argument, a missing length, a short header.
+    let mut trailing = prepare_value(0, &[b"abc"]);
+    trailing.push(0);
+    let mut cut = prepare_value(0, &[b"abc", b"def"]);
+    cut.truncate(cut.len() - 5);
+    for (value, what) in [
+        (v, "count the bytes cannot hold"),
+        (huge, "count over the limit"),
+        (long, "length past the end"),
+        (max_len, "length u32::MAX"),
+        (trailing, "bytes after"),
+        (cut, "missing length"),
+        (vec![], "empty"),
+        (vec![0, 0, 0, 0], "short header"),
+    ] {
+        let body = write_body_with(field(tag::PREPARE, &value));
+        assert!(decode_req(&raw_request(&body)).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn the_debug_of_a_request_shows_counts_and_prepare_argv_but_no_secret() {
+    let mut req = a_read_request();
+    req.prepare = vec![prepare(&["terraform", "init"], true)];
+    let shown = format!("{req:?}");
+    assert!(shown.contains("reads_len: 2"), "{shown}");
+    assert!(shown.contains("prepare_len: 1"), "{shown}");
+    assert!(shown.contains("terraform"), "{shown}");
+    assert!(shown.contains("may_connect: true"), "{shown}");
+    assert!(!shown.contains("s3cret-value"), "{shown}");
+    assert!(!shown.contains("/opt/x/y.tf"), "the paths are only counted");
+}
+
+#[test]
+fn failed_prepare_is_an_optional_end_field_that_comes_once() {
+    for i in [0u8, 1, 7, 255] {
+        let f = ResponseFrame::End {
+            exit: ExitStatus::Code(1),
+            timed_out: false,
+            ended_cleanly: true,
+            bind_file_sha384: Some([3u8; SHA384_LEN]),
+            failed_prepare: Some(i),
+        };
+        assert_eq!(
+            decode_all(&stream(std::slice::from_ref(&f)), 10).unwrap(),
+            vec![f]
+        );
+    }
+    // Written only when there is one, and with the top bit set.
+    let none = stream(&[end_frame()]);
+    assert!(!none.windows(2).any(|w| w == [0x85, 0]));
+    let mut with = Vec::new();
+    encode_frame(
+        &ResponseFrame::End {
+            exit: ExitStatus::Code(0),
+            timed_out: false,
+            ended_cleanly: true,
+            bind_file_sha384: None,
+            failed_prepare: Some(2),
+        },
+        &mut with,
+    )
+    .unwrap();
+    assert_eq!(&with[with.len() - 6..], [0x85, 0, 0, 0, 1, 2]);
+
+    let base = || {
+        let mut p = field(tag::EXIT, &[0, 0]);
+        p.extend(field(tag::TIMED_OUT, &[0]));
+        p.extend(field(tag::ENDED_CLEANLY, &[1]));
+        p
+    };
+    let decode = |payload: Vec<u8>| {
+        let mut v = resp_header();
+        v.extend(raw_frame(ftype::END, &payload));
+        decode_all(&v, 10)
+    };
+    // Twice, and the wrong width.
+    let mut p = base();
+    p.extend(field(tag::FAILED_PREPARE, &[1]));
+    p.extend(field(tag::FAILED_PREPARE, &[1]));
+    assert!(matches!(
+        decode(p),
+        Err(FrameError::DuplicateField { tag: 0x85 })
+    ));
+    for value in [&[][..], &[1, 2]] {
+        let mut p = base();
+        p.extend(field(tag::FAILED_PREPARE, value));
+        assert!(matches!(decode(p), Err(FrameError::Malformed { .. })));
+    }
+    // An end frame without it: none.
+    assert_eq!(decode(base()).unwrap(), vec![end_frame()]);
+}
+
+#[test]
+fn an_unknown_optional_end_field_is_still_skipped() {
+    let mut p = field(tag::EXIT, &[0, 3]);
+    p.extend(field(tag::TIMED_OUT, &[0]));
+    p.extend(field(tag::ENDED_CLEANLY, &[1]));
+    p.extend(field(0x86, b"a newer wrapper's advice"));
+    p.extend(field(tag::FAILED_PREPARE, &[4]));
+    p.extend(field(0xff, b""));
+    let mut v = resp_header();
+    v.extend(raw_frame(ftype::END, &p));
+    let frames = decode_all(&v, 10).unwrap();
+    assert_eq!(
+        frames,
+        vec![ResponseFrame::End {
+            exit: ExitStatus::Code(3),
+            timed_out: false,
+            ended_cleanly: true,
+            bind_file_sha384: None,
+            failed_prepare: Some(4),
+        }]
+    );
+    // An unknown required end field is still refused.
+    let mut p = field(tag::EXIT, &[0, 3]);
+    p.extend(field(0x06, b"x"));
+    let mut v = resp_header();
+    v.extend(raw_frame(ftype::END, &p));
+    assert!(matches!(
+        decode_all(&v, 10),
+        Err(FrameError::UnknownRequiredTag { tag: 0x06 })
+    ));
+}
+
+#[test]
+fn the_new_reasons_have_their_wire_names() {
+    assert_eq!(
+        ReasonCode::ConfinementUnavailable.as_str(),
+        "confinement_unavailable"
+    );
+    assert_eq!(ReasonCode::ReadsChangeable.as_str(), "reads_changeable");
+    for reason in [
+        ReasonCode::ConfinementUnavailable,
+        ReasonCode::ReadsChangeable,
+    ] {
+        assert_eq!(ReasonCode::from_wire(reason.as_str()), reason);
+    }
+}
+
+#[test]
+fn reserved_request_tags_start_at_0x0a() {
+    for t in 0x0au8..=0x0f {
+        let body = write_body_with(field(t, b"x"));
+        assert!(
+            matches!(
+                decode_req(&raw_request(&body)),
+                Err(FrameError::UnknownRequiredTag { tag }) if tag == t
+            ),
+            "{t:#04x}"
+        );
+    }
 }

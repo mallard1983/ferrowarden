@@ -307,6 +307,20 @@ impl Target {
                     ));
                 }
             }
+            // A read rule's run is checked against what it reads: its
+            // `reads`, or else the working directory of its profile.
+            if rule.kind == rules::Kind::Read
+                && rule.reads.is_none()
+                && !rule
+                    .profile
+                    .as_ref()
+                    .and_then(|name| profiles.get(name))
+                    .is_some_and(|p| p.cwd().is_some())
+            {
+                return Err(format!(
+                    "rules[{i}]: a read rule needs reads, or a profile with a cwd: it is what the run's reads check covers"
+                ));
+            }
         }
         let policy_bytes = policy_json_len(&rules, &spec.protected_paths, &profiles);
         if policy_bytes > MAX_POLICY_BYTES {

@@ -157,7 +157,7 @@ fn target() -> Target {
         "user": "agent-ro",
         "key": "docker1_ssh",
         "host_keys": [pin.public_key().to_openssh().unwrap()],
-        "rules": [{ "allow": "docker ps **", "kind": "read" }],
+        "rules": [{ "allow": "docker ps **", "kind": "read", "reads": ["/srv"] }],
     }))
     .unwrap();
     Target::from_spec(

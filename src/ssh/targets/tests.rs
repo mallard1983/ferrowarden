@@ -1394,6 +1394,8 @@ fn rule_spec(allow: &str) -> RuleSpec {
         kind: None,
         stdin: false,
         profile: None,
+        reads: None,
+        prepare: Vec::new(),
     }
 }
 
@@ -1422,6 +1424,7 @@ fn rules_and_protected_paths_are_compiled_and_kept_as_written() {
         &["/opt/stacks/*/.env", "/srv/**/secrets/**"],
     );
     s.rules[0].kind = Some(crate::ssh::rules::Kind::Read);
+    s.rules[0].reads = Some(vec!["/srv".to_string()]);
     s.rules[1].stdin = true;
     let t = make(&s, Profile::Compatible).unwrap();
     assert_eq!(t.rules.len(), 2);
@@ -1495,6 +1498,7 @@ fn rules_and_protected_paths_are_part_of_the_version_and_the_changed_fields() {
     );
     let mut kind = base.clone();
     kind.rules[0].kind = Some(crate::ssh::rules::Kind::Read);
+    kind.rules[0].reads = Some(vec!["/srv".to_string()]);
     let mut stdin = base.clone();
     stdin.rules[0].stdin = true;
     for other in [
@@ -1565,6 +1569,7 @@ fn rules_survive_a_restart_and_the_file_omits_what_is_empty() {
         let store = file_store(&dir);
         let mut s = with_rules(&["ls **", "cat /etc/hostname"], &["/opt/stacks/*/.env"]);
         s.rules[0].kind = Some(crate::ssh::rules::Kind::Read);
+        s.rules[0].reads = Some(vec!["/srv".to_string()]);
         s.rules[1].stdin = true;
         made = store.create(&s, Utc::now()).unwrap();
         store
@@ -1586,7 +1591,7 @@ fn rules_survive_a_restart_and_the_file_omits_what_is_empty() {
     assert_eq!(
         value[with]["rules"],
         serde_json::json!([
-            { "allow": "ls **", "kind": "read" },
+            { "allow": "ls **", "kind": "read", "reads": ["/srv"] },
             { "allow": "cat /etc/hostname", "kind": "write", "stdin": true },
         ])
     );
@@ -2018,7 +2023,7 @@ fn a_file_written_before_profiles_existed_still_loads_with_none() {
     let store = file_store(&dir);
     let pin = ed25519().to_openssh().unwrap();
     let mut e = entry("old", "o.lab", "agent", std::slice::from_ref(&pin));
-    e["rules"] = serde_json::json!([{ "allow": "ls", "kind": "read" }]);
+    e["rules"] = serde_json::json!([{ "allow": "ls", "kind": "read", "reads": ["/srv"] }]);
     write_file(&dir, &serde_json::json!([e]).to_string());
     let t = store.get("old").unwrap();
     assert!(t.profiles.is_empty());
@@ -2416,4 +2421,105 @@ fn configuration_targets_with_a_refused_rule_load_disabled_and_other_errors_stil
     bad.name = "cfg".into();
     let e = check_seeds(&[bad], Profile::Compatible).unwrap_err();
     assert!(e.starts_with("ssh.targets[0] (cfg): rules[1]"), "{e}");
+}
+
+// ── A read rule needs something its run reads (#98 part 2b) ───────────────────
+
+const NEEDS_READS: &str =
+    "a read rule needs reads, or a profile with a cwd: it is what the run's reads check covers";
+
+fn read_rule_spec(allow: &str, reads: Option<&[&str]>, profile: Option<&str>) -> RuleSpec {
+    RuleSpec {
+        kind: Some(rules::Kind::Read),
+        reads: reads.map(|r| r.iter().map(|p| p.to_string()).collect()),
+        profile: profile.map(String::from),
+        ..rule_spec(allow)
+    }
+}
+
+fn with_read_profiles(rule: RuleSpec, profiles: &[(&str, Option<&str>)]) -> TargetSpec {
+    let mut s = with_rules(&[], &[]);
+    s.rules = vec![rule];
+    s.profiles = profiles
+        .iter()
+        .map(|(name, cwd)| {
+            (
+                name.to_string(),
+                ProfileSpec {
+                    cwd: cwd.map(String::from),
+                    ..ProfileSpec::default()
+                },
+            )
+        })
+        .collect();
+    s
+}
+
+#[test]
+fn a_read_rule_needs_reads_or_a_profile_with_a_cwd() {
+    // Neither: no profile.
+    let s = with_read_profiles(read_rule_spec("ls", None, None), &[]);
+    assert_eq!(
+        refused(&s, Profile::Compatible),
+        format!("rules[0]: {NEEDS_READS}")
+    );
+    // A profile with no cwd.
+    let s = with_read_profiles(read_rule_spec("ls", None, Some("p")), &[("p", None)]);
+    assert_eq!(
+        refused(&s, Profile::Compatible),
+        format!("rules[0]: {NEEDS_READS}")
+    );
+    // Reads, with or without a profile.
+    let s = with_read_profiles(read_rule_spec("ls", Some(&["/srv"]), None), &[]);
+    make(&s, Profile::Compatible).unwrap();
+    let s = with_read_profiles(
+        read_rule_spec("ls", Some(&["/srv"]), Some("p")),
+        &[("p", None)],
+    );
+    make(&s, Profile::Compatible).unwrap();
+    // A profile with a cwd.
+    let s = with_read_profiles(
+        read_rule_spec("ls", None, Some("p")),
+        &[("p", Some("/srv/iac"))],
+    );
+    let t = make(&s, Profile::Compatible).unwrap();
+    assert_eq!(t.rules[0].reads, None);
+    // The entry is the one named.
+    let mut s = with_read_profiles(read_rule_spec("ls", Some(&["/srv"]), None), &[]);
+    s.rules.push(read_rule_spec("pwd", None, None));
+    assert_eq!(
+        refused(&s, Profile::Compatible),
+        format!("rules[1]: {NEEDS_READS}")
+    );
+    // A write rule needs neither.
+    make(&with_rules(&["ls"], &[]), Profile::Compatible).unwrap();
+}
+
+#[test]
+fn a_load_refuses_a_read_rule_with_nothing_to_check_as_it_refuses_a_missing_profile() {
+    let s = with_read_profiles(read_rule_spec("ls", None, None), &[]);
+    let e = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).unwrap_err();
+    assert_eq!(e, format!("rules[0]: {NEEDS_READS}"));
+    // As a stored file: the entry fails, the others stand.
+    let dir = tempfile::tempdir().unwrap();
+    let pin = ed25519().to_openssh().unwrap();
+    let mut e = entry("old", "o.lab", "agent", std::slice::from_ref(&pin));
+    e["rules"] = serde_json::json!([{ "allow": "ls", "kind": "read" }]);
+    write_file(&dir, &serde_json::json!([e]).to_string());
+    assert!(file_store(&dir).get("old").is_err());
+}
+
+#[test]
+fn reads_and_prepare_are_kept_with_the_target_and_counted_in_its_policy() {
+    let mut rule = read_rule_spec("terraform plan", Some(&["/srv/iac"]), None);
+    rule.prepare = vec!["terraform init -get=false -plugin-dir=/p".into()];
+    let s = with_read_profiles(rule.clone(), &[]);
+    let t = make(&s, Profile::Compatible).unwrap();
+    assert_eq!(t.rule_specs(), vec![rule]);
+    assert!(t.rules[0].prepare[0].may_connect);
+    // A change of either is a change of the rules.
+    let mut other = s.clone();
+    other.rules[0].reads = Some(vec!["/srv/other".into()]);
+    let t2 = make(&other, Profile::Compatible).unwrap();
+    assert_ne!(t.rule_specs(), t2.rule_specs());
 }

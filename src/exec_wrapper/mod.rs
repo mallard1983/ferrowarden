@@ -19,7 +19,11 @@
 pub mod names;
 
 #[cfg(target_os = "linux")]
+mod confine;
+#[cfg(target_os = "linux")]
 mod protected;
+#[cfg(target_os = "linux")]
+mod reads;
 #[cfg(target_os = "linux")]
 mod run;
 #[cfg(target_os = "linux")]
@@ -100,6 +104,22 @@ const MSG_RUNTIME_PROTECTED_HOST: &str = "the run user can reach a container run
 #[cfg(target_os = "linux")]
 const MSG_PROTECTED_OPEN: &str = "the run user can open a protected path: make it owned by another user, mode 0600 (or 0640 with a group the run user is not in)";
 #[cfg(target_os = "linux")]
+const MSG_CONFINE_KERNEL: &str = "the kernel does not give ferrowarden-exec the Landlock rights a read run needs (Linux 6.2 or later; 6.7 or later for prepare commands)";
+#[cfg(target_os = "linux")]
+const MSG_CONFINE_INCOMPLETE: &str =
+    "ferrowarden-exec could not build the confinement of a read run on this host";
+#[cfg(target_os = "linux")]
+const MSG_READS_CHANGEABLE: &str = "the run user could change something this read rule reads or runs (it, or a directory above it, is owned by or writable by the run user, its groups or its subordinate IDs): make them root's and not writable by those, or run the command as a write";
+#[cfg(target_os = "linux")]
+const MSG_READS_INCOMPLETE: &str = "what this read rule reads or runs could not be checked (a path missing or unreadable, or too many entries), so it cannot be run as a read";
+// Said when the child could not apply a ruleset the wrapper had built: a
+// kernel that took the ruleset and then refused it. The run was not started.
+#[cfg(target_os = "linux")]
+const MSG_CONFINE_FAILED: &str = "the program could not be confined, so it was not started";
+#[cfg(target_os = "linux")]
+const MSG_RUN_DIR: &str =
+    "the host is not prepared for ferrowarden-exec: the run's private directory could not be made";
+#[cfg(target_os = "linux")]
 const MSG_PROTECTED_SUBIDS: &str = "a protected path can be read through the run user's rootless containers: it, or a directory above it, is owned by or grants access to one of the run user's subordinate IDs";
 
 #[cfg(target_os = "linux")]
@@ -113,16 +133,17 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use super::state::{self, StateError};
-    use super::{names, protected, run, runtime, sweep, sys, Refusal};
+    use super::{confine, names, protected, reads, run, runtime, sweep, sys, Refusal};
     use super::{
-        MSG_BAD_REQUEST, MSG_BUSY, MSG_CHECK_INCOMPLETE, MSG_DAEMON_HOSTS, MSG_NOT_FOUND,
-        MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN,
-        MSG_PROTECTED_SUBIDS, MSG_RUNTIME_PROTECTED, MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ,
-        MSG_RUNTIME_UNLISTABLE, MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0, MSG_UNSETTLED,
-        MSG_USER_MANAGER,
+        MSG_BAD_REQUEST, MSG_BUSY, MSG_CHECK_INCOMPLETE, MSG_CONFINE_INCOMPLETE,
+        MSG_CONFINE_KERNEL, MSG_DAEMON_HOSTS, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED,
+        MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS, MSG_READS_CHANGEABLE,
+        MSG_READS_INCOMPLETE, MSG_RUNTIME_PROTECTED, MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ,
+        MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR, MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0,
+        MSG_UNSETTLED, MSG_USER_MANAGER,
     };
     use crate::frame::{
-        ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, TargetKind,
+        ExitStatus, ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, TargetKind,
         DEFAULT_OUTPUT_CEILING,
     };
 
@@ -321,6 +342,11 @@ mod linux {
         (uid == 0 || euid == 0).then(|| Refusal::new(ReasonCode::Uid0, MSG_UID0))
     }
 
+    /// The names the run's private directory decides: the wrapper sets them
+    /// (`HOME` only for a read run), so a request may carry none. Ferrowarden's
+    /// profiles refuse them as well; this is the wrapper's own check.
+    const RUN_DIR_NAMES: [&[u8]; 3] = [b"HOME", b"TMPDIR", b"TF_DATA_DIR"];
+
     /// What a request may not do, beyond what the wire format already checks:
     /// set a name the wrapper owns or refuses, set a name twice, name a
     /// working directory that is not absolute, or send a protected path
@@ -329,7 +355,12 @@ mod linux {
         let bad = || Refusal::new(ReasonCode::BadRequest, MSG_BAD_REQUEST);
         let mut seen: Vec<&[u8]> = Vec::with_capacity(request.env.len());
         for var in &request.env {
-            if names::is_refused_name(&var.name) || seen.contains(&var.name.as_slice()) {
+            if names::is_refused_name(&var.name)
+                || RUN_DIR_NAMES
+                    .iter()
+                    .any(|n| var.name.eq_ignore_ascii_case(n))
+                || seen.contains(&var.name.as_slice())
+            {
                 return Err(bad());
             }
             seen.push(&var.name);
@@ -656,7 +687,35 @@ mod linux {
             return Err(refusal.into());
         }
 
+        let read = request.kind == TargetKind::Read;
+        // A read run is confined by Landlock, and a host whose kernel cannot
+        // do that is refused before anything is looked up or started. A
+        // `prepare` command that may not connect needs the network rights
+        // of version 4.
+        if read {
+            let abi = confine::abi();
+            let needs_net = request.prepare.iter().any(|p| !p.may_connect);
+            if abi < 3 || (needs_net && abi < 4) {
+                return Err(
+                    Refusal::new(ReasonCode::ConfinementUnavailable, MSG_CONFINE_KERNEL).into(),
+                );
+            }
+        }
+        // Every program is found before anything runs, so a command that is
+        // not there refuses the run whole, not half way.
         let program = resolve_program(cfg, &request.argv[0])?;
+        let prepare_programs = request
+            .prepare
+            .iter()
+            .map(|p| resolve_program(cfg, &p.argv[0]))
+            .collect::<Result<Vec<_>, _>>()?;
+        // A read run must not run or read anything its own user could have
+        // changed: the paths it reads, and every program it starts. Before
+        // the private directory is made, so a refusal leaves nothing behind.
+        if read {
+            reads_check(cfg, &request, &program, &prepare_programs, uid, &account)?;
+        }
+        //
         // The last look at the channel before anything runs: a caller that
         // went away while this run waited for the lock (the wait looks only
         // while the lock is busy, so a hangup just before the lock came free
@@ -665,35 +724,265 @@ mod linux {
         if sys::peer_gone(out_fd, Duration::ZERO) {
             return Err(Stop::ChannelClosed);
         }
+        let run_dir = user
+            .make_run_dir()
+            .map_err(|_| Refusal::new(ReasonCode::HostNotPrepared, MSG_RUN_DIR))?;
         let home = account.home.clone();
         let cwd = request.cwd.as_deref().unwrap_or(&home);
-        // The run's time counts from here, starting the program included.
+        // The run's time counts from here, starting the first program
+        // included, and is one time for the `prepare` commands and the main
+        // command together.
         let run_deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
         let mut session = run::Session::new(writer, cfg.output_ceiling);
-        let outcome =
-            match run::spawn(cfg, &request, &account, &program, cwd, out_fd, run_deadline)? {
-                run::Spawned::Started(child) => run::supervise(
-                    cfg,
-                    child,
-                    &request.stdin,
-                    run_deadline,
-                    out_fd,
-                    deadline,
-                    &mut session,
-                ),
-                run::Spawned::Aborted(outcome) => outcome,
-            };
-        let clean = sweep::sweep(cfg, uid, std::process::id()) && outcome.reaped;
+        let plan = Plan {
+            request: &request,
+            account: &account,
+            uid,
+            out_fd,
+            run_dir: &run_dir,
+            cwd,
+            program: &program,
+            prepare_programs: &prepare_programs,
+            read,
+            run_deadline,
+        };
+        let executed = execute(cfg, &plan, deadline, &mut session);
+        // After the sweep that followed the last command: nothing of the run
+        // is alive to use the directory. A directory that cannot be removed
+        // is a run that did not end cleanly.
+        let removed = user.remove_run_dir().is_ok();
+        let executed = executed?;
+        let clean = executed.clean && removed;
         if !clean {
             // Best effort, and not a gap when it fails: the next run sweeps
             // before it starts, marker or not.
             user.create_marker();
         }
         Ok(ResponseFrame::End {
-            exit: outcome.exit,
-            timed_out: outcome.timed_out,
+            exit: executed.outcome.exit,
+            timed_out: executed.outcome.timed_out,
             ended_cleanly: clean,
             bind_file_sha384: None,
+            failed_prepare: executed.failed_prepare,
+        })
+    }
+
+    /// The `reads` check of a read run: nothing under `request.reads`, no
+    /// program it starts, and no directory above either may be changeable
+    /// by the run user's IDs (its uid, groups, and subordinate ranges, which
+    /// its rootless containers act as). A check that cannot be completed is
+    /// refused the same way: what it covers cannot be vouched for.
+    fn reads_check(
+        cfg: &Config,
+        request: &Request,
+        program: &[u8],
+        prepare_programs: &[Vec<u8>],
+        uid: u32,
+        account: &sys::Account,
+    ) -> Result<(), Refusal> {
+        let path = |b: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(b));
+        let incomplete = || Refusal::new(ReasonCode::ReadsChangeable, MSG_READS_INCOMPLETE);
+        let groups = protected::groups_of(&account.name, account.gid).map_err(|_| incomplete())?;
+        let ids = protected::ids(uid, &account.name, &groups, &cfg.subuid, &cfg.subgid)
+            .map_err(|_| incomplete())?;
+        let roots: Vec<PathBuf> = request.reads.iter().map(|r| path(r)).collect();
+        let programs: Vec<PathBuf> = std::iter::once(program)
+            .chain(prepare_programs.iter().map(Vec::as_slice))
+            .map(path)
+            .collect();
+        match reads::first_changeable(&roots, &programs, &ids) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(Refusal::new(
+                ReasonCode::ReadsChangeable,
+                MSG_READS_CHANGEABLE,
+            )),
+            Err(reads::Incomplete) => Err(incomplete()),
+        }
+    }
+
+    /// What `execute` needs to run the commands of one request.
+    struct Plan<'a> {
+        request: &'a Request,
+        account: &'a sys::Account,
+        uid: u32,
+        out_fd: RawFd,
+        run_dir: &'a Path,
+        cwd: &'a [u8],
+        program: &'a [u8],
+        prepare_programs: &'a [Vec<u8>],
+        /// The target is a read target: the run is confined and has its home
+        /// in the private directory.
+        read: bool,
+        /// The one end of the run: the `prepare` commands and the main
+        /// command share it.
+        run_deadline: Instant,
+    }
+
+    /// How the commands of a run ended.
+    struct Executed {
+        /// The command the run ended with: the one that failed, or the main one.
+        outcome: run::RunOutcome,
+        /// Its sweep found nothing alive, and it was reaped.
+        clean: bool,
+        /// The index of the `prepare` command that ended the run.
+        failed_prepare: Option<u8>,
+    }
+
+    /// The ruleset of the next command of a read run, none for a write run.
+    fn ruleset_for(plan: &Plan, no_connect: bool) -> Result<Option<confine::Ruleset>, Refusal> {
+        if !plan.read {
+            return Ok(None);
+        }
+        confine::read_run(plan.run_dir, no_connect)
+            .map(Some)
+            .map_err(|e| match e {
+                confine::Unavailable::Kernel => {
+                    Refusal::new(ReasonCode::ConfinementUnavailable, MSG_CONFINE_KERNEL)
+                }
+                confine::Unavailable::Incomplete => {
+                    Refusal::new(ReasonCode::ConfinementUnavailable, MSG_CONFINE_INCOMPLETE)
+                }
+            })
+    }
+
+    /// Starts one command and supervises it to its end.
+    fn run_command(
+        cfg: &Config,
+        plan: &Plan,
+        command: (&[Vec<u8>], &[u8]),
+        stdin: &[u8],
+        confine: Option<&confine::Ruleset>,
+        write_deadline: &sys::Deadline,
+        session: &mut run::Session,
+    ) -> Result<run::RunOutcome, Refusal> {
+        let cmd = run::Command {
+            env: &plan.request.env,
+            argv: command.0,
+            program: command.1,
+            cwd: plan.cwd,
+            run_dir: plan.run_dir,
+            private_home: plan.read,
+            confine,
+        };
+        Ok(
+            match run::spawn(cfg, plan.account, &cmd, plan.out_fd, plan.run_deadline)? {
+                run::Spawned::Started(child) => run::supervise(
+                    cfg,
+                    child,
+                    stdin,
+                    plan.run_deadline,
+                    plan.out_fd,
+                    write_deadline,
+                    session,
+                ),
+                run::Spawned::Aborted(outcome) => outcome,
+            },
+        )
+    }
+
+    /// Runs the `prepare` commands in order and then the main command, each
+    /// followed by a sweep. A `prepare` command that does not exit with 0, or
+    /// that timed out, or whose sweep was not clean, ends the run there (the
+    /// main command is never started), and so does a channel that closed or
+    /// stalled while it ran. A refusal (a command that could not be started)
+    /// is the run's refusal.
+    fn execute(
+        cfg: &Config,
+        plan: &Plan,
+        write_deadline: &sys::Deadline,
+        session: &mut run::Session,
+    ) -> Result<Executed, Refusal> {
+        let swept = |outcome: &run::RunOutcome| {
+            sweep::sweep(cfg, plan.uid, std::process::id()) && outcome.reaped
+        };
+        // Every ruleset is built before anything runs: a refusal says that
+        // nothing ran, so none may come after the first command has. One
+        // ruleset serves every command it fits (a child applies it, the
+        // wrapper keeps it).
+        let needs_closed = plan.request.prepare.iter().any(|p| !p.may_connect);
+        let closed = if needs_closed {
+            ruleset_for(plan, true)?
+        } else {
+            None
+        };
+        let open = ruleset_for(plan, false)?;
+        // A command that cannot be started once an earlier one has run ends
+        // the run with the code a shell gives a command it cannot run (127),
+        // rather than a refusal: something did run.
+        let not_started = || run::RunOutcome {
+            exit: ExitStatus::Code(127),
+            timed_out: false,
+            reaped: true,
+        };
+        let mut started_any = false;
+        for (i, prepare) in plan.request.prepare.iter().enumerate() {
+            let index = Some(u8::try_from(i).unwrap_or(u8::MAX));
+            // A prepare command has no stdin, and may connect only if the
+            // request says so.
+            let confine = if prepare.may_connect {
+                open.as_ref()
+            } else {
+                closed.as_ref()
+            };
+            let outcome = match run_command(
+                cfg,
+                plan,
+                (&prepare.argv, &plan.prepare_programs[i]),
+                &[],
+                confine,
+                write_deadline,
+                session,
+            ) {
+                Ok(o) => o,
+                Err(refusal) if !started_any => return Err(refusal),
+                Err(_) => {
+                    let clean = sweep::sweep(cfg, plan.uid, std::process::id());
+                    return Ok(Executed {
+                        outcome: not_started(),
+                        clean,
+                        failed_prepare: index,
+                    });
+                }
+            };
+            started_any = true;
+            let clean = swept(&outcome);
+            let succeeded = outcome.exit == ExitStatus::Code(0)
+                && !outcome.timed_out
+                && clean
+                && !session.stalled_or_closed();
+            if !succeeded {
+                return Ok(Executed {
+                    outcome,
+                    clean,
+                    failed_prepare: index,
+                });
+            }
+        }
+        let outcome = match run_command(
+            cfg,
+            plan,
+            (&plan.request.argv, plan.program),
+            &plan.request.stdin,
+            open.as_ref(),
+            write_deadline,
+            session,
+        ) {
+            Ok(o) => o,
+            Err(refusal) if !started_any => return Err(refusal),
+            Err(_) => {
+                let clean = sweep::sweep(cfg, plan.uid, std::process::id());
+                return Ok(Executed {
+                    outcome: not_started(),
+                    clean,
+                    failed_prepare: None,
+                });
+            }
+        };
+        let clean = swept(&outcome);
+        Ok(Executed {
+            outcome,
+            clean,
+            failed_prepare: None,
         })
     }
 }

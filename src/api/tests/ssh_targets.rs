@@ -1035,7 +1035,7 @@ async fn rules_and_protected_paths_are_made_listed_changed_and_recorded() {
     let key = ed25519();
     let mut b = body("t", "t.lab", "agent", &key);
     b["rules"] = json!([
-        { "allow": "ls **", "kind": "read" },
+        { "allow": "ls **", "kind": "read", "reads": ["/srv"] },
         { "allow": "tee /var/log/x", "stdin": true },
         { "allow": "df -h" },
     ]);
@@ -1046,7 +1046,7 @@ async fn rules_and_protected_paths_are_made_listed_changed_and_recorded() {
     assert_eq!(
         made["rules"],
         json!([
-            { "allow": "ls **", "kind": "read" },
+            { "allow": "ls **", "kind": "read", "reads": ["/srv"] },
             { "allow": "tee /var/log/x", "kind": "write", "stdin": true },
             { "allow": "df -h", "kind": "write" },
         ])
@@ -1139,7 +1139,7 @@ async fn a_rule_or_pattern_that_is_refused_is_a_400_that_names_the_entry_and_cha
             json!([{ "allow": "ls", "kind": null }]),
             "Invalid JSON",
         ),
-        ("rules", json!([{ "kind": "read" }]), "Invalid JSON"),
+        ("rules", json!([{ "kind": "read", "reads": ["/srv"] }]), "Invalid JSON"),
         ("rules", json!("ls"), "Invalid JSON"),
         (
             "protected_paths",
@@ -1179,7 +1179,7 @@ async fn rules_survive_a_restart_through_the_targets_file() {
     let dir = tempfile::tempdir().unwrap();
     let keys = dir.path().join("agent_keys.json");
     let key = ed25519();
-    let rules = json!([{ "allow": "ls **", "kind": "read" }]);
+    let rules = json!([{ "allow": "ls **", "kind": "read", "reads": ["/srv"] }]);
     {
         let (app, _state) = build_with("", 1000, Some(keys.clone()));
         let mut b = body("t", "t.lab", "agent", &key);
@@ -1303,7 +1303,7 @@ fn profiles_body(pin: &PublicKey) -> serde_json::Value {
         "bare": {},
     });
     b["rules"] = json!([
-        { "allow": "terraform plan", "kind": "read", "profile": "tf-read" },
+        { "allow": "terraform plan", "kind": "read", "reads": ["/srv"], "profile": "tf-read" },
         { "allow": "uptime" },
     ]);
     b["protected_paths"] = json!(["/srv/iac/sgc/secrets"]);
@@ -1319,7 +1319,7 @@ async fn profiles_are_made_listed_changed_and_recorded() {
     assert_eq!(
         made["rules"],
         json!([
-            { "allow": "terraform plan", "kind": "read", "profile": "tf-read" },
+            { "allow": "terraform plan", "kind": "read", "reads": ["/srv"], "profile": "tf-read" },
             { "allow": "uptime", "kind": "write" },
         ])
     );

@@ -361,12 +361,12 @@ impl Ids {
         Self { uids, gids }
     }
 
-    fn has_uid(&self, id: u32) -> bool {
+    pub(super) fn has_uid(&self, id: u32) -> bool {
         let id = u64::from(id);
         self.uids.iter().any(|&(a, b)| a <= id && id < b)
     }
 
-    fn has_gid(&self, id: u32) -> bool {
+    pub(super) fn has_gid(&self, id: u32) -> bool {
         let id = u64::from(id);
         self.gids.iter().any(|&(a, b)| a <= id && id < b)
     }
@@ -473,8 +473,16 @@ const ACL_TAGS: [u16; 6] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20];
 /// a `u32` version 2, then 8-byte entries of `u16` tag, `u16` permission,
 /// `u32` id, little-endian) grants anything to one of `ids`. The mask entry
 /// is ignored, which can only say "reachable" more often. Malformed is
-/// [`Incomplete`].
+/// [`Incomplete`]. Only the tests ask for "any permission" directly.
+#[cfg(test)]
 fn acl_reaches(buf: &[u8], ids: &Ids) -> Result<bool, Incomplete> {
+    acl_matches(buf, ids, u16::MAX)
+}
+
+/// [`acl_reaches`] for the permission bits in `mask` only: whether an
+/// `ACL_USER` or `ACL_GROUP` entry of one of `ids` has `perm & mask != 0`
+/// (`mask` 2 asks for write).
+fn acl_matches(buf: &[u8], ids: &Ids, mask: u16) -> Result<bool, Incomplete> {
     let Some((head, entries)) = buf.split_first_chunk::<4>() else {
         return Err(Incomplete);
     };
@@ -489,7 +497,7 @@ fn acl_reaches(buf: &[u8], ids: &Ids) -> Result<bool, Incomplete> {
         if !ACL_TAGS.contains(&tag) {
             return Err(Incomplete);
         }
-        if perm != 0
+        if perm & mask != 0
             && ((tag == ACL_USER && ids.has_uid(id)) || (tag == ACL_GROUP && ids.has_gid(id)))
         {
             reaches = true;
@@ -531,8 +539,20 @@ fn xattr(path: &Path, attr: &str) -> Result<Option<Vec<u8>>, Incomplete> {
 
 /// Whether the ACL attribute `attr` of `path` grants anything to `ids`.
 fn acl_of(path: &Path, attr: &str, ids: &Ids) -> Result<bool, Incomplete> {
+    acl_grants(path, attr, ids, u16::MAX)
+}
+
+/// Whether the ACL attribute `attr` (`system.posix_acl_access` or
+/// `system.posix_acl_default`) of `path` grants any permission in `mask` to
+/// `ids`. No attribute means no.
+pub(super) fn acl_grants(
+    path: &Path,
+    attr: &str,
+    ids: &Ids,
+    mask: u16,
+) -> Result<bool, Incomplete> {
     match xattr(path, attr)? {
-        Some(buf) => acl_reaches(&buf, ids),
+        Some(buf) => acl_matches(&buf, ids, mask),
         None => Ok(false),
     }
 }
