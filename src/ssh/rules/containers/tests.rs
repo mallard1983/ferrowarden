@@ -742,3 +742,31 @@ fn a_mount_is_read_as_the_runtime_reads_its_csv() {
         assert_passes(line);
     }
 }
+
+#[test]
+fn a_compose_project_named_like_something_protected_is_refused() {
+    for form in [
+        "docker compose",
+        "nerdctl compose",
+        "docker-compose",
+        "podman-compose",
+    ] {
+        for opt in [
+            "-p vaultwarden",
+            "-pvaultwarden",
+            "--project-name vault",
+            "--project-name=openbao",
+            "-f a.yml -p my-vault",
+            "--verbose -p ferrowarden",
+        ] {
+            assert_refused(&format!("{form} {opt} run web"));
+            assert_refused(&format!("{form} {opt} ps"));
+        }
+        assert_passes(&format!("{form} -p app run web"));
+        assert_passes(&format!("{form} --project-name=app up -d"));
+        // `-f`'s value is not a project name.
+        assert_passes(&format!("{form} -f vault.yml -p app ps"));
+    }
+    // `docker-compose -vp NAME`: `-v` is a boolean letter before it.
+    assert_refused("docker-compose -vp vault ps");
+}

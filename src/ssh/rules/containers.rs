@@ -587,6 +587,61 @@ fn verb<'a>(cur: &mut Cursor<'a, '_>, opts: &Opts) -> Walk<Option<&'a str>> {
     cur.take()
 }
 
+/// [`verb`] for Compose, which also refuses a project name (`-p`,
+/// `--project-name`) that names something protected: Compose prefixes every
+/// container and volume of a project with its name, so `-p vaultwarden run`
+/// starts a service that mounts the vault's volumes.
+fn compose_verb<'a>(cur: &mut Cursor<'a, '_>, names: &ProtectedNames) -> Walk<Option<&'a str>> {
+    while let Some(word) = cur.peek()? {
+        if !is_option(word) {
+            break;
+        }
+        cur.pos += 1;
+        match project_name(cur, word) {
+            Some(Some(project)) if names.is_protected(project) => return Err(Stop::Refuse),
+            Some(_) => {}
+            None => option(cur, word, &COMPOSE_GLOBALS)?,
+        }
+    }
+    cur.take()
+}
+
+/// When `word` is Compose's project option, its value: `Some(None)` for a
+/// wildcard (a rule's `*`, decided when a request fills it) or a line that
+/// ends first. `None` when `word` is another option, which [`option`] reads.
+fn project_name<'a>(cur: &mut Cursor<'a, '_>, word: &'a str) -> Option<Option<&'a str>> {
+    let mut next = || match cur.args.get(cur.pos) {
+        Some(Arg::Lit(w)) => {
+            cur.pos += 1;
+            Some(*w)
+        }
+        Some(Arg::Wild) => {
+            cur.pos += 1;
+            None
+        }
+        None => None,
+    };
+    if let Some(long) = word.strip_prefix("--") {
+        return match long.split_once('=') {
+            Some(("project-name", value)) => Some(Some(value)),
+            None if long == "project-name" => Some(next()),
+            _ => None,
+        };
+    }
+    // `-p NAME`, `-pNAME`, and after boolean letters (`-vp NAME`).
+    let letters = &word[1..];
+    for (at, letter) in letters.char_indices() {
+        if letter == 'p' {
+            let rest = &letters[at + 1..];
+            return Some(if rest.is_empty() { next() } else { Some(rest) });
+        }
+        if !COMPOSE_GLOBALS.short_bool.contains(letter) {
+            return None;
+        }
+    }
+    None
+}
+
 /// Who runs the command line being read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
@@ -827,7 +882,12 @@ fn dispatch(
             } else {
                 (&GROUP_OPTIONS, family)
             };
-            let Some(next) = verb(cur, opts)? else {
+            let next = if family == Family::Compose {
+                compose_verb(cur, names)?
+            } else {
+                verb(cur, opts)?
+            };
+            let Some(next) = next else {
                 return Ok(());
             };
             dispatch(cur, family, next, names, true)
@@ -885,7 +945,12 @@ fn check(args: &[Arg<'_>], names: &ProtectedNames) -> Result<(), Reason> {
             "nerdctl" => Family::Nerdctl,
             _ => Family::Compose,
         };
-        verb(&mut cur, globals(family)).and_then(|v| match v {
+        let taken = if family == Family::Compose {
+            compose_verb(&mut cur, names)
+        } else {
+            verb(&mut cur, globals(family))
+        };
+        taken.and_then(|v| match v {
             Some(v) => dispatch(&mut cur, family, v, names, false),
             None => Ok(()),
         })

@@ -143,6 +143,13 @@ pub(super) const PROTECTED_IMAGES: &[&str] = &[
 
 /// Label that marks a container or volume as protected by its owner.
 const LABEL_PROTECTED: &str = "ferrowarden.protected";
+/// The label Compose puts on every container and volume of a project, with
+/// the project's name. A project named like a secrets store (`vault`,
+/// `vaultwarden`) is protected as a whole: its volumes keep the label after
+/// its containers are gone, and an explicit `name:` or a project called
+/// `vault` (whose volumes are `vault_data`, which no name pattern matches)
+/// would otherwise leave them unprotected.
+const LABEL_COMPOSE_PROJECT: &str = "com.docker.compose.project";
 
 // ---------------------------------------------------------------------------
 // Sockets
@@ -660,10 +667,13 @@ fn is_image_id(s: &str) -> bool {
 }
 
 fn label_protected(labels: &Labels) -> bool {
-    labels
-        .as_ref()
-        .and_then(|l| l.get(LABEL_PROTECTED))
-        .is_some_and(|v| v == "true")
+    let Some(labels) = labels.as_ref() else {
+        return false;
+    };
+    labels.get(LABEL_PROTECTED).is_some_and(|v| v == "true")
+        || labels
+            .get(LABEL_COMPOSE_PROJECT)
+            .is_some_and(|p| volume_name_protected(p))
 }
 
 /// The fixed volume-name patterns of secrets stores.
@@ -712,6 +722,9 @@ fn image_names(
 /// a protected container is protected) needs no code of its own: such a
 /// project exists only if a container is already protected, which already
 /// answers `true`, so the function returns at the first protected container.
+/// A project whose own name matches the fixed name patterns is protected by
+/// its label, containers and volumes alike, whether or not a container of
+/// it is left.
 pub(super) fn holds_protected(rt: &Runtime, timeout: Duration) -> Result<bool, Incomplete> {
     holds_protected_with(rt, Instant::now() + timeout, RESPONSE_CAP)
 }
