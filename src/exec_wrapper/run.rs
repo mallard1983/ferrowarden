@@ -9,14 +9,18 @@
 
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
+use super::confine::Ruleset;
+use super::state::{RUN_HOME, RUN_TERRAFORM, RUN_TMP};
 use super::sweep;
 use super::sys::{self, Account, Deadline};
 use super::{Config, Refusal};
-use crate::frame::{ExitStatus, FrameError, ReasonCode, Request, ResponseWriter};
+use crate::frame::{EnvVar, ExitStatus, FrameError, ReasonCode, ResponseWriter};
 
 /// The largest read from a pipe, so also the largest output frame.
 const READ_CHUNK: usize = 64 * 1024;
@@ -30,6 +34,8 @@ const HARD_WAIT: Duration = Duration::from_secs(5);
 const STAGE_SETUP: u8 = 0;
 const STAGE_CHDIR: u8 = 1;
 const STAGE_EXEC: u8 = 2;
+/// Applying the Landlock ruleset failed.
+const STAGE_CONFINE: u8 = 3;
 
 /// A started program: its process id (also its process group) and the parent
 /// ends of its pipes.
@@ -162,7 +168,7 @@ struct EnvBlock {
 }
 
 impl EnvBlock {
-    fn new(cfg: &Config, account: &Account, request: &Request) -> Self {
+    fn new(cfg: &Config, account: &Account, cmd: &Command) -> Self {
         let mut block = EnvBlock {
             bytes: Zeroizing::new(Vec::new()),
             starts: Vec::new(),
@@ -174,13 +180,27 @@ impl EnvBlock {
             .collect::<Vec<_>>()
             .join(":");
         block.push(b"PATH", path.as_bytes());
-        block.push(b"HOME", &account.home);
+        // A read run's home is inside its private directory: the account's
+        // own is not a place it may write, and a program that wants one
+        // (a cache, a config file) must find a place that works.
+        if cmd.private_home {
+            block.push(b"HOME", cmd.run_dir.join(RUN_HOME).as_os_str().as_bytes());
+        } else {
+            block.push(b"HOME", &account.home);
+        }
+        // Every run's temporary files and Terraform's data directory are
+        // inside the private directory too, which is removed after the run.
+        block.push(b"TMPDIR", cmd.run_dir.join(RUN_TMP).as_os_str().as_bytes());
+        block.push(
+            b"TF_DATA_DIR",
+            cmd.run_dir.join(RUN_TERRAFORM).as_os_str().as_bytes(),
+        );
         block.push(b"USER", &account.name);
         block.push(b"LOGNAME", &account.name);
-        if !request.env.iter().any(|v| v.name == b"LANG") {
+        if !cmd.env.iter().any(|v| v.name == b"LANG") {
             block.push(b"LANG", b"C.UTF-8");
         }
-        for var in &request.env {
+        for var in cmd.env {
             block.push(&var.name, &var.value);
         }
         block
@@ -239,29 +259,43 @@ fn not_started() -> Refusal {
     Refusal::new(ReasonCode::ExecFailed, super::MSG_EXEC_FAILED)
 }
 
+/// One command to start: the main command of a run, or a `prepare` command.
+pub struct Command<'a> {
+    /// The request's environment, added to the wrapper's own.
+    pub env: &'a [EnvVar],
+    pub argv: &'a [Vec<u8>],
+    /// The resolved program.
+    pub program: &'a [u8],
+    pub cwd: &'a [u8],
+    /// The run's private directory.
+    pub run_dir: &'a Path,
+    /// `HOME` is in the private directory (a read run), not the account's.
+    pub private_home: bool,
+    /// The ruleset the child applies to itself before it starts the program.
+    pub confine: Option<&'a Ruleset>,
+}
+
 /// Starts the program. A failure to change directory or to execute comes
 /// back as a refusal: nothing ran. The wait for the child's report is part of
 /// the run: it ends at the run's `deadline` or when the channel `out_fd`
 /// closes, and the child is then killed.
 pub fn spawn(
     cfg: &Config,
-    request: &Request,
     account: &Account,
-    program: &[u8],
-    cwd: &[u8],
+    cmd: &Command,
     out_fd: RawFd,
     deadline: Instant,
 ) -> Result<Spawned, Refusal> {
-    let program = cstring(program)?;
-    let cwd = cstring(cwd)?;
-    let argv: Vec<CString> = request
+    let program = cstring(cmd.program)?;
+    let cwd = cstring(cmd.cwd)?;
+    let argv: Vec<CString> = cmd
         .argv
         .iter()
         .map(|a| cstring(a))
         .collect::<Result<_, _>>()?;
     let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
-    let env = EnvBlock::new(cfg, account, request);
+    let env = EnvBlock::new(cfg, account, cmd);
     let env_ptrs = env.pointers();
 
     let (in_r, in_w) = sys::pipe().map_err(|_| not_started())?;
@@ -278,7 +312,13 @@ pub fn spawn(
     for fd in [in_w.as_raw_fd(), out_r.as_raw_fd(), err_r.as_raw_fd()] {
         sys::set_nonblocking(fd).map_err(|_| not_started())?;
     }
-    let close_list = open_fds_above_2();
+    // The ruleset's descriptor stays open for the child to apply it (it is
+    // close-on-exec, so the program never has it).
+    let keep = cmd.confine.map(Ruleset::raw_fd);
+    let close_list: Vec<RawFd> = open_fds_above_2()
+        .into_iter()
+        .filter(|fd| Some(*fd) != keep)
+        .collect();
     let report_fd = report_w.as_raw_fd();
     #[cfg(test)]
     let stall = STALL_START.with(|s| s.get());
@@ -302,6 +342,7 @@ pub fn spawn(
                     stall,
                 },
                 &close_list,
+                cmd.confine,
                 cwd.as_ptr(),
                 program.as_ptr(),
                 argv_ptrs.as_ptr(),
@@ -387,6 +428,12 @@ pub fn spawn(
         let errno = i32::from_be_bytes([report[1], report[2], report[3], report[4]]);
         return Err(match (report[0], errno) {
             (STAGE_CHDIR, _) => Refusal::new(ReasonCode::CwdUnavailable, super::MSG_CWD),
+            // Not started, because it could not be confined: `exec_failed`,
+            // as for any program that could not be started, with its own
+            // text. (`confinement_unavailable` is for a host that cannot
+            // build the ruleset at all, which is known before anything
+            // forks.)
+            (STAGE_CONFINE, _) => Refusal::new(ReasonCode::ExecFailed, super::MSG_CONFINE_FAILED),
             (STAGE_EXEC, libc::ENOENT | libc::ENOTDIR) => {
                 Refusal::new(ReasonCode::ProgramNotFound, super::MSG_NOT_FOUND)
             }
@@ -493,6 +540,7 @@ struct ChildFds {
 unsafe fn child_exec(
     fds: &ChildFds,
     close_list: &[RawFd],
+    confine: Option<&Ruleset>,
     cwd: *const libc::c_char,
     program: *const libc::c_char,
     argv: *const *const libc::c_char,
@@ -532,6 +580,14 @@ unsafe fn child_exec(
     // effective uid (what the owner of its `/proc` entry says).
     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0) != 0 {
         fail(fds.report_fd, STAGE_SETUP);
+    }
+    // The confinement comes after no_new_privs, which Landlock needs, and
+    // before the program is looked for or started, so that everything from
+    // here on is inside it.
+    if let Some(ruleset) = confine {
+        if !ruleset.apply_in_child() {
+            fail(fds.report_fd, STAGE_CONFINE);
+        }
     }
     if libc::chdir(cwd) != 0 {
         fail(fds.report_fd, STAGE_CHDIR);

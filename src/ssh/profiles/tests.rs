@@ -192,6 +192,7 @@ fn the_refused_names_are_pinned() {
             "SSH_AUTH_SOCK",
             "HOME",
             "TMPDIR",
+            "TF_DATA_DIR",
             "USER",
             "LOGNAME",
             "DOCKER_HOST",
@@ -203,7 +204,7 @@ fn the_refused_names_are_pinned() {
     );
     assert_eq!(
         REFUSED_PREFIXES,
-        ["LD_", "DYLD_", "BASH_FUNC_", "GIT_CONFIG"]
+        ["LD_", "DYLD_", "BASH_FUNC_", "GIT_CONFIG", "TF_CLI_ARGS"]
     );
 }
 
@@ -225,6 +226,9 @@ fn every_refused_name_is_refused_in_env_and_in_pin_env_set() {
             "GIT_CONFIG_VALUE_0",
             "GIT_CONFIG_GLOBAL",
             "GIT_CONFIG_SYSTEM",
+            "TF_CLI_ARGS",
+            "TF_CLI_ARGS_init",
+            "tf_cli_args_plan",
         ]
         .map(String::from),
     );

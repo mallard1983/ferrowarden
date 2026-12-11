@@ -72,6 +72,139 @@ use crate::error::FerroError;
 
 /// The most rules a target has.
 pub const MAX_RULES: usize = 256;
+/// The most paths a rule's `reads` has: the wire format's limit, so that no
+/// rule can describe a request the wrapper would refuse.
+pub const MAX_READS: usize = super::frame::MAX_READS;
+/// The most `prepare` commands a rule has: the wire format's limit.
+pub const MAX_PREPARE: usize = super::frame::MAX_PREPARE;
+
+/// The arguments a connecting `terraform init` may have besides `-chdir=` and
+/// `init`, apart from `-plugin-dir=X` (see [`may_connect`]).
+const INIT_PLAIN_ARGS: [&str; 5] = [
+    "-get=false",
+    "-input=false",
+    "-no-color",
+    "-reconfigure",
+    "-lockfile=readonly",
+];
+
+/// Whether a `prepare` command may open outgoing TCP connections. True only
+/// for `terraform` in this exact shape, in order: `-chdir=DIR` (DIR not empty)
+/// any number of times, then `init` once, then only `-get=false`,
+/// `-plugin-dir=X` (X not empty), `-input=false`, `-no-color`, `-reconfigure`
+/// and `-lockfile=readonly`, with `-get=false` and at least one `-plugin-dir=`
+/// among them. Anything else is false: `-upgrade`, `-from-module=...`,
+/// `-backend-config=...`, a second `init`, any other program.
+///
+/// Why this one: in this form `terraform init` fetches no module (`-get=false`)
+/// and no provider (they come from a local `-plugin-dir`), so the only
+/// thing left for it to reach is the remote state backend, and that needs a
+/// connection. Letting it connect is what makes a read target usable with a
+/// remote backend. Every other `prepare` command runs with no outgoing TCP: a
+/// command that may fetch code from the network is code the run user did not
+/// pin.
+fn may_connect(argv: &[String]) -> bool {
+    if argv.first().map(String::as_str) != Some("terraform") {
+        return false;
+    }
+    let mut rest = &argv[1..];
+    while rest
+        .first()
+        .and_then(|a| a.strip_prefix("-chdir="))
+        .is_some_and(|dir| !dir.is_empty())
+    {
+        rest = &rest[1..];
+    }
+    if rest.first().map(String::as_str) != Some("init") {
+        return false;
+    }
+    let (mut get_false, mut plugin_dir) = (false, false);
+    for arg in &rest[1..] {
+        if arg == "-get=false" {
+            get_false = true;
+        } else if arg
+            .strip_prefix("-plugin-dir=")
+            .is_some_and(|x| !x.is_empty())
+        {
+            plugin_dir = true;
+        } else if !INIT_PLAIN_ARGS.contains(&arg.as_str()) {
+            return false;
+        }
+    }
+    get_false && plugin_dir
+}
+
+/// Checks one path of `reads` for a save. The sentence never holds the path.
+fn check_reads(reads: &[String]) -> Result<(), String> {
+    if reads.is_empty() || reads.len() > MAX_READS {
+        return Err(format!("reads has 1 to {MAX_READS} entries"));
+    }
+    for (i, p) in reads.iter().enumerate() {
+        if p.contains("{{") {
+            return Err(format!(
+                "reads[{i}] may not hold `{{{{`: a rule is policy, shown and recorded in full in change events"
+            ));
+        }
+        if super::frame::validate_read_path(p.as_bytes()).is_err() {
+            return Err(format!(
+                "reads[{i}] must be an absolute path of at most {} bytes with no NUL and no empty, '.' or '..' component (no trailing '/'), and not '/' itself",
+                super::frame::MAX_PROTECTED_LEN
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compiles `prepare`: the commands as [`PrepareCommand`]s, and the sentence
+/// for the first one the fixed lists refuse, if any. Anything else wrong is an
+/// error, as for `allow`.
+fn compile_prepare(lines: &[String]) -> Result<(Vec<PrepareCommand>, Option<String>), String> {
+    if lines.len() > MAX_PREPARE {
+        return Err(format!("prepare has more than {MAX_PREPARE} entries"));
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut fixed: Option<String> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.contains("{{") {
+            return Err(format!(
+                "prepare[{i}] may not hold `{{{{`: a rule is policy, shown and recorded in full in change events"
+            ));
+        }
+        let pattern = tokenize(line).map_err(|e| format!("prepare[{i}]: {e}"))?;
+        let mut argv = Vec::with_capacity(pattern.len());
+        for tok in &pattern {
+            match tok {
+                Tok::Lit(word) => argv.push(word.clone()),
+                Tok::One | Tok::Rest => {
+                    return Err(format!(
+                        "prepare[{i}] may not use a wildcard: a prepare command runs exactly as written"
+                    ));
+                }
+            }
+        }
+        if fixed.is_none() {
+            fixed = containers::check_rule(&pattern)
+                .err()
+                .map(|why| why.to_string())
+                .or_else(|| {
+                    forbidden::check_rule(&pattern, false)
+                        .err()
+                        .map(|why| why.to_string())
+                })
+                .map(|why| {
+                    format!(
+                        "this rule would run a command Ferrowarden never allows (prepare[{i}]): {why}"
+                    )
+                });
+        }
+        out.push(PrepareCommand {
+            line: line.clone(),
+            may_connect: may_connect(&argv),
+            argv,
+        });
+    }
+    Ok((out, fixed))
+}
 
 /// Whether a rule only reads. **Every rule is a write unless the operator
 /// marks it `read`**: a rule that says nothing is the stricter kind.
@@ -121,6 +254,37 @@ pub struct RuleSpec {
         deserialize_with = "crate::policy::some_not_null"
     )]
     pub profile: Option<String>,
+    /// The paths a **read** rule's run reads: the wrapper checks that the run
+    /// user cannot change any of them, any directory above them, or the
+    /// programs the run starts. 1 to [`MAX_READS`] absolute paths, each
+    /// valid as in the wire format ([`super::frame::validate_read_path`]).
+    /// Only a read rule has it: a write rule's runs are held for approval.
+    /// Left out, the profile's `cwd` stands for it at run time, so a read rule
+    /// without `reads` needs a profile with a `cwd`. `null` is rejected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::policy::some_not_null"
+    )]
+    pub reads: Option<Vec<String>>,
+    /// Commands the run executes, in order, before the command itself, in the
+    /// same run: each a command line in the rule language with no wildcard.
+    /// At most [`MAX_PREPARE`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepare: Vec<String>,
+}
+
+/// A command that runs before the command of a rule, in the same run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareCommand {
+    /// The command line as the operator wrote it.
+    pub line: String,
+    /// The program and its arguments, as the line reads word by word.
+    pub argv: Vec<String>,
+    /// Whether the command may open outgoing TCP connections. True only for
+    /// one exact form of `terraform init` (see [`may_connect`]); every other
+    /// `prepare` command runs with none on a read target.
+    pub may_connect: bool,
 }
 
 /// A rule that passed every check.
@@ -132,6 +296,11 @@ pub struct Rule {
     pub stdin: bool,
     /// The name of the target's profile the command runs with.
     pub profile: Option<String>,
+    /// The paths of a read rule's run, if it names them (else its profile's
+    /// `cwd` stands for them).
+    pub reads: Option<Vec<String>>,
+    /// The commands that run first, in order.
+    pub prepare: Vec<PrepareCommand>,
     pattern: Vec<Tok>,
 }
 
@@ -169,6 +338,17 @@ impl Rule {
             );
         }
         let pattern = tokenize(&spec.allow)?;
+        let kind = spec.kind.unwrap_or_default();
+        if let Some(reads) = &spec.reads {
+            if kind != Kind::Read {
+                return Err(
+                    "reads is for read rules: a write rule's runs are held for approval"
+                        .to_string(),
+                );
+            }
+            check_reads(reads)?;
+        }
+        let (prepare, prepare_refused) = compile_prepare(&spec.prepare)?;
         let fixed = containers::check_rule(&pattern)
             .err()
             .map(|why| why.to_string())
@@ -177,7 +357,8 @@ impl Rule {
                     .err()
                     .map(|why| why.to_string())
             })
-            .map(|why| format!("this rule would allow a command Ferrowarden never allows: {why}"));
+            .map(|why| format!("this rule would allow a command Ferrowarden never allows: {why}"))
+            .or(prepare_refused);
         if let Some(profile) = &spec.profile {
             if !super::targets::valid_name(profile) {
                 return Err(
@@ -189,9 +370,11 @@ impl Rule {
         Ok((
             Self {
                 allow: spec.allow.clone(),
-                kind: spec.kind.unwrap_or_default(),
+                kind,
                 stdin: spec.stdin,
                 profile: spec.profile.clone(),
+                reads: spec.reads.clone(),
+                prepare,
                 pattern,
             },
             fixed,
@@ -221,6 +404,8 @@ impl Rule {
             kind: Some(self.kind),
             stdin: self.stdin,
             profile: self.profile.clone(),
+            reads: self.reads.clone(),
+            prepare: self.prepare.iter().map(|p| p.line.clone()).collect(),
         }
     }
 }

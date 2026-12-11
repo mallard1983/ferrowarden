@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use crate::proxy::placeholder::{self, Collected};
 use crate::proxy::scrub::Secret;
 use crate::proxy::substitute::{Resolved, ResolvedValues};
-use crate::ssh::frame::{ReasonCode, RequestLimits, ResponseWriter};
+use crate::ssh::frame::{Prepare, ReasonCode, RequestLimits, ResponseWriter};
 use crate::ssh::targets::{Source, TargetSpec};
 use crate::test_values::random_secret;
 use crate::vault::fake::FakeVault;
@@ -80,6 +80,7 @@ fn end(exit: ExitStatus) -> ResponseFrame {
         timed_out: false,
         ended_cleanly: true,
         bind_file_sha384: None,
+        failed_prepare: None,
     }
 }
 
@@ -361,6 +362,9 @@ fn command(args: &[&str], stdin: &[u8]) -> ExecRequest {
     ExecRequest {
         argv: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
         stdin: Zeroizing::new(stdin.to_vec()),
+        // The test key is a read target's, whose request must list its reads.
+        reads: vec![b"/srv/app".to_vec()],
+        prepare: Vec::new(),
     }
 }
 
@@ -385,21 +389,51 @@ async fn the_wrapper_is_told_the_targets_kind_and_protected_paths() {
     let mut key = user_key().await;
     // The key item of a write target carries `ferrowarden_approval`.
     key.access.approval_required = true;
-    run(
-        &target,
-        &key,
-        command(&["/bin/true"], b""),
-        &[],
-        &opts(1 << 16),
-    )
-    .await
-    .unwrap();
+    let mut write_command = command(&["/bin/true"], b"");
+    // A write target's request lists no reads.
+    write_command.reads.clear();
+    run(&target, &key, write_command, &[], &opts(1 << 16))
+        .await
+        .unwrap();
     let seen = server.seen.requests.lock().unwrap();
     assert_eq!(seen[0].kind, TargetKind::Write);
     assert_eq!(
         seen[0].protected,
         vec![b"/opt/stacks/*/.env".to_vec(), b"/srv/**/secrets".to_vec()]
     );
+}
+
+#[tokio::test]
+async fn the_reads_and_the_prepare_commands_of_the_request_reach_the_wrapper() {
+    let server = serve(true, |_req| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    let mut request = command(&["terraform", "plan"], b"");
+    request.reads = vec![b"/srv/app".to_vec(), b"/srv/modules".to_vec()];
+    request.prepare = vec![
+        Prepare {
+            argv: vec![b"terraform".to_vec(), b"init".to_vec()],
+            may_connect: true,
+        },
+        Prepare {
+            argv: vec![b"make".to_vec(), b"gen".to_vec()],
+            may_connect: false,
+        },
+    ];
+    let expected_reads = request.reads.clone();
+    let expected_prepare = request.prepare.clone();
+    run_on(&server, request, &[], &opts(1 << 16)).await.unwrap();
+    let seen = server.seen.requests.lock().unwrap();
+    assert_eq!(seen[0].reads, expected_reads);
+    assert_eq!(seen[0].prepare, expected_prepare);
+}
+
+#[tokio::test]
+async fn a_read_request_without_reads_is_refused_before_any_connection() {
+    let server = serve(true, |_| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    let mut request = command(&["ls"], b"");
+    request.reads.clear();
+    let err = run_on(&server, request, &[], &opts(100)).await.unwrap_err();
+    assert!(matches!(err, ExecError::Request(_)), "{err:?}");
+    assert_eq!(server.seen.connections.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -454,6 +488,8 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
     // wrapper is told so; this target protects nothing.
     assert_eq!(seen[0].kind, TargetKind::Read);
     assert!(seen[0].protected.is_empty());
+    assert_eq!(seen[0].reads, vec![b"/srv/app".to_vec()]);
+    assert!(seen[0].prepare.is_empty());
     // The command of the exec request is empty: the forced command is what
     // runs, and nothing the agent sent is on its command line.
     assert_eq!(
@@ -477,8 +513,10 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
         env: Vec::new(),
         stdin: Zeroizing::new(stdin.as_bytes().to_vec()),
         timeout_ms: wrapper_timeout_ms(opts(1 << 16).timeout),
-        kind: TargetKind::Write,
+        kind: TargetKind::Read,
         protected: Vec::new(),
+        reads: seen[0].reads.clone(),
+        prepare: seen[0].prepare.clone(),
     }
     .encode()
     .unwrap()
@@ -495,6 +533,7 @@ async fn a_signal_is_reported_as_a_signal_and_the_target_class_follows_the_key()
             timed_out: false,
             ended_cleanly: false,
             bind_file_sha384: None,
+            failed_prepare: None,
         }])
     })
     .await;
@@ -575,6 +614,8 @@ async fn a_secret_reaches_the_program_and_is_scrubbed_from_what_it_prints_back()
         ExecRequest {
             argv: vec![b"login".to_vec()],
             stdin,
+            reads: vec![b"/srv/app".to_vec()],
+            prepare: Vec::new(),
         },
         &secrets,
         &opts(1 << 16),
@@ -769,6 +810,7 @@ async fn a_partial_secret_is_held_back_when_the_wrapper_reports_the_timeout() {
                 timed_out: true,
                 ended_cleanly: true,
                 bind_file_sha384: None,
+                failed_prepare: None,
             },
         ])
     })
@@ -1191,6 +1233,8 @@ async fn a_request_the_wire_cannot_carry_is_refused_before_any_connection() {
         ExecRequest {
             argv: Vec::new(),
             stdin: Zeroizing::new(Vec::new()),
+            reads: Vec::new(),
+            prepare: Vec::new(),
         },
     ] {
         let err = run_on(&server, request, &[], &opts(100)).await.unwrap_err();

@@ -361,12 +361,12 @@ impl Ids {
         Self { uids, gids }
     }
 
-    fn has_uid(&self, id: u32) -> bool {
+    pub(super) fn has_uid(&self, id: u32) -> bool {
         let id = u64::from(id);
         self.uids.iter().any(|&(a, b)| a <= id && id < b)
     }
 
-    fn has_gid(&self, id: u32) -> bool {
+    pub(super) fn has_gid(&self, id: u32) -> bool {
         let id = u64::from(id);
         self.gids.iter().any(|&(a, b)| a <= id && id < b)
     }
@@ -464,7 +464,11 @@ pub(super) fn groups_of(name: &[u8], gid: u32) -> Result<Vec<u32>, Incomplete> {
 }
 
 const ACL_USER: u16 = 0x02;
+const ACL_GROUP_OBJ: u16 = 0x04;
 const ACL_GROUP: u16 = 0x08;
+const ACL_MASK: u16 = 0x10;
+const ACL_OTHER: u16 = 0x20;
+const ACL_WRITE_BIT: u16 = 0x02;
 /// The tags an ACL attribute may hold: `ACL_USER_OBJ`, `ACL_USER`,
 /// `ACL_GROUP_OBJ`, `ACL_GROUP`, `ACL_MASK`, `ACL_OTHER`.
 const ACL_TAGS: [u16; 6] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20];
@@ -473,8 +477,16 @@ const ACL_TAGS: [u16; 6] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20];
 /// a `u32` version 2, then 8-byte entries of `u16` tag, `u16` permission,
 /// `u32` id, little-endian) grants anything to one of `ids`. The mask entry
 /// is ignored, which can only say "reachable" more often. Malformed is
-/// [`Incomplete`].
+/// [`Incomplete`]. Only the tests ask for "any permission" directly.
+#[cfg(test)]
 fn acl_reaches(buf: &[u8], ids: &Ids) -> Result<bool, Incomplete> {
+    acl_matches(buf, ids, u16::MAX)
+}
+
+/// [`acl_reaches`] for the permission bits in `mask` only: whether an
+/// `ACL_USER` or `ACL_GROUP` entry of one of `ids` has `perm & mask != 0`
+/// (`mask` 2 asks for write).
+fn acl_matches(buf: &[u8], ids: &Ids, mask: u16) -> Result<bool, Incomplete> {
     let Some((head, entries)) = buf.split_first_chunk::<4>() else {
         return Err(Incomplete);
     };
@@ -489,7 +501,7 @@ fn acl_reaches(buf: &[u8], ids: &Ids) -> Result<bool, Incomplete> {
         if !ACL_TAGS.contains(&tag) {
             return Err(Incomplete);
         }
-        if perm != 0
+        if perm & mask != 0
             && ((tag == ACL_USER && ids.has_uid(id)) || (tag == ACL_GROUP && ids.has_gid(id)))
         {
             reaches = true;
@@ -532,8 +544,60 @@ fn xattr(path: &Path, attr: &str) -> Result<Option<Vec<u8>>, Incomplete> {
 /// Whether the ACL attribute `attr` of `path` grants anything to `ids`.
 fn acl_of(path: &Path, attr: &str, ids: &Ids) -> Result<bool, Incomplete> {
     match xattr(path, attr)? {
-        Some(buf) => acl_reaches(&buf, ids),
+        Some(buf) => acl_matches(&buf, ids, u16::MAX),
         None => Ok(false),
+    }
+}
+
+/// Whether the access ACL `buf` of a file whose owning group is `file_gid`
+/// gives write to one of `ids`. With an access ACL the group bits of the
+/// mode are the mask, not the owning group's permissions, so each entry that
+/// the mask limits (`ACL_USER`, `ACL_GROUP_OBJ`, `ACL_GROUP`) is taken with
+/// `perm & mask`; `ACL_OTHER` is not limited by it. A missing mask entry
+/// limits nothing. The owner (`ACL_USER_OBJ`) is not looked at: owning the
+/// file is decided by the caller. Malformed is [`Incomplete`].
+fn acl_write_reaches(buf: &[u8], ids: &Ids, file_gid: u32) -> Result<bool, Incomplete> {
+    let Some((head, entries)) = buf.split_first_chunk::<4>() else {
+        return Err(Incomplete);
+    };
+    if u32::from_le_bytes(*head) != 2 || entries.len() % 8 != 0 {
+        return Err(Incomplete);
+    }
+    let mut mask = 0o7u16;
+    let mut limited = false;
+    let mut other = false;
+    for e in entries.as_chunks::<8>().0 {
+        let tag = u16::from_le_bytes([e[0], e[1]]);
+        let perm = u16::from_le_bytes([e[2], e[3]]);
+        let id = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+        if !ACL_TAGS.contains(&tag) {
+            return Err(Incomplete);
+        }
+        let write = perm & ACL_WRITE_BIT != 0;
+        match tag {
+            ACL_MASK => mask = perm,
+            ACL_OTHER => other |= write,
+            ACL_USER if ids.has_uid(id) => limited |= write,
+            ACL_GROUP if ids.has_gid(id) => limited |= write,
+            ACL_GROUP_OBJ if ids.has_gid(file_gid) => limited |= write,
+            _ => {}
+        }
+    }
+    Ok(other || (limited && mask & ACL_WRITE_BIT != 0))
+}
+
+/// Whether the access ACL of `path` (owned by group `file_gid`) gives write
+/// to one of `ids`: `None` when the file has no access ACL, so its mode bits
+/// are the whole answer. A default ACL is not asked: it only governs what is
+/// created below a directory, which needs write on the directory itself.
+pub(super) fn acl_effective_write(
+    path: &Path,
+    ids: &Ids,
+    file_gid: u32,
+) -> Result<Option<bool>, Incomplete> {
+    match xattr(path, "system.posix_acl_access")? {
+        Some(buf) => acl_write_reaches(&buf, ids, file_gid).map(Some),
+        None => Ok(None),
     }
 }
 

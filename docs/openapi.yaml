@@ -3492,11 +3492,27 @@ components:
         profile:
           type: string
           description: The name of a profile of the same target that the command runs with. Left out, none (an empty environment and no working directory). A name the target has no profile of is refused when the target is saved. `null` is rejected.
+        reads:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items:
+            type: string
+            maxLength: 4096
+          description: |
+            Only for a `read` rule (a write rule with it is refused: reads is for read rules, a write rule's runs are held for approval). Absolute paths with no NUL, no empty, `.` or `..` component (so no trailing `/`), not `/` itself, and no `{{`. The host check of a run refuses it when the run user could change any of them, a directory above one, or a program the run starts. Left out, the `cwd` of the rule's profile stands for it, so a read rule with no `reads` needs a profile with a `cwd`, or the target is refused when saved. `null` is rejected.
+        prepare:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+          description: |
+            Commands run in order before the command, in the same run, with the same environment and working directory and no stdin. Each is a command line in the language of `allow` with no wildcard and no `{{`, and is checked against the same fixed lists as `allow`. On a read target a `prepare` command has no outgoing TCP connections, except `terraform [-chdir=DIR]... init` with only `-get=false`, `-plugin-dir=X`, `-input=false`, `-no-color`, `-reconfigure` and `-lockfile=readonly`, and with `-get=false` and at least one `-plugin-dir=X`. If one fails, the run ends there. Left out or empty, none.
     SshProfile:
       type: object
       additionalProperties: false
       description: |
-        What a matched rule runs with. Policy: recorded as written (names and values) in the change events of the target, so a secret goes in `env` as a `{{vault:...}}` placeholder, never as literal text. At most 64 names in `env`, `pin_env.set` and `pin_env.unset` together, and a name appears in only one. Names are `[A-Za-z_][A-Za-z0-9_]*`, at most 128 bytes; values at most 4096 bytes. These names are refused in `env` and `pin_env.set` in any letter case: `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `GIT_CONFIG*`, `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `PROMPT_COMMAND`, `IFS`, `PATH`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONINSPECT`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PERL5DB`, `RUBYOPT`, `RUBYLIB`, `NODE_OPTIONS`, `NODE_PATH`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`, `PAGER`, `EDITOR`, `VISUAL`, `LESSOPEN`, `LESSCLOSE`, `SSH_AUTH_SOCK`, `HOME`, `TMPDIR`, `USER`, `LOGNAME`, `DOCKER_HOST`, `DOCKER_CONTEXT`, `CONTAINER_HOST`, `CONTAINER_CONNECTION`, `CONTAINERD_ADDRESS`.
+        What a matched rule runs with. Policy: recorded as written (names and values) in the change events of the target, so a secret goes in `env` as a `{{vault:...}}` placeholder, never as literal text. At most 64 names in `env`, `pin_env.set` and `pin_env.unset` together, and a name appears in only one. Names are `[A-Za-z_][A-Za-z0-9_]*`, at most 128 bytes; values at most 4096 bytes. These names are refused in `env` and `pin_env.set` in any letter case: `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `GIT_CONFIG*`, `TF_CLI_ARGS*`, `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `PROMPT_COMMAND`, `IFS`, `PATH`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONINSPECT`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PERL5DB`, `RUBYOPT`, `RUBYLIB`, `NODE_OPTIONS`, `NODE_PATH`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`, `PAGER`, `EDITOR`, `VISUAL`, `LESSOPEN`, `LESSCLOSE`, `SSH_AUTH_SOCK`, `HOME`, `TMPDIR`, `TF_DATA_DIR`, `USER`, `LOGNAME`, `DOCKER_HOST`, `DOCKER_CONTEXT`, `CONTAINER_HOST`, `CONTAINER_CONNECTION`, `CONTAINERD_ADDRESS`.
       properties:
         env:
           type: object

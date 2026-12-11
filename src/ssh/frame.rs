@@ -39,6 +39,8 @@
 //! | 0x05 | timeout_ms | exactly 1; **required** | `u64`, 8 bytes: the run's wall-clock limit in milliseconds, 1 to [`MAX_TIMEOUT_MS`] (an hour). The wrapper waits at most this long for the run user's lock, and ends the run at the limit |
 //! | 0x06 | kind  | exactly 1; **required** | `u8`: 0 for a read target, 1 for a write target ([`TargetKind`]). The wrapper holds a read target's user to more (no container runtime it can reach at all) |
 //! | 0x07 | protected | 0 to [`MAX_PROTECTED`] | one of the target's protected path patterns, as the target stores it: absolute, at most [`MAX_PROTECTED_LEN`] bytes, no NUL. The wrapper checks on the host that the run user cannot open any path a pattern matches |
+//! | 0x08 | reads | 0 to [`MAX_READS`]; 1 or more for a read target, none for a write target | one path the run reads: absolute, 1 to [`MAX_PROTECTED_LEN`] bytes, no NUL, no empty, `.` or `..` component, and not `/` itself. For a read target the wrapper checks that its run user cannot change anything under a path, any directory above it, or the program it runs |
+//! | 0x09 | prepare | 0 to [`MAX_PREPARE`], in order | a command to run before the main command, in the same run: `flags: u8` (bit 0 is `may_connect`, the only bit defined; any other is refused), `count: u32`, then `count` times (`len: u32`, bytes). `count` is 1 or more and at most the request's argv limit; the first argument is not empty and none holds a NUL |
 //!
 //! **Response**: the header, then frames until exactly one *final* frame.
 //! A frame is `type: u8, len: u32, payload: len bytes`:
@@ -53,8 +55,9 @@
 //! End fields: `0x01 exit` (`kind: u8` where 0 is an exit code and 1 a signal
 //! number, then `value: u8`; a signal is never 0), `0x02 timed_out` (u8, 0 or
 //! 1), `0x03 ended_cleanly` (u8, 0 or 1), and `0x04 bind_file_sha384` (48
-//! bytes, only when the request asked for a bind file). The first three are
-//! required. Refused fields: `0x01 reason` (UTF-8, 1 to 1024 bytes) and
+//! bytes, only when the request asked for a bind file), and the optional
+//! `0x85 failed_prepare` (`u8`: the index of the `prepare` command that
+//! failed; the main command did not run). The first three are required. Refused fields: `0x01 reason` (UTF-8, 1 to 1024 bytes) and
 //! `0x02 message` (UTF-8, at most 4096 bytes); both are required.
 //!
 //! Nothing may follow a final frame; the stream must end (EOF) there.
@@ -68,7 +71,7 @@
 //! ticket for helpers, a bind-file path and its expected SHA-384, a git key)
 //! gets a required tag, and an older wrapper refuses the whole request rather
 //! than run it without the check. Something that is only advice gets an
-//! optional tag. Tags 0x08 to 0x0f in a request are reserved for those later
+//! optional tag. Tags 0x0a to 0x0f in a request are reserved for those later
 //! fields; until one is defined here it is an unknown required tag and is
 //! refused. Anything that changes what a known tag means needs a new version.
 //!
@@ -121,6 +124,12 @@ pub const MAX_PROTECTED: usize = 1024;
 /// Longest protected path pattern, in bytes: the longest path Linux takes
 /// (`PATH_MAX`), as for the patterns a target stores.
 pub const MAX_PROTECTED_LEN: usize = 4096;
+/// Most paths a request may list under `reads`. A rule lists the files and
+/// directories one run reads; the wrapper checks each, so the count is bounded.
+pub const MAX_READS: usize = 256;
+/// Most `prepare` commands in a request: a few setup steps (a `terraform
+/// init`), not a script. Each costs a run and a sweep.
+pub const MAX_PREPARE: usize = 8;
 /// Longest `reason` of a refusal.
 pub const MAX_REASON: usize = 1024;
 /// Longest `message` of a refusal.
@@ -142,10 +151,14 @@ mod tag {
     pub const TIMEOUT_MS: u8 = 0x05;
     pub const KIND: u8 = 0x06;
     pub const PROTECTED: u8 = 0x07;
+    pub const READS: u8 = 0x08;
+    pub const PREPARE: u8 = 0x09;
     pub const EXIT: u8 = 0x01;
     pub const TIMED_OUT: u8 = 0x02;
     pub const ENDED_CLEANLY: u8 = 0x03;
     pub const BIND_SHA384: u8 = 0x04;
+    /// Optional (top bit set): an old reader skips it.
+    pub const FAILED_PREPARE: u8 = 0x85;
     pub const REASON: u8 = 0x01;
     pub const MESSAGE: u8 = 0x02;
 }
@@ -243,6 +256,85 @@ fn put_u32(out: &mut Vec<u8>, n: usize) -> Result<(), FrameError> {
     })?;
     out.extend_from_slice(&n32.to_be_bytes());
     Ok(())
+}
+
+/// The tag and the length of a field whose value the caller writes itself.
+fn put_u8_tag_and_len(out: &mut Vec<u8>, tag: u8, len: usize) -> Result<(), FrameError> {
+    out.push(tag);
+    put_u32(out, len)
+}
+
+/// The length of a `prepare` field's value: flags, count, and each argument
+/// with its own length.
+fn prepare_value_len(prep: &Prepare) -> Result<usize, FrameError> {
+    let too_big = || FrameError::TooLarge {
+        what: "a prepare command",
+        len: u64::MAX,
+        max: u64::from(u32::MAX),
+    };
+    let mut total = 5usize;
+    for a in &prep.argv {
+        total = total
+            .checked_add(4)
+            .and_then(|t| t.checked_add(a.len()))
+            .ok_or_else(too_big)?;
+    }
+    Ok(total)
+}
+
+/// Parses the value of a `prepare` field. Every length is checked against the
+/// bytes left before anything is allocated.
+fn parse_prepare(value: &[u8], max_argv: usize) -> Result<Prepare, FrameError> {
+    let bad = || FrameError::Malformed {
+        what: "prepare command",
+    };
+    if value.len() < 5 {
+        return Err(bad());
+    }
+    let flags = value[0];
+    if flags & !PREPARE_MAY_CONNECT != 0 {
+        return Err(FrameError::Malformed {
+            what: "prepare command: an unknown flag",
+        });
+    }
+    let count = u32::from_be_bytes([value[1], value[2], value[3], value[4]]) as usize;
+    if count == 0 {
+        return Err(FrameError::EmptyArgv);
+    }
+    if count > max_argv {
+        return Err(FrameError::TooMany {
+            what: "prepare argv elements",
+            count,
+            max: max_argv,
+        });
+    }
+    let mut rest = &value[5..];
+    // Each argument takes at least its 4-byte length, so a count the bytes
+    // cannot hold is refused before the vector is made.
+    if count > rest.len() / 4 {
+        return Err(bad());
+    }
+    let mut argv = Vec::with_capacity(count);
+    for _ in 0..count {
+        if rest.len() < 4 {
+            return Err(bad());
+        }
+        let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        let body = &rest[4..];
+        if len > body.len() {
+            return Err(bad());
+        }
+        let (arg, tail) = body.split_at(len);
+        argv.push(arg.to_vec());
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    Ok(Prepare {
+        argv,
+        may_connect: flags & PREPARE_MAY_CONNECT != 0,
+    })
 }
 
 fn put_field(out: &mut Vec<u8>, tag: u8, value: &[u8]) -> Result<(), FrameError> {
@@ -392,6 +484,34 @@ impl TargetKind {
     }
 }
 
+/// A command to run before the main one, in the same run, with the same
+/// environment, working directory and confinement and no stdin.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Prepare {
+    /// The program and its arguments; never holds a secret, as for the main argv.
+    pub argv: Vec<Vec<u8>>,
+    /// True when this command may open outgoing TCP connections. Every other
+    /// command of a read target runs without them.
+    pub may_connect: bool,
+}
+
+impl fmt::Debug for Prepare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let argv: Vec<_> = self
+            .argv
+            .iter()
+            .map(|a| String::from_utf8_lossy(a))
+            .collect();
+        f.debug_struct("Prepare")
+            .field("argv", &argv)
+            .field("may_connect", &self.may_connect)
+            .finish()
+    }
+}
+
+/// Bit 0 of a `prepare` field's flags.
+const PREPARE_MAY_CONNECT: u8 = 0x01;
+
 /// The one message Ferrowarden sends: what to run and what to give it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
@@ -410,6 +530,11 @@ pub struct Request {
     /// The target's protected path patterns, as it stores them. Policy, not
     /// secrets: they are recorded in the target's change events.
     pub protected: Vec<Vec<u8>>,
+    /// The paths a read target's run reads, in order: 1 or more for a read
+    /// target, none for a write target. Policy, not secrets.
+    pub reads: Vec<Vec<u8>>,
+    /// Commands to run, in order, before the main one.
+    pub prepare: Vec<Prepare>,
 }
 
 impl fmt::Debug for Request {
@@ -431,8 +556,59 @@ impl fmt::Debug for Request {
             .field("timeout_ms", &self.timeout_ms)
             .field("kind", &self.kind)
             .field("protected_len", &self.protected.len())
+            .field("reads_len", &self.reads.len())
+            .field("prepare_len", &self.prepare.len())
+            .field("prepare", &self.prepare)
             .finish()
     }
+}
+
+/// The checks on the argv of one command that hold for the main command and
+/// for a `prepare` command alike, apart from the count limit.
+fn validate_argv_content(argv: &[Vec<u8>]) -> Result<(), FrameError> {
+    if argv.is_empty() {
+        return Err(FrameError::EmptyArgv);
+    }
+    if argv[0].is_empty() {
+        return Err(FrameError::Malformed {
+            what: "argv[0], the program, is empty",
+        });
+    }
+    if argv.iter().any(|a| a.contains(&0)) {
+        return Err(FrameError::Nul {
+            what: "an argv element",
+        });
+    }
+    Ok(())
+}
+
+/// One path of `reads`: absolute, no NUL, no empty, `.` or `..` component (so
+/// no trailing slash either), not `/` itself, and within the longest path.
+pub fn validate_read_path(p: &[u8]) -> Result<(), FrameError> {
+    if p.contains(&0) {
+        return Err(FrameError::Nul {
+            what: "a reads path",
+        });
+    }
+    if p.first() != Some(&b'/') || p.len() > MAX_PROTECTED_LEN {
+        return Err(FrameError::Malformed {
+            what: "reads path: not absolute, or longer than a path",
+        });
+    }
+    if p.len() == 1 {
+        return Err(FrameError::Malformed {
+            what: "reads path: the root",
+        });
+    }
+    if p[1..]
+        .split(|b| *b == b'/')
+        .any(|c| c.is_empty() || c == b"." || c == b"..")
+    {
+        return Err(FrameError::Malformed {
+            what: "reads path: an empty, . or .. component",
+        });
+    }
+    Ok(())
 }
 
 fn validate_env_name(name: &[u8], index: usize) -> Result<(), FrameError> {
@@ -457,16 +633,7 @@ impl Request {
                 max: limits.max_argv,
             });
         }
-        if self.argv[0].is_empty() {
-            return Err(FrameError::Malformed {
-                what: "argv[0], the program, is empty",
-            });
-        }
-        if self.argv.iter().any(|a| a.contains(&0)) {
-            return Err(FrameError::Nul {
-                what: "an argv element",
-            });
-        }
+        validate_argv_content(&self.argv)?;
         if let Some(cwd) = &self.cwd {
             if cwd.is_empty() {
                 return Err(FrameError::Malformed {
@@ -516,6 +683,49 @@ impl Request {
                 });
             }
         }
+        if self.reads.len() > MAX_READS {
+            return Err(FrameError::TooMany {
+                what: "reads paths",
+                count: self.reads.len(),
+                max: MAX_READS,
+            });
+        }
+        for p in &self.reads {
+            validate_read_path(p)?;
+        }
+        // A read target's run is checked against what it reads, so a request
+        // that names nothing would be checked against nothing; a write target
+        // is held for approval and has no such check.
+        match self.kind {
+            TargetKind::Read if self.reads.is_empty() => {
+                return Err(FrameError::Malformed {
+                    what: "a read target's request lists no reads paths",
+                });
+            }
+            TargetKind::Write if !self.reads.is_empty() => {
+                return Err(FrameError::Malformed {
+                    what: "a write target's request lists reads paths",
+                });
+            }
+            _ => {}
+        }
+        if self.prepare.len() > MAX_PREPARE {
+            return Err(FrameError::TooMany {
+                what: "prepare commands",
+                count: self.prepare.len(),
+                max: MAX_PREPARE,
+            });
+        }
+        for prep in &self.prepare {
+            if prep.argv.len() > limits.max_argv {
+                return Err(FrameError::TooMany {
+                    what: "prepare argv elements",
+                    count: prep.argv.len(),
+                    max: limits.max_argv,
+                });
+            }
+            validate_argv_content(&prep.argv)?;
+        }
         Ok(())
     }
 
@@ -564,6 +774,22 @@ impl Request {
         for p in &self.protected {
             put_field(&mut out, tag::PROTECTED, p)?;
         }
+        for p in &self.reads {
+            put_field(&mut out, tag::READS, p)?;
+        }
+        for prep in &self.prepare {
+            put_u8_tag_and_len(&mut out, tag::PREPARE, prepare_value_len(prep)?)?;
+            out.push(if prep.may_connect {
+                PREPARE_MAY_CONNECT
+            } else {
+                0
+            });
+            put_u32(&mut out, prep.argv.len())?;
+            for a in &prep.argv {
+                put_u32(&mut out, a.len())?;
+                out.extend_from_slice(a);
+            }
+        }
         // What was written is what the length said; a difference would be a
         // mistake in `body_len`, and a message that lies about its length is
         // not sent.
@@ -601,6 +827,12 @@ impl Request {
         for p in &self.protected {
             total = total.checked_add(field(p.len())?)?;
         }
+        for p in &self.reads {
+            total = total.checked_add(field(p.len())?)?;
+        }
+        for prep in &self.prepare {
+            total = total.checked_add(field(prepare_value_len(prep).ok()?)?)?;
+        }
         Some(total)
     }
 
@@ -624,6 +856,8 @@ impl Request {
         let mut timeout_ms = None;
         let mut kind = None;
         let mut protected: Vec<Vec<u8>> = Vec::new();
+        let mut reads: Vec<Vec<u8>> = Vec::new();
+        let mut prepare: Vec<Prepare> = Vec::new();
         let mut fields = Fields {
             rest: body,
             what: "request field",
@@ -704,6 +938,26 @@ impl Request {
                     }
                     protected.push(value.to_vec());
                 }
+                tag::READS => {
+                    if reads.len() >= MAX_READS {
+                        return Err(FrameError::TooMany {
+                            what: "reads paths",
+                            count: reads.len() + 1,
+                            max: MAX_READS,
+                        });
+                    }
+                    reads.push(value.to_vec());
+                }
+                tag::PREPARE => {
+                    if prepare.len() >= MAX_PREPARE {
+                        return Err(FrameError::TooMany {
+                            what: "prepare commands",
+                            count: prepare.len() + 1,
+                            max: MAX_PREPARE,
+                        });
+                    }
+                    prepare.push(parse_prepare(value, limits.max_argv)?);
+                }
                 t if is_optional(t) => {} // A newer sender's advice: safe to ignore.
                 t => return Err(FrameError::UnknownRequiredTag { tag: t }),
             }
@@ -716,9 +970,17 @@ impl Request {
             // A stand-in when absent, so the content of the rest is judged
             // first; the absence is refused right after.
             timeout_ms: timeout_ms.unwrap_or(1),
-            // The same for the kind: the stricter one stands in.
-            kind: kind.unwrap_or(TargetKind::Read),
+            // The same for the kind: the one that fits the reads given
+            // stands in, so an absent kind is reported as absent and not as
+            // a mismatch with the reads.
+            kind: kind.unwrap_or(if reads.is_empty() {
+                TargetKind::Write
+            } else {
+                TargetKind::Read
+            }),
             protected,
+            reads,
+            prepare,
         };
         req.validate(limits)?;
         if timeout_ms.is_none() {
@@ -802,6 +1064,11 @@ pub enum ReasonCode {
     CwdUnavailable,
     /// The wrapper was built for an operating system it does not support.
     UnsupportedOs,
+    /// The kernel lacks the Landlock rights the run needs. Nothing ran.
+    ConfinementUnavailable,
+    /// The run user could change what a read rule reads or runs (or the check
+    /// could not be completed). Nothing ran.
+    ReadsChangeable,
     Other(String),
 }
 
@@ -818,6 +1085,8 @@ impl ReasonCode {
             ReasonCode::ExecFailed => "exec_failed",
             ReasonCode::CwdUnavailable => "cwd_unavailable",
             ReasonCode::UnsupportedOs => "unsupported_os",
+            ReasonCode::ConfinementUnavailable => "confinement_unavailable",
+            ReasonCode::ReadsChangeable => "reads_changeable",
             ReasonCode::Other(s) => s,
         }
     }
@@ -834,6 +1103,8 @@ impl ReasonCode {
             "exec_failed" => ReasonCode::ExecFailed,
             "cwd_unavailable" => ReasonCode::CwdUnavailable,
             "unsupported_os" => ReasonCode::UnsupportedOs,
+            "confinement_unavailable" => ReasonCode::ConfinementUnavailable,
+            "reads_changeable" => ReasonCode::ReadsChangeable,
             other => ReasonCode::Other(other.to_string()),
         }
     }
@@ -852,6 +1123,10 @@ pub enum ResponseFrame {
         ended_cleanly: bool,
         /// The SHA-384 of the bind file the wrapper checked, when one was asked for.
         bind_file_sha384: Option<[u8; SHA384_LEN]>,
+        /// The index of the `prepare` command that failed; the main command
+        /// did not run. `None` when every prepare command succeeded or there
+        /// were none.
+        failed_prepare: Option<u8>,
     },
     /// FINAL: the wrapper ran nothing.
     Refused {
@@ -890,12 +1165,14 @@ impl fmt::Debug for ResponseFrame {
                 timed_out,
                 ended_cleanly,
                 bind_file_sha384,
+                failed_prepare,
             } => f
                 .debug_struct("End")
                 .field("exit", exit)
                 .field("timed_out", timed_out)
                 .field("ended_cleanly", ended_cleanly)
                 .field("bind_file_sha384", bind_file_sha384)
+                .field("failed_prepare", failed_prepare)
                 .finish(),
             ResponseFrame::Refused { reason, message } => f
                 .debug_struct("Refused")
@@ -939,6 +1216,7 @@ pub fn encode_frame(frame: &ResponseFrame, out: &mut Vec<u8>) -> Result<(), Fram
             timed_out,
             ended_cleanly,
             bind_file_sha384,
+            failed_prepare,
         } => {
             let (kind, value) = match exit {
                 ExitStatus::Code(c) => (0u8, *c),
@@ -955,6 +1233,9 @@ pub fn encode_frame(frame: &ResponseFrame, out: &mut Vec<u8>) -> Result<(), Fram
             put_field(&mut p, tag::ENDED_CLEANLY, &[u8::from(*ended_cleanly)])?;
             if let Some(h) = bind_file_sha384 {
                 put_field(&mut p, tag::BIND_SHA384, h)?;
+            }
+            if let Some(i) = failed_prepare {
+                put_field(&mut p, tag::FAILED_PREPARE, &[*i])?;
             }
             put_frame(out, ftype::END, &p)
         }
@@ -1004,6 +1285,7 @@ fn parse_end(payload: &[u8]) -> Result<ResponseFrame, FrameError> {
     let mut timed_out = None;
     let mut ended_cleanly = None;
     let mut sha = None;
+    let mut failed_prepare = None;
     let mut fields = Fields {
         rest: payload,
         what: "end frame",
@@ -1030,6 +1312,14 @@ fn parse_end(payload: &[u8]) -> Result<ResponseFrame, FrameError> {
                 })?;
                 once(&mut sha, h, t)?;
             }
+            tag::FAILED_PREPARE => match v {
+                [i] => once(&mut failed_prepare, *i, t)?,
+                _ => {
+                    return Err(FrameError::Malformed {
+                        what: "end frame failed_prepare",
+                    });
+                }
+            },
             t if is_optional(t) => {}
             t => return Err(FrameError::UnknownRequiredTag { tag: t }),
         }
@@ -1045,6 +1335,7 @@ fn parse_end(payload: &[u8]) -> Result<ResponseFrame, FrameError> {
             what: "end frame ended_cleanly",
         })?,
         bind_file_sha384: sha,
+        failed_prepare,
     })
 }
 

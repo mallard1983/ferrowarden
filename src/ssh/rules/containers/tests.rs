@@ -36,6 +36,8 @@ fn spec(allow: &str) -> RuleSpec {
         kind: None,
         stdin: false,
         profile: None,
+        reads: None,
+        prepare: Vec::new(),
     }
 }
 

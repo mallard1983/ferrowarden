@@ -30,6 +30,8 @@ fn spec(allow: &str) -> RuleSpec {
         kind: None,
         stdin: false,
         profile: None,
+        reads: None,
+        prepare: Vec::new(),
     }
 }
 
@@ -333,6 +335,8 @@ fn a_request_with_stdin_matches_only_a_rule_that_takes_stdin() {
         kind: None,
         stdin: true,
         profile: None,
+        reads: None,
+        prepare: Vec::new(),
     })
     .unwrap();
     let a = argv(&["tee", "/var/log/x"]);
@@ -353,6 +357,8 @@ fn a_rule_is_a_write_unless_marked_read() {
         kind: Some(Kind::Read),
         stdin: false,
         profile: None,
+        reads: None,
+        prepare: Vec::new(),
     })
     .unwrap();
     assert_eq!(read.kind, Kind::Read);
@@ -812,6 +818,8 @@ fn an_interpreter_rule_never_takes_stdin() {
             kind: None,
             stdin: true,
             profile: None,
+            reads: None,
+            prepare: Vec::new(),
         })
         .unwrap_err();
         assert!(e.contains("never allows"), "{name}: {e}");
@@ -1339,6 +1347,8 @@ fn the_first_matching_rule_decides_and_carries_what_the_event_records() {
                 kind: Some(Kind::Read),
                 stdin: false,
                 profile: None,
+                reads: Some(vec!["/srv".into()]),
+                prepare: Vec::new(),
             },
             spec("ls /srv"),
         ],
@@ -1425,6 +1435,8 @@ fn a_request_with_stdin_needs_a_rule_that_takes_it() {
                 kind: None,
                 stdin: true,
                 profile: None,
+                reads: None,
+                prepare: Vec::new(),
             },
         ],
         &[],
@@ -1685,4 +1697,316 @@ fn the_wrapper_reads_protected_patterns_as_ferrowarden_does() {
             .collect();
         check(&text);
     }
+}
+
+// ── `reads` and `prepare` (#98 part 2b) ───────────────────────────────────────
+
+fn read_spec(allow: &str, reads: Option<&[&str]>) -> RuleSpec {
+    RuleSpec {
+        kind: Some(Kind::Read),
+        reads: reads.map(|r| r.iter().map(|p| p.to_string()).collect()),
+        ..spec(allow)
+    }
+}
+
+fn with_prepare(allow: &str, lines: &[&str]) -> RuleSpec {
+    RuleSpec {
+        prepare: lines.iter().map(|l| l.to_string()).collect(),
+        ..spec(allow)
+    }
+}
+
+#[test]
+fn only_a_read_rule_may_have_reads() {
+    let ok = Rule::compile(&read_spec("ls **", Some(&["/srv/app", "/opt/x/y"]))).unwrap();
+    assert_eq!(
+        ok.reads.as_deref(),
+        Some(&["/srv/app".to_string(), "/opt/x/y".to_string()][..])
+    );
+    assert_eq!(ok.to_spec().reads, ok.reads);
+    // Left out: none, and nothing here asks for a cwd (the target does).
+    assert_eq!(Rule::compile(&read_spec("ls", None)).unwrap().reads, None);
+
+    // A write rule, marked or not.
+    for kind in [None, Some(Kind::Write)] {
+        let e = Rule::compile(&RuleSpec {
+            kind,
+            reads: Some(vec!["/srv".into()]),
+            ..spec("ls")
+        })
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "reads is for read rules: a write rule's runs are held for approval"
+        );
+    }
+}
+
+#[test]
+fn reads_has_one_to_256_valid_paths_and_no_placeholder() {
+    let many = |n: usize| -> Vec<String> { (0..n).map(|i| format!("/srv/d{i}")).collect() };
+    for n in [1, 256] {
+        let mut s = read_spec("ls", None);
+        s.reads = Some(many(n));
+        assert_eq!(Rule::compile(&s).unwrap().reads.unwrap().len(), n);
+    }
+    for n in [0, 257] {
+        let mut s = read_spec("ls", None);
+        s.reads = Some(many(n));
+        let e = Rule::compile(&s).unwrap_err();
+        assert!(e.contains("reads has 1 to 256 entries"), "{n}: {e}");
+    }
+    let long = format!("/{}", "a".repeat(super::super::frame::MAX_PROTECTED_LEN));
+    for bad in [
+        "",
+        "srv",
+        "./srv",
+        "/",
+        "//",
+        "/srv/",
+        "/srv//x",
+        "/srv/./x",
+        "/srv/..",
+        "/srv/../x",
+        "/srv/a\0b",
+        long.as_str(),
+    ] {
+        let e = Rule::compile(&read_spec("ls", Some(&["/ok", bad]))).unwrap_err();
+        assert!(
+            e.starts_with("reads[1] must be an absolute path"),
+            "{bad:?}: {e}"
+        );
+        // The path itself is not in the sentence.
+        assert!(bad.len() < 3 || !e.contains(bad), "{bad:?}: {e}");
+    }
+    let e = Rule::compile(&read_spec("ls", Some(&["/srv/{{vault:x}}"]))).unwrap_err();
+    assert!(e.starts_with("reads[0] may not hold `{{`"), "{e}");
+    // A path of exactly the longest length is fine.
+    let exact = format!(
+        "/{}",
+        "a".repeat(super::super::frame::MAX_PROTECTED_LEN - 1)
+    );
+    Rule::compile(&read_spec("ls", Some(&[exact.as_str()]))).unwrap();
+}
+
+#[test]
+fn every_path_reads_accepts_the_wire_format_accepts() {
+    // The same check in both places: what a rule keeps is never refused on
+    // the wire for its shape.
+    for p in ["/a", "/a/b", "/a.b/..c/d..", "/caf\u{e9}", "/a b/c"] {
+        let r = Rule::compile(&read_spec("ls", Some(&[p]))).unwrap();
+        crate::ssh::frame::validate_read_path(r.reads.unwrap()[0].as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn prepare_has_up_to_eight_literal_commands() {
+    assert!(rule("ls").prepare.is_empty());
+    let ok = Rule::compile(&with_prepare(
+        "terraform plan",
+        &["terraform init -get=false", "make 'gen *'", "\"*\" x"],
+    ))
+    .unwrap();
+    assert_eq!(ok.prepare.len(), 3);
+    assert_eq!(ok.prepare[0].line, "terraform init -get=false");
+    assert_eq!(ok.prepare[0].argv, ["terraform", "init", "-get=false"]);
+    // Quotes are removed; a quoted `*` is a literal, as in `allow`.
+    assert_eq!(ok.prepare[1].argv, ["make", "gen *"]);
+    assert_eq!(ok.prepare[2].argv, ["*", "x"]);
+    assert_eq!(
+        ok.to_spec().prepare,
+        ["terraform init -get=false", "make 'gen *'", "\"*\" x"]
+    );
+
+    let eight: Vec<&str> = vec!["true"; 8];
+    assert_eq!(
+        Rule::compile(&with_prepare("ls", &eight))
+            .unwrap()
+            .prepare
+            .len(),
+        8
+    );
+    let nine: Vec<&str> = vec!["true"; 9];
+    let e = Rule::compile(&with_prepare("ls", &nine)).unwrap_err();
+    assert_eq!(e, "prepare has more than 8 entries");
+
+    // A prepare list is allowed on a write rule too.
+    Rule::compile(&with_prepare("ls", &["true"])).unwrap();
+}
+
+#[test]
+fn a_prepare_command_has_no_wildcard_no_placeholder_and_a_valid_line() {
+    for line in ["make *", "make **", "make a * b"] {
+        let e = Rule::compile(&with_prepare("ls", &["true", line])).unwrap_err();
+        assert!(
+            e.starts_with("prepare[1] may not use a wildcard"),
+            "{line}: {e}"
+        );
+    }
+    let e = Rule::compile(&with_prepare("ls", &["make {{vault:x}}"])).unwrap_err();
+    assert!(e.starts_with("prepare[0] may not hold `{{`"), "{e}");
+    for line in ["", "   ", "* x", "make |", "make; id", "make 'unterminated"] {
+        let e = Rule::compile(&with_prepare("ls", &[line])).unwrap_err();
+        assert!(e.starts_with("prepare[0]: "), "{line:?}: {e}");
+    }
+}
+
+#[test]
+fn a_prepare_command_passes_the_fixed_lists_like_allow_does() {
+    for line in [
+        "bash -c id",
+        "sudo ls",
+        "python3 -c x",
+        "docker exec ferrowarden sh",
+        "docker run --volumes-from ferrowarden x",
+    ] {
+        // The same line as an `allow` is refused with the same reason.
+        let as_allow = Rule::compile(&spec(line)).unwrap_err();
+        let why = as_allow
+            .strip_prefix("this rule would allow a command Ferrowarden never allows: ")
+            .unwrap();
+        let e = Rule::compile(&with_prepare("ls", &["true", line])).unwrap_err();
+        assert_eq!(
+            e,
+            format!("this rule would run a command Ferrowarden never allows (prepare[1]): {why}"),
+            "{line}"
+        );
+        // A load keeps the rule and gives the sentence second, as for `allow`.
+        let (kept, second) = Rule::compile_for_load(&with_prepare("ls", &["true", line])).unwrap();
+        assert_eq!(second.as_deref(), Some(e.as_str()));
+        assert_eq!(kept.prepare.len(), 2);
+    }
+    // Other errors still fail a load.
+    assert!(Rule::compile_for_load(&with_prepare("ls", &["make *"])).is_err());
+    assert!(Rule::compile_for_load(&with_prepare("ls", &["true"; 9])).is_err());
+    // A prepare stdin never opens a door that `allow` shut: a shell with no
+    // `-c` is fine here as it is in an allow without stdin.
+    Rule::compile(&with_prepare("ls", &["sh script.sh"])).ok();
+    // With `allow` refused too, the allow's sentence comes first.
+    let (_, second) = Rule::compile_for_load(&with_prepare("bash -c id", &["sudo ls"])).unwrap();
+    assert!(second.unwrap().contains("never allows: "), "allow first");
+    let (_, second) = Rule::compile_for_load(&with_prepare("bash -c id", &["sudo ls"])).unwrap();
+    assert!(!second.unwrap().contains("(prepare[0])"));
+}
+
+#[test]
+fn a_prepare_command_may_connect_only_in_the_one_terraform_init_form() {
+    let connects = |line: &str| -> bool {
+        Rule::compile(&with_prepare("ls", &[line])).unwrap().prepare[0].may_connect
+    };
+    for yes in [
+        "terraform init -get=false -plugin-dir=/opt/providers",
+        "terraform init -plugin-dir=/opt/providers -get=false",
+        "terraform -chdir=/srv/iac init -get=false -plugin-dir=/p",
+        "terraform -chdir=/a -chdir=/b init -get=false -plugin-dir=/p -input=false",
+        "terraform init -input=false -no-color -reconfigure -lockfile=readonly -get=false -plugin-dir=/p",
+        "terraform init -get=false -plugin-dir=/p -plugin-dir=/q",
+    ] {
+        assert!(connects(yes), "{yes}");
+    }
+    for no in [
+        "terraform init",
+        "terraform init -get=false",
+        "terraform init -plugin-dir=/p",
+        "terraform init -get=true -plugin-dir=/p",
+        "terraform init -get=false -plugin-dir=",
+        "terraform init -get=false -plugin-dir=/p -upgrade",
+        "terraform init -get=false -plugin-dir=/p -from-module=git::x",
+        "terraform init -get=false -plugin-dir=/p -backend-config=x",
+        "terraform init -get=false -plugin-dir=/p -backend=false",
+        "terraform init -get=false -plugin-dir=/p -migrate-state",
+        "terraform init -get=false -plugin-dir=/p extra",
+        "terraform init init -get=false -plugin-dir=/p",
+        "terraform init -get=false -plugin-dir=/p init",
+        "terraform -chdir= init -get=false -plugin-dir=/p",
+        "terraform -chdir init -get=false -plugin-dir=/p",
+        "terraform init -chdir=/x -get=false -plugin-dir=/p",
+        "terraform -get=false -plugin-dir=/p init",
+        "terraform plan -get=false -plugin-dir=/p",
+        "terraform -chdir=/x",
+        "terraform",
+        "/usr/bin/terraform init -get=false -plugin-dir=/p",
+        "tofu init -get=false -plugin-dir=/p",
+        "make init -get=false -plugin-dir=/p",
+        "terraform  init -GET=false -plugin-dir=/p",
+    ] {
+        assert!(!connects(no), "{no}");
+    }
+    // The `allow` of a rule has no say: only `prepare` carries the flag.
+    assert!(!rule("terraform init -get=false -plugin-dir=/p")
+        .prepare
+        .iter()
+        .any(|p| p.may_connect));
+}
+
+#[test]
+fn a_rule_spec_with_reads_and_prepare_round_trips_as_json() {
+    let full = RuleSpec {
+        kind: Some(Kind::Read),
+        reads: Some(vec!["/srv/a".into(), "/srv/b".into()]),
+        prepare: vec![
+            "terraform init -get=false -plugin-dir=/p".into(),
+            "true".into(),
+        ],
+        ..spec("terraform plan")
+    };
+    let json = serde_json::to_value(&full).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "allow": "terraform plan",
+            "kind": "read",
+            "reads": ["/srv/a", "/srv/b"],
+            "prepare": ["terraform init -get=false -plugin-dir=/p", "true"],
+        })
+    );
+    let back: RuleSpec = serde_json::from_value(json).unwrap();
+    assert_eq!(back, full);
+    // Through a compiled rule.
+    let rule = Rule::compile(&full).unwrap();
+    assert_eq!(rule.to_spec(), full);
+
+    // Left out, and empty, they are not written.
+    let plain = serde_json::to_value(spec("ls")).unwrap();
+    assert_eq!(plain, serde_json::json!({ "allow": "ls" }));
+    let none: RuleSpec = serde_json::from_value(serde_json::json!({ "allow": "ls" })).unwrap();
+    assert_eq!((none.reads, none.prepare), (None, Vec::new()));
+    let empty: RuleSpec =
+        serde_json::from_value(serde_json::json!({ "allow": "ls", "prepare": [] })).unwrap();
+    assert!(empty.prepare.is_empty());
+    // An empty reads is kept (and refused when compiled), not dropped.
+    let kept: RuleSpec =
+        serde_json::from_value(serde_json::json!({ "allow": "ls", "kind": "read", "reads": [] }))
+            .unwrap();
+    assert_eq!(kept.reads, Some(Vec::new()));
+    assert!(Rule::compile(&kept).is_err());
+}
+
+#[test]
+fn reads_and_prepare_reject_null_wrong_types_and_unknown_members() {
+    for bad in [
+        serde_json::json!({ "allow": "ls", "reads": null }),
+        serde_json::json!({ "allow": "ls", "reads": "/srv" }),
+        serde_json::json!({ "allow": "ls", "reads": [1] }),
+        serde_json::json!({ "allow": "ls", "prepare": null }),
+        serde_json::json!({ "allow": "ls", "prepare": "true" }),
+        serde_json::json!({ "allow": "ls", "prepare": [["true"]] }),
+        serde_json::json!({ "allow": "ls", "prepared": [] }),
+    ] {
+        assert!(
+            serde_json::from_value::<RuleSpec>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn compile_all_names_the_entry_of_a_bad_reads_or_prepare() {
+    let e = compile_all(&[spec("ls"), read_spec("ls", Some(&["srv"]))]).unwrap_err();
+    assert!(e.starts_with("rules[1]: reads[0]"), "{e}");
+    let e = compile_all(&[with_prepare("ls", &["make *"])]).unwrap_err();
+    assert!(e.starts_with("rules[0]: prepare[0]"), "{e}");
+    let (_, refused) =
+        compile_all_for_load(&[spec("ls"), with_prepare("ls", &["bash -c id"])]).unwrap();
+    assert!(refused.unwrap().starts_with("rules[1]: "));
 }

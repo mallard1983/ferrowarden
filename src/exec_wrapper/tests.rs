@@ -127,6 +127,8 @@ impl Host {
             timeout_ms: 20_000,
             kind: TargetKind::Write,
             protected: Vec::new(),
+            reads: Vec::new(),
+            prepare: Vec::new(),
         }
     }
 
@@ -177,6 +179,13 @@ impl Reply {
                 ended_cleanly,
                 ..
             } => (*exit, *timed_out, *ended_cleanly),
+            other => panic!("not an end frame: {other:?}"),
+        }
+    }
+
+    fn failed_prepare(&self) -> Option<u8> {
+        match &self.last {
+            ResponseFrame::End { failed_prepare, .. } => *failed_prepare,
             other => panic!("not an end frame: {other:?}"),
         }
     }
@@ -399,6 +408,8 @@ fn what_the_request_sets_reaches_the_program_and_nothing_else_does() {
             "LOGNAME",
             "MY_SECRET",
             "PATH",
+            "TF_DATA_DIR",
+            "TMPDIR",
             "USER"
         ]
     );
@@ -3233,6 +3244,8 @@ mod ssh_session {
             timeout_ms,
             kind: TargetKind::Write,
             protected: Vec::new(),
+            reads: Vec::new(),
+            prepare: Vec::new(),
         }
     }
 
@@ -3729,24 +3742,24 @@ use super::{
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
-static CHECKED_RUNS: AtomicU64 = AtomicU64::new(0);
-
-/// A run of `touch <marker>` on `h` with `kind` and `protected`: the reply,
-/// and whether the program ran.
+/// A run of a program that only prints `ran` on `h` with `kind` and
+/// `protected`: the reply, and whether the program ran. (A read run may write
+/// nowhere but its private directory, so the marker is its output.)
 fn run_checked(h: &Host, kind: TargetKind, protected: &[&Path]) -> (Reply, bool) {
-    let out = h._tmp.path().join(format!(
-        "ran-{}",
-        CHECKED_RUNS.fetch_add(1, Ordering::Relaxed)
-    ));
-    // The marker is one argv element: no shell splits it.
-    let mut req = h.request(&["touch", out.to_str().expect("a UTF-8 temp path")]);
+    let mut req = h.request(&["echo", "ran"]);
     req.kind = kind;
+    // A read target's request must list what it reads, and the run user
+    // must not be able to change it (the test directory is the run user's).
+    if kind == TargetKind::Read {
+        req.reads = vec![ROOT_READS.as_bytes().to_vec()];
+    }
     req.protected = protected
         .iter()
         .map(|p| p.as_os_str().as_bytes().to_vec())
         .collect();
     let reply = run(h, &req);
-    (reply, out.exists())
+    let ran = reply.stdout == b"ran\n";
+    (reply, ran)
 }
 
 /// The refusal of a run that must not happen: its reason and message.
@@ -3994,4 +4007,329 @@ fn a_host_check_that_cannot_be_completed_refuses_the_run() {
     h2.cfg.net_unix = h2._tmp.path().join("missing");
     let (_, message) = refused_checked(&h2, TargetKind::Write, &[]);
     assert_eq!(message, MSG_CHECK_INCOMPLETE);
+}
+
+// ---- the private run directory, Landlock and `prepare` (#98, part 2b) ----
+
+/// The run's private directory on `h`.
+fn run_dir(h: &Host) -> std::path::PathBuf {
+    h.cfg.state_dir.join(uid().to_string()).join("run")
+}
+
+/// What a read request in these tests reads: root's, so the `reads` check
+/// passes for the run user that runs the tests.
+const ROOT_READS: &str = "/etc/os-release";
+
+/// A read request of `script`, which reads [`ROOT_READS`].
+fn read_sh(h: &Host, script: &str) -> Request {
+    let mut req = h.sh(script);
+    req.kind = TargetKind::Read;
+    req.reads = vec![ROOT_READS.as_bytes().to_vec()];
+    req
+}
+
+#[test]
+fn a_read_run_whose_reads_the_run_user_can_change_is_refused() {
+    let h = host();
+    // The test directory is the run user's own: it could change it between
+    // runs. A path that is not there cannot be vouched for either.
+    for reads in [h._tmp.path().to_path_buf(), h._tmp.path().join("missing")] {
+        let mut req = read_sh(&h, "echo ran");
+        req.reads = vec![reads.as_os_str().as_bytes().to_vec()];
+        let reply = run(&h, &req);
+        assert_eq!(reply.refusal(), ReasonCode::ReadsChangeable, "{reads:?}");
+        assert!(reply.stdout_text().is_empty());
+        // Nothing was made for the run.
+        assert!(!run_dir(&h).exists());
+    }
+    // A program the run user can change is refused the same way.
+    let tool = h._tmp.path().join("tool");
+    fs::write(&tool, "#!/bin/sh\necho ran\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut req = read_sh(&h, "");
+    req.argv = vec![tool.as_os_str().as_bytes().to_vec()];
+    assert_eq!(run(&h, &req).refusal(), ReasonCode::ReadsChangeable);
+    // A relative program is checked where it is started from: the working
+    // directory.
+    let mut req = read_sh(&h, "");
+    req.argv = vec![b"./tool".to_vec()];
+    req.cwd = Some(h._tmp.path().as_os_str().as_bytes().to_vec());
+    assert_eq!(run(&h, &req).refusal(), ReasonCode::ReadsChangeable);
+    let mut req = read_sh(&h, "");
+    req.argv = vec![b"./echo".to_vec(), b"root's".to_vec()];
+    req.cwd = Some(b"/bin".to_vec());
+    let reply = run(&h, &req);
+    assert_eq!(reply.stdout_text(), "root's\n");
+    // A write run is not checked.
+    let mut req = h.request(&[tool.to_str().unwrap()]);
+    req.kind = TargetKind::Write;
+    let reply = run(&h, &req);
+    assert_eq!(reply.stdout_text(), "ran\n");
+}
+
+/// Whether this kernel can confine a read run with `prepare` commands; a
+/// test that needs it says so and passes where it cannot.
+fn landlock() -> bool {
+    let a = super::confine::abi();
+    if a < 4 {
+        eprintln!("skipped: needs Landlock ABI 4, this kernel has {a}");
+    }
+    a >= 4
+}
+
+/// Turns a request from `read_sh` into one of `kind` (a write target lists no
+/// reads).
+fn set_kind(req: &mut Request, kind: TargetKind) {
+    req.kind = kind;
+    if kind == TargetKind::Write {
+        req.reads.clear();
+    }
+}
+
+fn prepare(argv: &[&str], may_connect: bool) -> crate::frame::Prepare {
+    crate::frame::Prepare {
+        argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
+        may_connect,
+    }
+}
+
+#[test]
+fn a_read_run_may_write_only_in_its_private_directory() {
+    if !landlock() {
+        return;
+    }
+    let h = host();
+    let outside = h._tmp.path().join("outside");
+    let script = format!(
+        "if echo x > '{}' 2>/dev/null; then echo wrote-outside; else echo denied; fi; \
+         echo inside > \"$TMPDIR/f\" && cat \"$TMPDIR/f\"; echo dropped > /dev/null",
+        outside.display()
+    );
+    let reply = run(&h, &read_sh(&h, &script));
+    ended_ok(&reply);
+    assert_eq!(reply.stdout_text(), "denied\ninside\n");
+    assert!(!outside.exists());
+}
+
+#[test]
+fn a_read_run_cannot_execute_what_it_wrote() {
+    if !landlock() {
+        return;
+    }
+    let h = host();
+    let reply = run(
+        &h,
+        &read_sh(
+            &h,
+            "cp /bin/true \"$TMPDIR/t\" && \"$TMPDIR/t\"; echo rc=$?; /bin/true; echo rc=$?",
+        ),
+    );
+    ended_ok(&reply);
+    assert_eq!(reply.stdout_text(), "rc=126\nrc=0\n");
+}
+
+#[test]
+fn the_run_gets_its_home_tmp_and_terraform_directory() {
+    if !landlock() {
+        return;
+    }
+    let h = host();
+    let script =
+        "for d in \"$HOME\" \"$TMPDIR\" \"$TF_DATA_DIR\"; do test -d \"$d\" && echo \"$d\"; done";
+    let reply = run(&h, &read_sh(&h, script));
+    ended_ok(&reply);
+    let rdir = run_dir(&h);
+    let want = format!("{0}/home\n{0}/tmp\n{0}/terraform\n", rdir.display());
+    assert_eq!(reply.stdout_text(), want);
+    // The directory is gone after the run.
+    assert!(!rdir.exists());
+}
+
+#[test]
+fn a_write_run_is_not_confined_and_keeps_its_home() {
+    let h = host();
+    let outside = h._tmp.path().join("outside");
+    let script = format!(
+        "echo x > '{}' && echo wrote; echo \"$TMPDIR\"; echo \"$TF_DATA_DIR\"; echo \"$HOME\"",
+        outside.display()
+    );
+    let reply = run(&h, &h.sh(&script));
+    ended_ok(&reply);
+    let rdir = run_dir(&h);
+    let home = super::sys::account(uid()).unwrap().home;
+    let want = format!(
+        "wrote\n{0}/tmp\n{0}/terraform\n{1}\n",
+        rdir.display(),
+        String::from_utf8_lossy(&home)
+    );
+    assert_eq!(reply.stdout_text(), want);
+    assert!(outside.exists());
+    assert!(!rdir.exists());
+}
+
+#[test]
+fn a_request_that_carries_what_the_run_directory_decides_is_a_bad_request() {
+    let h = host();
+    for name in ["HOME", "TMPDIR", "TF_DATA_DIR", "tmpdir"] {
+        for kind in [TargetKind::Read, TargetKind::Write] {
+            let mut req = h.sh("echo ran");
+            if kind == TargetKind::Read {
+                req = read_sh(&h, "echo ran");
+            }
+            req.env.push(EnvVar::new(name, "/x"));
+            let reply = run(&h, &req);
+            assert_eq!(reply.refusal(), ReasonCode::BadRequest, "{name}");
+            assert!(reply.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_run_that_locks_its_own_directories_still_has_them_removed() {
+    let h = host();
+    // What `chmod` and a Go module cache leave: directories nothing can be
+    // unlinked in, or not even listed.
+    let script = "mkdir -p \"$TMPDIR/d/e/f\" \"$TF_DATA_DIR/g\" && touch \"$TMPDIR/d/e/f/x\" \
+                  && chmod 500 \"$TMPDIR/d/e\" && chmod 000 \"$TMPDIR/d\" \"$TF_DATA_DIR/g\" \
+                  && echo locked";
+    let reply = run(&h, &h.sh(script));
+    ended_ok(&reply);
+    assert_eq!(reply.stdout_text(), "locked\n");
+    assert!(!run_dir(&h).exists());
+    // And the next run starts as usual.
+    let reply = run(&h, &h.sh("echo ran"));
+    ended_ok(&reply);
+    assert_eq!(reply.stdout_text(), "ran\n");
+}
+
+#[test]
+fn a_leftover_run_directory_is_replaced_and_a_link_in_its_place_is_not_followed() {
+    let h = host();
+    let rdir = run_dir(&h);
+    fs::create_dir_all(rdir.join("sub")).unwrap();
+    fs::write(rdir.join("sub/old"), "x").unwrap();
+    fs::write(rdir.join("old"), "x").unwrap();
+    let reply = run(&h, &h.sh("ls \"$TMPDIR/..\""));
+    ended_ok(&reply);
+    assert_eq!(reply.stdout_text(), "home\nterraform\ntmp\n");
+    assert!(!rdir.exists());
+
+    // A link where the directory goes: the link is removed, not what it
+    // points at.
+    let target = h._tmp.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), "x").unwrap();
+    std::os::unix::fs::symlink(&target, &rdir).unwrap();
+    let reply = run(&h, &h.sh("ls \"$TMPDIR/..\""));
+    ended_ok(&reply);
+    assert_eq!(reply.stdout_text(), "home\nterraform\ntmp\n");
+    assert!(target.join("keep").exists());
+    assert!(!rdir.exists());
+}
+
+#[test]
+fn prepare_commands_run_first_in_order_and_their_output_is_relayed() {
+    let h = host();
+    for kind in [TargetKind::Write, TargetKind::Read] {
+        if kind == TargetKind::Read && !landlock() {
+            continue;
+        }
+        let mut req = read_sh(&h, "echo main; cat \"$TMPDIR/prep\"");
+        set_kind(&mut req, kind);
+        req.prepare = vec![
+            prepare(
+                &[SH, "-c", "echo first >> \"$TMPDIR/prep\"; echo one"],
+                false,
+            ),
+            prepare(
+                &[SH, "-c", "echo second >> \"$TMPDIR/prep\"; echo two >&2"],
+                false,
+            ),
+        ];
+        let reply = run(&h, &req);
+        ended_ok(&reply);
+        assert_eq!(reply.failed_prepare(), None);
+        assert_eq!(reply.stdout_text(), "one\nmain\nfirst\nsecond\n");
+        assert_eq!(String::from_utf8_lossy(&reply.stderr), "two\n");
+    }
+}
+
+#[test]
+fn a_prepare_that_fails_ends_the_run_and_the_main_command_does_not_start() {
+    let h = host();
+    let marker = h._tmp.path().join("main-ran");
+    for kind in [TargetKind::Write, TargetKind::Read] {
+        if kind == TargetKind::Read && !landlock() {
+            continue;
+        }
+        let mut req = read_sh(&h, &format!("touch '{}'", marker.display()));
+        set_kind(&mut req, kind);
+        req.prepare = vec![
+            prepare(&[SH, "-c", "echo ok"], false),
+            prepare(&[SH, "-c", "echo failing; exit 3"], false),
+            prepare(&[SH, "-c", "echo not-reached"], false),
+        ];
+        let reply = run(&h, &req);
+        let (exit, timed_out, clean) = reply.end();
+        assert_eq!(exit, ExitStatus::Code(3));
+        assert!(!timed_out && clean && reply.ok);
+        assert_eq!(reply.failed_prepare(), Some(1));
+        assert_eq!(reply.stdout_text(), "ok\nfailing\n");
+        assert!(!marker.exists());
+        assert!(!run_dir(&h).exists());
+    }
+}
+
+#[test]
+fn a_prepare_that_runs_out_of_time_ends_the_run() {
+    let h = host();
+    let mut req = h.sh("echo main");
+    req.timeout_ms = 1_500;
+    req.prepare = vec![prepare(&[SH, "-c", "sleep 30"], true)];
+    let reply = run(&h, &req);
+    let (_, timed_out, clean) = reply.end();
+    assert!(timed_out && clean);
+    assert_eq!(reply.failed_prepare(), Some(0));
+    assert!(reply.stdout.is_empty());
+}
+
+#[test]
+fn a_prepare_that_may_not_connect_cannot_and_one_that_may_can() {
+    if !landlock() || !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let h = host();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connect = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+    for (may_connect, want) in [(false, Some(0)), (true, None)] {
+        let mut req = read_sh(&h, "echo main");
+        req.prepare = vec![prepare(&["/bin/bash", "-c", &connect], may_connect)];
+        let reply = run(&h, &req);
+        assert_eq!(reply.failed_prepare(), want, "may_connect {may_connect}");
+        // The main command of a read run may connect (it is not a prepare).
+        if want.is_none() {
+            assert_eq!(reply.stdout_text(), "main\n");
+        }
+    }
+    // The main command of a read run is not held to a prepare's limit.
+    let mut req = read_sh(&h, "echo main");
+    req.argv = vec![b"/bin/bash".to_vec(), b"-c".to_vec(), connect.into_bytes()];
+    let reply = run(&h, &req);
+    ended_ok(&reply);
+}
+
+#[test]
+fn a_command_that_is_not_there_refuses_the_run_before_anything_runs() {
+    let h = host();
+    let marker = h._tmp.path().join("ran");
+    let mut req = h.sh(&format!("touch '{}'", marker.display()));
+    req.prepare = vec![
+        prepare(&[SH, "-c", &format!("touch '{}'", marker.display())], false),
+        prepare(&["no-such-program-anywhere"], false),
+    ];
+    let reply = run(&h, &req);
+    assert_eq!(reply.refusal(), ReasonCode::ProgramNotFound);
+    assert!(!marker.exists());
+    assert!(!run_dir(&h).exists());
 }

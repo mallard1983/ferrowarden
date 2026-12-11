@@ -104,24 +104,24 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
         "rules": [
             { "allow": "docker **", "stdin": true },
             { "allow": "cat **", "stdin": true },
-            { "allow": "ls **", "kind": "read" },
+            { "allow": "ls **", "kind": "read", "reads": ["/srv"] },
             { "allow": "mysql **" },
             { "allow": "true" },
             { "allow": "terraform plan" },
             // Profiles: a read rule with a free item, a write rule, a read
             // rule with a held item, one with two items (one repeated), and
             // one whose item the vault does not hold.
-            { "allow": "tf plan", "kind": "read", "profile": "free" },
+            { "allow": "tf plan", "kind": "read", "reads": ["/srv"], "profile": "free" },
             { "allow": "tf apply", "profile": "free" },
-            { "allow": "tf show", "kind": "read", "profile": "held" },
-            { "allow": "tf two", "kind": "read", "profile": "two" },
-            { "allow": "tf ghost", "kind": "read", "profile": "ghost" },
-            { "allow": "tf bare", "kind": "read", "profile": "bare" },
-            { "allow": "tf in", "kind": "read", "stdin": true },
+            { "allow": "tf show", "kind": "read", "reads": ["/srv"], "profile": "held" },
+            { "allow": "tf two", "kind": "read", "reads": ["/srv"], "profile": "two" },
+            { "allow": "tf ghost", "kind": "read", "reads": ["/srv"], "profile": "ghost" },
+            { "allow": "tf bare", "kind": "read", "reads": ["/srv"], "profile": "bare" },
+            { "allow": "tf in", "kind": "read", "reads": ["/srv"], "stdin": true },
             // Read rules that a held credential makes wait for a grant, with
             // any arguments, under two profiles (a grant is per profile).
-            { "allow": "tf state **", "kind": "read", "profile": "held" },
-            { "allow": "tf out **", "kind": "read", "profile": "held2" },
+            { "allow": "tf state **", "kind": "read", "reads": ["/srv"], "profile": "held" },
+            { "allow": "tf out **", "kind": "read", "reads": ["/srv"], "profile": "held2" },
         ],
         "profiles": {
             "free": {
@@ -160,7 +160,7 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
         "key": WRITE_KEY_ITEM,
         "host_keys": [pin.public_key().to_openssh().unwrap()],
         "rules": [
-            { "allow": "ls **", "kind": "read" },
+            { "allow": "ls **", "kind": "read", "reads": ["/srv"] },
             { "allow": "systemctl restart app" },
         ],
     });
@@ -2798,6 +2798,8 @@ async fn a_target_of_the_configuration_file_can_open_an_approval_right_after_sta
             kind: None,
             stdin: false,
             profile: None,
+            reads: None,
+            prepare: Vec::new(),
         }],
         protected_paths: vec![],
         profiles: Default::default(),
@@ -3101,7 +3103,7 @@ async fn the_vault_endpoint_host_from_the_configuration_is_protected() {
         "user": "agent-ro",
         "key": KEY_ITEM,
         "host_keys": [pin.public_key().to_openssh().unwrap()],
-        "rules": [{ "allow": "docker **", "kind": "read" }],
+        "rules": [{ "allow": "docker **", "kind": "read", "reads": ["/srv"] }],
     });
     let (status, made) = admin(
         &app,

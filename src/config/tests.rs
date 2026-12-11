@@ -2623,6 +2623,7 @@ fn ssh_target_rules_and_protected_paths_are_read_from_the_configuration_file() {
         "[[ssh.targets.rules]]
 allow = \"ls **\"
 kind = \"read\"
+reads = [\"/srv\"]
 ",
         "[[ssh.targets.rules]]
 allow = \"tee /var/log/x\"

@@ -7,6 +7,7 @@
 //! /run/ferrowarden-exec/locks/<uid>      the run user, 0600, a regular file install made
 //! /run/ferrowarden-exec/<uid>/    the run user, 0700
 //! /run/ferrowarden-exec/<uid>/unsettled  informational marker, made and removed by the wrapper
+//! /run/ferrowarden-exec/<uid>/run/       the run's private directory (home, tmp, terraform), 0700
 //! ```
 //!
 //! The lock is where the run user cannot replace it. A lock file in a
@@ -28,14 +29,20 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{sys, Config};
 
 pub const LOCKS_DIR: &str = "locks";
 pub const MARKER_FILE: &str = "unsettled";
+/// The run's private directory, below the user's.
+pub const RUN_DIR: &str = "run";
+/// What it holds, for the run's `HOME` (a read run), `TMPDIR` and `TF_DATA_DIR`.
+pub const RUN_HOME: &str = "home";
+pub const RUN_TMP: &str = "tmp";
+pub const RUN_TERRAFORM: &str = "terraform";
 
 /// Why the state could not be used.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +54,10 @@ pub enum StateError {
     /// Ferrowarden hung up while this run was waiting for the lock.
     ChannelClosed,
 }
+
+/// The private run directory could not be made.
+#[derive(Debug)]
+pub struct RunDirError;
 
 /// The run user's directory, with its lock file open. The lock is held from
 /// `lock` until this value is dropped (or the process ends).
@@ -151,4 +162,99 @@ impl UserState {
         // data-inventory: exec-state-unsettled
         let _ = fs::remove_file(self.dir.join(MARKER_FILE));
     }
+
+    /// Makes the run's private directory, `<state_dir>/<uid>/run`, empty and
+    /// mode 0700, with `home`, `tmp` and `terraform` in it, and gives its
+    /// path. One that is already there is a leftover of a run that did not
+    /// end: the sweep that came before has made sure no process of the user
+    /// is alive to use it, so it is removed first. The removal never follows
+    /// a link (`remove_dir_all` does not), and what the run user put where
+    /// the directory goes (a file, a link, a fifo) is removed, not opened.
+    pub fn make_run_dir(&self) -> Result<PathBuf, RunDirError> {
+        let run = self.dir.join(RUN_DIR);
+        remove_leftover(&run)?;
+        make_private_dir(&run)?;
+        for sub in [RUN_HOME, RUN_TMP, RUN_TERRAFORM] {
+            make_private_dir(&run.join(sub))?;
+        }
+        Ok(run)
+    }
+
+    /// Removes the run's private directory, after the sweep that follows the
+    /// run. A directory that is not there is removed. A failure is the
+    /// caller's to report: a run that could not clean up did not end
+    /// cleanly, and the marker says so.
+    pub fn remove_run_dir(&self) -> Result<(), RunDirError> {
+        remove_leftover(&self.dir.join(RUN_DIR))
+    }
+}
+
+/// Removes whatever is at `path`: a directory with its content, any other
+/// thing by unlinking it. Nothing is followed. Not being there is fine.
+fn remove_leftover(path: &Path) -> Result<(), RunDirError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(RunDirError),
+    };
+    let result = if meta.is_dir() {
+        // data-inventory: exec-run-dir
+        match fs::remove_dir_all(path) {
+            // A run can leave directories it took its own rights away from
+            // (`chmod 500`, or a Go module cache, which is read-only by
+            // design): nothing can be unlinked in them. They are the run
+            // user's, as is this process, so their rights are given back,
+            // and the removal is tried once more.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                make_removable(path);
+                // data-inventory: exec-run-dir
+                fs::remove_dir_all(path)
+            }
+            other => other,
+        }
+    } else {
+        // data-inventory: exec-run-dir
+        fs::remove_file(path)
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(RunDirError),
+    }
+}
+
+/// Gives every directory in the tree at `root` mode 0700, so that it can be
+/// listed and what is in it unlinked. Links are not followed (a link's mode
+/// is never changed, and a directory is only entered by its real entry), and
+/// the walk keeps its own list rather than recursing, so a deep tree cannot
+/// exhaust the stack. Failures are left to the removal that follows, which
+/// reports them.
+fn make_removable(root: &Path) {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            _ => continue,
+        }
+        // data-inventory: exec-run-dir
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(entry.path());
+            }
+        }
+    }
+}
+
+/// A new directory of mode 0700, made exclusively: it fails if anything is
+/// there. The mode is set again after, because the process's umask can only
+/// have taken bits away.
+fn make_private_dir(path: &Path) -> Result<(), RunDirError> {
+    // data-inventory: exec-run-dir
+    fs::create_dir(path).map_err(|_| RunDirError)?;
+    // data-inventory: exec-run-dir
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| RunDirError)
 }

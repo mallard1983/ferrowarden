@@ -56,7 +56,7 @@ pub const MAX_CWD_BYTES: usize = 4096;
 /// Each lets a variable make a program run other code or change what it
 /// loads, which would undo the forbidden-command list ([`super::rules`]);
 /// `SSH_AUTH_SOCK` is set by the wrapper for a run that uses a key (design,
-/// "Targets"), and `HOME` and `TMPDIR` belong to the run's private directory.
+/// "Targets"), and `HOME`, `TMPDIR` and `TF_DATA_DIR` belong to the run's private directory.
 pub const REFUSED_NAMES: &[&str] = &[
     "BASH_ENV",
     "ENV",
@@ -94,6 +94,7 @@ pub const REFUSED_NAMES: &[&str] = &[
     "SSH_AUTH_SOCK",
     "HOME",
     "TMPDIR",
+    "TF_DATA_DIR",
     "USER",
     "LOGNAME",
     // A container runtime's address: the wrapper checks the runtimes the run
@@ -110,8 +111,11 @@ pub const REFUSED_NAMES: &[&str] = &[
 /// [`REFUSED_NAMES`], and the same reason): the dynamic linker's `LD_*` and
 /// `DYLD_*`, exported shell functions `BASH_FUNC_*`, and every `GIT_CONFIG*`
 /// (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` set any
-/// Git configuration, hooks and `core.fsmonitor` included).
-pub const REFUSED_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "GIT_CONFIG"];
+/// Git configuration, hooks and `core.fsmonitor` included), and Terraform's
+/// `TF_CLI_ARGS` and `TF_CLI_ARGS_<command>`, which add arguments to every
+/// `terraform` command: `-from-module=` or `-get=true` would turn the one
+/// `prepare` form that may connect out ([`super::rules`]) into a download.
+pub const REFUSED_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "GIT_CONFIG", "TF_CLI_ARGS"];
 
 /// Variables a profile always sets or always removes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,7 +387,7 @@ fn check_shape(name: &str, place: &str) -> Result<(), String> {
 fn check_name(name: &str, place: &str, refusals: &mut Refusals) -> Result<(), String> {
     if is_refused(name) {
         refusals.note(format!(
-            "{place} may not set {}: a variable like it makes a program run other code or change what it loads (LD_*, DYLD_*, BASH_FUNC_*, GIT_CONFIG*, PATH, HOME and the like are never set by a profile)",
+            "{place} may not set {}: a variable like it makes a program run other code or change what it loads (LD_*, DYLD_*, BASH_FUNC_*, GIT_CONFIG*, TF_CLI_ARGS*, PATH, HOME and the like are never set by a profile)",
             printable(name)
         ))?;
     }
