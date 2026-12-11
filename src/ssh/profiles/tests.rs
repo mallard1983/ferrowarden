@@ -53,6 +53,7 @@ fn a_profile_is_kept_as_written_and_its_placeholders_are_listed_once() {
             ("PLAIN".to_string(), "text".to_string()),
         ]),
         cwd: Some("/srv/iac/sgc".to_string()),
+        git_key: Some("git deploy key".to_string()),
         pin_env: PinEnv {
             set: BTreeMap::from([("TF_LOG".to_string(), "".to_string())]),
             unset: vec!["ANSIBLE_DEBUG".to_string()],
@@ -61,6 +62,7 @@ fn a_profile_is_kept_as_written_and_its_placeholders_are_listed_once() {
     let p = compiled(spec.clone()).unwrap();
     assert_eq!(p.to_spec(), spec);
     assert_eq!(p.cwd(), Some("/srv/iac/sgc"));
+    assert_eq!(p.git_key(), Some("git deploy key"));
     let labels: Vec<String> = p.placeholders().iter().map(Placeholder::label).collect();
     // `vault_ro` is used twice and listed once; `other.field` is one item
     // name (a dot is part of a name), not an item and a field.
@@ -489,4 +491,39 @@ fn the_wrapper_refuses_exactly_the_names_profiles_refuse() {
         .filter(|n| !is_refused(n))
         .collect();
     assert!(extra.is_empty(), "{extra:?}");
+}
+
+#[test]
+fn a_git_key_is_a_vault_item_name_and_not_a_placeholder() {
+    let with_key = |k: &str| ProfileSpec {
+        git_key: Some(k.to_string()),
+        ..ProfileSpec::default()
+    };
+    for good in ["deploy-key", "git deploy.key", &"k".repeat(128)] {
+        let p = compiled(with_key(good)).unwrap();
+        assert_eq!(p.git_key(), Some(good));
+        // A name, not a placeholder: it is not among the env placeholders.
+        assert!(p.placeholders().is_empty());
+    }
+    assert_eq!(compiled(ProfileSpec::default()).unwrap().git_key(), None);
+    for bad in ["", " lead", "trail ", "a\nb", &"k".repeat(129)] {
+        let e = refused(with_key(bad));
+        assert!(e.contains("git_key"), "{bad:?}: {e}");
+    }
+}
+
+#[test]
+fn a_git_key_serializes_like_cwd_and_null_is_refused() {
+    let spec = ProfileSpec {
+        git_key: Some("deploy".to_string()),
+        ..ProfileSpec::default()
+    };
+    let json = serde_json::to_string(&spec).unwrap();
+    assert_eq!(json, r#"{"git_key":"deploy"}"#);
+    assert_eq!(serde_json::from_str::<ProfileSpec>(&json).unwrap(), spec);
+    assert_eq!(
+        serde_json::to_string(&ProfileSpec::default()).unwrap(),
+        "{}"
+    );
+    assert!(serde_json::from_str::<ProfileSpec>(r#"{"git_key":null}"#).is_err());
 }

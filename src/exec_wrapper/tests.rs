@@ -108,6 +108,8 @@ fn host() -> Host {
         subuid: tmp.path().join("no-subuid"),
         subgid: tmp.path().join("no-subgid"),
         runtime_timeout: Duration::from_secs(5),
+        ssh_agent: "/usr/bin/ssh-agent".into(),
+        ssh_add: "/usr/bin/ssh-add".into(),
     };
     Host {
         _tmp: tmp,
@@ -129,6 +131,9 @@ impl Host {
             protected: Vec::new(),
             reads: Vec::new(),
             prepare: Vec::new(),
+            bind_file: None,
+            makes_bind_file: None,
+            git_key: None,
         }
     }
 
@@ -3246,6 +3251,9 @@ mod ssh_session {
             protected: Vec::new(),
             reads: Vec::new(),
             prepare: Vec::new(),
+            bind_file: None,
+            makes_bind_file: None,
+            git_key: None,
         }
     }
 
@@ -4332,4 +4340,583 @@ fn a_command_that_is_not_there_refuses_the_run_before_anything_runs() {
     assert_eq!(reply.refusal(), ReasonCode::ProgramNotFound);
     assert!(!marker.exists());
     assert!(!run_dir(&h).exists());
+}
+
+// ---- bind files and the git key's agent (#98, part 2d) ----
+
+mod bind_and_git {
+    use std::path::PathBuf;
+
+    use sha2::{Digest, Sha384};
+
+    use super::super::bind;
+    use super::*;
+
+    fn sha384(bytes: &[u8]) -> [u8; 48] {
+        Sha384::digest(bytes).into()
+    }
+
+    fn bytes(p: &Path) -> Vec<u8> {
+        p.as_os_str().as_bytes().to_vec()
+    }
+
+    /// The hash an End frame carries.
+    fn bind_hash(reply: &Reply) -> Option<[u8; 48]> {
+        match &reply.last {
+            ResponseFrame::End {
+                bind_file_sha384, ..
+            } => *bind_file_sha384,
+            other => panic!("not an end frame: {other:?}"),
+        }
+    }
+
+    /// `req` as a run of `kind` (a read run reads [`ROOT_READS`]).
+    fn as_kind(mut req: Request, kind: TargetKind) -> Request {
+        req.kind = kind;
+        if kind == TargetKind::Read {
+            req.reads = vec![ROOT_READS.as_bytes().to_vec()];
+        }
+        req
+    }
+
+    /// The kinds this machine can run: a read run needs Landlock.
+    fn kinds() -> Vec<TargetKind> {
+        let mut v = vec![TargetKind::Write];
+        if landlock() {
+            v.push(TargetKind::Read);
+        }
+        v
+    }
+
+    /// A request of `sh -c script sh args...`.
+    fn sh_args(h: &Host, script: &str, args: &[&[u8]]) -> Request {
+        let mut req = h.request(&[SH, "-c", script, "sh"]);
+        req.argv.extend(args.iter().map(|a| a.to_vec()));
+        req
+    }
+
+    /// A file of the run user's to bind, and its hash.
+    fn plan_file(h: &Host, content: &[u8]) -> (PathBuf, [u8; 48]) {
+        let dir = h._tmp.path().join("in");
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("plan.bin");
+        fs::write(&p, content).unwrap();
+        (p, sha384(content))
+    }
+
+    fn bind_request(h: &Host, path: &Path, hash: [u8; 48], script: &str) -> Request {
+        let mut req = sh_args(h, script, &[path.as_os_str().as_bytes()]);
+        req.bind_file = Some(crate::frame::BindFile {
+            path: bytes(path),
+            sha384: hash,
+        });
+        req
+    }
+
+    // -- the argument rule --
+
+    #[test]
+    fn the_path_is_replaced_whole_or_after_the_first_equals_sign() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+        let path = b"/p/plan";
+        let got = bind::substitute(
+            &argv(&[
+                "tool",
+                "/p/plan",
+                "-out=/p/plan",
+                "--x=a=/p/plan",
+                "/p/plan/x",
+                "p=/p/plan2",
+            ]),
+            path,
+            b"/r/c",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            argv(&[
+                "tool",
+                "/r/c",
+                "-out=/r/c",
+                "--x=a=/p/plan",
+                "/p/plan/x",
+                "p=/p/plan2"
+            ])
+        );
+        // No argument names it, or the program does: not honoured.
+        assert!(bind::substitute(&argv(&["tool", "other"]), path, b"/r/c").is_none());
+        assert!(bind::substitute(&argv(&["/p/plan", "/p/plan"]), path, b"/r/c").is_none());
+        assert!(bind::substitute(&argv(&["out=/p/plan", "/p/plan"]), path, b"/r/c").is_none());
+        assert!(bind::substitute(&[], path, b"/r/c").is_none());
+    }
+
+    // -- bind_file --
+
+    #[test]
+    fn the_program_gets_a_copy_of_the_approved_file() {
+        for kind in kinds() {
+            let h = host();
+            let (path, hash) = plan_file(&h, b"the plan\n");
+            let req = bind_request(&h, &path, hash, "cat \"$1\"; echo \"$1\"");
+            let reply = run(&h, &as_kind(req, kind));
+            ended_ok(&reply);
+            let copy = run_dir(&h).join("bind/plan.bin");
+            assert_eq!(
+                reply.stdout_text(),
+                format!("the plan\n{}\n", copy.display()),
+                "{kind:?}"
+            );
+            // The original is as it was, and the copy went with the run.
+            assert_eq!(fs::read(&path).unwrap(), b"the plan\n");
+            assert!(!run_dir(&h).exists());
+        }
+    }
+
+    #[test]
+    fn the_copy_and_its_directory_are_private() {
+        let h = host();
+        let (path, hash) = plan_file(&h, b"x");
+        let req = bind_request(&h, &path, hash, "stat -c '%a' \"$1\" \"$(dirname \"$1\")\"");
+        let reply = run(&h, &req);
+        ended_ok(&reply);
+        assert_eq!(reply.stdout_text(), "600\n700\n");
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_approved_one_refuses_the_run() {
+        let h = host();
+        let (path, hash) = plan_file(&h, b"approved");
+        let marker = h._tmp.path().join("ran");
+        let script = format!("touch '{}'; cat \"$1\"", marker.display());
+        // The file changed after the approval.
+        fs::write(&path, b"changed!").unwrap();
+        let reply = run(&h, &bind_request(&h, &path, hash, &script));
+        assert_eq!(reply.refusal(), ReasonCode::BindFileChanged);
+        assert!(reply.stdout.is_empty() && !marker.exists());
+        assert!(!run_dir(&h).exists());
+        // A file one byte longer, and one shorter.
+        for content in [&b"approved+"[..], b"approve"] {
+            fs::write(&path, content).unwrap();
+            let reply = run(&h, &bind_request(&h, &path, hash, &script));
+            assert_eq!(reply.refusal(), ReasonCode::BindFileChanged);
+        }
+        // And the real one runs.
+        fs::write(&path, b"approved").unwrap();
+        let reply = run(&h, &bind_request(&h, &path, hash, "cat \"$1\""));
+        ended_ok(&reply);
+        assert_eq!(reply.stdout_text(), "approved");
+    }
+
+    #[test]
+    fn what_is_not_a_regular_file_refuses_the_run_and_nothing_waits() {
+        let h = host();
+        let dir = h._tmp.path().join("odd");
+        fs::create_dir(&dir).unwrap();
+        let marker = h._tmp.path().join("ran");
+        let script = format!("touch '{}'", marker.display());
+        let hash = sha384(b"x");
+
+        let missing = dir.join("missing");
+        let link = dir.join("link");
+        fs::write(dir.join("real"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), &link).unwrap();
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: mkfifo on a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        // Over the limit: a sparse file, so nothing is written to make it.
+        let big = dir.join("big");
+        File::create(&big)
+            .unwrap()
+            .set_len(bind::MAX_BIND_FILE + 1)
+            .unwrap();
+        // The link's target has the approved hash: following it would pass.
+        for path in [&missing, &link, &fifo, &sub, &big] {
+            let reply = run(&h, &bind_request(&h, path, hash, &script));
+            assert_eq!(reply.refusal(), ReasonCode::BindFileChanged, "{path:?}");
+            assert!(!marker.exists() && !run_dir(&h).exists(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn the_message_names_neither_the_path_nor_the_hash() {
+        let h = host();
+        let (path, hash) = plan_file(&h, b"x");
+        fs::write(&path, b"y").unwrap();
+        let reply = run(&h, &bind_request(&h, &path, hash, "true"));
+        match &reply.last {
+            ResponseFrame::Refused { message, .. } => {
+                assert_eq!(message, super::super::MSG_BIND_FILE_CHANGED);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_argument_that_ends_in_the_path_after_an_equals_sign_is_replaced() {
+        let h = host();
+        let (path, hash) = plan_file(&h, b"data");
+        let arg = format!("-out={}", path.display());
+        let mut req = sh_args(&h, "echo \"$1\"; cat \"${1#*=}\"", &[arg.as_bytes()]);
+        req.bind_file = Some(crate::frame::BindFile {
+            path: bytes(&path),
+            sha384: hash,
+        });
+        let reply = run(&h, &req);
+        ended_ok(&reply);
+        let copy = run_dir(&h).join("bind/plan.bin");
+        assert_eq!(
+            reply.stdout_text(),
+            format!("-out={}\ndata", copy.display())
+        );
+    }
+
+    #[test]
+    fn a_command_that_does_not_name_the_file_is_a_bad_request() {
+        let h = host();
+        let (path, hash) = plan_file(&h, b"data");
+        let marker = h._tmp.path().join("ran");
+        let mut req = h.sh(&format!("touch '{}'", marker.display()));
+        req.bind_file = Some(crate::frame::BindFile {
+            path: bytes(&path),
+            sha384: hash,
+        });
+        let reply = run(&h, &req);
+        assert_eq!(reply.refusal(), ReasonCode::BadRequest);
+        assert!(!marker.exists() && !run_dir(&h).exists());
+        // Nor may the program be the file.
+        let mut req = h.request(&[path.to_str().unwrap()]);
+        req.argv.push(bytes(&path));
+        req.bind_file = Some(crate::frame::BindFile {
+            path: bytes(&path),
+            sha384: hash,
+        });
+        assert_eq!(run(&h, &req).refusal(), ReasonCode::BadRequest);
+    }
+
+    #[test]
+    fn prepare_commands_keep_the_original_path() {
+        let h = host();
+        let (path, hash) = plan_file(&h, b"data");
+        let mut req = bind_request(&h, &path, hash, "echo \"$1\"");
+        req.prepare = vec![prepare(
+            &[SH, "-c", "echo \"$1\"", "sh", path.to_str().unwrap()],
+            false,
+        )];
+        let reply = run(&h, &req);
+        ended_ok(&reply);
+        let copy = run_dir(&h).join("bind/plan.bin");
+        assert_eq!(
+            reply.stdout_text(),
+            format!("{}\n{}\n", path.display(), copy.display())
+        );
+    }
+
+    // -- makes_bind_file --
+
+    /// A destination in a directory of its own.
+    fn destination(h: &Host) -> PathBuf {
+        let dir = h._tmp.path().join("plans");
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("plan.out")
+    }
+
+    fn makes_request(h: &Host, dest: &Path, script: &str) -> Request {
+        let mut req = sh_args(h, script, &[dest.as_os_str().as_bytes()]);
+        req.makes_bind_file = Some(bytes(dest));
+        req
+    }
+
+    #[test]
+    fn the_file_a_run_makes_is_delivered_with_its_hash() {
+        for kind in kinds() {
+            let h = host();
+            let dest = destination(&h);
+            let req = makes_request(&h, &dest, "printf 'plan-bytes' > \"$1\"; echo \"$1\"");
+            let reply = run(&h, &as_kind(req, kind));
+            ended_ok(&reply);
+            assert_eq!(fs::read(&dest).unwrap(), b"plan-bytes", "{kind:?}");
+            assert_eq!(bind_hash(&reply), Some(sha384(b"plan-bytes")));
+            let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o640);
+            // The program wrote in the private directory and never saw the
+            // destination's path.
+            let wrote = run_dir(&h).join("out/plan.out");
+            assert_eq!(reply.stdout_text(), format!("{}\n", wrote.display()));
+            assert!(!reply.stdout_text().contains(dest.to_str().unwrap()));
+            // No temporary file is left, and the run's directory is gone.
+            let names: Vec<_> = fs::read_dir(dest.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, vec![std::ffi::OsString::from("plan.out")]);
+            assert!(!run_dir(&h).exists());
+        }
+    }
+
+    #[test]
+    fn a_command_that_fails_gives_no_hash_and_leaves_the_destination() {
+        let h = host();
+        let dest = destination(&h);
+        fs::write(&dest, b"old").unwrap();
+        let reply = run(&h, &makes_request(&h, &dest, "printf new > \"$1\"; exit 1"));
+        assert_eq!(reply.end().0, ExitStatus::Code(1));
+        assert_eq!(bind_hash(&reply), None);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        // A command that makes nothing: the run is as it was, with no hash.
+        let reply = run(&h, &makes_request(&h, &dest, "true"));
+        ended_ok(&reply);
+        assert_eq!(bind_hash(&reply), None);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        // One that makes a link instead of a file: not followed, not copied.
+        let reply = run(
+            &h,
+            &makes_request(&h, &dest, "ln -s /etc/os-release \"$1\""),
+        );
+        ended_ok(&reply);
+        assert_eq!(bind_hash(&reply), None);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_timed_out_command_is_not_delivered() {
+        let h = host();
+        let dest = destination(&h);
+        let mut req = makes_request(&h, &dest, "printf late > \"$1\"; sleep 30");
+        req.timeout_ms = 1_500;
+        let reply = run(&h, &req);
+        assert!(reply.end().1);
+        assert_eq!(bind_hash(&reply), None);
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn a_link_at_the_destination_is_replaced_not_followed() {
+        let h = host();
+        let dest = destination(&h);
+        let target = h._tmp.path().join("target");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+        // And a link where the temporary file goes.
+        let victim = h._tmp.path().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dest.with_file_name(".plan.out.ferrowarden-new"))
+            .unwrap();
+        let reply = run(&h, &makes_request(&h, &dest, "printf made > \"$1\""));
+        ended_ok(&reply);
+        assert_eq!(bind_hash(&reply), Some(sha384(b"made")));
+        assert!(!fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&dest).unwrap(), b"made");
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_destination_that_cannot_be_written_gives_no_hash() {
+        let h = host();
+        let dest = h._tmp.path().join("no-such-dir/plan.out");
+        let reply = run(&h, &makes_request(&h, &dest, "printf made > \"$1\""));
+        ended_ok(&reply);
+        assert_eq!(bind_hash(&reply), None);
+    }
+
+    #[test]
+    fn a_request_with_both_kinds_of_bind_file_is_not_sent_or_read() {
+        let h = host();
+        let (path, hash) = plan_file(&h, b"x");
+        let mut req = bind_request(&h, &path, hash, "true");
+        req.makes_bind_file = Some(bytes(&path));
+        assert!(req.encode().is_err());
+    }
+
+    // -- the git key --
+
+    fn have_tools() -> bool {
+        let ok = [
+            "/usr/bin/ssh-agent",
+            "/usr/bin/ssh-add",
+            "/usr/bin/ssh-keygen",
+        ]
+        .iter()
+        .all(|p| Path::new(p).exists());
+        if !ok {
+            eprintln!("skipped: needs ssh-agent, ssh-add and ssh-keygen in /usr/bin");
+        }
+        ok
+    }
+
+    /// A new key, made here: its private text and the fingerprint
+    /// `ssh-add -l` shows.
+    fn new_key(h: &Host) -> (Zeroizing<Vec<u8>>, String) {
+        let path = h._tmp.path().join("k");
+        let made = std::process::Command::new("/usr/bin/ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let shown = std::process::Command::new("/usr/bin/ssh-keygen")
+            .arg("-lf")
+            .arg(path.with_extension("pub"))
+            .output()
+            .unwrap();
+        let line = String::from_utf8(shown.stdout).unwrap();
+        let fingerprint = line.split_whitespace().nth(1).unwrap().to_string();
+        assert!(fingerprint.starts_with("SHA256:"));
+        (Zeroizing::new(fs::read(&path).unwrap()), fingerprint)
+    }
+
+    /// Live agents whose socket is in this host's state directory.
+    fn agents_alive(h: &Host) -> usize {
+        let needle = h.cfg.state_dir.as_os_str().as_bytes().to_vec();
+        let mut n = 0;
+        for e in fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(cmd) = fs::read(e.path().join("cmdline")) else {
+                continue;
+            };
+            let words: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
+            let ours = words.iter().any(|w| w.ends_with(b"ssh-agent"))
+                && words
+                    .iter()
+                    .any(|w| w.windows(needle.len()).any(|x| x == &needle[..]));
+            let status = fs::read_to_string(e.path().join("status")).unwrap_or_default();
+            let zombie = status.lines().any(|l| l.starts_with("State:\tZ"));
+            if ours && !zombie {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn the_main_command_has_the_key_in_a_private_agent_that_is_gone_after() {
+        if !have_tools() {
+            return;
+        }
+        for kind in kinds() {
+            let h = host();
+            let (key, fingerprint) = new_key(&h);
+            let mut req = h.sh("ssh-add -l; echo \"sock=$SSH_AUTH_SOCK\"");
+            req.git_key = Some(key);
+            let reply = run(&h, &as_kind(req, kind));
+            ended_ok(&reply);
+            let out = reply.stdout_text();
+            assert!(out.contains(&fingerprint), "{kind:?}: {out}");
+            let sock = run_dir(&h).join("agent.sock");
+            assert!(out.contains(&format!("sock={}\n", sock.display())), "{out}");
+            assert_eq!(agents_alive(&h), 0);
+            assert!(!run_dir(&h).exists());
+            // Nothing of the key is in what came back.
+            assert!(reply.stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_prepare_command_has_no_agent() {
+        if !have_tools() {
+            return;
+        }
+        let h = host();
+        let (key, _) = new_key(&h);
+        let mut req = h.sh("echo \"main=${SSH_AUTH_SOCK:+set}\"");
+        req.git_key = Some(key);
+        req.prepare = vec![prepare(
+            &[
+                SH,
+                "-c",
+                "echo \"prep=${SSH_AUTH_SOCK-unset}\"; ls \"$TMPDIR/..\"",
+            ],
+            false,
+        )];
+        let reply = run(&h, &req);
+        ended_ok(&reply);
+        // The agent was not there yet: no socket in the directory either.
+        assert_eq!(
+            reply.stdout_text(),
+            "prep=unset\nhome\nterraform\ntmp\nmain=set\n"
+        );
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_loaded_refuses_a_run_that_has_run_nothing() {
+        if !have_tools() {
+            return;
+        }
+        let h = host();
+        let marker = h._tmp.path().join("ran");
+        let garbage = "not-a-key-garbage-marker-0123";
+        let mut req = h.sh(&format!("touch '{}'", marker.display()));
+        req.git_key = Some(Zeroizing::new(garbage.as_bytes().to_vec()));
+        let reply = run(&h, &req);
+        assert_eq!(reply.refusal(), ReasonCode::GitKeyUnusable);
+        match &reply.last {
+            ResponseFrame::Refused { message, .. } => {
+                assert_eq!(message, super::super::MSG_GIT_KEY);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(reply.stdout.is_empty() && reply.stderr.is_empty());
+        assert!(!marker.exists() && !run_dir(&h).exists());
+        assert_eq!(agents_alive(&h), 0);
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_loaded_after_a_prepare_ends_the_run_with_127() {
+        if !have_tools() {
+            return;
+        }
+        let h = host();
+        let marker = h._tmp.path().join("ran");
+        let mut req = h.sh(&format!("touch '{}'", marker.display()));
+        req.git_key = Some(Zeroizing::new(b"not-a-key".to_vec()));
+        req.prepare = vec![prepare(&[SH, "-c", "echo prepared"], false)];
+        let reply = run(&h, &req);
+        let (exit, timed_out, clean) = reply.end();
+        assert_eq!(exit, ExitStatus::Code(127));
+        assert!(!timed_out && clean);
+        assert_eq!(reply.failed_prepare(), None);
+        assert_eq!(reply.stdout_text(), "prepared\n");
+        assert!(!marker.exists() && !run_dir(&h).exists());
+        assert_eq!(agents_alive(&h), 0);
+    }
+
+    #[test]
+    fn an_agent_or_ssh_add_that_is_not_there_refuses_the_run() {
+        if !have_tools() {
+            return;
+        }
+        let mut h = host();
+        let (key, _) = new_key(&h);
+        h.cfg.ssh_agent = "/nonexistent/ssh-agent".into();
+        let mut req = h.sh("true");
+        req.git_key = Some(key.clone());
+        assert_eq!(run(&h, &req).refusal(), ReasonCode::GitKeyUnusable);
+        let mut h = host();
+        h.cfg.ssh_add = "/nonexistent/ssh-add".into();
+        let mut req = h.sh("true");
+        req.git_key = Some(key);
+        assert_eq!(run(&h, &req).refusal(), ReasonCode::GitKeyUnusable);
+        assert_eq!(agents_alive(&h), 0);
+    }
+
+    #[test]
+    fn a_read_run_with_a_git_key_checks_the_agent_programs_too() {
+        if !have_tools() || !landlock() {
+            return;
+        }
+        let mut h = host();
+        let (key, _) = new_key(&h);
+        // A copy of the agent that the run user owns: it could change it.
+        let mine = h._tmp.path().join("my-ssh-agent");
+        fs::copy("/usr/bin/ssh-agent", &mine).unwrap();
+        h.cfg.ssh_agent = mine;
+        let mut req = read_sh(&h, "true");
+        req.git_key = Some(key);
+        assert_eq!(run(&h, &req).refusal(), ReasonCode::ReadsChangeable);
+    }
 }

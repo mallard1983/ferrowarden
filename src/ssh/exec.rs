@@ -104,6 +104,15 @@ pub struct ExecRequest {
     pub reads: Vec<Vec<u8>>,
     /// Commands to run before `argv`, in order, in the same run.
     pub prepare: Vec<super::frame::Prepare>,
+    /// A file the approval covered and the SHA-384 it was approved with
+    /// ([`super::frame::Request::bind_file`]).
+    pub bind_file: Option<super::frame::BindFile>,
+    /// A path the main command writes, whose hash the wrapper returns
+    /// ([`super::frame::Request::makes_bind_file`]).
+    pub makes_bind_file: Option<Vec<u8>>,
+    /// The private key of the profile's git key item, for the main command's
+    /// own `ssh-agent`. A secret: wiped when dropped.
+    pub git_key: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// How a run is bounded.
@@ -179,6 +188,11 @@ pub struct ExecOutcome {
     /// gave none: a run ended by the timeout or the ceiling had its channel
     /// closed, and Ferrowarden did not see the wrapper finish.
     pub ended_cleanly: bool,
+    /// The SHA-384 of the file the main command wrote, when the request had a
+    /// `makes_bind_file` and the wrapper hashed it.
+    // Read by the approval binding of a plan file (#99).
+    #[allow(dead_code)]
+    pub bind_file_sha384: Option<[u8; super::frame::SHA384_LEN]>,
     pub duration: Duration,
     /// Bytes of the request sent to the wrapper.
     pub bytes_in: u64,
@@ -281,6 +295,7 @@ struct End {
     exit: ExitStatus,
     timed_out: bool,
     ended_cleanly: bool,
+    bind_file_sha384: Option<[u8; super::frame::SHA384_LEN]>,
 }
 
 /// The run's limit as the wrapper takes it: milliseconds, within what the
@@ -329,6 +344,9 @@ pub async fn run(
             .collect(),
         reads: request.reads,
         prepare: request.prepare,
+        bind_file: request.bind_file,
+        makes_bind_file: request.makes_bind_file,
+        git_key: request.git_key,
     }
     .encode()
     .map_err(ExecError::Request)?;
@@ -387,9 +405,9 @@ pub async fn run(
         let (stderr, cut_err) = render_cut_short(&raw.stderr, timed_out, secrets, opts.cap);
         (stdout, stderr, cut_out || cut_err, false)
     };
-    let (exit, ended_cleanly) = match &raw.end {
-        Some(end) => (Some(end.exit), end.ended_cleanly),
-        None => (None, false),
+    let (exit, ended_cleanly, bind_file_sha384) = match &raw.end {
+        Some(end) => (Some(end.exit), end.ended_cleanly, end.bind_file_sha384),
+        None => (None, false, None),
     };
     Ok(ExecOutcome {
         exit,
@@ -399,6 +417,7 @@ pub async fn run(
         withheld,
         timed_out,
         ended_cleanly,
+        bind_file_sha384,
         duration: started.elapsed(),
         bytes_in: raw.bytes_sent,
         bytes_out,
@@ -739,12 +758,14 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
             exit,
             timed_out,
             ended_cleanly,
+            bind_file_sha384,
             ..
         } => {
             raw.end = Some(End {
                 exit,
                 timed_out,
                 ended_cleanly,
+                bind_file_sha384,
             })
         }
         ResponseFrame::Refused { reason, message } => {

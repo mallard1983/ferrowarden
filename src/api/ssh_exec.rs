@@ -354,6 +354,7 @@ async fn admit(
     // checked against the key's policy now, as those of stdin were. The
     // refusal names the profile: the agent never sent these items.
     let mut profile_items: Vec<Placeholder> = Vec::new();
+    let mut git_key: Option<String> = None;
     if let Some(name) = &profile_name {
         // `from_spec` checked that every profile a rule names exists.
         if let Some(profile) = target.profiles.get(name) {
@@ -366,6 +367,23 @@ async fn admit(
                     )));
                 }
                 profile_items.push(p.clone());
+            }
+            // The profile's git key is a credential of the request as the
+            // target's own key is: listed after the profile's placeholders,
+            // checked against the key's policy, and counted for the approval
+            // decision. The refusal names the profile.
+            if let Some(item) = profile.git_key() {
+                if recorded.insert(item.to_string()) {
+                    audit.credentials.push(item.to_string());
+                    named.push((item.to_string(), item.to_string()));
+                }
+                if !agent.policy.allows_credential(item) {
+                    return Err(FerroError::CredentialOutOfScope(format!(
+                        "the git key of profile {name} of SSH target {}",
+                        target.name
+                    )));
+                }
+                git_key = Some(item.to_string());
             }
         }
     }
@@ -380,6 +398,7 @@ async fn admit(
         &stdin_placeholders,
         profile_name.as_deref(),
         &profile_items,
+        git_key.as_deref(),
     )
     .await?;
     let decision = approval::decide(kind, &agent.policy, &fields.approval);
@@ -506,6 +525,7 @@ async fn approval_fields(
     stdin: &BTreeSet<Placeholder>,
     profile: Option<&str>,
     profile_items: &[Placeholder],
+    git_key: Option<&str>,
 ) -> FerroResult<Fields> {
     // The map is cleared when the vault locks: nothing can be said then.
     if state.is_locked().await {
@@ -545,6 +565,19 @@ async fn approval_fields(
                 item.id.clone(),
             );
         }
+    }
+    if let (Some(name), Some(item)) = (profile, git_key) {
+        let shown = format!(
+            "the git key of profile {name} of SSH target {}",
+            target.name
+        );
+        let key = ssh_key_access(&credentials, item).map_err(|e| key_error(&e, &shown))?;
+        fields.add(
+            item,
+            key.approval_required,
+            key.max_grant_minutes(global),
+            key.id,
+        );
     }
     Ok(fields)
 }

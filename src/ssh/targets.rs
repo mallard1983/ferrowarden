@@ -607,13 +607,19 @@ fn check_user(user: &str) -> Result<(), String> {
 /// Ferrowarden keeps. Whether such an item exists, and is an SSH key, is for
 /// the vault to say when the target is used.
 fn check_key_item(key: &str) -> Result<(), String> {
+    check_item_name("key", key)
+}
+
+/// A vault item name a target or one of its profiles names (`what` is the
+/// field, for the error): the rule of [`check_key_item`].
+pub(super) fn check_item_name(what: &str, key: &str) -> Result<(), String> {
     if key.is_empty()
         || key.chars().count() > MAX_KEY_ITEM_LEN
         || key.trim() != key
         || key.chars().any(char::is_control)
     {
         return Err(format!(
-            "key is the name of a vault item: 1 to {MAX_KEY_ITEM_LEN} characters, without control characters or spaces at either end"
+            "{what} is the name of a vault item: 1 to {MAX_KEY_ITEM_LEN} characters, without control characters or spaces at either end"
         ));
     }
     Ok(())

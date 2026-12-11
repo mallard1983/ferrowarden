@@ -13,6 +13,11 @@
 //!   allow them, and they count for the approval decision);
 //! * `cwd`: the working directory, an absolute path that is not one of the
 //!   target's protected paths;
+//! * `git_key`: the name of a vault item holding an SSH private key. The
+//!   wrapper loads it into a private `ssh-agent` for the main command only
+//!   (a `git` or `terraform` run that clones over SSH). It is a credential
+//!   of the request like the target's own key: the key policy must allow it
+//!   and it counts for the approval decision;
 //! * `pin_env`: variables that are always set to a literal (`set`: no
 //!   placeholder, a secret goes in `env`) or always removed (`unset`).
 //!
@@ -152,6 +157,15 @@ pub struct ProfileSpec {
         deserialize_with = "crate::policy::some_not_null"
     )]
     pub cwd: Option<String>,
+    /// The name of a vault item holding an SSH key, which the wrapper loads
+    /// into a private `ssh-agent` for the main command. A name, not a
+    /// secret. `null` is rejected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::policy::some_not_null"
+    )]
+    pub git_key: Option<String>,
     #[serde(default, skip_serializing_if = "PinEnv::is_empty")]
     pub pin_env: PinEnv,
 }
@@ -180,6 +194,11 @@ impl ExecProfile {
     #[allow(dead_code)]
     pub fn cwd(&self) -> Option<&str> {
         self.spec.cwd.as_deref()
+    }
+
+    /// The name of the vault item holding the profile's git key, if any.
+    pub fn git_key(&self) -> Option<&str> {
+        self.spec.git_key.as_deref()
     }
 }
 
@@ -326,6 +345,9 @@ fn compile(
         if super::rules::cwd_is_protected(protected, cwd) {
             return Err("cwd is a protected path of the target, or is under one".to_string());
         }
+    }
+    if let Some(git_key) = &spec.git_key {
+        super::targets::check_item_name("git_key", git_key)?;
     }
     Ok(ExecProfile {
         spec: spec.clone(),

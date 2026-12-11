@@ -365,6 +365,9 @@ fn command(args: &[&str], stdin: &[u8]) -> ExecRequest {
         // The test key is a read target's, whose request must list its reads.
         reads: vec![b"/srv/app".to_vec()],
         prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
+        git_key: None,
     }
 }
 
@@ -401,6 +404,48 @@ async fn the_wrapper_is_told_the_targets_kind_and_protected_paths() {
         seen[0].protected,
         vec![b"/opt/stacks/*/.env".to_vec(), b"/srv/**/secrets".to_vec()]
     );
+}
+
+#[tokio::test]
+async fn the_bind_fields_and_the_git_key_reach_the_wrapper_and_the_hash_comes_back() {
+    let hash = [0x5a; crate::ssh::frame::SHA384_LEN];
+    let server = serve(true, move |_req| {
+        Reply::frames(&[ResponseFrame::End {
+            exit: ExitStatus::Code(0),
+            timed_out: false,
+            ended_cleanly: true,
+            bind_file_sha384: Some(hash),
+            failed_prepare: None,
+        }])
+    })
+    .await;
+    let key_text = random_secret();
+    let mut request = command(&["terraform", "plan", "-out=/srv/app/plan.bin"], b"");
+    request.makes_bind_file = Some(b"/srv/app/plan.bin".to_vec());
+    request.git_key = Some(Zeroizing::new(key_text.clone().into_bytes()));
+    let outcome = run_on(&server, request, &[], &opts(1 << 16)).await.unwrap();
+    assert_eq!(outcome.bind_file_sha384, Some(hash));
+    {
+        let seen = server.seen.requests.lock().unwrap();
+        assert_eq!(
+            seen[0].makes_bind_file.as_deref(),
+            Some(&b"/srv/app/plan.bin"[..])
+        );
+        assert_eq!(
+            seen[0].git_key.as_ref().map(|k| k.to_vec()),
+            Some(key_text.into_bytes())
+        );
+        assert!(seen[0].bind_file.is_none());
+    }
+
+    let mut request = command(&["terraform", "apply", "/srv/app/plan.bin"], b"");
+    request.bind_file = Some(crate::ssh::frame::BindFile {
+        path: b"/srv/app/plan.bin".to_vec(),
+        sha384: hash,
+    });
+    run_on(&server, request, &[], &opts(1 << 16)).await.unwrap();
+    let seen = server.seen.requests.lock().unwrap();
+    assert_eq!(seen[1].bind_file.as_ref().unwrap().sha384, hash);
 }
 
 #[tokio::test]
@@ -517,6 +562,9 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
         protected: Vec::new(),
         reads: seen[0].reads.clone(),
         prepare: seen[0].prepare.clone(),
+        bind_file: None,
+        makes_bind_file: None,
+        git_key: None,
     }
     .encode()
     .unwrap()
@@ -616,6 +664,9 @@ async fn a_secret_reaches_the_program_and_is_scrubbed_from_what_it_prints_back()
             stdin,
             reads: vec![b"/srv/app".to_vec()],
             prepare: Vec::new(),
+            bind_file: None,
+            makes_bind_file: None,
+            git_key: None,
         },
         &secrets,
         &opts(1 << 16),
@@ -1235,6 +1286,9 @@ async fn a_request_the_wire_cannot_carry_is_refused_before_any_connection() {
             stdin: Zeroizing::new(Vec::new()),
             reads: Vec::new(),
             prepare: Vec::new(),
+            bind_file: None,
+            makes_bind_file: None,
+            git_key: None,
         },
     ] {
         let err = run_on(&server, request, &[], &opts(100)).await.unwrap_err();

@@ -16,6 +16,9 @@ fn sample_request() -> Request {
         protected: Vec::new(),
         reads: Vec::new(),
         prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
+        git_key: None,
     }
 }
 
@@ -104,6 +107,9 @@ fn minimal_request_round_trips() {
         protected: Vec::new(),
         reads: Vec::new(),
         prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
+        git_key: None,
     };
     assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
 }
@@ -195,10 +201,10 @@ fn bad_magic_and_version_are_refused() {
 #[test]
 fn request_unknown_tags_follow_the_top_bit_rule() {
     let mut body = field(tag::ARGV, b"/bin/true");
-    body.extend(field(0x0a, b"reserved for a ticket"));
+    body.extend(field(0x0d, b"reserved for a ticket"));
     assert!(matches!(
         decode_req(&raw_request(&body)),
-        Err(FrameError::UnknownRequiredTag { tag: 0x0a })
+        Err(FrameError::UnknownRequiredTag { tag: 0x0d })
     ));
 
     // The same field with the optional bit is ignored.
@@ -542,6 +548,9 @@ fn a_request_over_the_body_limit_is_refused_by_its_size_alone() {
         protected: Vec::new(),
         reads: Vec::new(),
         prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
+        git_key: None,
     };
     assert_eq!(
         at_limit.encode_with(&limits).unwrap().len(),
@@ -989,6 +998,9 @@ fn mutated_requests_never_panic_the_reader() {
             protected: Vec::new(),
             reads: Vec::new(),
             prepare: Vec::new(),
+            bind_file: None,
+            makes_bind_file: None,
+            git_key: None,
         }
         .encode()
         .unwrap()
@@ -1500,8 +1512,8 @@ fn the_new_reasons_have_their_wire_names() {
 }
 
 #[test]
-fn reserved_request_tags_start_at_0x0a() {
-    for t in 0x0au8..=0x0f {
+fn reserved_request_tags_start_at_0x0d() {
+    for t in 0x0du8..=0x0f {
         let body = write_body_with(field(t, b"x"));
         assert!(
             matches!(
@@ -1511,4 +1523,182 @@ fn reserved_request_tags_start_at_0x0a() {
             "{t:#04x}"
         );
     }
+}
+
+fn a_bind_file() -> BindFile {
+    BindFile {
+        path: b"/srv/tf/plan.bin".to_vec(),
+        sha384: [0xab; SHA384_LEN],
+    }
+}
+
+/// A key-shaped text made in the test; it is not a key of anything.
+fn fake_key() -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(b"-----BEGIN FAKE-----\nnot-a-real-key\n-----END FAKE-----\n".to_vec())
+}
+
+fn with_bind_fields(mut req: Request) -> Request {
+    req.bind_file = Some(a_bind_file());
+    req.git_key = Some(fake_key());
+    req
+}
+
+#[test]
+fn bind_file_and_git_key_round_trip() {
+    let req = with_bind_fields(sample_request());
+    let back = decode_req(&req.encode().unwrap()).unwrap();
+    assert_eq!(back, req);
+
+    let mut makes = sample_request();
+    makes.makes_bind_file = Some(b"/srv/tf/plan.bin".to_vec());
+    let back = decode_req(&makes.encode().unwrap()).unwrap();
+    assert_eq!(back, makes);
+}
+
+#[test]
+fn bind_file_and_makes_bind_file_together_are_refused() {
+    let mut req = with_bind_fields(sample_request());
+    req.makes_bind_file = Some(b"/srv/tf/other.bin".to_vec());
+    assert!(matches!(req.encode(), Err(FrameError::Malformed { .. })));
+
+    let mut body = write_body_with(Vec::new());
+    let mut value = (a_bind_file().path.len() as u32).to_be_bytes().to_vec();
+    value.extend_from_slice(&a_bind_file().path);
+    value.extend_from_slice(&[0u8; SHA384_LEN]);
+    body.extend(field(tag::BIND_FILE, &value));
+    body.extend(field(tag::MAKES_BIND_FILE, b"/srv/tf/other.bin"));
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::Malformed { .. })
+    ));
+}
+
+#[test]
+fn duplicate_bind_and_key_fields_are_refused() {
+    let mut value = (4u32).to_be_bytes().to_vec();
+    value.extend_from_slice(b"/a/b");
+    value.extend_from_slice(&[0u8; SHA384_LEN]);
+    for (t, v) in [
+        (tag::BIND_FILE, value),
+        (tag::MAKES_BIND_FILE, b"/a/b".to_vec()),
+        (tag::GIT_KEY, b"key text".to_vec()),
+    ] {
+        let mut body = write_body_with(field(t, &v));
+        body.extend(field(t, &v));
+        assert!(
+            matches!(
+                decode_req(&raw_request(&body)),
+                Err(FrameError::DuplicateField { tag }) if tag == t
+            ),
+            "{t:#04x}"
+        );
+    }
+}
+
+#[test]
+fn a_bad_bind_path_is_refused() {
+    for path in [
+        &b"relative/x"[..],
+        b"/",
+        b"/a//b",
+        b"/a/./b",
+        b"/a/../b",
+        b"/a/b/",
+        b"/a\0b",
+    ] {
+        let mut req = sample_request();
+        req.bind_file = Some(BindFile {
+            path: path.to_vec(),
+            sha384: [1; SHA384_LEN],
+        });
+        assert!(req.encode().is_err(), "{path:?}");
+        let mut req = sample_request();
+        req.makes_bind_file = Some(path.to_vec());
+        assert!(req.encode().is_err(), "{path:?}");
+    }
+    let mut req = sample_request();
+    req.makes_bind_file = Some([b"/".as_slice(), &vec![b'a'; MAX_PROTECTED_LEN]].concat());
+    assert!(req.encode().is_err());
+}
+
+#[test]
+fn a_bind_file_hash_of_the_wrong_length_is_refused() {
+    for hash_len in [0usize, 47, 49] {
+        let mut value = (4u32).to_be_bytes().to_vec();
+        value.extend_from_slice(b"/a/b");
+        value.extend(vec![0u8; hash_len]);
+        let body = write_body_with(field(tag::BIND_FILE, &value));
+        assert!(
+            matches!(
+                decode_req(&raw_request(&body)),
+                Err(FrameError::Malformed { .. })
+            ),
+            "{hash_len}"
+        );
+    }
+    // A path length that does not fit the value is refused too.
+    let mut value = (9u32).to_be_bytes().to_vec();
+    value.extend_from_slice(b"/a/b");
+    value.extend_from_slice(&[0u8; SHA384_LEN]);
+    let body = write_body_with(field(tag::BIND_FILE, &value));
+    assert!(decode_req(&raw_request(&body)).is_err());
+    let body = write_body_with(field(tag::BIND_FILE, b"\x00\x00"));
+    assert!(decode_req(&raw_request(&body)).is_err());
+}
+
+#[test]
+fn a_bad_git_key_is_refused() {
+    let mut req = sample_request();
+    req.git_key = Some(Zeroizing::new(Vec::new()));
+    assert!(matches!(req.encode(), Err(FrameError::Malformed { .. })));
+
+    req.git_key = Some(Zeroizing::new(vec![b'k'; MAX_GIT_KEY + 1]));
+    assert!(matches!(req.encode(), Err(FrameError::Malformed { .. })));
+    req.git_key = Some(Zeroizing::new(vec![b'k'; MAX_GIT_KEY]));
+    assert!(req.encode().is_ok());
+
+    req.git_key = Some(Zeroizing::new(b"a\0b".to_vec()));
+    assert!(matches!(req.encode(), Err(FrameError::Nul { .. })));
+
+    // On the wire: empty, NUL, and over the limit.
+    for v in [Vec::new(), b"a\0b".to_vec(), vec![b'k'; MAX_GIT_KEY + 1]] {
+        let body = write_body_with(field(tag::GIT_KEY, &v));
+        assert!(decode_req(&raw_request(&body)).is_err());
+    }
+}
+
+#[test]
+fn debug_of_a_request_hides_the_git_key() {
+    let req = with_bind_fields(sample_request());
+    let shown = format!("{req:?}");
+    assert!(!shown.contains("not-a-real-key"), "{shown}");
+    assert!(!shown.contains("FAKE"), "{shown}");
+    assert!(shown.contains(&format!(
+        "git_key_len: Some({})",
+        req.git_key.as_ref().unwrap().len()
+    )));
+    assert!(shown.contains("/srv/tf/plan.bin"));
+    assert!(shown.contains(&"ab".repeat(SHA384_LEN)));
+}
+
+#[test]
+fn the_bind_and_key_reasons_have_their_wire_names() {
+    assert_eq!(ReasonCode::BindFileChanged.as_str(), "bind_file_changed");
+    assert_eq!(ReasonCode::GitKeyUnusable.as_str(), "git_key_unusable");
+    for reason in [ReasonCode::BindFileChanged, ReasonCode::GitKeyUnusable] {
+        assert_eq!(ReasonCode::from_wire(reason.as_str()), reason);
+    }
+}
+
+#[test]
+fn the_end_frame_carries_the_bind_file_hash() {
+    let frame = ResponseFrame::End {
+        exit: ExitStatus::Code(0),
+        timed_out: false,
+        ended_cleanly: true,
+        bind_file_sha384: Some([7; SHA384_LEN]),
+        failed_prepare: None,
+    };
+    let v = stream(std::slice::from_ref(&frame));
+    assert_eq!(decode_all(&v, 10).unwrap(), vec![frame]);
 }

@@ -50,6 +50,8 @@ A target is operator-defined: a name, the host, port and user, the vault item th
 
 Git works the same way, with its own keys: two deploy keys for the git server, kept as vault items. The read key can fetch and is used freely. The write key can push, and its item needs approval. A git rule's profile names its key. `ferrowarden-exec` starts a private `ssh-agent` for that run, with its socket in the run's private directory, loads the key into it from the request frame (never to disk), and sets `SSH_AUTH_SOCK` for `git`. It kills the agent when the program exits. The key never appears in argv, a file or the output. A `git push` rule is a write (below), and so is held for approval. This gives the agent its own identity on the git server, separate from the owner's, and branch protection there stays a second gate.
 
+**As built (#98, part 2d: the git key's agent).** `src/exec_wrapper/agent.rs` ([ferrowarden-exec.md](../ferrowarden-exec.md#the-git-key)). The wrapper starts `ssh-agent -D -a <private dir>/agent.sock` after the `prepare` commands and just before the main command, loads the key with `ssh-add -q -` from a pipe it writes, gives only the main command `SSH_AUTH_SOCK`, and ends the agent's group, and reaps it, as soon as the main command has ended and before the final sweep. Both programs are started with a cleared environment and in a session of their own, and are not confined by Landlock; a read run's `reads` check covers them. A failure is `git_key_unusable`, or exit 127 once a `prepare` command has run. Host keys are OpenSSH's own: the operator installs the git server's key in `/etc/ssh/ssh_known_hosts`, because a read run's `HOME` is private. The profile's `git_key` item and its place in the approval are Ferrowarden's side, in this same change.
+
 ### Rules and profiles
 
 A target allows nothing until a rule allows it. Each rule is written the way Claude Code's permission rules are, and is compiled to a match on argv, element by element. No regex runs over a joined string, so quoting cannot slip past a rule:
@@ -304,6 +306,11 @@ The existing flow is reused: the agent's request is held, the notifier sends the
   - the prompt for the `apply` shows only the output kept under the hash in the approval's fingerprint. When there is none, it says so and shows no output.
 
   So an approver never sees one plan's output while another plan is approved. The fingerprint is built the way card approvals are today: exact, consumed by its run, and never a grant.
+
+  **As built (#98, part 2d: the wrapper's side of bind files).** `src/exec_wrapper/bind.rs` ([ferrowarden-exec.md](../ferrowarden-exec.md#bind-files)). Three differences from the text above:
+  - The copy goes in the run's own private directory (`run/bind/`, mode 0700), not a separate root-owned directory made with `mkdtemp`. The run's directory is already below a directory the run user cannot list, is made fresh for every run and removed after the last sweep, and the lock and the sweep before the run are what keep other processes of the run user away from it. The wrapper hashes the bytes it copies, from the descriptor it opened without following a link, so there is no second read to race.
+  - For `makes_bind_file`, the wrapper, not the program, writes the destination. The program writes to `run/out/` (which a read run may write), and after the final sweep, when no process of the run user is alive, the wrapper copies the file over the destination through a temporary file and a rename, hashing as it copies, and returns the hash. A read run is confined to its private directory and could not write the destination itself.
+  - The rule fields `bind_file` and `makes_bind_file`, the approval's fingerprint over the hash and the prompt with the plan output are not here: they are #99. This part adds the wire fields, the check and the substitution in the wrapper, and the hash in the end frame.
 
 **Time conditions**, for exec and forwards alike:
 - **The approver can choose "not before".** For example, "approve, but only after 02:30". Until that time the agent's retries get `approval_pending` with `runs_after`.

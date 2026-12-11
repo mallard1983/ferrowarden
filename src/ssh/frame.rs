@@ -41,6 +41,9 @@
 //! | 0x07 | protected | 0 to [`MAX_PROTECTED`] | one of the target's protected path patterns, as the target stores it: absolute, at most [`MAX_PROTECTED_LEN`] bytes, no NUL. The wrapper checks on the host that the run user cannot open any path a pattern matches |
 //! | 0x08 | reads | 0 to [`MAX_READS`]; 1 or more for a read target, none for a write target | one path the run reads: absolute, 1 to [`MAX_PROTECTED_LEN`] bytes, no NUL, no empty, `.` or `..` component, and not `/` itself. For a read target the wrapper checks that its run user cannot change anything under a path, any directory above it, or the program it runs |
 //! | 0x09 | prepare | 0 to [`MAX_PREPARE`], in order | a command to run before the main command, in the same run: `flags: u8` (bit 0 is `may_connect`, the only bit defined; any other is refused), `count: u32`, then `count` times (`len: u32`, bytes). `count` is 1 or more and at most the request's argv limit; the first argument is not empty and none holds a NUL |
+//! | 0x0a | bind_file | 0 or 1 | `path_len: u32`, the path (checked like a `reads` path), then 48 bytes: the SHA-384 of the file Ferrowarden's approval covered. The wrapper copies the file into the run's private directory, hashing it as it copies, refuses the run if the hash differs, and gives the main command the copy's path in place of the path. Not together with `makes_bind_file` |
+//! | 0x0b | makes_bind_file | 0 or 1 | a path (checked like a `reads` path) the main command writes. The wrapper has the command write to a path in the private directory instead and, when it exits with code 0, hashes the file while copying it to the path, and returns the hash as the end frame's `bind_file_sha384` |
+//! | 0x0c | git_key | 0 or 1 | an OpenSSH private key as text, 1 to [`MAX_GIT_KEY`] bytes, no NUL. A secret. The wrapper loads it into a private `ssh-agent` for the main command only |
 //!
 //! **Response**: the header, then frames until exactly one *final* frame.
 //! A frame is `type: u8, len: u32, payload: len bytes`:
@@ -71,7 +74,7 @@
 //! ticket for helpers, a bind-file path and its expected SHA-384, a git key)
 //! gets a required tag, and an older wrapper refuses the whole request rather
 //! than run it without the check. Something that is only advice gets an
-//! optional tag. Tags 0x0a to 0x0f in a request are reserved for those later
+//! optional tag. Tags 0x0d to 0x0f in a request are reserved for those later
 //! fields; until one is defined here it is an unknown required tag and is
 //! refused. Anything that changes what a known tag means needs a new version.
 //!
@@ -140,6 +143,8 @@ const MAX_END_PAYLOAD: usize = 256;
 const MAX_REFUSED_PAYLOAD: usize = MAX_REASON + MAX_MESSAGE + 16;
 /// Length of a SHA-384 digest.
 pub const SHA384_LEN: usize = 48;
+/// Longest git key (an OpenSSH private key as text), in bytes.
+pub const MAX_GIT_KEY: usize = 16 * 1024;
 
 /// Field tags: request fields, then end fields, then refusal fields. The
 /// numbering restarts for each message kind.
@@ -153,6 +158,9 @@ mod tag {
     pub const PROTECTED: u8 = 0x07;
     pub const READS: u8 = 0x08;
     pub const PREPARE: u8 = 0x09;
+    pub const BIND_FILE: u8 = 0x0a;
+    pub const MAKES_BIND_FILE: u8 = 0x0b;
+    pub const GIT_KEY: u8 = 0x0c;
     pub const EXIT: u8 = 0x01;
     pub const TIMED_OUT: u8 = 0x02;
     pub const ENDED_CLEANLY: u8 = 0x03;
@@ -284,6 +292,10 @@ fn prepare_value_len(prep: &Prepare) -> Result<usize, FrameError> {
 
 /// Parses the value of a `prepare` field. Every length is checked against the
 /// bytes left before anything is allocated.
+fn bind_file_value_len(b: &BindFile) -> usize {
+    4 + b.path.len() + SHA384_LEN
+}
+
 fn parse_prepare(value: &[u8], max_argv: usize) -> Result<Prepare, FrameError> {
     let bad = || FrameError::Malformed {
         what: "prepare command",
@@ -509,6 +521,43 @@ impl fmt::Debug for Prepare {
     }
 }
 
+/// A file whose content Ferrowarden's approval covered: the path the main
+/// command is given and the SHA-384 the wrapper must find in it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BindFile {
+    pub path: Vec<u8>,
+    pub sha384: [u8; SHA384_LEN],
+}
+
+impl fmt::Debug for BindFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hex: String = self.sha384.iter().map(|b| format!("{b:02x}")).collect();
+        f.debug_struct("BindFile")
+            .field("path", &String::from_utf8_lossy(&self.path))
+            .field("sha384", &hex)
+            .finish()
+    }
+}
+
+/// Parses the value of a `bind_file` field: a length, the path, the hash.
+fn parse_bind_file(value: &[u8]) -> Result<BindFile, FrameError> {
+    let bad = || FrameError::Malformed { what: "bind_file" };
+    if value.len() < 4 {
+        return Err(bad());
+    }
+    let path_len = u32::from_be_bytes([value[0], value[1], value[2], value[3]]) as usize;
+    let rest = &value[4..];
+    if path_len.checked_add(SHA384_LEN) != Some(rest.len()) {
+        return Err(bad());
+    }
+    let (path, hash) = rest.split_at(path_len);
+    let sha384: [u8; SHA384_LEN] = hash.try_into().map_err(|_| bad())?;
+    Ok(BindFile {
+        path: path.to_vec(),
+        sha384,
+    })
+}
+
 /// Bit 0 of a `prepare` field's flags.
 const PREPARE_MAY_CONNECT: u8 = 0x01;
 
@@ -535,10 +584,18 @@ pub struct Request {
     pub reads: Vec<Vec<u8>>,
     /// Commands to run, in order, before the main one.
     pub prepare: Vec<Prepare>,
+    /// A file the approval covered, which the wrapper checks and hands the
+    /// main command a copy of. Not together with `makes_bind_file`.
+    pub bind_file: Option<BindFile>,
+    /// A path the main command writes; the wrapper hashes it on success.
+    pub makes_bind_file: Option<Vec<u8>>,
+    /// An OpenSSH private key for the main command's `ssh-agent`. A secret.
+    pub git_key: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl fmt::Debug for Request {
-    /// Env values and stdin may be secrets: only their lengths are shown.
+    /// Env values, stdin and the git key may be secrets: only their lengths
+    /// are shown.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let argv: Vec<_> = self
             .argv
@@ -559,6 +616,15 @@ impl fmt::Debug for Request {
             .field("reads_len", &self.reads.len())
             .field("prepare_len", &self.prepare.len())
             .field("prepare", &self.prepare)
+            .field("bind_file", &self.bind_file)
+            .field(
+                "makes_bind_file",
+                &self
+                    .makes_bind_file
+                    .as_ref()
+                    .map(|p| String::from_utf8_lossy(p)),
+            )
+            .field("git_key_len", &self.git_key.as_ref().map(|k| k.len()))
             .finish()
     }
 }
@@ -726,6 +792,29 @@ impl Request {
             }
             validate_argv_content(&prep.argv)?;
         }
+        if self.bind_file.is_some() && self.makes_bind_file.is_some() {
+            return Err(FrameError::Malformed {
+                what: "a request with both bind_file and makes_bind_file",
+            });
+        }
+        if let Some(b) = &self.bind_file {
+            validate_read_path(&b.path)?;
+        }
+        if let Some(p) = &self.makes_bind_file {
+            validate_read_path(p)?;
+        }
+        if let Some(k) = &self.git_key {
+            if k.is_empty() || k.len() > MAX_GIT_KEY {
+                return Err(FrameError::Malformed {
+                    what: "git_key: empty, or longer than the limit",
+                });
+            }
+            if k.contains(&0) {
+                return Err(FrameError::Nul {
+                    what: "the git key",
+                });
+            }
+        }
         Ok(())
     }
 
@@ -790,6 +879,18 @@ impl Request {
                 out.extend_from_slice(a);
             }
         }
+        if let Some(b) = &self.bind_file {
+            put_u8_tag_and_len(&mut out, tag::BIND_FILE, bind_file_value_len(b))?;
+            put_u32(&mut out, b.path.len())?;
+            out.extend_from_slice(&b.path);
+            out.extend_from_slice(&b.sha384);
+        }
+        if let Some(p) = &self.makes_bind_file {
+            put_field(&mut out, tag::MAKES_BIND_FILE, p)?;
+        }
+        if let Some(k) = &self.git_key {
+            put_field(&mut out, tag::GIT_KEY, k)?;
+        }
         // What was written is what the length said; a difference would be a
         // mistake in `body_len`, and a message that lies about its length is
         // not sent.
@@ -833,6 +934,15 @@ impl Request {
         for prep in &self.prepare {
             total = total.checked_add(field(prepare_value_len(prep).ok()?)?)?;
         }
+        if let Some(b) = &self.bind_file {
+            total = total.checked_add(field(bind_file_value_len(b))?)?;
+        }
+        if let Some(p) = &self.makes_bind_file {
+            total = total.checked_add(field(p.len())?)?;
+        }
+        if let Some(k) = &self.git_key {
+            total = total.checked_add(field(k.len())?)?;
+        }
         Some(total)
     }
 
@@ -858,6 +968,9 @@ impl Request {
         let mut protected: Vec<Vec<u8>> = Vec::new();
         let mut reads: Vec<Vec<u8>> = Vec::new();
         let mut prepare: Vec<Prepare> = Vec::new();
+        let mut bind_file = None;
+        let mut makes_bind_file = None;
+        let mut git_key = None;
         let mut fields = Fields {
             rest: body,
             what: "request field",
@@ -958,6 +1071,29 @@ impl Request {
                     }
                     prepare.push(parse_prepare(value, limits.max_argv)?);
                 }
+                tag::BIND_FILE => {
+                    if bind_file.replace(parse_bind_file(value)?).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
+                tag::MAKES_BIND_FILE => {
+                    if makes_bind_file.replace(value.to_vec()).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
+                tag::GIT_KEY => {
+                    // Checked before the copy, so an oversized key is never held.
+                    if value.len() > MAX_GIT_KEY {
+                        return Err(FrameError::TooLarge {
+                            what: "the git key",
+                            len: value.len() as u64,
+                            max: MAX_GIT_KEY as u64,
+                        });
+                    }
+                    if git_key.replace(Zeroizing::new(value.to_vec())).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
                 t if is_optional(t) => {} // A newer sender's advice: safe to ignore.
                 t => return Err(FrameError::UnknownRequiredTag { tag: t }),
             }
@@ -981,6 +1117,9 @@ impl Request {
             protected,
             reads,
             prepare,
+            bind_file,
+            makes_bind_file,
+            git_key,
         };
         req.validate(limits)?;
         if timeout_ms.is_none() {
@@ -1069,6 +1208,12 @@ pub enum ReasonCode {
     /// The run user could change what a read rule reads or runs (or the check
     /// could not be completed). Nothing ran.
     ReadsChangeable,
+    /// The bind file is not the approved one, or could not be read as a
+    /// regular file within the limit. Nothing ran.
+    BindFileChanged,
+    /// The git key's agent could not be started or the key loaded. Nothing
+    /// ran if no `prepare` command had run; otherwise the run ends with 127.
+    GitKeyUnusable,
     Other(String),
 }
 
@@ -1087,6 +1232,8 @@ impl ReasonCode {
             ReasonCode::UnsupportedOs => "unsupported_os",
             ReasonCode::ConfinementUnavailable => "confinement_unavailable",
             ReasonCode::ReadsChangeable => "reads_changeable",
+            ReasonCode::BindFileChanged => "bind_file_changed",
+            ReasonCode::GitKeyUnusable => "git_key_unusable",
             ReasonCode::Other(s) => s,
         }
     }
@@ -1105,6 +1252,8 @@ impl ReasonCode {
             "unsupported_os" => ReasonCode::UnsupportedOs,
             "confinement_unavailable" => ReasonCode::ConfinementUnavailable,
             "reads_changeable" => ReasonCode::ReadsChangeable,
+            "bind_file_changed" => ReasonCode::BindFileChanged,
+            "git_key_unusable" => ReasonCode::GitKeyUnusable,
             other => ReasonCode::Other(other.to_string()),
         }
     }

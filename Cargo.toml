@@ -28,7 +28,8 @@ path = "src/bin/ferrowarden-mcp.rs"
 
 # The forced command of every SSH target (docs/ferrowarden-exec.md). It does
 # not link the server: it includes src/ssh/frame.rs and src/exec_wrapper/ by
-# path, and needs std, libc, zeroize and thiserror only.
+# path, and needs std, libc, zeroize, thiserror and sha2 (the hash of a bind
+# file) only.
 [[bin]]
 name = "ferrowarden-exec"
 path = "src/bin/ferrowarden-exec.rs"
