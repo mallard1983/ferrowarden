@@ -125,6 +125,8 @@ pub(super) const PROC_MAX_ENTRIES: usize = 100_000;
 pub(super) const CMDLINE_MAX: usize = 1024 * 1024;
 /// Most bytes of one `comm` read (the kernel keeps 16).
 const COMM_MAX: usize = 4096;
+/// The most of a process's `/proc/<pid>/status` or `environ` read.
+const PROC_FILE_MAX: usize = 1024 * 1024;
 
 /// Image repositories of the secrets stores whose containers must never sit
 /// on a host the run user can reach a runtime on, as registry-less,
@@ -821,7 +823,13 @@ fn daemon_json_local(
 }
 
 /// Whether `dockerd`'s command line gives only local `-H`/`--host` values.
-fn dockerd_args_local(args: &[&[u8]], uses_fd: &mut bool) -> Result<bool, Incomplete> {
+/// `named_config` is set when it names a `--config-file`, which the daemon
+/// then reads in place of its default one.
+fn dockerd_args_local(
+    args: &[&[u8]],
+    uses_fd: &mut bool,
+    named_config: &mut bool,
+) -> Result<bool, Incomplete> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
@@ -836,6 +844,7 @@ fn dockerd_args_local(args: &[&[u8]], uses_fd: &mut bool) -> Result<bool, Incomp
             arg.strip_prefix(b"--config-file=")
         };
         if let Some(config) = config {
+            *named_config = true;
             // Relative to the daemon's working directory, which is not ours
             // to know.
             if config.first() != Some(&b'/') {
@@ -873,6 +882,63 @@ fn dockerd_args_local(args: &[&[u8]], uses_fd: &mut bool) -> Result<bool, Incomp
     Ok(true)
 }
 
+/// The value of `name` in a NUL-separated environment block.
+fn environ_var<'a>(environ: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    environ.split(|b| *b == 0).find_map(|e| {
+        e.strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix(b"="))
+    })
+}
+
+/// The default configuration file of the `dockerd` in `/proc` entry `dir`
+/// that names no `--config-file`, when it is not the system one: a daemon
+/// under RootlessKit (`ROOTLESSKIT_STATE_DIR` in its environment) reads
+/// `$XDG_CONFIG_HOME/docker/daemon.json`, or `$HOME/.config/docker/...`.
+/// A root daemon reads the system file, which is judged on its own.
+///
+/// Another user's process does not show its environment: such a daemon's
+/// configuration cannot be seen, and the check is `Incomplete`. `Ok(None)`
+/// when the process has exited meanwhile, or reads the system file.
+fn rootless_daemon_json(dir: &Path) -> Result<Option<PathBuf>, Incomplete> {
+    let vanished = |e: &io::Error| matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH));
+    let status = match read_capped(&dir.join("status"), PROC_FILE_MAX) {
+        Ok(s) => s,
+        Err(e) if vanished(&e) => return Ok(None),
+        Err(_) => return Err(Incomplete),
+    };
+    let status = std::str::from_utf8(&status).map_err(|_| Incomplete)?;
+    // `Uid:` real, effective, saved, filesystem.
+    let real_uid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|v| v.split_whitespace().next())
+        .ok_or(Incomplete)?;
+    if real_uid == "0" {
+        return Ok(None);
+    }
+    let environ = match read_capped(&dir.join("environ"), PROC_FILE_MAX) {
+        Ok(e) => e,
+        Err(e) if vanished(&e) => return Ok(None),
+        Err(_) => return Err(Incomplete),
+    };
+    if environ_var(&environ, b"ROOTLESSKIT_STATE_DIR").is_none() {
+        return Ok(None);
+    }
+    let base = match environ_var(&environ, b"XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(x) => PathBuf::from(std::ffi::OsStr::from_bytes(x)),
+        None => {
+            let home = environ_var(&environ, b"HOME")
+                .filter(|v| !v.is_empty())
+                .ok_or(Incomplete)?;
+            Path::new(std::ffi::OsStr::from_bytes(home)).join(".config")
+        }
+    };
+    if !base.is_absolute() {
+        return Err(Incomplete);
+    }
+    Ok(Some(base.join("docker/daemon.json")))
+}
+
 /// Whether a `podman system service` command line is free of a TCP listener.
 fn podman_args_local(args: &[&[u8]]) -> bool {
     let Some(system) = args.iter().position(|a| *a == b"system") else {
@@ -889,6 +955,10 @@ fn podman_args_local(args: &[&[u8]]) -> bool {
 /// of a running `dockerd`, or in the arguments of a running
 /// `podman system service` (found by scanning `proc_root`, normally
 /// `/proc`). A TCP endpoint is a runtime the socket checks cannot see.
+///
+/// A rootless `dockerd` (under RootlessKit) that names no `--config-file`
+/// reads its user's own file instead ([`rootless_daemon_json`]), which is
+/// judged too; one whose environment cannot be read is `Incomplete`.
 ///
 /// `daemon_json` is judged even when every running `dockerd` names another
 /// file: a `dockerd` started later (by systemd on the first connection to
@@ -948,7 +1018,13 @@ pub(super) fn daemons_local_only(
             args.pop();
         }
         let local = if comm == b"dockerd" {
-            dockerd_args_local(&args, &mut uses_fd)?
+            let mut named_config = false;
+            dockerd_args_local(&args, &mut uses_fd, &mut named_config)?
+                && (named_config
+                    || match rootless_daemon_json(&dir)? {
+                        Some(own) => daemon_json_local(&own, true, &mut uses_fd)?,
+                        None => true,
+                    })
         } else {
             podman_args_local(&args)
         };

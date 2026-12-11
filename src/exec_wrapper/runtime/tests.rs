@@ -1180,6 +1180,95 @@ fn the_default_daemon_json_counts_even_when_running_daemons_name_another() {
     );
 }
 
+/// Gives `/proc` entry `pid` a `status` with real uid `uid` and, when
+/// `environ` is `Some`, that environment (NUL-separated `K=V`s); `None`
+/// makes it unreadable, as another user's is.
+fn add_identity(root: &Path, pid: u32, uid: u32, environ: Option<&[&str]>) {
+    let dir = root.join(pid.to_string());
+    fs::write(
+        dir.join("status"),
+        format!("Name:\tdockerd\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+    )
+    .unwrap();
+    match environ {
+        Some(vars) => {
+            let mut e = Vec::new();
+            for v in vars {
+                e.extend_from_slice(v.as_bytes());
+                e.push(0);
+            }
+            fs::write(dir.join("environ"), e).unwrap();
+        }
+        // Not a regular file: cannot be read, whoever runs the tests.
+        None => fs::create_dir(dir.join("environ")).unwrap(),
+    }
+}
+
+#[test]
+fn a_rootless_dockerd_is_judged_by_its_own_daemon_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let home = dir.path().join("home");
+    fs::create_dir_all(xdg.join("docker")).unwrap();
+    fs::create_dir_all(home.join(".config/docker")).unwrap();
+    let tcp = r#"{"hosts":["tcp://0.0.0.0:2376"]}"#;
+    let unix = r#"{"hosts":["unix:///run/user/1000/docker.sock"]}"#;
+    let xdg_var = format!("XDG_CONFIG_HOME={}", xdg.display());
+    let home_var = format!("HOME={}", home.display());
+    let rootless = "ROOTLESSKIT_STATE_DIR=/run/user/1000/dockerd-rootlesskit";
+    let run = |uid: u32, args: &[&str], environ: Option<&[&str]>| {
+        local_only(
+            |p| {
+                add_proc(p, 9, "dockerd", args);
+                add_identity(p, 9, uid, environ);
+            },
+            None,
+        )
+    };
+    let dockerd = &["dockerd"][..];
+
+    // $XDG_CONFIG_HOME/docker/daemon.json, missing, local or TCP.
+    let env = [rootless, xdg_var.as_str(), home_var.as_str()];
+    assert_eq!(run(1000, dockerd, Some(&env)), Ok(true));
+    fs::write(xdg.join("docker/daemon.json"), unix).unwrap();
+    assert_eq!(run(1000, dockerd, Some(&env)), Ok(true));
+    fs::write(xdg.join("docker/daemon.json"), tcp).unwrap();
+    assert_eq!(run(1000, dockerd, Some(&env)), Ok(false));
+    // A --config-file takes its place.
+    let named = dir.path().join("named.json");
+    fs::write(&named, unix).unwrap();
+    let with_named = ["dockerd", "--config-file", named.to_str().unwrap()];
+    assert_eq!(run(1000, &with_named, Some(&env)), Ok(true));
+
+    // $HOME/.config without XDG_CONFIG_HOME (or with it empty).
+    fs::write(home.join(".config/docker/daemon.json"), tcp).unwrap();
+    assert_eq!(
+        run(1000, dockerd, Some(&[rootless, home_var.as_str()])),
+        Ok(false)
+    );
+    assert_eq!(
+        run(
+            1000,
+            dockerd,
+            Some(&[rootless, "XDG_CONFIG_HOME=", home_var.as_str()])
+        ),
+        Ok(false)
+    );
+
+    // Not under RootlessKit, or root: the system file, judged on its own.
+    assert_eq!(run(1000, dockerd, Some(&[xdg_var.as_str()])), Ok(true));
+    assert_eq!(run(0, dockerd, None), Ok(true));
+
+    // Another user's environment cannot be read; nor can a configuration
+    // that has no absolute place.
+    assert_eq!(run(1000, dockerd, None), Err(Incomplete));
+    assert_eq!(run(1000, dockerd, Some(&[rootless])), Err(Incomplete));
+    assert_eq!(
+        run(1000, dockerd, Some(&[rootless, "XDG_CONFIG_HOME=rel"])),
+        Err(Incomplete)
+    );
+}
+
 /// `daemons_local_only` on a `/proc` with pid 1 and, when `dockerd_fd`, a
 /// `dockerd -H fd://`, with this systemd.
 fn with_systemd(dockerd_fd: bool, systemd: &Systemd) -> Result<bool, Incomplete> {
