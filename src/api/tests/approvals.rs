@@ -150,6 +150,7 @@ async fn setup(tweak: impl FnOnce(&mut Config)) -> Setup {
             vec![CredentialEntry::login(&format!("l_{n}"), &[&base])],
         );
     }
+    fake(&state).show(&creds);
     drop(creds);
     fake(&state).set_password("s1", sensitive_value());
     fake(&state).set_password("o1", ordinary_value());

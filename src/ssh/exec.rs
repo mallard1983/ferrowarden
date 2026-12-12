@@ -57,7 +57,7 @@ use crate::error::FerroError;
 use crate::proxy::scrub::{
     cards, scrub_bytes_with, scrub_json_body, scrub_response_with, variants, Secret,
 };
-use crate::proxy::substitute::{substitute_str, ResolvedValues, SessionValues};
+use crate::proxy::substitute::{substitute_str, Budget, ResolvedValues, SessionValues};
 use crate::tls::Profile;
 use crate::vault::ssh_key::{KeyClass, SshKeyMaterial};
 
@@ -243,6 +243,10 @@ pub fn secrets_of(values: &[Zeroizing<String>]) -> Vec<Secret<'_>> {
     values.iter().map(|v| Secret::redacted(v)).collect()
 }
 
+/// Stdin as it is sent, and every value that went into it (what the output is
+/// scrubbed of). Both are wiped when dropped.
+pub type Stdin = (Zeroizing<Vec<u8>>, Vec<Zeroizing<String>>);
+
 /// Replace the `{{vault:...}}` placeholders of `stdin` with their values.
 /// Returns the bytes to send and every value that went into them (what the
 /// output is scrubbed of: [`secrets_of`]).
@@ -251,18 +255,31 @@ pub fn secrets_of(values: &[Zeroizing<String>]) -> Vec<Secret<'_>> {
 /// too (usernames, TOTP codes and boolean fields are not, as there), and a
 /// card number in each of its written forms. There are no sessions on SSH, so
 /// a `{{session:...}}` is left as it is.
+///
+/// The bytes are taken from `budget`, the request's (see
+/// [`run_budget`]): stdin that would expand past it is refused before the
+/// memory is asked for.
 pub fn substitute_stdin(
     stdin: &str,
     values: &ResolvedValues,
-) -> (Zeroizing<Vec<u8>>, Vec<Zeroizing<String>>) {
-    let mut text = substitute_str(stdin, values, &SessionValues::new());
+    budget: &mut Budget,
+) -> crate::error::FerroResult<Stdin> {
+    let mut text = substitute_str(stdin, values, &SessionValues::new(), budget)?;
     // Moved, not copied: the bytes stay in the one buffer that is wiped.
     let bytes = Zeroizing::new(std::mem::take(&mut *text).into_bytes());
     let mut scrub = Vec::new();
     for r in values.values() {
         scrub_forms(r, &mut scrub);
     }
-    (bytes, scrub)
+    Ok((bytes, scrub))
+}
+
+/// The budget of one run's substitutions (stdin, then the profile's `env`):
+/// the most a request to the wrapper may be ([`frame::DEFAULT_MAX_REQUEST`]),
+/// which the encoder would refuse anyway, but only after the memory had been
+/// taken.
+pub fn run_budget() -> Budget {
+    Budget::new(crate::ssh::frame::DEFAULT_MAX_REQUEST)
 }
 
 /// Add to `out` what the output is scrubbed of for one resolved value: the
@@ -844,8 +861,12 @@ fn render(raw: &[u8], secrets: &[Secret<'_>], cap: usize, card: bool) -> (Stream
             // since it cannot be edited in place and stay what it was.
             let text = Zeroizing::new(String::from_utf8_lossy(&scrubbed).into_owned());
             let generic = Zeroizing::new(scrub_response_with(&text, &[]));
-            let card_shape = card && crate::proxy::scrub::cards::scrub_text(&text) != *text;
-            if *generic != *text || card_shape {
+            // A run that used a card: its code and expiry are scrubbed by
+            // the shapes they come back in, which the text detector only
+            // sees in text (a JSON member named `code` is not one it knows).
+            // Bytes that are not text cannot be checked for them, so they are
+            // withheld whatever they hold.
+            if *generic != *text || card {
                 return (
                     Stream {
                         body: BINARY_OUTPUT_WITHHELD.to_string(),

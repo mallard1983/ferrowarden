@@ -154,6 +154,7 @@ async fn setup_with(
     let mut sens = CredentialEntry::login("s1", &[&base]);
     sens.approval_required = true;
     creds.insert("sensitive".into(), vec![sens]);
+    fake(&state).show(&creds);
     drop(creds);
     let vault = fake(&state);
     vault.set_value("c1", "number", &number);

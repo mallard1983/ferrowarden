@@ -2470,7 +2470,7 @@ components:
           description: How long the run may take. When it passes the channel is closed, which makes the wrapper end the run's processes, and the answer says `timed_out`.
     SshExecResponse:
       type: object
-      description: The outcome of a run. Output is scrubbed of every credential value that went into the run (`stdin`, the environment, the git key) and then cut to the operator's response limit.
+      description: The outcome of a run. Output is scrubbed and then cut to the operator's response limit. It is scrubbed of the git key and of the credential values that went into `stdin` or the environment as a forward's response is (usernames, TOTP codes, boolean fields and values shorter than 4 characters are not matched exactly; a card's code and expiry are matched by shape, and a card run's output that is not UTF-8 is withheld), and of the general credential patterns.
       required: [exit_code, signal, stdout, stderr, stdout_encoding, stderr_encoding, truncated, duration_ms, timed_out, ended_cleanly]
       properties:
         exit_code:

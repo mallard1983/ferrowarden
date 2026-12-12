@@ -3636,7 +3636,9 @@ async fn an_ssh_one_shot_is_shown_with_its_command_escaped_and_says_it_is_used_u
     );
     assert_eq!(counts(&h), (0, 0));
     let r = b.get(&h, "/ui/approvals?m=approved_ssh_once").await;
-    assert!(r.body.contains("Ferrowarden runs that one command now"));
+    assert!(r
+        .body
+        .contains("If the agent is still waiting, it runs now"));
     let granted = h.events_of("approval_granted");
     let d = &granted[0]["ferrowarden"]["details"];
     assert_eq!(
@@ -3730,7 +3732,8 @@ async fn the_link_page_of_an_ssh_command_shows_it_and_a_code_approves_it() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(
-        r.body.contains("Ferrowarden runs that one command now"),
+        r.body
+            .contains("If the agent is still waiting, it runs now"),
         "{}",
         r.body
     );

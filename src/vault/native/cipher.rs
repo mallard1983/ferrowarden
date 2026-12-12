@@ -509,6 +509,17 @@ fn next_value(key: &SymKey, c: &RawCipher, label: &str) -> FerroResult<Zeroizing
 /// string, and the public key (not secret) when the item has one. Decrypted
 /// now, returned, not kept. Not a placeholder value: the only reader is
 /// [`crate::vault::ssh_key::ssh_key`].
+/// The approval setting of cipher `c`, from the cipher itself: called with
+/// the cipher a value was just decrypted from, under the same read lock, so
+/// the answer cannot be older or newer than the value.
+pub fn access_of(keys: &Keys<'_>, c: &RawCipher) -> FerroResult<crate::vault::ItemAccess> {
+    let (_, entry) = build_metadata(keys, c).map_err(unreadable)?;
+    Ok(crate::vault::ItemAccess {
+        approval_required: entry.approval_required,
+        approval_cap: entry.approval_cap,
+    })
+}
+
 pub fn ssh_key_text(keys: &Keys<'_>, c: &RawCipher, label: &str) -> FerroResult<SshKeyText> {
     let ssh = c
         .ssh_key

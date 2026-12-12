@@ -33,6 +33,36 @@ pub use model::{
 };
 pub use unlock::read_password_file;
 
+/// Whether an item needs approval and its longest grant, as one read of the
+/// item found them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemAccess {
+    /// The item carries `ferrowarden_approval`.
+    pub approval_required: bool,
+    /// The item's `ferrowarden_approval_max_minutes`.
+    pub approval_cap: model::ApprovalCap,
+}
+
+/// A value read from an item, with the item's [`ItemAccess`] **from the same
+/// read**: the native cipher the value was decrypted from, the KV metadata of
+/// the version the value came from. A request was checked against the
+/// credential map, which a sync publishes after the backend's own copy has
+/// changed; comparing this access with the one the request was checked with
+/// is what keeps a value whose item has just come to need approval from
+/// leaving without one. Never printed.
+pub struct ValueRead {
+    pub value: Zeroizing<String>,
+    pub access: ItemAccess,
+}
+
+impl std::fmt::Debug for ValueRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValueRead")
+            .field("access", &self.access)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a vault backend offers the rest of Ferrowarden.
 #[allow(async_fn_in_trait)] // only used inside this binary, through `ActiveVault`
 pub trait Vault: Send + Sync {
@@ -100,19 +130,43 @@ pub trait Vault: Send + Sync {
     /// Metadata of every supported item, never a value.
     async fn list_credentials(&self) -> FerroResult<Listing>;
 
-    /// One built-in value of an item, by id. `label` (the placeholder text)
-    /// is only used in error messages.
+    /// One built-in value of an item, by id, and the item's approval setting
+    /// **as the same read found it** (see [`ValueRead`]). `label` (the
+    /// placeholder text) is only used in error messages.
+    async fn read_value(&self, value: Builtin, id: &str, label: &str) -> FerroResult<ValueRead>;
+
+    /// One custom field of an item, by name, and the item's approval setting
+    /// as the same read found it. Linked fields resolve to the login username
+    /// or password they point at.
+    async fn read_field(&self, id: &str, field: &str, label: &str) -> FerroResult<ValueRead>;
+
+    /// [`read_value`](Self::read_value) without the approval setting, for tests:
+    /// every request reads through `read_value` and checks the setting.
+    #[cfg(test)]
     async fn get_value(
         &self,
         value: Builtin,
         id: &str,
         label: &str,
-    ) -> FerroResult<Zeroizing<String>>;
+    ) -> FerroResult<Zeroizing<String>> {
+        self.read_value(value, id, label)
+            .await
+            .map(|read| read.value)
+    }
 
-    /// One custom field of an item, by name. Linked fields resolve to the
-    /// login username or password they point at.
-    async fn get_field(&self, id: &str, field: &str, label: &str)
-        -> FerroResult<Zeroizing<String>>;
+    /// [`read_field`](Self::read_field) without the approval setting, for tests:
+    /// every request reads through `read_field` and checks the setting.
+    #[cfg(test)]
+    async fn get_field(
+        &self,
+        id: &str,
+        field: &str,
+        label: &str,
+    ) -> FerroResult<Zeroizing<String>> {
+        self.read_field(id, field, label)
+            .await
+            .map(|read| read.value)
+    }
 
     /// The SSH key of item `id` (an SSH key item: see
     /// [`ssh_key`]), read now: the private key in OpenSSH format and the
@@ -273,22 +327,12 @@ impl Vault for ActiveVault {
         delegate!(self, v => Vault::list_credentials(v).await)
     }
 
-    async fn get_value(
-        &self,
-        value: Builtin,
-        id: &str,
-        label: &str,
-    ) -> FerroResult<Zeroizing<String>> {
-        delegate!(self, v => Vault::get_value(v, value, id, label).await)
+    async fn read_value(&self, value: Builtin, id: &str, label: &str) -> FerroResult<ValueRead> {
+        delegate!(self, v => Vault::read_value(v, value, id, label).await)
     }
 
-    async fn get_field(
-        &self,
-        id: &str,
-        field: &str,
-        label: &str,
-    ) -> FerroResult<Zeroizing<String>> {
-        delegate!(self, v => Vault::get_field(v, id, field, label).await)
+    async fn read_field(&self, id: &str, field: &str, label: &str) -> FerroResult<ValueRead> {
+        delegate!(self, v => Vault::read_field(v, id, field, label).await)
     }
 
     async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<ssh_key::SshKeyText> {

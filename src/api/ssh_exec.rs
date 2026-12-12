@@ -138,8 +138,8 @@ use crate::proxy::substitute::{
 use crate::proxy::CredentialPlan;
 use crate::ssh::approval::{self, Decision};
 use crate::ssh::exec::{
-    run, secrets_of, substitute_stdin, ExecOutcome, Options, DEFAULT_TIMEOUT_SECS, MAX_ARGV,
-    MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
+    run, run_budget, secrets_of, substitute_stdin, ExecOutcome, Options, DEFAULT_TIMEOUT_SECS,
+    MAX_ARGV, MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
 };
 use crate::ssh::frame::ExitStatus;
 use crate::ssh::plans::PlanRecord;
@@ -276,6 +276,16 @@ pub async fn exec(
         ..Audit::default()
     };
     let result = admit(&state, &agent, &ctx, payload, &mut audit).await;
+    // A value or a key was refused because the item's approval setting (or,
+    // in KV, its binding) is no longer what the credential map says: refresh
+    // the map now, as a forward does, so the request sent again is checked
+    // against the vault as it is. This request stays refused.
+    if let Err(FerroError::CredentialChanged(_)) = &result {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _ = crate::vault::refresh::refresh_credentials(&state).await;
+        });
+    }
     // How the request ended at the gate: stopped by it (`pending`, `denied`,
     // `limit_reached`), or through it (`granted_by_grant`,
     // `approved_while_waiting`, `one_shot`). Not `approval`, which is this
@@ -613,7 +623,11 @@ async fn admit(
     // Replaced here, and nowhere before: the placeholders of stdin become the
     // bytes that are sent, and what the output is scrubbed of is every value
     // that went in.
-    let stdin = substitute_stdin(payload.stdin.as_deref().unwrap_or(""), &values);
+    // One budget for every substitution of the run, the most a request to
+    // the wrapper may be: stdin that repeats a long value is refused before
+    // the memory for it is taken.
+    let mut budget = run_budget();
+    let stdin = substitute_stdin(payload.stdin.as_deref().unwrap_or(""), &values, &mut budget)?;
     let (request, scrub) = run_request::build(RunInputs {
         argv: payload.argv.into_iter().map(String::into_bytes).collect(),
         stdin,
@@ -627,6 +641,7 @@ async fn admit(
         // again, so a plan recorded while it waited cannot take its place.
         plan_sha384: plan.as_ref().map(|record| record.sha384),
         git_key,
+        budget: &mut budget,
     })?;
     // The values are in the request now (and in `scrub`, for the output).
     drop(values);
@@ -869,9 +884,9 @@ fn key_error(e: &SshKeyError, shown: &str) -> FerroError {
 fn fetch_key_error(e: SshKeyError, shown: &str) -> FerroError {
     match e {
         SshKeyError::Vault(e) => e,
-        SshKeyError::AccessChanged(_) => FerroError::InvalidRequest(format!(
-            "the approval setting of {shown} changed since the request was checked: send it again"
-        )),
+        // The backend's copy is newer than the credential map: the handler
+        // refreshes the map, so the request sent again is checked against it.
+        SshKeyError::AccessChanged(_) => FerroError::CredentialChanged(shown.to_string()),
         other => key_error(&other, shown),
     }
 }

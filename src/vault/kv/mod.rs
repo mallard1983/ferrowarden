@@ -54,7 +54,7 @@ use super::model::{
     ManagedState, NewLogin, VaultStatus,
 };
 use super::ssh_key::SshKeyText;
-use super::{totp, Vault};
+use super::{totp, ItemAccess, ValueRead, Vault};
 use crate::config::{Config, KvAuth, KvConfig};
 use crate::error::{FerroError, FerroResult};
 
@@ -1024,30 +1024,11 @@ impl Inner {
 
     // ── Values ────────────────────────────────────────────────────────────────
 
-    /// One secret's data, read now, for one request. An SSH key secret is
-    /// not readable this way: it is `CredentialNotFound`, like a value the
-    /// secret does not have.
-    async fn read_values(&self, id: &str, label: &str) -> FerroResult<BTreeMap<String, Value>> {
-        self.read_values_as(id, label, false).await
-    }
-
-    /// [`read_values`](Self::read_values) for a secret that is an SSH key
-    /// (`ssh_key`) or is not: the other kind is `CredentialNotFound`, before
-    /// anything is read.
-    async fn read_values_as(
-        &self,
-        id: &str,
-        label: &str,
-        ssh_key: bool,
-    ) -> FerroResult<BTreeMap<String, Value>> {
-        self.read_values_live(id, label, ssh_key)
-            .await
-            .map(|(values, _)| values)
-    }
-
-    /// [`read_values_as`](Self::read_values_as), and the approval setting the
-    /// secret has in the same read (the metadata that was checked before the
-    /// values were released), for the SSH key reader.
+    /// One secret's data, read now, for one request, and the approval
+    /// setting the secret has in the same read (the metadata that was checked
+    /// before the values were released). A secret that is an SSH key is read
+    /// only when `ssh_key` asks for one, and any other only when it does not:
+    /// the other kind is `CredentialNotFound`, before anything is read.
     async fn read_values_live(
         &self,
         id: &str,
@@ -1105,9 +1086,9 @@ impl Inner {
     /// `ferrowarden_next` key of the secret, read now. More than one spelling
     /// of the key is ambiguous (a person has to fix the secret), and a value
     /// with nothing in it is none, like the password.
-    async fn pending_value(&self, id: &str, label: &str) -> FerroResult<Zeroizing<String>> {
+    async fn pending_value(&self, id: &str, label: &str) -> FerroResult<ValueRead> {
         let not_found = || FerroError::CredentialNotFound(label.to_string());
-        let mut values = self.read_values(id, label).await?;
+        let (mut values, access) = self.read_values_live(id, label, false).await?;
         let mut keys = values.keys().filter(|k| is_next_field_name(k));
         let (Some(key), None) = (keys.next().cloned(), keys.next()) else {
             return Err(if values.keys().any(|k| is_next_field_name(k)) {
@@ -1120,7 +1101,10 @@ impl Inner {
             });
         };
         match values.remove(&key) {
-            Some(Value::Text(text)) if !text.trim().is_empty() => Ok(text),
+            Some(Value::Text(text)) if !text.trim().is_empty() => Ok(ValueRead {
+                value: text,
+                access: item_access(access),
+            }),
             _ => Err(not_found()),
         }
     }
@@ -1195,6 +1179,17 @@ impl Inner {
             );
             Err(FerroError::CredentialChanged(label.to_string()))
         }
+    }
+}
+
+/// The approval setting [`Inner::read_values_live`] found, as a value read
+/// carries it.
+fn item_access(
+    (approval_required, approval_cap): (bool, crate::vault::model::ApprovalCap),
+) -> ItemAccess {
+    ItemAccess {
+        approval_required,
+        approval_cap,
     }
 }
 
@@ -1472,12 +1467,7 @@ impl Vault for KvVault {
         })
     }
 
-    async fn get_value(
-        &self,
-        value: Builtin,
-        id: &str,
-        label: &str,
-    ) -> FerroResult<Zeroizing<String>> {
+    async fn read_value(&self, value: Builtin, id: &str, label: &str) -> FerroResult<ValueRead> {
         let not_found = || FerroError::CredentialNotFound(label.to_string());
         if value == Builtin::Next {
             return self.inner.pending_value(id, label).await;
@@ -1491,7 +1481,8 @@ impl Vault for KvVault {
             // above.
             Builtin::Card(_) | Builtin::Next => return Err(not_found()),
         };
-        let mut values = self.inner.read_values(id, label).await?;
+        let (mut values, access) = self.inner.read_values_live(id, label, false).await?;
+        let access = item_access(access);
         let shape: BTreeMap<String, Shape> =
             values.iter().map(|(k, v)| (k.clone(), v.shape())).collect();
         let mapping = map::resolve_mapping(&shape);
@@ -1515,24 +1506,23 @@ impl Vault for KvVault {
         if value == Builtin::Totp {
             // The code, never the stored secret. A specification that cannot
             // produce a code is the same as no TOTP.
-            return totp::code(&text, unix_now()).ok_or_else(not_found);
+            let value = totp::code(&text, unix_now()).ok_or_else(not_found)?;
+            return Ok(ValueRead { value, access });
         }
-        Ok(text)
+        Ok(ValueRead {
+            value: text,
+            access,
+        })
     }
 
-    async fn get_field(
-        &self,
-        id: &str,
-        field: &str,
-        label: &str,
-    ) -> FerroResult<Zeroizing<String>> {
+    async fn read_field(&self, id: &str, field: &str, label: &str) -> FerroResult<ValueRead> {
         let not_found = || FerroError::CredentialNotFound(label.to_string());
         // Ferrowarden's own keys are never a field to read: the same answer as
         // for a key the secret does not have, before anything is read.
         if map::is_reserved_key(field) {
             return Err(not_found());
         }
-        let mut values = self.inner.read_values(id, label).await?;
+        let (mut values, access) = self.inner.read_values_live(id, label, false).await?;
         let shape: BTreeMap<String, Shape> =
             values.iter().map(|(k, v)| (k.clone(), v.shape())).collect();
         if !map::resolve_mapping(&shape)
@@ -1543,7 +1533,10 @@ impl Vault for KvVault {
             return Err(not_found());
         }
         match values.remove(field) {
-            Some(Value::Text(text)) => Ok(text),
+            Some(Value::Text(text)) => Ok(ValueRead {
+                value: text,
+                access: item_access(access),
+            }),
             _ => Err(not_found()),
         }
     }

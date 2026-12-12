@@ -61,13 +61,13 @@ pub(super) fn notice_text(code: &str) -> Option<&'static str> {
             "Approved. Ferrowarden generates the new password and stores it on the item as a pending value now; the current password stays until the agent commits. The agent never sees either. This approval covers that one rotation only.",
         ),
         "approved_card" => Some(
-            "Approved. Ferrowarden sends that one request now, with the card's values filled in; the agent never sees them. This approval covers that one request only: the next use of the card asks again.",
+            "Approved. That one request can now be sent, with the card's values filled in; the agent never sees them. If the agent is still waiting, it is sent now; if the agent stopped waiting, it is sent when the agent sends the same request again. This approval covers that one request only: the next use of the card asks again.",
         ),
         "approved_once" => Some(
-            "Approved. Ferrowarden sends that one request now, with the credentials filled in; the agent never sees them. This approval covers that one request only: the next use asks again.",
+            "Approved. That one request can now be sent, with the credentials filled in; the agent never sees them. If the agent is still waiting, it is sent now; if the agent stopped waiting, it is sent when the agent sends the same request again. This approval covers that one request only: the next use asks again.",
         ),
         "approved_ssh_once" => Some(
-            "Approved. Ferrowarden runs that one command now, with the credentials filled in; the agent never sees them. This approval covers that one command only and is used up by it: the next one asks again.",
+            "Approved. That one command can now run, with the credentials filled in; the agent never sees them. If the agent is still waiting, it runs now; if the agent stopped waiting, it runs when the agent sends the same command again. This approval covers that one command only and is used up by it: the next one asks again.",
         ),
         "approved_ssh" => Some(
             "Approved. The agent's commands that the grant covers now run without asking again. The grant covers this key and these credentials on this target with this profile until it ends, for any read rule of the target that needs only those credentials, not only the rule that was shown.",

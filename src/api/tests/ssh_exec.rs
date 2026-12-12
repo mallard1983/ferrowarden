@@ -1458,8 +1458,10 @@ async fn the_event_names_the_rules_profile_and_not_its_variables() {
     ] {
         assert!(!text.contains(forbidden), "{forbidden}: {text}");
     }
-    // A rule with no profile records none.
-    let (_, _) = exec(&s, json!({ "target": "docker1-ro", "argv": ["ls"] })).await;
+    // A rule with no profile records none. (On the free read target, so the
+    // request is not held for an approval nobody gives.)
+    let (status, j) = exec(&s, json!({ "target": "docker1-read", "argv": ["ls"] })).await;
+    assert_eq!(status, PASSED, "{j}");
     let events = events_of(&s.state, "ssh_exec");
     assert!(events[0]["ferrowarden"]["details"].get("profile").is_none());
     // Only the change events hold what the operator wrote, in full.

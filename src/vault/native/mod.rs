@@ -47,7 +47,7 @@ use super::model::{
     NewLogin, VaultStatus,
 };
 use super::ssh_key::SshKeyText;
-use super::Vault;
+use super::{ValueRead, Vault};
 use crate::config::Config;
 use crate::error::{FerroError, FerroResult};
 
@@ -866,12 +866,7 @@ impl Vault for NativeVault {
         })
     }
 
-    async fn get_value(
-        &self,
-        value: Builtin,
-        id: &str,
-        label: &str,
-    ) -> FerroResult<Zeroizing<String>> {
+    async fn read_value(&self, value: Builtin, id: &str, label: &str) -> FerroResult<ValueRead> {
         // Belt and braces: with cards off no card is ever kept, and a card
         // value is not read even if one were.
         if matches!(value, Builtin::Card(_)) && !self.allow_cards {
@@ -885,7 +880,11 @@ impl Vault for NativeVault {
             .ciphers
             .get(id)
             .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
-        cipher::builtin_value(&u.ring.view(), c, value, unix_now(), label)
+        let keys = u.ring.view();
+        Ok(ValueRead {
+            value: cipher::builtin_value(&keys, c, value, unix_now(), label)?,
+            access: cipher::access_of(&keys, c)?,
+        })
     }
 
     async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<SshKeyText> {
@@ -900,12 +899,7 @@ impl Vault for NativeVault {
         cipher::ssh_key_text(&u.ring.view(), c, label)
     }
 
-    async fn get_field(
-        &self,
-        id: &str,
-        field: &str,
-        label: &str,
-    ) -> FerroResult<Zeroizing<String>> {
+    async fn read_field(&self, id: &str, field: &str, label: &str) -> FerroResult<ValueRead> {
         let guard = self.state.read().await;
         let State::Unlocked(u) = &*guard else {
             return Err(FerroError::VaultLocked);
@@ -925,7 +919,11 @@ impl Vault for NativeVault {
         {
             return Err(FerroError::CredentialNotFound(label.to_string()));
         }
-        cipher::field_value(&u.ring.view(), c, field, label)
+        let keys = u.ring.view();
+        Ok(ValueRead {
+            value: cipher::field_value(&keys, c, field, label)?,
+            access: cipher::access_of(&keys, c)?,
+        })
     }
 
     async fn excluded_items(&self) -> FerroResult<Vec<ExcludedItem>> {

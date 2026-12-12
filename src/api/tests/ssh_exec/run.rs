@@ -749,3 +749,42 @@ async fn the_event_of_a_run_holds_how_it_ended_and_never_what_went_in_or_came_ou
         assert!(!text.contains(never.as_str()), "{text}");
     }
 }
+
+/// A sync replaces the vault's own copy before it publishes the credential
+/// map. A request checked against the map while its stdin item came to need
+/// approval is refused when the value is read with the item's setting:
+/// nothing reaches the wrapper, and the map is refreshed, so the request sent
+/// again is checked against the vault as it is.
+#[tokio::test]
+async fn a_stdin_item_that_came_to_need_approval_after_the_check_runs_nothing() {
+    let lab = lab(WAIT_LONG, |_| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    let vault = fake(&lab.s.state);
+    vault.show(&lab.s.state.credentials.read().await.clone());
+    // Changed in the vault; the map the request is checked against is not.
+    vault.edit_item("t2", |e| e.approval_required = true);
+
+    let (status, j) = exec(
+        &lab.s,
+        json!({
+            "target": "lab-ro",
+            "argv": ["cat", "-"],
+            "stdin": "login={{vault:svc_password}}\n",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "credential_changed", "{j}");
+    assert!(lab.requests().is_empty(), "nothing reached the wrapper");
+
+    // The refusal started a refresh: the map comes to say what the vault does.
+    let mut refreshed = false;
+    for _ in 0..100 {
+        let held = lab.s.state.credentials.read().await["svc_password"][0].approval_required;
+        if held {
+            refreshed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(refreshed, "the credential map was refreshed");
+}

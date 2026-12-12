@@ -323,7 +323,7 @@ fn placeholders_in_stdin_are_replaced_and_their_values_listed_for_scrubbing() {
         };
         values.insert(p.clone(), r);
     }
-    let (bytes, scrub) = substitute_stdin(text, &values);
+    let (bytes, scrub) = substitute_stdin(text, &values, &mut run_budget()).unwrap();
     assert_eq!(
         String::from_utf8(bytes.to_vec()).unwrap(),
         format!("user={user} token={token}\n")
@@ -359,7 +359,7 @@ async fn a_secret_reaches_the_program_and_is_scrubbed_from_what_it_prints_back()
     for p in &used.vault {
         values.insert(p.clone(), resolved(&secret, true));
     }
-    let (stdin, scrub) = substitute_stdin(text, &values);
+    let (stdin, scrub) = substitute_stdin(text, &values, &mut run_budget()).unwrap();
     let secrets = secrets_of(&scrub);
     let outcome = run_on(
         &server,
@@ -1102,4 +1102,22 @@ fn a_card_run_cut_short_by_its_time_limit_is_withheld() {
     // Without a card the same text, with nothing to hold back, is returned.
     let (stream, _) = render_cut_short(b"exp_month=07 cvv=12", true, &[], 1 << 16, false);
     assert!(stream.body.contains("cvv=12"));
+}
+
+/// Bytes that are not text cannot be checked for a card's code or expiry,
+/// which are scrubbed by their shapes: a card run's binary output is
+/// withheld, even when the shapes the detector knows are not in it.
+#[test]
+fn binary_output_of_a_card_run_is_withheld() {
+    let raw = b"\xff{\"number\":\"[REDACTED]\",\"code\":\"123\",\"exp_month\":\"07\"}";
+    let (stream, cut) = render(raw, &[], 1 << 16, true);
+    assert!(cut);
+    assert!(!stream.base64);
+    assert_eq!(stream.body, BINARY_OUTPUT_WITHHELD);
+    // Without a card the same bytes, with no credential pattern in them, are
+    // returned as base64.
+    let (stream, cut) = render(raw, &[], 1 << 16, false);
+    assert!(!cut);
+    assert!(stream.base64);
+    assert_eq!(STANDARD.decode(&stream.body).unwrap(), raw.to_vec());
 }

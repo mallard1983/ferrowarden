@@ -34,7 +34,7 @@ use super::profiles::ExecProfile;
 use super::rules::{Kind, Rule};
 use crate::error::FerroError;
 use crate::proxy::placeholder::{self, Collected};
-use crate::proxy::substitute::{substitute_str, ResolvedValues, SessionValues};
+use crate::proxy::substitute::{substitute_str, Budget, ResolvedValues, SessionValues};
 use crate::vault::ssh_key::KeyClass;
 
 /// What a run is made of, once the request has been checked and approved.
@@ -43,7 +43,7 @@ pub struct RunInputs<'a> {
     pub argv: Vec<Vec<u8>>,
     /// Stdin with its placeholders replaced, and the values that went into it
     /// ([`super::exec::substitute_stdin`]).
-    pub stdin: (Zeroizing<Vec<u8>>, Vec<Zeroizing<String>>),
+    pub stdin: super::exec::Stdin,
     /// The rule the command matched.
     pub rule: &'a Rule,
     /// The rule's profile, if it names one.
@@ -58,6 +58,10 @@ pub struct RunInputs<'a> {
     pub plan_sha384: Option<[u8; SHA384_LEN]>,
     /// The private key of the profile's `git_key` item.
     pub git_key: Option<Zeroizing<Vec<u8>>>,
+    /// What is left of the run's substitution budget after stdin
+    /// ([`super::exec::run_budget`]): the environment's values are taken from
+    /// it, before they are allocated.
+    pub budget: &'a mut Budget,
 }
 
 /// The request to send, and every value of it that the output is scrubbed of:
@@ -75,6 +79,7 @@ pub fn build(inputs: RunInputs<'_>) -> Result<(ExecRequest, Vec<Zeroizing<String
         values,
         plan_sha384,
         git_key,
+        budget,
     } = inputs;
 
     let mut env = Vec::new();
@@ -90,7 +95,7 @@ pub fn build(inputs: RunInputs<'_>) -> Result<(ExecRequest, Vec<Zeroizing<String
             for p in &used.vault {
                 scrub_forms(&values[p], &mut scrub);
             }
-            let mut value = substitute_str(template, values, &SessionValues::new());
+            let mut value = substitute_str(template, values, &SessionValues::new(), budget)?;
             // Moved, not copied: the bytes stay in the one buffer that is wiped.
             env.push(EnvVar {
                 name: name.clone().into_bytes(),

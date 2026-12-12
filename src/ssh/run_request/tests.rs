@@ -88,6 +88,9 @@ fn inputs<'a>(target: &'a Target, values: &'a ResolvedValues) -> RunInputs<'a> {
         values,
         plan_sha384: None,
         git_key: None,
+        // A test's own budget, which it never reaches; leaked, as the
+        // inputs borrow it for as long as the test holds them.
+        budget: Box::leak(Box::new(crate::ssh::exec::run_budget())),
     }
 }
 

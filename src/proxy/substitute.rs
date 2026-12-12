@@ -8,7 +8,7 @@ use crate::proxy::placeholder::{scan, Placeholder, Selector, Token};
 use crate::vault::model::{
     ApprovalCap, CardValue, CredentialEntry, FieldKind, FieldLookup, ItemKind,
 };
-use crate::vault::{Builtin, CredentialMap, Vault};
+use crate::vault::{Builtin, CredentialMap, ItemAccess, Vault};
 
 /// A resolved placeholder value. `scrub` says whether exact-value scrubbing
 /// applies: false for usernames, TOTP codes, boolean fields, and a card's
@@ -443,10 +443,28 @@ pub async fn fetch_credentials<V: Vault + ?Sized>(
     let mut values = ResolvedValues::new();
     for item in &plan.items {
         let label = item.placeholder.label();
-        let value = match &item.fetch {
-            Fetch::Builtin(which) => vault.get_value(*which, &item.id, &label).await?,
-            Fetch::Field(name) => vault.get_field(&item.id, name, &label).await?,
+        let read = match &item.fetch {
+            Fetch::Builtin(which) => vault.read_value(*which, &item.id, &label).await?,
+            Fetch::Field(name) => vault.read_field(&item.id, name, &label).await?,
         };
+        // The request was checked against the credential map, which a sync
+        // publishes only after the backend's copy has changed: an item that
+        // came to need approval (or got another cap, or lost the need) in
+        // between is the backend's news, not the map's. The value goes nowhere
+        // unless the item is, in the very read that returned it, what the
+        // request was checked against; the caller refreshes the map.
+        let checked = ItemAccess {
+            approval_required: item.approval_field,
+            approval_cap: item.approval_cap,
+        };
+        if read.access != checked {
+            tracing::warn!(
+                reason = "approval_changed",
+                "An item's approval setting changed since the credential map was published; the request is refused"
+            );
+            return Err(FerroError::CredentialChanged(label));
+        }
+        let value = read.value;
         values.insert(
             item.placeholder.clone(),
             Resolved {
@@ -463,14 +481,40 @@ pub async fn fetch_credentials<V: Vault + ?Sized>(
 /// value is Zeroizing and wiped when the map is dropped.
 pub type SessionValues = BTreeMap<String, Zeroizing<String>>;
 
+/// The most text a forward's substitutions may make in all (its URL, its
+/// headers and every string of its body): eight times the 2 MiB a request
+/// body may have. A placeholder is short and a value may be long, so a body
+/// that repeats one could otherwise ask for far more memory than it is.
+pub const FORWARD_SUBSTITUTED_MAX: usize = 16 * 1024 * 1024;
+
+/// How much substituted text one request may still make. Every
+/// [`substitute_str`] of the request takes its result's length from the same
+/// budget, **before** anything is allocated, so a request whose placeholders
+/// would expand past it is refused without the memory being asked for.
+#[derive(Debug)]
+pub struct Budget {
+    left: usize,
+}
+
+impl Budget {
+    pub fn new(max: usize) -> Self {
+        Self { left: max }
+    }
+}
+
 /// Replace every placeholder in `input` with its resolved value. Placeholders
 /// not in `values` or `sessions` are left untouched (callers resolve every
 /// placeholder first, and malformed ones are rejected before substitution).
+///
+/// The result's length is computed first, with checked arithmetic, and taken
+/// from `budget`: a result that does not fit is `InvalidRequest`, and nothing
+/// is allocated for it.
 pub fn substitute_str(
     input: &str,
     values: &ResolvedValues,
     sessions: &SessionValues,
-) -> Zeroizing<String> {
+    budget: &mut Budget,
+) -> FerroResult<Zeroizing<String>> {
     let occurrences = scan(input).unwrap_or_default();
     let value_of = |token: &Token| match token {
         Token::Vault(p) => values.get(p).map(|r| r.value.as_str()),
@@ -478,13 +522,24 @@ pub fn substitute_str(
     };
     // Room for the whole result up front: a string that grew by reallocation
     // would leave the old block, holding part of a value, unwiped.
-    let capacity = input.len()
-        + occurrences
-            .iter()
-            .filter_map(|occ| {
-                value_of(&occ.token).map(|v| v.len().saturating_sub(occ.end - occ.start))
-            })
-            .sum::<usize>();
+    let too_large = || {
+        FerroError::InvalidRequest(
+            "the request is too large once its placeholders are replaced by their values"
+                .to_string(),
+        )
+    };
+    let mut capacity = input.len();
+    for occ in &occurrences {
+        if let Some(v) = value_of(&occ.token) {
+            // The placeholder is part of `input`, so the subtraction cannot
+            // go below zero; the addition is what a long value repeated
+            // many times could overflow.
+            capacity = (capacity - (occ.end - occ.start))
+                .checked_add(v.len())
+                .ok_or_else(too_large)?;
+        }
+    }
+    budget.left = budget.left.checked_sub(capacity).ok_or_else(too_large)?;
     let mut result = Zeroizing::new(String::with_capacity(capacity));
     let mut last_end = 0;
     for occ in occurrences {
@@ -496,7 +551,7 @@ pub fn substitute_str(
         }
     }
     result.push_str(&input[last_end..]);
-    result
+    Ok(result)
 }
 
 /// Substitute placeholders inside every string (keys and values) of a JSON
@@ -508,20 +563,38 @@ pub fn substitute_json(
     value: &Value,
     values: &ResolvedValues,
     sessions: &SessionValues,
+    budget: &mut Budget,
 ) -> FerroResult<Value> {
     Ok(match value {
-        Value::String(s) => Value::String(substitute_str(s, values, sessions).to_string()),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|v| substitute_json(v, values, sessions))
-                .collect::<FerroResult<_>>()?,
-        ),
+        Value::String(s) => Value::String(substitute_str(s, values, sessions, budget)?.to_string()),
+        Value::Array(items) => {
+            // Built in place, so that a refusal part-way (the budget ran out)
+            // wipes what was already substituted.
+            let mut out = Vec::with_capacity(items.len());
+            for v in items {
+                match substitute_json(v, values, sessions, budget) {
+                    Ok(v) => out.push(v),
+                    Err(e) => {
+                        zeroize_json(&mut Value::Array(out));
+                        return Err(e);
+                    }
+                }
+            }
+            Value::Array(out)
+        }
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                let name = substitute_str(k, values, sessions).to_string();
-                let v = substitute_json(v, values, sessions)?;
+                let member = substitute_str(k, values, sessions, budget).and_then(|name| {
+                    substitute_json(v, values, sessions, budget).map(|v| (name.to_string(), v))
+                });
+                let (name, v) = match member {
+                    Ok(member) => member,
+                    Err(e) => {
+                        zeroize_json(&mut Value::Object(out));
+                        return Err(e);
+                    }
+                };
                 // Two members whose names become the same: one would be lost
                 // without a word. The name is not repeated in the error, since
                 // it may now hold a credential.
