@@ -332,6 +332,63 @@ pub fn scrub_text(text: &str) -> String {
     out
 }
 
+/// A member, parameter or field whose name is a card's security code, its
+/// expiry, or a bare `code`, for [`scrub_card_run_text`].
+fn is_card_run_field(name: &str) -> bool {
+    let name = normalized(name);
+    name == "code"
+        || CODE_MEMBERS.contains(&name.as_str())
+        || EXPIRY_MEMBERS.contains(&name.as_str())
+}
+
+/// A quoted member anywhere in a text, JSON-escaped or not: `"name": value`
+/// or `\"name\": \"value\"`, the value a string or a number.
+fn any_member() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(\\?"([^"\\]{1,64})\\?"\s*:\s*)(\\?"[^"]*?\\?"|-?[0-9][0-9.eE+-]*)"#)
+            .expect("member pattern compiles")
+    })
+}
+
+/// A field written as `name=value` or `name: value` (a form, a query, a log
+/// line, YAML).
+fn any_field() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\b([A-Za-z][A-Za-z0-9_-]{0,63})(\s*[=:]\s*)([^\s&,;"'<>{}\[\]]+)"#)
+            .expect("field pattern compiles")
+    })
+}
+
+/// The output of a command run with a card, after [`scrub_body`]. A command's
+/// output has no shape to go by: a JSON record may be one of several in a
+/// stream (`{...}\n{...}`), inside a log line, or escaped in a string, where
+/// the structural pass, which needs one JSON document, never sees it. So
+/// every member or field named like a security code or an expiry, **and any
+/// named `code`**, has its value redacted wherever it is in the text. That
+/// takes out more than a card's values (an exit `code`, say); it is applied
+/// only to the output of a run that used a card, where nothing less can be
+/// checked.
+pub fn scrub_card_run_text(text: &str) -> String {
+    let members = any_member().replace_all(text, |c: &regex::Captures<'_>| {
+        if !is_card_run_field(&c[2]) {
+            return c[0].to_string();
+        }
+        let quote = if c[3].starts_with('\\') { "\\\"" } else { "\"" };
+        format!("{}{quote}{REDACTED}{quote}", &c[1])
+    });
+    any_field()
+        .replace_all(&members, |c: &regex::Captures<'_>| {
+            if is_card_run_field(&c[1]) {
+                format!("{}{}{REDACTED}", &c[1], &c[2])
+            } else {
+                c[0].to_string()
+            }
+        })
+        .into_owned()
+}
+
 /// Does the text hold a card-number-like sequence: one the card scrub would
 /// redact?
 pub fn contains_card_number(text: &str) -> bool {

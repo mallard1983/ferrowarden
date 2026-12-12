@@ -272,9 +272,8 @@ pub struct Config {
     pub ssh: SshConfig,
 }
 
-/// `[ssh]`: the SSH targets agents can run commands on. SSH execution is not
-/// available yet (#17); targets can be defined and managed, and nothing runs
-/// on them.
+/// `[ssh]`: the SSH targets agents can run commands on, through
+/// `POST /v1/ssh/exec`.
 #[derive(Debug, Deserialize, Clone, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct SshConfig {

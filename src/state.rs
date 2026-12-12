@@ -107,8 +107,6 @@ pub struct AppState {
     /// The plans that runs of `makes_bind_file` rules made, which a
     /// `bind_file` rule's approval binds to (docs/design/ssh-v0.5.0.md,
     /// "Approving a plan"). In memory only: a restart empties it.
-    // Read by the approval of a `bind_file` request (#99); not wired yet.
-    #[allow(dead_code)]
     pub plans: Arc<crate::ssh::plans::PlanStore>,
 
     /// The approvers, whose one-time code an approval through the admin API
@@ -116,8 +114,8 @@ pub struct AppState {
     /// (docs/read-write-credentials.md).
     pub approvers: Arc<crate::approvers::ApproverStore>,
     /// The SSH targets agents can name (docs/design/ssh-v0.5.0.md): those of
-    /// the configuration file and those made through the admin API. SSH
-    /// execution is not available yet, so nothing uses them but the admin API.
+    /// the configuration file and those made through the admin API.
+    /// Commands run on them through `POST /v1/ssh/exec`.
     pub ssh_targets: Arc<crate::ssh::targets::TargetStore>,
     pub approver_lockouts: Arc<std::sync::Mutex<crate::ui::lockout::Lockouts>>,
 

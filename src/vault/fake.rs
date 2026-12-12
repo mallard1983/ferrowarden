@@ -143,6 +143,14 @@ impl FakeVault {
         id
     }
 
+    /// Hold exactly the items of `map`, as a sync that then published `map`
+    /// would have left the vault: for a test that writes the credential map
+    /// itself, so that what the fake serves with each value (its approval
+    /// setting) is what the map says.
+    pub fn show(&self, map: &CredentialMap) {
+        *self.items.lock().unwrap() = map.clone();
+    }
+
     /// Change the entry of item `id` as shown in listings.
     pub fn edit_item(&self, id: &str, change: impl FnOnce(&mut CredentialEntry)) {
         let mut items = self.items.lock().unwrap();
@@ -352,6 +360,29 @@ impl FakeVault {
     }
 }
 
+impl FakeVault {
+    /// The approval setting of item `id` as the fake lists it now, which is
+    /// what it serves: a value read carries it, like a real backend's read.
+    fn access_of(&self, id: &str) -> super::ItemAccess {
+        self.items
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .find(|e| e.id == id)
+            .map_or(
+                super::ItemAccess {
+                    approval_required: false,
+                    approval_cap: super::model::ApprovalCap::Absent,
+                },
+                |e| super::ItemAccess {
+                    approval_required: e.approval_required,
+                    approval_cap: e.approval_cap,
+                },
+            )
+    }
+}
+
 impl Vault for FakeVault {
     fn name(&self) -> &'static str {
         "native"
@@ -424,16 +455,10 @@ impl Vault for FakeVault {
         self.ssh_key_reads.fetch_add(1, Ordering::SeqCst);
         // What the fake lists is what it serves: the approval setting comes
         // from the item's entry as it is now, like a real backend's read.
-        let (approval_required, approval_cap) = self
-            .items
-            .lock()
-            .unwrap()
-            .values()
-            .flatten()
-            .find(|e| e.id == id)
-            .map_or((false, super::model::ApprovalCap::Absent), |e| {
-                (e.approval_required, e.approval_cap)
-            });
+        let super::ItemAccess {
+            approval_required,
+            approval_cap,
+        } = self.access_of(id);
         let values = self.values.lock().unwrap();
         let get = |key: &'static str| values.get(&(id.to_string(), key));
         match get("ssh_private") {
@@ -447,8 +472,9 @@ impl Vault for FakeVault {
         }
     }
 
-    async fn get_value(&self, which: Builtin, id: &str, _: &str) -> FerroResult<Zeroizing<String>> {
+    async fn read_value(&self, which: Builtin, id: &str, _: &str) -> FerroResult<super::ValueRead> {
         self.value_reads.fetch_add(1, Ordering::SeqCst);
+        let access = self.access_of(id);
         let key = match which {
             Builtin::Next => "next",
             Builtin::Password => "password",
@@ -461,11 +487,14 @@ impl Vault for FakeVault {
             .lock()
             .unwrap()
             .get(&(id.to_string(), key))
-            .map(|v| Zeroizing::new(v.clone()))
+            .map(|v| super::ValueRead {
+                value: Zeroizing::new(v.clone()),
+                access,
+            })
             .ok_or(FerroError::VaultUnavailable)
     }
 
-    async fn get_field(&self, _: &str, _: &str, _: &str) -> FerroResult<Zeroizing<String>> {
+    async fn read_field(&self, _: &str, _: &str, _: &str) -> FerroResult<super::ValueRead> {
         self.value_reads.fetch_add(1, Ordering::SeqCst);
         Err(FerroError::VaultUnavailable)
     }

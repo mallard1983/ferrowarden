@@ -297,3 +297,40 @@ async fn a_login_the_server_cannot_answer_is_unavailable_and_a_vault_with_no_api
     let err = NativeVault::new(&h.config).err().expect("refused");
     assert!(matches!(err, FerroError::Config(_)), "{err:?}");
 }
+
+/// The credential map refuses an item with re-prompt on, but a request may
+/// have been checked before a sync turned it on: the value read itself
+/// refuses it, by the cipher it would decrypt, before anything is decrypted.
+#[tokio::test]
+async fn a_value_of_an_item_that_became_a_re_prompt_item_is_not_read() {
+    let h = managed_harness("Ferrowarden managed").await;
+    h.vault.unlock(pw()).await.unwrap();
+    assert!(h
+        .vault
+        .read_value(Builtin::Password, "c3", "orgitem")
+        .await
+        .is_ok());
+    {
+        let mut m = h.mock.lock().unwrap();
+        for c in &mut m.ciphers {
+            if c["id"] == "c3" {
+                c["reprompt"] = json!(1);
+            }
+        }
+        // The vault changed: the next sync fetches it.
+        m.revision += 1;
+    }
+    h.vault.sync().await.unwrap();
+    let err = h
+        .vault
+        .read_value(Builtin::Password, "c3", "orgitem")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FerroError::RepromptRequired(_)), "{err:?}");
+    let err = h
+        .vault
+        .read_field("c3", "any", "orgitem")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FerroError::RepromptRequired(_)), "{err:?}");
+}

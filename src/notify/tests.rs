@@ -769,7 +769,7 @@ fn a_command_refused_by_the_container_gate_notifies_as_blocked_and_says_nothing_
         Reason::SshPathProtected,
         Reason::SshNoRule,
         Reason::SshNoPlan,
-        Reason::SshNotAvailable,
+        Reason::SshRuleNeedsWriteKey,
     ] {
         let other = SecurityEvent::new(Action::SshExec)
             .outcome(Outcome::Failure)
@@ -3042,8 +3042,6 @@ fn an_ssh_prompt_names_the_target_rule_and_profile_and_never_the_command() {
             "program systemctl",
             "profile deploy",
             "docker1_ssh_rw",
-            "cannot run SSH commands yet",
-            "ssh_not_available",
             "Approval c3NoYXBwcm92YWwxMjM0NQ",
             link,
         ] {

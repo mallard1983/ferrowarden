@@ -21,7 +21,8 @@ use crate::proxy::scrub::{cards, Secret};
 use crate::proxy::substitute::HostRules as SessionHostRules;
 use crate::proxy::{
     check_credentials, fetch_credentials, render_response, send_request, substitute_json,
-    substitute_str, zeroize_json, CredentialPlan, ForwardLimits, HostRules,
+    substitute_str, zeroize_json, Budget, CredentialPlan, ForwardLimits, HostRules,
+    FORWARD_SUBSTITUTED_MAX,
 };
 use crate::sessions::{self, Capture, CaptureSpec, Inherited, Origin, Owner, SessionSource};
 use crate::state::{AgentKey, AppState};
@@ -711,8 +712,11 @@ async fn run_forward(
 
     let values = fetch_credentials(&plan, &*state.vault).await?;
 
+    // Every substitution of the request (URL, headers, body) draws on one
+    // budget, checked before anything is allocated.
+    let mut budget = Budget::new(FORWARD_SUBSTITUTED_MAX);
     // URL: substitute, then require the scheme/host/port to be unchanged.
-    let subst_url = substitute_str(&req.url, &values, &session_values);
+    let subst_url = substitute_str(&req.url, &values, &session_values, &mut budget)?;
     let subst_target = Url::parse(subst_url.as_str()).map_err(|_| {
         FerroError::InvalidTargetUrl("URL is invalid after credential substitution".to_string())
     })?;
@@ -736,7 +740,15 @@ async fn run_forward(
                 .forbidden_in_values()
                 .into_iter()
                 .all(|(placeholder, forbidden)| {
-                    !substitute_str(placeholder, &values, &session_values).contains(forbidden)
+                    // One placeholder alone, on a budget of its own: a check,
+                    // not part of what is sent.
+                    substitute_str(
+                        placeholder,
+                        &values,
+                        &session_values,
+                        &mut Budget::new(FORWARD_SUBSTITUTED_MAX),
+                    )
+                    .is_ok_and(|value| !value.contains(forbidden))
                 })
     });
     if !same_shape {
@@ -747,7 +759,10 @@ async fn run_forward(
 
     let mut subst_headers: ZeroizingHeaders = HashMap::new();
     for (k, v) in &req.headers {
-        subst_headers.insert(k.clone(), substitute_str(v, &values, &session_values));
+        subst_headers.insert(
+            k.clone(),
+            substitute_str(v, &values, &session_values, &mut budget)?,
+        );
     }
 
     // Body: a JSON string is sent as raw text; anything else is sent as JSON
@@ -755,9 +770,9 @@ async fn run_forward(
     // serialized text, so values are escaped correctly).
     let subst_body: Option<Zeroizing<String>> = match &req.body {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(substitute_str(s, &values, &session_values)),
+        Some(Value::String(s)) => Some(substitute_str(s, &values, &session_values, &mut budget)?),
         Some(other) => {
-            let mut v = substitute_json(other, &values, &session_values)?;
+            let mut v = substitute_json(other, &values, &session_values, &mut budget)?;
             // Written into a buffer that is wiped on drop and sized up front
             // (the serialized text is about as long as the strings in it).
             let written = crate::secret_buf::json_bytes(&v, 2 * json_size_hint(&v) + 64);

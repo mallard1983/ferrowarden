@@ -8,9 +8,9 @@
 //! `ferrowarden_approval`. `POST /v1/ssh/exec` records it in the request's
 //! event and, when it says the request needs approval, holds the request at
 //! the approval gate ([`crate::approvals::gate_ssh`], kind `ssh_exec`) before
-//! anything else. A request that passes the gate (or needed none) still ends
-//! in `ssh_not_available`: nothing runs until #97 and #98, so a one-shot
-//! approval is used up by a request that is then refused (a grant is not).
+//! anything else. A request that passes the gate (or needed none) is run; a
+//! one-shot approval is used up by the request that passes the gate with it,
+//! whatever the run then does (a grant is not).
 //!
 //! This module also makes what the gate needs of a request: the
 //! [`SshDetail`] a human decides on ([`detail`]) and the fingerprint of a
@@ -40,7 +40,7 @@
 //! through the key item's `vault_field` reason. Neither source can exempt an
 //! item from the other ([`crate::approvals::required_items`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -105,11 +105,22 @@ impl Decision {
 /// `policy`. `vault_field` maps **every** credential of the request (the key
 /// item, the items of stdin, the items of the profile) to whether its vault
 /// item carries the `ferrowarden_approval` field, as the credential map
-/// says; the map alone is read, no value is fetched.
-pub fn decide(kind: Kind, policy: &KeyPolicy, vault_field: &BTreeMap<String, bool>) -> Decision {
+/// says; the map alone is read, no value is fetched. `cards` are the card
+/// items of stdin and of the profile: each needs approval on **every use**
+/// (the reason `every_use`), whatever else is said about it, as for a forward.
+pub fn decide(
+    kind: Kind,
+    policy: &KeyPolicy,
+    vault_field: &BTreeMap<String, bool>,
+    cards: &BTreeSet<String>,
+) -> Decision {
+    let mut required = required_items(policy, vault_field);
+    for item in cards {
+        required.entry(item.clone()).or_default().every_use = true;
+    }
     Decision {
         write_rule: kind == Kind::Write,
-        needs: needs(&required_items(policy, vault_field)),
+        needs: needs(&required),
     }
 }
 

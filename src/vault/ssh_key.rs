@@ -173,15 +173,49 @@ pub fn ssh_key_access(
 /// caller plans again and runs approval again. When they agree the key is
 /// returned, but that only says the plan was current: approval itself still
 /// applies to each use of the key, which is the gate's job in #19.
-// Called by the SSH exec path once the rule engine lets a command through
-// (#19); `POST /v1/ssh/exec` refuses every request before that, so nothing
-// outside the tests reads a key yet.
-#[allow(dead_code)]
 pub async fn ssh_key<V: Vault + ?Sized>(
     vault: &V,
     credentials: &CredentialMap,
     name: &str,
 ) -> Result<SshKeyMaterial, SshKeyError> {
+    let (access, text) = read_text(vault, credentials, name).await?;
+    let key = parse(name, &text)?;
+    Ok(SshKeyMaterial {
+        key,
+        access,
+        item: name.to_string(),
+    })
+}
+
+/// The private key of the SSH key item `name`, as the text the wrapper loads
+/// into its `ssh-agent` (a profile's `git_key`): OpenSSH format, line endings
+/// as `\n`, one newline at the end. It is read and refused exactly as
+/// [`ssh_key`] does, the item's key must parse (so a passphrase-protected or
+/// unreadable one is refused here and not by the wrapper), and the same
+/// check that the item's approval setting is still the one the caller
+/// planned on applies. The text is a secret: wiped when dropped, and in no
+/// error.
+pub async fn git_key<V: Vault + ?Sized>(
+    vault: &V,
+    credentials: &CredentialMap,
+    name: &str,
+) -> Result<Zeroizing<Vec<u8>>, SshKeyError> {
+    let (_, text) = read_text(vault, credentials, name).await?;
+    parse(name, &text)?;
+    let normal = Zeroizing::new(text.private.replace("\r\n", "\n"));
+    let mut out = Zeroizing::new(Vec::with_capacity(normal.trim().len() + 1));
+    out.extend_from_slice(normal.trim().as_bytes());
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// Read the text of the key of item `name`, and the access the backend found
+/// in the same read, refusing when it is not the access `credentials` says.
+async fn read_text<V: Vault + ?Sized>(
+    vault: &V,
+    credentials: &CredentialMap,
+    name: &str,
+) -> Result<(SshKeyAccess, SshKeyText), SshKeyError> {
     let planned = ssh_key_access(credentials, name)?;
     let text = match vault.get_ssh_key(&planned.id, name).await {
         Ok(text) => text,
@@ -202,12 +236,7 @@ pub async fn ssh_key<V: Vault + ?Sized>(
     if access != planned {
         return Err(SshKeyError::AccessChanged(name.to_string()));
     }
-    let key = parse(name, &text)?;
-    Ok(SshKeyMaterial {
-        key,
-        access,
-        item: name.to_string(),
-    })
+    Ok((access, text))
 }
 
 /// Parse an item's SSH key: an OpenSSH private key without a passphrase,

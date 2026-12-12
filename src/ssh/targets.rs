@@ -62,8 +62,8 @@
 //! profile refuses does). The `PATCH` of any of them replaces the whole
 //! list (for `profiles`, the whole map).
 //!
-//! SSH execution itself is not available yet: targets can be defined and
-//! listed, and nothing runs on them until `POST /v1/ssh/exec` (#17).
+//! Commands run on a target through `POST /v1/ssh/exec`
+//! ([`crate::api::ssh_exec`]).
 
 use std::collections::BTreeMap;
 use std::io;

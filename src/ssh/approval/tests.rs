@@ -12,6 +12,11 @@ fn policy(approval: &[&str]) -> KeyPolicy {
     }
 }
 
+/// `decide` for a request with no card.
+fn decide(kind: Kind, policy: &KeyPolicy, vault_field: &BTreeMap<String, bool>) -> Decision {
+    super::decide(kind, policy, vault_field, &BTreeSet::new())
+}
+
 fn fields(items: &[(&str, bool)]) -> BTreeMap<String, bool> {
     items.iter().map(|(i, f)| (i.to_string(), *f)).collect()
 }
@@ -456,4 +461,35 @@ fn the_plan_is_shown_with_the_argv_of_a_one_shot_and_a_grant_keeps_neither() {
         .to_json()
         .get("plan")
         .is_none());
+}
+
+#[test]
+fn a_card_in_a_read_rule_needs_approval_on_every_use() {
+    let cards: BTreeSet<String> = ["visa".to_string()].into();
+    let d = super::decide(
+        Kind::Read,
+        &policy(&[]),
+        &fields(&[("key", false), ("visa", false)]),
+        &cards,
+    );
+    assert!(!d.write_rule && d.required());
+    assert_eq!(
+        d.needs_json(usize::MAX).0,
+        [json!({ "credential": "visa", "reasons": ["every_use"] })]
+    );
+}
+
+#[test]
+fn a_card_keeps_its_other_reasons_beside_every_use() {
+    let cards: BTreeSet<String> = ["visa".to_string()].into();
+    let d = super::decide(
+        Kind::Read,
+        &policy(&["visa"]),
+        &fields(&[("visa", true)]),
+        &cards,
+    );
+    assert_eq!(
+        d.needs_json(usize::MAX).0,
+        [json!({ "credential": "visa", "reasons": ["vault_field", "key_policy", "every_use"] })]
+    );
 }

@@ -36,6 +36,7 @@ pub mod frame;
 pub mod plans;
 pub mod profiles;
 pub mod rules;
+pub mod run_request;
 pub mod targets;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -566,5 +567,7 @@ fn completed(profile: Profile, class: TargetClass, negotiated: &Negotiated) {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod test_wrapper;
 #[cfg(test)]
 mod tests;

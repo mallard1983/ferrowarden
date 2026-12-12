@@ -190,10 +190,20 @@ impl ExecProfile {
         self.spec.clone()
     }
 
-    // Read by the run path (#98), which sends them to the target.
-    #[allow(dead_code)]
+    /// The working directory of a run with this profile, if it names one.
     pub fn cwd(&self) -> Option<&str> {
         self.spec.cwd.as_deref()
+    }
+
+    /// The variables to set, by name: each value is a template that may hold
+    /// `{{vault:...}}` placeholders ([`Self::placeholders`] lists them).
+    pub fn env(&self) -> &BTreeMap<String, String> {
+        &self.spec.env
+    }
+
+    /// The variables that are always set to a literal.
+    pub fn pin_env_set(&self) -> &BTreeMap<String, String> {
+        &self.spec.pin_env.set
     }
 
     /// The name of the vault item holding the profile's git key, if any.

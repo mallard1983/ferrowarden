@@ -142,8 +142,6 @@ impl PlanStore {
     /// `makes_bind_file` and the wrapper returned the hash of the file. Any
     /// earlier record of the same host, port and path is replaced. At
     /// [`MAX_PLANS`] records, the oldest goes.
-    // Called by the run path (#17); until then only the tests call it.
-    #[allow(dead_code)]
     pub fn record(
         &self,
         target: &Target,

@@ -67,6 +67,7 @@ async fn setup(tweak: impl FnOnce(&mut Config)) -> S {
             e.approval_cap = cap;
             creds.insert(name.to_string(), vec![e]);
         }
+        fake(&state).show(&creds);
     }
     for (name, _, _) in ITEMS {
         fake(&state).set_password(&format!("id_{name}"), &crate::test_values::random_secret());
@@ -161,6 +162,9 @@ impl S {
     async fn edit_item(&self, name: &str, f: impl FnOnce(&mut CredentialEntry)) {
         let mut creds = self.state.credentials.write().await;
         f(&mut creds.get_mut(name).unwrap()[0]);
+        // A change made in the vault and published by a sync: the vault holds
+        // it too.
+        fake(&self.state).show(&creds);
     }
 }
 

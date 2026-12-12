@@ -504,12 +504,12 @@ pub enum Reason {
     SshTargetChanged,
     SshTargetDisabled,
     KeyChanged,
-    SshNotAvailable,
     SshCommandForbidden,
     SshPathProtected,
     ProtectedContainer,
     SshNoRule,
     SshNoPlan,
+    SshRuleNeedsWriteKey,
     SshRefused,
     SshFailed,
 }
@@ -581,12 +581,12 @@ impl Reason {
         Reason::SshTargetChanged,
         Reason::SshTargetDisabled,
         Reason::KeyChanged,
-        Reason::SshNotAvailable,
         Reason::SshCommandForbidden,
         Reason::SshPathProtected,
         Reason::ProtectedContainer,
         Reason::SshNoRule,
         Reason::SshNoPlan,
+        Reason::SshRuleNeedsWriteKey,
         Reason::SshRefused,
         Reason::SshFailed,
     ];
@@ -657,12 +657,12 @@ impl Reason {
             Reason::SshTargetChanged => "ssh_target_changed",
             Reason::SshTargetDisabled => "ssh_target_disabled",
             Reason::KeyChanged => "key_changed",
-            Reason::SshNotAvailable => "ssh_not_available",
             Reason::SshCommandForbidden => "ssh_command_forbidden",
             Reason::SshPathProtected => "ssh_path_protected",
             Reason::ProtectedContainer => "protected_container",
             Reason::SshNoRule => "ssh_no_rule",
             Reason::SshNoPlan => "ssh_no_plan",
+            Reason::SshRuleNeedsWriteKey => "ssh_rule_needs_write_key",
             Reason::SshRefused => "ssh_refused",
             Reason::SshFailed => "ssh_failed",
         }
@@ -703,7 +703,6 @@ impl Reason {
                 | Reason::CredentialNotManaged
                 | Reason::SecondFactorMissing
                 | Reason::NotAuthorized
-                | Reason::SshNotAvailable
                 | Reason::SshCommandForbidden
                 | Reason::SshPathProtected
                 | Reason::ProtectedContainer
@@ -790,9 +789,6 @@ impl Reason {
             Reason::KeyChanged => {
                 "the agent key was revoked or its policy changed while the request was being checked"
             }
-            Reason::SshNotAvailable => {
-                "SSH execution is not available yet (it needs the hard gate and the exec wrapper)"
-            }
             Reason::SshCommandForbidden => {
                 "the command is one of the forms Ferrowarden never allows, whatever the rules say"
             }
@@ -803,6 +799,9 @@ impl Reason {
             Reason::SshNoRule => "no rule of the SSH target allows the command",
             Reason::SshNoPlan => {
                 "no plan was recorded for the bind file of the rule that matched, or the target that made it has changed"
+            }
+            Reason::SshRuleNeedsWriteKey => {
+                "the rule that matched is a write rule, and the key of the SSH target is a read key"
             }
             Reason::SshRefused => "the wrapper on the target ran nothing",
             Reason::SshFailed => "the SSH run could not be made or finished",
@@ -877,12 +876,12 @@ impl From<&FerroError> for Reason {
             }
             FerroError::AgentKeyChanged => Reason::KeyChanged,
             FerroError::SshTargetsBusy | FerroError::ShuttingDown => Reason::InternalError,
-            FerroError::SshNotAvailable => Reason::SshNotAvailable,
             FerroError::SshCommandForbidden(_) => Reason::SshCommandForbidden,
             FerroError::SshPathProtected => Reason::SshPathProtected,
             FerroError::SshProtectedContainer => Reason::ProtectedContainer,
             FerroError::SshNoRule(_) => Reason::SshNoRule,
             FerroError::SshNoPlan(_) => Reason::SshNoPlan,
+            FerroError::SshRuleNeedsWriteKey(_) => Reason::SshRuleNeedsWriteKey,
             FerroError::SshPlaceholderInArgv => Reason::InvalidRequest,
             FerroError::SshRefused { .. } => Reason::SshRefused,
             FerroError::SshFailed(_) => Reason::SshFailed,

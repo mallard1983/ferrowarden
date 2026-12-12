@@ -10,6 +10,31 @@ fn rules(enforce_hosts: bool) -> HostRules {
 use crate::vault::model::FieldInfo;
 use serde_json::json;
 
+/// [`substitute_str`] on a budget no test reaches.
+fn sub_str(input: &str, values: &ResolvedValues, sessions: &SessionValues) -> Zeroizing<String> {
+    substitute_str(
+        input,
+        values,
+        sessions,
+        &mut Budget::new(FORWARD_SUBSTITUTED_MAX),
+    )
+    .unwrap()
+}
+
+/// [`substitute_json`] on a budget no test reaches.
+fn sub_json(
+    value: &Value,
+    values: &ResolvedValues,
+    sessions: &SessionValues,
+) -> FerroResult<Value> {
+    substitute_json(
+        value,
+        values,
+        sessions,
+        &mut Budget::new(FORWARD_SUBSTITUTED_MAX),
+    )
+}
+
 /// Check then fetch, as the forward path does: fails before fetching any
 /// value if any check fails.
 async fn resolve_credentials<V: Vault + ?Sized>(
@@ -60,7 +85,7 @@ fn substitute_str_replaces_all_occurrences_and_selectors() {
         (ph("t", Selector::Password), "SECRET"),
         (ph("a b", Selector::Username), "USER"),
     ]);
-    let out = substitute_str(
+    let out = sub_str(
         "a {{vault:t}} b {{vault:t:password}} u={{vault:'a b':username}}",
         &v,
         &SessionValues::new(),
@@ -71,7 +96,7 @@ fn substitute_str_replaces_all_occurrences_and_selectors() {
 #[test]
 fn substitute_json_escapes_special_characters() {
     let v = values(&[(ph("pw", Selector::Password), r#"pa"ss\word"#)]);
-    let mut out = substitute_json(
+    let mut out = sub_json(
         &json!({"password": "{{vault:pw}}", "n": 5}),
         &v,
         &SessionValues::new(),
@@ -86,7 +111,7 @@ fn substitute_json_escapes_special_characters() {
 
 #[test]
 fn substitute_no_placeholders_returns_input() {
-    let out = substitute_str(
+    let out = sub_str(
         "no placeholders here",
         &ResolvedValues::new(),
         &SessionValues::new(),
@@ -99,7 +124,7 @@ fn sessions_are_substituted_next_to_vault_values_in_strings_and_json() {
     let v = values(&[(ph("t", Selector::Password), "SECRET")]);
     let mut sessions = SessionValues::new();
     sessions.insert("login".to_string(), Zeroizing::new("tok\"en".to_string()));
-    let out = substitute_str(
+    let out = sub_str(
         "{{vault:t}}/{{session:login}}/{{session:other}}",
         &v,
         &sessions,
@@ -107,7 +132,7 @@ fn sessions_are_substituted_next_to_vault_values_in_strings_and_json() {
     // A session that is not in the map is left as it is (the caller checks first).
     assert_eq!(out.as_str(), "SECRET/tok\"en/{{session:other}}");
 
-    let mut out = substitute_json(
+    let mut out = sub_json(
         &json!({"{{session:login}}": "Bearer {{session:login}}"}),
         &v,
         &sessions,
@@ -121,8 +146,7 @@ fn sessions_are_substituted_next_to_vault_values_in_strings_and_json() {
     // Two names that become the same are refused, without either name.
     let mut sessions = SessionValues::new();
     sessions.insert("login".to_string(), Zeroizing::new("token".to_string()));
-    let e =
-        substitute_json(&json!({"{{session:login}}": 1, "token": 2}), &v, &sessions).unwrap_err();
+    let e = sub_json(&json!({"{{session:login}}": 1, "token": 2}), &v, &sessions).unwrap_err();
     assert!(
         matches!(&e, FerroError::InvalidRequest(m) if !m.contains("token")),
         "{e}"
@@ -532,7 +556,7 @@ async fn next_is_substituted_with_its_own_value_and_the_password_with_its() {
     let values = resolve_credentials(&set, &creds, &url("https://a.example/"), true, &vault)
         .await
         .unwrap();
-    let out = substitute_str(
+    let out = sub_str(
         "old={{vault:svc}} new={{vault:svc:next}}",
         &values,
         &SessionValues::new(),
@@ -772,7 +796,7 @@ fn a_substituted_string_is_built_without_growing() {
     // left behind unwiped.
     let long = crate::test_values::random_secret().repeat(20);
     let v = values(&[(ph("t", Selector::Password), long.as_str())]);
-    let out = substitute_str("Bearer {{vault:t}}!", &v, &SessionValues::new());
+    let out = sub_str("Bearer {{vault:t}}!", &v, &SessionValues::new());
     assert!(out.as_str() == format!("Bearer {long}!"));
     assert_eq!(out.capacity(), out.len());
 }
@@ -830,7 +854,7 @@ fn an_item_name_with_no_entries_is_unknown() {
 #[test]
 fn placeholders_are_substituted_inside_arrays_at_any_depth() {
     let v = values(&[(ph("pw", Selector::Password), r#"pa"ss\word"#)]);
-    let mut out = substitute_json(
+    let mut out = sub_json(
         &json!({"list": ["{{vault:pw}}", ["x-{{vault:pw}}", 3], {"k": "{{vault:pw}}"}], "n": null}),
         &v,
         &SessionValues::new(),
@@ -846,11 +870,85 @@ fn placeholders_are_substituted_inside_arrays_at_any_depth() {
 #[test]
 fn a_name_clash_inside_an_array_is_still_refused() {
     let v = values(&[(ph("n", Selector::Username), "same")]);
-    let err = substitute_json(
+    let err = sub_json(
         &json!([{"same": 1, "{{vault:n:username}}": 2}]),
         &v,
         &SessionValues::new(),
     )
     .unwrap_err();
     assert!(matches!(err, FerroError::InvalidRequest(_)), "{err:?}");
+}
+
+// ── What a fetch checks, and what substitution may take ──────────────────────
+
+/// A sync replaces the backend's copy before it publishes the credential map:
+/// a request checked against the old map while its item came to need
+/// approval gets no value, and the caller is told to refresh.
+#[tokio::test]
+async fn a_value_whose_item_came_to_need_approval_after_the_check_is_not_returned() {
+    use crate::vault::fake::FakeVault;
+    let vault = FakeVault::default();
+    let id = vault.add_item_with("svc", |_| {});
+    vault.set_password(&id, &crate::test_values::random_secret());
+    let creds = vault.list_credentials().await.unwrap().map;
+    let set: BTreeSet<Placeholder> = [ph("svc", Selector::Password)].into();
+    let plan = check_credentials(&set, &creds, &url("https://a.example/"), rules(true)).unwrap();
+    assert_eq!(plan.approval_fields().get("svc"), Some(&false));
+
+    // Unchanged: the value is returned.
+    assert!(fetch_credentials(&plan, &vault).await.is_ok());
+
+    // Changed in the backend, the map not yet published: refused.
+    vault.edit_item(&id, |e| e.approval_required = true);
+    let err = fetch_credentials(&plan, &vault).await.unwrap_err();
+    assert!(matches!(err, FerroError::CredentialChanged(_)), "{err:?}");
+
+    // A cap that changed is a change too.
+    vault.edit_item(&id, |e| {
+        e.approval_required = false;
+        e.approval_cap = crate::vault::model::ApprovalCap::Minutes(5);
+    });
+    let err = fetch_credentials(&plan, &vault).await.unwrap_err();
+    assert!(matches!(err, FerroError::CredentialChanged(_)), "{err:?}");
+}
+
+fn long_value(len: usize) -> ResolvedValues {
+    values(&[(ph("x", Selector::Password), &"v".repeat(len))])
+}
+
+/// A short text that repeats a long value would ask for far more memory than
+/// it is: the length is taken from the budget before anything is allocated.
+#[test]
+fn a_substitution_past_its_budget_is_refused_before_it_is_allocated() {
+    let values = long_value(4096);
+    let input = "{{vault:x}}".repeat(1000); // 11 000 bytes in, 4 096 000 out
+    let mut budget = Budget::new(1024 * 1024);
+    let err = substitute_str(&input, &values, &SessionValues::new(), &mut budget).unwrap_err();
+    assert!(matches!(err, FerroError::InvalidRequest(_)), "{err:?}");
+
+    // Within the budget it is substituted as before, and takes its length.
+    let mut budget = Budget::new(8192);
+    let out = substitute_str("a{{vault:x}}b", &values, &SessionValues::new(), &mut budget).unwrap();
+    assert_eq!(out.len(), 4098);
+    assert_eq!(out.as_str(), format!("a{}b", "v".repeat(4096)));
+    // What is left is shared by the next substitution of the same request.
+    let err =
+        substitute_str("{{vault:x}}", &values, &SessionValues::new(), &mut budget).unwrap_err();
+    assert!(matches!(err, FerroError::InvalidRequest(_)), "{err:?}");
+}
+
+/// The strings of a JSON body draw on one budget: many small strings that
+/// each fit are refused together.
+#[test]
+fn a_json_body_shares_one_budget_across_its_strings() {
+    let values = long_value(1000);
+    let body = json!({"a": "{{vault:x}}", "b": ["{{vault:x}}", "{{vault:x}}"]});
+    let mut budget = Budget::new(2500);
+    let err = substitute_json(&body, &values, &SessionValues::new(), &mut budget).unwrap_err();
+    assert!(matches!(err, FerroError::InvalidRequest(_)), "{err:?}");
+
+    let mut budget = Budget::new(4000);
+    let mut out = substitute_json(&body, &values, &SessionValues::new(), &mut budget).unwrap();
+    assert_eq!(out["b"][1].as_str().map(str::len), Some(1000));
+    zeroize_json(&mut out);
 }

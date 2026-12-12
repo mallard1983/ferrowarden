@@ -268,3 +268,83 @@ async fn access_that_changed_since_the_map_was_planned_refuses_the_read() {
         Err(SshKeyError::AccessChanged(_))
     ));
 }
+
+// ── The git key ───────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_git_key_is_the_items_private_key_as_openssh_text() {
+    let vault = FakeVault::default();
+    let key = generate(Algorithm::Ed25519);
+    let id = vault.add_item_with("git_deploy", |e| {
+        e.kind = ItemKind::SshKey;
+        e.uris.clear();
+    });
+    // Line endings and padding as a writer might leave them.
+    let stored = format!("\r\n  {}  \r\n", openssh(&key).replace('\n', "\r\n"));
+    vault.set_ssh_key(&id, &stored, Some(&public_line(&key)));
+    let map = vault.list_credentials().await.unwrap().map;
+
+    let text = git_key(&vault, &map, "git_deploy").await.unwrap();
+    assert_eq!(&text[..], openssh(&key).as_bytes());
+    assert!(PrivateKey::from_openssh(&text[..]).is_ok());
+    // A key, not a placeholder: no built-in value was read.
+    assert_eq!(vault.value_reads(), 0);
+}
+
+#[tokio::test]
+async fn an_item_that_is_not_a_usable_ssh_key_is_not_a_git_key() {
+    let vault = FakeVault::default();
+    let marker = crate::test_values::random_secret();
+    let key = generate(Algorithm::Ed25519);
+    let mut reprompt = CredentialEntry::ssh_key("p");
+    reprompt.reprompt = true;
+    vault.set_ssh_key("enc", &passphrase_protected(&key), None);
+    vault.set_ssh_key("junk", &marker, None);
+    let map = map_of(vec![
+        ("login", CredentialEntry::login("l", &["https://a.example"])),
+        ("reprompt", reprompt),
+        ("enc", CredentialEntry::ssh_key("enc")),
+        ("junk", CredentialEntry::ssh_key("junk")),
+        ("empty", CredentialEntry::ssh_key("empty")),
+    ]);
+    assert!(matches!(
+        git_key(&vault, &map, "missing").await,
+        Err(SshKeyError::NotFound(_))
+    ));
+    assert!(matches!(
+        git_key(&vault, &map, "login").await,
+        Err(SshKeyError::NotSshKey(_))
+    ));
+    assert!(matches!(
+        git_key(&vault, &map, "reprompt").await,
+        Err(SshKeyError::Reprompt(_))
+    ));
+    assert!(matches!(
+        git_key(&vault, &map, "enc").await,
+        Err(SshKeyError::Encrypted(_))
+    ));
+    assert!(matches!(
+        git_key(&vault, &map, "empty").await,
+        Err(SshKeyError::NoPrivateKey(_))
+    ));
+    let err = git_key(&vault, &map, "junk").await.unwrap_err();
+    assert!(matches!(err, SshKeyError::Unreadable(_)), "{err}");
+    assert!(!err.to_string().contains(&marker));
+}
+
+#[tokio::test]
+async fn a_git_key_whose_access_changed_since_the_plan_is_not_read() {
+    let vault = FakeVault::default();
+    let key = generate(Algorithm::Ed25519);
+    let id = vault.add_item_with("git_deploy", |e| {
+        e.kind = ItemKind::SshKey;
+        e.uris.clear();
+    });
+    vault.set_ssh_key(&id, &openssh(&key), None);
+    let planned = vault.list_credentials().await.unwrap().map;
+    vault.edit_item(&id, |e| e.approval_required = true);
+    assert!(matches!(
+        git_key(&vault, &planned, "git_deploy").await,
+        Err(SshKeyError::AccessChanged(_))
+    ));
+}
