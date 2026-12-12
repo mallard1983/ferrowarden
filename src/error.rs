@@ -250,11 +250,7 @@ pub enum FerroError {
     ShuttingDown,
 
     // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
-    // `ssh_not_available`, `ssh_placeholder_in_argv`, `ssh_refused` and
-    // `ssh_failed`.
-    #[error("SSH execution is not available yet: it needs the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target.")]
-    SshNotAvailable,
-
+    // `ssh_placeholder_in_argv`, `ssh_refused` and `ssh_failed`.
     // The rule engine (#19). Stable codes `ssh_command_forbidden`,
     // `ssh_path_protected`, `protected_container` and `ssh_no_rule`, all 403. None of the messages
     // holds any text of the request's argv: it may hold a secret an agent
@@ -280,6 +276,12 @@ pub enum FerroError {
     // path, which is operator text, like the rule.
     #[error("No plan has been recorded for the bind file of this rule of SSH target {0}: run the rule that makes it first. Nothing was run and nothing was sent to the target.")]
     SshNoPlan(String),
+
+    // A write rule on a target whose SSH key is a read key. Stable code
+    // `ssh_rule_needs_write_key`, 409. The message names the target and never
+    // the key item or the rule.
+    #[error("The rule that matched is a write rule, and the key of SSH target {0} is a read key: ask the operator to give the target a write key, or to mark the rule a read rule. Nothing was run and nothing was sent to the target.")]
+    SshRuleNeedsWriteKey(String),
 
     #[error("A {{{{vault:...}}}} placeholder is not allowed in argv: the arguments of a command are visible to ps, to process auditing and to logs on the target. Put the secret in stdin instead. Nothing was run.")]
     SshPlaceholderInArgv,
@@ -382,12 +384,12 @@ impl FerroError {
             FerroError::AgentKeyChanged => Some("key_changed"),
             FerroError::ShuttingDown => Some("shutting_down"),
             FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
-            FerroError::SshNotAvailable => Some("ssh_not_available"),
             FerroError::SshCommandForbidden(_) => Some("ssh_command_forbidden"),
             FerroError::SshPathProtected => Some("ssh_path_protected"),
             FerroError::SshProtectedContainer => Some("protected_container"),
             FerroError::SshNoRule(_) => Some("ssh_no_rule"),
             FerroError::SshNoPlan(_) => Some("ssh_no_plan"),
+            FerroError::SshRuleNeedsWriteKey(_) => Some("ssh_rule_needs_write_key"),
             FerroError::SshPlaceholderInArgv => Some("ssh_placeholder_in_argv"),
             FerroError::SshRefused { .. } => Some("ssh_refused"),
             FerroError::SshFailed(_) => Some("ssh_failed"),
@@ -429,7 +431,6 @@ impl FerroError {
             // 501: the server does not (yet) do this at all, whatever the
             // key or the request. Not a 403, which would invite a retry with
             // another key or another target.
-            FerroError::SshNotAvailable => (StatusCode::NOT_IMPLEMENTED, self.to_string()),
             FerroError::SshRefused { reason, .. } => (
                 match reason.as_str() {
                     // The target is busy or not settled: try again later.
@@ -495,6 +496,7 @@ impl FerroError {
             | FerroError::SshTargetSuperseded
             | FerroError::SshTargetDisabled
             | FerroError::SshNoPlan(_)
+            | FerroError::SshRuleNeedsWriteKey(_)
             | FerroError::AgentKeyChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),

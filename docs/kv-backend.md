@@ -213,7 +213,7 @@ Then an agent writes `{{vault:'apps/db-admin'}}` for the password, `{{vault:'app
 
 ### SSH keys
 
-A KV secret is an SSH key when its `custom_metadata` has `ferrowarden_kind = ssh_key`. Its data holds the private key in OpenSSH format in the key `private_key`, and may hold its public key in `public_key`. SSH execution itself is not available yet: what exists is the reading of the key (`src/vault/ssh_key.rs`).
+A KV secret is an SSH key when its `custom_metadata` has `ferrowarden_kind = ssh_key`. Its data holds the private key in OpenSSH format in the key `private_key`, and may hold its public key in `public_key`. `POST /v1/ssh/exec` reads it (`src/vault/ssh_key.rs`) for each run of a target whose `key` names it, and for a profile's `git_key`.
 
 ```sh
 P=agents/ssh/docker1_ro

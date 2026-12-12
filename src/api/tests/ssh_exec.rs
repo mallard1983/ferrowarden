@@ -1,14 +1,15 @@
-//! `POST /v1/ssh/exec` through the real router. The endpoint runs nothing
-//! until the hard gate (#97) and the wrapper (#98) exist: a command the rules
-//! refuse gets its own answer, and one a rule allows still gets
-//! `ssh_not_available`. These tests pin the order of the checks before that,
-//! the answers, and the event of each, and show that no secret is read, no
-//! connection is made and no text of argv reaches an event on the way. They
-//! also pin what a match adds: the credentials of the rule's profile, and the
-//! approval gate: a request that needs approval is held (kind `ssh_exec`) and
-//! only reaches the refusal once a person approved it. Tests whose subject is
-//! something else send a request that the gate holds through
-//! [`exec_approved`], which approves it as an approver would.
+//! `POST /v1/ssh/exec` through the real router. A command the rules refuse
+//! gets its own answer; one a rule allows is run once the approval gate has
+//! let it through. Most of these tests pin the order of the checks before
+//! the run, the answers, and the event of each, and show that no secret is
+//! read, no connection is made and no text of argv reaches an event on the
+//! way. They also pin what a match adds: the credentials of the rule's
+//! profile, and the approval gate: a request that needs approval is held
+//! (kind `ssh_exec`) and only goes on once a person approved it. Tests whose
+//! subject is something else send a request that the gate holds through
+//! [`exec_approved`], which approves it as an approver would. What a run
+//! does is tested at the end (`mod run`), against an in-process SSH server
+//! that plays the wrapper.
 
 use super::*;
 use crate::approvals::PendingView;
@@ -19,7 +20,27 @@ use russh::keys::{Algorithm, PrivateKey};
 use std::time::Duration;
 
 const PATH: &str = "/v1/ssh/exec";
+/// The answer of a request that passed every check and the approval gate, in
+/// the tests whose subject is those checks and not the run. The key items of
+/// [`setup`] hold no private key in the fake vault, so the run stops where
+/// the key is read, before any value is fetched and any connection is made:
+/// `502` `ssh_failed`. The run itself is tested in `mod run`.
+const PASSED: StatusCode = StatusCode::BAD_GATEWAY;
+const PASSED_CODE: &str = "ssh_failed";
+/// The key of `docker1-ro`, which holds most of the rules and nearly all of
+/// them write rules: a write key, since a write rule on a read key is refused.
+/// (The name is kept: it is in the events of nearly every test.)
 const KEY_ITEM: &str = "docker1_ssh";
+/// The free read key of `docker1-read`, the target that has the read rules'
+/// cases: a read rule on a read key is never held.
+const READ_KEY_ITEM: &str = "docker1_ssh_free";
+
+/// The map's entry of [`KEY_ITEM`].
+fn main_key() -> CredentialEntry {
+    let mut key = CredentialEntry::ssh_key("k1");
+    key.approval_required = true;
+    key
+}
 /// The key item of the write target: it carries `ferrowarden_approval`.
 const WRITE_KEY_ITEM: &str = "docker1_ssh_rw";
 /// The git key items of the profiles `git` and `githeld`; the second carries
@@ -77,7 +98,8 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
     let (_, token) = make_agent(&app, "agent-a").await;
     {
         let mut creds = state.credentials.write().await;
-        creds.insert(KEY_ITEM.into(), vec![CredentialEntry::ssh_key("k1")]);
+        creds.insert(KEY_ITEM.into(), vec![main_key()]);
+        creds.insert(READ_KEY_ITEM.into(), vec![CredentialEntry::ssh_key("k0")]);
         creds.insert(
             "registry_token".into(),
             vec![CredentialEntry::login("r1", &["https://registry.lab"])],
@@ -101,9 +123,18 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
             entry.approval_required = held;
             creds.insert(name.into(), vec![entry]);
         }
+        // A payment card: every use needs a person's approval.
+        creds.insert("visa_card".into(), vec![CredentialEntry::card("c1", &[])]);
         let mut held_stdin = CredentialEntry::login("r2", &["https://registry.lab"]);
         held_stdin.approval_required = true;
         creds.insert("registry_rw".into(), vec![held_stdin]);
+    }
+    // The names a request may select a value of.
+    {
+        let mut creds = state.credentials.write().await;
+        for entry in creds.values_mut().flatten() {
+            entry.has_username = entry.kind == crate::vault::model::ItemKind::Login;
+        }
     }
     // Were either asked for, the fake would count it.
     fake(&state).set_password("r1", &random_secret());
@@ -136,6 +167,7 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
             { "allow": "tf state **", "kind": "read", "reads": ["/srv"], "profile": "held" },
             { "allow": "tf out **", "kind": "read", "reads": ["/srv"], "profile": "held2" },
             { "allow": "tf git", "kind": "read", "reads": ["/srv"], "profile": "git" },
+            { "allow": "tf card", "kind": "read", "reads": ["/srv"], "profile": "card" },
             { "allow": "tf githeld", "kind": "read", "reads": ["/srv"], "profile": "githeld" },
             // The command that makes the plan the write target applies.
             { "allow": "tf make /srv/plans/main.tfplan", "kind": "read", "reads": ["/srv"],
@@ -148,6 +180,7 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
                 "pin_env": { "set": { "TF_LOG": "" }, "unset": ["TF_VAR_x"] },
             },
             "held": { "env": { "VAULT_TOKEN": "{{vault:vault_rw}}" } },
+            "card": { "env": { "CARD_NUMBER": "{{vault:visa_card:number}}" } },
             "held2": { "env": { "VAULT_TOKEN": "{{vault:vault_rw}}" } },
             "two": {
                 "env": {
@@ -168,6 +201,19 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
         "POST",
         "/v1/admin/ssh/targets",
         Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    // The same rules and profiles on a target with a free read key.
+    let mut read_body = body.clone();
+    read_body["name"] = json!("docker1-read");
+    read_body["user"] = json!("agent-read");
+    read_body["key"] = json!(READ_KEY_ITEM);
+    let (status, made) = admin(
+        &app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(&read_body.to_string()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
@@ -305,6 +351,14 @@ fn assert_vault_untouched(s: &Setup) {
     assert_eq!(fake(&s.state).ssh_key_reads(), 0, "the SSH key was read");
 }
 
+/// No value was read, and the SSH key was read once for each of `n` requests:
+/// the ones that passed every check and the gate, which [`PASSED`] stops at
+/// that read.
+fn assert_key_read_only_by(s: &Setup, n: usize) {
+    assert_eq!(fake(&s.state).value_reads(), 0, "a value was read");
+    assert_eq!(fake(&s.state).ssh_key_reads(), n, "the SSH key was read");
+}
+
 // ── Who may call, and what the body may be ────────────────────────────────────
 
 #[tokio::test]
@@ -409,14 +463,14 @@ async fn every_command_that_is_not_one_is_refused_with_its_own_event() {
     // The limits are inclusive.
     let ls_and_many_arguments = [vec!["ls"], vec!["a"; 1023]].concat();
     for ok in [
-        json!({ "target": "docker1-ro", "argv": ["ls"], "timeout_secs": 1 }),
-        json!({ "target": "docker1-ro", "argv": ["ls"], "timeout_secs": 3600 }),
-        json!({ "target": "docker1-ro", "argv": ls_and_many_arguments }),
+        json!({ "target": "docker1-read", "argv": ["ls"], "timeout_secs": 1 }),
+        json!({ "target": "docker1-read", "argv": ["ls"], "timeout_secs": 3600 }),
+        json!({ "target": "docker1-read", "argv": ls_and_many_arguments }),
     ] {
         let (status, j) = exec(&s, ok).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+        assert_eq!(status, PASSED, "{j}");
     }
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 3);
 }
 
 #[tokio::test]
@@ -483,8 +537,8 @@ async fn stdin_placeholders_are_checked_for_form_but_not_fetched() {
         json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": "{{vault:registry_token}}\n" }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
-    assert_vault_untouched(&s);
+    assert_eq!(status, PASSED, "{j}");
+    assert_key_read_only_by(&s, 1);
 }
 
 // ── The target and the key's policy ───────────────────────────────────────────
@@ -549,7 +603,7 @@ async fn a_key_whose_policy_does_not_cover_the_ssh_key_item_is_refused_like_a_fo
 // ── The refusal ───────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn a_command_a_rule_allows_is_still_refused_with_ssh_not_available_and_recorded() {
+async fn a_command_a_rule_allows_that_cannot_get_its_key_is_refused_and_recorded() {
     let s = setup().await;
     let stdin_marker = random_secret();
     let (status, headers, j) = call_approved(
@@ -563,18 +617,21 @@ async fn a_command_a_rule_allows_is_still_refused_with_ssh_not_available_and_rec
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(j["code"], "ssh_not_available");
-    assert!(j["error"].as_str().unwrap().contains("not available yet"));
+    assert_eq!(status, PASSED);
+    assert_eq!(j["code"], PASSED_CODE);
+    assert!(
+        j["error"].as_str().unwrap().contains("not an SSH key"),
+        "{j}"
+    );
     assert!(headers.contains_key("x-request-id"));
 
     let e = one_event(&s.state);
     assert_eq!(e["event"]["action"], "ssh_exec");
     assert_eq!(e["event"]["category"], json!(["process"]));
-    assert_eq!(e["event"]["type"], json!(["access", "denied"]));
+    assert_eq!(e["event"]["type"], json!(["access"]));
     assert_eq!(e["event"]["outcome"], "failure");
-    assert_eq!(e["event"]["reason"], "ssh_not_available");
-    assert_eq!(e["http"]["response"]["status_code"], 501);
+    assert_eq!(e["event"]["reason"], PASSED_CODE);
+    assert_eq!(e["http"]["response"]["status_code"], 502);
     assert_eq!(e["ferrowarden"]["key"]["name"], "agent-a");
     assert_eq!(
         e["ferrowarden"]["request_id"],
@@ -617,7 +674,7 @@ async fn a_command_a_rule_allows_is_still_refused_with_ssh_not_available_and_rec
     assert!(!all_events_text(&s.state).contains(&stdin_marker));
 
     // Nothing was fetched, and the vault was not asked for the SSH key.
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 1);
 }
 
 #[tokio::test]
@@ -627,8 +684,8 @@ async fn the_answer_does_not_depend_on_the_key_only_on_the_command() {
     let mut n = 0;
     for token in [&s.token, &other] {
         for (argv, status, code) in [
-            (json!(["true"]), 501, "ssh_not_available"),
-            (json!(["terraform", "plan"]), 501, "ssh_not_available"),
+            (json!(["true"]), 502, PASSED_CODE),
+            (json!(["terraform", "plan"]), 502, PASSED_CODE),
             (json!(["terraform", "apply"]), 403, "ssh_no_rule"),
             (json!(["/bin/sh", "-c", "id"]), 403, "ssh_command_forbidden"),
         ] {
@@ -640,7 +697,7 @@ async fn the_answer_does_not_depend_on_the_key_only_on_the_command() {
         }
     }
     assert_eq!(events_of(&s.state, "ssh_exec").len(), n);
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 4);
 }
 
 #[tokio::test]
@@ -695,7 +752,7 @@ async fn a_request_with_stdin_matches_only_a_rule_that_takes_stdin() {
         json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": "x" }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(status, PASSED, "{j}");
 }
 
 #[tokio::test]
@@ -778,21 +835,25 @@ async fn a_protected_path_in_any_argument_is_403_even_for_a_command_a_rule_allow
         json!({ "target": "docker1-ro", "argv": ["cat", "/opt/stacks/a/.envrc"] }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
-    assert_vault_untouched(&s);
+    assert_eq!(status, PASSED, "{j}");
+    assert_key_read_only_by(&s, 1);
 }
 
 #[tokio::test]
 async fn the_event_of_a_match_records_the_first_rule_that_matched() {
     let s = setup().await;
-    let (status, _) = exec(&s, json!({ "target": "docker1-ro", "argv": ["ls", "-l"] })).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let (status, _) = exec(
+        &s,
+        json!({ "target": "docker1-read", "argv": ["ls", "-l"] }),
+    )
+    .await;
+    assert_eq!(status, PASSED);
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["rule_index"], 2);
     assert_eq!(d["rule_program"], "ls");
     assert_eq!(d["rule_kind"], "read");
-    assert_eq!(e["event"]["reason"], "ssh_not_available");
+    assert_eq!(e["event"]["reason"], PASSED_CODE);
 }
 
 /// A locked vault has no credential map, so a matched request cannot be
@@ -865,7 +926,7 @@ async fn no_argument_reaches_the_event_whatever_it_holds() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, PASSED);
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
     assert!(d.get("program").is_none());
@@ -937,13 +998,15 @@ async fn the_approval_list_of_an_event_is_bounded_and_counts_what_it_left_out() 
         json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": stdin }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, PASSED);
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["approval_required"], true);
     assert_eq!(d["approval"].as_array().unwrap().len(), 64);
-    assert_eq!(d["approval"][0]["credential"], "held_000");
-    assert_eq!(d["approval_omitted"], 36);
+    // The target's write key is held too, and sorts first.
+    assert_eq!(d["approval"][0]["credential"], KEY_ITEM);
+    assert_eq!(d["approval"][1]["credential"], "held_000");
+    assert_eq!(d["approval_omitted"], 37);
 }
 #[tokio::test]
 async fn the_largest_event_of_a_matched_request_fits_one_datagram() {
@@ -992,7 +1055,7 @@ async fn the_largest_event_of_a_matched_request_fits_one_datagram() {
     .await;
     assert_eq!(status, StatusCode::OK, "{j}");
     let (status, j) = sent.await.unwrap();
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(status, PASSED, "{j}");
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["approval_required"], true);
@@ -1003,7 +1066,7 @@ async fn the_largest_event_of_a_matched_request_fits_one_datagram() {
     assert!(listed < 64, "{listed}");
     assert_eq!(
         d["approval_omitted"].as_u64().unwrap() as usize + listed,
-        100
+        101
     );
     assert_eq!(
         e["ferrowarden"]["credentials"].as_array().unwrap().len(),
@@ -1034,7 +1097,7 @@ async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_che
         json!({ "target": "docker1-ro", "argv": ["cat"], "stdin": stdin }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, PASSED);
     let e = one_event(&s.state);
     let listed = e["ferrowarden"]["credentials"].as_array().unwrap();
     assert_eq!(listed.len(), 64);
@@ -1095,9 +1158,9 @@ async fn every_refusal_answer_carries_the_documented_status_and_code() {
         // `docker ps` is a write rule: the gate holds it first.
         (valid(), 403, Some("approval_pending")),
         (
-            json!({ "target": "docker1-ro", "argv": ["ls"] }),
-            501,
-            Some("ssh_not_available"),
+            json!({ "target": "docker1-read", "argv": ["ls"] }),
+            502,
+            Some(PASSED_CODE),
         ),
         (
             json!({ "target": "docker1-ro", "argv": ["sh", "-c", "id"] }),
@@ -1153,14 +1216,14 @@ fn decision_of(e: &serde_json::Value) -> (bool, bool, serde_json::Value) {
     )
 }
 
-/// Every matched request ends in 501 whatever the decision, and records it:
+/// Every matched request ends the same whatever the decision, and records it:
 /// read rule with read credentials, read rule on a write target, a read rule
 /// whose profile item is held by the vault field or by the key's policy, one
 /// whose stdin item is, a write rule.
 #[tokio::test]
-async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_501() {
+async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_the_same() {
     let s = setup().await;
-    let patterns = agent_approving(&s, "approving", r#"["vault_ro","docker1_ssh"]"#).await;
+    let patterns = agent_approving(&s, "approving", r#"["vault_ro","docker1_ssh_free"]"#).await;
     let item_only = agent_approving(&s, "item-only", r#"["vault_ro"]"#).await;
     let held =
         |item: &str, reasons: serde_json::Value| json!({ "credential": item, "reasons": reasons });
@@ -1168,47 +1231,47 @@ async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_501()
         // (what, target, argv, stdin, token, required, write_rule, needs, credentials)
         (
             "a read rule, a read key, no profile",
-            "docker1-ro",
+            "docker1-read",
             json!(["ls", "-l"]),
             None,
             &s.token,
             false,
             false,
             json!([]),
-            json!([KEY_ITEM]),
+            json!([READ_KEY_ITEM]),
         ),
         (
             "a read rule with a profile of free items",
-            "docker1-ro",
+            "docker1-read",
             json!(["tf", "plan"]),
             None,
             &s.token,
             false,
             false,
             json!([]),
-            json!([KEY_ITEM, "vault_ro"]),
+            json!([READ_KEY_ITEM, "vault_ro"]),
         ),
         (
             "a read rule with a profile that has no items",
-            "docker1-ro",
+            "docker1-read",
             json!(["tf", "bare"]),
             None,
             &s.token,
             false,
             false,
             json!([]),
-            json!([KEY_ITEM]),
+            json!([READ_KEY_ITEM]),
         ),
         (
             "a read rule with free stdin items",
-            "docker1-ro",
+            "docker1-read",
             json!(["tf", "in"]),
             Some("{{vault:registry_token}}"),
             &s.token,
             false,
             false,
             json!([]),
-            json!([KEY_ITEM, "registry_token"]),
+            json!([READ_KEY_ITEM, "registry_token"]),
         ),
         (
             "a write rule is held whatever it uses",
@@ -1218,7 +1281,7 @@ async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_501()
             &s.token,
             true,
             true,
-            json!([]),
+            json!([held(KEY_ITEM, json!(["vault_field"]))]),
             json!([KEY_ITEM, "vault_ro"]),
         ),
         (
@@ -1229,7 +1292,7 @@ async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_501()
             &s.token,
             true,
             true,
-            json!([]),
+            json!([held(KEY_ITEM, json!(["vault_field"]))]),
             json!([KEY_ITEM]),
         ),
         (
@@ -1256,72 +1319,72 @@ async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_501()
         ),
         (
             "a read rule whose profile item has the vault field",
-            "docker1-ro",
+            "docker1-read",
             json!(["tf", "show"]),
             None,
             &s.token,
             true,
             false,
             json!([held("vault_rw", json!(["vault_field"]))]),
-            json!([KEY_ITEM, "vault_rw"]),
+            json!([READ_KEY_ITEM, "vault_rw"]),
         ),
         (
             "a read rule whose profile item the key's policy holds",
-            "docker1-ro",
+            "docker1-read",
             json!(["tf", "plan"]),
             None,
             &item_only,
             true,
             false,
             json!([held("vault_ro", json!(["key_policy"]))]),
-            json!([KEY_ITEM, "vault_ro"]),
+            json!([READ_KEY_ITEM, "vault_ro"]),
         ),
         (
             "a read rule whose key item the key's policy holds",
-            "docker1-ro",
+            "docker1-read",
             json!(["ls"]),
             None,
             &patterns,
             true,
             false,
-            json!([held(KEY_ITEM, json!(["key_policy"]))]),
-            json!([KEY_ITEM]),
+            json!([held(READ_KEY_ITEM, json!(["key_policy"]))]),
+            json!([READ_KEY_ITEM]),
         ),
         (
             "a read rule whose stdin item has the vault field",
-            "docker1-ro",
+            "docker1-read",
             json!(["tf", "in"]),
             Some("{{vault:registry_rw}}"),
             &s.token,
             true,
             false,
             json!([held("registry_rw", json!(["vault_field"]))]),
-            json!([KEY_ITEM, "registry_rw"]),
+            json!([READ_KEY_ITEM, "registry_rw"]),
         ),
         (
             "a policy that holds the key item and a profile item names both",
-            "docker1-ro",
+            "docker1-read",
             json!(["tf", "plan"]),
             None,
             &patterns,
             true,
             false,
             json!([
-                held(KEY_ITEM, json!(["key_policy"])),
+                held(READ_KEY_ITEM, json!(["key_policy"])),
                 held("vault_ro", json!(["key_policy"]))
             ]),
-            json!([KEY_ITEM, "vault_ro"]),
+            json!([READ_KEY_ITEM, "vault_ro"]),
         ),
         (
             "an item twice in a profile is listed once",
-            "docker1-ro",
+            "docker1-read",
             json!(["tf", "two"]),
             None,
             &s.token,
             false,
             false,
             json!([]),
-            json!([KEY_ITEM, "vault_ro", "vault_ro2:username"]),
+            json!([READ_KEY_ITEM, "vault_ro", "vault_ro2:username"]),
         ),
     ];
     let n = cases.len();
@@ -1331,11 +1394,11 @@ async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_501()
             body["stdin"] = json!(stdin);
         }
         let (status, j) = exec_approved_as(&s, token, body).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{what}: {j}");
-        assert_eq!(j["code"], "ssh_not_available", "{what}");
+        assert_eq!(status, PASSED, "{what}: {j}");
+        assert_eq!(j["code"], PASSED_CODE, "{what}");
         let events = events_of(&s.state, "ssh_exec");
         let e = &events[0];
-        assert_eq!(e["event"]["reason"], "ssh_not_available", "{what}");
+        assert_eq!(e["event"]["reason"], PASSED_CODE, "{what}");
         assert_eq!(
             decision_of(e),
             (required, write_rule, needs),
@@ -1346,7 +1409,7 @@ async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_501()
         assert_eq!(events.len(), events_of(&s.state, "ssh_exec").len());
     }
     assert_eq!(events_of(&s.state, "ssh_exec").len(), n);
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 14);
 }
 
 #[tokio::test]
@@ -1373,10 +1436,10 @@ async fn the_event_names_the_rules_profile_and_not_its_variables() {
     let s = setup().await;
     let (status, _) = exec(
         &s,
-        json!({ "target": "docker1-ro", "argv": ["tf", "plan"] }),
+        json!({ "target": "docker1-read", "argv": ["tf", "plan"] }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, PASSED);
     let e = one_event(&s.state);
     let d = &e["ferrowarden"]["details"];
     assert_eq!(d["profile"], "free");
@@ -1455,10 +1518,10 @@ async fn a_profile_credential_out_of_policy_is_403_naming_the_profile_and_not_th
         let (status, j) = exec_as(
             &s.app,
             &narrow,
-            json!({ "target": "docker1-ro", "argv": argv }),
+            json!({ "target": "docker1-read", "argv": argv }),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{argv}: {j}");
+        assert_eq!(status, PASSED, "{argv}: {j}");
     }
     // The key's policy on stdin is checked first, and names the item sent.
     let (status, j) = exec_as(
@@ -1480,7 +1543,7 @@ async fn a_profile_credential_out_of_policy_is_403_naming_the_profile_and_not_th
         (status, j["code"].as_str()),
         (StatusCode::FORBIDDEN, Some("ssh_no_rule"))
     );
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 2);
 }
 
 /// A profile's git key is a credential of the request: listed after the
@@ -1519,14 +1582,18 @@ async fn a_git_key_the_policy_refuses_is_403_naming_the_profile_and_not_the_item
     );
     // An agent whose policy covers it goes on to the usual answer, and the
     // event lists it.
-    let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": ["tf", "git"] })).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "docker1-read", "argv": ["tf", "git"] }),
+    )
+    .await;
+    assert_eq!(status, PASSED, "{j}");
     let events = events_of(&s.state, "ssh_exec");
     assert_eq!(
         events.first().unwrap()["ferrowarden"]["credentials"],
-        json!([KEY_ITEM, "vault_ro", GIT_KEY_ITEM])
+        json!([READ_KEY_ITEM, "vault_ro", GIT_KEY_ITEM])
     );
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 1);
 }
 
 /// The git key item's `ferrowarden_approval` counts for the approval
@@ -1535,14 +1602,18 @@ async fn a_git_key_the_policy_refuses_is_403_naming_the_profile_and_not_the_item
 async fn a_git_key_item_with_ferrowarden_approval_makes_the_request_held() {
     let s = setup_short().await;
     // The free git key goes straight on (a read rule, read credentials).
-    let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": ["tf", "git"] })).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "docker1-read", "argv": ["tf", "git"] }),
+    )
+    .await;
+    assert_eq!(status, PASSED, "{j}");
     assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
     // The held one is held, and the event lists it.
     let (_, view) = held(
         &s,
         &s.token,
-        json!({ "target": "docker1-ro", "argv": ["tf", "githeld"] }),
+        json!({ "target": "docker1-read", "argv": ["tf", "githeld"] }),
     )
     .await;
     assert_eq!(view.kind, crate::approvals::ApprovalKind::SshExec);
@@ -1551,10 +1622,10 @@ async fn a_git_key_item_with_ferrowarden_approval_makes_the_request_held() {
     assert_eq!(e["event"]["reason"], "approval_pending");
     assert_eq!(
         e["ferrowarden"]["credentials"],
-        json!([KEY_ITEM, GIT_KEY_HELD_ITEM])
+        json!([READ_KEY_ITEM, GIT_KEY_HELD_ITEM])
     );
     assert_eq!(details(e)["approval_required"], true);
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 1);
 }
 
 /// A credential the vault does not give is refused as a forward refuses it,
@@ -1701,12 +1772,12 @@ async fn held(
 }
 
 #[tokio::test]
-async fn a_read_rule_with_read_credentials_goes_straight_to_501_with_no_approval() {
+async fn a_read_rule_with_read_credentials_goes_straight_to_the_run_with_no_approval() {
     let s = setup().await;
     for argv in [json!(["ls", "-l"]), json!(["tf", "plan"])] {
-        let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{argv}: {j}");
-        assert_eq!(j["code"], "ssh_not_available");
+        let (status, j) = exec(&s, json!({ "target": "docker1-read", "argv": argv })).await;
+        assert_eq!(status, PASSED, "{argv}: {j}");
+        assert_eq!(j["code"], PASSED_CODE);
     }
     assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
     assert!(events_of(&s.state, "approval_requested").is_empty());
@@ -1723,7 +1794,7 @@ async fn a_read_rule_with_read_credentials_goes_straight_to_501_with_no_approval
             assert!(d.get(member).is_none(), "{member}");
         }
     }
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 2);
 }
 
 #[tokio::test]
@@ -1772,7 +1843,7 @@ async fn a_write_rule_is_held_then_approved_for_that_one_request_and_used_up() {
     assert_vault_untouched(&s);
 
     // Approved with no duration (a duration is refused), then the retry
-    // goes through the gate and meets the refusal that stays until #97/#98.
+    // goes through the gate and on to the run, which stops at the key.
     let (status, j) = s.decide_with(&id, r#"{"minutes":5}"#).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
     let (status, j) = decide_as_approver(&s.state, &s.app, &id, "approve", None).await;
@@ -1780,7 +1851,7 @@ async fn a_write_rule_is_held_then_approved_for_that_one_request_and_used_up() {
     assert_eq!(j["kind"], "ssh_exec");
     assert_eq!(j["one_shot"], true);
     let (status, j) = exec(&s, valid()).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(status, PASSED, "{j}");
     let events = events_of(&s.state, "ssh_exec");
     let d = details(&events[0]);
     assert_eq!(d["approval_id"], id.as_str());
@@ -1791,7 +1862,7 @@ async fn a_write_rule_is_held_then_approved_for_that_one_request_and_used_up() {
     let granted = events_of(&s.state, "approval_granted");
     assert_names_decision(&events[0], &granted[0]);
     assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 1);
 
     // Used up by that request: the same request asks again, and so does
     // another one.
@@ -1814,7 +1885,7 @@ impl Setup {
 }
 
 #[tokio::test]
-async fn a_request_held_and_approved_while_it_waits_goes_on_to_the_refusal() {
+async fn a_request_held_and_approved_while_it_waits_goes_on_to_the_run() {
     let s = setup().await;
     let (app, token) = (s.app.clone(), s.token.clone());
     let sent = tokio::spawn(async move { exec_as(&app, &token, valid()).await });
@@ -1822,12 +1893,12 @@ async fn a_request_held_and_approved_while_it_waits_goes_on_to_the_refusal() {
     let (status, j) = decide_as_approver(&s.state, &s.app, &open[0].id, "approve", None).await;
     assert_eq!(status, StatusCode::OK, "{j}");
     let (status, j) = sent.await.unwrap();
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(status, PASSED, "{j}");
     let e = one_event(&s.state);
     let d = details(&e);
     assert_eq!(d["approval_id"], open[0].id.as_str());
     assert_eq!(d["approval_result"], "one_shot");
-    assert_eq!(e["event"]["reason"], "ssh_not_available");
+    assert_eq!(e["event"]["reason"], PASSED_CODE);
 }
 
 #[tokio::test]
@@ -1907,7 +1978,7 @@ async fn a_read_rule_held_by_a_credential_gets_a_grant_for_the_target_and_profil
 
     // A different command the same rule allows passes the gate: no hold.
     let (status, j) = exec(&s, state_cmd(&["show", "x", "--other-args"])).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(status, PASSED, "{j}");
     let events = events_of(&s.state, "ssh_exec");
     let d = details(&events[0]);
     assert_eq!(d["approval_result"], "granted_by_grant");
@@ -1944,7 +2015,7 @@ async fn a_read_rule_held_by_a_credential_gets_a_grant_for_the_target_and_profil
     assert_eq!(pending["kind"], "ssh_exec");
     assert!(pending.get("origin").is_none() && pending.get("method").is_none());
     assert!(pending.get("url").is_none());
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 1);
 }
 
 #[tokio::test]
@@ -1997,7 +2068,7 @@ async fn the_command_is_shown_to_the_approver_and_is_in_no_event_notice_or_log()
         json!({ "target": "docker1-ro", "argv": ["docker", "ps", MARKER] }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, PASSED);
     let text = all_events_text(&s.state);
     assert!(!text.contains(MARKER), "an event holds the argv: {text}");
     // What the notifier gets of the prompt, as the notifier is given it.
@@ -2361,9 +2432,9 @@ async fn an_approval_is_for_the_effective_timeout_and_the_default_is_the_default
     assert_eq!(j["code"], "approval_pending");
     assert_ne!(other.id, view.id);
     // Leaving the timeout out is asking for the default: it uses the
-    // approval (and the answer is the refusal that stays).
+    // approval (and the answer is that of a request that passed).
     let (status, j) = exec(&s, with(None)).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(status, PASSED, "{j}");
     let events = events_of(&s.state, "ssh_exec");
     assert_eq!(details(&events[0])["approval_id"], view.id.as_str());
 }
@@ -2390,8 +2461,9 @@ async fn the_reasons_of_a_credential_with_a_selector_are_shown_by_its_item() {
         .find(|n| n.item == "registry_rw:username")
         .expect("listed by the name the request used");
     assert_eq!(item.reasons.names(), ["vault_field"], "{:?}", view.items);
+    // The target's key is a write key, so it is held too, under its own name.
     let key = view.items.iter().find(|n| n.item == KEY_ITEM).unwrap();
-    assert!(!key.reasons.any());
+    assert_eq!(key.reasons.names(), ["vault_field"]);
     // The prompt's event says the same.
     let requested = events_of(&s.state, "approval_requested");
     assert_eq!(
@@ -2472,7 +2544,7 @@ async fn an_event_naming_many_grants_and_many_credentials_fits_one_datagram() {
         .await;
         assert_eq!(status, StatusCode::OK, "{j}");
         let (status, j) = sent.await.unwrap();
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+        assert_eq!(status, PASSED, "{j}");
     }
     let stdin: String = names.iter().map(placeholder).collect();
     let (status, j) = exec(
@@ -2480,7 +2552,7 @@ async fn an_event_naming_many_grants_and_many_credentials_fits_one_datagram() {
         json!({ "target": "docker1-ro", "argv": ["tf", "in"], "stdin": stdin }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(status, PASSED, "{j}");
     let events = events_of(&s.state, "ssh_exec");
     // The newest first.
     let e = &events[0];
@@ -2494,7 +2566,8 @@ async fn an_event_naming_many_grants_and_many_credentials_fits_one_datagram() {
     assert_eq!(attributed + attribution_omitted, 64);
     let listed = d["approval"].as_array().unwrap().len();
     let listing_omitted = d.get("approval_omitted").map_or(0, |n| n.as_u64().unwrap()) as usize;
-    assert_eq!(listed + listing_omitted, 64);
+    // The 64 credentials and the target's write key.
+    assert_eq!(listed + listing_omitted, 65);
     // Those that are listed are the first ones, in order.
     assert!(d["approvals"][0]["approval_id"].is_string());
     let len = e.to_string().len();
@@ -2608,16 +2681,12 @@ async fn the_identical_one_shot_that_lost_the_approval_is_asked_again_with_a_new
     let (status, _) = decide_as_approver(&s.state, &s.app, &open[0].id, "approve", None).await;
     assert_eq!(status, StatusCode::OK);
 
-    // One request used the approval (and got today's refusal); the other
+    // One request used the approval (and went on to the run); the other
     // found it used up, and is asked again as a request that arrives now:
     // a NEW approval, never the id of the one that is used up.
     let (ra, rb) = (first.await.unwrap(), second.await.unwrap());
-    let (used, lost) = if ra.0 == StatusCode::NOT_IMPLEMENTED {
-        (ra, rb)
-    } else {
-        (rb, ra)
-    };
-    assert_eq!(used.0, StatusCode::NOT_IMPLEMENTED, "{used:?} {lost:?}");
+    let (used, lost) = if ra.0 == PASSED { (ra, rb) } else { (rb, ra) };
+    assert_eq!(used.0, PASSED, "{used:?} {lost:?}");
     assert_eq!(lost.0, StatusCode::FORBIDDEN, "{lost:?}");
     assert_eq!(lost.1["code"], "approval_pending");
     let new_id = lost.1["approval_id"].as_str().unwrap();
@@ -2722,11 +2791,14 @@ async fn a_target_key_and_a_placeholder_with_the_same_label_are_both_listed_and_
     // The key item of this target is named like a placeholder's label:
     // `{{vault:registry_rw:username}}` is `registry_rw`'s field `username`.
     let label = "registry_rw:username";
+    // A write key, since the rule is a write rule.
+    let mut write_key = CredentialEntry::ssh_key("k9");
+    write_key.approval_required = true;
     s.state
         .credentials
         .write()
         .await
-        .insert(label.into(), vec![CredentialEntry::ssh_key("k9")]);
+        .insert(label.into(), vec![write_key]);
     let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let (status, made) = admin(
         &s.app,
@@ -2758,8 +2830,8 @@ async fn a_target_key_and_a_placeholder_with_the_same_label_are_both_listed_and_
     .await;
     let names: Vec<&str> = view.items.iter().map(|n| n.item.as_str()).collect();
     assert_eq!(names, ["registry_rw:username (target key)", label]);
-    // The placeholder is the one that needs approval, and it is listed.
-    assert!(!view.items[0].reasons.vault_field);
+    // Both need approval, each under its own row.
+    assert!(view.items[0].reasons.vault_field);
     assert!(view.items[1].reasons.vault_field);
     let events = events_of(&s.state, "ssh_exec");
     assert_eq!(
@@ -2915,7 +2987,7 @@ async fn a_target_of_the_configuration_file_can_open_an_approval_right_after_sta
         .credentials
         .write()
         .await
-        .insert(KEY_ITEM.into(), vec![CredentialEntry::ssh_key("k1")]);
+        .insert(KEY_ITEM.into(), vec![main_key()]);
     let (status, j) = exec_as(
         &app,
         &token,
@@ -2958,7 +3030,8 @@ async fn an_approval_request_with_many_long_names_fits_one_datagram() {
     )
     .await;
     // The approver's view has every one.
-    assert_eq!(view.items.len(), 64);
+    // The 64 credentials and the target's write key.
+    assert_eq!(view.items.len(), 65);
     let requested = events_of(&s.state, "approval_requested");
     assert_eq!(requested.len(), 1);
     let d = details(&requested[0]);
@@ -2968,7 +3041,7 @@ async fn an_approval_request_with_many_long_names_fits_one_datagram() {
         listed > 0 && omitted > 0,
         "{listed} listed, {omitted} omitted"
     );
-    assert_eq!(listed + omitted, 64);
+    assert_eq!(listed + omitted, 65);
     let len = requested[0].to_string().len();
     assert!(len + 512 <= crate::events::sinks::MAX_UDP_DATAGRAM, "{len}");
 }
@@ -3171,15 +3244,15 @@ async fn the_container_gate_is_checked_before_the_hard_coded_list_and_the_protec
         assert_eq!(j["code"], "protected_container", "{argv}");
     }
     // A benign docker command goes on as before: here, its rule matches and
-    // nothing runs yet.
+    // the run follows.
     for argv in [
         json!(["docker", "ps"]),
         json!(["docker", "logs", "web"]),
         json!(["docker", "run", "-v", "data:/d", "alpine"]),
     ] {
         let (status, j) = exec_approved(&s, json!({ "target": "docker1-ro", "argv": argv })).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{argv}: {j}");
-        assert_eq!(j["code"], "ssh_not_available", "{argv}");
+        assert_eq!(status, PASSED, "{argv}: {j}");
+        assert_eq!(j["code"], PASSED_CODE, "{argv}");
     }
 }
 
@@ -3225,7 +3298,7 @@ async fn the_vault_endpoint_host_from_the_configuration_is_protected() {
         json!({ "target": "docker1-ro", "argv": ["docker", "run", "--volumes-from", "web", "alpine"] }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(status, PASSED, "{j}");
 }
 
 #[tokio::test]
@@ -3530,11 +3603,11 @@ async fn an_approved_plan_passes_the_gate_once_and_a_second_run_asks_again() {
     let (_, view) = held(&s, &s.token, apply()).await;
     let (status, j) = decide_as_approver(&s.state, &s.app, &view.id, "approve", None).await;
     assert_eq!(status, StatusCode::OK, "{j}");
-    // The retry passes the gate; nothing runs, so the answer is the refusal
-    // that uses the one-shot up.
+    // The retry passes the gate, which uses the one-shot up; the run stops at
+    // the key.
     let (status, j) = exec(&s, apply()).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
-    assert_eq!(j["code"], "ssh_not_available");
+    assert_eq!(status, PASSED, "{j}");
+    assert_eq!(j["code"], PASSED_CODE);
     let events = events_of(&s.state, "ssh_exec");
     let d = details(&events[0]);
     assert_eq!(d["approval_result"], "one_shot");
@@ -3543,7 +3616,7 @@ async fn an_approved_plan_passes_the_gate_once_and_a_second_run_asks_again() {
     // Used up: the same request asks again, with another approval.
     let (_, again) = held(&s, &s.token, apply()).await;
     assert_ne!(again.id, view.id);
-    assert_vault_untouched(&s);
+    assert_key_read_only_by(&s, 1);
 }
 
 #[tokio::test]
@@ -3641,4 +3714,91 @@ async fn a_plan_made_on_another_port_of_the_host_is_not_the_plan() {
         view.ssh.as_ref().unwrap().plan.as_ref().unwrap().sha384,
         hash_hex(7)
     );
+}
+
+mod run;
+
+// ── Cards: every use needs approval ───────────────────────────────────────────
+
+/// A read rule whose stdin holds a card placeholder is held as a one-shot
+/// whatever the rule says, with the reason `every_use` for the card.
+#[tokio::test]
+async fn a_card_in_stdin_makes_a_read_rule_a_one_shot_with_the_every_use_reason() {
+    let s = setup_short().await;
+    let card = json!({
+        "target": "docker1-read",
+        "argv": ["tf", "in"],
+        "stdin": "{{vault:visa_card:number}}",
+    });
+    let (_, view) = held(&s, &s.token, card.clone()).await;
+    assert!(view.is_one_shot(), "a card is never covered by a grant");
+    let item = view
+        .items
+        .iter()
+        .find(|n| n.item.starts_with("visa_card"))
+        .unwrap();
+    assert_eq!(item.reasons.names(), ["every_use"]);
+    let e = one_event(&s.state);
+    let d = details(&e);
+    assert_eq!(d["approval_shape"], "one_shot");
+    assert_eq!(d["approval_required"], true);
+    assert_eq!(d["write_rule"], false);
+    assert_eq!(
+        d["approval"],
+        json!([{ "credential": "visa_card", "reasons": ["every_use"] }])
+    );
+    // Approved once: the request goes on, and the next one asks again.
+    let (status, j) = decide_as_approver(&s.state, &s.app, &view.id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!(j["one_shot"], true);
+    let (status, j) = exec(&s, card.clone()).await;
+    assert_eq!(status, PASSED, "{j}");
+    let (_, again) = held(&s, &s.token, card).await;
+    assert_ne!(again.id, view.id);
+}
+
+/// The same for a card among the variables of the rule's profile.
+#[tokio::test]
+async fn a_card_in_a_profile_env_makes_a_read_rule_a_one_shot_with_the_every_use_reason() {
+    let s = setup_short().await;
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-read", "argv": ["tf", "card"] }),
+    )
+    .await;
+    assert!(view.is_one_shot());
+    let item = view
+        .items
+        .iter()
+        .find(|n| n.item.starts_with("visa_card"))
+        .unwrap();
+    assert_eq!(item.reasons.names(), ["every_use"]);
+    let e = one_event(&s.state);
+    assert_eq!(
+        details(&e)["approval"],
+        json!([{ "credential": "visa_card", "reasons": ["every_use"] }])
+    );
+    assert_eq!(details(&e)["approval_shape"], "one_shot");
+}
+
+/// A request with no card keeps its decision: a read rule with read
+/// credentials is not held, and a free stdin item is not a one-shot.
+#[tokio::test]
+async fn a_request_without_a_card_keeps_its_old_decision() {
+    let s = setup_short().await;
+    let (status, j) = exec(
+        &s,
+        json!({
+            "target": "docker1-read",
+            "argv": ["tf", "in"],
+            "stdin": "{{vault:registry_token}}",
+        }),
+    )
+    .await;
+    assert_eq!(status, PASSED, "{j}");
+    let e = one_event(&s.state);
+    assert_eq!(details(&e)["approval_required"], false);
+    assert_eq!(details(&e)["approval"], json!([]));
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
 }

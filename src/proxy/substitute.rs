@@ -312,6 +312,67 @@ struct PlannedItem {
     approval_cap: ApprovalCap,
 }
 
+/// The vault item of placeholder `p` and what to fetch for it: the item is
+/// there, one only, without master password re-prompt, not an SSH key, and
+/// holds the value the placeholder selects. `host` is only named in the
+/// refusal of an SSH key.
+fn entry_and_fetch<'a>(
+    p: &Placeholder,
+    credentials: &'a CredentialMap,
+    host: &str,
+) -> FerroResult<(&'a CredentialEntry, Fetch, Scrub)> {
+    let entries = credentials
+        .get(&p.item)
+        .ok_or_else(|| FerroError::UnknownPlaceholder(p.label()))?;
+    let entry = match entries.as_slice() {
+        [one] => one,
+        [] => return Err(FerroError::UnknownPlaceholder(p.label())),
+        _ => return Err(FerroError::AmbiguousCredential(p.item.clone())),
+    };
+    if entry.reprompt {
+        return Err(FerroError::RepromptRequired(p.item.clone()));
+    }
+    // An SSH key is for the SSH client only. No selector of it is ever
+    // valid, notes and custom fields included, and the refusal comes
+    // before `plan` looks at any of them, so it holds whatever else the
+    // item holds, and before any value is fetched.
+    if entry.kind == ItemKind::SshKey {
+        return Err(FerroError::CredentialHostNotAllowed {
+            name: p.label(),
+            host: host.to_string(),
+            reason: SSH_KEY_NOT_A_PLACEHOLDER.to_string(),
+        });
+    }
+    let (fetch, scrub) = plan(p, entry)?;
+    Ok((entry, fetch, scrub))
+}
+
+/// Check phase for the placeholders of an SSH run (stdin and the environment
+/// of a profile): each item is there, one only, without re-prompt, not an SSH
+/// key, and holds the value selected. There is no URL to bind a credential
+/// to: the key's policy decides which credentials a run may use, and the
+/// approval gate decides the rest. Pure, like [`check_credentials`].
+pub fn check_credentials_for_ssh(
+    placeholders: &BTreeSet<Placeholder>,
+    credentials: &CredentialMap,
+    host: &str,
+) -> FerroResult<CredentialPlan> {
+    let mut items = Vec::with_capacity(placeholders.len());
+    for p in placeholders {
+        let (entry, fetch, scrub) = entry_and_fetch(p, credentials, host)?;
+        items.push(PlannedItem {
+            placeholder: p.clone(),
+            id: entry.id.clone(),
+            fetch,
+            scrub,
+            card: entry.kind == ItemKind::Card,
+            approval_field: entry.approval_required,
+            approval_cap: entry.approval_cap,
+        });
+    }
+    Ok(CredentialPlan { items })
+}
+
 /// Check phase: validate every placeholder for a request to `target` against
 /// the cached item metadata. Pure: no vault access and no I/O, so `/v1/forward`
 /// and the policy preview run exactly the same checks.
@@ -326,31 +387,10 @@ pub fn check_credentials(
     rules: HostRules,
 ) -> FerroResult<CredentialPlan> {
     let enforce_hosts = rules.enforce_hosts;
+    let host = target.host_str().unwrap_or_default();
     let mut items = Vec::with_capacity(placeholders.len());
     for p in placeholders {
-        let entries = credentials
-            .get(&p.item)
-            .ok_or_else(|| FerroError::UnknownPlaceholder(p.label()))?;
-        let entry = match entries.as_slice() {
-            [one] => one,
-            [] => return Err(FerroError::UnknownPlaceholder(p.label())),
-            _ => return Err(FerroError::AmbiguousCredential(p.item.clone())),
-        };
-        if entry.reprompt {
-            return Err(FerroError::RepromptRequired(p.item.clone()));
-        }
-        // An SSH key is for the SSH client only. No selector of it is ever
-        // valid, notes and custom fields included, and the refusal comes
-        // before `plan` looks at any of them, so it holds whatever else the
-        // item holds, and before any value is fetched.
-        if entry.kind == ItemKind::SshKey {
-            return Err(FerroError::CredentialHostNotAllowed {
-                name: p.label(),
-                host: target.host_str().unwrap_or_default().to_string(),
-                reason: SSH_KEY_NOT_A_PLACEHOLDER.to_string(),
-            });
-        }
-        let (fetch, scrub) = plan(p, entry)?;
+        let (entry, fetch, scrub) = entry_and_fetch(p, credentials, host)?;
         let card = entry.kind == ItemKind::Card;
         // A card value crosses the network only encrypted, whatever the
         // binding says (one without a scheme matches `http` too) and even

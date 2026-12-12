@@ -819,15 +819,15 @@ paths:
     post:
       operationId: sshExec
       tags: [agent]
-      summary: Run a command on an SSH target (nothing runs yet)
+      summary: Run a command on an SSH target
       description: |
-        **Nothing runs yet.** A command that would reach inside Ferrowarden, the vault or a container of their deployment gets `403` `protected_container` first, before any rule is looked at, and is never held for approval. A command that the target's rules refuse gets its own `403` (`ssh_command_forbidden`, `ssh_path_protected` or `ssh_no_rule`, below). A request that needs approval is held first and gets `403` `approval_pending`, `403` `approval_denied` or `429` `approval_limit_reached`; one that passed the gate, or needed none, still gets `501` with `code` `ssh_not_available` (a one-shot approval it used is spent; a timed grant is not and covers later matching requests), a request that needed approval, and so entered the approval gate, for a target that changed or was deleted while it was being checked or held gets `409` `ssh_target_changed` (send the request again; a request that needs no approval does not enter the gate and still gets `501` `ssh_not_available` if the target changes after it was looked up), an agent key that was revoked or whose policy changed while the request was being checked or held gets `409` `key_changed` (when the gate refuses on entry nothing is opened or asked; when it is found after an approval was given the prompt and the decision did happen, and nothing ran and the approval was not used by this request), a vault that was locked meanwhile `503` (the same two cases), and a request that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run in any case: no connection is made to the target, no credential value is read from the vault, and the vault is not asked for the target's SSH key (a request a rule allows is decided from the credential map, which holds names and flags, no values). SSH execution waits for the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
+        A command that would reach inside Ferrowarden, the vault or a container of their deployment gets `403` `protected_container` first, before any rule is looked at, and is never held for approval. A command that the target's rules refuse gets its own `403` (`ssh_command_forbidden`, `ssh_path_protected` or `ssh_no_rule`, below). A request that needs approval is held first and gets `403` `approval_pending`, `403` `approval_denied` or `429` `approval_limit_reached`; one that passed the gate, or needed none, is run (a one-shot approval is used up by the request that passes the gate with it, whatever the run then does; a timed grant is not and covers later matching requests). A target that changed or was deleted while the request was being checked or held, or after the gate and before anything was fetched, gets `409` `ssh_target_changed` (send the request again), an agent key that was revoked or whose policy changed while the request was being checked or held gets `409` `key_changed` (when the gate refuses on entry nothing is opened or asked; when it is found after an approval was given the prompt and the decision did happen, and nothing ran and the approval was not used by this request), a vault that was locked meanwhile `503` (the same two cases), and a request that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Until the gate has been passed no connection is made to the target, no credential value is read from the vault, and the vault is not asked for the target's SSH key (a request a rule allows is decided from the credential map, which holds names and flags, no values).
 
-        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`) and is not disabled (`409` `ssh_target_disabled`, see `disabled` on the target); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules, in this order: the container gate (`403` `protected_container`), the commands Ferrowarden never allows (`403` `ssh_command_forbidden`), the target's protected paths (`403` `ssh_path_protected`), then the target's rules, the first that matches (no match: `403` `ssh_no_rule`); for a match, the credentials of the rule's profile against the key's policy (`403`; the message names the profile and the target, not the item), for a rule with `bind_file`, the plan it is bound to (the latest recorded plan of that file on the target's host and port, made by a target that still exists as it was; none: `409` `ssh_no_plan`, nobody is asked); every credential of the request in the credential map (an unknown, ambiguous or re-prompt item is refused as for a forward; a locked vault is `503`), and the approval decision, which is recorded; then, when the decision says so, the approval gate (held for a person's approval: `403` `approval_pending`, `403` `approval_denied`, `429` `approval_limit_reached`, `409` `ssh_target_changed` or `409` `key_changed`, the last two only for a request that enters the gate); then `501` for a request that passed it or needed none.
+        It runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`) and is not disabled (`409` `ssh_target_disabled`, see `disabled` on the target); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules, in this order: the container gate (`403` `protected_container`), the commands Ferrowarden never allows (`403` `ssh_command_forbidden`), the target's protected paths (`403` `ssh_path_protected`), then the target's rules, the first that matches (no match: `403` `ssh_no_rule`); for a match, the credentials of the rule's profile against the key's policy (`403`; the message names the profile and the target, not the item), for a rule with `bind_file`, the plan it is bound to (the latest recorded plan of that file on the target's host and port, made by a target that still exists as it was; none: `409` `ssh_no_plan`, nobody is asked); every credential of the request in the credential map (an unknown, ambiguous or re-prompt item is refused as for a forward; a locked vault is `503`), a write rule on a target whose SSH key is a read key (`409` `ssh_rule_needs_write_key`, nobody is asked), and the approval decision, which is recorded (a payment card in `stdin` or in the profile's `env` needs approval on every use: the request is a one-shot, never a grant); then, when the decision says so, the approval gate (held for a person's approval: `403` `approval_pending`, `403` `approval_denied`, `429` `approval_limit_reached`, `409` `ssh_target_changed` or `409` `key_changed`, the last two only for a request that enters the gate); then the run, for a request that passed it or needed none: the target and the credential map are looked at again (`409` `ssh_target_changed`), the target's SSH key, the values of the placeholders of `stdin` and of the profile's `env` and the profile's git key are read from the vault, and the command is sent to `ferrowarden-exec` on the target with its `argv`, the profile's `cwd` and `env` (placeholders replaced, then the literals of `pin_env.set`), `stdin`, the target's kind and protected paths, the `reads` of a read rule on a read key (or the profile's `cwd`), the rule's `prepare` commands, the SHA-384 of the plan the request was bound to for a rule with `bind_file`, the path of a rule with `makes_bind_file`, the git key and the timeout.
 
         A target allows nothing until a rule allows it. A rule matches `argv` element by element, so quoting in a request cannot slip past it; a request with `stdin` matches only a rule that takes stdin. None of the three `403` answers repeats any text of `argv`.
 
-        Output is **scrubbed before it is cut**: every credential value substituted into `stdin`, in every form a forward scrubs, and the general credential patterns, are removed from all of each stream, and then each stream is cut to the operator's response limit (`truncated`). A run that produces more than 16 MiB is withheld whole. Output that is not UTF-8 is returned as base64.
+        Output is **scrubbed before it is cut**: every credential value substituted into `stdin` or into the profile's `env`, and the profile's git key, in every form a forward scrubs, and the general credential patterns, are removed from all of each stream, and then each stream is cut to the operator's response limit (`truncated`). A run that produces more than 16 MiB is withheld whole. Output that is not UTF-8 is returned as base64.
 
         Every request that got past authentication and had a readable body is one `ssh_exec` security event: never `stdin`, environment values or output. It records the number of arguments after the program and no text of `argv`, the program included: a literal secret there could not be recognised, so secrets belong in `stdin` placeholders. When a rule matched, it records which one: its place in the target's list, the program as the rule names it, its kind and its profile's name (never the profile's variables or values), and the approval decision (`approval_required`, `write_rule`, `approval`: whether the request is held for a person's approval, which the gate acts on, with `approval_result`, `approval_shape` and, for a request that went through on a decision, who approved it: `approval_id`, `grant_id`, `approver`, `via`, or `approvals` when several grants cover it). A body that cannot be parsed is a `request_rejected` event instead, as for a forward.
       security:
@@ -848,7 +848,7 @@ paths:
                   timeout_secs: 120
       responses:
         "200":
-          description: The command ran. Not given today.
+          description: The command ran.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -875,7 +875,7 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           description: |
-            The agent key's policy does not cover a credential of the request: the target's SSH key item (the message names the target, not the vault item) or one in `stdin`. The answer is the same whether or not the credential exists. Or the rules refuse the command, with `code` `protected_container` (it would reach inside Ferrowarden, the vault or a container of their deployment: `docker exec ferrowarden`, `docker run --volumes-from vaultwarden`, `nsenter -t`; checked before any rule, never held for approval), `ssh_command_forbidden` (one of the forms Ferrowarden never allows, whatever the rules say: a shell with `-c`, `sudo`, a program that runs another program, `find -exec`, `kubectl exec` and the like), `ssh_path_protected` (an argument names a path the target protects) or `ssh_no_rule` (no rule of the target allows it). None of these messages holds any text of the request. When a run is possible, `ssh_refused` with `reason` `protected_container` or `uid0` also answers `403`: the wrapper on the target ran nothing.
+            The agent key's policy does not cover a credential of the request: the target's SSH key item (the message names the target, not the vault item) or one in `stdin`. The answer is the same whether or not the credential exists. Or the rules refuse the command, with `code` `protected_container` (it would reach inside Ferrowarden, the vault or a container of their deployment: `docker exec ferrowarden`, `docker run --volumes-from vaultwarden`, `nsenter -t`; checked before any rule, never held for approval), `ssh_command_forbidden` (one of the forms Ferrowarden never allows, whatever the rules say: a shell with `-c`, `sudo`, a program that runs another program, `find -exec`, `kubectl exec` and the like), `ssh_path_protected` (an argument names a path the target protects) or `ssh_no_rule` (no rule of the target allows it). None of these messages holds any text of the request. `ssh_refused` with `reason` `protected_container` or `uid0` also answers `403`: the wrapper on the target ran nothing.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -899,10 +899,11 @@ paths:
           $ref: "#/components/responses/SshTargetNotFound"
         "409":
           description: |
+            `ssh_rule_needs_write_key`: the rule that matched is a write rule, and the target's SSH key is a read key (its item has no `ferrowarden_approval`). The message names the target and never the key item. Nobody is asked and nothing is fetched or sent: ask the operator to give the target a write key, or to mark the rule `kind = "read"`.
             `ssh_no_plan`: the rule that matched has `bind_file` (it applies a plan) and no plan of that file is recorded for the target's host and port: none was made, Ferrowarden restarted since, or the target that made it was changed or deleted. Answered after the profile's credentials are checked and before the approval decision: nothing is held or asked. The message names the target and never the path. Run the rule that makes the plan (`makes_bind_file`) first, then send the request again; the approval then covers that plan's hash only, so a plan made after the approval asks again.
             `ssh_target_disabled`: the target's policy holds a rule or a profile variable that a fixed list of this version refuses, so the target was loaded disabled (see `disabled` on the target). Answered right after the target is found, before the key's policy, the container gate and the rules: no approval is opened or used, no credential is read, and nothing of the request is in the answer or the event. The operator must change the target's rules; send the request again after that.
-            `ssh_target_changed`: the request needed approval, so it entered the approval gate, and the target changed or was deleted while it was being checked or while it was held, so no approval was opened (the gate saw it on entry: nobody was asked) or the one it waited on was removed (the prompt went out, and a decision that came before the change is not used by this request). Nothing ran or was sent; send the request again. A request that needs no approval does not enter the gate and is not checked against the target again: it is answered `501` `ssh_not_available`, even if the target changes after it was looked up.
-            `key_changed`: the agent key was revoked, or its policy was changed, while the request was being checked or held (after it authenticated and before an approval was opened or used). When the gate refuses on entry, nothing was asked of a human, opened, counted or run. When the change is found after an approval was given (a held request woken by the decision), the prompt and the decision did happen, and what is guaranteed is that nothing ran and that the approval was not used by this request. A request still held on an approval nobody had decided when the key changed or the vault locked is answered the same (`key_changed`, or `ssh_target_changed` when its SSH target changed; a locked vault is `503` with the body `{"error":"Vault is locked"}`, no `code` and no `approval_id`, and is not a `key_changed`): its approval was removed, so the answer carries no `approval_id`. Send the request again (a revoked key then fails to authenticate). An SSH target that is being changed is refused as `ssh_target_changed` at every version until the change is settled. While Ferrowarden shuts down, a held request whose approval is still open is answered `approval_pending` with its id; otherwise `503` `shutting_down` (retry later). When a run is possible, `ssh_refused` with `reason` `target_busy` or `unsettled` also joins this: the wrapper on the target ran nothing, try again later.
+            `ssh_target_changed`: the target changed or was deleted after the request was checked against it: while it was being checked or held, so no approval was opened (the gate saw it on entry: nobody was asked) or the one it waited on was removed (the prompt went out, and a decision that came before the change is not used by this request), or after the gate and before anything was fetched (the run looks at the target again, whether or not the request waited). Nothing ran or was sent; send the request again.
+            `key_changed`: the agent key was revoked, or its policy was changed, while the request was being checked or held (after it authenticated and before an approval was opened or used). When the gate refuses on entry, nothing was asked of a human, opened, counted or run. When the change is found after an approval was given (a held request woken by the decision), the prompt and the decision did happen, and what is guaranteed is that nothing ran and that the approval was not used by this request. A request still held on an approval nobody had decided when the key changed or the vault locked is answered the same (`key_changed`, or `ssh_target_changed` when its SSH target changed; a locked vault is `503` with the body `{"error":"Vault is locked"}`, no `code` and no `approval_id`, and is not a `key_changed`): its approval was removed, so the answer carries no `approval_id`. Send the request again (a revoked key then fails to authenticate). An SSH target that is being changed is refused as `ssh_target_changed` at every version until the change is settled. While Ferrowarden shuts down, a held request whose approval is still open is answered `approval_pending` with its id; otherwise `503` `shutting_down` (retry later). `ssh_refused` with `reason` `target_busy` or `unsettled` also joins this: the wrapper on the target ran nothing, try again later.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -944,21 +945,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-        "501":
-          description: |
-            `ssh_not_available`: SSH execution is not available yet. This is the answer to a well-formed request, from a known target that the key's policy covers, for a command one of the target's rules allows, and that passed the approval gate or needed none (a one-shot approval it used is spent; a timed grant is not); nothing was run or sent. Retrying does not help.
-          headers:
-            X-Request-Id:
-              $ref: "#/components/headers/XRequestId"
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-              examples:
-                notAvailable:
-                  value:
-                    error: "SSH execution is not available yet: it needs the hard gate (#97) and the ferrowarden-exec wrapper (#98), which are part of v0.5.0. Nothing was run and nothing was sent to the target."
-                    code: ssh_not_available
         "503":
           description: |
             `ssh_targets_busy`: too many lookups of the SSH target store were already waiting (it is stalled, or heavily used), so this request was not started. Nothing was run or sent. Retry shortly.
@@ -975,7 +961,7 @@ paths:
                     error: "The SSH target store is busy; try again shortly. Nothing was changed."
                     code: ssh_targets_busy
         "502":
-          description: When a run is possible, `ssh_failed` (no connection, a host key that is not pinned, a key the server declined, an answer that is not the protocol), or `ssh_refused` for a reason other than those above.
+          description: "`ssh_failed` (no connection, a host key that is not pinned, a key the server declined or the vault cannot give, an answer that is not the protocol), or `ssh_refused` for a reason other than those above (the `reason` is in the body)."
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -1928,7 +1914,7 @@ paths:
       description: |
         Every SSH target, by name: those defined in the configuration file (`[[ssh.targets]]`, `source: config`) and those made through this API (`source: api`). Reading the list is not an event.
 
-        **SSH execution is not available yet.** Targets can be defined and managed; nothing runs on them.
+        Targets can be defined and managed, and `POST /v1/ssh/exec` runs commands on them.
       security:
         - adminKey: []
         - adminBearer: []
@@ -1980,7 +1966,7 @@ paths:
 
         Recorded as an `ssh_target_create` event that names who made it and the pins as fingerprints.
 
-        **SSH execution is not available yet.**
+        Commands run on a target through `POST /v1/ssh/exec`.
       security:
         - adminKey: []
         - adminBearer: []
@@ -2343,12 +2329,12 @@ components:
             - key_changed
             - shutting_down
             - ssh_targets_busy
-            - ssh_not_available
             - ssh_command_forbidden
             - ssh_path_protected
             - protected_container
             - ssh_no_rule
             - ssh_no_plan
+            - ssh_rule_needs_write_key
             - ssh_placeholder_in_argv
             - ssh_refused
             - ssh_failed
@@ -2484,7 +2470,7 @@ components:
           description: How long the run may take. When it passes the channel is closed, which makes the wrapper end the run's processes, and the answer says `timed_out`.
     SshExecResponse:
       type: object
-      description: The outcome of a run. Output is scrubbed of every credential value that went into the run and then cut to the operator's response limit.
+      description: The outcome of a run. Output is scrubbed of every credential value that went into the run (`stdin`, the environment, the git key) and then cut to the operator's response limit.
       required: [exit_code, signal, stdout, stderr, stdout_encoding, stderr_encoding, truncated, duration_ms, timed_out, ended_cleanly]
       properties:
         exit_code:
@@ -2517,6 +2503,10 @@ components:
         ended_cleanly:
           type: boolean
           description: The wrapper said that every process of the run is gone and nothing was left to sweep. False for a run ended by the timeout or the output ceiling.
+        bind_file_sha384:
+          type: string
+          pattern: "^[0-9a-f]{96}$"
+          description: "The SHA-384 of the file the command wrote, in lower-case hex. Present only when the matching rule has `makes_bind_file` and the wrapper returned the hash: the plan that a later request of a rule with `bind_file` is bound to."
     ForwardPayload:
       type: object
       description: The body of `forwardRequest`.
@@ -3074,7 +3064,7 @@ components:
         kind:
           type: string
           enum: [forward, create, rotate, card_use, ssh_exec]
-          description: "`ssh_exec`: run an SSH command (a one-shot for a write rule or a credential with a cap of 0, otherwise a grant for key, credentials, target at its version and profile; nothing runs yet). `forward`: use credentials that need approval (approving gives a grant for a chosen duration). `create`: create a credential. `rotate`: rotate a credential's password. `card_use`: one request that uses a payment card. Approving a `create`, a `rotate` or a `card_use` allows that one operation, once, and has no duration."
+          description: "`ssh_exec`: run an SSH command (a one-shot for a write rule or a credential with a cap of 0, otherwise a grant for key, credentials, target at its version and profile). `forward`: use credentials that need approval (approving gives a grant for a chosen duration). `create`: create a credential. `rotate`: rotate a credential's password. `card_use`: one request that uses a payment card. Approving a `create`, a `rotate` or a `card_use` allows that one operation, once, and has no duration."
         card_use:
           $ref: "#/components/schemas/CardUseApproval"
         path:
@@ -3420,7 +3410,7 @@ components:
           const: unlocked
     SshTarget:
       type: object
-      description: An SSH target. SSH execution is not available yet; a target can be defined and listed, and nothing runs on it.
+      description: "An SSH target: where `POST /v1/ssh/exec` runs commands."
       required: [name, host, port, user, key, host_keys, host_key_fingerprints, profile, effective_profile, rules, protected_paths, profiles, source, created_at, version, key_state, class]
       properties:
         name:
@@ -3951,12 +3941,12 @@ components:
         - ssh_target_disabled
         - key_changed
         - shutting_down
-        - ssh_not_available
         - ssh_command_forbidden
         - ssh_path_protected
         - protected_container
         - ssh_no_rule
         - ssh_no_plan
+        - ssh_rule_needs_write_key
         - ssh_refused
         - ssh_failed
     SecurityEvent:

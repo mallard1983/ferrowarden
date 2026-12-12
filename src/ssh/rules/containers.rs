@@ -69,8 +69,7 @@
 //! at hex strings. Resolving an ID, a PID or a symlink to a container is the
 //! second layer's job: the wrapper on the target (#98) asks the runtime, and
 //! refuses to run at all when its run user can reach a runtime that runs a
-//! protected container. Nothing runs yet, so nothing depends on the second
-//! layer today.
+//! protected container.
 
 use super::forbidden::base_name;
 use super::lang::Tok;

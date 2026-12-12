@@ -32,20 +32,15 @@
 //!    None is "no rule": a target's default is deny, and the operator closes
 //!    the gap by adding a rule. It is not held for approval.
 //!
-//! **Even a match runs nothing yet.** `POST /v1/ssh/exec` is in the API so
-//! that agents and tools can be written against it, but the handler still
-//! ends in `ssh_not_available` for a command a rule allows, and has no code
-//! that calls the run path (`ssh::exec::run`). Two things stand between a
-//! rule and a host: the hard gate (#97), the checks that hold whatever the
-//! rules say (layer 1, the container gate above, is built; layer 2 is the
-//! wrapper's, with a run user that is uid 0 refused too), and the
-//! `ferrowarden-exec` wrapper (#98), which enforces the same limits where
-//! the command runs. A rule names a profile
-//! ([`super::profiles`]: environment, working directory), and the handler
-//! decides, for a match, whether the request would be held for approval
-//! ([`super::approval`]); the hold itself and the run come after. There
-//! is no setting that turns the refusal off, on purpose: a switch an operator
-//! could flip would let a build without the gate reach a host.
+//! **A match is not yet a run.** Two layers stand between a rule and a host
+//! besides it: the checks that hold whatever the rules say (layer 1, the
+//! container gate above, is built here; layer 2 is the wrapper's, with a run
+//! user that is uid 0 refused too), and the `ferrowarden-exec` wrapper (#98),
+//! which enforces the same limits where the command runs. A rule names a
+//! profile ([`super::profiles`]: environment, working directory), and the
+//! handler decides, for a match, whether the request would be held for
+//! approval ([`super::approval`]); the hold and the run come after
+//! ([`crate::api::ssh_exec`]).
 //!
 //! Nothing here records or prints the request's argv. A placeholder in it
 //! was refused before this point, but a literal secret an agent typed there

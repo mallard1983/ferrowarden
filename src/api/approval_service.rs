@@ -511,9 +511,9 @@ pub async fn list_approvals(
 ///   "max_minutes": 0 }`. Any other `ssh_exec` approval is approved like a
 ///   forward: `minutes` up to `max_minutes`, a grant for this key, these
 ///   credentials, this target and this profile, and the answer has `"kind":
-///   "ssh_exec"`. Nothing runs yet (#97, #98): the command is still refused
-///   with `ssh_not_available` after the gate, which uses a one-shot approval
-///   up; a timed grant is not used up and covers later matching requests.
+///   "ssh_exec"`. The command runs once it passes the gate, which uses a
+///   one-shot approval up; a timed grant is not used up and covers later
+///   matching requests.
 /// * `create`, `rotate` and `card_use`: no `minutes`. Allows exactly one
 ///   operation, once (for a card: this one request, as the agent sent it);
 ///   there is no duration, and a `minutes` is refused (`400`). The answer is

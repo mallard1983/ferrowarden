@@ -11,8 +11,8 @@
 //! A target holds nothing secret (names, a host, a vault item's name, public
 //! keys). Reading the list is not an event, as reading one key is not.
 //!
-//! SSH execution is not available yet (#17): these calls manage targets and
-//! nothing runs on them.
+//! These calls manage targets; commands run on them through
+//! `POST /v1/ssh/exec` ([`super::ssh_exec`]).
 
 use axum::{
     extract::{Path, Query, State},

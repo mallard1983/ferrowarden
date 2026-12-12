@@ -6,7 +6,7 @@ use super::*;
 use crate::vault::ssh_key::test_support::{
     every_type, generate, openssh, passphrase_protected, public_line,
 };
-use crate::vault::ssh_key::{ssh_key, KeyClass, SshKeyError};
+use crate::vault::ssh_key::{git_key, ssh_key, KeyClass, SshKeyError};
 use russh::keys::Algorithm;
 
 fn marked() -> Json {
@@ -447,5 +447,29 @@ async fn an_ordinary_read_is_refused_when_the_served_view_became_ssh_only_but_li
             .check_unchanged(&id, "k", "agents/k", None, false)
             .await,
         Err(FerroError::CredentialChanged(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_marked_secret_is_a_git_key_and_an_unmarked_one_is_not() {
+    let key = generate(Algorithm::Ed25519);
+    let r = rig().await;
+    r.mock.put(
+        "agents/git",
+        json!({ "private_key": openssh(&key) }),
+        marked(),
+    );
+    r.mock.put(
+        "agents/plain",
+        json!({ "private_key": openssh(&key) }),
+        bound(API),
+    );
+    let r = r.synced().await;
+    let map = r.listing().await.map;
+    let text = git_key(&r.vault, &map, "git").await.unwrap();
+    assert_eq!(&text[..], openssh(&key).as_bytes());
+    assert!(matches!(
+        git_key(&r.vault, &map, "plain").await,
+        Err(SshKeyError::NotSshKey(_))
     ));
 }

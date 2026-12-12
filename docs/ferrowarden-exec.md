@@ -2,7 +2,7 @@
 
 `ferrowarden-exec` is the program that every SSH target runs as its forced command, and the login shell of the run user. Ferrowarden connects over SSH, sends it one framed request, and reads the answer; the program is started by `ferrowarden-exec`, never by a shell, with an environment that Ferrowarden built. It is a small Linux program from this repository (`src/bin/ferrowarden-exec.rs`) that does not contain the Ferrowarden server.
 
-**Status.** This page describes the core of the wrapper (#98, part 1) and its checks of the host's container runtimes and protected paths (part 2a). **Ferrowarden does not run commands yet**: `POST /v1/ssh/exec` still answers `501` `ssh_not_available`, and what is listed under [What is not checked yet](#what-is-not-checked-yet) is not built. Nothing here is installed by a release yet. The design is in [design/ssh-v0.5.0.md](design/ssh-v0.5.0.md).
+**Status.** This page describes the core of the wrapper (#98, part 1) and its checks of the host's container runtimes and protected paths (part 2a). `POST /v1/ssh/exec` sends this wrapper the commands a rule allows (#17 part a), and what is listed under [What is not checked yet](#what-is-not-checked-yet) is not built. Nothing here is installed by a release yet. The design is in [design/ssh-v0.5.0.md](design/ssh-v0.5.0.md).
 
 ## What it is for
 

@@ -3568,7 +3568,7 @@ fn open_ssh_with(
 }
 
 #[tokio::test]
-async fn an_ssh_one_shot_is_shown_with_its_command_escaped_and_says_nothing_runs_yet() {
+async fn an_ssh_one_shot_is_shown_with_its_command_escaped_and_says_it_is_used_up_yet() {
     let h = harness(full_opts()).await;
     let hostile = "<script>alert('ARGV_MARKER_123')</script>";
     let id = open_ssh(&h, "agent-a", &["docker", "ps", hostile, "a&b"], true);
@@ -3585,8 +3585,6 @@ async fn an_ssh_one_shot_is_shown_with_its_command_escaped_and_says_nothing_runs
     for want in [
         "Run this one command?",
         "this one command, used up by it",
-        "Ferrowarden cannot run SSH commands yet",
-        "ssh_not_available",
         "agent-a",
         "docker1-ro",
         "agent-ro@docker1.lab:22",
@@ -3638,7 +3636,7 @@ async fn an_ssh_one_shot_is_shown_with_its_command_escaped_and_says_nothing_runs
     );
     assert_eq!(counts(&h), (0, 0));
     let r = b.get(&h, "/ui/approvals?m=approved_ssh_once").await;
-    assert!(r.body.contains("cannot run SSH commands yet"));
+    assert!(r.body.contains("Ferrowarden runs that one command now"));
     let granted = h.events_of("approval_granted");
     let d = &granted[0]["ferrowarden"]["details"];
     assert_eq!(
@@ -3665,7 +3663,6 @@ async fn an_ssh_grant_is_shown_as_a_rule_with_a_duration_and_no_command() {
         "docker ps **",
         "with the profile",
         "for the minutes you choose",
-        "Ferrowarden cannot run SSH commands yet",
         "vault_rw",
         "Longest grant",
         "name=\"minutes\"",
@@ -3715,7 +3712,6 @@ async fn the_link_page_of_an_ssh_command_shows_it_and_a_code_approves_it() {
         "ARGV_MARKER_123",
         "name=\"approver\"",
         "name=\"code\"",
-        "Ferrowarden cannot run SSH commands yet",
     ] {
         assert!(r.body.contains(want), "missing {want:?}");
     }
@@ -3733,7 +3729,11 @@ async fn the_link_page_of_an_ssh_command_shows_it_and_a_code_approves_it() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(r.body.contains("cannot run SSH commands yet"), "{}", r.body);
+    assert!(
+        r.body.contains("Ferrowarden runs that one command now"),
+        "{}",
+        r.body
+    );
     assert_eq!(counts(&h), (0, 0));
     let granted = h.events_of("approval_granted");
     assert_eq!(granted[0]["ferrowarden"]["details"]["via"], "link");
