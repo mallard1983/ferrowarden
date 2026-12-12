@@ -51,7 +51,12 @@
 //!   approved for **exactly that request**: the approval is identified by a
 //!   fingerprint of the key, the target (and its version), the rule, the
 //!   argv and stdin as sent, the effective timeout and the credentials, and
-//!   is used up by it ([`SshDetail::argv`] is what the approver sees). Any
+//!   is used up by it ([`SshDetail::argv`] is what the approver sees). A rule
+//!   with `bind_file` (#99) is always a write, so always a one-shot, and its
+//!   fingerprint also covers the SHA-384 of the latest recorded plan of that
+//!   file: the approver sees the plan's hash and output
+//!   ([`SshDetail::plan`], on the surfaces of the argv only), and a plan
+//!   recorded after the approval is another fingerprint. Any
 //!   other request (a read rule held only by its credentials) gets a
 //!   **grant** like a forward does, for minutes up to the cap, covering this
 //!   key and these credentials on this target at this version with this
@@ -96,6 +101,7 @@ use crate::middleware::request_context::RequestContext;
 use crate::policy::KeyPolicy;
 use crate::proxy::url_shape::Marked;
 use crate::sessions::Origin;
+use crate::ssh::plans::PlanOutput;
 use crate::state::{AgentKey, AppState};
 
 /// How often expired approvals, grants and denials are swept.
@@ -475,6 +481,45 @@ impl ShownArgv {
     }
 }
 
+/// The plan a one-shot approval of a `bind_file` rule is bound to, as the
+/// approver sees it (issue #99): the recorded plan's hash, where and when it
+/// was made, and what the run that made it printed (already scrubbed and
+/// capped by the record, [`crate::ssh::plans`]).
+///
+/// It is shown on the surfaces where `argv` is shown, and nowhere else: the
+/// output can hold anything the plan prints, and `path` is the operator's
+/// text, as `rule` is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanShown {
+    /// The rule's `bind_file`: the path the wrapper checks and copies.
+    pub path: String,
+    /// The SHA-384 of the plan file, in lower-case hex: the file the
+    /// approval is for.
+    pub sha384: String,
+    /// The name of the target whose run made the plan.
+    pub made_by: String,
+    pub made_at: DateTime<Utc>,
+    pub output: PlanOutput,
+}
+
+impl PlanShown {
+    /// The JSON of the admin API (`plan` of an approval's `ssh`).
+    fn to_json(&self) -> Value {
+        let output = match &self.output {
+            PlanOutput::Text { text, cut } => json!({ "kind": "text", "text": text, "cut": cut }),
+            PlanOutput::Empty => json!({ "kind": "empty" }),
+            PlanOutput::Binary => json!({ "kind": "binary" }),
+        };
+        json!({
+            "path": self.path,
+            "sha384": self.sha384,
+            "made_by": self.made_by,
+            "made_at": rfc3339(self.made_at),
+            "output": output,
+        })
+    }
+}
+
 /// What the human decides on when an SSH command waits for approval.
 ///
 /// **`argv` is present only for a one-shot.** A one-shot approves exactly this
@@ -486,7 +531,10 @@ impl ShownArgv {
 /// log: an argument can hold a secret Ferrowarden cannot recognise, and the
 /// audit log has no place for one. `rule` (the operator's rule text, which can
 /// hold a literal argument) is kept to the same surfaces; events and the
-/// notifier name the rule by its index and program only.
+/// notifier name the rule by its index and program only. `plan` follows the
+/// same rule as `argv`: a one-shot of a `bind_file` rule only, on the same
+/// surfaces and nowhere else (the event holds the plan's hash and never its
+/// output).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshDetail {
     /// The target's name.
@@ -512,13 +560,17 @@ pub struct SshDetail {
     pub stdin_bytes: usize,
     /// The command as sent: a one-shot only.
     pub argv: Option<ShownArgv>,
+    /// The plan the approval is bound to: a one-shot of a `bind_file` rule
+    /// only.
+    pub plan: Option<PlanShown>,
 }
 
 impl SshDetail {
-    /// The same without the argv: what a grant keeps.
+    /// The same without the argv and the plan: what a grant keeps.
     pub fn without_argv(&self) -> Self {
         Self {
             argv: None,
+            plan: None,
             ..self.clone()
         }
     }
@@ -554,6 +606,9 @@ impl SshDetail {
                 "truncated": argv.truncated,
                 "omitted": argv.omitted,
             });
+        }
+        if let Some(plan) = &self.plan {
+            body["plan"] = plan.to_json();
         }
         body
     }

@@ -104,6 +104,13 @@ pub struct AppState {
     /// locking clears it.
     pub approvals: Arc<ApprovalStore>,
 
+    /// The plans that runs of `makes_bind_file` rules made, which a
+    /// `bind_file` rule's approval binds to (docs/design/ssh-v0.5.0.md,
+    /// "Approving a plan"). In memory only: a restart empties it.
+    // Read by the approval of a `bind_file` request (#99); not wired yet.
+    #[allow(dead_code)]
+    pub plans: Arc<crate::ssh::plans::PlanStore>,
+
     /// The approvers, whose one-time code an approval through the admin API
     /// or a notification link needs, and the lockout of wrong codes
     /// (docs/read-write-credentials.md).
@@ -208,6 +215,7 @@ impl AppState {
             sync_stats: Arc::new(SyncStats::default()),
             sessions: Arc::new(SessionStore::default()),
             approvals: Arc::new(approvals),
+            plans: Arc::new(crate::ssh::plans::PlanStore::default()),
             approvers: Arc::new(approvers),
             ssh_targets: Arc::new(ssh_targets),
             approver_lockouts: Arc::new(std::sync::Mutex::new(crate::ui::lockout::Lockouts::new())),

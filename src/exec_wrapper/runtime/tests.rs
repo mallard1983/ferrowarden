@@ -883,6 +883,25 @@ fn sshd() -> (&'static str, String) {
 /// for any other. Both are scripts under `dir/systemd`; they find their
 /// answers next to themselves (from `$0`), and record their environment
 /// and arguments there.
+/// Writes an executable script at `path` without this process ever holding
+/// it open for writing. A write descriptor of this process is inherited by
+/// any child another test forks before it is closed, and while that child
+/// has not reached its own `execve`, running the script fails with
+/// `ETXTBSY`. `cp`, a process of its own, writes the script instead: no
+/// other child of this process can inherit its descriptor.
+fn write_script(path: &Path, text: &str) {
+    let src = path.with_extension("text");
+    fs::write(&src, text).unwrap();
+    let status = std::process::Command::new("/bin/cp")
+        .arg(&src)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::remove_file(&src).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn fake_systemd(dir: &Path, sockets: &str, services: &[(&str, String)]) -> Systemd {
     let root = dir.join("systemd");
     fs::create_dir_all(root.join("booted")).unwrap();
@@ -895,8 +914,7 @@ fn fake_systemd(dir: &Path, sockets: &str, services: &[(&str, String)]) -> Syste
     }
     let write = |name: &str, body: &str| {
         let p = root.join(name);
-        fs::write(&p, format!("#!/bin/sh\nd=$(dirname -- \"$0\")\nenv > \"$d/env-$(basename -- \"$0\")\"\necho \"$@\" >> \"$d/args\"\n{body}")).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&p, &format!("#!/bin/sh\nd=$(dirname -- \"$0\")\nenv > \"$d/env-$(basename -- \"$0\")\"\necho \"$@\" >> \"$d/args\"\n{body}"));
         p
     };
     let systemctl = write("systemctl", "cat \"$d/sockets\"\n");
@@ -1432,19 +1450,19 @@ fn a_tool_that_fails_is_slow_or_is_missing_is_incomplete() {
     };
     assert_eq!(with_systemd(false, &missing), Err(Incomplete));
     // Fails (no system bus, say).
-    fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+    write_script(&script, "#!/bin/sh\nexit 1\n");
     assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
     // Prints what is not `key=value`.
-    fs::write(&script, "#!/bin/sh\necho garbage\n").unwrap();
+    write_script(&script, "#!/bin/sh\necho garbage\n");
     assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
     systemd.timeout = Duration::from_millis(300);
     // Does not answer in time.
-    fs::write(&script, "#!/bin/sh\nexec sleep 10\n").unwrap();
+    write_script(&script, "#!/bin/sh\nexec sleep 10\n");
     let started = std::time::Instant::now();
     assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
     assert!(started.elapsed() < Duration::from_secs(5));
     // Exits, but leaves a child holding its output open.
-    fs::write(&script, "#!/bin/sh\nsleep 10 &\nexit 0\n").unwrap();
+    write_script(&script, "#!/bin/sh\nsleep 10 &\nexit 0\n");
     let started = std::time::Instant::now();
     assert_eq!(with_systemd(false, &systemd), Err(Incomplete));
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -1488,7 +1506,7 @@ fn a_caller_that_hangs_up_stops_the_scan() {
     // up after 0.2 s, and the scan stops there.
     let dir = tempfile::tempdir().unwrap();
     let systemd = fake_systemd(dir.path(), SHIPPED, &[sshd()]);
-    fs::write(&systemd.systemctl[1], "#!/bin/sh\nexec sleep 10\n").unwrap();
+    write_script(&systemd.systemctl[1], "#!/bin/sh\nexec sleep 10\n");
     let proc_root = dir.path().join("proc");
     fs::create_dir(&proc_root).unwrap();
     add_proc(&proc_root, 1, "init", &["/sbin/init"]);
@@ -1506,7 +1524,7 @@ fn a_caller_that_hangs_up_stops_the_scan() {
 
     // The same while it waits for output a descendant holds open after
     // systemctl itself has exited.
-    fs::write(&systemd.systemctl[1], "#!/bin/sh\nsleep 10 &\nexit 0\n").unwrap();
+    write_script(&systemd.systemctl[1], "#!/bin/sh\nsleep 10 &\nexit 0\n");
     let started = std::time::Instant::now();
     let gone = || started.elapsed() > Duration::from_millis(200);
     assert_eq!(

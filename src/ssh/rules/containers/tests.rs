@@ -38,6 +38,8 @@ fn spec(allow: &str) -> RuleSpec {
         profile: None,
         reads: None,
         prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
     }
 }
 

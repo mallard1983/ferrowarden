@@ -32,6 +32,8 @@ fn spec(allow: &str) -> RuleSpec {
         profile: None,
         reads: None,
         prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
     }
 }
 
@@ -337,6 +339,8 @@ fn a_request_with_stdin_matches_only_a_rule_that_takes_stdin() {
         profile: None,
         reads: None,
         prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
     })
     .unwrap();
     let a = argv(&["tee", "/var/log/x"]);
@@ -359,6 +363,8 @@ fn a_rule_is_a_write_unless_marked_read() {
         profile: None,
         reads: None,
         prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
     })
     .unwrap();
     assert_eq!(read.kind, Kind::Read);
@@ -820,6 +826,8 @@ fn an_interpreter_rule_never_takes_stdin() {
             profile: None,
             reads: None,
             prepare: Vec::new(),
+            bind_file: None,
+            makes_bind_file: None,
         })
         .unwrap_err();
         assert!(e.contains("never allows"), "{name}: {e}");
@@ -1349,6 +1357,8 @@ fn the_first_matching_rule_decides_and_carries_what_the_event_records() {
                 profile: None,
                 reads: Some(vec!["/srv".into()]),
                 prepare: Vec::new(),
+                bind_file: None,
+                makes_bind_file: None,
             },
             spec("ls /srv"),
         ],
@@ -1363,6 +1373,8 @@ fn the_first_matching_rule_decides_and_carries_what_the_event_records() {
             kind: Kind::Write,
             program: "ls".into(),
             profile: None,
+            bind_file: None,
+            makes_bind_file: None,
         }
     );
     let m = match_rule(&t, &argv(&["ls", "/srv"]), false).unwrap();
@@ -1437,6 +1449,8 @@ fn a_request_with_stdin_needs_a_rule_that_takes_it() {
                 profile: None,
                 reads: None,
                 prepare: Vec::new(),
+                bind_file: None,
+                makes_bind_file: None,
             },
         ],
         &[],
@@ -2009,4 +2023,184 @@ fn compile_all_names_the_entry_of_a_bad_reads_or_prepare() {
     let (_, refused) =
         compile_all_for_load(&[spec("ls"), with_prepare("ls", &["bash -c id"])]).unwrap();
     assert!(refused.unwrap().starts_with("rules[1]: "));
+}
+
+// ── `bind_file` and `makes_bind_file` (#99) ───────────────────────────────────
+
+fn bind_spec(allow: &str, bind: Option<&str>, makes: Option<&str>) -> RuleSpec {
+    RuleSpec {
+        bind_file: bind.map(String::from),
+        makes_bind_file: makes.map(String::from),
+        ..spec(allow)
+    }
+}
+
+#[test]
+fn a_rule_may_apply_or_make_a_plan_file_it_names_in_allow() {
+    let apply = Rule::compile(&bind_spec(
+        "terraform apply /plans/x.tfplan",
+        Some("/plans/x.tfplan"),
+        None,
+    ))
+    .unwrap();
+    assert_eq!(apply.bind_file.as_deref(), Some("/plans/x.tfplan"));
+    assert_eq!(apply.makes_bind_file, None);
+    assert_eq!(apply.kind, Kind::Write);
+    let make = Rule::compile(&bind_spec(
+        "terraform plan -out=/plans/x.tfplan",
+        None,
+        Some("/plans/x.tfplan"),
+    ))
+    .unwrap();
+    assert_eq!(make.makes_bind_file.as_deref(), Some("/plans/x.tfplan"));
+    // A make rule may also be a read rule: it only writes the plan.
+    Rule::compile(&RuleSpec {
+        kind: Some(Kind::Read),
+        reads: Some(vec!["/srv".into()]),
+        ..bind_spec("terraform plan -out=/p/x", None, Some("/p/x"))
+    })
+    .unwrap();
+}
+
+#[test]
+fn bind_file_and_makes_bind_file_are_not_both_allowed() {
+    let e = refused_spec(&bind_spec("tf /p/x", Some("/p/x"), Some("/p/x")));
+    assert!(e.contains("not both"), "{e}");
+}
+
+#[test]
+fn a_plan_file_must_be_a_valid_absolute_path() {
+    for bad in ["p/x", "/", "/p/", "/p//x", "/p/./x", "/p/../x", "/p/x\0"] {
+        for (bind, makes) in [(Some(bad), None), (None, Some(bad))] {
+            let e = refused_spec(&bind_spec(
+                &format!("tf {}", bad.replace('\0', "")),
+                bind,
+                makes,
+            ));
+            assert!(
+                e.starts_with("bind_file") || e.starts_with("makes_bind_file"),
+                "{bad:?}: {e}"
+            );
+            assert!(!e.contains("/p/"), "the path is not echoed: {e}");
+        }
+    }
+}
+
+#[test]
+fn a_plan_file_is_a_literal_word_after_the_program_or_after_an_equals_sign() {
+    for allow in [
+        "tf apply /p/x",
+        "tf apply -plan=/p/x",
+        "tf -a=/p/x ls",
+        "tf apply /p/x **",
+    ] {
+        Rule::compile(&bind_spec(allow, Some("/p/x"), None))
+            .unwrap_or_else(|e| panic!("{allow}: {e}"));
+    }
+    for allow in [
+        "tf apply",
+        "tf apply *",
+        "tf apply **",
+        "tf apply /p/y",
+        "tf apply /p/x/more",
+        "tf apply -plan=/p/y",
+        "tf apply a=b=/p/x",
+        "/p/x apply",
+        "/p/x",
+    ] {
+        let e = refused_spec(&bind_spec(allow, Some("/p/x"), None));
+        assert!(
+            e.starts_with("bind_file must appear in allow"),
+            "{allow}: {e}"
+        );
+        assert!(!e.contains("/p/x"), "the path is not echoed: {e}");
+    }
+    let e = refused_spec(&bind_spec("tf plan *", None, Some("/p/x")));
+    assert!(e.starts_with("makes_bind_file must appear in allow"), "{e}");
+}
+
+#[test]
+fn a_rule_with_bind_file_is_a_write_rule() {
+    let e = refused_spec(&RuleSpec {
+        kind: Some(Kind::Read),
+        reads: Some(vec!["/srv".into()]),
+        ..bind_spec("tf apply /p/x", Some("/p/x"), None)
+    });
+    assert!(
+        e.contains("it is a write rule, held for a one-shot approval"),
+        "{e}"
+    );
+    let e = refused_spec(&RuleSpec {
+        kind: Some(Kind::Read),
+        reads: Some(vec!["/srv".into()]),
+        ..bind_spec("tf apply /p/x", Some("/p/x"), None)
+    });
+    assert!(!e.contains("/p/x"), "{e}");
+}
+
+fn refused_spec(spec: &RuleSpec) -> String {
+    Rule::compile(spec).expect_err(&spec.allow)
+}
+
+#[test]
+fn the_plan_files_round_trip_through_the_spec_and_json() {
+    let apply = bind_spec("tf apply /p/x", Some("/p/x"), None);
+    let make = bind_spec("tf plan -out=/p/x", None, Some("/p/x"));
+    for s in [&apply, &make] {
+        let rule = Rule::compile(s).unwrap();
+        assert_eq!(
+            &rule.to_spec(),
+            &RuleSpec {
+                kind: Some(Kind::Write),
+                ..s.clone()
+            }
+        );
+        let json = serde_json::to_value(s).unwrap();
+        assert_eq!(serde_json::from_value::<RuleSpec>(json).unwrap(), *s);
+    }
+    assert_eq!(
+        serde_json::to_value(&apply).unwrap(),
+        serde_json::json!({ "allow": "tf apply /p/x", "bind_file": "/p/x" })
+    );
+    assert_eq!(
+        serde_json::to_value(&make).unwrap(),
+        serde_json::json!({ "allow": "tf plan -out=/p/x", "makes_bind_file": "/p/x" })
+    );
+    for bad in [
+        serde_json::json!({ "allow": "ls", "bind_file": null }),
+        serde_json::json!({ "allow": "ls", "makes_bind_file": null }),
+        serde_json::json!({ "allow": "ls", "bind_file": 1 }),
+        serde_json::json!({ "allow": "ls", "makes_bind_file": ["/p"] }),
+    ] {
+        assert!(
+            serde_json::from_value::<RuleSpec>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_match_carries_the_plan_files_of_its_rule() {
+    let t = target_with(
+        &[
+            bind_spec("tf apply /p/x", Some("/p/x"), None),
+            bind_spec("tf plan -out=/p/x", None, Some("/p/x")),
+            spec("ls"),
+        ],
+        &[],
+    );
+    let m = match_rule(&t, &argv(&["tf", "apply", "/p/x"]), false).unwrap();
+    assert_eq!(m.bind_file.as_deref(), Some("/p/x"));
+    assert_eq!(m.makes_bind_file, None);
+    let m = match_rule(&t, &argv(&["tf", "plan", "-out=/p/x"]), false).unwrap();
+    assert_eq!(m.bind_file, None);
+    assert_eq!(m.makes_bind_file.as_deref(), Some("/p/x"));
+    let m = match_rule(&t, &argv(&["ls"]), false).unwrap();
+    assert_eq!((m.bind_file, m.makes_bind_file), (None, None));
+}
+
+#[test]
+fn compile_all_names_the_entry_of_a_bad_plan_file() {
+    let e = compile_all(&[spec("ls"), bind_spec("tf apply", Some("/p/x"), None)]).unwrap_err();
+    assert!(e.starts_with("rules[1]: bind_file"), "{e}");
 }

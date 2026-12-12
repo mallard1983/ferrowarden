@@ -307,6 +307,21 @@ impl Target {
                     ));
                 }
             }
+            // A plan file under a protected path could never be named: any
+            // request that did would be refused as naming one.
+            if let Some(path) = rule.bind_file.as_ref().or(rule.makes_bind_file.as_ref()) {
+                if rules::cwd_is_protected(&protected, path) {
+                    let why = format!(
+                        "rules[{i}]: its plan file is a protected path of the target, or is under one"
+                    );
+                    if !loading {
+                        return Err(why);
+                    }
+                    if disabled.is_none() {
+                        disabled = Some(why);
+                    }
+                }
+            }
             // A read rule's run is checked against what it reads: its
             // `reads`, or else the working directory of its profile.
             if rule.kind == rules::Kind::Read

@@ -16,6 +16,12 @@
 //! [`SshDetail`] a human decides on ([`detail`]) and the fingerprint of a
 //! one-shot approval ([`fingerprint`]).
 //!
+//! A request that matches a rule with `bind_file` (issue #99) is a one-shot
+//! bound to the **latest recorded plan** of that file ([`super::plans`]): the
+//! plan's SHA-384 is part of the fingerprint, and the approver sees the plan's
+//! hash and output ([`PlanShown`]). A new plan has another hash, so it is
+//! another fingerprint and asks again.
+//!
 //! A request needs approval when **any** of these holds:
 //!
 //! * its rule is a write (a rule is a write unless the operator marked it
@@ -39,9 +45,10 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::plans::PlanRecord;
 use super::rules::{Kind, RuleMatch};
 use super::targets::Target;
-use crate::approvals::{needs, required_items, ApprovalNeed, ShownArgv, SshDetail};
+use crate::approvals::{needs, required_items, ApprovalNeed, PlanShown, ShownArgv, SshDetail};
 use crate::error::FerroResult;
 use crate::events::schema::{MAX_CREDENTIAL_LABELS, MAX_FIELD_CHARS};
 use crate::events::truncate;
@@ -112,13 +119,16 @@ pub fn decide(kind: Kind, policy: &KeyPolicy, vault_field: &BTreeMap<String, boo
 /// so the person has to see it. A grant covers any command the read rule
 /// matches, so it shows the rule and not one argv (see [`SshDetail`] for where
 /// the argv may and may not appear). `rule` names the program as the **rule**
-/// writes it, never `argv[0]` as sent.
+/// writes it, never `argv[0]` as sent. `plan` is the plan a `bind_file` rule's
+/// request is bound to, shown with the argv and on the same surfaces: for a
+/// one-shot only.
 pub fn detail(
     target: &Target,
     rule: &RuleMatch,
     argv: &[String],
     stdin: Option<&str>,
     one_shot: bool,
+    plan: Option<&PlanRecord>,
 ) -> SshDetail {
     SshDetail {
         target: target.name.clone(),
@@ -134,6 +144,16 @@ pub fn detail(
         arg_count: argv.len().saturating_sub(1),
         stdin_bytes: stdin.map_or(0, str::len),
         argv: one_shot.then(|| ShownArgv::new(argv)),
+        plan: plan
+            .zip(rule.bind_file.as_deref())
+            .filter(|_| one_shot)
+            .map(|(record, path)| PlanShown {
+                path: path.to_string(),
+                sha384: crate::digest::hex(&record.sha384),
+                made_by: record.target.clone(),
+                made_at: record.made_at,
+                output: record.output.clone(),
+            }),
     }
 }
 
@@ -157,6 +177,12 @@ struct Canonical<'a> {
     /// Name -> vault item id: an item replaced under the same name is not the
     /// one a person approved.
     items: &'a BTreeMap<String, String>,
+    /// The SHA-384 (lower-case hex) of the plan a `bind_file` rule's request
+    /// is bound to: a new plan is not the one a person approved. Left out of
+    /// the fingerprint when there is none, so that every other request keeps
+    /// the fingerprint it had.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bind_file_sha384: Option<&'a str>,
 }
 
 /// The request a one-shot approval is for, as the agent sent it.
@@ -180,13 +206,18 @@ pub struct FingerprintOf<'a> {
     pub credentials: &'a [String],
     /// Name -> vault item id, for every credential of the request.
     pub items: &'a BTreeMap<String, String>,
+    /// The hash of the recorded plan the request is bound to, in lower-case
+    /// hex: set for a rule with `bind_file`, `None` otherwise.
+    pub bind_file_sha384: Option<&'a str>,
 }
 
 /// The fingerprint (SHA-384, hex) of a one-shot SSH approval: the key, the
 /// target and its version, the rule, the profile, the argv and stdin exactly as
-/// sent, the effective timeout and the credentials. Any change to one of them (a target that was
-/// changed has another version) gives another fingerprint, so an approval
-/// covers only the command the person saw. It holds the argv's text and is
+/// sent, the effective timeout, the credentials and, for a rule with
+/// `bind_file`, the hash of the plan. Any change to one of them (a target that
+/// was changed has another version, a new plan another hash) gives another
+/// fingerprint, so an approval covers only the command, and the plan, the
+/// person saw. It holds the argv's text and is
 /// never shown, logged or recorded: a hash only.
 pub fn fingerprint(of: &FingerprintOf<'_>) -> FerroResult<String> {
     let mut credentials = of.credentials.to_vec();
@@ -204,6 +235,7 @@ pub fn fingerprint(of: &FingerprintOf<'_>) -> FerroResult<String> {
         timeout_secs: of.timeout_secs,
         credentials: &credentials,
         items: of.items,
+        bind_file_sha384: of.bind_file_sha384,
     })
 }
 

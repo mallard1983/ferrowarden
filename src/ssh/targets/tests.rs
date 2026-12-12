@@ -1396,6 +1396,8 @@ fn rule_spec(allow: &str) -> RuleSpec {
         profile: None,
         reads: None,
         prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
     }
 }
 
@@ -2522,4 +2524,68 @@ fn reads_and_prepare_are_kept_with_the_target_and_counted_in_its_policy() {
     other.rules[0].reads = Some(vec!["/srv/other".into()]);
     let t2 = make(&other, Profile::Compatible).unwrap();
     assert_ne!(t.rule_specs(), t2.rule_specs());
+}
+
+// ── Plan files (#99) ──────────────────────────────────────────────────────────
+
+fn with_plan_rule(allow: &str, bind: Option<&str>, makes: Option<&str>) -> TargetSpec {
+    let mut s = with_rules(&[], &["/secret"]);
+    s.rules = vec![RuleSpec {
+        bind_file: bind.map(String::from),
+        makes_bind_file: makes.map(String::from),
+        ..rule_spec(allow)
+    }];
+    s
+}
+
+#[test]
+fn the_plan_files_of_a_rule_are_part_of_the_version() {
+    // One pin for all of them, so that only the rule differs.
+    let base = with_plan_rule("tf apply /p/x", None, None);
+    let with = |bind: Option<&str>, makes: Option<&str>, allow: &str| {
+        let mut s = base.clone();
+        s.rules[0].allow = allow.to_string();
+        s.rules[0].bind_file = bind.map(String::from);
+        s.rules[0].makes_bind_file = makes.map(String::from);
+        make(&s, Profile::Compatible).unwrap()
+    };
+    let none = make(&base, Profile::Compatible).unwrap();
+    let bind = with(Some("/p/x"), None, "tf apply /p/x");
+    let makes = with(None, Some("/p/x"), "tf apply /p/x");
+    let other_path = with(Some("/p/y"), None, "tf apply /p/y");
+    assert_eq!(bind.rules[0].bind_file.as_deref(), Some("/p/x"));
+    assert_eq!(bind.rule_specs()[0].bind_file.as_deref(), Some("/p/x"));
+    assert_ne!(none.version(), bind.version());
+    assert_ne!(none.version(), makes.version());
+    assert_ne!(bind.version(), makes.version());
+    assert_ne!(bind.version(), other_path.version());
+    assert_eq!(none.changed_fields(&bind), ["rules"]);
+    assert_eq!(none.changed_fields(&makes), ["rules"]);
+}
+
+#[test]
+fn a_plan_file_under_a_protected_path_refuses_the_rule_or_disables_a_loaded_target() {
+    for path in ["/secret", "/secret/x.tfplan"] {
+        for (bind, makes) in [(Some(path), None), (None, Some(path))] {
+            let s = with_plan_rule(&format!("tf apply {path}"), bind, makes);
+            let e = make(&s, Profile::Compatible).unwrap_err();
+            assert!(
+                e.starts_with("rules[0]: its plan file is a protected path"),
+                "{e}"
+            );
+            assert!(!e.contains("/secret"), "the path is not echoed: {e}");
+            let t = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).unwrap();
+            assert!(t
+                .disabled
+                .as_deref()
+                .unwrap()
+                .starts_with("rules[0]: its plan file is a protected path"));
+        }
+    }
+    // Another path is fine.
+    make(
+        &with_plan_rule("tf apply /plans/x", Some("/plans/x"), None),
+        Profile::Compatible,
+    )
+    .unwrap();
 }

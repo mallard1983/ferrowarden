@@ -274,6 +274,13 @@ pub enum FerroError {
     #[error("No rule of SSH target {0} allows this command: a target allows only what one of its rules names. Ask the operator to add a rule. Nothing was run and nothing was sent to the target.")]
     SshNoRule(String),
 
+    // A request that matches a rule with `bind_file` (#99) when no plan of
+    // that file was recorded, or the target that made it has changed. Stable
+    // code `ssh_no_plan`, 409. The message names the target and never the
+    // path, which is operator text, like the rule.
+    #[error("No plan has been recorded for the bind file of this rule of SSH target {0}: run the rule that makes it first. Nothing was run and nothing was sent to the target.")]
+    SshNoPlan(String),
+
     #[error("A {{{{vault:...}}}} placeholder is not allowed in argv: the arguments of a command are visible to ps, to process auditing and to logs on the target. Put the secret in stdin instead. Nothing was run.")]
     SshPlaceholderInArgv,
 
@@ -380,6 +387,7 @@ impl FerroError {
             FerroError::SshPathProtected => Some("ssh_path_protected"),
             FerroError::SshProtectedContainer => Some("protected_container"),
             FerroError::SshNoRule(_) => Some("ssh_no_rule"),
+            FerroError::SshNoPlan(_) => Some("ssh_no_plan"),
             FerroError::SshPlaceholderInArgv => Some("ssh_placeholder_in_argv"),
             FerroError::SshRefused { .. } => Some("ssh_refused"),
             FerroError::SshFailed(_) => Some("ssh_failed"),
@@ -486,6 +494,7 @@ impl FerroError {
             | FerroError::SshTargetChanged
             | FerroError::SshTargetSuperseded
             | FerroError::SshTargetDisabled
+            | FerroError::SshNoPlan(_)
             | FerroError::AgentKeyChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),

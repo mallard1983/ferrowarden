@@ -100,6 +100,10 @@
 <dd>{{ d.ssh.arg_count }} after the program{% if d.ssh.stdin_bytes > 0 %}, and {{ d.ssh.stdin_bytes }} bytes of stdin{% endif %}</dd>
 {% if d.ssh.has_argv %}<dt>Command as sent</dt>
 <dd><ol class="argv">{% for a in d.ssh.argv %}<li><code>{{ a.text }}</code>{% if a.cut %} <span class="muted">(cut: this argument is longer than what is shown)</span>{% endif %}</li>{% endfor %}</ol>{% if d.ssh.argv_omitted > 0 %}<span class="muted">and {{ d.ssh.argv_omitted }} more arguments, not shown</span>{% endif %}</dd>
+{% endif %}{% if d.ssh.has_plan %}<dt>Plan</dt>
+<dd>The file <code>{{ d.ssh.plan.path }}</code>, made by <code>{{ d.ssh.plan.made_by }}</code> at {{ d.ssh.plan.made_at }}. Approving applies exactly this file: its SHA-384 is <code>{{ d.ssh.plan.sha384 }}</code>, and the target refuses the command if the file has changed since.</dd>
+<dt>Plan output</dt>
+<dd>{% if d.ssh.plan.has_output %}<pre class="plan">{{ d.ssh.plan.output }}</pre>{% if d.ssh.plan.cut %}<span class="muted">This is not all of the output: it was cut at 64 KiB, or at the output limit of the run.</span>{% endif %}{% else %}<span class="muted">No output was kept for this plan ({{ d.ssh.plan.no_output }}).</span>{% endif %}</dd>
 {% endif %}<dt>Request id</dt>
 <dd><code>{{ d.request_id }}</code></dd>
 <dt>Approval id</dt>

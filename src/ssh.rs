@@ -33,6 +33,7 @@ mod algorithms;
 pub mod approval;
 pub mod exec;
 pub mod frame;
+pub mod plans;
 pub mod profiles;
 pub mod rules;
 pub mod targets;

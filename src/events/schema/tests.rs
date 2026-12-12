@@ -317,6 +317,7 @@ fn every_ferro_error_variant_maps_to_a_reason() {
             Reason::ProtectedContainer,
         ),
         (FerroError::SshNoRule("t".into()), Reason::SshNoRule),
+        (FerroError::SshNoPlan("t".into()), Reason::SshNoPlan),
         (FerroError::SshPlaceholderInArgv, Reason::InvalidRequest),
         (
             FerroError::SshRefused {
@@ -463,6 +464,7 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::SshPathProtected, "ssh_path_protected"),
         (Reason::ProtectedContainer, "protected_container"),
         (Reason::SshNoRule, "ssh_no_rule"),
+        (Reason::SshNoPlan, "ssh_no_plan"),
         (Reason::SshRefused, "ssh_refused"),
         (Reason::SshFailed, "ssh_failed"),
     ];

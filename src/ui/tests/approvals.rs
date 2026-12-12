@@ -3466,6 +3466,18 @@ async fn each_kind_of_approval_says_what_was_approved_on_the_link_page() {
 /// Open an `ssh_exec` approval as the gate does, without holding a request: a
 /// one-shot (with the argv) or a grant.
 fn open_ssh(h: &Harness, key: &str, argv: &[&str], one_shot: bool) -> String {
+    open_ssh_with(h, key, argv, one_shot, None)
+}
+
+/// [`open_ssh`] for a request bound to a plan (a one-shot of a `bind_file`
+/// rule); a grant given one shows it is dropped.
+fn open_ssh_with(
+    h: &Harness,
+    key: &str,
+    argv: &[&str],
+    one_shot: bool,
+    plan: Option<crate::approvals::PlanShown>,
+) -> String {
     let sent: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
     let detail = crate::approvals::SshDetail {
         target: "docker1-ro".to_string(),
@@ -3481,6 +3493,7 @@ fn open_ssh(h: &Harness, key: &str, argv: &[&str], one_shot: bool) -> String {
         arg_count: sent.len().saturating_sub(1),
         stdin_bytes: 0,
         argv: one_shot.then(|| crate::approvals::ShownArgv::new(&sent)),
+        plan,
     };
     let cfg = crate::config::ApprovalConfig {
         max_pending_per_key: 50,
@@ -3743,4 +3756,132 @@ async fn an_ssh_argument_that_was_cut_is_marked_on_the_page() {
         1,
         "only the argument that was cut is marked"
     );
+}
+
+fn plan_shown(output: crate::ssh::plans::PlanOutput) -> crate::approvals::PlanShown {
+    crate::approvals::PlanShown {
+        path: "/srv/plans/main.tfplan".to_string(),
+        sha384: "ab".repeat(48),
+        made_by: "docker1-ro".to_string(),
+        made_at: chrono::Utc::now(),
+        output,
+    }
+}
+
+#[tokio::test]
+async fn the_plan_of_a_bind_file_rule_is_shown_escaped_with_its_hash_and_where_it_was_made() {
+    use crate::ssh::plans::PlanOutput;
+    let h = harness(full_opts()).await;
+    let output = PlanOutput::Text {
+        text: "Plan: 1 to destroy <script>alert('PLAN_MARKER_88')</script> a&b".to_string(),
+        cut: false,
+    };
+    let id = open_ssh_with(
+        &h,
+        "agent-a",
+        &["tf", "apply", "/srv/plans/main.tfplan"],
+        true,
+        Some(plan_shown(output)),
+    );
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    for want in [
+        "Plan output",
+        "/srv/plans/main.tfplan",
+        &"ab".repeat(48),
+        "made by <code>docker1-ro</code>",
+        "Plan: 1 to destroy",
+        "PLAN_MARKER_88",
+    ] {
+        assert!(r.body.contains(want), "missing {want:?}");
+    }
+    // The output is text: nothing in it is markup.
+    assert!(!r.body.contains("<script>alert"), "escaped");
+    assert!(r.body.contains("&#60;script&#62;") || r.body.contains("&lt;script&gt;"));
+    assert!(r.body.contains("a&#38;b") || r.body.contains("a&amp;b"));
+    assert!(!r.body.contains("cut at 64 KiB"));
+    // The list shows none of it, and the link page shows it as the page does.
+    let list = b.get(&h, "/ui/approvals").await;
+    assert!(
+        !list.body.contains("PLAN_MARKER_88"),
+        "no output on the list"
+    );
+    let mut anon = Browser::new();
+    let r = link_page(&h, &mut anon, &id).await;
+    assert!(r.body.contains("PLAN_MARKER_88") && r.body.contains(&"ab".repeat(48)));
+    assert!(!r.body.contains("<script>alert"), "escaped");
+    // In no event.
+    let events = serde_json::to_string(&h.events()).unwrap();
+    assert!(!events.contains("PLAN_MARKER_88"), "{events}");
+}
+
+#[tokio::test]
+async fn a_plan_output_that_was_cut_or_not_kept_says_so() {
+    use crate::ssh::plans::PlanOutput;
+    for (output, want, absent) in [
+        (
+            PlanOutput::Text {
+                text: "the start of a long plan".to_string(),
+                cut: true,
+            },
+            "This is not all of the output: it was cut at 64 KiB, or at the output limit of the run.",
+            "No output was kept",
+        ),
+        (
+            PlanOutput::Binary,
+            "No output was kept for this plan (binary output)",
+            "cut at 64 KiB",
+        ),
+        (
+            PlanOutput::Empty,
+            "No output was kept for this plan (empty)",
+            "cut at 64 KiB",
+        ),
+    ] {
+        let h = harness(full_opts()).await;
+        let id = open_ssh_with(
+            &h,
+            "agent-a",
+            &["tf", "apply", "/srv/plans/main.tfplan"],
+            true,
+            Some(plan_shown(output.clone())),
+        );
+        let mut b = signed_in(&h).await;
+        let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+        assert!(r.body.contains(want), "{output:?}: missing {want:?}");
+        assert!(
+            !r.body.contains(absent),
+            "{output:?}: unexpected {absent:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_grant_page_has_no_plan_and_a_command_without_one_shows_none() {
+    use crate::ssh::plans::PlanOutput;
+    let h = harness(full_opts()).await;
+    let output = PlanOutput::Text {
+        text: "PLAN_MARKER_88".to_string(),
+        cut: false,
+    };
+    // A grant never keeps the plan, even if it were given one.
+    let id = open_ssh_with(
+        &h,
+        "agent-a",
+        &["docker", "ps"],
+        false,
+        Some(plan_shown(output)),
+    );
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!r.body.contains("PLAN_MARKER_88"));
+    assert!(!r.body.contains("Plan output"));
+    // A one-shot of a rule with no bind file has none either.
+    let h = harness(full_opts()).await;
+    let id = open_ssh(&h, "agent-a", &["docker", "ps"], true);
+    let mut b = signed_in(&h).await;
+    let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert!(r.body.contains("Command as sent") && !r.body.contains("Plan output"));
 }

@@ -139,6 +139,8 @@ fn rule(index: usize, kind: Kind, profile: Option<&str>) -> RuleMatch {
         kind,
         program: "docker".to_string(),
         profile: profile.map(str::to_string),
+        bind_file: None,
+        makes_bind_file: None,
     }
 }
 
@@ -179,6 +181,7 @@ fn the_detail_names_the_rule_and_shows_the_argv_of_a_one_shot_only() {
         &sent,
         Some("abc"),
         true,
+        None,
     );
     assert_eq!(one.target, "docker1");
     assert_eq!(
@@ -192,7 +195,7 @@ fn the_detail_names_the_rule_and_shows_the_argv_of_a_one_shot_only() {
     assert_eq!(one.profile.as_deref(), Some("free"));
     assert_eq!((one.arg_count, one.stdin_bytes), (2, 3));
     assert_eq!(one.argv.as_ref().unwrap().args, sent);
-    let grant = detail(&t, &rule(2, Kind::Read, None), &sent, None, false);
+    let grant = detail(&t, &rule(2, Kind::Read, None), &sent, None, false, None);
     assert!(grant.argv.is_none() && !grant.write_rule);
     assert_eq!(grant.stdin_bytes, 0);
     assert_eq!(
@@ -221,6 +224,7 @@ fn base<'a>(
         timeout_secs: 120,
         credentials,
         items,
+        bind_file_sha384: None,
     }
 }
 
@@ -344,4 +348,112 @@ fn the_fingerprint_is_kept_apart_from_a_forward_ones_and_holds_no_text() {
     let f = fingerprint(&base(&credentials, &items, &sent)).unwrap();
     assert!(!f.contains("ARGV_MARKER_123"));
     assert!(f.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
+fn a_request_without_a_plan_has_the_fingerprint_it_had_before_plans() {
+    // The shape of the fingerprint before the plan's hash was added to it.
+    #[derive(Serialize)]
+    struct Before<'a> {
+        kind: &'static str,
+        key: &'a str,
+        target: &'a str,
+        target_version: &'a str,
+        rule: usize,
+        profile: Option<&'a str>,
+        argv: &'a [String],
+        stdin: Option<&'a str>,
+        timeout_secs: u64,
+        credentials: &'a [String],
+        items: &'a BTreeMap<String, String>,
+    }
+    let credentials = argv(&["a", "docker1_ssh"]);
+    let items: BTreeMap<String, String> = [("a", "i1"), ("docker1_ssh", "i2")]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let sent = argv(&["docker", "ps"]);
+    let before = crate::card_use::digest_of(&Before {
+        kind: "ssh_exec",
+        key: "key-1",
+        target: "docker1",
+        target_version: "v1",
+        rule: 2,
+        profile: Some("free"),
+        argv: &sent,
+        stdin: Some("in {{vault:a}}"),
+        timeout_secs: 120,
+        credentials: &credentials,
+        items: &items,
+    })
+    .unwrap();
+    assert_eq!(
+        before,
+        fingerprint(&base(&credentials, &items, &sent)).unwrap()
+    );
+}
+
+#[test]
+fn the_hash_of_the_plan_is_part_of_the_fingerprint() {
+    let credentials = argv(&["docker1_ssh"]);
+    let items = BTreeMap::new();
+    let sent = argv(&["tf", "apply", "/plans/x"]);
+    let of = |hash: Option<&str>| {
+        fingerprint(&FingerprintOf {
+            bind_file_sha384: hash,
+            ..base(&credentials, &items, &sent)
+        })
+        .unwrap()
+    };
+    let (a, b) = ("aa".repeat(48), "bb".repeat(48));
+    assert_eq!(of(Some(&a)), of(Some(&a)));
+    assert_ne!(of(Some(&a)), of(Some(&b)), "a new plan asks again");
+    assert_ne!(of(Some(&a)), of(None), "a plan is not no plan");
+    assert!(
+        !of(Some(&a)).contains(&a),
+        "a hash of the hash, not the hash"
+    );
+}
+
+#[test]
+fn the_plan_is_shown_with_the_argv_of_a_one_shot_and_a_grant_keeps_neither() {
+    use crate::ssh::plans::{PlanOutput, PlanRecord};
+    let t = target();
+    let sent = argv(&["tf", "apply", "/plans/x"]);
+    let record = PlanRecord {
+        sha384: [0xab; crate::ssh::frame::SHA384_LEN],
+        target: "docker1-ro".into(),
+        target_version: "v9".into(),
+        made_at: chrono::Utc::now(),
+        output: PlanOutput::Text {
+            text: "plan text".into(),
+            cut: true,
+        },
+    };
+    let mut apply = rule(2, Kind::Write, None);
+    apply.bind_file = Some("/plans/x".into());
+    let one = detail(&t, &apply, &sent, None, true, Some(&record));
+    let plan = one.plan.as_ref().expect("the plan is shown");
+    assert_eq!(plan.path, "/plans/x");
+    assert_eq!(plan.sha384, "ab".repeat(48));
+    assert_eq!(plan.made_by, "docker1-ro");
+    assert_eq!(plan.output, record.output);
+    let json = one.to_json();
+    assert_eq!(json["plan"]["sha384"], "ab".repeat(48).as_str());
+    assert_eq!(json["plan"]["output"]["kind"], "text");
+    assert_eq!(json["plan"]["output"]["cut"], true);
+    // Not for a request that is not a one-shot, and not for a rule that
+    // names no bind file; a grant's detail drops it.
+    assert!(detail(&t, &apply, &sent, None, false, Some(&record))
+        .plan
+        .is_none());
+    let plain = rule(2, Kind::Write, None);
+    assert!(detail(&t, &plain, &sent, None, true, Some(&record))
+        .plan
+        .is_none());
+    assert!(one.without_argv().plan.is_none());
+    assert!(detail(&t, &plain, &sent, None, true, None)
+        .to_json()
+        .get("plan")
+        .is_none());
 }
