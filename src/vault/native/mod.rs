@@ -880,6 +880,12 @@ impl Vault for NativeVault {
             .ciphers
             .get(id)
             .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        // The map refuses an item with re-prompt on, but a sync may have
+        // turned it on since the request was checked: this cipher, under
+        // this lock, is what decides, before anything of it is decrypted.
+        if c.reprompt != 0 {
+            return Err(FerroError::RepromptRequired(label.to_string()));
+        }
         let keys = u.ring.view();
         Ok(ValueRead {
             value: cipher::builtin_value(&keys, c, value, unix_now(), label)?,
@@ -908,6 +914,12 @@ impl Vault for NativeVault {
             .ciphers
             .get(id)
             .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        // The map refuses an item with re-prompt on, but a sync may have
+        // turned it on since the request was checked: this cipher, under
+        // this lock, is what decides, before anything of it is decrypted.
+        if c.reprompt != 0 {
+            return Err(FerroError::RepromptRequired(label.to_string()));
+        }
         // Ferrowarden's own fields are never a custom field to read: the same
         // answer as for a name the item does not have, before any value is
         // decrypted (`CredentialEntry::field` does not list them either).

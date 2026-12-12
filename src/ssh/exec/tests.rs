@@ -1121,3 +1121,36 @@ fn binary_output_of_a_card_run_is_withheld() {
     assert!(stream.base64);
     assert_eq!(STANDARD.decode(&stream.body).unwrap(), raw.to_vec());
 }
+
+/// A command's output has no one JSON document to go by: a record that is one
+/// of several in a stream, or inside a log line, still has its card code and
+/// expiry taken out when the run used a card.
+#[tokio::test]
+async fn card_fields_in_a_stream_of_json_records_are_scrubbed() {
+    let server = serve(true, |_req| {
+        Reply::frames(&[
+            ResponseFrame::stdout(
+                b"{\"number\":\"[REDACTED]\",\"code\":\"123\",\"exp_month\":\"07\"}\n{}\n",
+            ),
+            ResponseFrame::stderr(
+                b"log: {\\\"code\\\":\\\"456\\\"} exp_year: 2031 cvc=789 status=ok\n",
+            ),
+            end(ExitStatus::Code(0)),
+        ])
+    })
+    .await;
+    let card = Options {
+        card: true,
+        ..opts(1 << 16)
+    };
+    let outcome = run_on(&server, command(&["pay"], b""), &[], &card)
+        .await
+        .unwrap();
+    let (out, err) = (&outcome.stdout.body, &outcome.stderr.body);
+    for secret in ["123", "\"07\"", "456", "2031", "789"] {
+        assert!(!out.contains(secret), "{secret}: {out}");
+        assert!(!err.contains(secret), "{secret}: {err}");
+    }
+    assert!(out.ends_with("\n{}\n"), "{out}");
+    assert!(err.contains("status=ok"), "{err}");
+}

@@ -841,7 +841,9 @@ fn render(raw: &[u8], secrets: &[Secret<'_>], cap: usize, card: bool) -> (Stream
         Ok(text) => {
             let mut scrubbed = scrub_json_body(text, secrets);
             if card {
-                scrubbed = crate::proxy::scrub::cards::scrub_body(&scrubbed);
+                scrubbed = crate::proxy::scrub::cards::scrub_card_run_text(
+                    &crate::proxy::scrub::cards::scrub_body(&scrubbed),
+                );
             }
             let (kept, cut) = cut_text(&scrubbed, cap);
             (
