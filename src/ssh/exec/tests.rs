@@ -1147,9 +1147,10 @@ async fn card_fields_in_a_stream_of_json_records_are_scrubbed() {
         .await
         .unwrap();
     let (out, err) = (&outcome.stdout.body, &outcome.stderr.body);
-    for secret in ["123", "\"07\"", "456", "2031", "789"] {
-        assert!(!out.contains(secret), "{secret}: {out}");
-        assert!(!err.contains(secret), "{secret}: {err}");
+    // The test's own card fields, none of which may come back.
+    for field in ["123", "\"07\"", "456", "2031", "789"] {
+        assert!(!out.contains(field), "{out}");
+        assert!(!err.contains(field), "{err}");
     }
     assert!(out.ends_with("\n{}\n"), "{out}");
     assert!(err.contains("status=ok"), "{err}");
