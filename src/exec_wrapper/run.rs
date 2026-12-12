@@ -173,13 +173,7 @@ impl EnvBlock {
             bytes: Zeroizing::new(Vec::new()),
             starts: Vec::new(),
         };
-        let path = cfg
-            .path_dirs
-            .iter()
-            .map(|d| d.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(":");
-        block.push(b"PATH", path.as_bytes());
+        block.push(b"PATH", fixed_path(cfg).as_bytes());
         // A read run's home is inside its private directory: the account's
         // own is not a place it may write, and a program that wants one
         // (a cache, a config file) must find a place that works.
@@ -191,6 +185,11 @@ impl EnvBlock {
         // Every run's temporary files and Terraform's data directory are
         // inside the private directory too, which is removed after the run.
         block.push(b"TMPDIR", cmd.run_dir.join(RUN_TMP).as_os_str().as_bytes());
+        // The private ssh-agent of a run with a git key, for the main
+        // command only (the request may not set this name).
+        if let Some(sock) = cmd.ssh_auth_sock {
+            block.push(b"SSH_AUTH_SOCK", sock.as_os_str().as_bytes());
+        }
         block.push(
             b"TF_DATA_DIR",
             cmd.run_dir.join(RUN_TERRAFORM).as_os_str().as_bytes(),
@@ -229,11 +228,20 @@ impl EnvBlock {
     }
 }
 
+/// The `PATH` of every run and of the programs the wrapper starts itself.
+pub(super) fn fixed_path(cfg: &Config) -> String {
+    cfg.path_dirs
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 /// The descriptors above 2 that this process has open now, for the child to
 /// close. Everything the wrapper opens is close-on-exec already; this covers
 /// what it inherited (sshd's own, say). It is read before the fork because the
 /// child may not allocate.
-fn open_fds_above_2() -> Vec<RawFd> {
+pub(super) fn open_fds_above_2() -> Vec<RawFd> {
     let mut v = Vec::new();
     if let Ok(dir) = std::fs::read_dir("/proc/self/fd") {
         for entry in dir.flatten() {
@@ -273,6 +281,9 @@ pub struct Command<'a> {
     pub private_home: bool,
     /// The ruleset the child applies to itself before it starts the program.
     pub confine: Option<&'a Ruleset>,
+    /// The socket of the run's private `ssh-agent`, for the main command of a
+    /// run with a git key.
+    pub ssh_auth_sock: Option<&'a Path>,
 }
 
 /// Starts the program. A failure to change directory or to execute comes

@@ -22,6 +22,10 @@ const PATH: &str = "/v1/ssh/exec";
 const KEY_ITEM: &str = "docker1_ssh";
 /// The key item of the write target: it carries `ferrowarden_approval`.
 const WRITE_KEY_ITEM: &str = "docker1_ssh_rw";
+/// The git key items of the profiles `git` and `githeld`; the second carries
+/// `ferrowarden_approval`.
+const GIT_KEY_ITEM: &str = "git_deploy_key";
+const GIT_KEY_HELD_ITEM: &str = "git_deploy_key_held";
 
 fn fake(state: &AppState) -> &FakeVault {
     match &*state.vault {
@@ -78,6 +82,12 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
         let mut write_key = CredentialEntry::ssh_key("k2");
         write_key.approval_required = true;
         creds.insert(WRITE_KEY_ITEM.into(), vec![write_key]);
+        // The git keys of two profiles: an SSH key item that is free and one
+        // that carries `ferrowarden_approval`.
+        creds.insert(GIT_KEY_ITEM.into(), vec![CredentialEntry::ssh_key("g1")]);
+        let mut held_git_key = CredentialEntry::ssh_key("g2");
+        held_git_key.approval_required = true;
+        creds.insert(GIT_KEY_HELD_ITEM.into(), vec![held_git_key]);
         // Items the profiles use: two that are free, one that is held.
         for (name, id, held) in [
             ("vault_ro", "v1", false),
@@ -122,6 +132,8 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
             // any arguments, under two profiles (a grant is per profile).
             { "allow": "tf state **", "kind": "read", "reads": ["/srv"], "profile": "held" },
             { "allow": "tf out **", "kind": "read", "reads": ["/srv"], "profile": "held2" },
+            { "allow": "tf git", "kind": "read", "reads": ["/srv"], "profile": "git" },
+            { "allow": "tf githeld", "kind": "read", "reads": ["/srv"], "profile": "githeld" },
         ],
         "profiles": {
             "free": {
@@ -140,6 +152,8 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
             },
             "ghost": { "env": { "A": "{{vault:not_in_the_vault}}" } },
             "bare": {},
+            "git": { "env": { "A": "{{vault:vault_ro}}" }, "git_key": GIT_KEY_ITEM },
+            "githeld": { "git_key": GIT_KEY_HELD_ITEM },
         },
         "protected_paths": ["/opt/stacks/*/.env"],
     });
@@ -1458,6 +1472,80 @@ async fn a_profile_credential_out_of_policy_is_403_naming_the_profile_and_not_th
         (status, j["code"].as_str()),
         (StatusCode::FORBIDDEN, Some("ssh_no_rule"))
     );
+    assert_vault_untouched(&s);
+}
+
+/// A profile's git key is a credential of the request: listed after the
+/// profile's placeholders, checked against the key's policy with a refusal
+/// that names the profile, and never named for an agent that may use it.
+#[tokio::test]
+async fn a_git_key_the_policy_refuses_is_403_naming_the_profile_and_not_the_item() {
+    let s = setup().await;
+    // `vault_ro` and the key items are covered, the git key's item is not.
+    let (_, narrow) = make_agent_with(
+        &s.app,
+        "narrow-git",
+        r#"["docker1_*","vault_*"]"#,
+        r#"["*"]"#,
+    )
+    .await;
+    let (status, j) = exec_as(
+        &s.app,
+        &narrow,
+        json!({ "target": "docker1-ro", "argv": ["tf", "git"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    let message = j["error"].as_str().unwrap();
+    assert!(
+        message.contains("the git key of profile git") && message.contains("SSH target docker1-ro"),
+        "{message}"
+    );
+    assert!(!message.contains(GIT_KEY_ITEM), "{message}");
+    let e = one_event(&s.state);
+    assert_eq!(e["event"]["reason"], "credential_out_of_scope");
+    // The operator's event lists the git key last, after the profile's items.
+    assert_eq!(
+        e["ferrowarden"]["credentials"],
+        json!([KEY_ITEM, "vault_ro", GIT_KEY_ITEM])
+    );
+    // An agent whose policy covers it goes on to the usual answer, and the
+    // event lists it.
+    let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": ["tf", "git"] })).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(
+        events.first().unwrap()["ferrowarden"]["credentials"],
+        json!([KEY_ITEM, "vault_ro", GIT_KEY_ITEM])
+    );
+    assert_vault_untouched(&s);
+}
+
+/// The git key item's `ferrowarden_approval` counts for the approval
+/// decision, and its item is among what the approval covers.
+#[tokio::test]
+async fn a_git_key_item_with_ferrowarden_approval_makes_the_request_held() {
+    let s = setup_short().await;
+    // The free git key goes straight on (a read rule, read credentials).
+    let (status, j) = exec(&s, json!({ "target": "docker1-ro", "argv": ["tf", "git"] })).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    // The held one is held, and the event lists it.
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["tf", "githeld"] }),
+    )
+    .await;
+    assert_eq!(view.kind, crate::approvals::ApprovalKind::SshExec);
+    let events = events_of(&s.state, "ssh_exec");
+    let e = events.first().unwrap();
+    assert_eq!(e["event"]["reason"], "approval_pending");
+    assert_eq!(
+        e["ferrowarden"]["credentials"],
+        json!([KEY_ITEM, GIT_KEY_HELD_ITEM])
+    );
+    assert_eq!(details(e)["approval_required"], true);
     assert_vault_untouched(&s);
 }
 

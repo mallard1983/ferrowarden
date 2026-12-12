@@ -3525,6 +3525,11 @@ components:
           type: string
           maxLength: 4096
           description: The working directory. Absolute, with no `.`, `..` or empty component, and not a protected path of the target or under one. `null` is rejected.
+        git_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: The name of a vault item that holds an SSH key, which the wrapper loads into a private `ssh-agent` for the main command only. A name, not a secret and not a placeholder. It is a credential of the request like the target's key (the agent key's policy must allow it, and its `ferrowarden_approval` counts for the approval decision). No control characters, and no space at either end. `null` is rejected.
         pin_env:
           type: object
           additionalProperties: false
