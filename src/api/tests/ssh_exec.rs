@@ -26,6 +26,9 @@ const WRITE_KEY_ITEM: &str = "docker1_ssh_rw";
 /// `ferrowarden_approval`.
 const GIT_KEY_ITEM: &str = "git_deploy_key";
 const GIT_KEY_HELD_ITEM: &str = "git_deploy_key_held";
+/// The plan file of the rules `docker1-ro` makes it with and `docker1-rw`
+/// applies it from.
+const PLAN_PATH: &str = "/srv/plans/main.tfplan";
 
 fn fake(state: &AppState) -> &FakeVault {
     match &*state.vault {
@@ -134,6 +137,9 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
             { "allow": "tf out **", "kind": "read", "reads": ["/srv"], "profile": "held2" },
             { "allow": "tf git", "kind": "read", "reads": ["/srv"], "profile": "git" },
             { "allow": "tf githeld", "kind": "read", "reads": ["/srv"], "profile": "githeld" },
+            // The command that makes the plan the write target applies.
+            { "allow": "tf make /srv/plans/main.tfplan", "kind": "read", "reads": ["/srv"],
+              "makes_bind_file": PLAN_PATH },
         ],
         "profiles": {
             "free": {
@@ -176,6 +182,8 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
         "rules": [
             { "allow": "ls **", "kind": "read", "reads": ["/srv"] },
             { "allow": "systemctl restart app" },
+            // Applies the plan the read target made.
+            { "allow": "tf apply /srv/plans/main.tfplan", "bind_file": PLAN_PATH },
         ],
     });
     let (status, made) = admin(
@@ -2888,6 +2896,8 @@ async fn a_target_of_the_configuration_file_can_open_an_approval_right_after_sta
             profile: None,
             reads: None,
             prepare: Vec::new(),
+            bind_file: None,
+            makes_bind_file: None,
         }],
         protected_paths: vec![],
         profiles: Default::default(),
@@ -3375,4 +3385,260 @@ async fn the_rule_engine_refuses_a_disabled_target_whatever_calls_it() {
     )
     .unwrap_err();
     assert_eq!(refusal, crate::ssh::rules::Refusal::Disabled);
+}
+
+// ── Plans: a `bind_file` rule binds its approval to the latest plan (#99) ────
+
+/// What the plan's run printed, and that the tests look for everywhere else.
+const PLAN_MARKER: &str = "PLAN_OUTPUT_MARKER_77";
+
+fn apply() -> serde_json::Value {
+    json!({ "target": "docker1-rw", "argv": ["tf", "apply", PLAN_PATH] })
+}
+
+/// A run of target `on`'s plan-making rule that ended well: the wrapper
+/// returned the hash `[hash; 48]` and `stdout` is what it printed.
+fn make_plan(s: &Setup, on: &str, hash: u8, stdout: crate::ssh::exec::Stream) {
+    let target = s.state.ssh_targets.get(on).unwrap();
+    let rule = crate::ssh::rules::RuleMatch {
+        index: 0,
+        allow: "tf make /srv/plans/main.tfplan".into(),
+        kind: crate::ssh::rules::Kind::Read,
+        program: "tf".into(),
+        profile: None,
+        bind_file: None,
+        makes_bind_file: Some(PLAN_PATH.into()),
+    };
+    let outcome = crate::ssh::exec::ExecOutcome {
+        exit: Some(crate::ssh::frame::ExitStatus::Code(0)),
+        stdout,
+        stderr: crate::ssh::exec::Stream {
+            body: String::new(),
+            base64: false,
+        },
+        truncated: false,
+        withheld: false,
+        timed_out: false,
+        ended_cleanly: true,
+        bind_file_sha384: Some([hash; crate::ssh::frame::SHA384_LEN]),
+        duration: Duration::ZERO,
+        bytes_in: 0,
+        bytes_out: 0,
+        negotiated: crate::ssh::Negotiated {
+            kex: "k",
+            host_key_alg: "h",
+            cipher_c2s: "c",
+            cipher_s2c: "c",
+            strict_kex: true,
+        },
+    };
+    s.state
+        .plans
+        .record(&target, &rule, &outcome, chrono::Utc::now());
+}
+
+fn plan_text(body: &str) -> crate::ssh::exec::Stream {
+    crate::ssh::exec::Stream {
+        body: body.into(),
+        base64: false,
+    }
+}
+
+/// The text of every event of the request and its approval: not the events of
+/// the operator's changes to the target, which hold the rules, the path
+/// included.
+fn request_events_text(state: &AppState) -> String {
+    ["ssh_exec", "approval_requested", "approval_granted"]
+        .iter()
+        .flat_map(|action| events_of(state, action))
+        .map(|e| e.to_string())
+        .collect()
+}
+
+fn hash_hex(byte: u8) -> String {
+    format!("{byte:02x}").repeat(crate::ssh::frame::SHA384_LEN)
+}
+
+#[tokio::test]
+async fn a_bind_file_rule_with_no_recorded_plan_is_409_ssh_no_plan_and_asks_nobody() {
+    let s = setup_short().await;
+    let (status, j) = exec(&s, apply()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "ssh_no_plan");
+    let message = j["error"].as_str().unwrap();
+    assert!(message.contains("docker1-rw"), "{message}");
+    assert!(!message.contains(PLAN_PATH), "no path: {message}");
+    let e = one_event(&s.state);
+    assert_eq!(e["event"]["reason"], "ssh_no_plan");
+    assert_eq!(e["http"]["response"]["status_code"], 409);
+    let d = details(&e);
+    assert_eq!(d["rule_index"], 2);
+    assert!(d.get("bind_file_sha384").is_none());
+    assert!(d.get("approval_required").is_none(), "no decision was made");
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    assert!(events_of(&s.state, "approval_requested").is_empty());
+    assert!(!request_events_text(&s.state).contains(PLAN_PATH));
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn a_plan_made_on_the_read_target_is_applied_on_the_write_target_of_the_same_host() {
+    let s = setup_short().await;
+    make_plan(&s, "docker1-ro", 7, plan_text(PLAN_MARKER));
+    let (_, view) = held(&s, &s.token, apply()).await;
+    assert!(view.is_one_shot(), "a bind_file rule is a write");
+    let ssh = view.ssh.as_ref().unwrap();
+    assert_eq!(ssh.target, "docker1-rw");
+    let plan = ssh.plan.as_ref().expect("the approver sees the plan");
+    assert_eq!(plan.path, PLAN_PATH);
+    assert_eq!(plan.sha384, hash_hex(7));
+    assert_eq!(plan.made_by, "docker1-ro");
+    assert_eq!(
+        plan.output,
+        crate::ssh::plans::PlanOutput::Text {
+            text: PLAN_MARKER.into(),
+            cut: false
+        }
+    );
+    // The admin API's pending view carries it.
+    let (status, listed) = admin(&s.app, "GET", "/v1/admin/approvals", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let shown = &listed["pending"][0]["ssh"]["plan"];
+    assert_eq!(shown["path"], PLAN_PATH);
+    assert_eq!(shown["sha384"], hash_hex(7).as_str());
+    assert_eq!(shown["made_by"], "docker1-ro");
+    assert!(shown["made_at"].is_string());
+    assert_eq!(shown["output"]["kind"], "text");
+    assert_eq!(shown["output"]["text"], PLAN_MARKER);
+    assert_eq!(shown["output"]["cut"], false);
+    // The event holds the hash and nothing of the output or the path.
+    let e = one_event(&s.state);
+    let d = details(&e);
+    assert_eq!(d["bind_file_sha384"], hash_hex(7).as_str());
+    assert_eq!(d["approval_result"], "pending");
+    assert_eq!(d["approval_shape"], "one_shot");
+    let text = request_events_text(&s.state);
+    assert!(!text.contains(PLAN_MARKER), "{text}");
+    assert!(!text.contains(PLAN_PATH), "{text}");
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn an_approved_plan_passes_the_gate_once_and_a_second_run_asks_again() {
+    let s = setup_short().await;
+    make_plan(&s, "docker1-ro", 7, plan_text("plan"));
+    let (_, view) = held(&s, &s.token, apply()).await;
+    let (status, j) = decide_as_approver(&s.state, &s.app, &view.id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    // The retry passes the gate; nothing runs, so the answer is the refusal
+    // that uses the one-shot up.
+    let (status, j) = exec(&s, apply()).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{j}");
+    assert_eq!(j["code"], "ssh_not_available");
+    let events = events_of(&s.state, "ssh_exec");
+    let d = details(&events[0]);
+    assert_eq!(d["approval_result"], "one_shot");
+    assert_eq!(d["bind_file_sha384"], hash_hex(7).as_str());
+    assert_eq!(d["approval_id"], view.id.as_str());
+    // Used up: the same request asks again, with another approval.
+    let (_, again) = held(&s, &s.token, apply()).await;
+    assert_ne!(again.id, view.id);
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn an_identical_retry_while_the_plan_is_pending_is_the_same_approval() {
+    let s = setup_short().await;
+    make_plan(&s, "docker1-ro", 7, plan_text("plan"));
+    let (_, first) = held(&s, &s.token, apply()).await;
+    let (_, second) = held(&s, &s.token, apply()).await;
+    assert_eq!(first.id, second.id);
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (1, 0));
+}
+
+#[tokio::test]
+async fn a_new_plan_after_the_approval_is_not_covered_by_it() {
+    let s = setup_short().await;
+    make_plan(&s, "docker1-ro", 7, plan_text("first plan"));
+    let (_, view) = held(&s, &s.token, apply()).await;
+    let (status, _) = decide_as_approver(&s.state, &s.app, &view.id, "approve", None).await;
+    assert_eq!(status, StatusCode::OK);
+    // The file was planned again before the retry: another hash, another
+    // fingerprint, so the approval of the first plan does not cover it.
+    make_plan(&s, "docker1-ro", 8, plan_text("second plan"));
+    let (_, again) = held(&s, &s.token, apply()).await;
+    assert_ne!(again.id, view.id);
+    let plan = again.ssh.as_ref().unwrap().plan.as_ref().unwrap();
+    assert_eq!(plan.sha384, hash_hex(8));
+    // The newest event is the request that asked again, for the new hash.
+    let events = events_of(&s.state, "ssh_exec");
+    assert_eq!(
+        details(&events[0])["bind_file_sha384"],
+        hash_hex(8).as_str()
+    );
+    assert_eq!(
+        details(&events[1])["bind_file_sha384"],
+        hash_hex(7).as_str()
+    );
+}
+
+#[tokio::test]
+async fn a_plan_whose_making_target_changed_is_no_plan() {
+    let s = setup_short().await;
+    make_plan(&s, "docker1-ro", 7, plan_text("plan"));
+    let (status, j) = admin(
+        &s.app,
+        "PATCH",
+        "/v1/admin/ssh/targets/docker1-ro",
+        Some(r#"{"user":"agent-ro2"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let (status, j) = exec(&s, apply()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "ssh_no_plan");
+    // Gone from the store, not only ignored: the target made again does not
+    // bring it back.
+    assert!(s
+        .state
+        .plans
+        .latest("docker1.lab", 22, PLAN_PATH, |_| None)
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_plan_made_on_another_port_of_the_host_is_not_the_plan() {
+    let s = setup_short().await;
+    make_plan(&s, "docker1-ro", 7, plan_text("plan"));
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let other = json!({
+        "name": "docker1-rw-2222",
+        "host": "docker1.lab",
+        "port": 2222,
+        "user": "agent-rw-2222",
+        "key": WRITE_KEY_ITEM,
+        "host_keys": [pin.public_key().to_openssh().unwrap()],
+        "rules": [{ "allow": "tf apply /srv/plans/main.tfplan", "bind_file": PLAN_PATH }],
+    });
+    let (status, made) = admin(
+        &s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(&other.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (status, j) = exec(
+        &s,
+        json!({ "target": "docker1-rw-2222", "argv": ["tf", "apply", PLAN_PATH] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "ssh_no_plan");
+    // The same plan is still the plan of the port it was made on.
+    let (_, view) = held(&s, &s.token, apply()).await;
+    assert_eq!(
+        view.ssh.as_ref().unwrap().plan.as_ref().unwrap().sha384,
+        hash_hex(7)
+    );
 }

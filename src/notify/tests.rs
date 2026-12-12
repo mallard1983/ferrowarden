@@ -768,6 +768,7 @@ fn a_command_refused_by_the_container_gate_notifies_as_blocked_and_says_nothing_
         Reason::SshCommandForbidden,
         Reason::SshPathProtected,
         Reason::SshNoRule,
+        Reason::SshNoPlan,
         Reason::SshNotAvailable,
     ] {
         let other = SecurityEvent::new(Action::SshExec)
@@ -3022,6 +3023,7 @@ fn ssh_view(one_shot: bool) -> crate::approvals::PendingView {
                 "ARGV_MARKER_123".to_string(),
             ])
         }),
+        plan: None,
     });
     v
 }
@@ -3073,6 +3075,40 @@ fn an_ssh_prompt_names_the_target_rule_and_profile_and_never_the_command() {
         assert_eq!(a["ssh"]["one_shot"], one_shot);
         assert!(a["ssh"].get("argv").is_none());
     }
+}
+
+#[test]
+fn an_ssh_prompt_for_a_plan_never_holds_the_plan_its_output_or_its_path() {
+    use crate::approvals::PlanShown;
+    use crate::ssh::plans::PlanOutput;
+    let link = "https://fw.example.com/approvals/c3NoYXBwcm92YWwxMjM0NQ";
+    let mut v = ssh_view(true);
+    v.ssh.as_mut().unwrap().plan = Some(PlanShown {
+        path: "/srv/PLAN_PATH_MARKER/main.tfplan".into(),
+        sha384: "ab".repeat(48),
+        made_by: "docker1-ro".into(),
+        made_at: chrono::Utc::now(),
+        output: PlanOutput::Text {
+            text: "PLAN_OUTPUT_MARKER_88 destroys the database".into(),
+            cut: false,
+        },
+    });
+    let n = create_prompt(&v, Some(link));
+    let wire = n.webhook_body().to_string();
+    for text in [n.message.as_str(), wire.as_str()] {
+        for leaked in [
+            "PLAN_OUTPUT_MARKER_88",
+            "destroys",
+            "PLAN_PATH_MARKER",
+            "abababab",
+            "plan",
+        ] {
+            assert!(!text.contains(leaked), "{leaked}: {text}");
+        }
+    }
+    assert!(n.webhook_body()["event"]["approval"]["ssh"]
+        .get("plan")
+        .is_none());
 }
 
 #[test]

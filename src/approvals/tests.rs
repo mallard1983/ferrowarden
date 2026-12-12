@@ -1963,6 +1963,7 @@ fn ssh_detail(target: &str, profile: Option<&str>, write_rule: bool, one_shot: b
         arg_count: 1,
         stdin_bytes: 0,
         argv: one_shot.then(|| ShownArgv::new(&["docker".to_string(), "ps".to_string()])),
+        plan: None,
     }
 }
 

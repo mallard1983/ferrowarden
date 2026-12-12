@@ -30,11 +30,12 @@ use crate::api::{approval_service, rotate_credential};
 use crate::approvals::{self, ApprovalNeed, GrantView, PendingView};
 use crate::error::FerroError;
 use crate::middleware::request_context::RequestContext;
+use crate::ssh::plans::PlanOutput;
 use crate::ui::admin_pages::{begin_post, caller, fmt_time, nav};
 use crate::ui::handlers::{page, Reply};
 use crate::ui::pages::{
     ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, ArgvRow, CardUseRow,
-    CreateRow, GrantRow, Preset, RotateRow, RotationRow, SessionRow, SshRow,
+    CreateRow, GrantRow, PlanRow, Preset, RotateRow, RotationRow, SessionRow, SshRow,
 };
 use crate::ui::session::SessionView;
 use crate::ui::web::{parse_form, Transport};
@@ -147,7 +148,28 @@ fn ssh_row(v: &PendingView) -> SshRow {
                 })
                 .unwrap_or_default(),
             argv_omitted: s.argv.as_ref().map_or(0, |a| a.omitted),
+            has_plan: s.plan.is_some(),
+            plan: s.plan.as_ref().map(plan_row).unwrap_or_default(),
         },
+    }
+}
+
+/// The plan an approval of a `bind_file` rule is bound to, for the page.
+fn plan_row(p: &approvals::PlanShown) -> PlanRow {
+    let (has_output, output, cut, no_output) = match &p.output {
+        PlanOutput::Text { text, cut } => (true, text.clone(), *cut, ""),
+        PlanOutput::Empty => (false, String::new(), false, "empty"),
+        PlanOutput::Binary => (false, String::new(), false, "binary output"),
+    };
+    PlanRow {
+        path: p.path.clone(),
+        sha384: p.sha384.clone(),
+        made_by: p.made_by.clone(),
+        made_at: fmt_time(p.made_at),
+        has_output,
+        output,
+        cut,
+        no_output: no_output.to_string(),
     }
 }
 

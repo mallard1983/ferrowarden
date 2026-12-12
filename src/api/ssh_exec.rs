@@ -36,20 +36,29 @@
 //!    of its `env`) against the agent key's policy: they depend on the rule,
 //!    so they are checked after it. The refusal names the profile and the
 //!    target, not the item, which the agent did not send;
-//! 9. for a match, the **approval decision** ([`approval`]): the credential
-//!    map (no value) says which of the request's credentials (the target's
-//!    key item, those of stdin and of the profile) exist and which carry
-//!    `ferrowarden_approval`, and with the rule's kind and the key's policy
-//!    that decides whether the request is held for a person's approval. An
-//!    item the map does not hold is refused as a forward refuses it. The
-//!    decision is recorded in the event;
-//! 10. when the decision says so, the **approval gate**
+//! 9. for a match whose rule has `bind_file` (issue #99), the **plan** it is
+//!    bound to: the latest recorded plan of that file on the target's host
+//!    and port ([`crate::ssh::plans`]), made by a target that still exists as
+//!    it was. With none the request is refused (`ssh_no_plan`, 409, naming
+//!    the target and never the path); it is not held, and nobody is asked.
+//!    The agent sends no hash: the plan's SHA-384 goes into the fingerprint
+//!    of the one-shot approval (a rule with `bind_file` is always a write),
+//!    and the plan's hash and output are shown to the approver, so an
+//!    approval covers exactly that plan, and a newer plan asks again;
+//! 10. for a match, the **approval decision** ([`approval`]): the credential
+//!     map (no value) says which of the request's credentials (the target's
+//!     key item, those of stdin and of the profile) exist and which carry
+//!     `ferrowarden_approval`, and with the rule's kind and the key's policy
+//!     that decides whether the request is held for a person's approval. An
+//!     item the map does not hold is refused as a forward refuses it. The
+//!     decision is recorded in the event;
+//! 11. when the decision says so, the **approval gate**
 //!     ([`approvals::gate_ssh`], kind `ssh_exec`): the request is held, and
 //!     answered `approval_pending`, `approval_denied` or
 //!     `approval_limit_reached` exactly as a forward is. A write rule, or a
 //!     credential that needs approval for every use, is approved for exactly
-//!     this request (the person sees its argv) and the approval is used up by
-//!     it; any other request gets a grant for this key, these credentials,
+//!     this request (the person sees its argv, and the plan of a rule with
+//!     `bind_file`) and the approval is used up by it; any other request gets a grant for this key, these credentials,
 //!     this target (at this version) and this profile, which covers any read
 //!     rule that runs with that profile and needs only those credentials. The
 //!     gate runs after every other check and before anything is fetched or any
@@ -87,6 +96,9 @@
 //! the rule names it, its kind and the name of its profile (not the rest of
 //! the rule's text, which may hold a literal argument the operator wrote),
 //! and the approval decision. Never the profile's variables or their values.
+//! When the request was bound to a recorded plan, the event also holds the
+//! plan's SHA-384 (`bind_file_sha384`, hex): the file that was approved. Never
+//! the plan's output or its path.
 //! Agents pass secrets as `{{vault:...}}` placeholders in stdin, never in argv.
 
 use axum::{extract::State, http::HeaderMap, Json};
@@ -111,6 +123,7 @@ use crate::ssh::exec::{
     ExecOutcome, DEFAULT_TIMEOUT_SECS, MAX_ARGV, MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
 };
 use crate::ssh::frame::ExitStatus;
+use crate::ssh::plans::PlanRecord;
 use crate::ssh::rules;
 use crate::ssh::targets::{self, name_for_event, Target};
 use crate::state::{AgentKey, AppState};
@@ -195,6 +208,9 @@ struct Audit {
     credentials: Vec<String>,
     /// The rule that allowed the command, once one did.
     rule: Option<rules::RuleMatch>,
+    /// The hash (hex) of the recorded plan the request was bound to, once a
+    /// rule with `bind_file` found one.
+    bind_file_sha384: Option<String>,
     /// Whether the request would be held for approval, and why, once a rule
     /// allowed it and the credentials were looked up.
     decision: Option<Decision>,
@@ -388,6 +404,20 @@ async fn admit(
         }
     }
 
+    // A rule with `bind_file` applies a plan: the request is bound to the
+    // latest plan recorded for that file, and refused when there is none.
+    // This is looked up before the credential map is read, so that what is
+    // wrong with the request never depends on what the vault holds.
+    let plan = match audit.rule.as_ref().and_then(|r| r.bind_file.clone()) {
+        None => None,
+        Some(path) => {
+            let record = latest_plan(state, &target, path).await?;
+            let record = record.ok_or_else(|| FerroError::SshNoPlan(target.name.clone()))?;
+            audit.bind_file_sha384 = Some(crate::digest::hex(&record.sha384));
+            Some(record)
+        }
+    };
+
     // Which of the request's credentials exist and carry the approval field,
     // from the credential map alone: no value is fetched and the vault is not
     // asked for the key. With the rule's kind and the key's policy that is
@@ -437,6 +467,7 @@ async fn admit(
             &payload.argv,
             payload.stdin.as_deref(),
             one_shot,
+            plan.as_ref(),
         );
         let fingerprint = approval::fingerprint(&approval::FingerprintOf {
             key: &agent.id,
@@ -449,6 +480,7 @@ async fn admit(
             timeout_secs: timeout,
             credentials: &audit.credentials,
             items: &fields.ids,
+            bind_file_sha384: audit.bind_file_sha384.as_deref(),
         })?;
         audit.shape = Some(if one_shot { "one_shot" } else { "grant" });
         let passed = approvals::gate_ssh(
@@ -476,6 +508,24 @@ async fn admit(
     // request (a grant stays live). When the run path exists it must check the target again (the
     // vault, the policy, the host pins) after the wait, as a forward does.
     Err(FerroError::SshNotAvailable)
+}
+
+/// The latest plan recorded for `path` on the target's host and port, if the
+/// target that made it still exists as it was.
+async fn latest_plan(
+    state: &Arc<AppState>,
+    target: &Target,
+    path: String,
+) -> FerroResult<Option<PlanRecord>> {
+    let plans = state.plans.clone();
+    let (host, port) = (target.host.clone(), target.port);
+    targets::blocking(&state.ssh_targets, move |store| {
+        Ok(plans.latest(&host, port, &path, |name| {
+            store.get(name).ok().map(|t| t.version())
+        }))
+    })
+    .await
+    .map_err(crate::api::ssh_targets::api_error)
 }
 
 /// How a credential of the request that is not the target's key is listed:
@@ -743,6 +793,10 @@ fn event(
         if let Some(profile) = &rule.profile {
             event = event.detail_str("profile", profile);
         }
+    }
+    // The plan the request was bound to: its hash, never its output or path.
+    if let Some(hash) = &audit.bind_file_sha384 {
+        event = event.detail_str("bind_file_sha384", hash);
     }
     // The decisions it got through on, within half of what is left.
     if !by.is_empty() {

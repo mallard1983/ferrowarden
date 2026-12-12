@@ -509,6 +509,7 @@ pub enum Reason {
     SshPathProtected,
     ProtectedContainer,
     SshNoRule,
+    SshNoPlan,
     SshRefused,
     SshFailed,
 }
@@ -516,7 +517,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 70] = [
+    pub const ALL: [Reason; 71] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -585,6 +586,7 @@ impl Reason {
         Reason::SshPathProtected,
         Reason::ProtectedContainer,
         Reason::SshNoRule,
+        Reason::SshNoPlan,
         Reason::SshRefused,
         Reason::SshFailed,
     ];
@@ -660,6 +662,7 @@ impl Reason {
             Reason::SshPathProtected => "ssh_path_protected",
             Reason::ProtectedContainer => "protected_container",
             Reason::SshNoRule => "ssh_no_rule",
+            Reason::SshNoPlan => "ssh_no_plan",
             Reason::SshRefused => "ssh_refused",
             Reason::SshFailed => "ssh_failed",
         }
@@ -798,6 +801,9 @@ impl Reason {
                 "the command would reach inside a protected container or its data, which is never allowed"
             }
             Reason::SshNoRule => "no rule of the SSH target allows the command",
+            Reason::SshNoPlan => {
+                "no plan was recorded for the bind file of the rule that matched, or the target that made it has changed"
+            }
             Reason::SshRefused => "the wrapper on the target ran nothing",
             Reason::SshFailed => "the SSH run could not be made or finished",
         }
@@ -876,6 +882,7 @@ impl From<&FerroError> for Reason {
             FerroError::SshPathProtected => Reason::SshPathProtected,
             FerroError::SshProtectedContainer => Reason::ProtectedContainer,
             FerroError::SshNoRule(_) => Reason::SshNoRule,
+            FerroError::SshNoPlan(_) => Reason::SshNoPlan,
             FerroError::SshPlaceholderInArgv => Reason::InvalidRequest,
             FerroError::SshRefused { .. } => Reason::SshRefused,
             FerroError::SshFailed(_) => Reason::SshFailed,

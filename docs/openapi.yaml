@@ -823,7 +823,7 @@ paths:
       description: |
         **Nothing runs yet.** A command that would reach inside Ferrowarden, the vault or a container of their deployment gets `403` `protected_container` first, before any rule is looked at, and is never held for approval. A command that the target's rules refuse gets its own `403` (`ssh_command_forbidden`, `ssh_path_protected` or `ssh_no_rule`, below). A request that needs approval is held first and gets `403` `approval_pending`, `403` `approval_denied` or `429` `approval_limit_reached`; one that passed the gate, or needed none, still gets `501` with `code` `ssh_not_available` (a one-shot approval it used is spent; a timed grant is not and covers later matching requests), a request that needed approval, and so entered the approval gate, for a target that changed or was deleted while it was being checked or held gets `409` `ssh_target_changed` (send the request again; a request that needs no approval does not enter the gate and still gets `501` `ssh_not_available` if the target changes after it was looked up), an agent key that was revoked or whose policy changed while the request was being checked or held gets `409` `key_changed` (when the gate refuses on entry nothing is opened or asked; when it is found after an approval was given the prompt and the decision did happen, and nothing ran and the approval was not used by this request), a vault that was locked meanwhile `503` (the same two cases), and a request that fails an earlier check gets that check's own answer (for example `404`, `ssh_target_not_found`). Nothing is run in any case: no connection is made to the target, no credential value is read from the vault, and the vault is not asked for the target's SSH key (a request a rule allows is decided from the credential map, which holds names and flags, no values). SSH execution waits for the hard gate (#97) and the `ferrowarden-exec` wrapper on the target (#98), which are part of v0.5.0 (`docs/design/ssh-v0.5.0.md`, issue #17). There is no setting that turns the refusal off. The request, the response and the audit event are specified now so that agents and tools can be written against them.
 
-        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`) and is not disabled (`409` `ssh_target_disabled`, see `disabled` on the target); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules, in this order: the container gate (`403` `protected_container`), the commands Ferrowarden never allows (`403` `ssh_command_forbidden`), the target's protected paths (`403` `ssh_path_protected`), then the target's rules, the first that matches (no match: `403` `ssh_no_rule`); for a match, the credentials of the rule's profile against the key's policy (`403`; the message names the profile and the target, not the item), every credential of the request in the credential map (an unknown, ambiguous or re-prompt item is refused as for a forward; a locked vault is `503`), and the approval decision, which is recorded; then, when the decision says so, the approval gate (held for a person's approval: `403` `approval_pending`, `403` `approval_denied`, `429` `approval_limit_reached`, `409` `ssh_target_changed` or `409` `key_changed`, the last two only for a request that enters the gate); then `501` for a request that passed it or needed none.
+        When it runs, it runs one command on a target the operator defined, as that target's user: `argv` is the program and its arguments, with no shell. Checks, in this order: the key; the body (strict JSON); the command and the timeout (`400`); no `{{vault:...}}` or `{{session:...}}` in `argv` (`422`, `ssh_placeholder_in_argv`: arguments are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`) and every placeholder in `stdin` well formed (`422`); the target exists (`404`) and is not disabled (`409` `ssh_target_disabled`, see `disabled` on the target); the key's policy covers the target's SSH key item and every credential in `stdin` (`403`); the rules, in this order: the container gate (`403` `protected_container`), the commands Ferrowarden never allows (`403` `ssh_command_forbidden`), the target's protected paths (`403` `ssh_path_protected`), then the target's rules, the first that matches (no match: `403` `ssh_no_rule`); for a match, the credentials of the rule's profile against the key's policy (`403`; the message names the profile and the target, not the item), for a rule with `bind_file`, the plan it is bound to (the latest recorded plan of that file on the target's host and port, made by a target that still exists as it was; none: `409` `ssh_no_plan`, nobody is asked); every credential of the request in the credential map (an unknown, ambiguous or re-prompt item is refused as for a forward; a locked vault is `503`), and the approval decision, which is recorded; then, when the decision says so, the approval gate (held for a person's approval: `403` `approval_pending`, `403` `approval_denied`, `429` `approval_limit_reached`, `409` `ssh_target_changed` or `409` `key_changed`, the last two only for a request that enters the gate); then `501` for a request that passed it or needed none.
 
         A target allows nothing until a rule allows it. A rule matches `argv` element by element, so quoting in a request cannot slip past it; a request with `stdin` matches only a rule that takes stdin. None of the three `403` answers repeats any text of `argv`.
 
@@ -899,6 +899,7 @@ paths:
           $ref: "#/components/responses/SshTargetNotFound"
         "409":
           description: |
+            `ssh_no_plan`: the rule that matched has `bind_file` (it applies a plan) and no plan of that file is recorded for the target's host and port: none was made, Ferrowarden restarted since, or the target that made it was changed or deleted. Answered after the profile's credentials are checked and before the approval decision: nothing is held or asked. The message names the target and never the path. Run the rule that makes the plan (`makes_bind_file`) first, then send the request again; the approval then covers that plan's hash only, so a plan made after the approval asks again.
             `ssh_target_disabled`: the target's policy holds a rule or a profile variable that a fixed list of this version refuses, so the target was loaded disabled (see `disabled` on the target). Answered right after the target is found, before the key's policy, the container gate and the rules: no approval is opened or used, no credential is read, and nothing of the request is in the answer or the event. The operator must change the target's rules; send the request again after that.
             `ssh_target_changed`: the request needed approval, so it entered the approval gate, and the target changed or was deleted while it was being checked or while it was held, so no approval was opened (the gate saw it on entry: nobody was asked) or the one it waited on was removed (the prompt went out, and a decision that came before the change is not used by this request). Nothing ran or was sent; send the request again. A request that needs no approval does not enter the gate and is not checked against the target again: it is answered `501` `ssh_not_available`, even if the target changes after it was looked up.
             `key_changed`: the agent key was revoked, or its policy was changed, while the request was being checked or held (after it authenticated and before an approval was opened or used). When the gate refuses on entry, nothing was asked of a human, opened, counted or run. When the change is found after an approval was given (a held request woken by the decision), the prompt and the decision did happen, and what is guaranteed is that nothing ran and that the approval was not used by this request. A request still held on an approval nobody had decided when the key changed or the vault locked is answered the same (`key_changed`, or `ssh_target_changed` when its SSH target changed; a locked vault is `503` with the body `{"error":"Vault is locked"}`, no `code` and no `approval_id`, and is not a `key_changed`): its approval was removed, so the answer carries no `approval_id`. Send the request again (a revoked key then fails to authenticate). An SSH target that is being changed is refused as `ssh_target_changed` at every version until the change is settled. While Ferrowarden shuts down, a held request whose approval is still open is answered `approval_pending` with its id; otherwise `503` `shutting_down` (retry later). When a run is possible, `ssh_refused` with `reason` `target_busy` or `unsettled` also joins this: the wrapper on the target ran nothing, try again later.
@@ -2347,6 +2348,7 @@ components:
             - ssh_path_protected
             - protected_container
             - ssh_no_rule
+            - ssh_no_plan
             - ssh_placeholder_in_argv
             - ssh_refused
             - ssh_failed
@@ -3246,6 +3248,39 @@ components:
         stdin_bytes:
           type: integer
           minimum: 0
+        plan:
+          type: object
+          description: |
+            The plan the approval is bound to: a one-shot of a rule with `bind_file` only (never a grant), and only to the approver, as `argv` is. Never in an event, a notification or a metric.
+          required: [path, sha384, made_by, made_at, output]
+          properties:
+            path:
+              type: string
+              description: The rule's `bind_file`.
+            sha384:
+              type: string
+              description: The SHA-384 of the plan file, lower-case hex (96 characters). The approval covers this hash only.
+            made_by:
+              type: string
+              description: The name of the target whose run made the plan.
+            made_at:
+              type: string
+              format: date-time
+            output:
+              type: object
+              description: What the run that made the plan printed to stdout, as it was kept (scrubbed of credential values, cut to 64 KiB).
+              required: [kind]
+              properties:
+                kind:
+                  type: string
+                  enum: [text, empty, binary]
+                  description: "`empty` and `binary` hold no text: no output was kept."
+                text:
+                  type: string
+                  description: Present for `text`. Text to show escaped, never as markup.
+                cut:
+                  type: boolean
+                  description: Present for `text`. The output was cut at 64 KiB, or the run had cut it already.
         argv:
           type: object
           description: The command as sent, for a one-shot only, and only to the approver.
@@ -3508,6 +3543,16 @@ components:
             type: string
           description: |
             Commands run in order before the command, in the same run, with the same environment and working directory and no stdin. Each is a command line in the language of `allow` with no wildcard and no `{{`, and is checked against the same fixed lists as `allow`. On a read target a `prepare` command has no outgoing TCP connections, except `terraform [-chdir=DIR]... init` with only `-get=false`, `-plugin-dir=X`, `-input=false`, `-no-color`, `-reconfigure` and `-lockfile=readonly`, and with `-get=false` and at least one `-plugin-dir=X`. If one fails, the run ends there. Left out or empty, none.
+        bind_file:
+          type: string
+          maxLength: 4096
+          description: |
+            The file of an approved plan the rule applies (`terraform apply PATH`). An absolute path valid as a `reads` path (no `{{`) that `allow` names after the program as a word written out in full, or after the first `=` of one (`-out=PATH`); a wildcard does not count and the program may not be the path. Not together with `makes_bind_file`. Always a write rule: with `kind` `read` it is refused (a rule with bind_file applies an approved plan: it is a write rule, held for a one-shot approval). A path that is, or is under, a protected path of the target is refused. The approval binds to the SHA-384 of the latest plan recorded for the same host, port and path. `null` is rejected.
+        makes_bind_file:
+          type: string
+          maxLength: 4096
+          description: |
+            The file the rule's command writes as a plan (`terraform plan -out=PATH`): the same path rules as `bind_file`. When the run ends well, Ferrowarden records the file's SHA-384 and the run's scrubbed output (up to 64 KiB, in memory only) for the same host, port and path. Not together with `bind_file`. `null` is rejected.
     SshProfile:
       type: object
       additionalProperties: false
@@ -3911,6 +3956,7 @@ components:
         - ssh_path_protected
         - protected_container
         - ssh_no_rule
+        - ssh_no_plan
         - ssh_refused
         - ssh_failed
     SecurityEvent:

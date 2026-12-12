@@ -499,6 +499,30 @@ pub struct SshRow {
     pub has_argv: bool,
     pub argv: Vec<ArgvRow>,
     pub argv_omitted: usize,
+    /// The plan a `bind_file` rule's one-shot is bound to.
+    pub has_plan: bool,
+    pub plan: PlanRow,
+}
+
+/// The plan a one-shot approval of a `bind_file` rule is bound to, as the
+/// approver sees it: what it is (the hash), where and when it was made, and
+/// what the run that made it printed. Shown only to a signed-in approver or
+/// the holder of the link, as the argv is.
+#[derive(Default)]
+pub struct PlanRow {
+    /// The rule's `bind_file`.
+    pub path: String,
+    /// The SHA-384 of the plan file, in hex.
+    pub sha384: String,
+    pub made_by: String,
+    pub made_at: String,
+    /// The output was kept as text: `output` holds it.
+    pub has_output: bool,
+    pub output: String,
+    /// The output was cut at the limit of what is kept.
+    pub cut: bool,
+    /// Why no output was kept (`binary output`, `empty`), when none was.
+    pub no_output: String,
 }
 
 /// One argument of a one-shot SSH command as the approver sees it.

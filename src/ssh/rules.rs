@@ -206,6 +206,48 @@ fn compile_prepare(lines: &[String]) -> Result<(Vec<PrepareCommand>, Option<Stri
     Ok((out, fixed))
 }
 
+/// Whether `word` of a rule names `path` the way the wrapper substitutes it
+/// (`bind::substitute` in `src/exec_wrapper/bind.rs`): equal to it, or with the part
+/// after its first `=` equal to it.
+fn word_names_path(word: &str, path: &str) -> bool {
+    word == path || word.split_once('=').is_some_and(|(_, after)| after == path)
+}
+
+/// Checks `bind_file` and `makes_bind_file` of a rule for a save. The
+/// sentences never hold the path.
+fn check_bind_files(spec: &RuleSpec, pattern: &[Tok], kind: Kind) -> Result<(), String> {
+    if spec.bind_file.is_some() && spec.makes_bind_file.is_some() {
+        return Err(
+            "a rule has bind_file or makes_bind_file, not both: a command either applies a plan or makes one"
+                .to_string(),
+        );
+    }
+    let (field, path) = match (&spec.bind_file, &spec.makes_bind_file) {
+        (Some(path), _) => ("bind_file", path),
+        (_, Some(path)) => ("makes_bind_file", path),
+        _ => return Ok(()),
+    };
+    if super::frame::validate_read_path(path.as_bytes()).is_err() {
+        return Err(format!(
+            "{field} must be an absolute path of at most {} bytes with no NUL and no empty, '.' or '..' component (no trailing '/'), and not '/' itself",
+            super::frame::MAX_PROTECTED_LEN
+        ));
+    }
+    if field == "bind_file" && kind == Kind::Read {
+        return Err(
+            "a rule with bind_file applies an approved plan: it is a write rule, held for a one-shot approval"
+                .to_string(),
+        );
+    }
+    let named = |tok: &Tok| matches!(tok, Tok::Lit(word) if word_names_path(word, path));
+    if named(&pattern[0]) || !pattern[1..].iter().any(named) {
+        return Err(format!(
+            "{field} must appear in allow, after the program, as a word written out in full (or after the first '=' of one, as in -out=PATH): a wildcard does not count, and the program is not a plan file"
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a rule only reads. **Every rule is a write unless the operator
 /// marks it `read`**: a rule that says nothing is the stricter kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -272,6 +314,33 @@ pub struct RuleSpec {
     /// At most [`MAX_PREPARE`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prepare: Vec<String>,
+    /// The file of an approved plan this rule applies (`terraform apply
+    /// PLAN`): an absolute path, valid as in the wire format
+    /// ([`super::frame::validate_read_path`]), that `allow` names as a
+    /// literal word after the program (or after the first `=` of one, as in
+    /// `-out=PATH`). The run is held for a one-shot approval that binds to
+    /// the SHA-384 of the latest plan recorded for the path
+    /// ([`super::plans`]), and the wrapper checks that the file is still that
+    /// plan before the command runs. Only a write rule has it. Not together
+    /// with `makes_bind_file`. `null` is rejected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::policy::some_not_null"
+    )]
+    pub bind_file: Option<String>,
+    /// The file this rule's command writes as the plan others apply (`terraform
+    /// plan -out=PATH`): the same path rules as `bind_file`. The wrapper has
+    /// the command write it in its private directory and, when the command
+    /// exits with 0, copies it to the path and returns its SHA-384, which
+    /// Ferrowarden records with the run's output. Not together with
+    /// `bind_file`. `null` is rejected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::policy::some_not_null"
+    )]
+    pub makes_bind_file: Option<String>,
 }
 
 /// A command that runs before the command of a rule, in the same run.
@@ -301,6 +370,10 @@ pub struct Rule {
     pub reads: Option<Vec<String>>,
     /// The commands that run first, in order.
     pub prepare: Vec<PrepareCommand>,
+    /// The file of the approved plan the command applies, if the rule has one.
+    pub bind_file: Option<String>,
+    /// The file the command writes as a plan, if the rule has one.
+    pub makes_bind_file: Option<String>,
     pattern: Vec<Tok>,
 }
 
@@ -348,6 +421,7 @@ impl Rule {
             }
             check_reads(reads)?;
         }
+        check_bind_files(spec, &pattern, kind)?;
         let (prepare, prepare_refused) = compile_prepare(&spec.prepare)?;
         let fixed = containers::check_rule(&pattern)
             .err()
@@ -375,6 +449,8 @@ impl Rule {
                 profile: spec.profile.clone(),
                 reads: spec.reads.clone(),
                 prepare,
+                bind_file: spec.bind_file.clone(),
+                makes_bind_file: spec.makes_bind_file.clone(),
                 pattern,
             },
             fixed,
@@ -406,6 +482,8 @@ impl Rule {
             profile: self.profile.clone(),
             reads: self.reads.clone(),
             prepare: self.prepare.iter().map(|p| p.line.clone()).collect(),
+            bind_file: self.bind_file.clone(),
+            makes_bind_file: self.makes_bind_file.clone(),
         }
     }
 }
@@ -454,6 +532,10 @@ pub struct RuleMatch {
     pub program: String,
     /// The profile of the target the rule names, if it names one.
     pub profile: Option<String>,
+    /// The file of the approved plan the rule applies, if it has one.
+    pub bind_file: Option<String>,
+    /// The file the rule's command writes as a plan, if it has one.
+    pub makes_bind_file: Option<String>,
 }
 
 /// Why a command may not run.
@@ -520,6 +602,8 @@ pub fn match_rule(
             kind: rule.kind,
             program: rule.program().to_string(),
             profile: rule.profile.clone(),
+            bind_file: rule.bind_file.clone(),
+            makes_bind_file: rule.makes_bind_file.clone(),
         })
         .ok_or(Refusal::NoRule)
 }
