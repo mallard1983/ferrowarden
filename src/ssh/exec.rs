@@ -136,6 +136,12 @@ pub struct Options {
     pub ceiling: u64,
     /// The most bytes of each stream returned, after scrubbing.
     pub cap: usize,
+    /// The request used a payment card. Its security code and expiry are too
+    /// short to scrub by value, so the output is also scrubbed of the shapes
+    /// they come back in, as a card forward's response is
+    /// ([`crate::proxy::scrub::cards`]); a stream cut short by the time limit
+    /// is withheld whole, since a cut can leave a shape unrecognisable.
+    pub card: bool,
 }
 
 impl Options {
@@ -149,6 +155,7 @@ impl Options {
             connect_timeout: super::DEFAULT_TIMEOUT,
             ceiling: super::frame::DEFAULT_OUTPUT_CEILING,
             cap,
+            card: false,
         }
     }
 }
@@ -425,8 +432,10 @@ pub async fn run(
         // When the time limit cut the run off, the last bytes read may be the
         // beginning of a secret whose rest never came; it would not match, so
         // those bytes are held back. Everything before them is returned.
-        let (stdout, cut_out) = render_cut_short(&raw.stdout, timed_out, secrets, opts.cap);
-        let (stderr, cut_err) = render_cut_short(&raw.stderr, timed_out, secrets, opts.cap);
+        let (stdout, cut_out) =
+            render_cut_short(&raw.stdout, timed_out, secrets, opts.cap, opts.card);
+        let (stderr, cut_err) =
+            render_cut_short(&raw.stderr, timed_out, secrets, opts.cap, opts.card);
         (stdout, stderr, cut_out || cut_err, false)
     };
     let (exit, ended_cleanly, bind_file_sha384) = match &raw.end {
@@ -645,9 +654,10 @@ fn render_cut_short(
     timed_out: bool,
     secrets: &[Secret<'_>],
     cap: usize,
+    card: bool,
 ) -> (Stream, bool) {
     if !timed_out {
-        return render(bytes, secrets, cap);
+        return render(bytes, secrets, cap, card);
     }
     let withheld = || {
         (
@@ -658,16 +668,22 @@ fn render_cut_short(
             true,
         )
     };
+    // The shapes of a card's code and expiry are not something a held-back
+    // tail can be measured against: a run that used a card and was cut off
+    // returns none of what it printed.
+    if card && !bytes.is_empty() {
+        return withheld();
+    }
     let Some(len) = releasable_len(bytes, secrets) else {
         return withheld();
     };
     if len == bytes.len() {
-        return render(bytes, secrets, cap);
+        return render(bytes, secrets, cap, card);
     }
     if scrub_path(bytes) != scrub_path(&bytes[..len]) {
         return withheld();
     }
-    let (stream, _) = render(&bytes[..len], secrets, cap);
+    let (stream, _) = render(&bytes[..len], secrets, cap, card);
     (stream, true)
 }
 
@@ -803,10 +819,13 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
 
 /// One stream as the agent gets it: scrubbed whole, then cut to `cap` bytes.
 /// The flag says whether it was cut.
-fn render(raw: &[u8], secrets: &[Secret<'_>], cap: usize) -> (Stream, bool) {
+fn render(raw: &[u8], secrets: &[Secret<'_>], cap: usize, card: bool) -> (Stream, bool) {
     match std::str::from_utf8(raw) {
         Ok(text) => {
-            let scrubbed = scrub_json_body(text, secrets);
+            let mut scrubbed = scrub_json_body(text, secrets);
+            if card {
+                scrubbed = crate::proxy::scrub::cards::scrub_body(&scrubbed);
+            }
             let (kept, cut) = cut_text(&scrubbed, cap);
             (
                 Stream {
@@ -825,7 +844,8 @@ fn render(raw: &[u8], secrets: &[Secret<'_>], cap: usize) -> (Stream, bool) {
             // since it cannot be edited in place and stay what it was.
             let text = Zeroizing::new(String::from_utf8_lossy(&scrubbed).into_owned());
             let generic = Zeroizing::new(scrub_response_with(&text, &[]));
-            if *generic != *text {
+            let card_shape = card && crate::proxy::scrub::cards::scrub_text(&text) != *text;
+            if *generic != *text || card_shape {
                 return (
                     Stream {
                         body: BINARY_OUTPUT_WITHHELD.to_string(),

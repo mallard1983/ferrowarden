@@ -56,6 +56,7 @@ fn opts(cap: usize) -> Options {
         connect_timeout: Duration::from_secs(20),
         ceiling: 1 << 20,
         cap,
+        card: false,
     }
 }
 
@@ -612,16 +613,16 @@ fn a_cut_that_breaks_a_json_body_withholds_the_stream() {
     let secret = "}abcde";
     let secrets = [Secret::redacted(secret)];
     let body = br#"{"v":"\u007dabcde"}"#;
-    let (stream, cut) = render_cut_short(body, true, &secrets, 1 << 16);
+    let (stream, cut) = render_cut_short(body, true, &secrets, 1 << 16, false);
     assert!(cut);
     assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
     // The same body, not cut short, is scrubbed as JSON and keeps no secret.
-    let (stream, cut) = render_cut_short(body, false, &secrets, 1 << 16);
+    let (stream, cut) = render_cut_short(body, false, &secrets, 1 << 16, false);
     assert!(!cut && !stream.body.contains("abcde"), "{}", stream.body);
     // A run that timed out with nothing to hold back takes the usual path.
     let plain = b"{\"v\":1}
 ";
-    let (stream, cut) = render_cut_short(plain, true, &secrets, 1 << 16);
+    let (stream, cut) = render_cut_short(plain, true, &secrets, 1 << 16, false);
     assert!(!cut);
     assert_eq!(
         stream.body,
@@ -638,7 +639,7 @@ fn a_secret_that_repeats_through_the_whole_output_is_withheld_quickly() {
     let bytes = vec![b'a'; 16 << 20];
     let began = Instant::now();
     assert_eq!(releasable_len(&bytes, &secrets), None);
-    let (stream, cut) = render_cut_short(&bytes, true, &secrets, 1 << 16);
+    let (stream, cut) = render_cut_short(&bytes, true, &secrets, 1 << 16, false);
     assert!(cut);
     assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
     assert!(
@@ -1057,4 +1058,48 @@ async fn a_git_key_the_program_prints_is_scrubbed_whole_and_line_by_line() {
         assert!(!body.contains(&b), "{body}");
     }
     assert!(outcome.stderr.body.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn a_run_that_used_a_card_has_card_shapes_scrubbed_from_its_output() {
+    let server = serve(true, |_req| {
+        Reply::frames(&[
+            ResponseFrame::stdout(b"cvv=123 exp_month=07\n"),
+            ResponseFrame::stderr(br#"{"card_code":"123"}"#),
+            end(ExitStatus::Code(0)),
+        ])
+    })
+    .await;
+    let card = Options {
+        card: true,
+        ..opts(1 << 16)
+    };
+    let outcome = run_on(&server, command(&["pay"], b""), &[], &card)
+        .await
+        .unwrap();
+    assert!(
+        !outcome.stdout.body.contains("123"),
+        "{}",
+        outcome.stdout.body
+    );
+    assert!(
+        !outcome.stderr.body.contains("123"),
+        "{}",
+        outcome.stderr.body
+    );
+    // Without a card the same output is left as it is.
+    let outcome = run_on(&server, command(&["pay"], b""), &[], &opts(1 << 16))
+        .await
+        .unwrap();
+    assert!(outcome.stdout.body.contains("cvv=123"));
+}
+
+#[test]
+fn a_card_run_cut_short_by_its_time_limit_is_withheld() {
+    let (stream, cut) = render_cut_short(b"exp_month=07 cvv=12", true, &[], 1 << 16, true);
+    assert!(cut);
+    assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
+    // Without a card the same text, with nothing to hold back, is returned.
+    let (stream, _) = render_cut_short(b"exp_month=07 cvv=12", true, &[], 1 << 16, false);
+    assert!(stream.body.contains("cvv=12"));
 }

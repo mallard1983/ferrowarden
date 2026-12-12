@@ -547,26 +547,29 @@ async fn admit(
     if current.version() != target.version() {
         return Err(FerroError::SshTargetChanged);
     }
-    let fields = if audit.gate.passed.is_some() {
-        let now = approval_fields(
-            state,
-            &target,
-            &stdin_placeholders,
-            profile_name.as_deref(),
-            &profile_items,
-            git_key_item.as_deref(),
-        )
-        .await?;
-        if !now.same_credentials(&fields) {
-            return Err(FerroError::InvalidRequest(
-                "a credential changed while the request waited for approval: send it again"
-                    .to_string(),
-            ));
-        }
-        now
-    } else {
-        fields
-    };
+    // The agent key as it is now: a key revoked, or whose policy changed,
+    // while the request was checked or held runs nothing (a forward that
+    // waited is refused the same way).
+    match state.live_key(&agent.id).await {
+        None => return Err(FerroError::Unauthorized),
+        Some(live) if live.policy != agent.policy => return Err(FerroError::AgentKeyChanged),
+        Some(_) => {}
+    }
+    let now = approval_fields(
+        state,
+        &target,
+        &stdin_placeholders,
+        profile_name.as_deref(),
+        &profile_items,
+        git_key_item.as_deref(),
+    )
+    .await?;
+    if !now.same_credentials(&fields) {
+        return Err(FerroError::InvalidRequest(
+            "a credential changed while the request was checked: send it again".to_string(),
+        ));
+    }
+    let fields = now;
 
     // Everything the run needs, fetched in one place and in a fixed order:
     // the key of the target, the values of stdin and of the profile, the git
@@ -628,11 +631,14 @@ async fn admit(
     // The values are in the request now (and in `scrub`, for the output).
     drop(values);
 
-    let options = Options::new(
-        state.config.crypto.ssh(),
-        Duration::from_secs(timeout),
-        state.config.max_response_bytes,
-    );
+    let options = Options {
+        card: !fields.cards.is_empty(),
+        ..Options::new(
+            state.config.crypto.ssh(),
+            Duration::from_secs(timeout),
+            state.config.max_response_bytes,
+        )
+    };
     let outcome = run(&target, &key, request, &secrets_of(&scrub), &options).await?;
     // A run that made the plan file leaves the plan for the next request that
     // applies it. Nothing is recorded for a run that returned no hash.
