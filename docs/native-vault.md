@@ -237,7 +237,7 @@ The statement of support is: the current and the previous minor release. A newer
 
 ## SSH key items
 
-A Bitwarden SSH key item (type 5) holds an OpenSSH private key for the SSH client of v0.5.0 (docs/design/ssh-v0.5.0.md). SSH execution itself is not available yet: what exists is the reading of the key.
+A Bitwarden SSH key item (type 5) holds an OpenSSH private key for the SSH client of v0.5.0 (docs/design/ssh-v0.5.0.md). `POST /v1/ssh/exec` reads the key for a run, after the approval gate.
 
 - **Where the key is.** The sync carries `sshKey.privateKey`, `sshKey.publicKey` and `sshKey.keyFingerprint` as EncStrings. Like a card's values, the private key is decrypted only when something reads it (`src/vault/ssh_key.rs`), into a wiped string, parsed with the `ssh-key` crate and dropped when the SSH client is done with it. The sync decrypts nothing of it. Ferrowarden reads the keys of the formats Ferrowarden's SSH client can use (Ed25519, ECDSA, RSA, `ssh-mldsa87-p384` and `ssh-mldsa44-ed25519`) when they are in OpenSSH format, which is what Bitwarden clients store. The web vault's own key (Ed25519, in `testdata/webvault`) is read in a test.
 - **What is refused, with an error that names the item.** A key with a passphrase (Ferrowarden holds no passphrases: store the key without one), text that is not an OpenSSH private key, and a stored public key that is not the private key's (the comment is ignored). `keyFingerprint` is not read.

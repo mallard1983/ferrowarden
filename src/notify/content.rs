@@ -1210,7 +1210,7 @@ fn approval_message(f: &EventFields) -> String {
 
 /// The prompt for an SSH command: who, which target, which rule and profile,
 /// the credentials, and whether approving covers one command or a grant. It
-/// says plainly that nothing runs yet. **Never the command**: the approver
+/// says what the decision covers. **Never the command**: the approver
 /// reads it on the approval page, which needs a sign-in or the link's token.
 fn ssh_message(who: &str, what: &str, a: &ApprovalFields, s: &SshFields) -> String {
     let expires = DateTime::parse_from_rfc3339(&a.expires_at)
@@ -1234,7 +1234,7 @@ fn ssh_message(who: &str, what: &str, a: &ApprovalFields, s: &SshFields) -> Stri
         (false, None) => " Approving lets this key run any read rule of this target with this profile that needs only these credentials (not only this rule), for the minutes you choose.".to_string(),
     };
     format!(
-        "{who} wants to run a command on the SSH target {} (rule {}, {kind}, program {}{profile}) using {}.{covers} Ferrowarden cannot run SSH commands yet: the request is refused with ssh_not_available after the decision. {decide} Approval {}, open until {expires}.",
+        "{who} wants to run a command on the SSH target {} (rule {}, {kind}, program {}{profile}) using {}.{covers} {decide} Approval {}, open until {expires}.",
         s.target,
         s.rule_index,
         s.program,

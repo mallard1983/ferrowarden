@@ -2,12 +2,10 @@
 //! `ferrowarden-exec` wrapper (docs/design/ssh-v0.5.0.md, "Getting secrets to
 //! the far side" and "Output"; the wire protocol is [`super::frame`]).
 //!
-//! **Nothing calls [`run`] outside the tests yet.** `POST /v1/ssh/exec`
-//! refuses every request before it gets this far, a command a rule allows
-//! included ([`super::rules`]): the hard gate (#97) and the wrapper (#98) must
-//! exist before a command may reach a host. The run path is built and tested
-//! now, against an in-process SSH server that plays the wrapper, so that what
-//! is left only has to decide *whether* to call it.
+//! `POST /v1/ssh/exec` calls [`run`] once the rules, the key's policy and the
+//! approval gate have let a request through ([`crate::api::ssh_exec`]), with
+//! the request that [`super::run_request::build`] makes. It is tested against
+//! an in-process SSH server that plays the wrapper.
 //!
 //! # What a run does
 //!
@@ -96,6 +94,11 @@ pub const CUT_OUTPUT_WITHHELD: &str =
 /// What to run: the command and what to feed it.
 pub struct ExecRequest {
     pub argv: Vec<Vec<u8>>,
+    /// The working directory ([`super::frame::Request::cwd`]): the profile's.
+    pub cwd: Option<Vec<u8>>,
+    /// The environment the program gets, placeholders already replaced
+    /// ([`super::frame::Request::env`]). Values may be secrets.
+    pub env: Vec<super::frame::EnvVar>,
     /// Stdin as it will be sent: placeholders already replaced
     /// ([`substitute_stdin`]).
     pub stdin: Zeroizing<Vec<u8>>,
@@ -139,8 +142,6 @@ impl Options {
     /// The defaults of a run: the connection limits of the SSH client and
     /// the design's output ceiling (16 MiB), with the configured `ssh` class
     /// profile, the run time limit and the response cap.
-    // Called with `run` once the run path is wired (#97, #98).
-    #[allow(dead_code)]
     pub fn new(class_profile: Profile, timeout: Duration, cap: usize) -> Self {
         Options {
             class_profile,
@@ -190,8 +191,6 @@ pub struct ExecOutcome {
     pub ended_cleanly: bool,
     /// The SHA-384 of the file the main command wrote, when the request had a
     /// `makes_bind_file` and the wrapper hashed it.
-    // Read by the approval binding of a plan file (#99).
-    #[allow(dead_code)]
     pub bind_file_sha384: Option<[u8; super::frame::SHA384_LEN]>,
     pub duration: Duration,
     /// Bytes of the request sent to the wrapper.
@@ -233,8 +232,6 @@ impl From<ExecError> for FerroError {
 }
 
 /// The values of a run, as the scrubber takes them.
-// Called with `run` once the run path is wired (#97, #98).
-#[allow(dead_code)]
 pub fn secrets_of(values: &[Zeroizing<String>]) -> Vec<Secret<'_>> {
     values.iter().map(|v| Secret::redacted(v)).collect()
 }
@@ -247,8 +244,6 @@ pub fn secrets_of(values: &[Zeroizing<String>]) -> Vec<Secret<'_>> {
 /// too (usernames, TOTP codes and boolean fields are not, as there), and a
 /// card number in each of its written forms. There are no sessions on SSH, so
 /// a `{{session:...}}` is left as it is.
-// Called with `run` once the run path is wired (#97, #98).
-#[allow(dead_code)]
 pub fn substitute_stdin(
     stdin: &str,
     values: &ResolvedValues,
@@ -258,14 +253,24 @@ pub fn substitute_stdin(
     let bytes = Zeroizing::new(std::mem::take(&mut *text).into_bytes());
     let mut scrub = Vec::new();
     for r in values.values() {
-        if r.scrub {
-            scrub.push(r.value.clone());
-        }
-        if r.card_number {
-            scrub.extend(cards::card_number_forms(r.value.as_str()));
-        }
+        scrub_forms(r, &mut scrub);
     }
     (bytes, scrub)
+}
+
+/// Add to `out` what the output is scrubbed of for one resolved value: the
+/// value itself when it is exact-scrubbed, and a card number in each of its
+/// written forms.
+pub(super) fn scrub_forms(
+    r: &crate::proxy::substitute::Resolved,
+    out: &mut Vec<Zeroizing<String>>,
+) {
+    if r.scrub {
+        out.push(r.value.clone());
+    }
+    if r.card_number {
+        out.extend(cards::card_number_forms(r.value.as_str()));
+    }
 }
 
 fn class_of(key: &SshKeyMaterial) -> TargetClass {
@@ -331,11 +336,6 @@ fn git_key_texts(key: Option<&[u8]>) -> Vec<Zeroizing<String>> {
 /// removed from the output in every form the HTTP scrubber knows, together
 /// with the general credential patterns, before the output is cut to
 /// `opts.cap`.
-///
-/// Nothing but the tests calls this today (see the module comment).
-// Reachable from tests only until the rule engine (#19) calls it after
-// `rules::match_rule`.
-#[allow(dead_code)]
 pub async fn run(
     target: &Target,
     key: &SshKeyMaterial,
@@ -353,8 +353,8 @@ pub async fn run(
     let secrets: &[Secret<'_>] = &all;
     let encoded = Request {
         argv: request.argv,
-        cwd: None,
-        env: Vec::new(),
+        cwd: request.cwd,
+        env: request.env,
         stdin: request.stdin,
         timeout_ms: wrapper_timeout_ms(opts.timeout),
         kind: match key.access.class() {
@@ -453,7 +453,7 @@ pub async fn run(
 // multi-threaded runtime: its future has to be `Send`. A type that is not
 // (a `Cell` held across an await, an `Rc`) would fail here, in this file,
 // and not in the handler that first calls it.
-#[allow(dead_code)]
+#[allow(dead_code)] // Never called: the assertion is that it compiles.
 fn run_is_send(
     target: &Target,
     key: &SshKeyMaterial,

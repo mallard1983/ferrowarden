@@ -62,9 +62,8 @@
 //!   key and these credentials on this target at this version with this
 //!   profile ([`Scope::Ssh`]): **any read rule** of the target that runs with
 //!   that profile and needs only those credentials, not only the rule shown.
-//!   **Nothing runs yet** (#97, #98): a request that passes the gate still
-//!   gets `ssh_not_available`, which uses up a one-shot approval and leaves a
-//!   grant live.
+//!   A request that passes the gate is run; the run uses up a one-shot
+//!   approval and leaves a grant live.
 //!
 //! * `card_use`: a forward request that uses a **payment card** (only possible
 //!   when `vault.allow_cards` is on). **Every single use** of a card needs a

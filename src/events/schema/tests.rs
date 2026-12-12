@@ -208,7 +208,7 @@ fn ecs_category_and_type_follow_the_action_table() {
     // An SSH command refused by the rules is a denial, like a blocked forward.
     let refused = SecurityEvent::new(Action::SshExec)
         .outcome(Outcome::Failure)
-        .reason(Reason::SshNotAvailable);
+        .reason(Reason::SshNoRule);
     assert_eq!(refused.event.types, vec!["access", "denied"]);
     for reason in [
         Reason::SshCommandForbidden,
@@ -306,7 +306,6 @@ fn every_ferro_error_variant_maps_to_a_reason() {
         ),
         (FerroError::SshTargetReadOnly, Reason::SshTargetConflict),
         (FerroError::SshTargetDisabled, Reason::SshTargetDisabled),
-        (FerroError::SshNotAvailable, Reason::SshNotAvailable),
         (
             FerroError::SshCommandForbidden("x"),
             Reason::SshCommandForbidden,
@@ -318,6 +317,10 @@ fn every_ferro_error_variant_maps_to_a_reason() {
         ),
         (FerroError::SshNoRule("t".into()), Reason::SshNoRule),
         (FerroError::SshNoPlan("t".into()), Reason::SshNoPlan),
+        (
+            FerroError::SshRuleNeedsWriteKey("t".into()),
+            Reason::SshRuleNeedsWriteKey,
+        ),
         (FerroError::SshPlaceholderInArgv, Reason::InvalidRequest),
         (
             FerroError::SshRefused {
@@ -459,12 +462,12 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::SshTargetChanged, "ssh_target_changed"),
         (Reason::SshTargetDisabled, "ssh_target_disabled"),
         (Reason::KeyChanged, "key_changed"),
-        (Reason::SshNotAvailable, "ssh_not_available"),
         (Reason::SshCommandForbidden, "ssh_command_forbidden"),
         (Reason::SshPathProtected, "ssh_path_protected"),
         (Reason::ProtectedContainer, "protected_container"),
         (Reason::SshNoRule, "ssh_no_rule"),
         (Reason::SshNoPlan, "ssh_no_plan"),
+        (Reason::SshRuleNeedsWriteKey, "ssh_rule_needs_write_key"),
         (Reason::SshRefused, "ssh_refused"),
         (Reason::SshFailed, "ssh_failed"),
     ];
