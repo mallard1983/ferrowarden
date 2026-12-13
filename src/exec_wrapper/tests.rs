@@ -1158,6 +1158,19 @@ fn run_bytes(h: &Host, argv: &[&str]) -> Vec<u8> {
     h.request(argv).encode().unwrap().to_vec()
 }
 
+/// Waits until the run's program is going (a live process carries the
+/// host's scope, which only the program's `execve` gives it). A fixed sleep
+/// is not enough: on a loaded machine the sweep before the run, and the
+/// start, can take longer than any fixed time, and a test that acts before
+/// the run is going tests something else.
+fn wait_until_running(h: &Host) {
+    let give_up = Instant::now() + Duration::from_secs(20);
+    while h.live_processes() == 0 {
+        assert!(Instant::now() < give_up, "the run never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn a_closed_channel_ends_the_run() {
     let h = host();
@@ -1166,16 +1179,17 @@ fn a_closed_channel_ends_the_run() {
     let bytes = run_bytes(&h, &["sleep", "100"]);
     let server = std::thread::spawn(move || {
         let mut input = &bytes[..];
-        let started = Instant::now();
         let ok = serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
-        (ok, started.elapsed())
+        (ok, Instant::now())
     });
-    // Ferrowarden goes away without reading anything.
-    std::thread::sleep(Duration::from_millis(400));
+    // Ferrowarden goes away without reading anything, once the run is going.
+    wait_until_running(&h);
     assert_eq!(h.live_processes(), 1, "the run should be going");
+    let closed = Instant::now();
     drop(r);
-    let (ok, took) = server.join().unwrap();
+    let (ok, ended) = server.join().unwrap();
     assert!(!ok, "there was nobody to tell");
+    let took = ended.duration_since(closed);
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(h.live_processes(), 0);
 }
@@ -3166,21 +3180,34 @@ fn a_hung_up_channel_does_not_make_the_supervisor_spin() {
     let (r, w) = sys::pipe().unwrap();
     let cfg = h.cfg.clone();
     // Ignores SIGTERM (and so do its children), so the whole grace is waited.
+    // It says when the trap is set: a SIGTERM before that ends it at once.
+    let ready = h._tmp.path().join("ready");
     let bytes = h
-        .sh("trap '' TERM; while :; do sleep 1; done")
+        .sh(&format!(
+            "trap '' TERM; touch '{}'; while :; do sleep 1; done",
+            ready.display()
+        ))
         .encode()
         .unwrap()
         .to_vec();
     let server = std::thread::spawn(move || {
         super::run::LOOPS.with(|n| n.set(0));
         let mut input = &bytes[..];
-        let started = Instant::now();
         serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
-        (super::run::LOOPS.with(|n| n.get()), started.elapsed())
+        (super::run::LOOPS.with(|n| n.get()), Instant::now())
     });
-    std::thread::sleep(Duration::from_millis(300));
+    // The hangup comes once the program ignores SIGTERM: before that (not
+    // started yet, or started and not yet past its `trap`), there would be
+    // no grace to wait. A fixed sleep is not enough on a loaded machine.
+    let give_up = Instant::now() + Duration::from_secs(20);
+    while !ready.exists() {
+        assert!(Instant::now() < give_up, "the program never got going");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let hung_up = Instant::now();
     drop(r);
-    let (loops, took) = server.join().unwrap();
+    let (loops, ended) = server.join().unwrap();
+    let took = ended.duration_since(hung_up);
     // 600 ms of grace at a 20 ms tick is about 30 passes; a loop that
     // `poll` keeps waking with the hangup would run tens of thousands.
     assert!(took >= Duration::from_millis(600), "{took:?}");
