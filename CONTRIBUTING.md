@@ -32,7 +32,7 @@ cd ferrowarden
 .\scripts\dev-setup.ps1           # Windows (PowerShell 7)
 ```
 
-The native stack runs three Ferrowarden instances against the same Vaultwarden: the default one (port 3000), one with `vault.allow_cards = true` (port 3002, for the card tests; the default one proves cards are off by default) and one with `vault.allow_hidden_passwords = true` (port 3004, for the hidden-password tests; the default one leaves that item out). The seeded test card is generated at setup time, never a literal.
+The native stack runs three Ferrowarden instances against the same Vaultwarden: the default one (port 3000), one with `vault.allow_cards = true` (port 3002, for the card tests; the default one proves cards are off by default) and one with `vault.allow_hidden_passwords = true` (port 3004, for the hidden-password tests; the default one leaves that item out). The seeded test card and the two SSH keys of the SSH target are generated at setup time, never a literal. The stack also has a real OpenSSH server with the real `ferrowarden-exec` (`ssh-target`), which the SSH end-to-end suite (`cargo test --test ssh -- --test-threads=1`) drives through Ferrowarden ([docs/cicd.md](docs/cicd.md#the-ssh-target-and-its-end-to-end-suite)).
 
 The test stack is its own Compose project, `ferrowarden-test`, with its secrets in `secrets-test/`, so it never touches a production stack or `secrets/` in the same checkout ([docs/cicd.md](docs/cicd.md#the-test-stack-its-own-project-and-secrets)). To start over: `docker compose -f docker-compose.test.yml down -v` (this deletes the test stack's volumes), delete `secrets-test/bw_client_id`, `secrets-test/bw_client_secret`, `secrets-test/test_agent_key` and `secrets-test/test_cards_agent_key`, and run the setup script again.
 
@@ -60,6 +60,7 @@ bash scripts/ci-deploy-check.sh
 set -a; . ./.env.test; set +a                # PowerShell: .\scripts\load-env.ps1
 cargo test --test integration -- --test-threads=1
 cargo test --test mcp -- --test-threads=1
+cargo test --test ssh -- --test-threads=1    # real sshd and ferrowarden-exec
 bash scripts/check-no-secrets.sh             # the secret gate
 
 # The same suites against the KV backend (FERROWARDEN_TEST_KV=openbao|vault

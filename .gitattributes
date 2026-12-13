@@ -10,3 +10,6 @@ Dockerfile    text eol=lf
 # PowerShell scripts are run on the Windows host.
 *.ps1         text eol=crlf
 *.hcl         text eol=lf
+# The files of the SSH test target run inside a Linux container.
+docker/ssh-target/*  text eol=lf
+*.dockerignore       text eol=lf

@@ -1,0 +1,8 @@
+#!/bin/sh
+# fw-plan -out=PATH: writes a plan, a line with a random id, to PATH, and
+# prints the id: what `terraform plan -out=PATH` is to a plan file.
+set -eu
+out="${1#-out=}"
+id="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+printf 'plan %s\n' "$id" > "$out"
+echo "plan id $id"

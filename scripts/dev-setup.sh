@@ -13,8 +13,11 @@
 #      that owns the restricted organisation) and writes
 #      bw_client_id + bw_client_secret to secrets-test/
 #   4. Disables Vaultwarden signups
-#   5. Runs vault-seeder: populates the vault with test credentials
-#   6. Starts the full test stack: mock-api and three Ferrowarden instances (the
+#   5. Runs vault-seeder: populates the vault with test credentials, among them
+#      the two SSH keys (test_ssh_read_key, test_ssh_write_key) that step 1
+#      generates for the SSH target
+#   6. Starts the full test stack: mock-api, ssh-target (a real sshd with the
+#      real ferrowarden-exec, for tests/ssh.rs) and three Ferrowarden instances (the
 #      native vault backend, docs/native-vault.md): the default one on port
 #      3000, one with vault.allow_cards = true on port 3002 for the card
 #      tests (docs/approvals.md, "Cards: every use"), and one with
@@ -76,6 +79,7 @@
 #   docker compose -f docker-compose.test.yml down -v
 #   rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key
 #   rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers secrets-test/test_hidden_ui_accounts
+#   rm -f secrets-test/test_ssh_read_key secrets-test/test_ssh_read_key.pub secrets-test/test_ssh_write_key secrets-test/test_ssh_write_key.pub
 #   rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key secrets-test/test_kv_approvers secrets-test/test_kv_ui_users secrets-test/kv_ui_mfa_method
 #   ./scripts/dev-setup.sh
 # (A server that is reset has new keys, so the KV stack's files go with the
@@ -263,6 +267,32 @@ wait_ready() {
     done
 }
 
+# The SSH keys of the SSH target (docker/ssh-target.Dockerfile): an ed25519 key
+# pair for the read user and one for the write user, made once so that no key
+# is a literal anywhere in the repository. The private halves go into the
+# vault as the items `test_ssh_read_key` and `test_ssh_write_key` (the native
+# stack: tests/seed/credentials.json; the KV stack: tests/seed/kv.json, which
+# kv-setup fills from these files), the second one marked as a write key; the
+# public halves go to the ssh-target container. Test fixtures: the keys open a
+# container of the test stack and nothing else.
+gen_ssh_keys() {
+    local kind key
+    for kind in read write; do
+        key="$SECRETS_DIR/test_ssh_${kind}_key"
+        if [ ! -s "$key" ] || [ ! -s "$key.pub" ]; then
+            rm -f "$key" "$key.pub"
+            ssh-keygen -q -t ed25519 -N '' -C "ferrowarden-test-ssh-$kind" -f "$key"
+            echo "  Generated: test_ssh_${kind}_key, test_ssh_${kind}_key.pub"
+        else
+            echo "  Skipping: test_ssh_${kind}_key already exists"
+        fi
+    done
+    # The container that reads the public halves as docker secrets, and the
+    # setup container that reads the private ones, run as other users.
+    chmod 644 "$SECRETS_DIR/test_ssh_read_key.pub" "$SECRETS_DIR/test_ssh_write_key.pub"
+    chmod 644 "$SECRETS_DIR/test_ssh_read_key" "$SECRETS_DIR/test_ssh_write_key"
+}
+
 setup_kv() {
     local flavour="$1"
     # The image is set for both flavours, so that a value left in the caller's
@@ -291,10 +321,11 @@ setup_kv() {
     # containers run as other UIDs). The KV root token and unseal key are not
     # touched: they stay mode 600.
     chmod 644 "$SECRETS_DIR/ferrowarden_admin_key" "$SECRETS_DIR/notify_webhook_token" "$SECRETS_DIR/metrics_token"
+    gen_ssh_keys
 
     echo ""
     echo "[2/5] Building the images..."
-    $COMPOSE --profile setup build kv-seed-prep ferrowarden-kv mock-api
+    $COMPOSE --profile setup build kv-seed-prep ferrowarden-kv mock-api ssh-target
 
     echo ""
     echo "[3/5] Starting the KV server ($flavour) and configuring it..."
@@ -311,7 +342,10 @@ setup_kv() {
     done
 
     echo ""
-    echo "[4/5] Starting mock-api and ferrowarden-kv..."
+    echo "[4/5] Starting mock-api, ssh-target and ferrowarden-kv..."
+    # The SSH target is recreated, so that it has the keys of this run; its
+    # healthcheck waits for sshd.
+    $COMPOSE up -d --force-recreate --wait ssh-target
     $COMPOSE up -d mock-api ferrowarden-kv
     echo "  Waiting for ferrowarden-kv to sign in and start accepting requests..."
     wait_ready ferrowarden-kv "$FERROWARDEN_KV_URL"
@@ -563,6 +597,8 @@ else
     echo "  Skipping: test_card_number and test_card_code already exist"
 fi
 
+gen_ssh_keys
+
 # TEST FIXTURES ONLY: the test stack's containers run as UID 999
 # (ferrowarden) and 1000 (the setup containers), and Compose mounts file secrets with
 # their host owner and mode, so make them readable to every UID. These
@@ -661,16 +697,27 @@ echo "[5/7] Seeding test credentials..."
 TEST_CARD_NUMBER="$(cat "$SECRETS_DIR/test_card_number")"
 TEST_CARD_CODE="$(cat "$SECRETS_DIR/test_card_code")"
 export TEST_CARD_NUMBER TEST_CARD_CODE
+# The SSH keys, whole (a private key is a multi-line value; the seeder ends it
+# with the line break a key file has).
+TEST_SSH_READ_PRIVATE_KEY="$(tr -d '\r' < "$SECRETS_DIR/test_ssh_read_key")"
+TEST_SSH_READ_PUBLIC_KEY="$(tr -d '\r\n' < "$SECRETS_DIR/test_ssh_read_key.pub")"
+TEST_SSH_WRITE_PRIVATE_KEY="$(tr -d '\r' < "$SECRETS_DIR/test_ssh_write_key")"
+TEST_SSH_WRITE_PUBLIC_KEY="$(tr -d '\r\n' < "$SECRETS_DIR/test_ssh_write_key.pub")"
+export TEST_SSH_READ_PRIVATE_KEY TEST_SSH_READ_PUBLIC_KEY TEST_SSH_WRITE_PRIVATE_KEY TEST_SSH_WRITE_PUBLIC_KEY
 $COMPOSE run --rm vault-seeder
+unset TEST_SSH_READ_PRIVATE_KEY TEST_SSH_READ_PUBLIC_KEY TEST_SSH_WRITE_PRIVATE_KEY TEST_SSH_WRITE_PUBLIC_KEY
 
 # ── Start the full test stack ─────────────────────────────────────────────────
 
 echo ""
-echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api)..."
+echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api, ssh-target)..."
 # The secret files were written again above, some by rename (a new inode): a
 # running container keeps its mount on the old file, so recreate the three
 # Ferrowarden services to give them the files as they are now.
 $COMPOSE up -d mock-api
+# The SSH target gets the public keys (compose secrets) at its start, so it is
+# recreated too; its healthcheck waits for sshd.
+$COMPOSE up -d --force-recreate --wait ssh-target
 $COMPOSE up -d --force-recreate ferrowarden ferrowarden-cards ferrowarden-hidden
 
 echo "  Waiting for ferrowarden to unlock and start accepting requests..."
@@ -837,4 +884,5 @@ echo "To reset everything (down -v deletes the test stack's volumes):"
 echo "  docker compose -f docker-compose.test.yml down -v"
 echo "  rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key"
 echo "  rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers secrets-test/test_hidden_ui_accounts"
+echo "  rm -f secrets-test/test_ssh_read_key secrets-test/test_ssh_read_key.pub secrets-test/test_ssh_write_key secrets-test/test_ssh_write_key.pub"
 echo "  ./scripts/dev-setup.sh"

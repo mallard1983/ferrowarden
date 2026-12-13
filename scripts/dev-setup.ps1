@@ -12,8 +12,11 @@
 #      that owns the restricted organisation) and writes
 #      bw_client_id + bw_client_secret to secrets-test\
 #   4. Disables Vaultwarden signups
-#   5. Runs vault-seeder: populates the vault with test credentials
-#   6. Starts the full test stack: mock-api and three Ferrowarden instances (the
+#   5. Runs vault-seeder: populates the vault with test credentials, among them
+#      the two SSH keys (test_ssh_read_key, test_ssh_write_key) that step 1
+#      generates for the SSH target
+#   6. Starts the full test stack: mock-api, ssh-target (a real sshd with the
+#      real ferrowarden-exec, for tests/ssh.rs) and three Ferrowarden instances (the
 #      native vault backend, docs/native-vault.md): the default one on port
 #      3000, one with vault.allow_cards = true on port 3002 for the card
 #      tests (docs/approvals.md, "Cards: every use"), and one with
@@ -60,6 +63,7 @@
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
 #   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers, secrets-test\test_hidden_ui_accounts -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\test_ssh_read_key, secrets-test\test_ssh_read_key.pub, secrets-test\test_ssh_write_key, secrets-test\test_ssh_write_key.pub -ErrorAction SilentlyContinue
 #   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers, secrets-test\test_kv_ui_users, secrets-test\kv_ui_mfa_method -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
 # (A server that is reset has new keys, so the KV stack's files go with the
@@ -219,6 +223,43 @@ if ($LASTEXITCODE -ne 0) {
 New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
 New-Item -ItemType Directory -Force -Path '.\certs'   | Out-Null
 
+# The SSH keys of the SSH target (docker/ssh-target.Dockerfile): an ed25519 key
+# pair for the read user and one for the write user, made once so that no key
+# is a literal anywhere in the repository. The private halves go into the
+# vault as the items `test_ssh_read_key` and `test_ssh_write_key` (the native
+# stack: tests/seed/credentials.json; the KV stack: tests/seed/kv.json, which
+# kv-setup fills from these files), the second one marked as a write key; the
+# public halves go to the ssh-target container. Test fixtures: the keys open a
+# container of the test stack and nothing else. ssh-keygen is the OpenSSH
+# client's (Windows ships it; so does Git for Windows).
+function New-SshTestKeys {
+    foreach ($kind in 'read', 'write') {
+        $keyFile = "$secretsDir\test_ssh_${kind}_key"
+        # Both files, and neither empty (an interrupted run can leave one so):
+        # anything else is made again, as dev-setup.sh does.
+        $complete = (Test-Path $keyFile -PathType Leaf) -and ((Get-Item $keyFile).Length -gt 0) -and
+            (Test-Path "$keyFile.pub" -PathType Leaf) -and ((Get-Item "$keyFile.pub").Length -gt 0)
+        if (-not $complete) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $keyFile, "$keyFile.pub"
+            $keygen = Get-Command ssh-keygen -ErrorAction SilentlyContinue
+            if (-not $keygen) {
+                Write-Error 'ssh-keygen not found (install the OpenSSH client, or Git for Windows)'; exit 1
+            }
+            # An empty passphrase is given as `""` on the command line of the
+            # child process, which is how Windows passes an empty argument.
+            $keygenProc = Start-Process -FilePath $keygen.Source -NoNewWindow -Wait -PassThru -ArgumentList @(
+                '-q', '-t', 'ed25519', '-N', '""', '-C', "ferrowarden-test-ssh-$kind", '-f', "`"$keyFile`"")
+            if ($keygenProc.ExitCode -ne 0 -or -not (Test-Path $keyFile) -or -not (Test-Path "$keyFile.pub") -or
+                (Get-Item $keyFile).Length -eq 0 -or (Get-Item "$keyFile.pub").Length -eq 0) {
+                throw "ssh-keygen failed to generate test_ssh_${kind}_key (exit code $($keygenProc.ExitCode))"
+            }
+            Write-Sub "Generated: test_ssh_${kind}_key, test_ssh_${kind}_key.pub"
+        } else {
+            Write-Sub "Skipping: test_ssh_${kind}_key already exists"
+        }
+    }
+}
+
 # ── The KV stack (FERROWARDEN_TEST_KV=openbao|vault) ─────────────────────────
 # A second way to run the suites (docs/kv-backend.md, docs/cicd.md): the KV
 # backend against a real OpenBao or HashiCorp Vault server. It needs no
@@ -252,8 +293,10 @@ if ($env:FERROWARDEN_TEST_KV) {
         }
     }
 
+    New-SshTestKeys
+
     Write-Step '[2/5] Building the images...'
-    Invoke-Compose --profile setup build kv-seed-prep ferrowarden-kv mock-api
+    Invoke-Compose --profile setup build kv-seed-prep ferrowarden-kv mock-api ssh-target
 
     Write-Step "[3/5] Starting the KV server ($kvFlavour) and configuring it..."
     Invoke-Compose up -d kv-server
@@ -271,7 +314,10 @@ if ($env:FERROWARDEN_TEST_KV) {
         Move-Item -Force $tmp $path
     }
 
-    Write-Step '[4/5] Starting mock-api and ferrowarden-kv...'
+    Write-Step '[4/5] Starting mock-api, ssh-target and ferrowarden-kv...'
+    # The SSH target is recreated, so that it has the keys of this run; its
+    # healthcheck waits for sshd.
+    Invoke-Compose up -d --force-recreate --wait ssh-target
     Invoke-Compose up -d mock-api ferrowarden-kv
     $adminKey = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($adminKeyFile))
     Write-Sub 'Waiting for ferrowarden-kv to sign in and start accepting requests...'
@@ -473,6 +519,8 @@ if (-not (Test-Path $cardNumberFile) -or -not (Test-Path $cardCodeFile)) {
     Write-Sub 'Skipping: test_card_number and test_card_code already exist'
 }
 
+New-SshTestKeys
+
 # ── Generate self-signed TLS certificate (if not already present) ────────────
 
 Write-Step '[1b/7] Generating TLS certificate...'
@@ -564,16 +612,28 @@ Write-Sub 'Signups disabled.'
 Write-Step '[5/7] Seeding test credentials...'
 $env:TEST_CARD_NUMBER = ([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardNumberFile))).Trim()
 $env:TEST_CARD_CODE   = ([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($cardCodeFile))).Trim()
+# The SSH keys, whole (a private key is a multi-line value; line breaks as
+# LF, and the seeder ends it with the line break a key file has).
+function Read-SshKeyFile([string]$path) {
+    ([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($path))) -replace "`r`n", "`n"
+}
+$env:TEST_SSH_READ_PRIVATE_KEY  = Read-SshKeyFile "$secretsDir\test_ssh_read_key"
+$env:TEST_SSH_READ_PUBLIC_KEY   = (Read-SshKeyFile "$secretsDir\test_ssh_read_key.pub").Trim()
+$env:TEST_SSH_WRITE_PRIVATE_KEY = Read-SshKeyFile "$secretsDir\test_ssh_write_key"
+$env:TEST_SSH_WRITE_PUBLIC_KEY  = (Read-SshKeyFile "$secretsDir\test_ssh_write_key.pub").Trim()
 Invoke-Compose run --rm vault-seeder
-Remove-Item env:TEST_CARD_NUMBER, env:TEST_CARD_CODE -ErrorAction SilentlyContinue
+Remove-Item env:TEST_CARD_NUMBER, env:TEST_CARD_CODE, env:TEST_SSH_READ_PRIVATE_KEY, env:TEST_SSH_READ_PUBLIC_KEY, env:TEST_SSH_WRITE_PRIVATE_KEY, env:TEST_SSH_WRITE_PUBLIC_KEY -ErrorAction SilentlyContinue
 
 # ── Start the full test stack ────────────────────────────────────────────────
 
-Write-Step '[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api)...'
+Write-Step '[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api, ssh-target)...'
 # The secret files were written again above, some by rename (a new inode): a
 # running container keeps its mount on the old file, so recreate the three
 # Ferrowarden services to give them the files as they are now.
 Invoke-Compose up -d mock-api
+# The SSH target gets the public keys (compose secrets) at its start, so it is
+# recreated too; its healthcheck waits for sshd.
+Invoke-Compose up -d --force-recreate --wait ssh-target
 Invoke-Compose up -d --force-recreate ferrowarden ferrowarden-cards ferrowarden-hidden
 
 $adminKey = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($adminKeyFile))
@@ -775,4 +835,5 @@ Write-Host ''
 Write-Host 'To reset everything (down -v deletes the test stack volumes):'
 Write-Host '  docker compose -f docker-compose.test.yml down -v'
 Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers, secrets-test\test_hidden_ui_accounts -ErrorAction SilentlyContinue'
+Write-Host '  Remove-Item secrets-test\test_ssh_read_key, secrets-test\test_ssh_read_key.pub, secrets-test\test_ssh_write_key, secrets-test\test_ssh_write_key.pub -ErrorAction SilentlyContinue'
 Write-Host '  .\scripts\dev-setup.ps1'

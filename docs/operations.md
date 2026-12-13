@@ -61,11 +61,15 @@ Edit this file to add, rename or remove credentials for your test environment.
 
 ### Running the seeder
 
-`./scripts/dev-setup.sh` (or `.\scripts\dev-setup.ps1`) runs the seeder when it builds the stack. To run it by itself, for example after editing `credentials.json`, use the `vault-seeder` service of `docker-compose.test.yml`. The card values come from files that the setup run wrote; without them the seeder records the `test_card` item as failed.
+`./scripts/dev-setup.sh` (or `.\scripts\dev-setup.ps1`) runs the seeder when it builds the stack. To run it by itself, for example after editing `credentials.json`, use the `vault-seeder` service of `docker-compose.test.yml`. The card values and the SSH keys come from files that the setup run wrote; without them the seeder records the `test_card` item and the two `test_ssh_*` key items as failed.
 
 ```sh
 TEST_CARD_NUMBER="$(cat secrets-test/test_card_number)" \
 TEST_CARD_CODE="$(cat secrets-test/test_card_code)" \
+TEST_SSH_READ_PRIVATE_KEY="$(cat secrets-test/test_ssh_read_key)" \
+TEST_SSH_READ_PUBLIC_KEY="$(cat secrets-test/test_ssh_read_key.pub)" \
+TEST_SSH_WRITE_PRIVATE_KEY="$(cat secrets-test/test_ssh_write_key)" \
+TEST_SSH_WRITE_PUBLIC_KEY="$(cat secrets-test/test_ssh_write_key.pub)" \
   docker compose -f docker-compose.test.yml run --rm vault-seeder
 ```
 

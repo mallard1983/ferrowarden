@@ -1,0 +1,7 @@
+#!/bin/sh
+# fw-apply PATH: prints the plan in the file at PATH, as the command that
+# applies it: what `terraform apply PATH` is to a plan file. Records that it
+# ran in /srv/scratch/fw-apply-runs.
+set -eu
+echo applied >> /srv/scratch/fw-apply-runs
+printf 'applying %s\n' "$(cat "$1")"

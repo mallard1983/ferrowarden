@@ -1,0 +1,949 @@
+//! End-to-end tests of `POST /v1/ssh/exec` against the test stack: the real
+//! Ferrowarden container, its real SSH client, a real OpenSSH server
+//! (`ssh-target`, docker/ssh-target.Dockerfile) and the real `ferrowarden-exec`
+//! as its run users' login shell. The in-process tests of the same flows
+//! (src/api/tests/ssh_exec/run.rs) play the wrapper with a fake; these are the
+//! proof that the pieces fit: the host key pin, the key exchange, the forced
+//! command, the frame protocol, the host checks, Landlock, the plan file and
+//! the approval gate.
+//!
+//! Gated like `integration.rs` by `FERROWARDEN_INTEGRATION=1`, against the
+//! native stack that `scripts/dev-setup.sh` brings up, or, with
+//! `FERROWARDEN_TEST_BACKEND=kv`, against the KV stack (`FERROWARDEN_TEST_KV=...
+//! scripts/dev-setup.sh`): the same tests, the other Ferrowarden instance,
+//! whose vault holds the same two SSH keys as KV secrets. Each test makes the targets it needs
+//! through the admin API, under names of its own, and removes the targets
+//! that hold the same host and user first (a target's host and user are
+//! unique), so a run that was cut short leaves nothing in the way.
+//!
+//! ```sh
+//! set -a; . ./.env.test; set +a
+//! cargo test --test ssh -- --nocapture --test-threads=1
+//! ```
+//!
+//! | Variable | Default | Description |
+//! |---|---|---|
+//! | `FERROWARDEN_INTEGRATION` | *(unset)* | Set to `1` to enable these tests |
+//! | `FERROWARDEN_TEST_BACKEND` | `native` | `kv` picks the KV instance and its variables below |
+//! | `FERROWARDEN_TEST_URL` | `http://localhost:3000` | Ferrowarden base URL (KV: `FERROWARDEN_TEST_KV_URL`, `http://localhost:3006`) |
+//! | `FERROWARDEN_TEST_ADMIN_KEY` | *(required)* | Admin key |
+//! | `FERROWARDEN_TEST_AGENT_KEY` | *(required)* | Pre-created agent key (KV: `FERROWARDEN_TEST_KV_AGENT_KEY`) |
+//! | `FERROWARDEN_TEST_APPROVERS_FILE` | *(required)* | The approvers' `otpauth://` links, `secrets-test/test_approvers` (KV: `FERROWARDEN_TEST_KV_APPROVERS_FILE`) |
+//! | `FERROWARDEN_TEST_SSH_HOST` | `ssh-target` | The name Ferrowarden reaches the SSH target by |
+//! | `FERROWARDEN_TEST_SSH_HOST_KEY` | *(read from the container)* | The target's ed25519 host key line to pin; unset, it is read with `docker compose exec` |
+//!
+//! No key and no secret is a literal here. The values the tests look for in
+//! output are the seeded logins' (read from `tests/seed/credentials.json`, as
+//! `integration.rs` reads them), and every value a test makes is random.
+//! Assertion messages never carry a secret.
+
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+// The project's TLS setup (the aws-lc-rs backend; `reqwest` has no provider of
+// its own), so a client here is built like the service's own.
+#[allow(dead_code)]
+#[path = "../src/tls.rs"]
+mod tls;
+
+/// The seeded SSH key items (tests/seed/credentials.json): the read key may log
+/// in as `fwread`, the write key (the item has `ferrowarden_approval`) as
+/// `fwwrite`.
+const READ_KEY: &str = "test_ssh_read_key";
+const WRITE_KEY: &str = "test_ssh_write_key";
+const READ_USER: &str = "fwread";
+const WRITE_USER: &str = "fwwrite";
+/// The directory a read run may read, the one only a write run may write, and
+/// the plan file's (docker/ssh-target-entrypoint.sh).
+const WORK: &str = "/srv/work";
+const SCRATCH: &str = "/srv/scratch";
+const PLAN_PATH: &str = "/srv/plans/main.plan";
+
+fn client() -> reqwest::Client {
+    let config = tls::client_config(
+        tls::Profile::Compatible,
+        tls::Class::Forward,
+        tls::public_roots(),
+    )
+    .expect("the TLS client configuration");
+    // Above `approval.wait_secs` (3 in the test stack) and a run.
+    tls::http_client(&config)
+        .timeout(Duration::from_secs(120))
+        .build()
+        .expect("the HTTP client")
+}
+
+/// A short random hex string, for names that must not clash between runs.
+fn unique() -> String {
+    let mut bytes = [0u8; 5];
+    getrandom::fill(&mut bytes).expect("the operating system's random source failed");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The value of a seeded login (`tests/seed/credentials.json`), by its name.
+fn seeded_password(name: &str) -> String {
+    let seed: Vec<Value> =
+        serde_json::from_str(include_str!("seed/credentials.json")).expect("seed is not JSON");
+    seed.iter()
+        .find(|i| i["name"] == name)
+        .and_then(|i| i["value"].as_str())
+        .unwrap_or_else(|| panic!("the seed has no login {name}"))
+        .to_string()
+}
+
+// ── The approvers ─────────────────────────────────────────────────────────────
+//
+// An approval needs an approver's one-time code (docs/read-write-credentials.md).
+// scripts/dev-setup.* enrol a pool of approvers and write their `otpauth://`
+// links to secrets-test/test_approvers. A code works once per approver and
+// 30-second step, so a test takes an approver that this process has not used in
+// the current step, and the next step's code (which the server accepts) when
+// all have been. The codes are made here from the secrets, with a TOTP
+// written for this test from RFC 6238 (SHA-1, 6 digits, 30 seconds).
+//
+// Another process may have used the approvers just before this one (the
+// integration suite runs first in CI, in the same job, with the same pool), and
+// this process cannot see what it used. The server takes the codes of the
+// previous, current and next steps, and an approver's step only moves forward;
+// a refused code counts towards a lockout. So the pool starts with every
+// approver treated as used up to the step after the one it was loaded in (the
+// most the other process could have used), and `setup` waits, once, until the
+// clock is past the step it was loaded in: the first code handed out is then
+// the next step's, which is later than anything the other process used.
+
+const TOTP_STEP: u64 = 30;
+
+struct Approvers {
+    /// (name, base32 secret)
+    list: Vec<(String, String)>,
+    /// The step each was last handed out in.
+    used: Vec<u64>,
+    next: usize,
+}
+
+static APPROVERS: Mutex<Option<Approvers>> = Mutex::new(None);
+
+/// The one-time setup of the approvers (see above): awaited by `Env::load`
+/// before any request is sent. The wait of up to a step (30 s) is here and
+/// nowhere else: a request that is held lives `approval.pending_ttl_secs`
+/// (15 s in the test stack), so nothing may wait while one is.
+static SETUP: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+async fn setup_approvers() {
+    SETUP
+        .get_or_init(|| async {
+            let loaded_in = unix_now() / TOTP_STEP;
+            *APPROVERS.lock().unwrap() = Some(load_approvers(loaded_in + 1));
+            let now = unix_now();
+            if now / TOTP_STEP <= loaded_in {
+                let left = (loaded_in + 1) * TOTP_STEP - now;
+                tokio::time::sleep(Duration::from_millis(left * 1000 + 500)).await;
+            }
+        })
+        .await;
+}
+
+/// The variable that names the approvers' file: the native instance's, or the
+/// KV instance's.
+fn approvers_var() -> &'static str {
+    if kv() {
+        "FERROWARDEN_TEST_KV_APPROVERS_FILE"
+    } else {
+        "FERROWARDEN_TEST_APPROVERS_FILE"
+    }
+}
+
+/// Is the suite run against the KV instance?
+fn kv() -> bool {
+    match std::env::var("FERROWARDEN_TEST_BACKEND")
+        .unwrap_or_default()
+        .as_str()
+    {
+        "" | "native" => false,
+        "kv" => true,
+        other => panic!("FERROWARDEN_TEST_BACKEND must be `native` or `kv`, not {other:?}"),
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn base32(s: &str) -> Vec<u8> {
+    let (mut out, mut bits, mut have) = (Vec::new(), 0u32, 0u32);
+    for c in s.chars().filter(|c| !c.is_whitespace() && *c != '=') {
+        let v = match c.to_ascii_uppercase() {
+            c @ 'A'..='Z' => c as u32 - 'A' as u32,
+            c @ '2'..='7' => c as u32 - '2' as u32 + 26,
+            _ => panic!("an approver's secret is not base32"),
+        };
+        bits = (bits << 5) | v;
+        have += 5;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+            bits &= (1 << have) - 1;
+        }
+    }
+    out
+}
+
+fn totp(secret: &str, unix: u64) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let key = base32(secret);
+    let mut mac = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(&key).expect("an HMAC key");
+    mac.update(&(unix / TOTP_STEP).to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = (digest[digest.len() - 1] & 0x0f) as usize;
+    let n = u32::from_be_bytes([
+        digest[offset] & 0x7f,
+        digest[offset + 1],
+        digest[offset + 2],
+        digest[offset + 3],
+    ]);
+    format!("{:06}", n % 1_000_000)
+}
+
+/// The pool, every approver used up to the step `used_up_to`.
+fn load_approvers(used_up_to: u64) -> Approvers {
+    let var = approvers_var();
+    let path = std::env::var(var)
+        .unwrap_or_else(|_| panic!("{var} must be set (run scripts/dev-setup again)"));
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!("the approvers file named by {var} cannot be read (run scripts/dev-setup again)")
+    });
+    let mut list = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        // otpauth://totp/Ferrowarden:NAME?secret=SECRET&issuer=...
+        let name = line
+            .split_once('?')
+            .and_then(|(head, _)| head.rsplit_once(':'))
+            .map(|(_, n)| n.to_string())
+            .unwrap_or_default();
+        let secret = line
+            .split_once("secret=")
+            .map(|(_, rest)| rest.split('&').next().unwrap_or("").to_string())
+            .unwrap_or_default();
+        assert!(
+            !name.is_empty() && secret.len() >= 16,
+            "a malformed line in the approvers file"
+        );
+        list.push((name, secret));
+    }
+    assert!(!list.is_empty(), "no approver in the approvers file");
+    // A random start, so that two runs one after the other do not take the
+    // same approver in the same step.
+    let start = (unix_now() as usize).wrapping_mul(2_654_435_761) % list.len();
+    Approvers {
+        used: vec![used_up_to; list.len()],
+        list,
+        next: start,
+    }
+}
+
+/// An approver and a code of it that this process has not used: (name, code).
+async fn approver_code() -> (String, String) {
+    loop {
+        let observed;
+        {
+            let mut guard = APPROVERS.lock().unwrap();
+            let pool = guard
+                .as_mut()
+                .expect("the approvers are set up by Env::load");
+            let step = unix_now() / TOTP_STEP;
+            observed = step;
+            let len = pool.list.len();
+            // This step's code of an approver not used in it, else the next
+            // step's (the server takes the codes of the previous, current and
+            // next steps, and each approver's step only moves forward).
+            for target in [step, step + 1] {
+                for k in 0..len {
+                    let i = (pool.next + k) % len;
+                    if pool.used[i] < target {
+                        pool.used[i] = target;
+                        pool.next = i + 1;
+                        let (name, secret) = &pool.list[i];
+                        return (name.clone(), totp(secret, target * TOTP_STEP));
+                    }
+                }
+            }
+        }
+        let now = unix_now();
+        if now / TOTP_STEP == observed {
+            let left = (observed + 1) * TOTP_STEP - now;
+            tokio::time::sleep(Duration::from_millis(left * 1000 + 500)).await;
+        }
+    }
+}
+
+// ── The harness ───────────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct Env {
+    url: String,
+    admin_key: String,
+    agent_key: String,
+    ssh_host: String,
+    client: reqwest::Client,
+}
+
+impl Env {
+    /// `None` when the integration suite is not switched on: the test returns.
+    /// The first call sets the approvers up, which can take up to 30 s (see
+    /// `setup_approvers`); nothing is requested before it is done.
+    async fn load() -> Option<Self> {
+        if std::env::var("FERROWARDEN_INTEGRATION").unwrap_or_default() != "1" {
+            return None;
+        }
+        setup_approvers().await;
+        let need = |var: &str| {
+            std::env::var(var)
+                .unwrap_or_else(|_| panic!("{var} must be set when FERROWARDEN_INTEGRATION=1"))
+        };
+        let (url_var, key_var, default_url) = if kv() {
+            (
+                "FERROWARDEN_TEST_KV_URL",
+                "FERROWARDEN_TEST_KV_AGENT_KEY",
+                "http://localhost:3006",
+            )
+        } else {
+            (
+                "FERROWARDEN_TEST_URL",
+                "FERROWARDEN_TEST_AGENT_KEY",
+                "http://localhost:3000",
+            )
+        };
+        Some(Self {
+            url: std::env::var(url_var).unwrap_or_else(|_| default_url.to_string()),
+            admin_key: need("FERROWARDEN_TEST_ADMIN_KEY"),
+            agent_key: need(key_var),
+            ssh_host: std::env::var("FERROWARDEN_TEST_SSH_HOST")
+                .unwrap_or_else(|_| "ssh-target".to_string()),
+            client: client(),
+        })
+    }
+
+    async fn admin(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut req = self
+            .client
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+                format!("{}{path}", self.url),
+            )
+            .header("X-Admin-Key", &self.admin_key);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.expect("admin request failed");
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    /// `POST /v1/ssh/exec` as the test agent: (status, body, request id).
+    async fn exec(&self, body: &Value) -> (u16, Value, String) {
+        let resp = self
+            .client
+            .post(format!("{}/v1/ssh/exec", self.url))
+            .header("X-Agent-Key", &self.agent_key)
+            .json(body)
+            .send()
+            .await
+            .expect("exec request failed");
+        let status = resp.status().as_u16();
+        let id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        (status, resp.json().await.unwrap_or(Value::Null), id)
+    }
+
+    /// The ed25519 host key line of the SSH target, to pin. Read from the
+    /// container with `docker compose exec` (the one trusted way here to ask
+    /// the host for its key), or given in `FERROWARDEN_TEST_SSH_HOST_KEY`.
+    fn host_key(&self) -> String {
+        static KEY: OnceLock<String> = OnceLock::new();
+        KEY.get_or_init(|| {
+            if let Ok(k) = std::env::var("FERROWARDEN_TEST_SSH_HOST_KEY") {
+                return k.trim().to_string();
+            }
+            let out = Command::new("docker")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args([
+                    "compose",
+                    "-f",
+                    "docker-compose.test.yml",
+                    "exec",
+                    "-T",
+                    "ssh-target",
+                    "cat",
+                    "/etc/ssh/ssh_host_ed25519_key.pub",
+                ])
+                .output()
+                .expect("docker could not be run");
+            assert!(
+                out.status.success(),
+                "the host key of ssh-target could not be read: is the stack up (scripts/dev-setup.sh)?"
+            );
+            let line = String::from_utf8(out.stdout).expect("the host key is text");
+            let line = line.trim().to_string();
+            assert!(line.starts_with("ssh-ed25519 "), "not an ed25519 host key");
+            line
+        })
+        .clone()
+    }
+
+    /// A public key that is not the host's: the read key's own public half.
+    fn other_key(&self) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("secrets-test/test_ssh_read_key.pub");
+        std::fs::read_to_string(path)
+            .expect("secrets-test/test_ssh_read_key.pub (run scripts/dev-setup.sh)")
+            .trim()
+            .to_string()
+    }
+
+    /// Remove every target that holds `user` on the SSH target's host (a host
+    /// and user belong to one target), then make `body` (host and port are
+    /// filled in).
+    async fn make_target(&self, mut body: Value) {
+        let user = body["user"].as_str().unwrap().to_string();
+        let (status, listed) = self.admin("GET", "/v1/admin/ssh/targets", None).await;
+        assert_eq!(status, 200, "listing the targets: {listed}");
+        let all = listed
+            .as_array()
+            .or_else(|| listed["targets"].as_array())
+            .expect("the list of targets");
+        for t in all {
+            if t["host"] == self.ssh_host.as_str() && t["user"] == user.as_str() {
+                let name = t["name"].as_str().unwrap();
+                let (status, j) = self
+                    .admin("DELETE", &format!("/v1/admin/ssh/targets/{name}"), None)
+                    .await;
+                assert_eq!(status, 200, "removing an earlier target: {j}");
+            }
+        }
+        body["host"] = json!(self.ssh_host);
+        body["port"] = json!(22);
+        let (status, made) = self
+            .admin("POST", "/v1/admin/ssh/targets", Some(body))
+            .await;
+        assert_eq!(status, 201, "making the target: {made}");
+    }
+
+    /// A target on `fwread` (the read key) or `fwwrite` (the write key) that
+    /// pins the real host key.
+    async fn target(&self, name: &str, write: bool, rules: Value, extra: Value) {
+        self.target_with_pin(name, write, rules, extra, &self.host_key())
+            .await
+    }
+
+    async fn target_with_pin(
+        &self,
+        name: &str,
+        write: bool,
+        rules: Value,
+        extra: Value,
+        pin: &str,
+    ) {
+        let mut body = json!({
+            "name": name,
+            "user": if write { WRITE_USER } else { READ_USER },
+            "key": if write { WRITE_KEY } else { READ_KEY },
+            "host_keys": [pin],
+            "rules": rules,
+        });
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            body[k] = v.clone();
+        }
+        self.make_target(body).await;
+    }
+
+    /// The `ssh_exec` event of the request whose response carried `request_id`.
+    async fn ssh_event(&self, request_id: &str) -> Value {
+        let (status, events) = self.admin("GET", "/v1/admin/audit?limit=300", None).await;
+        assert_eq!(status, 200);
+        events
+            .as_array()
+            .expect("the audit is a list")
+            .iter()
+            .find(|e| {
+                e["ferrowarden"]["request_id"] == request_id && e["event"]["action"] == "ssh_exec"
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no ssh_exec event for request {request_id}"))
+    }
+
+    /// Wait (up to 10 s) for the open approval of an `ssh_exec` on `target`.
+    async fn wait_pending(&self, target: &str) -> Value {
+        for _ in 0..100 {
+            let (status, listed) = self.admin("GET", "/v1/admin/approvals", None).await;
+            assert_eq!(status, 200);
+            if let Some(p) = listed["pending"].as_array().and_then(|a| {
+                a.iter()
+                    .find(|p| p["kind"] == "ssh_exec" && p["ssh"]["target"] == target)
+            }) {
+                return p.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no open approval for a command on {target}");
+    }
+
+    /// Approve the approval `id` as an approver with a code no earlier call
+    /// used. A one-shot takes no `minutes`.
+    async fn approve(&self, id: &str) {
+        let (name, code) = approver_code().await;
+        let (status, j) = self
+            .admin(
+                "POST",
+                &format!("/v1/admin/approvals/{id}/approve"),
+                Some(json!({ "approver": name, "code": code })),
+            )
+            .await;
+        assert_eq!(status, 200, "approving: {j}");
+    }
+
+    /// `body` through the approval it needs: the request is held, an approver
+    /// approves while it waits, and it runs. (If the approver was slower than
+    /// the wait, the answer is `approval_pending` and the same request, sent
+    /// again, passes on the approval.)
+    async fn exec_approved(&self, body: Value) -> (u16, Value, String) {
+        let target = body["target"].as_str().unwrap().to_string();
+        let sent = {
+            let (env, body) = (self.clone(), body.clone());
+            tokio::spawn(async move { env.exec(&body).await })
+        };
+        let pending = self.wait_pending(&target).await;
+        self.approve(pending["id"].as_str().expect("an approval id"))
+            .await;
+        let (status, j, id) = sent.await.unwrap();
+        if status == 403 && j["code"] == "approval_pending" {
+            return self.exec(&body).await;
+        }
+        (status, j, id)
+    }
+}
+
+/// Both run users' files under `SCRATCH` are named from this, so a run of the
+/// suite never meets another's.
+fn mark_name(test: &str) -> String {
+    format!("{test}-{}", unique())
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+/// A read rule runs on the read target, with no approval: the exit code, the
+/// output and the event are what the command did.
+#[tokio::test]
+async fn a_read_rule_runs_on_the_read_target_and_the_event_records_it() {
+    let Some(env) = Env::load().await else { return };
+    let name = format!("e2e-read-{}", unique());
+    env.target(
+        &name,
+        false,
+        json!([{ "allow": format!("cat {WORK}/notes.txt"), "kind": "read", "reads": [WORK] }]),
+        json!({}),
+    )
+    .await;
+
+    let (status, j, id) = env
+        .exec(&json!({ "target": name, "argv": ["cat", format!("{WORK}/notes.txt")] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["exit_code"], 0, "{j}");
+    assert_eq!(j["stdout"], "fw-work-line\n");
+    assert_eq!(j["stderr"], "");
+    assert_eq!(j["truncated"], false);
+    assert_eq!(j["timed_out"], false);
+    assert_eq!(j["ended_cleanly"], true);
+
+    let e = env.ssh_event(&id).await;
+    assert_eq!(e["event"]["outcome"], "success");
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["target"], name.as_str());
+    assert_eq!(d["rule_kind"], "read");
+    assert_eq!(d["exit_code"], 0);
+    assert_eq!(d["ended_cleanly"], true);
+    assert_eq!(d["args"], 1);
+    assert!(d["bytes_out"].as_u64().unwrap() > 0, "{d}");
+    assert!(d["ssh_kex"].as_str().is_some_and(|k| !k.is_empty()), "{d}");
+    // No text of the command or of its output is in the event.
+    let text = e.to_string();
+    assert!(!text.contains("notes.txt"), "the event names the command");
+    assert!(!text.contains("fw-work-line"), "the event holds the output");
+}
+
+/// A secret that a request puts in `stdin` and that the command prints comes
+/// back as `[REDACTED]`, and so does one that the profile puts in the command's
+/// environment: the output is scrubbed before it is returned.
+#[tokio::test]
+async fn a_vault_secret_in_stdin_or_in_the_profile_env_is_redacted_from_the_output() {
+    let Some(env) = Env::load().await else { return };
+    let name = format!("e2e-redact-{}", unique());
+    env.target(
+        &name,
+        false,
+        json!([
+            { "allow": "cat", "kind": "read", "stdin": true, "profile": "p" },
+            { "allow": "printenv APP_TOKEN", "kind": "read", "profile": "p" },
+        ]),
+        json!({ "profiles": { "p": {
+            "cwd": WORK,
+            "env": { "APP_TOKEN": "{{vault:test_bearer}}" },
+        } } }),
+    )
+    .await;
+    let stdin_value = seeded_password("test_api_token");
+    let env_value = seeded_password("test_bearer");
+
+    // `cat` prints what it was given.
+    let (status, j, id) = env
+        .exec(&json!({
+            "target": name,
+            "argv": ["cat"],
+            "stdin": "{{vault:test_api_token}}\n",
+        }))
+        .await;
+    // No response in a message here: if the scrub failed, it holds the value.
+    assert_eq!(status, 200, "the run failed");
+    assert!(j["exit_code"] == 0, "the program did not exit 0");
+    assert!(
+        j["stdout"] == "[REDACTED]\n",
+        "stdout is not the redacted value"
+    );
+    assert!(!j.to_string().contains(&stdin_value), "the value came back");
+
+    // `printenv` prints the profile's variable.
+    let (status, j2, id2) = env
+        .exec(&json!({ "target": name, "argv": ["printenv", "APP_TOKEN"] }))
+        .await;
+    assert_eq!(status, 200, "the run failed");
+    assert!(
+        j2["stdout"] == "[REDACTED]\n",
+        "stdout is not the redacted value"
+    );
+    assert!(!j2.to_string().contains(&env_value), "the value came back");
+
+    // Neither value is in the events, and the first names its credentials.
+    for rid in [&id, &id2] {
+        let e = env.ssh_event(rid).await;
+        let text = e.to_string();
+        assert!(!text.contains(&stdin_value) && !text.contains(&env_value));
+    }
+    let e = env.ssh_event(&id).await;
+    let creds = e["ferrowarden"]["credentials"].to_string();
+    assert!(creds.contains("test_api_token") && creds.contains("test_bearer"));
+}
+
+/// A write rule on the write target is held for an approver, runs after the
+/// approver's code, and the approval is used up by that one run.
+#[tokio::test]
+async fn a_write_rule_is_held_runs_after_an_approvers_code_and_only_once() {
+    let Some(env) = Env::load().await else { return };
+    let name = format!("e2e-write-{}", unique());
+    env.target(&name, true, json!([{ "allow": "fw-mark *" }]), json!({}))
+        .await;
+    let mark = mark_name("once");
+    let request = json!({ "target": name, "argv": ["fw-mark", mark] });
+
+    // Held: nobody decided in time, and nothing ran.
+    let (status, j, id) = env.exec(&request).await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (403, Some("approval_pending")),
+        "{j}"
+    );
+    let e = env.ssh_event(&id).await;
+    assert_eq!(e["ferrowarden"]["details"]["write_rule"], true);
+    assert_eq!(e["ferrowarden"]["details"]["approval_result"], "pending");
+    assert!(e["ferrowarden"]["details"].get("exit_code").is_none());
+
+    // The approver sees the command; with a code it is approved, and the same
+    // request, sent again, runs (the file now holds one line).
+    let pending = env.wait_pending(&name).await;
+    assert_eq!(pending["one_shot"], true);
+    // The argument list starts with the program.
+    assert_eq!(pending["ssh"]["argv"]["args"][1], mark.as_str());
+    env.approve(pending["id"].as_str().unwrap()).await;
+    let (status, j, id) = env.exec(&request).await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["stdout"], "1\n");
+    let e = env.ssh_event(&id).await;
+    assert_eq!(e["ferrowarden"]["details"]["approval_result"], "one_shot");
+    assert_eq!(e["ferrowarden"]["details"]["exit_code"], 0);
+
+    // Used up: the next request asks again, and nothing ran meanwhile.
+    let (status, j, _) = env.exec(&request).await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (403, Some("approval_pending")),
+        "{j}"
+    );
+
+    // Approved again (while the request waits this time): it runs once more,
+    // so the file holds two lines, not three.
+    let (status, j, _) = env.exec_approved(request.clone()).await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["stdout"], "2\n");
+}
+
+/// A host key that is not pinned is refused: `502` `ssh_failed`, and nothing
+/// ran (the connection never got to the login).
+#[tokio::test]
+async fn a_host_key_that_is_not_pinned_fails_closed() {
+    let Some(env) = Env::load().await else { return };
+    let name = format!("e2e-badpin-{}", unique());
+    env.target_with_pin(
+        &name,
+        false,
+        json!([{ "allow": "ls **", "kind": "read", "reads": [WORK] }]),
+        json!({}),
+        &env.other_key(),
+    )
+    .await;
+    let (status, j, id) = env
+        .exec(&json!({ "target": name, "argv": ["ls", WORK] }))
+        .await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (502, Some("ssh_failed")),
+        "{j}"
+    );
+    assert!(j.get("stdout").is_none(), "{j}");
+    let e = env.ssh_event(&id).await;
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert!(
+        e["ferrowarden"]["details"].get("exit_code").is_none(),
+        "a command ran"
+    );
+}
+
+/// Landlock: a read run cannot write outside its private directory, and the
+/// same command on the write target can. A file the write run made is seen by
+/// a later read run, and the one the read run tried to make is not there.
+#[tokio::test]
+async fn a_read_run_cannot_write_outside_its_directory_and_a_write_run_can() {
+    let Some(env) = Env::load().await else { return };
+    let read = format!("e2e-land-ro-{}", unique());
+    let write = format!("e2e-land-rw-{}", unique());
+    env.target(
+        &read,
+        false,
+        json!([
+            { "allow": "touch **", "kind": "read", "reads": [WORK] },
+            { "allow": "ls **", "kind": "read", "reads": [WORK] },
+        ]),
+        json!({}),
+    )
+    .await;
+    env.target(&write, true, json!([{ "allow": "touch **" }]), json!({}))
+        .await;
+    let denied = format!("{SCRATCH}/{}", mark_name("denied"));
+    let made = format!("{SCRATCH}/{}", mark_name("made"));
+
+    let (status, j, _) = env
+        .exec(&json!({ "target": read, "argv": ["touch", denied] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(
+        j["exit_code"], 1,
+        "the read run wrote outside its directory: {j}"
+    );
+    assert!(
+        j["stderr"].as_str().unwrap().contains("Permission denied"),
+        "{j}"
+    );
+
+    let (status, j, _) = env
+        .exec_approved(json!({ "target": write, "argv": ["touch", made] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["exit_code"], 0, "{j}");
+
+    let (status, j, _) = env
+        .exec(&json!({ "target": read, "argv": ["ls", SCRATCH] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    let listing = j["stdout"].as_str().unwrap();
+    assert!(listing.contains(made.rsplit('/').next().unwrap()), "{j}");
+    assert!(!listing.contains(denied.rsplit('/').next().unwrap()), "{j}");
+}
+
+/// The protected path of a target is a path that its run user cannot open:
+/// the setup of the host (root, mode 0600) lets runs through and the file's
+/// content stays out of the output, while a protected path the user can open
+/// makes the wrapper refuse the run.
+#[tokio::test]
+async fn a_protected_path_the_run_user_cannot_open_lets_runs_through_and_one_it_can_open_refuses() {
+    let Some(env) = Env::load().await else { return };
+
+    // The file is root's, mode 0600: a recursive search finds the readable
+    // file next to it and not the protected one.
+    let name = format!("e2e-prot-{}", unique());
+    env.target(
+        &name,
+        false,
+        json!([
+            { "allow": "grep -r -s -h fw- /srv/protected/app", "kind": "read",
+              "reads": ["/srv/protected/app"] },
+        ]),
+        json!({ "protected_paths": ["/srv/protected/app/.env"] }),
+    )
+    .await;
+    let (status, j, _) = env
+        .exec(&json!({
+            "target": name,
+            "argv": ["grep", "-r", "-s", "-h", "fw-", "/srv/protected/app"],
+        }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    let out = j["stdout"].as_str().unwrap();
+    assert!(out.contains("fw-readable-line"), "{j}");
+    assert!(
+        !out.contains("fw-protected-line"),
+        "the protected file was read"
+    );
+
+    // A protected path that the run user can open: the host is not prepared.
+    let open = format!("e2e-open-{}", unique());
+    env.target(
+        &open,
+        false,
+        json!([{ "allow": "ls **", "kind": "read", "reads": [WORK] }]),
+        json!({ "protected_paths": ["/srv/protected/open/.env"] }),
+    )
+    .await;
+    let (status, j, id) = env
+        .exec(&json!({ "target": open, "argv": ["ls", WORK] }))
+        .await;
+    assert_eq!(
+        (status, j["code"].as_str(), j["reason"].as_str()),
+        (502, Some("ssh_refused"), Some("host_not_prepared")),
+        "{j}"
+    );
+    let e = env.ssh_event(&id).await;
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert!(e["ferrowarden"]["details"].get("exit_code").is_none());
+}
+
+/// A plan and its apply: a `makes_bind_file` rule on the read target records
+/// the plan; the `bind_file` rule on the write target is held, the approver
+/// sees the plan, and the apply, run after the approval, is given the file the
+/// approval covered.
+#[tokio::test]
+async fn a_plan_made_on_the_read_target_is_applied_on_the_write_target_after_approval() {
+    let Some(env) = Env::load().await else { return };
+    let read = format!("e2e-plan-ro-{}", unique());
+    let write = format!("e2e-plan-rw-{}", unique());
+    env.target(
+        &read,
+        false,
+        json!([{
+            "allow": format!("fw-plan -out={PLAN_PATH}"),
+            "kind": "read",
+            "reads": [WORK],
+            "makes_bind_file": PLAN_PATH,
+        }]),
+        json!({}),
+    )
+    .await;
+    env.target(
+        &write,
+        true,
+        json!([{ "allow": format!("fw-apply {PLAN_PATH}"), "bind_file": PLAN_PATH }]),
+        json!({}),
+    )
+    .await;
+
+    // The plan: the run records the hash of the file it made.
+    let (status, j, id) = env
+        .exec(&json!({ "target": read, "argv": ["fw-plan", format!("-out={PLAN_PATH}")] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["exit_code"], 0, "{j}");
+    let hash = j["bind_file_sha384"].as_str().expect("the plan's hash");
+    assert_eq!(hash.len(), 96, "{j}");
+    let plan_id = j["stdout"]
+        .as_str()
+        .unwrap()
+        .trim()
+        .strip_prefix("plan id ")
+        .expect("the plan's id")
+        .to_string();
+    // The run that makes the plan is not bound to one: its event has no hash.
+    let e = env.ssh_event(&id).await;
+    assert!(e["ferrowarden"]["details"]
+        .get("bind_file_sha384")
+        .is_none());
+
+    // The apply is held, and the approver is shown the plan.
+    let apply = json!({ "target": write, "argv": ["fw-apply", PLAN_PATH] });
+    let (status, j, _) = env.exec(&apply).await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (403, Some("approval_pending")),
+        "{j}"
+    );
+    let pending = env.wait_pending(&write).await;
+    assert_eq!(pending["one_shot"], true);
+    let shown = &pending["ssh"]["plan"];
+    assert_eq!(shown["path"], PLAN_PATH);
+    assert_eq!(shown["sha384"], hash);
+    assert_eq!(shown["made_by"], read.as_str());
+    assert!(shown["output"]["text"].as_str().unwrap().contains(&plan_id));
+
+    // Approved, it runs and sees the file the approval covered.
+    env.approve(pending["id"].as_str().unwrap()).await;
+    let (status, j, id) = env.exec(&apply).await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["exit_code"], 0, "{j}");
+    assert_eq!(j["stdout"], format!("applying plan {plan_id}\n"));
+    let e = env.ssh_event(&id).await;
+    assert_eq!(e["ferrowarden"]["details"]["bind_file_sha384"], hash);
+    assert_eq!(e["ferrowarden"]["details"]["approval_result"], "one_shot");
+}
+
+/// A write rule on a target whose key is the read key is refused before anybody
+/// is asked: the target needs a write key.
+#[tokio::test]
+async fn a_write_rule_on_a_target_with_the_read_key_needs_a_write_key() {
+    let Some(env) = Env::load().await else { return };
+    let name = format!("e2e-mismatch-{}", unique());
+    // The write user's account, the read key: the configuration that cannot run.
+    env.make_target(json!({
+        "name": name,
+        "user": WRITE_USER,
+        "key": READ_KEY,
+        "host_keys": [env.host_key()],
+        "rules": [{ "allow": "fw-mark *" }],
+    }))
+    .await;
+    let (status, j, id) = env
+        .exec(&json!({ "target": name, "argv": ["fw-mark", mark_name("mismatch")] }))
+        .await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (409, Some("ssh_rule_needs_write_key")),
+        "{j}"
+    );
+    let e = env.ssh_event(&id).await;
+    assert!(e["ferrowarden"]["details"].get("exit_code").is_none());
+    // Nobody was asked.
+    let (_, listed) = env.admin("GET", "/v1/admin/approvals", None).await;
+    assert!(
+        !listed["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["ssh"]["target"] == name.as_str()),
+        "an approval was opened"
+    );
+}

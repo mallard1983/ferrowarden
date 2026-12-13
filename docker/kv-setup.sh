@@ -32,7 +32,10 @@
 #   6. Seeds the credentials of tests/seed/credentials.json and the KV-only
 #      cases of tests/seed/kv.json as KV secrets under `agents/` (the mapping
 #      is in docker/kv-seed-prep.js). A secret that already holds what it
-#      should is not written again.
+#      should is not written again. The two SSH keys of the SSH target are
+#      made here from the key files in $SECRETS_DIR (test_ssh_read_key,
+#      test_ssh_write_key and their .pub), which scripts/dev-setup.* made: the
+#      data is built in the scratch space and given to the CLI as a file.
 #   7. Sets up the admin UI's sign-in (docs/admin-ui.md): the policy
 #      `ferrowarden-ui-admin` (`update` on the sentinel secret, nothing else),
 #      a TOTP login-MFA method with its enforcement, and three userpass
@@ -270,10 +273,43 @@ ensure_policy_and_role() {
 
 # ── Seed ─────────────────────────────────────────────────────────────────────
 
+# A file's text as the inside of a JSON string: line breaks as \n, quotes and
+# backslashes escaped, carriage returns dropped (a key file made on Windows may
+# have them). The file ends with a line break, so the text does too.
+json_text() {
+    tr -d '\r' < "$1" | awk 'BEGIN { ORS = "" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); print $0 "\\n" }'
+}
+
+# The data of an SSH key secret, from the key files $1 and $1.pub in $secrets:
+# the private key (as the file has it) and the public key (one line, no line
+# break). Writes $work/ssh.data.json, for the CLI, and $work/ssh.data.want, the
+# same as `kv get -field=data -format=json` prints it, to tell a secret that
+# is already as wanted. Neither goes anywhere but the scratch space.
+ssh_data() {
+    for f in "$1" "$1.pub"; do
+        if [ ! -s "$secrets/$f" ]; then
+            fail "there is no key file $f in the secrets directory: run scripts/dev-setup.sh (or .ps1), which makes it"
+        fi
+    done
+    priv=$(json_text "$secrets/$1")
+    pub=$(tr -d '\r\n' < "$secrets/$1.pub" | awk 'BEGIN { ORS = "" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); print }')
+    printf '{"private_key":"%s","public_key":"%s"}' "$priv" "$pub" > "$work/ssh.data.json"
+    printf '{\n  "private_key": "%s",\n  "public_key": "%s"\n}' "$priv" "$pub" > "$work/ssh.data.want"
+    priv=
+    pub=
+}
+
 # One secret, from a directory of kv-seed-prep's output, changing only what
 # differs. Sets $outcome to `written` or `kept`.
 seed_one() {
     dir=$1
+    data_json=$dir/data.json
+    data_want=$dir/data.want
+    if [ -e "$dir/ssh-files" ]; then
+        ssh_data "$(cat "$dir/ssh-files")"
+        data_json=$work/ssh.data.json
+        data_want=$work/ssh.data.want
+    fi
     name=$(cat "$dir/name")
     kv_path="$prefix/$name"
     meta_path="$mount/metadata/$kv_path"
@@ -302,7 +338,7 @@ seed_one() {
             outcome=kept
             return 0
         fi
-    elif [ "$state" = live ] && cmp -s "$work/have.data" "$dir/data.want"; then
+    elif [ "$state" = live ] && cmp -s "$work/have.data" "$data_want"; then
         # The same data. The custom metadata: a secret without any prints no
         # such field (exit 1).
         rc=0
@@ -318,7 +354,7 @@ seed_one() {
         fi
     fi
 
-    "$bin" kv put -mount="$mount" "$kv_path" @"$dir/data.json" > /dev/null
+    "$bin" kv put -mount="$mount" "$kv_path" @"$data_json" > /dev/null
     "$bin" write "$meta_path" @"$dir/meta.json" > /dev/null
     if [ -e "$dir/deleted" ]; then
         "$bin" kv delete -mount="$mount" "$kv_path" > /dev/null

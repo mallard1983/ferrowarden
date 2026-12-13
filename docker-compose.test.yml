@@ -22,6 +22,12 @@
 #     with FERROWARDEN_TEST_BACKEND=kv (docs/cicd.md).
 #     kv-overpriv is a one-shot of the same instance that signs in with the
 #     root token, so the over-privileged-token refusal can be tested.
+#   - ssh-target: a real OpenSSH server whose two run users (fwread, fwwrite)
+#     have the real ferrowarden-exec as their login shell, set up as
+#     docs/ferrowarden-exec.md requires (docker/ssh-target.Dockerfile). The
+#     SSH end-to-end suite (tests/ssh.rs, docs/cicd.md) drives the first
+#     Ferrowarden (or ferrowarden-kv) through it. It has no Docker socket, no
+#     published port, and a network of its own (ssh-internal), not the vault's.
 #
 # A project of its own: `name: ferrowarden-test` below keeps this stack's
 # containers, volumes and networks apart from the production stack
@@ -301,6 +307,8 @@ services:
     networks:
       - vault-internal
       - test-net
+      # The SSH target's network (see ssh-target).
+      - ssh-internal
     ports:
       # Loopback only by default. To test through a reverse proxy on another
       # machine (e.g. Pangolin/newt), set FERROWARDEN_TEST_PUBLISH=0.0.0.0.
@@ -661,6 +669,8 @@ services:
     networks:
       - vault-internal
       - test-net
+      # The SSH target's network (see ssh-target).
+      - ssh-internal
     ports:
       - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:3006:3000"
       - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:3007:3001"
@@ -759,6 +769,59 @@ services:
       # FERROWARDEN_TEST_PUBLISH=0.0.0.0 (the CI container is the only client).
       - "${FERROWARDEN_TEST_PUBLISH:-127.0.0.1}:7777:7777"
 
+  # ── SSH target ──────────────────────────────────────────────────────────────
+  # A real sshd with the real ferrowarden-exec as the login shell of its two run
+  # users, for tests/ssh.rs (docs/cicd.md): `fwread` takes the read key and
+  # `fwwrite` the write key, whose public halves scripts/dev-setup.* made in
+  # secrets-test/ and the vault seed holds the private halves of
+  # (`test_ssh_read_key`, `test_ssh_write_key`, tests/seed/credentials.json).
+  # The entrypoint does the host setup of docs/ferrowarden-exec.md at every
+  # start (docker/ssh-target-entrypoint.sh).
+  #
+  # On ssh-internal only, a network of its own with no route out, shared with
+  # the two Ferrowarden instances that run the SSH suite (ferrowarden and
+  # ferrowarden-kv) and nothing else: a command run on this host must not be
+  # able to reach the vault (Vaultwarden and the KV server are on
+  # vault-internal), mock-api or the notifier. Nothing is published:
+  # Ferrowarden reaches it as `ssh-target`, port 22. No Docker socket is
+  # mounted, and the container runs no container runtime, so the wrapper's
+  # check of the host's runtimes finds none. `init` gives the container a
+  # real PID 1 that reaps what the run users leave behind. The capabilities
+  # are those sshd needs to log a user in: it changes user and group, chroots
+  # for privilege separation and keeps the file ownership it sets.
+  # The wrapper's Landlock confinement of read runs needs a kernel with it
+  # (Linux 6.2, ABI 3) that Docker's default seccomp profile lets through.
+  ssh-target:
+    build:
+      context: .
+      dockerfile: docker/ssh-target.Dockerfile
+    image: ferrowarden-ssh-target:test
+    init: true
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - FSETID
+      - KILL
+      - SETGID
+      - SETUID
+      - SYS_CHROOT
+      - AUDIT_WRITE
+    secrets:
+      - ssh_target_read_pub
+      - ssh_target_write_pub
+    networks:
+      - ssh-internal
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/22"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   # ── Notification sink ───────────────────────────────────────────────────────
   # The notifier posts here (FERROWARDEN_NOTIFY__WEBHOOK_URL). A container of
   # its own, with an address of its own: Ferrowarden keeps agents away from the
@@ -831,10 +894,15 @@ services:
   # Seeds test credentials into Vaultwarden. Idempotent — skips existing names.
   # Run after vault-setup on first run, or whenever credentials.json changes.
   #
-  # Run manually (the card values come from the files the setup run wrote;
-  # without them the seeder records the test_card item as failed):
+  # Run manually (the card values and the SSH keys come from the files the
+  # setup run wrote; without them the seeder records the test_card and the
+  # test_ssh_* items as failed):
   #   TEST_CARD_NUMBER="$(cat secrets-test/test_card_number)" \
   #   TEST_CARD_CODE="$(cat secrets-test/test_card_code)" \
+  #   TEST_SSH_READ_PRIVATE_KEY="$(cat secrets-test/test_ssh_read_key)" \
+  #   TEST_SSH_READ_PUBLIC_KEY="$(cat secrets-test/test_ssh_read_key.pub)" \
+  #   TEST_SSH_WRITE_PRIVATE_KEY="$(cat secrets-test/test_ssh_write_key)" \
+  #   TEST_SSH_WRITE_PUBLIC_KEY="$(cat secrets-test/test_ssh_write_key.pub)" \
   #     docker compose -f docker-compose.test.yml run --rm vault-seeder
   vault-seeder:
     profiles: ["setup"]
@@ -860,6 +928,15 @@ services:
       # is a literal anywhere in the repository.
       TEST_CARD_NUMBER: "${TEST_CARD_NUMBER:-}"
       TEST_CARD_CODE: "${TEST_CARD_CODE:-}"
+      # The seeded SSH keys of the SSH target (`test_ssh_read_key` and
+      # `test_ssh_write_key`): OpenSSH key pairs that scripts/dev-setup.*
+      # generates once (secrets-test/test_ssh_read_key, test_ssh_write_key and
+      # their .pub files), so no key is a literal anywhere in the repository.
+      # The private keys are multi-line values.
+      TEST_SSH_READ_PRIVATE_KEY: "${TEST_SSH_READ_PRIVATE_KEY:-}"
+      TEST_SSH_READ_PUBLIC_KEY: "${TEST_SSH_READ_PUBLIC_KEY:-}"
+      TEST_SSH_WRITE_PRIVATE_KEY: "${TEST_SSH_WRITE_PRIVATE_KEY:-}"
+      TEST_SSH_WRITE_PUBLIC_KEY: "${TEST_SSH_WRITE_PUBLIC_KEY:-}"
     networks:
       - vault-internal
     depends_on:
@@ -900,6 +977,11 @@ networks:
     internal: true
   # traefik to Vaultwarden, as in production: only those two, no route out.
   vaultwarden-backend:
+    driver: bridge
+    internal: true
+  # ssh-target and the Ferrowarden instances that reach it, no route out and
+  # no other container: never the network the vault is on.
+  ssh-internal:
     driver: bridge
     internal: true
   test-net:
@@ -950,6 +1032,13 @@ secrets:
   # generated by scripts/dev-setup.*; never reuse it elsewhere.
   metrics_token:
     file: ./secrets-test/metrics_token
+  # The public halves of the SSH target's two keys (the read key may log in as
+  # fwread, the write key as fwwrite): test values generated by
+  # scripts/dev-setup.*. The private halves are in the vault seed.
+  ssh_target_read_pub:
+    file: ./secrets-test/test_ssh_read_key.pub
+  ssh_target_write_pub:
+    file: ./secrets-test/test_ssh_write_key.pub
   # The KV stack's credentials, written by kv-setup (docs/kv-backend.md). Test
   # values; the secret gate checks for all of them.
   kv_role_id:
