@@ -142,7 +142,8 @@ jobs:
   # in the same step, or every pull request waits for a check that never
   # runs. See docs/cicd.md, "Required checks".
   # Each runs every suite below: the integration suite (which includes the
-  # seed-data checks), the MCP suite and the secret gate.
+  # seed-data checks), the MCP suite, the SSH end-to-end suite and the secret
+  # gate.
   #
   # Runs scripts/dev-setup.sh as the runner user (UID 1001): the test stack
   # handles non-1000 UIDs (see docker-compose.test.yml, vault-setup).
@@ -217,6 +218,15 @@ jobs:
         run: |
           set -a; source .env.test; set +a
           cargo test --test mcp -- --nocapture --test-threads=1
+
+      # The SSH end-to-end suite (docs/cicd.md, "The SSH target and its
+      # end-to-end suite"): the real Ferrowarden, a real sshd and the real
+      # ferrowarden-exec in the `ssh-target` service of the stack. The KV jobs
+      # below run it too, against ferrowarden-kv.
+      - name: Run SSH end-to-end tests
+        run: |
+          set -a; source .env.test; set +a
+          cargo test --test ssh -- --nocapture --test-threads=1
 
       # Secret gate: no seeded secret value, agent key, admin key, master
       # password, Vaultwarden API key, session token or generated password
@@ -366,6 +376,14 @@ jobs:
         run: |
           set -a; source .env.test; set +a
           cargo test --test mcp -- --nocapture --test-threads=1
+
+      # The SSH end-to-end suite (docs/cicd.md): the same tests as the native
+      # job runs, through ferrowarden-kv and the KV secrets that hold the two
+      # SSH keys (FERROWARDEN_TEST_BACKEND=kv, from the job's environment).
+      - name: Run SSH end-to-end tests
+        run: |
+          set -a; source .env.test; set +a
+          cargo test --test ssh -- --nocapture --test-threads=1
 
       # The KV instance's log, event file and metrics, searched for the root
       # token, the unseal key, the role ID and secret ID, the agent key and

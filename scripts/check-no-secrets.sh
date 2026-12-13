@@ -21,6 +21,9 @@
 #   - the Vaultwarden API key (secrets-test/bw_client_id, secrets-test/bw_client_secret):
 #     Ferrowarden holds it, so it must never reach a log or an event
 #   - the metrics bearer token (secrets-test/metrics_token)
+#   - the private keys of the SSH target (secrets-test/test_ssh_read_key and
+#     test_ssh_write_key, both stacks), line by line: Ferrowarden reads
+#     them for a run, so no part of one may reach a log, an event or a metric
 #   - the TOTP secret of every test approver (the otpauth:// links that
 #     scripts/dev-setup.* write to secrets-test/*approvers, named by the
 #     FERROWARDEN_TEST_*APPROVERS_FILE variables of .env.test): Ferrowarden holds
@@ -340,6 +343,19 @@ else
         fi
     done
 fi
+
+# The private keys of the SSH target (scripts/dev-setup.*, seeded as the SSH key
+# items test_ssh_read_key and test_ssh_write_key on both backends): each line
+# of the key, so that a log line that holds a part of one is caught. Required:
+# the gate must not pass because a file is missing.
+for f in test_ssh_read_key test_ssh_write_key; do
+    [ -s "secrets-test/$f" ] || fail "secrets-test/$f not found (run scripts/dev-setup.sh first)"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="$(printf '%s' "$line" | tr -d '\r')"
+        case "$line" in -----*|"") continue ;; esac
+        printf '%s\t%s\n' "$f" "$line" >> "$secrets"
+    done < "secrets-test/$f"
+done
 
 # The test approvers' TOTP secrets. The files are the ones scripts/dev-setup.*
 # wrote (one otpauth:// link per line, the secret after `secret=`), named in

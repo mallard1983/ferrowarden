@@ -151,6 +151,7 @@ impl TestEnv {
         let sink_url =
             env::var("NOTIFY_SINK_URL").unwrap_or_else(|_| "http://localhost:7778".to_string());
 
+        approver_floor();
         Some(Self {
             backend,
             fw_url,
@@ -6500,11 +6501,19 @@ fn seed_items() -> Vec<SeedItem> {
 /// Names the seeders write that must not be offered: the item types
 /// Ferrowarden does not offer, and the item whose collection hides its
 /// password from the account.
-/// The seeded SSH key items, which the native backend lists as `ssh_key`
-/// (never as a placeholder). The KV seed has none.
+/// The seeded SSH key items, which both backends list as `ssh_key` (never as a
+/// placeholder). The native ones are the `ssh` items of the seed; the KV ones
+/// are the entries of `tests/seed/kv.json` whose `ferrowarden_kind` is
+/// `ssh_key` (the native `fx_ssh` is Vaultwarden's alone).
 fn seed_ssh_keys() -> Vec<String> {
     if backend() == Backend::Kv {
-        return Vec::new();
+        return kv_only_secrets()
+            .into_iter()
+            .filter(|(_, _, metadata, _)| {
+                metadata.get("ferrowarden_kind").and_then(Value::as_str) == Some("ssh_key")
+            })
+            .map(|e| e.0)
+            .collect();
     }
     seed_files()
         .0
@@ -6792,8 +6801,13 @@ fn kv_seed_items() -> Vec<SeedItem> {
 /// unbound or deleted, and the hidden-password item.
 fn kv_not_offered() -> Vec<String> {
     let (items, hidden) = seed_files();
-    let offered: std::collections::BTreeSet<String> =
-        kv_seed_items().into_iter().map(|i| i.name).collect();
+    // The SSH keys are listed (as `ssh_key`, with the reason they are no
+    // placeholder), so they are neither offered nor in this list.
+    let offered: std::collections::BTreeSet<String> = kv_seed_items()
+        .into_iter()
+        .map(|i| i.name)
+        .chain(seed_ssh_keys())
+        .collect();
     let mut names: Vec<String> = items
         .iter()
         .map(|i| i["name"].as_str().unwrap().to_string())
@@ -7432,6 +7446,37 @@ fn unix_now() -> u64 {
 }
 
 /// The pool of the instance whose file is named by the variable `var`.
+/// The last TOTP step this process treats as used for every approver, set
+/// once, before any request (each `TestEnv` constructor calls it). Another
+/// test process may have run just before this one against the same approvers
+/// (`tests/ssh.rs` in CI, or a rerun): it may have used an approver's code of
+/// the step it ended in, or of the next one, which the server already takes,
+/// and an approver's step only moves forward. A code of such a step would be
+/// refused, and a refused code counts toward the approver's lockout. So every
+/// approver counts as used up to the step after this process started, and the
+/// first call waits until that step is over too (up to 60 s, once): then both
+/// the current step's code and the next one's are free for every approver, so
+/// even a pool of one approver gives two approvals at once, as before. The
+/// wait is here, while no request is held: a held request lives 15 s in the
+/// test stack, shorter than the wait.
+fn approver_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let started_in = unix_now() / TOTP_STEP;
+        let floor = started_in + 1;
+        loop {
+            let now = unix_now();
+            if now / TOTP_STEP > floor {
+                break;
+            }
+            let left = (floor + 1) * TOTP_STEP - now;
+            // Blocking, once: nothing else runs on the test's runtime yet.
+            std::thread::sleep(std::time::Duration::from_millis(left * 1000 + 500));
+        }
+        floor
+    })
+}
+
 fn load_approver_pool(var: &str) -> ApproverPool {
     let path =
         env::var(var).unwrap_or_else(|_| panic!("{var} must be set (run scripts/dev-setup again)"));
@@ -7464,7 +7509,7 @@ fn load_approver_pool(var: &str) -> ApproverPool {
     );
     let start = (unix_now() as usize).wrapping_mul(2_654_435_761) % approvers.len();
     ApproverPool {
-        used: vec![0; approvers.len()],
+        used: vec![approver_floor(); approvers.len()],
         approvers,
         next: start,
     }
@@ -10833,6 +10878,7 @@ impl TestEnv {
             env::var(name)
                 .unwrap_or_else(|_| panic!("{name} must be set (run scripts/dev-setup again)"))
         };
+        approver_floor();
         Some(Self {
             backend: Backend::Native,
             fw_url: need("FERROWARDEN_TEST_CARDS_URL"),
@@ -11644,6 +11690,7 @@ impl TestEnv {
             env::var(name)
                 .unwrap_or_else(|_| panic!("{name} must be set (run scripts/dev-setup again)"))
         };
+        approver_floor();
         Some(Self {
             backend: Backend::Native,
             fw_url: need("FERROWARDEN_TEST_HIDDEN_URL"),

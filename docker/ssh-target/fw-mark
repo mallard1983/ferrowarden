@@ -1,0 +1,8 @@
+#!/bin/sh
+# fw-mark NAME: appends a line to /srv/scratch/NAME and prints how many lines
+# the file holds now. A write run's way of showing how often it ran (the
+# count only goes up when the command ran again).
+set -eu
+f="/srv/scratch/$1"
+echo ran >> "$f"
+wc -l < "$f" | tr -d ' '

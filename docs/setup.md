@@ -46,7 +46,7 @@ For the automated test environment, use the PowerShell script instead of the she
 .\scripts\dev-setup.ps1
 ```
 
-Both scripts perform the same steps: use `dev-setup.sh` on Linux and macOS and `dev-setup.ps1` on Windows. The test stack is a Compose project of its own (`ferrowarden-test`) with its own secrets in `secrets-test/`, separate from the production `secrets/` used below; see [the test stack's project and secrets](cicd.md#the-test-stack-its-own-project-and-secrets).
+Both scripts perform the same steps: use `dev-setup.sh` on Linux and macOS and `dev-setup.ps1` on Windows. The test stack is a Compose project of its own (`ferrowarden-test`) with its own secrets in `secrets-test/`, separate from the production `secrets/` used below; see [the test stack's project and secrets](cicd.md#the-test-stack-its-own-project-and-secrets). The stack includes an SSH target (a real `sshd` with the real `ferrowarden-exec`) for the SSH end-to-end tests; the scripts generate its two keys in `secrets-test/` ([the SSH target](cicd.md#the-ssh-target-and-its-end-to-end-suite)).
 
 ---
 

@@ -40,5 +40,22 @@
       "ferrowarden_uris": "http://mock-api:7777"
     },
     "comment": "A name with a folder: the credential name is the path below the prefix"
+  },
+  {
+    "name": "test_ssh_read_key",
+    "ssh_key_files": "test_ssh_read_key",
+    "custom_metadata": {
+      "ferrowarden_kind": "ssh_key"
+    },
+    "comment": "The read key of the SSH target (docker/ssh-target.Dockerfile). Its data (private_key, public_key) is not here: kv-setup takes it from the key files scripts/dev-setup.* made in secrets-test/, so that no key is a literal in the repository. Listed as ssh_key, never as a placeholder"
+  },
+  {
+    "name": "test_ssh_write_key",
+    "ssh_key_files": "test_ssh_write_key",
+    "custom_metadata": {
+      "ferrowarden_kind": "ssh_key",
+      "ferrowarden_approval": "required"
+    },
+    "comment": "The write key of the SSH target: ferrowarden_approval makes it one. Its data comes from the key files, as the read key's does"
   }
 ]

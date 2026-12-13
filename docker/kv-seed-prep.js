@@ -25,6 +25,9 @@
 //   secrets/NNNN/meta.want     likewise for the custom metadata; absent when
 //                              there is none
 //   secrets/NNNN/deleted       present when the secret is to be soft-deleted
+//   secrets/NNNN/ssh-files     only for an SSH key (see below): the name of the
+//                              key files in secrets-test/ that its data is made
+//                              from; the secret has no data.json or data.want
 //
 // What it seeds: the same credentials as the native stack
 // (tests/seed/credentials.json) as KV secrets, and the KV-only cases of
@@ -38,8 +41,16 @@
 //   separated), `ferrowarden_approval`, `ferrowarden_approval_max_minutes` and the
 //   two rotation fields likewise.
 //   Cards, identities, SSH keys, re-prompt items and archived items are
-//   Vaultwarden's: not seeded. tests/integration.rs derives the expected
+//   Vaultwarden's: not seeded (the two SSH keys of the SSH end-to-end suite are
+//   KV-only entries of tests/seed/kv.json: see below). tests/integration.rs derives the expected
 //   listing from the same files with the same mapping, written on its own.
+//
+// The SSH keys are the one case where the data is not a seed fixture: an entry
+// of tests/seed/kv.json with `ssh_key_files` names the key files that
+// scripts/dev-setup.* made in secrets-test/ (test_ssh_read_key and its .pub),
+// and kv-setup builds the secret's `private_key` and `public_key` from them.
+// This step has no environment and reads no secret, so it passes on only the
+// name; no key is a literal in the repository.
 //
 // It stops, writing nothing, on a duplicate name (a duplicate would silently
 // overwrite an earlier entry), on a name or a value the CLI step cannot pass
@@ -211,7 +222,16 @@ function main() {
     if (mapped) entries.push(mapped);
   }
   for (const e of readJson(KV_SEED)) {
-    entries.push({ name: e.name, data: e.data, metadata: e.custom_metadata || {}, deleted: e.deleted === true });
+    if (e.ssh_key_files !== undefined && !/^[a-z][a-z0-9_]*$/.test(e.ssh_key_files)) {
+      fail('a seed secret names key files that the setup cannot pass on');
+    }
+    entries.push({
+      name: e.name,
+      data: e.data || {},
+      metadata: e.custom_metadata || {},
+      deleted: e.deleted === true,
+      sshKeyFiles: e.ssh_key_files,
+    });
   }
   const seen = new Set();
   for (const entry of entries) {
@@ -236,9 +256,13 @@ function main() {
     const d = path.join(dir, String(i + 1).padStart(4, '0'));
     fs.mkdirSync(d, { mode: 0o755 });
     write(path.join(d, 'name'), entry.name);
-    write(path.join(d, 'data.json'), JSON.stringify(entry.data));
+    if (entry.sshKeyFiles === undefined) {
+      write(path.join(d, 'data.json'), JSON.stringify(entry.data));
+      write(path.join(d, 'data.want'), goJson(entry.data));
+    } else {
+      write(path.join(d, 'ssh-files'), entry.sshKeyFiles);
+    }
     write(path.join(d, 'meta.json'), JSON.stringify({ custom_metadata: entry.metadata }));
-    write(path.join(d, 'data.want'), goJson(entry.data));
     if (Object.keys(entry.metadata).length > 0) write(path.join(d, 'meta.want'), goJson(entry.metadata));
     if (entry.deleted) write(path.join(d, 'deleted'), '');
   });
