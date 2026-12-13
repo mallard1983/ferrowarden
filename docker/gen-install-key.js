@@ -5,8 +5,10 @@
 // with (#18) and the key `ferrowarden-install` checks them with. A test fixture: the
 // pair opens nothing outside the test stack.
 //
-// Output, in /secrets (the test stack's secrets-test/), each only when it is not
-// there yet, so that a second run keeps the pair the stack already uses:
+// Output, in /secrets (the test stack's secrets-test/), both only when there
+// is not a matching pair yet, so that a second run keeps the pair the stack already
+// uses (a public file that is not the private key's, or an unreadable pair, is made
+// again):
 //   test_install_key       the private key, PKCS#8 DER (the seed form that
 //                          aws-lc-rs's PqdsaKeyPair::from_pkcs8 reads). Mode 0600.
 //   test_install_key.pub   the public key, 2592 raw bytes, as the installer reads
@@ -31,7 +33,24 @@ function nonEmpty(file) {
   }
 }
 
-if (nonEmpty(priv) && nonEmpty(pub)) {
+// The public file must be the public half of the private one: derive it from the
+// private key and compare. A pair that does not match, or one that cannot be read,
+// is made again (both files).
+function pairMatches() {
+  try {
+    const key = crypto.createPrivateKey({
+      key: fs.readFileSync(priv),
+      format: 'der',
+      type: 'pkcs8',
+    });
+    const derived = Buffer.from(crypto.createPublicKey(key).export({ format: 'jwk' }).pub, 'base64url');
+    return derived.length === PUBLIC_LEN && derived.equals(fs.readFileSync(pub));
+  } catch {
+    return false;
+  }
+}
+
+if (nonEmpty(priv) && nonEmpty(pub) && pairMatches()) {
   console.log('  Skipping: test_install_key already exists');
   process.exit(0);
 }

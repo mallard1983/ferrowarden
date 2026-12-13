@@ -212,8 +212,15 @@ fn converse(child: &mut Child, input: &[u8], deadline: Instant) -> Option<Answer
 /// installer's own alarm ([`INSTALL_MAX_SECS`]) ends what is left. The final
 /// wait is bounded too: a process that cannot be killed is left.
 fn end(child: &mut Child, wait: Duration) {
-    // SAFETY: a signal to a child that has not been waited for, so its pid
-    // is still ours.
+    // A child that was already reaped (the loop saw it exit and then judged
+    // its answer too long) has a pid that may be someone else's now: no signal
+    // goes to it. `try_wait` answers from the status it kept, without waiting
+    // again.
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    // SAFETY: a signal to a child that has not been waited for (the check
+    // above found it still running), so its pid is still ours.
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
@@ -259,3 +266,22 @@ fn classify(stdout: &[u8], exit: Option<i32>) -> Outcome {
 /// The paths of the fixed installation, for `Config::fixed`.
 pub const SUDO: &str = "/usr/bin/sudo";
 pub const INSTALLER: &str = "/usr/local/sbin/ferrowarden-install";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_child_that_was_reaped_is_not_signalled_or_waited_for() {
+        let mut child = Command::new("true").spawn().expect("spawn true");
+        // Reaped here, as the loop does when it sees the installer exit.
+        while !matches!(child.try_wait(), Ok(Some(_))) {
+            std::thread::sleep(TICK);
+        }
+        let started = Instant::now();
+        // With the pid reaped, `end` has nothing to do: it returns at once
+        // instead of signalling a pid that may be another process's now.
+        end(&mut child, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}

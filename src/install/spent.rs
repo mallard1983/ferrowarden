@@ -19,6 +19,8 @@ use super::fsx::{errno, hex, openat, unlinkat};
 /// How long past its expiry an entry is kept, in seconds.
 pub(super) const KEEP_AFTER_EXPIRY: u64 = 3600;
 /// The most entries looked at in one pruning.
+/// The longest an entry can be: the 20 digits of a `u64` and the newline.
+const MAX_ENTRY_LEN: usize = 21;
 const PRUNE_MAX_ENTRIES: usize = 200_000;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,10 +110,15 @@ pub(super) fn prune(dir: &OwnedFd, now: u64) {
         };
         let mut bytes = Vec::new();
         if std::fs::File::from(fd)
-            .take(32)
+            .take(MAX_ENTRY_LEN as u64 + 1)
             .read_to_end(&mut bytes)
             .is_err()
         {
+            continue;
+        }
+        // One byte past the limit was read: a record with trailing data is
+        // malformed and stays.
+        if bytes.len() > MAX_ENTRY_LEN {
             continue;
         }
         if let Some(expires) = parse_entry(&bytes) {
@@ -235,7 +242,7 @@ mod tests {
         spend(&dir, &whole, old).unwrap();
         // Everything else that is old-looking but not exactly `<digits>\n`
         // stays: a write cut short (no newline), empty, garbled, extra bytes.
-        let cases: [(u8, String); 7] = [
+        let cases: [(u8, String); 9] = [
             (2, old.to_string()),
             (3, String::new()),
             (4, "\n".to_owned()),
@@ -243,6 +250,9 @@ mod tests {
             (6, format!("{old} \n")),
             (7, format!("\n{old}\n")),
             (8, format!("+{old}\n")),
+            // Trailing data after a whole record, short and long.
+            (9, format!("{old}\n0")),
+            (10, format!("{old}\n{}", "0".repeat(100))),
         ];
         for (n, text) in &cases {
             std::fs::write(d.path().join(hex(&[*n; 16])), text).unwrap();

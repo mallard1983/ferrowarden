@@ -14,7 +14,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::reason;
@@ -319,6 +319,37 @@ impl Fs {
         Ok(Some(out))
     }
 
+    /// The directory the tree is under (for tests that build one).
+    #[cfg(test)]
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Whether a directory that needs no trust has any entry. A path that is
+    /// not there (or not a directory) has none; one that cannot be read is
+    /// `Io`.
+    pub(super) fn has_entry(&self, path: &Path) -> Result<bool, WalkError> {
+        let full = self
+            .root
+            .join(path.strip_prefix("/").map_err(|_| WalkError::Unsafe)?);
+        match std::fs::read_dir(&full) {
+            Ok(mut entries) => match entries.next() {
+                None => Ok(false),
+                Some(Ok(_)) => Ok(true),
+                Some(Err(_)) => Err(WalkError::Io),
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(_) => Err(WalkError::Io),
+        }
+    }
+
     /// The names in a directory that needs no trust (the numbered entries of
     /// `/proc`, and the tasks of a process), at most `max` of them: more is
     /// `Unsafe`. Missing (or gone while it was listed) is `Missing`.
@@ -418,11 +449,12 @@ impl Fs {
         // Opened before anything is created, so a failure to open it is
         // not found after the rename.
         let sync_dir = Self::reopen_dir(&parent).map_err(|_| reason::WRITE_FAILED)?;
-        let mut random = [0u8; 8];
+        // A name of fixed length that does not come from the destination's,
+        // so a destination name at the limit still has room for its temp
+        // name.
+        let mut random = [0u8; 16];
         fill_random(&mut random).map_err(|_| reason::WRITE_FAILED)?;
-        let mut temp = OsString::from_vec(b".".to_vec());
-        temp.push(name);
-        temp.push(format!(".fwinst-{}", hex(&random)));
+        let temp = OsString::from(format!(".fwinst-{}", hex(&random)));
 
         let fd = openat(
             pfd,
@@ -949,6 +981,23 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![OsString::from("conf")]);
+    }
+
+    #[test]
+    fn a_destination_name_at_the_limit_installs() {
+        let (_d, fs) = tree();
+        mkdir(&fs, "srv/app", 0o755);
+        let name = "n".repeat(250);
+        install(&fs, &format!("/srv/app/{name}"), b"long").unwrap();
+        assert_eq!(
+            std::fs::read(fs.root.join("srv/app").join(&name)).unwrap(),
+            b"long"
+        );
+        // Only the file is left: the temp name was not derived from it.
+        assert_eq!(
+            std::fs::read_dir(fs.root.join("srv/app")).unwrap().count(),
+            1
+        );
     }
 
     #[test]

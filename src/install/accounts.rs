@@ -467,11 +467,11 @@ mod tests {
     fn a_live_process_of_a_run_user_that_holds_the_group_is_found() {
         let g = 7777;
         // Each of the four uids, and each of the four gids and the groups.
-        for uid in 0..4 {
-            let mut uids = [5000; 4];
-            uids[uid] = 2001;
-            let text = status(uids, [1, 1, 1, 1], &[g]);
-            assert_eq!(holds(&[("10", Some(&text))], g), Ok(true), "uid {uid}");
+        for slot in 0..4 {
+            let mut ids = [5000; 4];
+            ids[slot] = 2001;
+            let text = status(ids, [1, 1, 1, 1], &[g]);
+            assert_eq!(holds(&[("10", Some(&text))], g), Ok(true), "slot {slot}");
         }
         for gi in 0..4 {
             let mut gids = [1; 4];
@@ -480,16 +480,19 @@ mod tests {
             assert_eq!(holds(&[("10", Some(&text))], g), Ok(true), "gid {gi}");
         }
         // A subuid range, by name and by uid, and its edges.
-        for (uid, want) in [
+        for (case, (id, want)) in [
             (700_000, true),
             (700_099, true),
             (700_100, false),
             (699_999, false),
             (800_009, true),
             (800_010, false),
-        ] {
-            let text = status([uid; 4], [1; 4], &[g]);
-            assert_eq!(holds(&[("10", Some(&text))], g), Ok(want), "{uid}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = status([id; 4], [1; 4], &[g]);
+            assert_eq!(holds(&[("10", Some(&text))], g), Ok(want), "case {case}");
         }
     }
 

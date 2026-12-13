@@ -38,7 +38,14 @@
 //! "unknown" (a gRPC one). A `/proc/net/unix` that cannot be read or parsed
 //! is "unknown" too.
 //!
-//! The whole check has one deadline: each runtime gets what is left of it.
+//! A socket a daemon names is a Docker-API one whatever its file name, so the
+//! name-based passes yield to the declared set. A runtime that holds
+//! containers by its own state on disk ([`super::stores`]) and has no
+//! Docker-API socket that answered, as that runtime (`GET /version`), in the
+//! same call is "unknown": Podman needs no API service to run containers.
+//!
+//! The whole check has one deadline, started before anything is looked for
+//! and checked again before success: each runtime gets what is left of it.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -50,6 +57,7 @@ use serde::Deserialize;
 use super::daemons::{self, Declared};
 use super::fsx::Fs;
 use super::reason;
+use super::stores::{self, Stores};
 use crate::sockets::{parse_net_unix, NET_UNIX_MAX_BYTES, NET_UNIX_MAX_LINES};
 use crate::unix_http::{connect_unix, http_get, peer_uid, remaining, Incomplete};
 
@@ -126,6 +134,32 @@ struct Volume {
     driver: Option<String>,
     #[serde(rename = "Options")]
     options: Option<HashMap<String, String>>,
+}
+
+/// `GET /version`: enough to tell Podman's Docker-compatible API from
+/// Docker's.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Version {
+    #[serde(rename = "Components")]
+    components: Option<Vec<Component>>,
+    #[serde(rename = "Platform")]
+    platform: Option<Component>,
+}
+
+/// A `Name` in `GET /version`.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Component {
+    #[serde(rename = "Name")]
+    name: Option<String>,
+}
+
+/// Who answers on a Docker-API socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    Docker,
+    Podman,
 }
 
 /// The components of an absolute path with `.`, `..` and empty ones
@@ -229,6 +263,31 @@ fn check_volume(
     }
 }
 
+/// Which runtime answers on the socket (`GET /version`): Podman says so in
+/// a component (`Podman Engine`) or in its platform; anything else that
+/// speaks the Docker API is Docker. An answer that cannot be read is
+/// "unknown".
+fn engine_of(socket: &Path, peer: u32, deadline: Instant) -> Result<Engine, &'static str> {
+    let unknown = reason::MOUNTS_UNKNOWN;
+    let resp = http_get(socket, peer, "/version", deadline, RESPONSE_CAP).map_err(|_| unknown)?;
+    if resp.status != 200 {
+        return Err(unknown);
+    }
+    let version: Version = serde_json::from_slice(&resp.body).map_err(|_| unknown)?;
+    let says_podman = |c: &Component| {
+        c.name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("podman"))
+    };
+    if version.components.iter().flatten().any(says_podman)
+        || version.platform.as_ref().is_some_and(says_podman)
+    {
+        Ok(Engine::Podman)
+    } else {
+        Ok(Engine::Docker)
+    }
+}
+
 fn check_docker(
     socket: &Path,
     dest: &str,
@@ -290,8 +349,9 @@ pub(super) fn discover(fs: &Fs, net_unix: &Path) -> Result<Vec<PathBuf>, &'stati
 /// What a call has learned so far.
 #[derive(Default)]
 struct Progress {
-    /// A Docker-API socket was asked and answered.
-    docker_asked: bool,
+    /// The Docker-API sockets that were asked and answered, with the uid
+    /// that serves each.
+    asked: Vec<(PathBuf, u32)>,
     /// A gRPC socket the operator declared `runtime-via-docker` was passed
     /// over, on the condition that a Docker-API one is asked.
     waiting_on_docker: bool,
@@ -330,7 +390,7 @@ fn check_found(
     }
     if docker {
         check_docker(path, dest, served_by, deadline)?;
-        progress.docker_asked = true;
+        progress.asked.push((path.to_path_buf(), served_by));
         Ok(())
     } else if via {
         progress.waiting_on_docker = true;
@@ -346,6 +406,7 @@ fn check_found(
 /// declared to run only what a Docker-API runtime lists. `peer` is the uid
 /// every host runtime must be served by (root). `limit` is for all of it
 /// together.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_all(
     sockets: &[Socket],
@@ -357,22 +418,64 @@ pub(super) fn check_all(
     group_install: bool,
     limit: Duration,
 ) -> Result<(), &'static str> {
-    let deadline = Instant::now() + limit;
+    check_sockets(
+        Instant::now() + limit,
+        Stores::default(),
+        sockets,
+        found,
+        declared,
+        via_docker,
+        dest,
+        peer,
+        group_install,
+    )
+}
+
+/// [`check_all`] up to `deadline`, which the caller started before it looked
+/// for anything, and with `stores`: which runtimes hold containers by what
+/// they keep on disk. A runtime that holds containers and has no Docker-API
+/// socket that answered in this call (Podman runs containers with no API
+/// service at all) cannot be seen: "unknown".
+#[allow(clippy::too_many_arguments)]
+fn check_sockets(
+    deadline: Instant,
+    stores: Stores,
+    sockets: &[Socket],
+    found: &[PathBuf],
+    declared: &[Declared],
+    via_docker: &[PathBuf],
+    dest: &str,
+    peer: u32,
+    group_install: bool,
+) -> Result<(), &'static str> {
     let mut progress = Progress::default();
     let via = |p: &Path| via_docker.iter().any(|v| v == p);
+    // A socket a daemon is told to serve speaks the Docker API whatever its
+    // file name is, so what the names say yields to this.
+    let named: HashSet<&Path> = declared.iter().map(|d| d.path.as_path()).collect();
+    // Only sockets that were there, and so were judged.
+    let mut seen: HashSet<&Path> = HashSet::new();
     for s in sockets.iter().filter(|s| exists(&s.path)) {
-        match s.api {
+        seen.insert(s.path.as_path());
+        let api = if named.contains(s.path.as_path()) {
+            Api::Docker
+        } else {
+            s.api
+        };
+        match api {
             Api::Grpc if via(&s.path) => progress.waiting_on_docker = true,
             Api::Grpc => return Err(reason::MOUNTS_UNKNOWN),
             Api::Docker => {
                 check_docker(&s.path, dest, peer, deadline)?;
-                progress.docker_asked = true;
+                progress.asked.push((s.path.clone(), peer));
             }
         }
     }
-    let mut seen: HashSet<&Path> = sockets.iter().map(|s| s.path.as_path()).collect();
     for path in found {
-        if seen.insert(path.as_path()) && exists(path) {
+        if named.contains(path.as_path()) {
+            continue;
+        }
+        if exists(path) && seen.insert(path.as_path()) {
             check_found(
                 path,
                 dest,
@@ -405,9 +508,23 @@ pub(super) fn check_all(
             )?;
         }
     }
-    if progress.waiting_on_docker && !progress.docker_asked {
+    if progress.waiting_on_docker && progress.asked.is_empty() {
         return Err(reason::MOUNTS_UNKNOWN);
     }
+    if stores.docker || stores.podman {
+        let (mut docker, mut podman) = (false, false);
+        for (path, served_by) in &progress.asked {
+            match engine_of(path, *served_by, deadline)? {
+                Engine::Docker => docker = true,
+                Engine::Podman => podman = true,
+            }
+        }
+        if (stores.docker && !docker) || (stores.podman && !podman) {
+            return Err(reason::MOUNTS_UNKNOWN);
+        }
+    }
+    // Past the deadline nothing that was learned is relied on.
+    remaining(deadline).map_err(|_| reason::MOUNTS_UNKNOWN)?;
     Ok(())
 }
 
@@ -429,13 +546,21 @@ pub(super) struct Places<'a> {
     pub net_unix: &'a Path,
     pub proc_root: &'a Path,
     pub daemon_json: &'a Path,
+    /// Docker's data root when `daemon.json` sets none.
+    pub docker_root: &'a Path,
+    /// Podman's `storage.conf`.
+    pub storage_conf: &'a Path,
+    /// Podman's graph root when `storage.conf` sets none.
+    pub podman_root: &'a Path,
     pub max_entries: usize,
     /// The `runtime-via-docker` sockets.
     pub via_docker: &'a [PathBuf],
 }
 
-/// [`check_all`] with the sockets found in `/proc/net/unix` (which must be
-/// read) and those the daemons name.
+/// [`check_sockets`] with the sockets found in `/proc/net/unix` (which must
+/// be read) and those the daemons name, and with the runtimes' state looked
+/// at. The deadline starts here, before any of that is looked for, and is
+/// checked again before the answer is given.
 pub(super) fn check(
     fs: &Fs,
     places: &Places<'_>,
@@ -445,6 +570,7 @@ pub(super) fn check(
     group_install: bool,
     limit: Duration,
 ) -> Result<(), &'static str> {
+    let deadline = Instant::now() + limit;
     let table = read_table(fs, places.net_unix)?;
     let found = parse_net_unix(&table, NET_UNIX_MAX_LINES).map_err(|_| reason::MOUNTS_UNKNOWN)?;
     let declared = daemons::find(
@@ -454,7 +580,20 @@ pub(super) fn check(
         &table,
         places.max_entries,
     )?;
-    check_all(
+    let stores = stores::find(
+        fs,
+        &stores::Places {
+            daemon_json: places.daemon_json,
+            docker_root: places.docker_root,
+            storage_conf: places.storage_conf,
+            podman_root: places.podman_root,
+            max_entries: places.max_entries,
+        },
+    )?;
+    remaining(deadline).map_err(|_| reason::MOUNTS_UNKNOWN)?;
+    check_sockets(
+        deadline,
+        stores,
         sockets,
         &found,
         &declared,
@@ -462,7 +601,6 @@ pub(super) fn check(
         dest,
         peer,
         group_install,
-        limit,
     )
 }
 
@@ -899,6 +1037,9 @@ mod tests {
             net_unix: Path::new(net_unix),
             proc_root: Path::new("/proc"),
             daemon_json: Path::new("/daemon.json"),
+            docker_root: Path::new("/var/lib/docker"),
+            storage_conf: Path::new("/etc/containers/storage.conf"),
+            podman_root: Path::new("/var/lib/containers/storage"),
             max_entries: 1000,
             via_docker: &[],
         }
@@ -1349,5 +1490,267 @@ mod tests {
             Ok(())
         );
         assert_eq!(server.unwrap().join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_declared_socket_is_docker_even_when_its_name_is_a_grpc_runtime_s() {
+        // dockerd is told to listen on a socket named like containerd's.
+        let (_d, sock, server) = found("containerd.sock", Some(clear()));
+        assert_eq!(
+            check_all(
+                &[],
+                std::slice::from_ref(&sock),
+                &[declared(&sock, true)],
+                &[],
+                "/srv/app/f",
+                uid(),
+                false,
+                T
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            server.unwrap().join().unwrap(),
+            ["GET /containers/json?all=1 HTTP/1.0"]
+        );
+        // The same where the socket is one of the fixed gRPC ones.
+        let (_d, sock, server) = found("crio.sock", Some(covered()));
+        assert_eq!(
+            check_all(
+                &[grpc(&sock)],
+                &[],
+                &[declared(&sock, true)],
+                &[],
+                "/srv/app/f",
+                uid(),
+                false,
+                T
+            ),
+            Err(reason::PATH_IN_CONTAINER_MOUNT)
+        );
+        server.unwrap().join().unwrap();
+        // Not declared by a daemon, the name decides: gRPC, unknown.
+        let (_d, sock, _) = found("containerd.sock", None);
+        assert_eq!(
+            check_all(&[], &[sock], &[], &[], "/srv/app/f", uid(), false, T),
+            Err(reason::MOUNTS_UNKNOWN)
+        );
+    }
+
+    #[test]
+    fn a_fixed_socket_that_is_not_there_does_not_hide_a_declared_one() {
+        let d = tempfile::tempdir().unwrap();
+        let gone = d.path().join("docker.sock");
+        let fixed = [Socket {
+            path: gone.clone(),
+            api: Api::Docker,
+        }];
+        // Not there, and a daemon that runs names it: unknown, as ever.
+        assert_eq!(
+            check_all(
+                &fixed,
+                &[],
+                &[declared(&gone, true)],
+                &[],
+                "/srv/a/f",
+                uid(),
+                false,
+                T
+            ),
+            Err(reason::MOUNTS_UNKNOWN)
+        );
+        // Not there, named only by the file: passed over; and another that is
+        // there is asked.
+        let (_e, other, server) = found("other.sock", Some(covered()));
+        assert_eq!(
+            check_all(
+                &fixed,
+                &[],
+                &[declared(&gone, false), declared(&other, false)],
+                &[],
+                "/srv/app/f",
+                uid(),
+                false,
+                T
+            ),
+            Err(reason::PATH_IN_CONTAINER_MOUNT)
+        );
+        server.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn a_check_past_its_deadline_is_unknown() {
+        // Nothing to ask, and no time: what the discovery found is not relied on.
+        assert_eq!(
+            check_all(&[], &[], &[], &[], "/srv/a/f", uid(), false, Duration::ZERO),
+            Err(reason::MOUNTS_UNKNOWN)
+        );
+        let (_t, fs) = fs_with("net_unix", &net_unix_text(&[]));
+        assert_eq!(
+            super::check(
+                &fs,
+                &places("/net_unix"),
+                &[],
+                "/srv/a/f",
+                uid(),
+                false,
+                Duration::ZERO
+            ),
+            Err(reason::MOUNTS_UNKNOWN)
+        );
+        assert_eq!(
+            super::check(&fs, &places("/net_unix"), &[], "/srv/a/f", uid(), false, T),
+            Ok(())
+        );
+    }
+
+    const DOCKER_VERSION: &str =
+        r#"{"Platform":{"Name":"Docker Engine - Community"},"Components":[{"Name":"Engine"}]}"#;
+    const PODMAN_VERSION: &str =
+        r#"{"Platform":{"Name":"linux/amd64/debian-12"},"Components":[{"Name":"Podman Engine"}]}"#;
+
+    /// A Docker-API socket that answers `/version` with `version` and the
+    /// list of containers with `list`.
+    fn engine(path: &Path, version: &'static str, list: String) -> Server {
+        serve_routes(path, 2, move |line| {
+            if line.contains("/version") {
+                ok(version)
+            } else {
+                list.clone()
+            }
+        })
+    }
+
+    /// A host tree with a table that lists `socks`, and `files` in it.
+    fn host_with(socks: &[&Path], files: &[(&str, &str)]) -> (tempfile::TempDir, Fs) {
+        let (d, fs) = fs_with("net_unix", &net_unix_text(socks));
+        for (rel, text) in files {
+            let path = fs.root().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        (d, fs)
+    }
+
+    fn go(fs: &Fs) -> Result<(), &'static str> {
+        super::check(fs, &places("/net_unix"), &[], "/srv/app/f", uid(), false, T)
+    }
+
+    #[test]
+    fn docker_containers_and_no_docker_socket_that_answered_are_unknown() {
+        let files = [("var/lib/docker/containers/abc/config.v2.json", "{}")];
+        let (_t, fs) = host_with(&[], &files);
+        assert_eq!(go(&fs), Err(reason::MOUNTS_UNKNOWN));
+        // No containers directory entries, nothing to see.
+        let (_t, fs) = host_with(&[], &[]);
+        std::fs::create_dir_all(fs.root().join("var/lib/docker/containers")).unwrap();
+        assert_eq!(go(&fs), Ok(()));
+        // A Docker socket that answered: the containers are seen.
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("docker.sock");
+        let server = engine(&sock, DOCKER_VERSION, clear());
+        let (_t, fs) = host_with(&[&sock], &files);
+        assert_eq!(go(&fs), Ok(()));
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "GET /containers/json?all=1 HTTP/1.0",
+                "GET /version HTTP/1.0"
+            ]
+        );
+        // A Podman socket does not stand for Docker.
+        let sock = d.path().join("podman.sock");
+        let server = engine(&sock, PODMAN_VERSION, clear());
+        let (_t, fs) = host_with(&[&sock], &files);
+        assert_eq!(go(&fs), Err(reason::MOUNTS_UNKNOWN));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn the_docker_data_root_of_daemon_json_is_where_the_containers_are_looked_for() {
+        let files = [
+            ("etc/docker/daemon.json", r#"{"data-root":"/data/dk"}"#),
+            ("data/dk/containers/abc/config.v2.json", "{}"),
+        ];
+        let (_t, fs) = host_with(&[], &files);
+        let mut p = places("/net_unix");
+        p.daemon_json = Path::new("/etc/docker/daemon.json");
+        assert_eq!(
+            super::check(&fs, &p, &[], "/srv/app/f", uid(), false, T),
+            Err(reason::MOUNTS_UNKNOWN)
+        );
+    }
+
+    #[test]
+    fn podman_containers_and_only_a_docker_socket_are_unknown() {
+        let list = "var/lib/containers/storage/overlay-containers/containers.json";
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("docker.sock");
+        // Podman holds a container; the only socket is Docker's.
+        let server = engine(&sock, DOCKER_VERSION, clear());
+        let (_t, fs) = host_with(&[&sock], &[(list, r#"[{"id":"a"}]"#)]);
+        assert_eq!(go(&fs), Err(reason::MOUNTS_UNKNOWN));
+        server.join().unwrap();
+        // No socket at all.
+        let (_t, fs) = host_with(&[], &[(list, r#"[{"id":"a"}]"#)]);
+        assert_eq!(go(&fs), Err(reason::MOUNTS_UNKNOWN));
+        // An empty list: nothing there.
+        let (_t, fs) = host_with(&[], &[(list, "[]")]);
+        assert_eq!(go(&fs), Ok(()));
+        // A garbled one.
+        let (_t, fs) = host_with(&[], &[(list, "{garbled")]);
+        assert_eq!(go(&fs), Err(reason::MOUNTS_UNKNOWN));
+        // Podman's own socket answered: its containers are seen.
+        let sock = d.path().join("podman.sock");
+        let server = engine(&sock, PODMAN_VERSION, covered());
+        let (_t, fs) = host_with(&[&sock], &[(list, r#"[{"id":"a"}]"#)]);
+        assert_eq!(go(&fs), Err(reason::PATH_IN_CONTAINER_MOUNT));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn both_runtimes_holding_containers_each_need_their_own_socket() {
+        let docker_files = ("var/lib/docker/containers/abc/config.v2.json", "{}");
+        let list = (
+            "var/lib/containers/storage/overlay-containers/containers.json",
+            "[1]",
+        );
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("docker.sock"), d.path().join("podman.sock"));
+        let (sa, sb) = (
+            engine(&a, DOCKER_VERSION, clear()),
+            engine(&b, PODMAN_VERSION, clear()),
+        );
+        let (_t, fs) = host_with(&[&a, &b], &[docker_files, list]);
+        assert_eq!(go(&fs), Ok(()));
+        sa.join().unwrap();
+        sb.join().unwrap();
+        // A socket that cannot say which it is cannot stand for either.
+        let c = d.path().join("other.sock");
+        let sc = serve_routes(&c, 2, |line| {
+            if line.contains("/version") {
+                "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_string()
+            } else {
+                clear()
+            }
+        });
+        let (_t, fs) = host_with(&[&c], &[docker_files]);
+        let fixed = [Socket {
+            path: c,
+            api: Api::Docker,
+        }];
+        assert_eq!(
+            super::check(
+                &fs,
+                &places("/net_unix"),
+                &fixed,
+                "/srv/app/f",
+                uid(),
+                false,
+                T
+            ),
+            Err(reason::MOUNTS_UNKNOWN)
+        );
+        sc.join().unwrap();
     }
 }

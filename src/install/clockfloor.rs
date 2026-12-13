@@ -11,12 +11,14 @@
 //! the clock, for the second expiry check and for the pruning. The check before
 //! the lock keeps the plain clock.
 //!
-//! A file that is there but not exactly `<digits>\n`, or not a regular
+//! A file that is there but not exactly `<digits>\n` (at most 20 digits; one
+//! byte past that is read, so a longer file is refused, not cut), or not a regular
 //! root-owned file with one name and no group or other permissions, is not
 //! trusted: the host is not prepared. An absent file counts as 0 and is
 //! created. The new value is written to a temporary file in the same
 //! directory, synced, renamed onto the name, and the directory synced, so a
-//! crash leaves the old value or the new one.
+//! crash leaves the old value or the new one. If the directory sync fails, the
+//! call fails: it never returns a floor that may not be on disk.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -32,6 +34,9 @@ pub(super) const NAME: &str = "clock";
 fn not_ready() -> Refusal {
     Refusal(reason::HOST_NOT_PREPARED)
 }
+
+/// The longest the file can be: the 20 digits of a `u64` and the newline.
+const MAX_LEN: usize = 21;
 
 /// The stored floor: 0 when there is no file.
 fn read(state: &OwnedFd, owner: u32) -> Result<u64, Refusal> {
@@ -55,9 +60,13 @@ fn read(state: &OwnedFd, owner: u32) -> Result<u64, Refusal> {
     }
     let mut bytes = Vec::new();
     std::fs::File::from(fd)
-        .take(32)
+        .take(MAX_LEN as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| not_ready())?;
+    // One byte more than the format allows: a longer file is not ours.
+    if bytes.len() > MAX_LEN {
+        return Err(not_ready());
+    }
     let digits = bytes.strip_suffix(b"\n").ok_or_else(not_ready)?;
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return Err(not_ready());
@@ -220,6 +229,11 @@ mod tests {
             "x\n",
             "1e3\n",
             "99999999999999999999999\n",
+            // A valid value with a byte after it, however it is spelled.
+            "12\nx",
+            "12\n\n",
+            "123456789012345678901\n",
+            "18446744073709551616\n",
         ] {
             let s = state();
             std::fs::write(s.path(), text).unwrap();
@@ -243,6 +257,44 @@ mod tests {
         let s = state();
         std::fs::create_dir(s.path()).unwrap();
         assert_eq!(s.advance(1), Err(bad));
+    }
+
+    #[test]
+    fn a_file_longer_than_the_format_is_refused_not_cut() {
+        let s = state();
+        // 20 digits and a newline is the longest valid file.
+        std::fs::write(s.path(), "18446744073709551615\n").unwrap();
+        std::fs::set_permissions(s.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(s.advance(1), Ok(u64::MAX));
+        // A valid prefix and one trailing byte.
+        std::fs::write(s.path(), "7\n0").unwrap();
+        assert_eq!(s.advance(1), Err(Refusal(reason::HOST_NOT_PREPARED)));
+        // A long file whose first 22 bytes are a valid number and a newline.
+        let mut long = b"7\n".to_vec();
+        long.extend_from_slice(&[b'0'; 4096]);
+        std::fs::write(s.path(), &long).unwrap();
+        assert_eq!(s.advance(1), Err(Refusal(reason::HOST_NOT_PREPARED)));
+    }
+
+    #[test]
+    fn a_directory_sync_that_fails_fails_the_call() {
+        let s = state();
+        // fsync of a pipe fails (EINVAL): the new value may not be durable.
+        let mut ends = [0i32; 2];
+        // SAFETY: a two-element array for pipe to fill.
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        // SAFETY: both descriptors are fresh and owned here.
+        let (r, w) = unsafe {
+            (
+                std::os::fd::FromRawFd::from_raw_fd(ends[0]),
+                std::os::fd::FromRawFd::from_raw_fd(ends[1]),
+            )
+        };
+        let (r, _w): (OwnedFd, OwnedFd) = (r, w);
+        assert_eq!(
+            advance(&s.dir, &r, uid(), 1000),
+            Err(Refusal(reason::HOST_NOT_PREPARED))
+        );
     }
 
     #[test]

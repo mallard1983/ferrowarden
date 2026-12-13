@@ -34,6 +34,11 @@ fn svc_gid() -> u32 {
     }
 }
 
+/// The run user's primary gid in the made-up passwd and group: a value no
+/// real group of the test runner has, so it never equals [`svc_gid`] (which
+/// may be the runner's own egid). The fixture checks that.
+const RUN_GID: u32 = 2_000_002;
+
 /// A clock that always says `t`.
 fn clock_at(t: u64) -> Clock {
     Arc::new(move || t)
@@ -60,6 +65,11 @@ fn host() -> Host {
     let root = std::fs::canonicalize(dir.path()).unwrap();
     set_mode(&root, 0o755);
     let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+    assert_ne!(
+        RUN_GID,
+        svc_gid(),
+        "the run user's gid is not the service gid"
+    );
     for (d, mode) in [
         ("etc/ferrowarden-exec", 0o755),
         ("var/lib/ferrowarden-install/spent", 0o700),
@@ -87,12 +97,14 @@ fn host() -> Host {
     set_mode(&key_path, 0o644);
     std::fs::write(
         root.join("etc/passwd"),
-        format!("root:x:0:0:root:/root:/bin/sh\nfwwrite:x:2002:2002::/home/fwwrite:{RUN_SHELL}\n"),
+        format!(
+            "root:x:0:0:root:/root:/bin/sh\nfwwrite:x:2002:{RUN_GID}::/home/fwwrite:{RUN_SHELL}\n"
+        ),
     )
     .unwrap();
     std::fs::write(
         root.join("etc/group"),
-        format!("root:x:0:\nfwwrite:x:2002:\nfwsvc:x:{}:\n", svc_gid()),
+        format!("root:x:0:\nfwwrite:x:{RUN_GID}:\nfwsvc:x:{}:\n", svc_gid()),
     )
     .unwrap();
     let mut cfg = Config::in_root(root.clone(), euid(), egid());
@@ -413,6 +425,9 @@ fn call_stalled(cfg: &Config, head: Vec<u8>) -> (Result<(), Refusal>, Duration) 
     let started = Instant::now();
     let result = run(cfg, 0, read.as_raw_fd());
     let took = started.elapsed();
+    // The read end goes first: a writer still blocked in `write_all` gets
+    // EPIPE and ends instead of being waited for.
+    drop(read);
     drop(done_tx);
     writer.join().unwrap();
     (result, took)
@@ -1094,7 +1109,7 @@ fn a_run_user_put_in_the_group_while_the_lock_is_waited_for_refuses() {
     let cfg = hooked(&h, move || {
         std::fs::write(
             root.join("etc/group"),
-            format!("root:x:0:\nfwwrite:x:2002:\nfwsvc:x:{svc}:fwwrite\n"),
+            format!("root:x:0:\nfwwrite:x:{RUN_GID}:\nfwsvc:x:{svc}:fwwrite\n"),
         )
         .unwrap();
     });
@@ -1113,7 +1128,7 @@ fn a_group_renumbered_while_the_lock_is_waited_for_refuses() {
     let cfg = hooked(&h, move || {
         std::fs::write(
             root.join("etc/group"),
-            format!("root:x:0:\nfwwrite:x:2002:\nfwsvc:x:{}:\n", svc + 1),
+            format!("root:x:0:\nfwwrite:x:{RUN_GID}:\nfwsvc:x:{}:\n", svc + 1),
         )
         .unwrap();
     });

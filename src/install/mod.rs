@@ -59,6 +59,7 @@ mod hostconf;
 mod lock;
 mod mounts;
 mod spent;
+mod stores;
 
 /// Why a call was refused: one of the codes in [`reason`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +182,12 @@ pub struct Config {
     /// The default `daemon.json` of Docker (under `fs_root`): its `hosts` are
     /// runtime sockets too.
     pub daemon_json: PathBuf,
+    /// Docker's data root when `daemon.json` sets none (under `fs_root`).
+    pub docker_root: PathBuf,
+    /// Podman's `storage.conf` (under `fs_root`): its `graphroot`.
+    pub storage_conf: PathBuf,
+    /// Podman's graph root when `storage.conf` sets none (under `fs_root`).
+    pub podman_root: PathBuf,
     pub run_shell: String,
     pub sockets: Vec<mounts::Socket>,
     /// All of stdin must arrive within this ([`INPUT_SECS`]).
@@ -222,6 +229,9 @@ impl Config {
             proc_root: "/proc".into(),
             net_unix: "/proc/net/unix".into(),
             daemon_json: "/etc/docker/daemon.json".into(),
+            docker_root: "/var/lib/docker".into(),
+            storage_conf: "/etc/containers/storage.conf".into(),
+            podman_root: "/var/lib/containers/storage".into(),
             run_shell: RUN_SHELL.into(),
             sockets: mounts::fixed_sockets(),
             input_limit: Duration::from_secs(INPUT_SECS),
@@ -499,6 +509,9 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
             net_unix: &cfg.net_unix,
             proc_root: &cfg.proc_root,
             daemon_json: &cfg.daemon_json,
+            docker_root: &cfg.docker_root,
+            storage_conf: &cfg.storage_conf,
+            podman_root: &cfg.podman_root,
             max_entries: PROC_MAX_ENTRIES,
             via_docker: &via_docker,
         },

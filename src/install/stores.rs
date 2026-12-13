@@ -1,0 +1,351 @@
+//! Whether Docker or Podman holds containers, by what each keeps on disk.
+//!
+//! Podman runs containers without any API service, and a Docker daemon can
+//! listen on a socket nobody found. So the container list of the runtimes'
+//! sockets is not enough on its own: if a runtime's own state has containers
+//! and no Docker-API socket of that runtime answered in the same call, the
+//! mounts cannot be seen and the answer is "unknown" ([`super::mounts`]).
+//!
+//! * Docker: the data root is `data-root` of the default `daemon.json` when
+//!   it is set (an absolute path), else `/var/lib/docker`. It has containers
+//!   when `<root>/containers` has any entry.
+//! * Podman (rootful): the graph root is `graphroot` under `[storage]` of
+//!   `/etc/containers/storage.conf` when it is set, else
+//!   `/var/lib/containers/storage`. It has containers when
+//!   `<graphroot>/<driver>-containers/containers.json` (any driver) holds a
+//!   JSON array that is not empty.
+//!
+//! A state directory that is there but cannot be read, a setting that is not
+//! an absolute path, and a `containers.json` that is not a JSON array are
+//! "unknown". A store kept at a place named anywhere other than these two
+//! files (a drop-in file, an environment variable, a rootless user's own) is
+//! not seen. All paths are under the tree the [`Fs`] is for.
+
+use std::path::{Path, PathBuf};
+
+use serde::de::IgnoredAny;
+
+use super::fsx::{Fs, WalkError};
+use super::reason;
+
+/// The most bytes of a configuration file read.
+const CONF_MAX: usize = 1024 * 1024;
+/// The most bytes of one `containers.json` read.
+const LIST_MAX: usize = 16 * 1024 * 1024;
+
+/// Where the state of the two runtimes is looked for (all under the `Fs`).
+pub(super) struct Places<'a> {
+    /// Docker's default `daemon.json`, for `data-root`.
+    pub daemon_json: &'a Path,
+    /// Docker's data root when `daemon.json` does not set one.
+    pub docker_root: &'a Path,
+    /// Podman's `storage.conf`.
+    pub storage_conf: &'a Path,
+    /// Podman's graph root when `storage.conf` does not set one.
+    pub podman_root: &'a Path,
+    /// The most entries of a directory listed.
+    pub max_entries: usize,
+}
+
+/// Which runtimes hold containers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stores {
+    pub docker: bool,
+    pub podman: bool,
+}
+
+fn unknown<T>() -> Result<T, &'static str> {
+    Err(reason::MOUNTS_UNKNOWN)
+}
+
+/// What the two runtimes' state says. Anything unreadable is "unknown".
+pub(super) fn find(fs: &Fs, places: &Places<'_>) -> Result<Stores, &'static str> {
+    Ok(Stores {
+        docker: docker_has_containers(fs, places)?,
+        podman: podman_has_containers(fs, places)?,
+    })
+}
+
+fn docker_has_containers(fs: &Fs, places: &Places<'_>) -> Result<bool, &'static str> {
+    let root = match fs.read_plain(places.daemon_json, CONF_MAX) {
+        Ok(None) => places.docker_root.to_path_buf(),
+        Ok(Some(data)) => match data_root(&data)? {
+            Some(root) => root,
+            None => places.docker_root.to_path_buf(),
+        },
+        Err(_) => return unknown(),
+    };
+    fs.has_entry(&root.join("containers"))
+        .or_else(|_| unknown())
+}
+
+/// `data-root` of a `daemon.json`: None when it is not set.
+fn data_root(data: &[u8]) -> Result<Option<PathBuf>, &'static str> {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(data)
+    else {
+        return unknown();
+    };
+    match map.get("data-root") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) if s.is_empty() => Ok(None),
+        Some(serde_json::Value::String(s)) if s.starts_with('/') => Ok(Some(PathBuf::from(s))),
+        Some(_) => unknown(),
+    }
+}
+
+fn podman_has_containers(fs: &Fs, places: &Places<'_>) -> Result<bool, &'static str> {
+    let root = match fs.read_plain(places.storage_conf, CONF_MAX) {
+        Ok(None) => places.podman_root.to_path_buf(),
+        Ok(Some(data)) => match graphroot(&data)? {
+            Some(root) => root,
+            None => places.podman_root.to_path_buf(),
+        },
+        Err(_) => return unknown(),
+    };
+    let names = match fs.list_plain(&root, places.max_entries) {
+        Ok(names) => names,
+        Err(WalkError::Missing) => return Ok(false),
+        Err(_) => return unknown(),
+    };
+    for name in names {
+        let Some(text) = name.to_str() else { continue };
+        if !text.ends_with("-containers") {
+            continue;
+        }
+        let file = root.join(text).join("containers.json");
+        match fs.read_plain(&file, LIST_MAX) {
+            Ok(None) => {}
+            Ok(Some(data)) => {
+                let list: Vec<IgnoredAny> = match serde_json::from_slice(&data) {
+                    Ok(list) => list,
+                    Err(_) => return unknown(),
+                };
+                if !list.is_empty() {
+                    return Ok(true);
+                }
+            }
+            Err(_) => return unknown(),
+        }
+    }
+    Ok(false)
+}
+
+/// `graphroot` under `[storage]` of a `storage.conf`: None when it is not
+/// set. The file is TOML; only what this needs is read (section headers,
+/// comments, and `key = "value"` or `key = 'value'` lines), and a value that
+/// is anything else, or not an absolute path, cannot be judged.
+fn graphroot(data: &[u8]) -> Result<Option<PathBuf>, &'static str> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return unknown();
+    };
+    let mut in_storage = false;
+    let mut found: Option<PathBuf> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let Some(name) = header.split(']').next() else {
+                return unknown();
+            };
+            in_storage = name.trim() == "storage";
+            continue;
+        }
+        if !in_storage {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "graphroot" {
+            continue;
+        }
+        let value = value.trim();
+        let quote = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => q,
+            _ => return unknown(),
+        };
+        let inner = &value[1..];
+        let Some(end) = inner.find(quote) else {
+            return unknown();
+        };
+        let (path, rest) = inner.split_at(end);
+        let rest = rest[1..].trim();
+        if (!rest.is_empty() && !rest.starts_with('#')) || path.contains('\\') {
+            return unknown();
+        }
+        found = if path.is_empty() {
+            None
+        } else if path.starts_with('/') {
+            Some(PathBuf::from(path))
+        } else {
+            return unknown();
+        };
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uid() -> u32 {
+        // SAFETY: no arguments, cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    fn tree() -> (tempfile::TempDir, Fs) {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        (d, Fs::new(root, uid()))
+    }
+
+    fn put(fs: &Fs, rel: &str, data: &str) {
+        let path = fs.root().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+
+    fn places() -> Places<'static> {
+        Places {
+            daemon_json: Path::new("/etc/docker/daemon.json"),
+            docker_root: Path::new("/var/lib/docker"),
+            storage_conf: Path::new("/etc/containers/storage.conf"),
+            podman_root: Path::new("/var/lib/containers/storage"),
+            max_entries: 1000,
+        }
+    }
+
+    const LIST: &str = "overlay-containers/containers.json";
+    const GRAPH: &str = "var/lib/containers/storage";
+
+    #[test]
+    fn a_host_with_no_state_has_no_containers() {
+        let (_d, fs) = tree();
+        assert_eq!(find(&fs, &places()), Ok(Stores::default()));
+        // Empty directories too.
+        std::fs::create_dir_all(fs.root().join("var/lib/docker/containers")).unwrap();
+        std::fs::create_dir_all(fs.root().join(GRAPH).join("overlay-containers")).unwrap();
+        assert_eq!(find(&fs, &places()), Ok(Stores::default()));
+    }
+
+    #[test]
+    fn docker_has_containers_when_its_containers_directory_has_an_entry() {
+        let (_d, fs) = tree();
+        std::fs::create_dir_all(fs.root().join("var/lib/docker/containers/abc")).unwrap();
+        assert_eq!(
+            find(&fs, &places()),
+            Ok(Stores {
+                docker: true,
+                podman: false
+            })
+        );
+    }
+
+    #[test]
+    fn docker_data_root_comes_from_daemon_json() {
+        let (_d, fs) = tree();
+        // Containers at the default place are not the ones when the file
+        // names another root.
+        std::fs::create_dir_all(fs.root().join("var/lib/docker/containers/abc")).unwrap();
+        put(&fs, "etc/docker/daemon.json", r#"{"data-root":"/data/dk"}"#);
+        assert_eq!(find(&fs, &places()), Ok(Stores::default()));
+        std::fs::create_dir_all(fs.root().join("data/dk/containers/def")).unwrap();
+        assert!(find(&fs, &places()).unwrap().docker);
+        // A file that does not set it keeps the default.
+        put(&fs, "etc/docker/daemon.json", r#"{"hosts":[]}"#);
+        assert!(find(&fs, &places()).unwrap().docker);
+    }
+
+    #[test]
+    fn a_docker_setting_that_cannot_be_judged_is_unknown() {
+        for text in [
+            "not json",
+            "[]",
+            r#"{"data-root":"relative/dir"}"#,
+            r#"{"data-root":5}"#,
+            r#"{"data-root":["/a"]}"#,
+        ] {
+            let (_d, fs) = tree();
+            put(&fs, "etc/docker/daemon.json", text);
+            assert_eq!(find(&fs, &places()), Err(reason::MOUNTS_UNKNOWN), "{text}");
+        }
+        // A containers path that is not a directory has no containers.
+        let (_d, fs) = tree();
+        put(&fs, "var/lib/docker/containers", "a file");
+        assert_eq!(find(&fs, &places()), Ok(Stores::default()));
+    }
+
+    #[test]
+    fn podman_has_containers_when_a_list_is_not_empty() {
+        let (_d, fs) = tree();
+        put(&fs, &format!("{GRAPH}/{LIST}"), "[]");
+        assert_eq!(find(&fs, &places()), Ok(Stores::default()));
+        put(&fs, &format!("{GRAPH}/{LIST}"), r#"[{"id":"a"}]"#);
+        assert_eq!(
+            find(&fs, &places()),
+            Ok(Stores {
+                docker: false,
+                podman: true
+            })
+        );
+        // Any driver's directory counts.
+        let (_d, fs) = tree();
+        put(
+            &fs,
+            &format!("{GRAPH}/vfs-containers/containers.json"),
+            "[1]",
+        );
+        assert!(find(&fs, &places()).unwrap().podman);
+    }
+
+    #[test]
+    fn a_podman_list_that_is_not_an_array_is_unknown() {
+        for text in ["", "garbled", "{}", "null", "[1,"] {
+            let (_d, fs) = tree();
+            put(&fs, &format!("{GRAPH}/{LIST}"), text);
+            assert_eq!(find(&fs, &places()), Err(reason::MOUNTS_UNKNOWN), "{text}");
+        }
+    }
+
+    #[test]
+    fn podman_graphroot_comes_from_storage_conf() {
+        let (_d, fs) = tree();
+        put(&fs, &format!("{GRAPH}/{LIST}"), "[1]");
+        let conf = "# comment\n[storage.options]\ngraphroot = \"/ignored\"\n\n[storage]\ndriver = \"overlay\"\ngraphroot = \"/data/pm\" # here\n";
+        put(&fs, "etc/containers/storage.conf", conf);
+        // The default place is not looked at any more.
+        assert_eq!(find(&fs, &places()), Ok(Stores::default()));
+        put(&fs, &format!("data/pm/{LIST}"), "[1]");
+        assert!(find(&fs, &places()).unwrap().podman);
+        // Single quotes, and an empty value for the default.
+        put(
+            &fs,
+            "etc/containers/storage.conf",
+            "[storage]\ngraphroot = '/data/pm'\n",
+        );
+        assert!(find(&fs, &places()).unwrap().podman);
+        put(
+            &fs,
+            "etc/containers/storage.conf",
+            "[storage]\ngraphroot = \"\"\n",
+        );
+        assert!(find(&fs, &places()).unwrap().podman);
+    }
+
+    #[test]
+    fn a_podman_setting_that_cannot_be_judged_is_unknown() {
+        for text in [
+            "[storage]\ngraphroot = relative\n",
+            "[storage]\ngraphroot = \"relative/dir\"\n",
+            "[storage]\ngraphroot = \"/a\" junk\n",
+            "[storage]\ngraphroot = \"/a\\\\b\"\n",
+            "[storage]\ngraphroot = \"/unterminated\n",
+        ] {
+            let (_d, fs) = tree();
+            put(&fs, "etc/containers/storage.conf", text);
+            assert_eq!(find(&fs, &places()), Err(reason::MOUNTS_UNKNOWN), "{text}");
+        }
+    }
+}
