@@ -130,6 +130,13 @@ pub(super) fn advance(
         write(state, sync_dir, floor)?;
         return Ok(floor);
     }
+    // Unchanged: still not relied on before its directory entry is known
+    // to be on disk, since an earlier call's sync may have failed after its
+    // rename.
+    // SAFETY: a plain call on a descriptor the caller holds.
+    if unsafe { libc::fsync(sync_dir.as_raw_fd()) } != 0 {
+        return Err(not_ready());
+    }
     Ok(stored)
 }
 
@@ -295,6 +302,16 @@ mod tests {
             advance(&s.dir, &r, uid(), 1000),
             Err(Refusal(reason::HOST_NOT_PREPARED))
         );
+        // The floor the failed call renamed into place is not relied on by
+        // a later call with the same time or an earlier one either, until
+        // the directory can be synced.
+        for now in [1000, 500] {
+            assert_eq!(
+                advance(&s.dir, &r, uid(), now),
+                Err(Refusal(reason::HOST_NOT_PREPARED))
+            );
+        }
+        assert_eq!(s.advance(500), Ok(1000));
     }
 
     #[test]

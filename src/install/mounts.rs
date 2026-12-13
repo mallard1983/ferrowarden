@@ -512,8 +512,11 @@ fn check_sockets(
         return Err(reason::MOUNTS_UNKNOWN);
     }
     if stores.docker || stores.podman {
+        // The stores looked at are root's: only a socket root serves lists
+        // their containers. A rootless runtime asked for a group install
+        // answers for its own user's containers, not for these.
         let (mut docker, mut podman) = (false, false);
-        for (path, served_by) in &progress.asked {
+        for (path, served_by) in progress.asked.iter().filter(|(_, by)| *by == peer) {
             match engine_of(path, *served_by, deadline)? {
                 Engine::Docker => docker = true,
                 Engine::Podman => podman = true,
@@ -548,8 +551,9 @@ pub(super) struct Places<'a> {
     pub daemon_json: &'a Path,
     /// Docker's data root when `daemon.json` sets none.
     pub docker_root: &'a Path,
-    /// Podman's `storage.conf`.
-    pub storage_conf: &'a Path,
+    /// Podman's `storage.conf` files and drop-in directories.
+    pub storage_confs: &'a [PathBuf],
+    pub storage_conf_dirs: &'a [PathBuf],
     /// Podman's graph root when `storage.conf` sets none.
     pub podman_root: &'a Path,
     pub max_entries: usize,
@@ -585,7 +589,8 @@ pub(super) fn check(
         &stores::Places {
             daemon_json: places.daemon_json,
             docker_root: places.docker_root,
-            storage_conf: places.storage_conf,
+            storage_confs: places.storage_confs,
+            storage_conf_dirs: places.storage_conf_dirs,
             podman_root: places.podman_root,
             max_entries: places.max_entries,
         },
@@ -1038,7 +1043,21 @@ mod tests {
             proc_root: Path::new("/proc"),
             daemon_json: Path::new("/daemon.json"),
             docker_root: Path::new("/var/lib/docker"),
-            storage_conf: Path::new("/etc/containers/storage.conf"),
+            // Leaked: a few paths per test, so that `Places` can be 'static.
+            storage_confs: Box::leak(
+                vec![
+                    PathBuf::from("/etc/containers/storage.conf"),
+                    PathBuf::from("/usr/share/containers/storage.conf"),
+                ]
+                .into_boxed_slice(),
+            ),
+            storage_conf_dirs: Box::leak(
+                vec![
+                    PathBuf::from("/etc/containers/storage.conf.d"),
+                    PathBuf::from("/usr/share/containers/storage.conf.d"),
+                ]
+                .into_boxed_slice(),
+            ),
             podman_root: Path::new("/var/lib/containers/storage"),
             max_entries: 1000,
             via_docker: &[],
@@ -1705,6 +1724,25 @@ mod tests {
         let server = engine(&sock, PODMAN_VERSION, covered());
         let (_t, fs) = host_with(&[&sock], &[(list, r#"[{"id":"a"}]"#)]);
         assert_eq!(go(&fs), Err(reason::PATH_IN_CONTAINER_MOUNT));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_rootless_socket_does_not_stand_for_roots_store() {
+        // Root's Podman store holds a container. For a group install the
+        // only Podman socket, served by another user (the test serves as
+        // `uid()`, so root is someone else here), is asked about its own
+        // containers, but it does not list root's.
+        let list = "var/lib/containers/storage/overlay-containers/containers.json";
+        let root = uid().wrapping_add(1);
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("podman.sock");
+        let server = engine(&sock, PODMAN_VERSION, clear());
+        let (_t, fs) = host_with(&[&sock], &[(list, "[1]")]);
+        assert_eq!(
+            super::check(&fs, &places("/net_unix"), &[], "/srv/app/f", root, true, T),
+            Err(reason::MOUNTS_UNKNOWN)
+        );
         server.join().unwrap();
     }
 

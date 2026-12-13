@@ -184,8 +184,10 @@ pub struct Config {
     pub daemon_json: PathBuf,
     /// Docker's data root when `daemon.json` sets none (under `fs_root`).
     pub docker_root: PathBuf,
-    /// Podman's `storage.conf` (under `fs_root`): its `graphroot`.
-    pub storage_conf: PathBuf,
+    /// Podman's `storage.conf` files and the directories of its drop-ins
+    /// (under `fs_root`): every `graphroot` they name is looked at.
+    pub storage_confs: Vec<PathBuf>,
+    pub storage_conf_dirs: Vec<PathBuf>,
     /// Podman's graph root when `storage.conf` sets none (under `fs_root`).
     pub podman_root: PathBuf,
     pub run_shell: String,
@@ -230,7 +232,14 @@ impl Config {
             net_unix: "/proc/net/unix".into(),
             daemon_json: "/etc/docker/daemon.json".into(),
             docker_root: "/var/lib/docker".into(),
-            storage_conf: "/etc/containers/storage.conf".into(),
+            storage_confs: vec![
+                "/etc/containers/storage.conf".into(),
+                "/usr/share/containers/storage.conf".into(),
+            ],
+            storage_conf_dirs: vec![
+                "/etc/containers/storage.conf.d".into(),
+                "/usr/share/containers/storage.conf.d".into(),
+            ],
             podman_root: "/var/lib/containers/storage".into(),
             run_shell: RUN_SHELL.into(),
             sockets: mounts::fixed_sockets(),
@@ -510,7 +519,8 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
             proc_root: &cfg.proc_root,
             daemon_json: &cfg.daemon_json,
             docker_root: &cfg.docker_root,
-            storage_conf: &cfg.storage_conf,
+            storage_confs: &cfg.storage_confs,
+            storage_conf_dirs: &cfg.storage_conf_dirs,
             podman_root: &cfg.podman_root,
             max_entries: PROC_MAX_ENTRIES,
             via_docker: &via_docker,
