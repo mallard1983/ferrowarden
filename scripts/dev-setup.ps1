@@ -63,7 +63,7 @@
 # To reset and start over (`down -v` deletes the test stack's volumes):
 #   docker compose -f docker-compose.test.yml down -v
 #   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers, secrets-test\test_hidden_ui_accounts -ErrorAction SilentlyContinue
-#   Remove-Item secrets-test\test_ssh_read_key, secrets-test\test_ssh_read_key.pub, secrets-test\test_ssh_write_key, secrets-test\test_ssh_write_key.pub -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\test_ssh_read_key, secrets-test\test_ssh_read_key.pub, secrets-test\test_ssh_write_key, secrets-test\test_ssh_write_key.pub, secrets-test\test_install_key, secrets-test\test_install_key.pub -ErrorAction SilentlyContinue
 #   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers, secrets-test\test_kv_ui_users, secrets-test\kv_ui_mfa_method -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
 # (A server that is reset has new keys, so the KV stack's files go with the
@@ -257,6 +257,20 @@ function New-SshTestKeys {
         } else {
             Write-Sub "Skipping: test_ssh_${kind}_key already exists"
         }
+    }
+    New-InstallKey
+}
+
+# The ML-DSA-87 key pair of the SSH target's installer (#18): Ferrowarden signs
+# install tickets with the private key, `ferrowarden-install` on the target
+# checks them with the public one. Made by a container of the setup image
+# (docker/gen-install-key.js), because Node's crypto has ML-DSA-87 and the
+# OpenSSL of the host may not; kept once made. A test fixture, like the SSH keys.
+function New-InstallKey {
+    Invoke-Compose --profile setup run --rm install-key-gen
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$secretsDir\test_install_key.pub") -or
+        (Get-Item "$secretsDir\test_install_key.pub").Length -eq 0) {
+        throw 'install-key-gen failed to make test_install_key'
     }
 }
 
@@ -835,5 +849,5 @@ Write-Host ''
 Write-Host 'To reset everything (down -v deletes the test stack volumes):'
 Write-Host '  docker compose -f docker-compose.test.yml down -v'
 Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers, secrets-test\test_hidden_ui_accounts -ErrorAction SilentlyContinue'
-Write-Host '  Remove-Item secrets-test\test_ssh_read_key, secrets-test\test_ssh_read_key.pub, secrets-test\test_ssh_write_key, secrets-test\test_ssh_write_key.pub -ErrorAction SilentlyContinue'
+Write-Host '  Remove-Item secrets-test\test_ssh_read_key, secrets-test\test_ssh_read_key.pub, secrets-test\test_ssh_write_key, secrets-test\test_ssh_write_key.pub, secrets-test\test_install_key, secrets-test\test_install_key.pub -ErrorAction SilentlyContinue'
 Write-Host '  .\scripts\dev-setup.ps1'

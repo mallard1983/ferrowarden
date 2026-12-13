@@ -269,6 +269,7 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
         bind_file: None,
         makes_bind_file: None,
         git_key: None,
+        install: None,
     }
     .encode()
     .unwrap()

@@ -11,34 +11,39 @@
 # Dockerfile. Dependabot's docker ecosystem proposes updates.
 
 # ── Build stage ──────────────────────────────────────────────────────────────
-# The wrapper is a glibc binary here (the runtime image is Debian), built from
-# this repository's own source: src/bin/ferrowarden-exec.rs includes
-# src/ssh/frame.rs and src/exec_wrapper/ by path.
+# The wrapper and the installer are glibc binaries here (the runtime image is
+# Debian), built from this repository's own source: src/bin/ferrowarden-exec.rs
+# includes src/ssh/frame.rs and src/exec_wrapper/ by path, and
+# src/bin/ferrowarden-install.rs includes src/ssh/ticket.rs, src/install/ and
+# src/exec_wrapper/unix_http.rs and src/exec_wrapper/sockets.rs.
 FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 WORKDIR /build
 
 # Cache the compilation of the dependencies apart from the wrapper's source:
-# the manifest declares three binaries, so each gets a stub for this layer.
+# the manifest declares four binaries, so each gets a stub for this layer.
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src/bin \
     && echo "fn main() {}" > src/main.rs \
     && echo "fn main() {}" > src/bin/ferrowarden-mcp.rs \
-    && echo "fn main() {}" > src/bin/ferrowarden-exec.rs
+    && echo "fn main() {}" > src/bin/ferrowarden-exec.rs \
+    && echo "fn main() {}" > src/bin/ferrowarden-install.rs
 # The crate downloads are kept in a BuildKit cache (the registry only; the
 # compiled output stays in the image layer), so that a build that fails on the
 # network starts again from what it already has.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --release --bin ferrowarden-exec
+    cargo build --release --bin ferrowarden-exec --bin ferrowarden-install
 
-# The wrapper's own source, and nothing else of the server.
+# The wrapper's and the installer's own source, and nothing else of the server.
 COPY src/bin/ferrowarden-exec.rs ./src/bin/ferrowarden-exec.rs
-COPY src/ssh/frame.rs ./src/ssh/frame.rs
+COPY src/bin/ferrowarden-install.rs ./src/bin/ferrowarden-install.rs
+COPY src/ssh/frame.rs src/ssh/ticket.rs ./src/ssh/
 COPY src/exec_wrapper ./src/exec_wrapper
-# The stub above has a newer mtime than the copy: touch so Cargo rebuilds.
+COPY src/install ./src/install
+# The stubs above have a newer mtime than the copy: touch so Cargo rebuilds.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    touch src/bin/ferrowarden-exec.rs \
-    && cargo build --release --bin ferrowarden-exec
+    touch src/bin/ferrowarden-exec.rs src/bin/ferrowarden-install.rs \
+    && cargo build --release --bin ferrowarden-exec --bin ferrowarden-install
 
 # ── Runtime stage ────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
@@ -58,6 +63,12 @@ RUN apt-get update \
 COPY --from=builder --chown=root:root --chmod=0711 \
     /build/target/release/ferrowarden-exec /usr/local/bin/ferrowarden-exec
 
+# The installer `write-file` calls (#18): root's, mode 0755, started through
+# sudo by the wrapper. The run user `fwwrite` may run it, with no arguments and
+# nothing else (a sudoers file of its own, mode 0440).
+COPY --from=builder --chown=root:root --chmod=0755 \
+    /build/target/release/ferrowarden-install /usr/local/sbin/ferrowarden-install
+
 # Two run users, as two targets of Ferrowarden have them: `fwread` for the read
 # key and `fwwrite` for the write key, so the split of reads and writes is real.
 # Both have the wrapper as their login shell and share the group `fwshare`,
@@ -70,6 +81,34 @@ RUN groupadd --system fwshare \
     && useradd --create-home --shell /usr/local/bin/ferrowarden-exec --groups fwshare fwwrite \
     && usermod -p '*' fwread \
     && usermod -p '*' fwwrite
+
+# The rest of the installer's host setup (docs/design/ssh-v0.5.0.md, "Protected
+# paths"): `sudo`, the one rule that lets `fwwrite` run it (`""` allows no
+# argument), its configuration, its store of spent tickets, and the directories
+# it may write under: `/srv/fw-write` (root:root 0600 files) and
+# `/srv/fw-write-group` (root:fwsvc 0640 files; `fwsvc` has no run user in it).
+# The public key it checks tickets with is put at /etc/ferrowarden-exec/install.pub
+# by the entrypoint. The target name is the host's name in the test stack.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends sudo \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system fwsvc \
+    && printf '%s\n' 'fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-install ""' \
+        > /etc/sudoers.d/ferrowarden-install \
+    && chown root:root /etc/sudoers.d/ferrowarden-install \
+    && chmod 0440 /etc/sudoers.d/ferrowarden-install \
+    && visudo -c \
+    && install -d -o root -g root -m 0755 /etc/ferrowarden-exec /var/lib/ferrowarden-install \
+    && install -d -o root -g root -m 0700 /var/lib/ferrowarden-install/spent \
+    && printf '%s\n' \
+        '# Written by docker/ssh-target.Dockerfile: the test stack'"'"'s installer configuration.' \
+        'target ssh-target' \
+        'allow /srv/fw-write' \
+        'allow /srv/fw-write-group group fwsvc' \
+        > /etc/ferrowarden-exec/install.conf \
+    && chown root:root /etc/ferrowarden-exec/install.conf \
+    && chmod 0644 /etc/ferrowarden-exec/install.conf \
+    && install -d -o root -g root -m 0755 /srv/fw-write /srv/fw-write-group
 
 # Small programs for the commands the tests run (root's, mode 0755: a read
 # run's program may not be changeable by its user).

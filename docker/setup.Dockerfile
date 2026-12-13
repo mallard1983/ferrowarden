@@ -55,6 +55,10 @@ COPY bw-read-item.js /usr/local/share/ferrowarden/bw-read-item.js
 # server itself is set up by docker/kv-setup.sh, in the server's own image.
 COPY kv-seed-prep.js /usr/local/share/ferrowarden/kv-seed-prep.js
 
+# gen-install-key.js: makes the ML-DSA-87 key pair of the SSH target's installer
+# (the `install-key-gen` service), with Node's built-in crypto.
+COPY gen-install-key.js /usr/local/share/ferrowarden/gen-install-key.js
+
 # node:*-slim images ship with a non-root "node" user (UID 1000).
 USER node
 WORKDIR /home/node

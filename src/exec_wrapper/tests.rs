@@ -110,6 +110,10 @@ fn host() -> Host {
         runtime_timeout: Duration::from_secs(5),
         ssh_agent: "/usr/bin/ssh-agent".into(),
         ssh_add: "/usr/bin/ssh-add".into(),
+        // The real ones are not for a test: each install test writes its own.
+        sudo: tmp.path().join("no-sudo"),
+        installer: tmp.path().join("no-installer"),
+        install_wait: Duration::from_secs(20),
     };
     Host {
         _tmp: tmp,
@@ -134,6 +138,7 @@ impl Host {
             bind_file: None,
             makes_bind_file: None,
             git_key: None,
+            install: None,
         }
     }
 
@@ -3295,6 +3300,7 @@ mod ssh_session {
             bind_file: None,
             makes_bind_file: None,
             git_key: None,
+            install: None,
         }
     }
 
@@ -5026,5 +5032,402 @@ mod bind_and_git {
         let mut req = read_sh(&h, "true");
         req.git_key = Some(key);
         assert_eq!(run(&h, &req).refusal(), ReasonCode::ReadsChangeable);
+    }
+}
+
+// ---- install requests ----
+
+mod install {
+    use super::*;
+    use crate::frame::{Install, MAX_INSTALL_CONTENT};
+
+    /// A stand-in for `sudo`, and a separate process from the installer, as
+    /// the real one is: it drops `-n`, runs the installer named next as its
+    /// child with the same stdin and stdout (its own copies are closed, so
+    /// the end of the input reaches the child), relays SIGTERM to it, and exits
+    /// only when the installer has (its status). It does not relay SIGKILL,
+    /// which nothing can: killing it leaves the installer running.
+    const FAKE_SUDO: &str = "#!/bin/sh
+[ \"$1\" = -n ] || exit 3
+shift
+exec 3<&0
+\"$@\" <&3 3<&- &
+child=$!
+exec 3<&- 0<&-
+trap 'kill -TERM $child 2>/dev/null' TERM
+wait $child
+st=$?
+while kill -0 $child 2>/dev/null; do
+  wait $child
+  st=$?
+done
+exit $st
+";
+
+    fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A host whose `sudo` is the stand-in and whose installer is `body`.
+    /// The body finds the host's directory, where it may leave files for the
+    /// test, in `"$d"`: it is read from the script's own path, not written
+    /// into the script, so no path is ever quoted into shell text.
+    fn host_with_installer(body: &str) -> Host {
+        let mut h = host();
+        let dir = h._tmp.path().to_path_buf();
+        h.cfg.sudo = script(&dir, "sudo", FAKE_SUDO);
+        h.cfg.installer = script(
+            &dir,
+            "installer",
+            &format!("#!/bin/sh\nd=${{0%/*}}\n{body}\n"),
+        );
+        h
+    }
+
+    /// Whether the process `pid` exists (a zombie counts).
+    fn process_exists(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn pid_in(path: &Path) -> i32 {
+        fs::read_to_string(path).unwrap().trim().parse().unwrap()
+    }
+
+    fn install_request(h: &Host, ticket: &[u8], content: &[u8]) -> Request {
+        let mut req = h.request(&[]);
+        req.argv = Vec::new();
+        req.env = Vec::new();
+        req.install = Some(Install {
+            ticket: ticket.to_vec(),
+            content: Zeroizing::new(content.to_vec()),
+        });
+        req
+    }
+
+    fn refused_message(reply: &Reply) -> String {
+        match &reply.last {
+            ResponseFrame::Refused { message, .. } => message.clone(),
+            other => panic!("not a refusal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_ok_answer_is_a_clean_end_with_no_output() {
+        let h = host_with_installer("cat >/dev/null; echo ok");
+        let reply = run(&h, &install_request(&h, b"the-ticket", b"file content"));
+        ended_ok(&reply);
+        assert!(reply.stdout.is_empty() && reply.stderr.is_empty());
+    }
+
+    #[test]
+    fn the_installer_gets_the_ticket_and_the_content_as_framed() {
+        let h = host_with_installer(r#"cat > "$d/received"; echo ok"#);
+        let content = vec![b'c'; 300_000];
+        let reply = run(&h, &install_request(&h, b"0123456789", &content));
+        ended_ok(&reply);
+        let got = fs::read(h._tmp.path().join("received")).unwrap();
+        let mut want = 10u32.to_be_bytes().to_vec();
+        want.extend_from_slice(b"0123456789");
+        want.extend_from_slice(&content);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_largest_content_is_fed_without_a_deadlock() {
+        let h = host_with_installer("sleep 0.2; cat >/dev/null; echo ok");
+        let reply = run(
+            &h,
+            &install_request(&h, b"t", &vec![b'x'; MAX_INSTALL_CONTENT]),
+        );
+        ended_ok(&reply);
+    }
+
+    #[test]
+    fn the_installer_runs_in_slash_with_only_path_in_its_environment() {
+        let h = host_with_installer(
+            r#"cat >/dev/null; pwd > "$d/seen"; env | sort >> "$d/seen"; echo ok"#,
+        );
+        let reply = run(&h, &install_request(&h, b"t", b"c"));
+        ended_ok(&reply);
+        let text = fs::read_to_string(h._tmp.path().join("seen")).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("/"));
+        let env: Vec<&str> = lines.collect();
+        assert!(
+            env.iter().all(|l| l.starts_with("PATH=")
+                || l.starts_with("PWD=")
+                || l.starts_with("SHLVL=")
+                || l.starts_with("_=")),
+            "{env:?}"
+        );
+        assert!(
+            env.contains(&"PATH=/usr/sbin:/usr/bin:/sbin:/bin"),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_relayed_with_its_reason_only() {
+        let h = host_with_installer("cat >/dev/null; echo 'refused path_not_allowed'; exit 1");
+        let reply = run(&h, &install_request(&h, b"t", b"c"));
+        assert!(!reply.ok);
+        assert_eq!(reply.refusal(), ReasonCode::InstallRefused);
+        assert_eq!(refused_message(&reply), "path_not_allowed");
+    }
+
+    #[test]
+    fn answers_that_are_not_ok_or_a_clean_refusal_are_unavailable() {
+        let cases = [
+            // Nothing said, and the wrong exit codes.
+            "cat >/dev/null; exit 1",
+            "cat >/dev/null; exit 0",
+            "cat >/dev/null; echo ok; exit 1",
+            "cat >/dev/null; echo ok; exit 2",
+            "cat >/dev/null; echo 'refused bad_ticket'; exit 0",
+            "cat >/dev/null; echo 'refused bad_ticket'; exit 2",
+            // Garbage, or more than the line.
+            "cat >/dev/null; echo 'sudo: a password is required'; exit 1",
+            "cat >/dev/null; echo 'ok please'; exit 0",
+            "cat >/dev/null; printf 'ok'; exit 0",
+            "cat >/dev/null; printf 'ok\\nok\\n'; exit 0",
+            "cat >/dev/null; echo 'refused Bad'; exit 1",
+            "cat >/dev/null; echo 'refused '; exit 1",
+            "cat >/dev/null; echo 'refused a b'; exit 1",
+            "cat >/dev/null; echo 'refused /etc/shadow'; exit 1",
+            "cat >/dev/null; echo \"refused $(printf 'a%.0s' $(seq 65))\"; exit 1",
+            // Killed by a signal.
+            "cat >/dev/null; echo ok; kill -9 $$",
+        ];
+        for body in cases {
+            let h = host_with_installer(body);
+            let reply = run(&h, &install_request(&h, b"t", b"c"));
+            assert!(!reply.ok, "{body}");
+            assert_eq!(reply.refusal(), ReasonCode::InstallUnavailable, "{body}");
+            assert_eq!(
+                refused_message(&reply),
+                super::super::MSG_INSTALL_UNAVAILABLE,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reason_of_the_longest_length_is_relayed() {
+        let reason = "a".repeat(64);
+        let h = host_with_installer(&format!("cat >/dev/null; echo 'refused {reason}'; exit 1"));
+        let reply = run(&h, &install_request(&h, b"t", b"c"));
+        assert_eq!(reply.refusal(), ReasonCode::InstallRefused);
+        assert_eq!(refused_message(&reply), reason);
+    }
+
+    #[test]
+    fn too_much_output_is_unavailable_and_ends_the_installer() {
+        let h = host_with_installer(
+            "cat >/dev/null; yes 'refused aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' | head -c 100000; exit 1",
+        );
+        let reply = run(&h, &install_request(&h, b"t", b"c"));
+        assert_eq!(reply.refusal(), ReasonCode::InstallUnavailable);
+    }
+
+    #[test]
+    fn no_sudo_is_unavailable() {
+        let h = host();
+        let reply = run(&h, &install_request(&h, b"t", b"c"));
+        assert!(!reply.ok);
+        assert_eq!(reply.refusal(), ReasonCode::InstallUnavailable);
+    }
+
+    #[test]
+    fn sudo_that_refuses_the_user_is_unavailable() {
+        let mut h = host_with_installer("echo ok");
+        let dir = h._tmp.path().to_path_buf();
+        h.cfg.sudo = script(
+            &dir,
+            "sudo-no",
+            "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n",
+        );
+        let reply = run(&h, &install_request(&h, b"t", b"c"));
+        assert_eq!(reply.refusal(), ReasonCode::InstallUnavailable);
+    }
+
+    #[test]
+    fn an_installer_that_does_not_answer_in_time_is_gone_when_the_wrapper_returns() {
+        let h = host_with_installer(r#"echo $$ > "$d/started"; exec sleep 60"#);
+        let mut req = install_request(&h, b"t", b"c");
+        req.timeout_ms = 500;
+        let begun = Instant::now();
+        let reply = run(&h, &req);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        assert!(!reply.ok);
+        assert_eq!(reply.refusal(), ReasonCode::InstallUnavailable);
+        // The installer (here the process the shell exec'd into, a child of
+        // the fake sudo and not the fake sudo itself) is gone by now: not
+        // soon, now.
+        let pid = pid_in(&h._tmp.path().join("started"));
+        assert!(!process_exists(pid), "the installer is still there");
+    }
+
+    #[test]
+    fn the_wrapper_waits_for_an_installer_that_is_slow_to_end() {
+        // It takes a second to wind up after SIGTERM. The run user's lock
+        // must not be let go before it has.
+        let h = host_with_installer(
+            r#"trap 'sleep 1; touch "$d/wound-up"; exit 0' TERM
+echo $$ > "$d/started"
+while :; do sleep 0.1; done"#,
+        );
+        let mut req = install_request(&h, b"t", b"c");
+        req.timeout_ms = 500;
+        let reply = run(&h, &req);
+        assert_eq!(reply.refusal(), ReasonCode::InstallUnavailable);
+        assert!(h._tmp.path().join("wound-up").exists());
+        assert!(!process_exists(pid_in(&h._tmp.path().join("started"))));
+    }
+
+    #[test]
+    fn an_installer_that_will_not_end_costs_sudo_a_kill_after_the_wait() {
+        let mut h = host_with_installer(
+            r#"trap '' TERM
+echo $$ > "$d/started"
+while :; do sleep 0.1; done"#,
+        );
+        h.cfg.install_wait = Duration::from_secs(1);
+        let mut req = install_request(&h, b"t", b"c");
+        req.timeout_ms = 500;
+        let begun = Instant::now();
+        let reply = run(&h, &req);
+        let took = begun.elapsed();
+        // The installer ignored SIGTERM: nothing but the wait ended it.
+        let pid = pid_in(&h._tmp.path().join("started"));
+        // SAFETY: ends the installer this test started, so it does not
+        // outlive the test (SIGKILL is not relayed by the fake sudo).
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_eq!(reply.refusal(), ReasonCode::InstallUnavailable);
+        assert!(took >= Duration::from_millis(1400), "{took:?}");
+        assert!(took < Duration::from_secs(15), "{took:?}");
+    }
+
+    #[test]
+    fn the_wrapper_waits_as_long_as_the_installer_lives() {
+        let wrapper_side = super::super::install::INSTALL_MAX_SECS;
+        let installer = include_str!("../install/mod.rs");
+        assert!(
+            installer.contains(&format!(
+                "pub const INSTALL_MAX_SECS: u64 = {wrapper_side};"
+            )),
+            "the installer's alarm and the wrapper's wait have drifted apart"
+        );
+        assert_eq!(
+            super::super::install::END_WAIT,
+            Duration::from_secs(wrapper_side + 5)
+        );
+        assert_eq!(
+            Config::fixed().install_wait,
+            super::super::install::END_WAIT
+        );
+    }
+
+    #[test]
+    fn an_installer_that_never_reads_cannot_hold_the_wrapper_past_the_timeout() {
+        let h = host_with_installer("exec sleep 60");
+        let mut req = install_request(&h, b"t", &vec![b'x'; MAX_INSTALL_CONTENT]);
+        req.timeout_ms = 500;
+        let begun = Instant::now();
+        let reply = run(&h, &req);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        assert_eq!(reply.refusal(), ReasonCode::InstallUnavailable);
+    }
+
+    #[test]
+    fn an_install_request_gets_the_same_host_checks_as_a_run() {
+        // A runtime socket that cannot be queried refuses a write run; it
+        // refuses an install the very same way, and the installer is not
+        // started.
+        let mut h = host_with_installer(r#"touch "$d/started"; echo ok"#);
+        let bogus = h._tmp.path().join("docker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&bogus).unwrap();
+        h.cfg.runtime_sockets = Some(vec![bogus]);
+        h.cfg.runtime_timeout = Duration::from_millis(300);
+        let write = run(&h, &h.sh("true"));
+        assert!(!write.ok);
+        let reason = write.refusal();
+        assert!(
+            !matches!(
+                reason,
+                ReasonCode::InstallRefused | ReasonCode::InstallUnavailable
+            ),
+            "{reason:?}"
+        );
+        let message = refused_message(&write);
+        let install = run(&h, &install_request(&h, b"t", b"c"));
+        assert!(!install.ok);
+        assert_eq!(install.refusal(), reason);
+        assert_eq!(refused_message(&install), message);
+        assert!(!h._tmp.path().join("started").exists());
+    }
+
+    #[test]
+    fn an_install_request_for_a_read_target_is_refused_at_parse() {
+        let h = host_with_installer("cat >/dev/null; echo ok");
+        let mut req = install_request(&h, b"t", b"c");
+        req.kind = TargetKind::Read;
+        assert!(req.encode().is_err());
+        // The same bytes, hand-made, are refused by the wrapper as malformed.
+        let mut body = Vec::new();
+        let field = |tag: u8, v: &[u8]| {
+            let mut f = vec![tag];
+            f.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            f.extend_from_slice(v);
+            f
+        };
+        body.extend(field(0x04, b""));
+        body.extend(field(0x05, &1000u64.to_be_bytes()));
+        body.extend(field(0x06, &[0]));
+        body.extend(field(0x08, b"/srv"));
+        let mut value = 1u32.to_be_bytes().to_vec();
+        value.extend_from_slice(b"tc");
+        body.extend(field(0x0d, &value));
+        let mut bytes = crate::frame::REQUEST_MAGIC.to_vec();
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        bytes.extend(body);
+        let reply = exchange(&h.cfg, bytes);
+        assert!(!reply.ok);
+        assert_eq!(reply.refusal(), ReasonCode::BadRequest);
+    }
+
+    #[test]
+    fn the_run_users_lock_is_held_during_an_install() {
+        // While the installer runs, a second request of the same user finds
+        // the lock busy. The installer ends when the test says so, by a file
+        // it creates once the second request has been answered (and after a
+        // bound, so a failed test does not leave it for ever).
+        let h = host_with_installer(
+            r#"cat >/dev/null; touch "$d/started"
+i=0
+while [ ! -e "$d/release" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+echo ok"#,
+        );
+        let started = h._tmp.path().join("started");
+        let cfg = h.cfg.clone();
+        let first = install_request(&h, b"t", b"c");
+        let t = std::thread::spawn(move || exchange(&cfg, first.encode().unwrap().to_vec()));
+        for _ in 0..100 {
+            if started.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(started.exists());
+        let mut second = h.sh("true");
+        second.timeout_ms = 100;
+        let reply = run(&h, &second);
+        fs::write(h._tmp.path().join("release"), "").unwrap();
+        assert_eq!(reply.refusal(), ReasonCode::TargetBusy);
+        ended_ok(&t.join().unwrap());
     }
 }

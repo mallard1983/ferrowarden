@@ -20,19 +20,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use super::sockets::{
+    daemon_json_hosts, parse_net_unix, podman_service, scan_dockerd_args, DockerdArg, JsonHosts,
+    NET_UNIX_MAX_BYTES, NET_UNIX_MAX_LINES,
+};
+use super::unix_http::{self, connect_unix, peer_uid, remaining, Incomplete, Response};
+#[cfg(test)]
+use super::unix_http::{decode_chunked, parse_response};
 
-/// The module could not finish a check. The caller must treat the host as
-/// not safe. Carries nothing: the reason is never shown to the peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Incomplete;
+use serde::Deserialize;
 
 /// Who serves a socket the run user could connect to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,32 +94,9 @@ pub(super) fn candidates(uid: u32) -> Vec<PathBuf> {
         .collect()
 }
 
-/// File names that mark a listening unix socket found in `/proc/net/unix`
-/// as a container runtime's. A runtime can be put anywhere (a custom
-/// `--host`), so the fixed list above is not enough on its own.
-const RUNTIME_SOCKET_NAMES: &[&str] = &[
-    "docker.sock",
-    "podman.sock",
-    "containerd.sock",
-    "crio.sock",
-    "buildkitd.sock",
-    "cri-dockerd.sock",
-];
-
-/// The `/proc/net/unix` flag of a socket that is listening.
-const SO_ACCEPTCON: u32 = 0x0001_0000;
-/// The `/proc/net/unix` type of a stream socket.
-const SOCK_STREAM_TYPE: u32 = 1;
-
-/// Most lines of `/proc/net/unix` read. Over it the list is not trusted.
-pub(super) const NET_UNIX_MAX_LINES: usize = 100_000;
-/// Most bytes of `/proc/net/unix` read.
-pub(super) const NET_UNIX_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Most bytes of an API response read (headers and body). A host with so
 /// many containers that the list is larger is not one we can judge.
 pub(super) const RESPONSE_CAP: usize = 16 * 1024 * 1024;
-/// Longest line of a chunked body that holds a chunk size (and extensions).
-const CHUNK_LINE_MAX: usize = 64;
 /// Most bytes of `daemon.json` read.
 pub(super) const DAEMON_JSON_MAX: usize = 1024 * 1024;
 /// Most entries of the process directory looked at.
@@ -155,118 +135,6 @@ const LABEL_COMPOSE_PROJECT: &str = "com.docker.compose.project";
 // Sockets
 // ---------------------------------------------------------------------------
 
-/// Time left until `deadline`, or `Incomplete` when it has passed.
-fn remaining(deadline: Instant) -> Result<Duration, Incomplete> {
-    match deadline.checked_duration_since(Instant::now()) {
-        Some(d) if !d.is_zero() => Ok(d),
-        _ => Err(Incomplete),
-    }
-}
-
-/// Sets `SO_SNDTIMEO` or `SO_RCVTIMEO`. A zero timeval means "wait forever",
-/// so the value is never allowed below a millisecond.
-fn set_timeout(fd: &OwnedFd, opt: libc::c_int, d: Duration) -> Result<(), Incomplete> {
-    let d = d.max(Duration::from_millis(1));
-    let tv = libc::timeval {
-        tv_sec: d.as_secs() as libc::time_t,
-        tv_usec: d.subsec_micros() as libc::suseconds_t,
-    };
-    // SAFETY: `tv` is a valid timeval and the length passed is its size.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            opt,
-            std::ptr::from_ref(&tv).cast(),
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(Incomplete)
-    }
-}
-
-/// Connects a unix stream socket to `path`, with send and receive timeouts
-/// of `timeout` (a connect to a full backlog waits for the send timeout).
-///
-/// `Ok(None)`: nothing there to talk to (`ENOENT`, `ENOTDIR`,
-/// `ECONNREFUSED`, `EACCES`, `EPERM`, `ENOTSOCK`, `EPROTOTYPE`). Any other
-/// errno, and a path that does not fit `sun_path`, is `Incomplete`.
-fn connect_unix(path: &Path, timeout: Duration) -> Result<Option<OwnedFd>, Incomplete> {
-    let bytes = path.as_os_str().as_bytes();
-    let mut addr = libc::sockaddr_un {
-        sun_family: libc::AF_UNIX as libc::sa_family_t,
-        sun_path: [0; 108],
-    };
-    // One byte stays free for the NUL; a path with a NUL in it would be cut
-    // short by the kernel and connect somewhere else.
-    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
-        return Err(Incomplete);
-    }
-    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
-        *dst = *src as libc::c_char;
-    }
-    let len =
-        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-
-    // SAFETY: socket takes three integers and returns a descriptor or -1.
-    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if raw < 0 {
-        return Err(Incomplete);
-    }
-    // SAFETY: the call succeeded, so `raw` is a new descriptor that we own.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    set_timeout(&fd, libc::SO_SNDTIMEO, timeout)?;
-    set_timeout(&fd, libc::SO_RCVTIMEO, timeout)?;
-
-    // SAFETY: `addr` is a valid sockaddr_un and `len` does not exceed its
-    // size.
-    let rc = unsafe { libc::connect(fd.as_raw_fd(), std::ptr::from_ref(&addr).cast(), len) };
-    if rc == 0 {
-        return Ok(Some(fd));
-    }
-    match io::Error::last_os_error().raw_os_error() {
-        Some(
-            libc::ENOENT
-            | libc::ENOTDIR
-            | libc::ECONNREFUSED
-            | libc::EACCES
-            | libc::EPERM
-            | libc::ENOTSOCK
-            | libc::EPROTOTYPE,
-        ) => Ok(None),
-        _ => Err(Incomplete),
-    }
-}
-
-/// The uid of the process that listens on a connected socket.
-fn peer_uid(fd: &OwnedFd) -> Result<u32, Incomplete> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are valid for writes and `len` is the size of
-    // `cred`.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::from_mut(&mut cred).cast(),
-            &mut len,
-        )
-    };
-    if rc == 0 && len as usize == std::mem::size_of::<libc::ucred>() {
-        Ok(cred.uid)
-    } else {
-        Err(Incomplete)
-    }
-}
-
 /// Reads a file whole, failing if it is longer than `max`. A too-long file
 /// is an `InvalidData` error with no OS errno, so callers can tell it from
 /// a missing file.
@@ -292,74 +160,6 @@ fn read_capped(path: &Path, max: usize) -> io::Result<Vec<u8>> {
 // ---------------------------------------------------------------------------
 // reachable
 // ---------------------------------------------------------------------------
-
-/// Splits one `/proc/net/unix` line into its seven fixed fields and the rest
-/// (the path, which may hold spaces).
-fn split_net_unix_line(line: &[u8]) -> Option<([&[u8]; 7], &[u8])> {
-    let mut fields: [&[u8]; 7] = [&[]; 7];
-    let mut rest = line;
-    for field in &mut fields {
-        let start = rest.iter().position(|b| *b != b' ')?;
-        rest = &rest[start..];
-        let end = rest.iter().position(|b| *b == b' ').unwrap_or(rest.len());
-        *field = &rest[..end];
-        rest = &rest[end..];
-    }
-    let start = rest.iter().position(|b| *b != b' ').unwrap_or(rest.len());
-    Some((fields, &rest[start..]))
-}
-
-fn parse_hex(field: &[u8]) -> Option<u32> {
-    u32::from_str_radix(std::str::from_utf8(field).ok()?, 16).ok()
-}
-
-/// The paths of the listening, filesystem-bound stream sockets in
-/// `/proc/net/unix` text whose file name marks them as a container
-/// runtime's. Anything that does not parse is `Incomplete`.
-fn parse_net_unix(data: &[u8], max_lines: usize) -> Result<Vec<PathBuf>, Incomplete> {
-    let mut lines = data.split(|b| *b == b'\n');
-    // The header. A file that does not start with it is not what we think.
-    match lines.next() {
-        Some(h) if h.starts_with(b"Num") => {}
-        _ => return Err(Incomplete),
-    }
-    let mut found = Vec::new();
-    let mut count = 0usize;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        count += 1;
-        if count > max_lines {
-            return Err(Incomplete);
-        }
-        let (fields, path) = split_net_unix_line(line).ok_or(Incomplete)?;
-        let flags = parse_hex(fields[3]).ok_or(Incomplete)?;
-        let kind = parse_hex(fields[4]).ok_or(Incomplete)?;
-        if flags & SO_ACCEPTCON == 0 || kind != SOCK_STREAM_TYPE {
-            continue;
-        }
-        // No path: not bound to a name. Leading '@': abstract, not a file.
-        if path.is_empty() || path[0] == b'@' {
-            continue;
-        }
-        let path = Path::new(OsStr::from_bytes(path));
-        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-            continue;
-        };
-        if !RUNTIME_SOCKET_NAMES.contains(&name) {
-            continue;
-        }
-        // A relative path would be looked up from our own directory, which
-        // is not where the listener bound it. We cannot tell where, so the
-        // list is not complete.
-        if !path.is_absolute() {
-            return Err(Incomplete);
-        }
-        found.push(path.to_path_buf());
-    }
-    Ok(found)
-}
 
 fn api_of(path: &Path) -> Api {
     match path.file_name().and_then(OsStr::to_str) {
@@ -418,160 +218,17 @@ pub(super) fn reachable(
 // holds_protected
 // ---------------------------------------------------------------------------
 
-/// A parsed HTTP response.
-struct Response {
-    status: u16,
-    body: Vec<u8>,
-}
-
-/// One `GET` over the runtime's unix socket, HTTP/1.0, one request per
-/// connection, read to EOF. `deadline` bounds connect, write and every read;
-/// `cap` bounds the bytes read. A listener served by another uid than the
-/// one [`reachable`] judged (the socket was replaced since) is `Incomplete`.
+/// One `GET` over the runtime's socket; a listener served by another uid
+/// than the one [`reachable`] judged (the socket was replaced since) is
+/// `Incomplete`.
 fn http_get(
     rt: &Runtime,
     target: &str,
     deadline: Instant,
     cap: usize,
 ) -> Result<Response, Incomplete> {
-    let fd = connect_unix(&rt.path, remaining(deadline)?)?.ok_or(Incomplete)?;
-    if peer_uid(&fd)? != rt.peer {
-        return Err(Incomplete);
-    }
-    let mut stream = UnixStream::from(fd);
-    stream
-        .set_write_timeout(Some(remaining(deadline)?))
-        .map_err(|_| Incomplete)?;
-    let request = format!("GET {target} HTTP/1.0\r\nHost: docker\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|_| Incomplete)?;
-
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        // Each read waits at most what is left, so a server that drips
-        // bytes cannot hold us past the deadline.
-        stream
-            .set_read_timeout(Some(remaining(deadline)?))
-            .map_err(|_| Incomplete)?;
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if raw.len() + n > cap {
-                    return Err(Incomplete);
-                }
-                raw.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            // Includes the receive timeout (`WouldBlock`) and resets.
-            Err(_) => return Err(Incomplete),
-        }
-    }
-    parse_response(&raw, cap)
+    unix_http::http_get(&rt.path, rt.peer, target, deadline, cap)
 }
-
-fn find_crlf(data: &[u8]) -> Option<usize> {
-    data.windows(2).position(|w| w == b"\r\n")
-}
-
-/// Splits a raw response into status and body. The body is cut to its
-/// `Content-Length` (which must be exactly what arrived: a short body is a
-/// connection that died), or un-chunked. A response with neither runs to
-/// EOF, as HTTP/1.0 says.
-fn parse_response(raw: &[u8], cap: usize) -> Result<Response, Incomplete> {
-    let head_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or(Incomplete)?;
-    let head = std::str::from_utf8(&raw[..head_end]).map_err(|_| Incomplete)?;
-    let body = &raw[head_end + 4..];
-
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or(Incomplete)?;
-    let mut parts = status_line.splitn(3, ' ');
-    match parts.next() {
-        Some("HTTP/1.0" | "HTTP/1.1") => {}
-        _ => return Err(Incomplete),
-    }
-    let code = parts.next().ok_or(Incomplete)?;
-    if code.len() != 3 {
-        return Err(Incomplete);
-    }
-    let status: u16 = code.parse().map_err(|_| Incomplete)?;
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        let (name, value) = line.split_once(':').ok_or(Incomplete)?;
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            if content_length.is_some() {
-                return Err(Incomplete);
-            }
-            content_length = Some(value.parse().map_err(|_| Incomplete)?);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            if !value.eq_ignore_ascii_case("chunked") {
-                return Err(Incomplete);
-            }
-            chunked = true;
-        }
-    }
-
-    let body = if chunked {
-        if content_length.is_some() {
-            return Err(Incomplete);
-        }
-        decode_chunked(body, cap)?
-    } else if let Some(len) = content_length {
-        if body.len() != len {
-            return Err(Incomplete);
-        }
-        body.to_vec()
-    } else {
-        body.to_vec()
-    };
-    Ok(Response { status, body })
-}
-
-/// Decodes a chunked body. The final zero-size chunk and the blank line
-/// after it must be there: a body that stops short is `Incomplete`.
-fn decode_chunked(data: &[u8], cap: usize) -> Result<Vec<u8>, Incomplete> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let window = &data[pos..data.len().min(pos + CHUNK_LINE_MAX)];
-        let line_end = find_crlf(window).ok_or(Incomplete)?;
-        let line = &window[..line_end];
-        // Chunk extensions (after ';') carry nothing we use.
-        let size_hex = line.split(|b| *b == b';').next().ok_or(Incomplete)?;
-        if size_hex.is_empty() || size_hex.len() > 16 || !size_hex.iter().all(u8::is_ascii_hexdigit)
-        {
-            return Err(Incomplete);
-        }
-        let size_text = std::str::from_utf8(size_hex).map_err(|_| Incomplete)?;
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| Incomplete)?;
-        pos += line_end + 2;
-        if size == 0 {
-            // Trailers (if any) and the closing blank line.
-            let rest = &data[pos..];
-            if rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok(out);
-            }
-            return Err(Incomplete);
-        }
-        let end = pos.checked_add(size).ok_or(Incomplete)?;
-        if end.checked_add(2).ok_or(Incomplete)? > data.len() || &data[end..end + 2] != b"\r\n" {
-            return Err(Incomplete);
-        }
-        if out.len() + size > cap {
-            return Err(Incomplete);
-        }
-        out.extend_from_slice(&data[pos..end]);
-        pos = end + 2;
-    }
-}
-
 /// `GET target`, which must answer 200 with JSON of type `T`.
 fn get_json<T: serde::de::DeserializeOwned>(
     rt: &Runtime,
@@ -820,19 +477,13 @@ fn daemon_json_local(
         Err(e) if missing_ok && e.raw_os_error() == Some(libc::ENOENT) => return Ok(true),
         Err(_) => return Err(Incomplete),
     };
-    let value: serde_json::Value = serde_json::from_slice(&data).map_err(|_| Incomplete)?;
-    let Some(obj) = value.as_object() else {
-        return Err(Incomplete);
-    };
-    let Some(hosts) = obj.get("hosts") else {
-        return Ok(true);
-    };
-    let Some(hosts) = hosts.as_array() else {
-        return Ok(false);
-    };
-    Ok(hosts
-        .iter()
-        .all(|h| h.as_str().is_some_and(|h| local_host(h, uses_fd))))
+    Ok(match daemon_json_hosts(&data)? {
+        JsonHosts::Absent => true,
+        JsonHosts::NotAList => false,
+        JsonHosts::List(hosts) => hosts
+            .iter()
+            .all(|h| h.as_deref().is_some_and(|h| local_host(h, uses_fd))),
+    })
 }
 
 /// Whether `dockerd`'s command line gives only local `-H`/`--host` values.
@@ -843,56 +494,25 @@ fn dockerd_args_local(
     uses_fd: &mut bool,
     named_config: &mut bool,
 ) -> Result<bool, Incomplete> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i];
-        i += 1;
+    scan_dockerd_args(args, &mut |arg| match arg {
         // Another configuration file than the default one: its `hosts` count
         // as much as the command line's.
-        let config = if arg == b"--config-file" {
-            let next = args.get(i).ok_or(Incomplete)?;
-            i += 1;
-            Some(*next)
-        } else {
-            arg.strip_prefix(b"--config-file=")
-        };
-        if let Some(config) = config {
+        DockerdArg::ConfigFile(config) => {
             *named_config = true;
             // Relative to the daemon's working directory, which is not ours
             // to know.
             if config.first() != Some(&b'/') {
                 return Err(Incomplete);
             }
-            if !daemon_json_local(
-                Path::new(std::ffi::OsStr::from_bytes(config)),
-                false,
-                uses_fd,
-            )? {
-                return Ok(false);
+            daemon_json_local(Path::new(OsStr::from_bytes(config)), false, uses_fd)
+        }
+        DockerdArg::Host(host) => {
+            if host.starts_with(b"fd://") {
+                *uses_fd = true;
             }
-            continue;
+            Ok(host.starts_with(b"unix://") || host.starts_with(b"fd://"))
         }
-        let host: &[u8] = if arg == b"-H" || arg == b"--host" {
-            // A flag with nothing after it: the daemon would refuse to
-            // start, so the line is not one we understand.
-            let next = args.get(i).ok_or(Incomplete)?;
-            i += 1;
-            next
-        } else if let Some(h) = arg.strip_prefix(b"--host=") {
-            h
-        } else if let Some(h) = arg.strip_prefix(b"-H") {
-            h.strip_prefix(b"=").unwrap_or(h)
-        } else {
-            continue;
-        };
-        if host.starts_with(b"fd://") {
-            *uses_fd = true;
-        }
-        if !(host.starts_with(b"unix://") || host.starts_with(b"fd://")) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    })
 }
 
 /// The value of `name` in a NUL-separated environment block.
@@ -954,13 +574,7 @@ fn rootless_daemon_json(dir: &Path) -> Result<Option<PathBuf>, Incomplete> {
 
 /// Whether a `podman system service` command line is free of a TCP listener.
 fn podman_args_local(args: &[&[u8]]) -> bool {
-    let Some(system) = args.iter().position(|a| *a == b"system") else {
-        return true;
-    };
-    if !args[system + 1..].contains(&b"service".as_slice()) {
-        return true;
-    }
-    !args.iter().any(|a| a.starts_with(b"tcp:"))
+    !podman_service(args) || !args.iter().any(|a| a.starts_with(b"tcp:"))
 }
 
 /// Whether every API endpoint the host's Docker and Podman daemons serve is
