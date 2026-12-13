@@ -102,6 +102,9 @@ pub enum WrittenError {
     /// The host has [`MAX_WRITTEN_PER_HOST`] paths recorded, and this one is
     /// not among them.
     Full,
+    /// The store as a whole holds [`MAX_RECORDS`] paths, and this one is not
+    /// among them.
+    StoreFull,
     /// The store could not be read or written, or is too busy. The message is
     /// for the log, not for a client.
     Unavailable(String),
@@ -147,6 +150,12 @@ impl WrittenStore {
             memory: Mutex::new(Vec::new()),
             gate: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
         }
+    }
+
+    /// Whether the store is kept in a file. In memory alone, a restart would
+    /// forget every written path, so write-file is refused.
+    pub fn is_durable(&self) -> bool {
+        self.path.is_some()
     }
 
     /// Run `f` on a blocking thread (it reads and writes a file under a file
@@ -275,7 +284,7 @@ impl WrittenStore {
                 return (Ok(Recorded::Again), true);
             }
             if list.len() >= MAX_RECORDS {
-                return (Err(WrittenError::Full), false);
+                return (Err(WrittenError::StoreFull), false);
             }
             let mut names = record.credentials.clone();
             names.sort();
@@ -365,6 +374,11 @@ fn room(list: &[Stored], host: &str, path: &str) -> Result<(), WrittenError> {
     }
     if count >= MAX_WRITTEN_PER_HOST {
         return Err(WrittenError::Full);
+    }
+    // The whole store has a limit too: checked here, before anybody is
+    // asked, as well as in `record`.
+    if list.len() >= MAX_RECORDS {
+        return Err(WrittenError::StoreFull);
     }
     Ok(())
 }

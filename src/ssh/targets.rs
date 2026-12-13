@@ -168,9 +168,15 @@ pub fn check_write_paths(list: &[WritePath]) -> Result<(), String> {
         ));
     }
     for (i, w) in list.iter().enumerate() {
-        if !super::ticket::valid_path(&w.path) || w.path.chars().any(char::is_control) {
+        // A `*` (or anything a protected-path pattern reads otherwise) could
+        // never allow a write: a request's path must be literal.
+        if !super::ticket::valid_path(&w.path)
+            || w.path.contains('*')
+            || w.path.chars().any(char::is_control)
+            || check_literal_path(&w.path).is_err()
+        {
             return Err(format!(
-                "write_paths[{i}]: path must be an absolute path with no empty, '.' or '..' component, no control character, and not '/'"
+                "write_paths[{i}]: path must be an absolute path with no empty, '.' or '..' component, no '*', no control character, and not '/'"
             ));
         }
         if let Some(group) = &w.group {
@@ -211,10 +217,10 @@ pub fn check_literal_path(path: &str) -> Result<(), String> {
 /// Does the directory (or file) `base` cover `path`: the same path, or `path`
 /// lies below it, by whole components (`/srv/a` does not cover `/srv/ab`)?
 fn covers(base: &str, path: &str) -> bool {
-    path == base
-        || path
-            .strip_prefix(base)
-            .is_some_and(|rest| rest.starts_with('/'))
+    // Strictly under: the installer writes files in an allowed directory,
+    // never the directory itself, and picks the entry the same way.
+    path.strip_prefix(base)
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
 }
 
 /// A target as someone writes it: `[[ssh.targets]]`, the body of

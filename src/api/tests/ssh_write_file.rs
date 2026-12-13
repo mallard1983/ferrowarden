@@ -65,11 +65,26 @@ fn ssh_item(state: &AppState, name: &str, held: bool) -> (String, CredentialEntr
 }
 
 async fn wf(wait_secs: u64, script: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Wf {
+    wf_with(wait_secs, script, true).await
+}
+
+/// [`wf`], with the written-paths store in a file (`durable`) or in memory.
+async fn wf_with(
+    wait_secs: u64,
+    script: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+    durable: bool,
+) -> Wf {
     let server = serve(true, script).await;
+    let written = durable.then(|| {
+        std::env::temp_dir()
+            .join(format!("fw-wf-{}", uuid::Uuid::new_v4().simple()))
+            .join("ssh_written.json")
+    });
     let (app, state) = local_app(move |c| {
         c.approval.wait_secs = wait_secs;
         c.approval.pending_ttl_secs = 60;
         c.approval.max_requests_per_key_per_hour = 1000;
+        c.ssh.written_file = written;
     })
     .await;
     state.set_install_key(Some(Arc::new(InstallKey::generate().unwrap().0)));
@@ -381,7 +396,9 @@ async fn the_longest_write_path_that_covers_the_path_gives_the_group() {
     for path in [
         format!("{DIR}/plain.env"),
         format!("{GROUP_DIR}/svc.env"),
-        // The directory itself is covered by its own entry.
+        // A directory's own entry does not cover the directory: a file is
+        // written strictly under an entry, as the installer picks it, so
+        // this path falls to the entry above it, with no group.
         GROUP_DIR.to_string(),
     ] {
         let (status, j) = write_approved(&w, body(&path)).await;
@@ -389,14 +406,14 @@ async fn the_longest_write_path_that_covers_the_path_gives_the_group() {
     }
     assert_eq!(w.ticket(0).group, None);
     assert_eq!(w.ticket(1).group.as_deref(), Some("fwsvc"));
-    assert_eq!(w.ticket(2).group.as_deref(), Some("fwsvc"));
+    assert_eq!(w.ticket(2).group, None);
     let events = events_of(&w.state, "ssh_write_file");
     let modes: Vec<&str> = events
         .iter()
         .map(|e| e["ferrowarden"]["details"]["mode"].as_str().unwrap())
         .collect();
-    assert_eq!(modes.iter().filter(|m| **m == "0640").count(), 2);
-    assert_eq!(modes.iter().filter(|m| **m == "0600").count(), 1);
+    assert_eq!(modes.iter().filter(|m| **m == "0640").count(), 1);
+    assert_eq!(modes.iter().filter(|m| **m == "0600").count(), 2);
 }
 
 #[tokio::test]
@@ -593,6 +610,22 @@ async fn a_key_whose_policy_does_not_cover_the_targets_key_or_a_credential_is_re
 async fn without_an_install_key_it_is_unavailable_and_asks_nobody() {
     let w = wf(WAIT_SHORT, ok_reply).await;
     w.state.set_install_key(None);
+    let (status, j) = write(&w, body(&format!("{DIR}/a"))).await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("ssh_write_unavailable")
+        ),
+        "{j}"
+    );
+    assert_nothing_happened(&w);
+    assert!(w.state.approvals.list(chrono::Utc::now()).0.is_empty());
+}
+
+#[tokio::test]
+async fn with_the_written_paths_in_memory_only_it_is_unavailable_and_asks_nobody() {
+    let w = wf_with(WAIT_SHORT, ok_reply, false).await;
     let (status, j) = write(&w, body(&format!("{DIR}/a"))).await;
     assert_eq!(
         (status, j["code"].as_str()),
@@ -1045,6 +1078,8 @@ async fn write_paths_are_checked_listed_changed_whole_and_part_of_the_version() 
         json!([{ "path": "relative" }]),
         json!([{ "path": "/" }]),
         json!([{ "path": "/srv/../etc" }]),
+        json!([{ "path": "/srv/*" }]),
+        json!([{ "path": "/srv/a*b/c" }]),
         json!([{ "path": "/srv/a", "group": "Not-Valid" }]),
         json!([{ "path": "/srv/a", "group": "1abc" }]),
         json!([{ "path": "/srv/a", "group": "g".repeat(33) }]),

@@ -3163,3 +3163,30 @@ fn refused_ssh_commands_have_their_own_hourly_budget() {
         .sum();
     assert_eq!(forwards, 8);
 }
+
+#[test]
+fn a_write_file_prompt_points_to_the_file_not_a_command() {
+    let link = "https://fw.example.com/approvals/d3JpdGVmaWxlMTIzNA";
+    let mut v = ssh_view(true);
+    if let Some(ssh) = v.ssh.as_mut() {
+        ssh.argv = None;
+        ssh.write_file = Some(crate::approvals::WriteFileShown {
+            path: "/srv/app/PATH_MARKER.env".into(),
+            mode: "0600",
+            group: None,
+            template: "TEMPLATE_MARKER={{vault:x}}".into(),
+            template_bytes: 27,
+            credentials: vec!["x".into()],
+        });
+    }
+    for link in [Some(link), None] {
+        let m = create_prompt(&v, link).message;
+        assert!(m.contains("write a file"), "{m}");
+        assert!(m.contains("the file's path and content"), "{m}");
+        assert!(!m.contains("the command"), "{m}");
+        assert!(
+            !m.contains("PATH_MARKER") && !m.contains("TEMPLATE_MARKER"),
+            "{m}"
+        );
+    }
+}

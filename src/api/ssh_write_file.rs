@@ -293,6 +293,14 @@ async fn admit(
             "Ferrowarden has no install key".to_string(),
         ));
     };
+    // A path is protected only as long as its record lasts: with the store
+    // in memory a restart would forget it, so nothing is written.
+    if !state.ssh_written.is_durable() {
+        return Err(FerroError::SshWriteUnavailable(
+            "the list of written paths is kept in memory only: set keys_file or ssh.written_file"
+                .to_string(),
+        ));
+    }
     if target.host.len() > ticket::MAX_TARGET {
         return Err(FerroError::SshWriteUnavailable(format!(
             "the host name of SSH target {} is too long for an install ticket",
@@ -621,6 +629,9 @@ fn written_error(e: &WrittenError, target: &Target) -> FerroError {
             target.name,
             crate::ssh::written::MAX_WRITTEN_PER_HOST
         )),
+        WrittenError::StoreFull => FerroError::SshWriteLimit(
+            "Ferrowarden has as many written paths, over all hosts, as it may".to_string(),
+        ),
         WrittenError::Unavailable(_) => {
             FerroError::SshWriteUnavailable("the list of written paths cannot be used".to_string())
         }

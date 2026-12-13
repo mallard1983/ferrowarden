@@ -158,6 +158,18 @@ pub enum Opened {
 /// comment): the start stops. A key that cannot be made is not an error.
 pub fn open(path: &Path, origin: Origin) -> Result<Opened, String> {
     match load(path, origin) {
+        // A key Ferrowarden made may be one whose directory sync failed at an
+        // earlier start (the file was linked in, the sync was not): it is
+        // synced again before it is used, so a key hosts already hold is not
+        // lost to a power failure. One the operator mounted is theirs to keep.
+        Ok(key) if origin == Origin::Own => match sync_parent(path) {
+            Ok(()) => Ok(Opened::Key(Box::new(key))),
+            Err(e) => Ok(Opened::Unavailable(format!(
+                "SSH install key {}: its directory cannot be synced ({}): POST /v1/ssh/write-file is unavailable",
+                path.display(),
+                e.kind()
+            ))),
+        },
         Ok(key) => Ok(Opened::Key(Box::new(key))),
         // Nothing there, or a file where a directory should be: a key is made
         // if it can be, and that failing is `Unavailable`, not a failed start.
@@ -175,6 +187,21 @@ pub fn open(path: &Path, origin: Origin) -> Result<Opened, String> {
             describe(&e)
         )),
     }
+}
+
+/// Syncs the directories from the key file's up to `/`.
+fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        crate::keys::sync_dir_chain(dir).map_err(|(_, e)| e)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Loads the key at `path` and never makes one: for the command that prints

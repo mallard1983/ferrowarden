@@ -215,3 +215,22 @@ fn the_check_passes_for_a_good_file_and_stops_for_one_that_cannot_be_read() {
     std::fs::write(&file, b"not json").unwrap();
     assert!(store.check().is_err());
 }
+
+#[test]
+fn a_full_store_is_found_before_anybody_is_asked_and_a_known_path_still_has_room() {
+    let at = Utc::now();
+    let list: Vec<Stored> = (0..MAX_RECORDS)
+        .map(|i| Stored {
+            host: format!("h{}", i % 1000),
+            path: format!("/srv/f{i}"),
+            target: "t".to_string(),
+            credentials: Vec::new(),
+            at,
+        })
+        .collect();
+    assert_eq!(
+        room(&list, "new-host", "/srv/x"),
+        Err(WrittenError::StoreFull)
+    );
+    assert_eq!(room(&list, "h7", "/srv/f7"), Ok(()));
+}

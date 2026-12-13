@@ -1069,7 +1069,7 @@ paths:
                 $ref: "#/components/schemas/Error"
         "503":
           description: |
-            `ssh_write_unavailable`: Ferrowarden has no install key, its list of written paths cannot be used, or the target's host name is too long for a ticket. Nothing was written and nothing was sent. Or `ssh_targets_busy` / a locked vault, as for `POST /v1/ssh/exec`.
+            `ssh_write_unavailable`: Ferrowarden has no install key, its list of written paths is kept in memory only or cannot be written, or the target's host name is too long for a ticket (a list that cannot be read when the target is looked up is `500`). Nothing was written and nothing was sent. Or `ssh_targets_busy` / a locked vault, as for `POST /v1/ssh/exec`.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"

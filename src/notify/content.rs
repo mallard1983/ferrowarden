@@ -1223,10 +1223,19 @@ fn ssh_message(who: &str, what: &str, a: &ApprovalFields, s: &SshFields) -> Stri
     let expires = DateTime::parse_from_rfc3339(&a.expires_at)
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
+    // A write-file approval shows a path and a template, not a command.
+    let seen = if s.write_file {
+        "the file's path and content"
+    } else {
+        "the command"
+    };
     let decide = match &a.link {
-        Some(link) => format!("See the command and approve or deny: {link} (approving needs an approver code)"),
-        None => "Open the Approvals page of the Ferrowarden admin UI to see the command and approve or deny."
-            .to_string(),
+        Some(link) => {
+            format!("See {seen} and approve or deny: {link} (approving needs an approver code)")
+        }
+        None => format!(
+            "Open the Approvals page of the Ferrowarden admin UI to see {seen} and approve or deny."
+        ),
     };
     let profile = match &s.profile {
         Some(p) => format!(", profile {p}"),
