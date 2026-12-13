@@ -7454,20 +7454,26 @@ fn unix_now() -> u64 {
 /// and an approver's step only moves forward. A code of such a step would be
 /// refused, and a refused code counts toward the approver's lockout. So every
 /// approver counts as used up to the step after this process started, and the
-/// first call waits until that start step is over (up to 30 s, once), here,
-/// while no request is held: a held request lives 15 s in the test stack,
-/// shorter than the wait.
+/// first call waits until that step is over too (up to 60 s, once): then both
+/// the current step's code and the next one's are free for every approver, so
+/// even a pool of one approver gives two approvals at once, as before. The
+/// wait is here, while no request is held: a held request lives 15 s in the
+/// test stack, shorter than the wait.
 fn approver_floor() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FLOOR.get_or_init(|| {
         let started_in = unix_now() / TOTP_STEP;
-        let now = unix_now();
-        if now / TOTP_STEP <= started_in {
-            let left = (started_in + 1) * TOTP_STEP - now;
+        let floor = started_in + 1;
+        loop {
+            let now = unix_now();
+            if now / TOTP_STEP > floor {
+                break;
+            }
+            let left = (floor + 1) * TOTP_STEP - now;
             // Blocking, once: nothing else runs on the test's runtime yet.
             std::thread::sleep(std::time::Duration::from_millis(left * 1000 + 500));
         }
-        started_in + 1
+        floor
     })
 }
 

@@ -127,19 +127,25 @@ struct Approvers {
 static APPROVERS: Mutex<Option<Approvers>> = Mutex::new(None);
 
 /// The one-time setup of the approvers (see above): awaited by `Env::load`
-/// before any request is sent. The wait of up to a step (30 s) is here and
-/// nowhere else: a request that is held lives `approval.pending_ttl_secs`
-/// (15 s in the test stack), so nothing may wait while one is.
+/// before any request is sent. It waits until the step after the load is over
+/// too (up to 60 s), so that both the current step's code and the next one's
+/// are free for every approver: even a pool of one gives two approvals at
+/// once. The wait is here and nowhere else: a request that is held lives
+/// `approval.pending_ttl_secs` (15 s in the test stack), so nothing may wait
+/// while one is.
 static SETUP: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 async fn setup_approvers() {
     SETUP
         .get_or_init(|| async {
-            let loaded_in = unix_now() / TOTP_STEP;
-            *APPROVERS.lock().unwrap() = Some(load_approvers(loaded_in + 1));
-            let now = unix_now();
-            if now / TOTP_STEP <= loaded_in {
-                let left = (loaded_in + 1) * TOTP_STEP - now;
+            let floor = unix_now() / TOTP_STEP + 1;
+            *APPROVERS.lock().unwrap() = Some(load_approvers(floor));
+            loop {
+                let now = unix_now();
+                if now / TOTP_STEP > floor {
+                    break;
+                }
+                let left = (floor + 1) * TOTP_STEP - now;
                 tokio::time::sleep(Duration::from_millis(left * 1000 + 500)).await;
             }
         })
@@ -295,7 +301,7 @@ struct Env {
 
 impl Env {
     /// `None` when the integration suite is not switched on: the test returns.
-    /// The first call sets the approvers up, which can take up to 30 s (see
+    /// The first call sets the approvers up, which can take up to 60 s (see
     /// `setup_approvers`); nothing is requested before it is done.
     async fn load() -> Option<Self> {
         if std::env::var("FERROWARDEN_INTEGRATION").unwrap_or_default() != "1" {

@@ -130,6 +130,8 @@ pub const DEPLOYMENT_NAMES: &[&str] = &[
     "vault-setup",
     "vault-seeder",
     "vault-reader",
+    // The SSH target of the end-to-end suite (docker/ssh-target.Dockerfile).
+    "ssh-target",
     // Volumes.
     "vaultwarden-data",
     "vaultwarden-test-data",

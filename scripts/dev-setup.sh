@@ -287,10 +287,11 @@ gen_ssh_keys() {
             echo "  Skipping: test_ssh_${kind}_key already exists"
         fi
     done
-    # The container that reads the public halves as docker secrets, and the
-    # setup container that reads the private ones, run as other users.
+    # The SSH target reads the public halves as docker secrets, as another
+    # user. The private keys stay the invoking user's: this script reads them
+    # for the native seeder, and kv-setup runs as the invoking user.
     chmod 644 "$SECRETS_DIR/test_ssh_read_key.pub" "$SECRETS_DIR/test_ssh_write_key.pub"
-    chmod 644 "$SECRETS_DIR/test_ssh_read_key" "$SECRETS_DIR/test_ssh_write_key"
+    chmod 600 "$SECRETS_DIR/test_ssh_read_key" "$SECRETS_DIR/test_ssh_write_key"
 }
 
 setup_kv() {
@@ -604,10 +605,11 @@ gen_ssh_keys
 # their host owner and mode, so make them readable to every UID. These
 # protect only fake credentials. Production uses chown instead — see
 # docs/setup.md.
-# (The KV stack's root token and unseal key are the exception: they stay 600.)
+# (The KV stack's root token and unseal key are the exception: they stay 600,
+# and so do the SSH target's private keys.)
 for f in "$SECRETS_DIR"/*; do
     case "$(basename "$f")" in
-        kv_root_token|kv_unseal_key|test_kv_ui_users|test_hidden_ui_accounts) ;;
+        kv_root_token|kv_unseal_key|test_kv_ui_users|test_hidden_ui_accounts|test_ssh_read_key|test_ssh_write_key) ;;
         *) chmod 644 "$f" 2>/dev/null || true ;;
     esac
 done
