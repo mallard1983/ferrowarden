@@ -557,6 +557,35 @@ fn chunk_decoder() {
 }
 
 #[test]
+fn chunk_decoder_ends_with_the_blank_line_and_nothing_after_it() {
+    // Trailers, then the blank line that ends the input.
+    assert_eq!(
+        decode_chunked(b"1\r\na\r\n0\r\nA: 1\r\nB: 2\r\n\r\n", 100),
+        Ok(b"a".to_vec())
+    );
+    // Bytes after the terminator, with or without trailers.
+    for bad in [
+        &b"1\r\na\r\n0\r\n\r\nx"[..],
+        b"1\r\na\r\n0\r\n\r\n\r\n",
+        b"1\r\na\r\n0\r\nA: 1\r\n\r\nx",
+        b"1\r\na\r\n0\r\nA: 1\r\n\r\n0\r\n\r\n",
+        // A trailer line that is not finished, or no blank line after them.
+        b"1\r\na\r\n0\r\nA: 1",
+        b"1\r\na\r\n0\r\nA: 1\r\n",
+        b"1\r\na\r\n0\r\nA: 1\r\nB: 2\r\n",
+    ] {
+        assert!(decode_chunked(bad, 100).is_err(), "{bad:?}");
+    }
+    // Trailers longer than is read are refused too.
+    let mut long = b"1\r\na\r\n0\r\n".to_vec();
+    for _ in 0..2000 {
+        long.extend_from_slice(b"X-Trailer: 12345678\r\n");
+    }
+    long.extend_from_slice(b"\r\n");
+    assert!(decode_chunked(&long, 100).is_err());
+}
+
+#[test]
 fn response_parser() {
     let r = parse_response(
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}",

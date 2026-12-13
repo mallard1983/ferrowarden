@@ -132,6 +132,8 @@ pub const DEPLOYMENT_NAMES: &[&str] = &[
     "vault-reader",
     // The SSH target of the end-to-end suite (docker/ssh-target.Dockerfile).
     "ssh-target",
+    // Makes the key pair of the target's install tickets (#18).
+    "install-key-gen",
     // Volumes.
     "vaultwarden-data",
     "vaultwarden-test-data",

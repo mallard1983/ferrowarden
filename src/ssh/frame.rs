@@ -44,6 +44,7 @@
 //! | 0x0a | bind_file | 0 or 1 | `path_len: u32`, the path (checked like a `reads` path), then 48 bytes: the SHA-384 of the file Ferrowarden's approval covered. The wrapper copies the file into the run's private directory, hashing it as it copies, refuses the run if the hash differs, and gives the main command the copy's path in place of the path. Not together with `makes_bind_file` |
 //! | 0x0b | makes_bind_file | 0 or 1 | a path (checked like a `reads` path) the main command writes. The wrapper has the command write to a path in the private directory instead and, when it exits with code 0, hashes the file while copying it to the path, and returns the hash as the end frame's `bind_file_sha384` |
 //! | 0x0c | git_key | 0 or 1 | an OpenSSH private key as text, 1 to [`MAX_GIT_KEY`] bytes, no NUL. A secret. The wrapper loads it into a private `ssh-agent` for the main command only |
+//! | 0x0d | install | 0 or 1 | `ticket_len: u32`, the ticket (1 to [`MAX_INSTALL_TICKET`] bytes), then the file content, which is the rest of the value (1 to [`MAX_INSTALL_CONTENT`] bytes). The content is a secret. A request with `install` writes a file instead of running a program: it has no argv, cwd, env, stdin, prepare, reads, bind_file, makes_bind_file or git_key, and its kind is write. The wrapper hands the ticket and the content to the host's installer, which checks the ticket |
 //!
 //! **Response**: the header, then frames until exactly one *final* frame.
 //! A frame is `type: u8, len: u32, payload: len bytes`:
@@ -74,7 +75,7 @@
 //! ticket for helpers, a bind-file path and its expected SHA-384, a git key)
 //! gets a required tag, and an older wrapper refuses the whole request rather
 //! than run it without the check. Something that is only advice gets an
-//! optional tag. Tags 0x0d to 0x0f in a request are reserved for those later
+//! optional tag. Tags 0x0e to 0x0f in a request are reserved for those later
 //! fields; until one is defined here it is an unknown required tag and is
 //! refused. Anything that changes what a known tag means needs a new version.
 //!
@@ -145,6 +146,10 @@ const MAX_REFUSED_PAYLOAD: usize = MAX_REASON + MAX_MESSAGE + 16;
 pub const SHA384_LEN: usize = 48;
 /// Longest git key (an OpenSSH private key as text), in bytes.
 pub const MAX_GIT_KEY: usize = 16 * 1024;
+/// Longest install ticket, in bytes. The installer takes the same limit.
+pub const MAX_INSTALL_TICKET: usize = 16 * 1024;
+/// Largest file an install request may carry, in bytes.
+pub const MAX_INSTALL_CONTENT: usize = 1024 * 1024;
 
 /// Field tags: request fields, then end fields, then refusal fields. The
 /// numbering restarts for each message kind.
@@ -161,6 +166,7 @@ mod tag {
     pub const BIND_FILE: u8 = 0x0a;
     pub const MAKES_BIND_FILE: u8 = 0x0b;
     pub const GIT_KEY: u8 = 0x0c;
+    pub const INSTALL: u8 = 0x0d;
     pub const EXIT: u8 = 0x01;
     pub const TIMED_OUT: u8 = 0x02;
     pub const ENDED_CLEANLY: u8 = 0x03;
@@ -558,6 +564,64 @@ fn parse_bind_file(value: &[u8]) -> Result<BindFile, FrameError> {
     })
 }
 
+/// A file to install on the host: the signed ticket that authorises it and
+/// the content it covers. The wrapper runs nothing of the run user's for it;
+/// it hands both to the host's installer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Install {
+    /// The ticket, as the installer reads it. Not a secret, but not shown.
+    pub ticket: Vec<u8>,
+    /// The file's content. A secret.
+    pub content: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for Install {
+    /// Only lengths: the content may be a secret.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Install")
+            .field("ticket_len", &self.ticket.len())
+            .field("content_len", &self.content.len())
+            .finish()
+    }
+}
+
+fn install_value_len(i: &Install) -> usize {
+    4 + i.ticket.len() + i.content.len()
+}
+
+/// Parses the value of an `install` field. The lengths are checked before
+/// anything is copied.
+fn parse_install(value: &[u8]) -> Result<Install, FrameError> {
+    let bad = || FrameError::Malformed { what: "install" };
+    if value.len() < 4 {
+        return Err(bad());
+    }
+    let ticket_len = u32::from_be_bytes([value[0], value[1], value[2], value[3]]) as usize;
+    let rest = &value[4..];
+    if ticket_len > MAX_INSTALL_TICKET {
+        return Err(FrameError::TooLarge {
+            what: "the install ticket",
+            len: ticket_len as u64,
+            max: MAX_INSTALL_TICKET as u64,
+        });
+    }
+    if ticket_len > rest.len() {
+        return Err(bad());
+    }
+    let (ticket, content) = rest.split_at(ticket_len);
+    if content.len() > MAX_INSTALL_CONTENT {
+        return Err(FrameError::TooLarge {
+            what: "the install content",
+            len: content.len() as u64,
+            max: MAX_INSTALL_CONTENT as u64,
+        });
+    }
+    Ok(Install {
+        ticket: ticket.to_vec(),
+        content: Zeroizing::new(content.to_vec()),
+    })
+}
+
 /// Bit 0 of a `prepare` field's flags.
 const PREPARE_MAY_CONNECT: u8 = 0x01;
 
@@ -591,6 +655,10 @@ pub struct Request {
     pub makes_bind_file: Option<Vec<u8>>,
     /// An OpenSSH private key for the main command's `ssh-agent`. A secret.
     pub git_key: Option<Zeroizing<Vec<u8>>>,
+    /// A file to install, instead of a program to run: with this set the
+    /// request has no argv, cwd, env, stdin, prepare, reads, bind file or git
+    /// key, and its kind is write.
+    pub install: Option<Install>,
 }
 
 impl fmt::Debug for Request {
@@ -625,6 +693,7 @@ impl fmt::Debug for Request {
                     .map(|p| String::from_utf8_lossy(p)),
             )
             .field("git_key_len", &self.git_key.as_ref().map(|k| k.len()))
+            .field("install", &self.install)
             .finish()
     }
 }
@@ -689,7 +758,9 @@ impl Request {
     /// run it, so a request that exists in memory and passes is one the other
     /// end accepts (limits aside).
     pub fn validate(&self, limits: &RequestLimits) -> Result<(), FrameError> {
-        if self.argv.is_empty() {
+        if let Some(install) = &self.install {
+            self.validate_install(install)?;
+        } else if self.argv.is_empty() {
             return Err(FrameError::EmptyArgv);
         }
         if self.argv.len() > limits.max_argv {
@@ -699,7 +770,10 @@ impl Request {
                 max: limits.max_argv,
             });
         }
-        validate_argv_content(&self.argv)?;
+        // An install request has no program (`validate_install` saw to that).
+        if self.install.is_none() {
+            validate_argv_content(&self.argv)?;
+        }
         if let Some(cwd) = &self.cwd {
             if cwd.is_empty() {
                 return Err(FrameError::Malformed {
@@ -818,6 +892,48 @@ impl Request {
         Ok(())
     }
 
+    /// What an install request may and may not carry: nothing that names a
+    /// program or something for it to run with, and the write kind. (The
+    /// fields that are not about a program, the timeout and the protected
+    /// patterns, are checked as for any request.)
+    fn validate_install(&self, install: &Install) -> Result<(), FrameError> {
+        let extra = |what| Err(FrameError::Malformed { what });
+        if !self.argv.is_empty() {
+            return extra("an install request with argv");
+        }
+        if self.cwd.is_some() {
+            return extra("an install request with cwd");
+        }
+        if !self.env.is_empty() {
+            return extra("an install request with environment entries");
+        }
+        if !self.stdin.is_empty() {
+            return extra("an install request with stdin");
+        }
+        if !self.prepare.is_empty() {
+            return extra("an install request with prepare commands");
+        }
+        if !self.reads.is_empty() {
+            return extra("an install request with reads paths");
+        }
+        if self.bind_file.is_some() || self.makes_bind_file.is_some() {
+            return extra("an install request with a bind file");
+        }
+        if self.git_key.is_some() {
+            return extra("an install request with a git key");
+        }
+        if self.kind != TargetKind::Write {
+            return extra("an install request for a read target");
+        }
+        if install.ticket.is_empty() || install.ticket.len() > MAX_INSTALL_TICKET {
+            return extra("install: the ticket is empty, or longer than the limit");
+        }
+        if install.content.is_empty() || install.content.len() > MAX_INSTALL_CONTENT {
+            return extra("install: the content is empty, or longer than the limit");
+        }
+        Ok(())
+    }
+
     /// The whole message, header and body, with the default limits.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, FrameError> {
         self.encode_with(&RequestLimits::default())
@@ -891,6 +1007,12 @@ impl Request {
         if let Some(k) = &self.git_key {
             put_field(&mut out, tag::GIT_KEY, k)?;
         }
+        if let Some(i) = &self.install {
+            put_u8_tag_and_len(&mut out, tag::INSTALL, install_value_len(i))?;
+            put_u32(&mut out, i.ticket.len())?;
+            out.extend_from_slice(&i.ticket);
+            out.extend_from_slice(&i.content);
+        }
         // What was written is what the length said; a difference would be a
         // mistake in `body_len`, and a message that lies about its length is
         // not sent.
@@ -943,6 +1065,9 @@ impl Request {
         if let Some(k) = &self.git_key {
             total = total.checked_add(field(k.len())?)?;
         }
+        if let Some(i) = &self.install {
+            total = total.checked_add(field(install_value_len(i))?)?;
+        }
         Some(total)
     }
 
@@ -971,6 +1096,7 @@ impl Request {
         let mut bind_file = None;
         let mut makes_bind_file = None;
         let mut git_key = None;
+        let mut install = None;
         let mut fields = Fields {
             rest: body,
             what: "request field",
@@ -1094,6 +1220,11 @@ impl Request {
                         return Err(FrameError::DuplicateField { tag: t });
                     }
                 }
+                tag::INSTALL => {
+                    if install.replace(parse_install(value)?).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
                 t if is_optional(t) => {} // A newer sender's advice: safe to ignore.
                 t => return Err(FrameError::UnknownRequiredTag { tag: t }),
             }
@@ -1120,6 +1251,7 @@ impl Request {
             bind_file,
             makes_bind_file,
             git_key,
+            install,
         };
         req.validate(limits)?;
         if timeout_ms.is_none() {
@@ -1214,6 +1346,17 @@ pub enum ReasonCode {
     /// The git key's agent could not be started or the key loaded. Nothing
     /// ran if no `prepare` command had run; otherwise the run ends with 127.
     GitKeyUnusable,
+    /// The host's installer refused the file. The message is the installer's
+    /// own reason code (`bad_signature`, `path_not_allowed`, and so on).
+    /// Nothing was written, except for the reason `write_unsynced`: the file
+    /// is in place, but the directory could not be synced, so it is not known
+    /// to be on disk.
+    InstallRefused,
+    /// The wrapper could not get an answer from the host's installer: it is
+    /// not installed, sudo does not allow the run user it, it did not answer
+    /// in time, or it said something it should not. Whether anything was
+    /// written is not known.
+    InstallUnavailable,
     Other(String),
 }
 
@@ -1234,6 +1377,8 @@ impl ReasonCode {
             ReasonCode::ReadsChangeable => "reads_changeable",
             ReasonCode::BindFileChanged => "bind_file_changed",
             ReasonCode::GitKeyUnusable => "git_key_unusable",
+            ReasonCode::InstallRefused => "install_refused",
+            ReasonCode::InstallUnavailable => "install_unavailable",
             ReasonCode::Other(s) => s,
         }
     }
@@ -1254,6 +1399,8 @@ impl ReasonCode {
             "reads_changeable" => ReasonCode::ReadsChangeable,
             "bind_file_changed" => ReasonCode::BindFileChanged,
             "git_key_unusable" => ReasonCode::GitKeyUnusable,
+            "install_refused" => ReasonCode::InstallRefused,
+            "install_unavailable" => ReasonCode::InstallUnavailable,
             other => ReasonCode::Other(other.to_string()),
         }
     }

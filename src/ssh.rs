@@ -38,6 +38,7 @@ pub mod profiles;
 pub mod rules;
 pub mod run_request;
 pub mod targets;
+pub mod ticket;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

@@ -13,6 +13,10 @@
 #     ssh_target_read_pub and ssh_target_write_pub, made by
 #     scripts/dev-setup.*): the read key may log in as `fwread` only, the write
 #     key as `fwwrite` only.
+#   * The public key `ferrowarden-install` checks install tickets with, from
+#     the compose secret ssh_target_install_pub (made by scripts/dev-setup.*),
+#     at /etc/ferrowarden-exec/install.pub: root-owned, mode 0644. Without it
+#     the installer answers `host_not_prepared`.
 #   * The state directory /run/ferrowarden-exec as an install leaves it.
 #   * sshd with `AuthorizedKeysFile /etc/ssh/authorized_keys/%u`, UsePAM no,
 #     StrictModes yes, and no /etc/ssh/sshrc. A host key of its own, made at the
@@ -50,6 +54,19 @@ write_keys() { # user, public key file
 }
 write_keys fwread "$READ_PUB"
 write_keys fwwrite "$WRITE_PUB"
+
+# The installer's public key, as install makes it: root's, in a directory only
+# root can write (the image made the directory and install.conf).
+INSTALL_PUB=/run/secrets/ssh_target_install_pub
+if [ -s "$INSTALL_PUB" ]; then
+  install -o root -g root -m 0644 "$INSTALL_PUB" /etc/ferrowarden-exec/install.pub
+else
+  rm -f /etc/ferrowarden-exec/install.pub
+  echo "ssh-target: $INSTALL_PUB is missing or empty: write-file will be refused host_not_prepared" >&2
+fi
+# The store of spent tickets lives in the container's own layer, so a restart
+# keeps it and a new container starts empty: root's, mode 0700, as the image made it.
+install -d -o root -g root -m 0700 /var/lib/ferrowarden-install/spent
 
 # The state directory, as install makes it (a tmpfs on a real host, so made at
 # every boot).

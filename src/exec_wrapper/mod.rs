@@ -25,6 +25,8 @@ mod bind;
 #[cfg(target_os = "linux")]
 mod confine;
 #[cfg(target_os = "linux")]
+mod install;
+#[cfg(target_os = "linux")]
 mod protected;
 #[cfg(target_os = "linux")]
 mod reads;
@@ -33,6 +35,8 @@ mod run;
 #[cfg(target_os = "linux")]
 mod runtime;
 #[cfg(target_os = "linux")]
+mod sockets;
+#[cfg(target_os = "linux")]
 mod state;
 #[cfg(target_os = "linux")]
 mod sweep;
@@ -40,6 +44,8 @@ mod sweep;
 mod sys;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "linux")]
+mod unix_http;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
@@ -85,6 +91,8 @@ const MSG_BUSY: &str = "another run of this user is in progress";
 const MSG_UNSETTLED: &str = "processes of an earlier run are still alive";
 #[cfg(target_os = "linux")]
 const MSG_USER_MANAGER: &str = "the run user has a systemd user manager: exclude the account from pam_systemd and do not enable linger for it";
+#[cfg(target_os = "linux")]
+const MSG_INSTALL_UNAVAILABLE: &str = "the host's installer did not answer: it is not installed, sudo does not allow it for this user, it took too long, or it said something it should not";
 #[cfg(target_os = "linux")]
 const MSG_NOT_FOUND: &str = "the program was not found";
 #[cfg(target_os = "linux")]
@@ -145,15 +153,17 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use super::state::{self, StateError};
-    use super::{agent, bind, confine, names, protected, reads, run, runtime, sweep, sys, Refusal};
+    use super::{
+        agent, bind, confine, install, names, protected, reads, run, runtime, sweep, sys, Refusal,
+    };
     use super::{
         MSG_BAD_REQUEST, MSG_BIND_FILE_ARGV, MSG_BIND_FILE_CHANGED, MSG_BUSY, MSG_CHECK_INCOMPLETE,
         MSG_CONFINE_INCOMPLETE, MSG_CONFINE_KERNEL, MSG_DAEMON_HOSTS, MSG_GIT_KEY,
-        MSG_GIT_KEY_TIME, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL, MSG_NOT_PREPARED, MSG_NOT_PROTECTED,
-        MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS, MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE,
-        MSG_RUNTIME_PROTECTED, MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ,
-        MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR, MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0,
-        MSG_UNSETTLED, MSG_USER_MANAGER,
+        MSG_GIT_KEY_TIME, MSG_INSTALL_UNAVAILABLE, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL,
+        MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS,
+        MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE, MSG_RUNTIME_PROTECTED,
+        MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR,
+        MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0, MSG_UNSETTLED, MSG_USER_MANAGER,
     };
     use crate::frame::{
         ExitStatus, ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, TargetKind,
@@ -240,6 +250,14 @@ mod linux {
         /// `/usr/bin/ssh-add`). Fixed paths, like every other one.
         pub ssh_agent: PathBuf,
         pub ssh_add: PathBuf,
+        /// What an install request runs: `sudo -n <installer>` with no other
+        /// argument (`/usr/bin/sudo`, `/usr/local/sbin/ferrowarden-install`).
+        pub sudo: PathBuf,
+        pub installer: PathBuf,
+        /// How long an install that timed out waits for `sudo` (and so the
+        /// installer) to exit after SIGTERM, before SIGKILL
+        /// ([`install::END_WAIT`]).
+        pub install_wait: Duration,
     }
 
     impl Config {
@@ -266,6 +284,9 @@ mod linux {
                 runtime_timeout: RUNTIME_TIMEOUT,
                 ssh_agent: PathBuf::from("/usr/bin/ssh-agent"),
                 ssh_add: PathBuf::from("/usr/bin/ssh-add"),
+                sudo: PathBuf::from(install::SUDO),
+                installer: PathBuf::from(install::INSTALLER),
+                install_wait: install::END_WAIT,
             }
         }
     }
@@ -542,6 +563,10 @@ mod linux {
         Refused(Refusal),
         /// Ferrowarden hung up while the run waited for the lock.
         ChannelClosed,
+        /// The installer's own reason for refusing a file: the one refusal
+        /// whose message is not fixed (it is a reason code of at most 64
+        /// lowercase letters and underscores, checked by `install::run`).
+        InstallRefused(String),
     }
 
     impl From<Refusal> for Stop {
@@ -587,6 +612,13 @@ mod linux {
                 let _ = writer.send(&ResponseFrame::Refused {
                     reason: r.reason,
                     message: r.message.to_string(),
+                });
+                false
+            }
+            Err(Stop::InstallRefused(reason)) => {
+                let _ = writer.send(&ResponseFrame::Refused {
+                    reason: ReasonCode::InstallRefused,
+                    message: reason,
                 });
                 false
             }
@@ -705,6 +737,31 @@ mod linux {
                 return Err(Stop::ChannelClosed);
             }
             return Err(refusal.into());
+        }
+
+        // A file to install is written by the host's installer, under the
+        // same lock and after the same checks: no program of the run user
+        // runs, so there is nothing to confine, find or sweep after.
+        if let Some(install) = &request.install {
+            // The last look at the channel, as for a run.
+            if sys::peer_gone(out_fd, Duration::ZERO) {
+                return Err(Stop::ChannelClosed);
+            }
+            return match install::run(cfg, install, Duration::from_millis(request.timeout_ms)) {
+                install::Outcome::Installed => Ok(ResponseFrame::End {
+                    exit: ExitStatus::Code(0),
+                    timed_out: false,
+                    ended_cleanly: true,
+                    bind_file_sha384: None,
+                    failed_prepare: None,
+                }),
+                install::Outcome::Refused(reason) => Err(Stop::InstallRefused(reason)),
+                install::Outcome::Unavailable => Err(Refusal::new(
+                    ReasonCode::InstallUnavailable,
+                    MSG_INSTALL_UNAVAILABLE,
+                )
+                .into()),
+            };
         }
 
         let read = request.kind == TargetKind::Read;

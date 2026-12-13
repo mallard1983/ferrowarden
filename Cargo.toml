@@ -34,6 +34,16 @@ path = "src/bin/ferrowarden-mcp.rs"
 name = "ferrowarden-exec"
 path = "src/bin/ferrowarden-exec.rs"
 
+# The root helper `write-file` calls through sudo (#18,
+# docs/design/ssh-v0.5.0.md, "Protected paths"). Like ferrowarden-exec it does
+# not link the server: it includes src/ssh/ticket.rs, src/exec_wrapper/
+# unix_http.rs, src/exec_wrapper/sockets.rs and src/install/ by path, and
+# needs std, libc, zeroize, serde, serde_json, sha2 and aws-lc-rs (the
+# ticket's ML-DSA-87 signature) only.
+[[bin]]
+name = "ferrowarden-install"
+path = "src/bin/ferrowarden-install.rs"
+
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }

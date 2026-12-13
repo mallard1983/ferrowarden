@@ -19,6 +19,7 @@ fn sample_request() -> Request {
         bind_file: None,
         makes_bind_file: None,
         git_key: None,
+        install: None,
     }
 }
 
@@ -110,6 +111,7 @@ fn minimal_request_round_trips() {
         bind_file: None,
         makes_bind_file: None,
         git_key: None,
+        install: None,
     };
     assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
 }
@@ -201,10 +203,10 @@ fn bad_magic_and_version_are_refused() {
 #[test]
 fn request_unknown_tags_follow_the_top_bit_rule() {
     let mut body = field(tag::ARGV, b"/bin/true");
-    body.extend(field(0x0d, b"reserved for a ticket"));
+    body.extend(field(0x0e, b"reserved for a later field"));
     assert!(matches!(
         decode_req(&raw_request(&body)),
-        Err(FrameError::UnknownRequiredTag { tag: 0x0d })
+        Err(FrameError::UnknownRequiredTag { tag: 0x0e })
     ));
 
     // The same field with the optional bit is ignored.
@@ -551,6 +553,7 @@ fn a_request_over_the_body_limit_is_refused_by_its_size_alone() {
         bind_file: None,
         makes_bind_file: None,
         git_key: None,
+        install: None,
     };
     assert_eq!(
         at_limit.encode_with(&limits).unwrap().len(),
@@ -1001,6 +1004,7 @@ fn mutated_requests_never_panic_the_reader() {
             bind_file: None,
             makes_bind_file: None,
             git_key: None,
+            install: None,
         }
         .encode()
         .unwrap()
@@ -1512,8 +1516,8 @@ fn the_new_reasons_have_their_wire_names() {
 }
 
 #[test]
-fn reserved_request_tags_start_at_0x0d() {
-    for t in 0x0du8..=0x0f {
+fn reserved_request_tags_start_at_0x0e() {
+    for t in 0x0eu8..=0x0f {
         let body = write_body_with(field(t, b"x"));
         assert!(
             matches!(
@@ -1701,4 +1705,274 @@ fn the_end_frame_carries_the_bind_file_hash() {
     };
     let v = stream(std::slice::from_ref(&frame));
     assert_eq!(decode_all(&v, 10).unwrap(), vec![frame]);
+}
+
+// ----------------------------------------------------------------------
+// install
+// ----------------------------------------------------------------------
+
+/// An install request as Ferrowarden builds it: no program, the write kind.
+fn an_install_request() -> Request {
+    Request {
+        argv: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        stdin: Zeroizing::new(Vec::new()),
+        timeout_ms: 30_000,
+        kind: TargetKind::Write,
+        protected: vec![b"/srv/secrets/*".to_vec()],
+        reads: Vec::new(),
+        prepare: Vec::new(),
+        bind_file: None,
+        makes_bind_file: None,
+        git_key: None,
+        install: Some(Install {
+            ticket: vec![7u8; 100],
+            content: Zeroizing::new(b"line one\nline two\0\xff".to_vec()),
+        }),
+    }
+}
+
+fn install_value(ticket_len: u32, rest: &[u8]) -> Vec<u8> {
+    let mut v = ticket_len.to_be_bytes().to_vec();
+    v.extend_from_slice(rest);
+    v
+}
+
+/// The body of an install request with a given `install` value.
+fn install_body(value: &[u8]) -> Vec<u8> {
+    let mut body = field(tag::STDIN, b"");
+    body.extend(field(tag::TIMEOUT_MS, &1000u64.to_be_bytes()));
+    body.extend(field(tag::KIND, &[1]));
+    body.extend(field(0x0d, value));
+    body
+}
+
+#[test]
+fn an_install_request_round_trips() {
+    let req = an_install_request();
+    let back = decode_req(&req.encode().unwrap()).unwrap();
+    assert_eq!(back, req);
+    let install = back.install.unwrap();
+    assert_eq!(install.ticket, vec![7u8; 100]);
+    assert_eq!(&install.content[..], b"line one\nline two\0\xff");
+    assert!(back.argv.is_empty());
+}
+
+#[test]
+fn an_install_request_has_the_documented_wire_form() {
+    let req = an_install_request();
+    let bytes = req.encode().unwrap();
+    let mut value = 100u32.to_be_bytes().to_vec();
+    value.extend_from_slice(&[7u8; 100]);
+    value.extend_from_slice(b"line one\nline two\0\xff");
+    let want = field(0x0d, &value);
+    assert!(
+        bytes.windows(want.len()).any(|w| w == &want[..]),
+        "the install field is not in the message"
+    );
+}
+
+#[test]
+fn an_install_content_and_ticket_have_their_limits() {
+    let mut req = an_install_request();
+    let install = req.install.as_mut().unwrap();
+    install.content = Zeroizing::new(vec![b'x'; MAX_INSTALL_CONTENT]);
+    install.ticket = vec![1u8; MAX_INSTALL_TICKET];
+    assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
+
+    for (ticket, content) in [
+        (0, 10),
+        (MAX_INSTALL_TICKET + 1, 10),
+        (10, 0),
+        (10, MAX_INSTALL_CONTENT + 1),
+    ] {
+        let mut req = an_install_request();
+        req.install = Some(Install {
+            ticket: vec![1u8; ticket],
+            content: Zeroizing::new(vec![b'x'; content]),
+        });
+        assert!(
+            matches!(req.encode(), Err(FrameError::Malformed { .. })),
+            "ticket {ticket}, content {content}"
+        );
+    }
+}
+
+#[test]
+fn a_decoded_install_value_is_checked() {
+    // Too short for a length.
+    assert!(matches!(
+        decode_req(&raw_request(&install_body(&[0, 0, 1]))),
+        Err(FrameError::Malformed { .. })
+    ));
+    // The ticket length passes the bytes there are.
+    assert!(matches!(
+        decode_req(&raw_request(&install_body(&install_value(50, b"short")))),
+        Err(FrameError::Malformed { .. })
+    ));
+    // The ticket length passes the limit: refused before anything is copied.
+    let over = install_value(
+        MAX_INSTALL_TICKET as u32 + 1,
+        &vec![0u8; MAX_INSTALL_TICKET + 10],
+    );
+    assert!(matches!(
+        decode_req(&raw_request(&install_body(&over))),
+        Err(FrameError::TooLarge { .. })
+    ));
+    // No ticket, and no content.
+    assert!(matches!(
+        decode_req(&raw_request(&install_body(&install_value(0, b"abc")))),
+        Err(FrameError::Malformed { .. })
+    ));
+    assert!(matches!(
+        decode_req(&raw_request(&install_body(&install_value(3, b"abc")))),
+        Err(FrameError::Malformed { .. })
+    ));
+    // Content over the limit.
+    let big = install_value(
+        3,
+        &[&b"abc"[..], &vec![b'x'; MAX_INSTALL_CONTENT + 1]].concat(),
+    );
+    assert!(matches!(
+        decode_req(&raw_request(&install_body(&big))),
+        Err(FrameError::TooLarge { .. })
+    ));
+    // The smallest one that is valid.
+    let ok = install_value(1, b"tc");
+    let req = decode_req(&raw_request(&install_body(&ok))).unwrap();
+    assert_eq!(req.install.unwrap().content.as_slice(), b"c");
+}
+
+#[test]
+fn a_second_install_field_is_refused() {
+    let mut body = install_body(&install_value(1, b"tc"));
+    body.extend(field(0x0d, &install_value(1, b"tc")));
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::DuplicateField { tag: 0x0d })
+    ));
+}
+
+#[test]
+fn an_install_request_may_carry_nothing_a_program_needs() {
+    type Change = Box<dyn Fn(&mut Request)>;
+    let cases: Vec<(&str, Change)> = vec![
+        ("argv", Box::new(|r| r.argv = vec![b"/bin/true".to_vec()])),
+        ("cwd", Box::new(|r| r.cwd = Some(b"/srv".to_vec()))),
+        ("env", Box::new(|r| r.env = vec![EnvVar::new("A", "b")])),
+        (
+            "stdin",
+            Box::new(|r| r.stdin = Zeroizing::new(b"x".to_vec())),
+        ),
+        (
+            "prepare",
+            Box::new(|r| {
+                r.prepare = vec![Prepare {
+                    argv: vec![b"/bin/true".to_vec()],
+                    may_connect: false,
+                }]
+            }),
+        ),
+        ("reads", Box::new(|r| r.reads = vec![b"/srv".to_vec()])),
+        ("bind_file", Box::new(|r| r.bind_file = Some(a_bind_file()))),
+        (
+            "makes_bind_file",
+            Box::new(|r| r.makes_bind_file = Some(b"/srv/plan".to_vec())),
+        ),
+        ("git_key", Box::new(|r| r.git_key = Some(fake_key()))),
+        ("read kind", Box::new(|r| r.kind = TargetKind::Read)),
+    ];
+    for (name, change) in cases {
+        let mut req = an_install_request();
+        change(&mut req);
+        assert!(
+            matches!(req.encode(), Err(FrameError::Malformed { .. })),
+            "encoded with {name}"
+        );
+    }
+}
+
+#[test]
+fn a_decoded_install_request_with_a_program_field_is_refused() {
+    let value = install_value(1, b"tc");
+    let extras: Vec<(&str, Vec<u8>)> = vec![
+        ("argv", field(tag::ARGV, b"/bin/true")),
+        ("cwd", field(tag::CWD, b"/srv")),
+        ("env", {
+            let mut v = 1u32.to_be_bytes().to_vec();
+            v.extend_from_slice(b"Ab");
+            field(tag::ENV, &v)
+        }),
+        ("reads", field(tag::READS, b"/srv")),
+        ("makes_bind_file", field(tag::MAKES_BIND_FILE, b"/srv/p")),
+        ("git_key", field(tag::GIT_KEY, b"k")),
+        ("prepare", {
+            let mut v = vec![0u8];
+            v.extend_from_slice(&1u32.to_be_bytes());
+            v.extend_from_slice(&1u32.to_be_bytes());
+            v.push(b'x');
+            field(tag::PREPARE, &v)
+        }),
+    ];
+    for (name, extra) in extras {
+        let mut body = install_body(&value);
+        body.extend(extra);
+        assert!(
+            decode_req(&raw_request(&body)).is_err(),
+            "decoded with {name}"
+        );
+    }
+    // Stdin with bytes in it.
+    let mut body = field(tag::STDIN, b"x");
+    body.extend(field(tag::TIMEOUT_MS, &1000u64.to_be_bytes()));
+    body.extend(field(tag::KIND, &[1]));
+    body.extend(field(0x0d, &value));
+    assert!(decode_req(&raw_request(&body)).is_err());
+    // The read kind.
+    let mut body = field(tag::STDIN, b"");
+    body.extend(field(tag::TIMEOUT_MS, &1000u64.to_be_bytes()));
+    body.extend(field(tag::KIND, &[0]));
+    body.extend(field(0x0d, &value));
+    assert!(decode_req(&raw_request(&body)).is_err());
+}
+
+#[test]
+fn a_request_without_install_still_needs_an_argv() {
+    let mut req = sample_request();
+    req.argv.clear();
+    assert!(matches!(req.encode(), Err(FrameError::EmptyArgv)));
+    let mut body = field(tag::STDIN, b"");
+    body.extend(field(tag::TIMEOUT_MS, &1000u64.to_be_bytes()));
+    body.extend(field(tag::KIND, &[1]));
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::EmptyArgv)
+    ));
+}
+
+#[test]
+fn debug_of_an_install_request_shows_lengths_only() {
+    let mut req = an_install_request();
+    req.install = Some(Install {
+        ticket: b"ticket-bytes".to_vec(),
+        content: Zeroizing::new(b"hush-hush-content".to_vec()),
+    });
+    let shown = format!("{req:?}");
+    assert!(!shown.contains("hush"), "{shown}");
+    assert!(!shown.contains("ticket-bytes"), "{shown}");
+    assert!(shown.contains("ticket_len: 12"), "{shown}");
+    assert!(shown.contains("content_len: 17"), "{shown}");
+}
+
+#[test]
+fn the_install_reasons_have_their_wire_names() {
+    assert_eq!(ReasonCode::InstallRefused.as_str(), "install_refused");
+    assert_eq!(
+        ReasonCode::InstallUnavailable.as_str(),
+        "install_unavailable"
+    );
+    for reason in [ReasonCode::InstallRefused, ReasonCode::InstallUnavailable] {
+        assert_eq!(ReasonCode::from_wire(reason.as_str()), reason);
+    }
 }

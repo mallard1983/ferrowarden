@@ -395,6 +395,7 @@ fn nothing_secret_is_in_the_debug_output_of_the_wire_request() {
         bind_file: request.bind_file,
         makes_bind_file: request.makes_bind_file,
         git_key: request.git_key,
+        install: None,
     };
     let shown = format!("{wire:?}");
     assert!(shown.contains("API_TOKEN"), "{shown}");
