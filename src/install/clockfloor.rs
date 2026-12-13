@@ -115,7 +115,7 @@ fn write(state: &OwnedFd, sync_dir: &OwnedFd, value: u64) -> Result<(), Refusal>
     Ok(())
 }
 
-/// The floor after this call: `max(stored, now)`, stored if it grew. `state`
+/// The floor after this call: `max(stored, now)`, written and synced. `state`
 /// is the walked state directory, `sync_dir` the same directory opened to be
 /// synced, `owner` who must own the file. Call it under the protected lock.
 pub(super) fn advance(
@@ -125,31 +125,13 @@ pub(super) fn advance(
     now: u64,
 ) -> Result<u64, Refusal> {
     let stored = read(state, owner)?;
-    if now > stored || !file_exists(state) {
-        let floor = stored.max(now);
-        write(state, sync_dir, floor)?;
-        return Ok(floor);
-    }
-    // Unchanged: still not relied on before its directory entry is known
-    // to be on disk, since an earlier call's sync may have failed after its
-    // rename.
-    // SAFETY: a plain call on a descriptor the caller holds.
-    if unsafe { libc::fsync(sync_dir.as_raw_fd()) } != 0 {
-        return Err(not_ready());
-    }
-    Ok(stored)
-}
-
-/// Whether the file is there (it is created when it is not, even if the clock
-/// says 0).
-fn file_exists(state: &OwnedFd) -> bool {
-    openat(
-        state.as_raw_fd(),
-        OsStr::new(NAME),
-        libc::O_PATH | libc::O_NOFOLLOW,
-        0,
-    )
-    .is_ok()
+    let floor = stored.max(now);
+    // Written and synced at every call, even when unchanged: after a
+    // writeback error a later `fsync` of the directory can succeed without
+    // the earlier rename having reached the disk, so a floor is relied on
+    // only once a write of it has been synced in this call.
+    write(state, sync_dir, floor)?;
+    Ok(floor)
 }
 
 #[cfg(test)]

@@ -147,6 +147,14 @@ struct Version {
     platform: Option<Component>,
 }
 
+/// What `GET /info` says, as far as this needs.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Info {
+    #[serde(rename = "DockerRootDir")]
+    root: Option<String>,
+}
+
 /// A `Name` in `GET /version`.
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -285,6 +293,22 @@ fn engine_of(socket: &Path, peer: u32, deadline: Instant) -> Result<Engine, &'st
         Ok(Engine::Podman)
     } else {
         Ok(Engine::Docker)
+    }
+}
+
+/// The directory the runtime on the socket keeps its state in
+/// (`DockerRootDir` of `GET /info`; Podman answers with its graph root). An
+/// answer without one, or that is not an absolute path, is "unknown".
+fn root_of(socket: &Path, peer: u32, deadline: Instant) -> Result<PathBuf, &'static str> {
+    let unknown = reason::MOUNTS_UNKNOWN;
+    let resp = http_get(socket, peer, "/info", deadline, RESPONSE_CAP).map_err(|_| unknown)?;
+    if resp.status != 200 {
+        return Err(unknown);
+    }
+    let info: Info = serde_json::from_slice(&resp.body).map_err(|_| unknown)?;
+    match info.root {
+        Some(root) if root.starts_with('/') => Ok(PathBuf::from(root)),
+        _ => Err(unknown),
     }
 }
 
@@ -511,18 +535,31 @@ fn check_sockets(
     if progress.waiting_on_docker && progress.asked.is_empty() {
         return Err(reason::MOUNTS_UNKNOWN);
     }
-    if stores.docker || stores.podman {
+    if stores.any() {
         // The stores looked at are root's: only a socket root serves lists
         // their containers. A rootless runtime asked for a group install
-        // answers for its own user's containers, not for these.
-        let (mut docker, mut podman) = (false, false);
+        // answers for its own user's containers, not for these. And a
+        // runtime lists the containers of the one store it runs from, so
+        // each store needs a socket of its runtime that says it is that
+        // store (`DockerRootDir` of `GET /info`).
+        let mut answered: Vec<(Engine, PathBuf)> = Vec::new();
         for (path, served_by) in progress.asked.iter().filter(|(_, by)| *by == peer) {
-            match engine_of(path, *served_by, deadline)? {
-                Engine::Docker => docker = true,
-                Engine::Podman => podman = true,
-            }
+            answered.push((
+                engine_of(path, *served_by, deadline)?,
+                root_of(path, *served_by, deadline)?,
+            ));
         }
-        if (stores.docker && !docker) || (stores.podman && !podman) {
+        let listed = |engine: Engine, store: &stores::Store| {
+            answered
+                .iter()
+                .any(|(e, root)| *e == engine && store.is(root))
+        };
+        if stores
+            .docker
+            .as_ref()
+            .is_some_and(|s| !listed(Engine::Docker, s))
+            || stores.podman.iter().any(|s| !listed(Engine::Podman, s))
+        {
             return Err(reason::MOUNTS_UNKNOWN);
         }
     }
@@ -1628,12 +1665,26 @@ mod tests {
     const PODMAN_VERSION: &str =
         r#"{"Platform":{"Name":"linux/amd64/debian-12"},"Components":[{"Name":"Podman Engine"}]}"#;
 
-    /// A Docker-API socket that answers `/version` with `version` and the
-    /// list of containers with `list`.
+    /// A Docker-API socket that answers `/version` with `version`, `/info`
+    /// with the default store of that engine, and the list of containers
+    /// with `list`.
     fn engine(path: &Path, version: &'static str, list: String) -> Server {
-        serve_routes(path, 2, move |line| {
+        let root = if version == PODMAN_VERSION {
+            "/var/lib/containers/storage"
+        } else {
+            "/var/lib/docker"
+        };
+        engine_at(path, version, root, list)
+    }
+
+    /// [`engine`], with the store it says it runs from.
+    fn engine_at(path: &Path, version: &'static str, root: &str, list: String) -> Server {
+        let info = format!(r#"{{"DockerRootDir":"{root}"}}"#);
+        serve_routes(path, 3, move |line| {
             if line.contains("/version") {
                 ok(version)
+            } else if line.contains("/info") {
+                ok(&info)
             } else {
                 list.clone()
             }
@@ -1674,7 +1725,8 @@ mod tests {
             server.join().unwrap(),
             [
                 "GET /containers/json?all=1 HTTP/1.0",
-                "GET /version HTTP/1.0"
+                "GET /version HTTP/1.0",
+                "GET /info HTTP/1.0"
             ]
         );
         // A Podman socket does not stand for Docker.
@@ -1724,6 +1776,64 @@ mod tests {
         let server = engine(&sock, PODMAN_VERSION, covered());
         let (_t, fs) = host_with(&[&sock], &[(list, r#"[{"id":"a"}]"#)]);
         assert_eq!(go(&fs), Err(reason::PATH_IN_CONTAINER_MOUNT));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn each_store_needs_a_socket_that_runs_from_it() {
+        // Podman holds containers in its default store and in a second one a
+        // drop-in names; the only Podman socket runs from the default one.
+        let files = [
+            (
+                "var/lib/containers/storage/overlay-containers/containers.json",
+                "[1]",
+            ),
+            (
+                "etc/containers/storage.conf.d/10-data.conf",
+                "[storage]\ngraphroot = \"/data/pm\"\n",
+            ),
+            ("data/pm/overlay-containers/containers.json", "[1]"),
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("podman.sock");
+        let server = engine(&a, PODMAN_VERSION, clear());
+        let (_t, fs) = host_with(&[&a], &files);
+        assert_eq!(go(&fs), Err(reason::MOUNTS_UNKNOWN));
+        server.join().unwrap();
+        // A second Podman socket that runs from the other store: both seen.
+        let a2 = d.path().join("a2").join("podman.sock");
+        let b = d.path().join("b").join("podman.sock");
+        std::fs::create_dir_all(a2.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        let (sa, sb) = (
+            engine(&a2, PODMAN_VERSION, clear()),
+            engine_at(&b, PODMAN_VERSION, "/data/pm", clear()),
+        );
+        let (_t, fs) = host_with(&[&a2, &b], &files);
+        assert_eq!(go(&fs), Ok(()));
+        sa.join().unwrap();
+        sb.join().unwrap();
+        // A Docker socket whose data root is elsewhere does not stand for
+        // the default one, nor does an answer with no root.
+        let docker = [("var/lib/docker/containers/abc/config.v2.json", "{}")];
+        let c = d.path().join("docker.sock");
+        let server = engine_at(&c, DOCKER_VERSION, "/srv/other", clear());
+        let (_t, fs) = host_with(&[&c], &docker);
+        assert_eq!(go(&fs), Err(reason::MOUNTS_UNKNOWN));
+        server.join().unwrap();
+        let c = d.path().join("c2").join("docker.sock");
+        std::fs::create_dir_all(c.parent().unwrap()).unwrap();
+        let server = serve_routes(&c, 3, |line| {
+            if line.contains("/version") {
+                ok(DOCKER_VERSION)
+            } else if line.contains("/info") {
+                ok("{}")
+            } else {
+                clear()
+            }
+        });
+        let (_t, fs) = host_with(&[&c], &docker);
+        assert_eq!(go(&fs), Err(reason::MOUNTS_UNKNOWN));
         server.join().unwrap();
     }
 
