@@ -73,7 +73,7 @@ RUN groupadd --system fwshare \
 
 # Small programs for the commands the tests run (root's, mode 0755: a read
 # run's program may not be changeable by its user).
-COPY --chown=root:root --chmod=0755 docker/ssh-target/fw-mark docker/ssh-target/fw-plan docker/ssh-target/fw-apply /usr/local/bin/
+COPY --chown=root:root --chmod=0755 docker/ssh-target/fw-mark docker/ssh-target/fw-plan docker/ssh-target/fw-apply docker/ssh-target/fw-signal /usr/local/bin/
 COPY --chown=root:root --chmod=0755 docker/ssh-target-entrypoint.sh /usr/local/sbin/ssh-target-entrypoint.sh
 
 EXPOSE 22

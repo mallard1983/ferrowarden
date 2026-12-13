@@ -1,0 +1,24 @@
+#!/bin/sh
+# fw-signal: what a run may signal (#145). Tries signal 0, which only checks
+# permission, on its wrapper (the parent) and on the sshd process that serves
+# the login (the wrapper's parent), and prints whether each was reached. Then
+# starts a child of its own and ends it, which a run may do.
+set -u
+reach() {
+    if [ -z "$2" ]; then
+        echo "$1=unknown"
+    elif kill -0 "$2" 2>/dev/null; then
+        echo "$1=reached"
+    else
+        echo "$1=refused"
+    fi
+}
+wrapper=$PPID
+# The parent's pid is the second field after the command name in parentheses.
+sshd=$(sed 's/^.*) //' "/proc/$wrapper/stat" | cut -d' ' -f2)
+reach wrapper "$wrapper"
+reach sshd "$sshd"
+sleep 30 &
+kill $!
+wait $!
+echo "own=$?"

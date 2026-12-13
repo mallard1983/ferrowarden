@@ -4075,16 +4075,6 @@ fn a_read_run_whose_reads_the_run_user_can_change_is_refused() {
     assert_eq!(reply.stdout_text(), "ran\n");
 }
 
-/// Whether this kernel can confine a read run with `prepare` commands; a
-/// test that needs it says so and passes where it cannot.
-fn landlock() -> bool {
-    let a = super::confine::abi();
-    if a < 4 {
-        eprintln!("skipped: needs Landlock ABI 4, this kernel has {a}");
-    }
-    a >= 4
-}
-
 /// Turns a request from `read_sh` into one of `kind` (a write target lists no
 /// reads).
 fn set_kind(req: &mut Request, kind: TargetKind) {
@@ -4102,10 +4092,42 @@ fn prepare(argv: &[&str], may_connect: bool) -> crate::frame::Prepare {
 }
 
 #[test]
-fn a_read_run_may_write_only_in_its_private_directory() {
-    if !landlock() {
-        return;
+fn no_run_can_signal_its_wrapper_or_a_process_outside_it() {
+    // #145: the program cannot stop or kill what enforces its deadline and
+    // sweeps after it. Here the wrapper is this test's process (the
+    // program's parent), and a `sleep` the test started stands in for the
+    // `sshd` session and the `ssh-agent`. Signal 0 only checks permission,
+    // so a failure of the scope cannot stop the test's own process. The run
+    // can still end its own background job.
+    let h = host();
+    let mut outside = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let script = format!(
+        "kill -0 $PPID 2>/dev/null && echo parent-reached || echo parent-refused; \
+         kill -TERM {} 2>/dev/null && echo outside-reached || echo outside-refused; \
+         sleep 30 & kill $! && wait $!; echo own=$?",
+        outside.id()
+    );
+    for kind in [TargetKind::Read, TargetKind::Write] {
+        let mut req = read_sh(&h, &script);
+        set_kind(&mut req, kind);
+        let reply = run(&h, &req);
+        ended_ok(&reply);
+        assert_eq!(
+            reply.stdout_text(),
+            "parent-refused\noutside-refused\nown=143\n",
+            "{kind:?}"
+        );
+        assert!(outside.try_wait().unwrap().is_none(), "{kind:?}");
     }
+    let _ = outside.kill();
+    let _ = outside.wait();
+}
+
+#[test]
+fn a_read_run_may_write_only_in_its_private_directory() {
     let h = host();
     let outside = h._tmp.path().join("outside");
     let script = format!(
@@ -4121,9 +4143,6 @@ fn a_read_run_may_write_only_in_its_private_directory() {
 
 #[test]
 fn a_read_run_cannot_execute_what_it_wrote() {
-    if !landlock() {
-        return;
-    }
     let h = host();
     let reply = run(
         &h,
@@ -4138,9 +4157,6 @@ fn a_read_run_cannot_execute_what_it_wrote() {
 
 #[test]
 fn the_run_gets_its_home_tmp_and_terraform_directory() {
-    if !landlock() {
-        return;
-    }
     let h = host();
     let script =
         "for d in \"$HOME\" \"$TMPDIR\" \"$TF_DATA_DIR\"; do test -d \"$d\" && echo \"$d\"; done";
@@ -4239,9 +4255,6 @@ fn a_leftover_run_directory_is_replaced_and_a_link_in_its_place_is_not_followed(
 fn prepare_commands_run_first_in_order_and_their_output_is_relayed() {
     let h = host();
     for kind in [TargetKind::Write, TargetKind::Read] {
-        if kind == TargetKind::Read && !landlock() {
-            continue;
-        }
         let mut req = read_sh(&h, "echo main; cat \"$TMPDIR/prep\"");
         set_kind(&mut req, kind);
         req.prepare = vec![
@@ -4267,9 +4280,6 @@ fn a_prepare_that_fails_ends_the_run_and_the_main_command_does_not_start() {
     let h = host();
     let marker = h._tmp.path().join("main-ran");
     for kind in [TargetKind::Write, TargetKind::Read] {
-        if kind == TargetKind::Read && !landlock() {
-            continue;
-        }
         let mut req = read_sh(&h, &format!("touch '{}'", marker.display()));
         set_kind(&mut req, kind);
         req.prepare = vec![
@@ -4303,7 +4313,7 @@ fn a_prepare_that_runs_out_of_time_ends_the_run() {
 
 #[test]
 fn a_prepare_that_may_not_connect_cannot_and_one_that_may_can() {
-    if !landlock() || !Path::new("/bin/bash").exists() {
+    if !Path::new("/bin/bash").exists() {
         return;
     }
     let h = host();
@@ -4379,13 +4389,9 @@ mod bind_and_git {
         req
     }
 
-    /// The kinds this machine can run: a read run needs Landlock.
+    /// Both kinds of run.
     fn kinds() -> Vec<TargetKind> {
-        let mut v = vec![TargetKind::Write];
-        if landlock() {
-            v.push(TargetKind::Read);
-        }
-        v
+        vec![TargetKind::Write, TargetKind::Read]
     }
 
     /// A request of `sh -c script sh args...`.
@@ -4967,7 +4973,7 @@ mod bind_and_git {
 
     #[test]
     fn a_read_run_with_a_git_key_checks_the_agent_programs_too() {
-        if !have_tools() || !landlock() {
+        if !have_tools() {
             return;
         }
         let mut h = host();

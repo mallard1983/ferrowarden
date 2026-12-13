@@ -1,8 +1,15 @@
-//! Landlock confinement of a read target's run (#98, part 2b).
+//! Landlock confinement of every run (#98, part 2b; #145).
 //!
-//! A read target's run may change nothing on the host but its own private run
-//! directory, and may execute nothing that is in it. The wrapper builds a
-//! Landlock ruleset for that before it forks and the child applies it just
+//! Every run is in a Landlock domain of its own with the signal scope: no
+//! process of the run can signal one outside it (its wrapper, the `sshd`
+//! session that serves the login, the run's `ssh-agent`, a wrapper queued for
+//! the lock), so none can stop or kill what enforces the run's deadline and
+//! sweeps after it. That needs the scopes of ABI 6 (Linux 6.12), and a kernel
+//! without them runs nothing.
+//!
+//! A read target's run is held to more: it may change nothing on the host but
+//! its own private run directory, and may execute nothing that is in it. The
+//! wrapper builds a ruleset before it forks and the child applies it just
 //! before `execve`, so the program and everything it starts run inside it.
 //!
 //! Landlock is used through raw `libc::syscall` calls with the constants and
@@ -10,8 +17,9 @@
 //! `libc` has some of them but not all, and the numbers must not depend on
 //! which `libc` release is in the lock file.
 //!
-//! The ruleset handles every right that changes the file system (and
-//! `EXECUTE`), and not the reading rights: a read run reads what its user can
+//! A write run's ruleset handles no right of the file system or the network:
+//! only the signal scope. A read run's ruleset handles every right that
+//! changes the file system (and `EXECUTE`), and not the reading rights: a read run reads what its user can
 //! read, as before. What it may do beyond that is a list of rules:
 //!
 //! * the private directory: everything but `EXECUTE`;
@@ -84,15 +92,16 @@ const HANDLED_FS: u64 = FS_EXECUTE
 /// to execute.
 const PRIVATE_FS: u64 = HANDLED_FS & !FS_EXECUTE;
 
-/// The version that added the scopes. From it the attribute is 24 bytes (a
-/// newer kernel accepts that size too).
-const ABI_SCOPES: u32 = 6;
-/// The version that added the network rights (a 16-byte attribute).
-const ABI_NET: u32 = 4;
-/// What a read run needs of the kernel: version 3, which has `TRUNCATE` (so
-/// that a program cannot empty a file it may not write) and `REFER` (so that
-/// it cannot move a file into a place it may write).
-const ABI_MIN: u32 = 3;
+/// What every run needs of the kernel: version 6, which added the scopes
+/// (the signal scope is what keeps a run from stopping or killing its
+/// wrapper). It also has everything a read run needs: `REFER` (2) and
+/// `TRUNCATE` (3), so that a program can neither move a file into a place it
+/// may write nor empty one it may not, and the network rights (4). From it
+/// the attribute is 24 bytes (a newer kernel accepts that size too).
+pub(super) const ABI_MIN: u32 = 6;
+
+/// The size of [`RulesetAttr`] the kernel is given: all three fields.
+const RULESET_ATTR_SIZE: usize = 24;
 
 /// The most entries of one directory on the way to the private directory that
 /// get an `EXECUTE` rule. `/`, `/run` and the like hold a few dozen; a
@@ -121,8 +130,8 @@ struct PathBeneathAttr {
 /// Why no ruleset was built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unavailable {
-    /// The kernel does not give the rights a read run needs (no Landlock, or
-    /// too old a version).
+    /// The kernel does not give what a run needs (no Landlock, or a version
+    /// before [`ABI_MIN`]).
     Kernel,
     /// The kernel can, but the ruleset could not be built whole: a syscall
     /// failed, or a directory held more entries than [`MAX_EXEC_ROOTS`].
@@ -172,45 +181,20 @@ pub(super) fn abi() -> u32 {
     u32::try_from(rc).unwrap_or(0)
 }
 
-/// The ruleset of a read target's run, built in the wrapper and never applied
-/// to it. `private` is the run's private directory, which must exist.
-/// `no_connect` also denies every outgoing TCP connection (it needs ABI 4);
-/// the main command of a run does not set it, a `prepare` command sets it
-/// unless the request marks it as allowed to connect. Where the kernel has
-/// scopes (ABI 6) the program also cannot signal processes outside the run
-/// (its wrapper, `sshd`) or reach abstract unix sockets outside it; an older
-/// kernel has no such thing, and that is no reason to refuse the run.
-pub(super) fn read_run(private: &Path, no_connect: bool) -> Result<Ruleset, Unavailable> {
-    let version = abi();
-    if version < ABI_MIN || (no_connect && version < ABI_NET) {
+/// A new ruleset with these handled rights and scopes, on a kernel of at
+/// least [`ABI_MIN`].
+fn create(attr: &RulesetAttr) -> Result<Ruleset, Unavailable> {
+    if abi() < ABI_MIN {
         return Err(Unavailable::Kernel);
     }
-    let attr = RulesetAttr {
-        handled_access_fs: HANDLED_FS,
-        handled_access_net: if no_connect { NET_CONNECT_TCP } else { 0 },
-        scoped: if version >= ABI_SCOPES {
-            SCOPE_SIGNAL | SCOPE_ABSTRACT_UNIX_SOCKET
-        } else {
-            0
-        },
-    };
-    // The kernel wants the size of the attribute it knows: 8 bytes for
-    // versions 1 to 3, 16 for 4 and 5, 24 from 6.
-    let size = if version >= ABI_SCOPES {
-        24
-    } else if version >= ABI_NET {
-        16
-    } else {
-        8
-    };
-    // SAFETY: `attr` is a valid `repr(C)` struct at least `size` bytes long
-    // (`size` is at most its own size); the call reads it and returns a
-    // descriptor or -1.
+    const _: () = assert!(std::mem::size_of::<RulesetAttr>() == RULESET_ATTR_SIZE);
+    // SAFETY: `attr` is a valid `repr(C)` struct of exactly the size given;
+    // the call reads it and returns a descriptor or -1.
     let fd = unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
-            &attr as *const RulesetAttr,
-            size as libc::c_long,
+            attr as *const RulesetAttr,
+            RULESET_ATTR_SIZE as libc::c_long,
             0 as libc::c_ulong,
         )
     };
@@ -219,7 +203,34 @@ pub(super) fn read_run(private: &Path, no_connect: bool) -> Result<Ruleset, Unav
         .filter(|fd| *fd >= 0)
         .ok_or(Unavailable::Incomplete)?;
     // SAFETY: the call returned a new descriptor that nothing else owns.
-    let ruleset = Ruleset(unsafe { OwnedFd::from_raw_fd(fd) });
+    Ok(Ruleset(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// The ruleset of a write target's run: the signal scope and nothing else,
+/// so the run may do on the host whatever its user may, but cannot signal a
+/// process outside it. Abstract unix sockets are not scoped: a write run may
+/// reach the services its user may, as without the ruleset.
+pub(super) fn write_run() -> Result<Ruleset, Unavailable> {
+    create(&RulesetAttr {
+        handled_access_fs: 0,
+        handled_access_net: 0,
+        scoped: SCOPE_SIGNAL,
+    })
+}
+
+/// The ruleset of a read target's run, built in the wrapper and never applied
+/// to it. `private` is the run's private directory, which must exist.
+/// `no_connect` also denies every outgoing TCP connection; the main command
+/// of a run does not set it, a `prepare` command sets it unless the request
+/// marks it as allowed to connect. The program cannot signal a process
+/// outside the run (its wrapper, `sshd`) or reach an abstract unix socket
+/// outside it either.
+pub(super) fn read_run(private: &Path, no_connect: bool) -> Result<Ruleset, Unavailable> {
+    let ruleset = create(&RulesetAttr {
+        handled_access_fs: HANDLED_FS,
+        handled_access_net: if no_connect { NET_CONNECT_TCP } else { 0 },
+        scoped: SCOPE_SIGNAL | SCOPE_ABSTRACT_UNIX_SOCKET,
+    })?;
 
     // Rules name places by what they are now. A link in the path to the
     // private directory would make the walk below miss the directory the

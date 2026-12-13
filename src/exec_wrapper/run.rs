@@ -280,7 +280,8 @@ pub struct Command<'a> {
     /// `HOME` is in the private directory (a read run), not the account's.
     pub private_home: bool,
     /// The ruleset the child applies to itself before it starts the program.
-    pub confine: Option<&'a Ruleset>,
+    /// Every command has one: at least the signal scope (#145).
+    pub confine: &'a Ruleset,
     /// The socket of the run's private `ssh-agent`, for the main command of a
     /// run with a git key.
     pub ssh_auth_sock: Option<&'a Path>,
@@ -325,10 +326,10 @@ pub fn spawn(
     }
     // The ruleset's descriptor stays open for the child to apply it (it is
     // close-on-exec, so the program never has it).
-    let keep = cmd.confine.map(Ruleset::raw_fd);
+    let keep = cmd.confine.raw_fd();
     let close_list: Vec<RawFd> = open_fds_above_2()
         .into_iter()
-        .filter(|fd| Some(*fd) != keep)
+        .filter(|fd| *fd != keep)
         .collect();
     let report_fd = report_w.as_raw_fd();
     #[cfg(test)]
@@ -551,7 +552,7 @@ struct ChildFds {
 unsafe fn child_exec(
     fds: &ChildFds,
     close_list: &[RawFd],
-    confine: Option<&Ruleset>,
+    confine: &Ruleset,
     cwd: *const libc::c_char,
     program: *const libc::c_char,
     argv: *const *const libc::c_char,
@@ -595,10 +596,8 @@ unsafe fn child_exec(
     // The confinement comes after no_new_privs, which Landlock needs, and
     // before the program is looked for or started, so that everything from
     // here on is inside it.
-    if let Some(ruleset) = confine {
-        if !ruleset.apply_in_child() {
-            fail(fds.report_fd, STAGE_CONFINE);
-        }
+    if !confine.apply_in_child() {
+        fail(fds.report_fd, STAGE_CONFINE);
     }
     if libc::chdir(cwd) != 0 {
         fail(fds.report_fd, STAGE_CHDIR);

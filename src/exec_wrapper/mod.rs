@@ -108,10 +108,10 @@ const MSG_RUNTIME_PROTECTED_HOST: &str = "the run user can reach a container run
 #[cfg(target_os = "linux")]
 const MSG_PROTECTED_OPEN: &str = "the run user can open a protected path: make it owned by another user, mode 0600 (or 0640 with a group the run user is not in)";
 #[cfg(target_os = "linux")]
-const MSG_CONFINE_KERNEL: &str = "the kernel does not give ferrowarden-exec the Landlock rights a read run needs (Linux 6.2 or later; 6.7 or later for prepare commands)";
+const MSG_CONFINE_KERNEL: &str = "the kernel does not give ferrowarden-exec the Landlock scopes every run needs (Linux 6.12 or later, with Landlock enabled)";
 #[cfg(target_os = "linux")]
 const MSG_CONFINE_INCOMPLETE: &str =
-    "ferrowarden-exec could not build the confinement of a read run on this host";
+    "ferrowarden-exec could not build the confinement of a run on this host";
 #[cfg(target_os = "linux")]
 const MSG_READS_CHANGEABLE: &str = "the run user could change something this read rule reads or runs (it, or a directory above it, is owned by or writable by the run user, its groups or its subordinate IDs): make them root's and not writable by those, or run the command as a write";
 #[cfg(target_os = "linux")]
@@ -708,18 +708,13 @@ mod linux {
         }
 
         let read = request.kind == TargetKind::Read;
-        // A read run is confined by Landlock, and a host whose kernel cannot
-        // do that is refused before anything is looked up or started. A
-        // `prepare` command that may not connect needs the network rights
-        // of version 4.
-        if read {
-            let abi = confine::abi();
-            let needs_net = request.prepare.iter().any(|p| !p.may_connect);
-            if abi < 3 || (needs_net && abi < 4) {
-                return Err(
-                    Refusal::new(ReasonCode::ConfinementUnavailable, MSG_CONFINE_KERNEL).into(),
-                );
-            }
+        // Every run is confined by Landlock (a read run's writes, and every
+        // run's signals), and a host whose kernel cannot do that is refused
+        // before anything is looked up or started.
+        if confine::abi() < confine::ABI_MIN {
+            return Err(
+                Refusal::new(ReasonCode::ConfinementUnavailable, MSG_CONFINE_KERNEL).into(),
+            );
         }
         // Every program is found before anything runs, so a command that is
         // not there refuses the run whole, not half way.
@@ -966,21 +961,22 @@ mod linux {
         failed_prepare: Option<u8>,
     }
 
-    /// The ruleset of the next command of a read run, none for a write run.
-    fn ruleset_for(plan: &Plan, no_connect: bool) -> Result<Option<confine::Ruleset>, Refusal> {
-        if !plan.read {
-            return Ok(None);
-        }
-        confine::read_run(plan.run_dir, no_connect)
-            .map(Some)
-            .map_err(|e| match e {
-                confine::Unavailable::Kernel => {
-                    Refusal::new(ReasonCode::ConfinementUnavailable, MSG_CONFINE_KERNEL)
-                }
-                confine::Unavailable::Incomplete => {
-                    Refusal::new(ReasonCode::ConfinementUnavailable, MSG_CONFINE_INCOMPLETE)
-                }
-            })
+    /// The ruleset of the next command: a read run's, or a write run's (which
+    /// ignores `no_connect`: a write run's commands may connect).
+    fn ruleset_for(plan: &Plan, no_connect: bool) -> Result<confine::Ruleset, Refusal> {
+        let built = if plan.read {
+            confine::read_run(plan.run_dir, no_connect)
+        } else {
+            confine::write_run()
+        };
+        built.map_err(|e| match e {
+            confine::Unavailable::Kernel => {
+                Refusal::new(ReasonCode::ConfinementUnavailable, MSG_CONFINE_KERNEL)
+            }
+            confine::Unavailable::Incomplete => {
+                Refusal::new(ReasonCode::ConfinementUnavailable, MSG_CONFINE_INCOMPLETE)
+            }
+        })
     }
 
     /// One command of a run: what to start and what is special to it.
@@ -999,7 +995,7 @@ mod linux {
         plan: &Plan,
         step: &Step,
         stdin: &[u8],
-        confine: Option<&confine::Ruleset>,
+        confine: &confine::Ruleset,
         write_deadline: &sys::Deadline,
         session: &mut run::Session,
     ) -> Result<run::RunOutcome, Refusal> {
@@ -1048,9 +1044,9 @@ mod linux {
         // nothing ran, so none may come after the first command has. One
         // ruleset serves every command it fits (a child applies it, the
         // wrapper keeps it).
-        let needs_closed = plan.request.prepare.iter().any(|p| !p.may_connect);
+        let needs_closed = plan.read && plan.request.prepare.iter().any(|p| !p.may_connect);
         let closed = if needs_closed {
-            ruleset_for(plan, true)?
+            Some(ruleset_for(plan, true)?)
         } else {
             None
         };
@@ -1068,10 +1064,9 @@ mod linux {
             let index = Some(u8::try_from(i).unwrap_or(u8::MAX));
             // A prepare command has no stdin, and may connect only if the
             // request says so.
-            let confine = if prepare.may_connect {
-                open.as_ref()
-            } else {
-                closed.as_ref()
+            let confine = match &closed {
+                Some(closed) if !prepare.may_connect => closed,
+                _ => &open,
             };
             let outcome = match run_command(
                 cfg,
@@ -1193,7 +1188,7 @@ mod linux {
                 ssh_auth_sock: agent.as_ref().map(agent::Agent::socket),
             },
             &plan.request.stdin,
-            open.as_ref(),
+            &open,
             write_deadline,
             session,
         );
