@@ -3087,11 +3087,25 @@ fn a_child_stuck_before_it_reports_does_not_outlast_a_closed_channel() {
 fn a_reader_that_stops_mid_frame_gets_nothing_after_the_partial_frame() {
     let h = host();
     let (r, w) = sys::pipe().unwrap();
+    // The stall must come inside a frame. A pipe takes data in pages, and a
+    // write that cannot start in the last one is refused whole, so with the
+    // default pipe of 16 pages the stall can fall between two frames, and
+    // there is then no partial frame to test. So the pipe holds one page, and
+    // the first frame is longer than that: `dd` writes 64 KiB at a time, and
+    // a write to an empty pipe is not read before it is in (or the pipe is
+    // full, a page or more), so the wrapper's first read, and its first
+    // frame, hold at least a page of output. That frame cannot fit, and it
+    // stops part-way.
+    // SAFETY: sysconf takes an integer and returns one.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+    // SAFETY: F_SETPIPE_SZ on a pipe descriptor that `w` keeps open.
+    let size = unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETPIPE_SZ, page as libc::c_int) };
+    assert_eq!(usize::try_from(size).ok(), Some(page));
     // The program answers SIGTERM, which comes when its write has stalled to
     // the run's deadline, by touching `done`.
     let done = h._tmp.path().join("released");
     let script = format!(
-        "trap 'touch {}; exit 0' TERM; while :; do head -c 100000 /dev/zero; done",
+        "trap 'touch {}; exit 0' TERM; dd if=/dev/zero bs=65536 2>/dev/null",
         done.display()
     );
     let mut req = h.sh(&script);
