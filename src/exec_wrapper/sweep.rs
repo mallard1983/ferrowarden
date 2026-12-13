@@ -153,6 +153,10 @@ struct Proc {
     /// parent and name were read. 0 for a process the scan has no use for
     /// the start time of (not of the run user).
     start: u64,
+    /// Inside the sweep's scope: true with no scope (`Config::sweep_scope`),
+    /// else whether the process's environment, read through the same
+    /// directory descriptor, holds the scope's entry.
+    in_scope: bool,
 }
 
 /// Where a process's chain of parents leads.
@@ -206,6 +210,7 @@ fn parse_status(text: &[u8]) -> Result<Proc, Incomplete> {
             comm,
             zombie,
             start: 0,
+            in_scope: true,
         }),
         _ => Err(Incomplete),
     }
@@ -337,7 +342,22 @@ fn some_task_alive(root: &Path, pid: u32) -> Result<bool, Incomplete> {
 /// is read through one open `/proc/PID` directory, so the uid, parent, name
 /// and start time of an entry are of one process. `bool`: some process ended
 /// before it could be read through (see [`Pass::vanished`]).
-fn scan(root: &Path, uid: u32) -> Result<(HashMap<u32, Proc>, bool), Incomplete> {
+///
+/// With a `scope` (the tests' sweep, `Config::sweep_scope`), each process's
+/// environment is read first, through the same directory, and only a process
+/// whose environment holds the scope's entry counts when it vanishes. The
+/// tests run in parallel as one user, and the processes of the other tests
+/// start and end all the time: counting them would keep every pass from
+/// being quiet. A process that ends before its environment can be read
+/// cannot be told to be in the scope, so a scoped scan does not count it;
+/// the made-up `/proc` tests, which have no scope, cover that rule, as they
+/// cover the dead (see [`leftovers`]). The real sweep has no scope and is
+/// unchanged by this.
+fn scan(
+    root: &Path,
+    uid: u32,
+    scope: Option<&[u8]>,
+) -> Result<(HashMap<u32, Proc>, bool), Incomplete> {
     let mut all = HashMap::new();
     let mut vanished = false;
     for entry in fs::read_dir(root).map_err(|_| Incomplete)? {
@@ -354,28 +374,38 @@ fn scan(root: &Path, uid: u32) -> Result<(HashMap<u32, Proc>, bool), Incomplete>
             continue;
         };
         // A process that ended before its directory could be opened cannot
-        // be attributed to anyone, so it counts (see `Pass::vanished`).
+        // be attributed to anyone, so it counts (see `Pass::vanished`),
+        // except in a scoped scan (see above).
         let Some(dir) = open_proc_dir(root, pid)? else {
-            vanished |= vanish_counts(None, uid);
+            vanished |= scope.is_none() && vanish_counts(None, uid);
             continue;
         };
         // Read while the process is still there: once it has ended, its
         // directory's owner can no longer be read.
         let owner = dir_owner(&dir);
+        let in_scope = match scope {
+            None => true,
+            Some(entry) => in_scope(&dir, entry),
+        };
         let Some(status) = read_at(&dir, c"status")? else {
             // Ended since the directory was opened: it spoils the pass unless
-            // it is known to have been another user's.
-            vanished |= vanish_counts(owner, uid);
+            // it is known to have been another user's (or, scoped, unless it
+            // is not known to have been in the scope).
+            vanished |= match scope {
+                None => vanish_counts(owner, uid),
+                Some(_) => in_scope,
+            };
             continue;
         };
         let mut p = parse_status(&status)?;
+        p.in_scope = in_scope;
         if p.zombie {
             // A dead leader with live threads is a live group.
             p.zombie = !some_task_alive(root, pid)?;
         }
         if p.uid == uid {
             let Some(stat) = read_at(&dir, c"stat")? else {
-                vanished = true;
+                vanished |= in_scope;
                 continue;
             };
             p.start = parse_start(&stat)?;
@@ -385,12 +415,12 @@ fn scan(root: &Path, uid: u32) -> Result<(HashMap<u32, Proc>, bool), Incomplete>
     Ok((all, vanished))
 }
 
-/// Whether the process's environment holds exactly `entry` (`NAME=value`).
-/// Used only by the tests' scoped sweep.
-fn has_env_entry(root: &Path, pid: u32, entry: &[u8]) -> bool {
-    fs::read(root.join(pid.to_string()).join("environ"))
-        .map(|env| env.split(|b| *b == 0).any(|e| e == entry))
-        .unwrap_or(false)
+/// Whether the environment of an opened `/proc/PID` holds exactly `entry`
+/// (`NAME=value`). Used only by the tests' scoped sweep. One that cannot be
+/// read (the process has ended, or is another user's or not dumpable) is
+/// "no".
+fn in_scope(dir: &OwnedFd, entry: &[u8]) -> bool {
+    matches!(read_at(dir, c"environ"), Ok(Some(env)) if env.split(|b| *b == 0).any(|e| e == entry))
 }
 
 /// The first 15 bytes of a `comm`: the kernel's limit, which is all a `Name:`
@@ -446,7 +476,7 @@ pub(super) fn parent_is_session_root(cfg: &Config, uid: u32, me: u32) -> bool {
 /// gave this process there).
 pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incomplete> {
     let root = cfg.proc_root.as_path();
-    let (all, vanished) = scan(root, uid)?;
+    let (all, vanished) = scan(root, uid, cfg.sweep_scope.as_deref())?;
 
     let is_session_root = |pid: u32| session_root(&all, uid, pid);
     // A wrapper: a process of the run user that has this process's name.
@@ -640,12 +670,7 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
             }
             Reach::Me | Reach::Nowhere => false,
         };
-        if exempt
-            || !cfg
-                .sweep_scope
-                .as_ref()
-                .is_none_or(|entry| has_env_entry(root, pid, entry))
-        {
+        if exempt || !p.in_scope {
             continue;
         }
         out.push(Leftover {
