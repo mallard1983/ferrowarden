@@ -3,7 +3,9 @@
 //! that failed). Everything the child runs is a raw libc call on memory made
 //! before the fork, because the tests' process has other threads.
 //!
-//! A kernel without the rights a test needs skips that test (it says so).
+//! The tests need what the wrapper needs: Landlock ABI 6 (Linux 6.12). On an
+//! older kernel `the_kernel_gives_what_every_run_needs` says so, and the
+//! tests that build a ruleset fail with it.
 
 use std::ffi::CString;
 use std::fs;
@@ -116,13 +118,76 @@ fn connect_to(port: u16) -> i32 {
     e
 }
 
-fn skip(what: &str) -> bool {
-    let a = abi();
-    if a < 4 {
-        eprintln!("skipped: {what} needs Landlock ABI 4, this kernel has {a}");
-        return true;
+/// 0 when `sig` was sent to `pid`, else the errno.
+fn signal(pid: libc::pid_t, sig: libc::c_int) -> i32 {
+    // SAFETY: one kill(2).
+    if unsafe { libc::kill(pid, sig) } == 0 {
+        0
+    } else {
+        errno()
     }
-    false
+}
+
+/// In a confined child: forks a grandchild that waits, kills it, and gives
+/// 0 when the kill worked and the grandchild died of it, else the errno or
+/// 255. Only libc calls.
+fn kill_own_child() -> i32 {
+    // SAFETY: fork; the grandchild only pauses until it is killed.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return errno();
+    }
+    if pid == 0 {
+        loop {
+            // SAFETY: waits for a signal.
+            unsafe { libc::pause() };
+        }
+    }
+    let sent = signal(pid, libc::SIGKILL);
+    let mut status = 0;
+    // SAFETY: waits for our own child.
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    if sent != 0 {
+        return sent;
+    }
+    if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL {
+        0
+    } else {
+        255
+    }
+}
+
+/// A process outside every run (the tests' own child), standing in for the
+/// wrapper, `sshd` and the `ssh-agent`, and the leader of a process group of
+/// its own. Killed when dropped.
+struct Outsider(std::process::Child);
+
+impl Outsider {
+    fn start() -> Self {
+        use std::os::unix::process::CommandExt;
+        Self(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn pid(&self) -> libc::pid_t {
+        self.0.id() as libc::pid_t
+    }
+
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Outsider {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 #[test]
@@ -132,32 +197,87 @@ fn the_abi_is_a_small_number_or_nothing() {
 }
 
 #[test]
+fn the_kernel_gives_what_every_run_needs() {
+    // Not a property of the code: of the machine running the tests. The
+    // wrapper runs nothing below ABI 6, and neither can most of its tests.
+    let a = abi();
+    assert!(
+        a >= ABI_MIN,
+        "this kernel has Landlock ABI {a}; ferrowarden-exec and its tests need {ABI_MIN} (Linux 6.12, Landlock enabled)"
+    );
+}
+
+#[test]
 fn a_kernel_below_the_needed_abi_is_unavailable_and_the_rest_is_not() {
     let (_tmp, run) = private();
     let a = abi();
-    // The kernel decision first: below ABI 3 nothing is built, and a
-    // no-connect run needs ABI 4.
-    let plain = read_run(&run, false);
-    let no_connect = read_run(&run, true);
-    if a < 3 {
-        assert_eq!(plain.err(), Some(Unavailable::Kernel));
-    } else {
-        // The private directory is in a small directory of `/tmp`, so
-        // building the ruleset is not what fails here.
-        assert!(plain.is_ok(), "ABI {a}: {:?}", plain.err());
-    }
-    if a < 4 {
-        assert_eq!(no_connect.err(), Some(Unavailable::Kernel));
-    } else {
-        assert!(no_connect.is_ok(), "ABI {a}: {:?}", no_connect.err());
+    // Below ABI 6 nothing is built, for either kind of run.
+    let built = [
+        read_run(&run, false).err(),
+        read_run(&run, true).err(),
+        write_run().err(),
+    ];
+    for err in built {
+        if a < ABI_MIN {
+            assert_eq!(err, Some(Unavailable::Kernel));
+        } else {
+            // The private directory is in a small directory of `/tmp`, so
+            // building the ruleset is not what fails here.
+            assert_eq!(err, None, "ABI {a}");
+        }
     }
 }
 
 #[test]
-fn writing_outside_the_private_directory_is_denied_and_inside_it_works() {
-    if skip("a read run") {
-        return;
+fn no_run_can_signal_a_process_outside_it_and_each_can_signal_its_own() {
+    // The heart of #145: the program cannot stop or kill its wrapper or the
+    // `sshd` session, whichever kind of run it is.
+    let (_tmp, run) = private();
+    for (kind, rs) in [
+        ("read", read_run(&run, false).unwrap()),
+        ("write", write_run().unwrap()),
+    ] {
+        let mut outside = Outsider::start();
+        let pid = outside.pid();
+        for sig in [libc::SIGSTOP, libc::SIGKILL, libc::SIGTERM, 0] {
+            assert_eq!(
+                confined(&rs, || signal(pid, sig)),
+                libc::EPERM,
+                "a {kind} run sent signal {sig} outside"
+            );
+        }
+        // A whole process group is no way round it either (the outsider
+        // leads a group that has only processes outside the run): the kernel
+        // sends to none of them.
+        assert_eq!(
+            confined(&rs, || signal(-pid, libc::SIGKILL)),
+            libc::EPERM,
+            "a {kind} run signalled a group outside"
+        );
+        assert!(outside.alive(), "a {kind} run ended a process outside");
+        assert_eq!(
+            confined(&rs, kill_own_child),
+            0,
+            "a {kind} run could not end its own child"
+        );
     }
+}
+
+#[test]
+fn a_write_run_restricts_no_file_and_no_connection() {
+    let (tmp, _run) = private();
+    let outside = tmp.path().join("outside");
+    let path = c(&outside);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let rs = write_run().unwrap();
+    assert_eq!(confined(&rs, || write_open(&path)), 0);
+    assert!(outside.exists());
+    assert_eq!(confined(&rs, || connect_to(port)), 0);
+}
+
+#[test]
+fn writing_outside_the_private_directory_is_denied_and_inside_it_works() {
     let (tmp, run) = private();
     let outside = c(&tmp.path().join("outside"));
     let inside = c(&run.join("inside"));
@@ -170,9 +290,6 @@ fn writing_outside_the_private_directory_is_denied_and_inside_it_works() {
 
 #[test]
 fn the_other_ways_to_change_a_file_outside_are_denied_too() {
-    if skip("a read run") {
-        return;
-    }
     let (tmp, run) = private();
     let existing = tmp.path().join("existing");
     fs::write(&existing, "x").unwrap();
@@ -222,9 +339,6 @@ fn the_other_ways_to_change_a_file_outside_are_denied_too() {
 
 #[test]
 fn reading_stays_unrestricted() {
-    if skip("a read run") {
-        return;
-    }
     let (tmp, run) = private();
     let file = tmp.path().join("readable");
     fs::write(&file, "x").unwrap();
@@ -244,9 +358,6 @@ fn reading_stays_unrestricted() {
 
 #[test]
 fn a_program_in_the_private_directory_cannot_be_executed_and_a_system_one_can() {
-    if skip("a read run") {
-        return;
-    }
     let (_tmp, run) = private();
     let copy = run.join("true");
     fs::copy("/bin/true", &copy).unwrap();
@@ -277,9 +388,6 @@ fn a_program_in_the_private_directory_cannot_be_executed_and_a_system_one_can() 
 
 #[test]
 fn dev_null_can_be_written() {
-    if skip("a read run") {
-        return;
-    }
     let (_tmp, run) = private();
     let null = cs("/dev/null");
     let rs = read_run(&run, false).unwrap();
@@ -288,9 +396,6 @@ fn dev_null_can_be_written() {
 
 #[test]
 fn no_connect_denies_a_tcp_connection_and_without_it_the_connection_works() {
-    if skip("no_connect") {
-        return;
-    }
     let (_tmp, run) = private();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -302,9 +407,6 @@ fn no_connect_denies_a_tcp_connection_and_without_it_the_connection_works() {
 
 #[test]
 fn a_directory_with_too_many_entries_on_the_way_is_incomplete() {
-    if skip("a read run") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     for i in 0..=MAX_EXEC_ROOTS {
         fs::write(tmp.path().join(format!("f{i}")), "").unwrap();
@@ -316,9 +418,6 @@ fn a_directory_with_too_many_entries_on_the_way_is_incomplete() {
 
 #[test]
 fn a_private_directory_that_is_not_there_is_incomplete() {
-    if skip("a read run") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     assert_eq!(
         read_run(&tmp.path().join("nothing"), false).err(),

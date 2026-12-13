@@ -783,6 +783,39 @@ async fn a_read_run_cannot_write_outside_its_directory_and_a_write_run_can() {
     assert!(!listing.contains(denied.rsplit('/').next().unwrap()), "{j}");
 }
 
+/// #145: a run's program cannot signal its wrapper or the `sshd` process that
+/// serves the login (so it cannot stop or kill what enforces its deadline),
+/// on the read target or the write target, and it can still end a child of
+/// its own. `fw-signal` uses signal 0, which only checks permission.
+#[tokio::test]
+async fn no_run_can_signal_its_wrapper_or_sshd() {
+    let Some(env) = Env::load().await else { return };
+    let read = format!("e2e-sig-ro-{}", unique());
+    let write = format!("e2e-sig-rw-{}", unique());
+    env.target(
+        &read,
+        false,
+        json!([{ "allow": "fw-signal", "kind": "read", "reads": [WORK] }]),
+        json!({}),
+    )
+    .await;
+    env.target(&write, true, json!([{ "allow": "fw-signal" }]), json!({}))
+        .await;
+    let expected = "wrapper=refused\nsshd=refused\nown=143\n";
+
+    let (status, j, _) = env
+        .exec(&json!({ "target": read, "argv": ["fw-signal"] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["stdout"], expected, "the read run: {j}");
+
+    let (status, j, _) = env
+        .exec_approved(json!({ "target": write, "argv": ["fw-signal"] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["stdout"], expected, "the write run: {j}");
+}
+
 /// The protected path of a target is a path that its run user cannot open:
 /// the setup of the host (root, mode 0600) lets runs through and the file's
 /// content stays out of the output, while a protected path the user can open

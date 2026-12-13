@@ -679,6 +679,35 @@ fn api_follows_the_file_name() {
     );
 }
 
+/// Makes a stream socket file at `path` that never listens, so a connect to
+/// it is refused whoever holds the socket.
+fn bind_without_listening(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un is valid; the path is copied in only if it
+    // fits with its NUL, and the descriptor is closed before returning.
+    unsafe {
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        assert!(
+            bytes.len() < addr.sun_path.len(),
+            "path too long for a socket"
+        );
+        for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+            *dst = *src as libc::c_char;
+        }
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket");
+        let rc = libc::bind(
+            fd,
+            std::ptr::addr_of!(addr).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        );
+        libc::close(fd);
+        assert_eq!(rc, 0, "bind");
+    }
+}
+
 #[test]
 fn unreachable_paths_are_skipped() {
     let dir = tempfile::tempdir().unwrap();
@@ -687,9 +716,12 @@ fn unreachable_paths_are_skipped() {
     let regular = dir.path().join("docker.sock");
     fs::write(dir.path().join("file"), b"x").unwrap();
     fs::write(&regular, b"x").unwrap();
-    // A socket file nobody listens on any more.
+    // A socket file nobody listens on: bound, never listening. (A listener
+    // that is bound and dropped is not enough while other tests run: one that
+    // forks in between hands the listening socket to its child, which keeps
+    // it open, and a connect then succeeds.)
     let stale = dir.path().join("podman.sock");
-    drop(UnixListener::bind(&stale).unwrap());
+    bind_without_listening(&stale);
     let nu = net_unix_file(dir.path(), &[]);
     let got = reachable(my_uid(), &[missing, under_file, regular, stale], &nu, SHORT).unwrap();
     assert!(got.is_empty());
