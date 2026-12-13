@@ -283,6 +283,18 @@ pub struct SshConfig {
     /// those targets last until the next start.
     /// `FERROWARDEN_SSH__TARGETS_FILE`.
     pub targets_file: Option<PathBuf>,
+    /// The ML-DSA-87 private key (PKCS#8 DER) that signs the install tickets
+    /// of `POST /v1/ssh/write-file` (`src/ssh/install_key.rs`). Default:
+    /// `install_key.pk8` in the directory of `keys_file`, made at the first
+    /// start if it is not there; with neither set there is no key, and
+    /// write-file is unavailable. The hosts hold its public half.
+    /// `FERROWARDEN_SSH__INSTALL_KEY_FILE`.
+    pub install_key_file: Option<PathBuf>,
+    /// The file of the paths `write-file` has put secrets in (`ssh_written.json`
+    /// by default, beside `keys_file`; in memory only without one): they
+    /// become protected paths of every target of the host
+    /// (`src/ssh/written.rs`). `FERROWARDEN_SSH__WRITTEN_FILE`.
+    pub written_file: Option<PathBuf>,
     /// Targets defined here, `[[ssh.targets]]`, for a deployment from code.
     /// The admin API lists them and cannot change or delete them.
     pub targets: Vec<crate::ssh::targets::TargetSpec>,
@@ -1683,6 +1695,7 @@ pub enum Store {
     Approvers,
     LocalAccounts,
     SshTargets,
+    SshWritten,
 }
 
 impl Config {
@@ -1890,6 +1903,31 @@ impl Config {
                 "ssh.targets_file".to_string(),
                 path,
             ));
+        }
+        // The paths write-file has put secrets in, and its lock.
+        if let Some(path) = crate::ssh::written::store_path(
+            self.ssh.written_file.as_deref(),
+            self.keys_file.as_deref(),
+        ) {
+            if let Ok(lock) = crate::keys::lock_path(&path) {
+                files.push((
+                    Some(Store::SshWritten),
+                    "the lock of the SSH written-paths file".to_string(),
+                    lock,
+                ));
+            }
+            files.push((
+                Some(Store::SshWritten),
+                "ssh.written_file".to_string(),
+                path,
+            ));
+        }
+        // The key that signs install tickets.
+        if let Some(path) = crate::ssh::install_key::store_path(
+            self.ssh.install_key_file.as_deref(),
+            self.keys_file.as_deref(),
+        ) {
+            files.push((None, "ssh.install_key_file".to_string(), path));
         }
         if let Some(keys) = self.keys_file.as_deref() {
             let dir = keys
@@ -2167,6 +2205,10 @@ impl Config {
                 self.ssh.targets_file.as_deref(),
                 self.keys_file.as_deref(),
             ),
+            crate::ssh::written::store_path(
+                self.ssh.written_file.as_deref(),
+                self.keys_file.as_deref(),
+            ),
         ];
         let mut locks = Vec::new();
         for path in paths.into_iter().flatten() {
@@ -2175,7 +2217,7 @@ impl Config {
             }
             let lock = crate::keys::lock_path(&path)
                 .and_then(|lock_path| {
-                    // data-inventory: approvers-lock, ui-accounts-lock, ssh-targets-lock
+                    // data-inventory: approvers-lock, ui-accounts-lock, ssh-targets-lock, ssh-written-lock
                     std::fs::OpenOptions::new()
                         .read(true)
                         .write(true)

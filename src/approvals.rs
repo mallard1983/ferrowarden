@@ -562,10 +562,51 @@ pub struct SshDetail {
     /// The plan the approval is bound to: a one-shot of a `bind_file` rule
     /// only.
     pub plan: Option<PlanShown>,
+    /// Set for `POST /v1/ssh/write-file`: the approval is for writing one
+    /// file, not for running a command (`rule_index` is 0, `rule` empty and
+    /// `program` `write-file`, and there is no argv). Always a one-shot.
+    pub write_file: Option<WriteFileShown>,
+}
+
+/// What an approver sees of a write-file request (issue #18): where the file
+/// goes, who gets it, and the template as the agent sent it: the
+/// `{{vault:...}}` placeholders are there, and never a value. Shown on the
+/// surfaces where `argv` is shown, and in no event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteFileShown {
+    /// The absolute path the file is written to.
+    pub path: String,
+    /// `0600`, or `0640` when the path's `write_paths` entry has a group.
+    pub mode: &'static str,
+    /// The group of the file: none means `root:root`.
+    pub group: Option<String>,
+    /// The whole template as sent: an approver must be able to read all of
+    /// what they approve, so it is never cut (it is at most 1 MiB, which the
+    /// request was already held to).
+    pub template: String,
+    /// The length of the template as sent, in bytes.
+    pub template_bytes: usize,
+    /// The names of the credentials the template uses (not the target's key).
+    pub credentials: Vec<String>,
+}
+
+impl WriteFileShown {
+    /// The JSON of the admin API (`write_file` of an approval's `ssh`).
+    fn to_json(&self) -> Value {
+        json!({
+            "path": self.path,
+            "mode": self.mode,
+            "group": self.group,
+            "template": self.template,
+            "template_bytes": self.template_bytes,
+            "credentials": self.credentials,
+        })
+    }
 }
 
 impl SshDetail {
-    /// The same without the argv and the plan: what a grant keeps.
+    /// The same without the argv and the plan: what a grant keeps. A
+    /// write-file detail is never part of a grant, so it is kept whole.
     pub fn without_argv(&self) -> Self {
         Self {
             argv: None,
@@ -608,6 +649,9 @@ impl SshDetail {
         }
         if let Some(plan) = &self.plan {
             body["plan"] = plan.to_json();
+        }
+        if let Some(shown) = &self.write_file {
+            body["write_file"] = shown.to_json();
         }
         body
     }
@@ -3639,6 +3683,11 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
             .detail("write_rule", ssh.write_rule)
             .detail("max_minutes", v.max_minutes)
             .detail("one_shot", v.is_one_shot());
+        // A file to write: said so, and nothing of it (the path and the
+        // template are for the approver's page).
+        if ssh.write_file.is_some() {
+            event = event.detail("write_file", true);
+        }
         if let Some(profile) = &ssh.profile {
             event = event.detail_str("profile", profile);
         }

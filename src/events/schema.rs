@@ -98,12 +98,13 @@ pub enum Action {
     SshTargetDelete,
     SshExec,
     SshTargetLoaded,
+    SshWriteFile,
 }
 
 impl Action {
     /// Every action, in the order the audit view lists them. Keep in step
     /// with the enum: the `all_actions_are_listed` test counts the variants.
-    pub const ALL: [Action; 53] = [
+    pub const ALL: [Action; 54] = [
         Action::Forward,
         Action::CredentialsList,
         Action::AgentAuth,
@@ -157,6 +158,7 @@ impl Action {
         Action::SshTargetDelete,
         Action::SshExec,
         Action::SshTargetLoaded,
+        Action::SshWriteFile,
     ];
 
     /// The action whose wire name (`as_str`) is `name`.
@@ -219,13 +221,14 @@ impl Action {
             Action::SshTargetDelete => "ssh_target_delete",
             Action::SshTargetLoaded => "ssh_target_loaded",
             Action::SshExec => "ssh_exec",
+            Action::SshWriteFile => "ssh_write_file",
         }
     }
 
     /// ECS `event.category`.
     fn category(self) -> &'static str {
         match self {
-            Action::SshExec => "process",
+            Action::SshExec | Action::SshWriteFile => "process",
             Action::Forward
             | Action::CredentialsList
             | Action::RequestRejected
@@ -348,6 +351,7 @@ impl Action {
             Action::SshTargetDelete => "SSH target removal",
             Action::SshTargetLoaded => "SSH target of the configuration file",
             Action::SshExec => "SSH command",
+            Action::SshWriteFile => "SSH file write",
         }
     }
 
@@ -407,6 +411,7 @@ impl Action {
             Action::SshTargetDelete => "SSH target removed",
             Action::SshTargetLoaded => "SSH target loaded from the configuration file",
             Action::SshExec => "SSH command ran",
+            Action::SshWriteFile => "SSH file written",
         }
     }
 }
@@ -512,12 +517,18 @@ pub enum Reason {
     SshRuleNeedsWriteKey,
     SshRefused,
     SshFailed,
+    SshWriteUnavailable,
+    SshWriteNotAllowed,
+    SshWriteNeedsWriteKey,
+    SshWriteLimit,
+    SshWriteRefused,
+    SshWriteUnknown,
 }
 
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 71] = [
+    pub const ALL: [Reason; 77] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -589,6 +600,12 @@ impl Reason {
         Reason::SshRuleNeedsWriteKey,
         Reason::SshRefused,
         Reason::SshFailed,
+        Reason::SshWriteUnavailable,
+        Reason::SshWriteNotAllowed,
+        Reason::SshWriteNeedsWriteKey,
+        Reason::SshWriteLimit,
+        Reason::SshWriteRefused,
+        Reason::SshWriteUnknown,
     ];
 
     /// The wire code (`event.reason`), the same text serde writes.
@@ -665,6 +682,12 @@ impl Reason {
             Reason::SshRuleNeedsWriteKey => "ssh_rule_needs_write_key",
             Reason::SshRefused => "ssh_refused",
             Reason::SshFailed => "ssh_failed",
+            Reason::SshWriteUnavailable => "ssh_write_unavailable",
+            Reason::SshWriteNotAllowed => "ssh_write_not_allowed",
+            Reason::SshWriteNeedsWriteKey => "ssh_write_needs_write_key",
+            Reason::SshWriteLimit => "ssh_write_limit",
+            Reason::SshWriteRefused => "ssh_write_refused",
+            Reason::SshWriteUnknown => "ssh_write_unknown",
         }
     }
 
@@ -708,6 +731,7 @@ impl Reason {
                 | Reason::ProtectedContainer
                 | Reason::SshNoRule
                 | Reason::SshRefused
+                | Reason::SshWriteNotAllowed
         )
     }
 
@@ -805,6 +829,16 @@ impl Reason {
             }
             Reason::SshRefused => "the wrapper on the target ran nothing",
             Reason::SshFailed => "the SSH run could not be made or finished",
+            Reason::SshWriteUnavailable => {
+                "writing a file is not available: no key to sign the install ticket with, or the written paths cannot be recorded"
+            }
+            Reason::SshWriteNotAllowed => "no write_paths entry of the SSH target covers the path",
+            Reason::SshWriteNeedsWriteKey => {
+                "the key of the SSH target is a read key, and a file can only be written through a write target"
+            }
+            Reason::SshWriteLimit => "the host has as many written paths as it may have",
+            Reason::SshWriteRefused => "the host's installer refused the file",
+            Reason::SshWriteUnknown => "whether the file was written is not known",
         }
     }
 }
@@ -885,6 +919,12 @@ impl From<&FerroError> for Reason {
             FerroError::SshPlaceholderInArgv => Reason::InvalidRequest,
             FerroError::SshRefused { .. } => Reason::SshRefused,
             FerroError::SshFailed(_) => Reason::SshFailed,
+            FerroError::SshWriteUnavailable(_) => Reason::SshWriteUnavailable,
+            FerroError::SshWriteNotAllowed(_) => Reason::SshWriteNotAllowed,
+            FerroError::SshWriteNeedsWriteKey(_) => Reason::SshWriteNeedsWriteKey,
+            FerroError::SshWriteLimit(_) => Reason::SshWriteLimit,
+            FerroError::SshWriteRefused(_) => Reason::SshWriteRefused,
+            FerroError::SshWriteUnknown(_) => Reason::SshWriteUnknown,
             FerroError::Config(_) => Reason::InternalError,
             FerroError::UnlockEndpointDisabled => Reason::InvalidRequest,
             FerroError::InvalidRequest(_) => Reason::InvalidRequest,
@@ -1078,7 +1118,7 @@ impl SecurityEvent {
         let action = self.event.action;
         let denied = self.event.reason.is_some_and(Reason::is_denial);
         self.event.types = match action {
-            Action::Forward | Action::SshExec => {
+            Action::Forward | Action::SshExec | Action::SshWriteFile => {
                 if denied {
                     vec!["access", "denied"]
                 } else {

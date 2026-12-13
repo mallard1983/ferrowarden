@@ -2974,6 +2974,7 @@ async fn a_target_of_the_configuration_file_can_open_an_approval_right_after_sta
             makes_bind_file: None,
         }],
         protected_paths: vec![],
+        write_paths: Vec::new(),
         profiles: Default::default(),
     };
     let (app, state) = local_app(move |c| {
@@ -2981,6 +2982,8 @@ async fn a_target_of_the_configuration_file_can_open_an_approval_right_after_sta
         c.ssh = crate::config::SshConfig {
             targets_file: None,
             targets: vec![spec],
+            install_key_file: None,
+            written_file: None,
         };
     })
     .await;
@@ -3368,6 +3371,7 @@ async fn setup_disabled() -> Setup {
             serde_json::from_value(json!({ "allow": "bash -c **" })).unwrap(),
         ],
         protected_paths: vec![],
+        write_paths: Vec::new(),
         profiles: Default::default(),
     };
     let (app, state) = local_app(move |c| {

@@ -920,12 +920,15 @@ fn configured(key: &PublicKey) -> impl FnOnce(&mut Config) {
         profile: None,
         rules: vec![],
         protected_paths: vec![],
+        write_paths: Vec::new(),
         profiles: Default::default(),
     };
     move |c: &mut Config| {
         c.ssh = SshConfig {
             targets_file: None,
             targets: vec![spec],
+            install_key_file: None,
+            written_file: None,
         };
     }
 }
@@ -1538,7 +1541,7 @@ async fn the_change_event_of_the_largest_policy_with_profiles_fits_one_datagram(
     assert!(largest > 0 && largest < 64, "{largest}");
     let e = fits(largest + 1).unwrap_err();
     assert!(
-        e.contains("rules, protected_paths and profiles take")
+        e.contains("rules, protected_paths, profiles and write_paths take")
             && e.contains("more than a target may"),
         "{e}"
     );
@@ -1605,6 +1608,7 @@ fn with_a_refused_rule(key: &PublicKey) -> impl FnOnce(&mut Config) {
         profile: None,
         rules: vec![],
         protected_paths: vec![],
+        write_paths: Vec::new(),
         profiles: Default::default(),
     };
     refused.rules = vec![
@@ -1620,6 +1624,8 @@ fn with_a_refused_rule(key: &PublicKey) -> impl FnOnce(&mut Config) {
         c.ssh = SshConfig {
             targets_file: None,
             targets: vec![refused, fine],
+            install_key_file: None,
+            written_file: None,
         };
     }
 }

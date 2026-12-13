@@ -303,7 +303,11 @@ gen_ssh_keys() {
 gen_install_key() {
     $COMPOSE --profile setup run --rm install-key-gen
     chmod 644 "$SECRETS_DIR/test_install_key.pub"
-    chmod 600 "$SECRETS_DIR/test_install_key"
+    # Readable by the container's user, as every secret of this stack is: Docker
+    # mounts a file secret with the host's owner and mode, and Ferrowarden (uid
+    # 999) signs install tickets with this one (`ssh.install_key_file`). A
+    # disposable test key, like the SSH keys beside it.
+    chmod 644 "$SECRETS_DIR/test_install_key"
 }
 
 setup_kv() {

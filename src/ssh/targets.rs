@@ -94,6 +94,8 @@ const MAX_KEY_ITEM_LEN: usize = 128;
 const MAX_PIN_LEN: usize = 8192;
 /// The port a target has when none is given.
 pub const DEFAULT_PORT: u16 = 22;
+/// The most `write_paths` entries a target has.
+pub const MAX_WRITE_PATHS: usize = 16;
 
 fn default_port() -> u16 {
     DEFAULT_PORT
@@ -139,6 +141,82 @@ impl Source {
     }
 }
 
+/// One directory a target lets `POST /v1/ssh/write-file` write under (#18),
+/// and the group the files there are given. The host's `install.conf` has
+/// the same entry, and checks it again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WritePath {
+    /// An absolute path: the directory, or a file, a request may write at or
+    /// under. The same rules as a ticket's path ([`super::ticket::valid_path`]).
+    pub path: String,
+    /// Left out, the file is `root:root` 0600; with a group, `root:<group>`
+    /// 0640. `null` is rejected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::policy::some_not_null"
+    )]
+    pub group: Option<String>,
+}
+
+/// Check a list of `write_paths`, naming the entry of one that fails.
+pub fn check_write_paths(list: &[WritePath]) -> Result<(), String> {
+    if list.len() > MAX_WRITE_PATHS {
+        return Err(format!(
+            "write_paths has more than {MAX_WRITE_PATHS} entries"
+        ));
+    }
+    for (i, w) in list.iter().enumerate() {
+        if !super::ticket::valid_path(&w.path) || w.path.chars().any(char::is_control) {
+            return Err(format!(
+                "write_paths[{i}]: path must be an absolute path with no empty, '.' or '..' component, no control character, and not '/'"
+            ));
+        }
+        if let Some(group) = &w.group {
+            if !valid_group(group) {
+                return Err(format!(
+                    "write_paths[{i}]: group is a group name of at most {} characters: lower-case letters, digits, '_' and '-', not starting with a digit or '-'",
+                    super::ticket::MAX_GROUP
+                ));
+            }
+        }
+        if list[..i].iter().any(|other| other.path == w.path) {
+            return Err(format!(
+                "write_paths[{i}]: repeats the path of an earlier entry"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A group name in the portable form: `[a-z_][a-z0-9_-]*`, at most
+/// [`super::ticket::MAX_GROUP`] bytes.
+fn valid_group(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let first_ok = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b == b'_');
+    first_ok
+        && name.len() <= super::ticket::MAX_GROUP
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// Whether `path` can be a protected path as it is written: a pattern that
+/// reads as exactly itself ([`Target::with_written`]).
+pub fn check_literal_path(path: &str) -> Result<(), String> {
+    PathPattern::parse(path).map(|_| ())
+}
+
+/// Does the directory (or file) `base` cover `path`: the same path, or `path`
+/// lies below it, by whole components (`/srv/a` does not cover `/srv/ab`)?
+fn covers(base: &str, path: &str) -> bool {
+    path == base
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// A target as someone writes it: `[[ssh.targets]]`, the body of
 /// `POST /v1/admin/ssh/targets`, an entry of the targets file. Nothing here
 /// is trusted until [`Target::from_spec`] has checked it.
@@ -172,6 +250,10 @@ pub struct TargetSpec {
     /// environment. (Not to be confused with `profile`, the crypto profile.)
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileSpec>,
+    /// Where `POST /v1/ssh/write-file` may write on this target, and with
+    /// which group. Left out, none: write-file is refused for the target.
+    #[serde(default)]
+    pub write_paths: Vec<WritePath>,
 }
 
 /// A target that passed every check.
@@ -195,6 +277,14 @@ pub struct Target {
     /// The profiles rules run with, by name. Every profile a rule names is
     /// here. Shared, as the rules are.
     pub profiles: Arc<BTreeMap<String, ExecProfile>>,
+    /// Where write-file may write, and with which group. Shared, as the
+    /// rules are.
+    pub write_paths: Arc<[WritePath]>,
+    /// The paths write-file has put secrets in on this target's host, as
+    /// literal protected patterns ([`Target::with_written`]). **Not the
+    /// operator's policy**: empty until a lookup for a request fills it, and
+    /// never part of [`Self::version`] or of what the API shows.
+    pub written: Arc<[PathPattern]>,
     pub source: Source,
     /// When the API made it; `None` for the configuration file's.
     pub created_at: Option<DateTime<Utc>>,
@@ -288,6 +378,7 @@ impl Target {
             rules::compile_all(&spec.rules)?
         };
         let protected = rules::parse_protected(&spec.protected_paths)?;
+        check_write_paths(&spec.write_paths)?;
         let profiles = if loading {
             let (profiles, refused) =
                 profiles::compile_all_for_load(&spec.name, &spec.profiles, &protected)?;
@@ -337,10 +428,11 @@ impl Target {
                 ));
             }
         }
-        let policy_bytes = policy_json_len(&rules, &spec.protected_paths, &profiles);
+        let policy_bytes =
+            policy_json_len(&rules, &spec.protected_paths, &profiles, &spec.write_paths);
         if policy_bytes > MAX_POLICY_BYTES {
             return Err(format!(
-                "rules, protected_paths and profiles take {policy_bytes} bytes as JSON, more than a target may ({MAX_POLICY_BYTES}): a change event records them before and after, and must fit one syslog datagram"
+                "rules, protected_paths, profiles and write_paths take {policy_bytes} bytes as JSON, more than a target may ({MAX_POLICY_BYTES}): a change event records them before and after, and must fit one syslog datagram"
             ));
         }
         Ok(Self {
@@ -354,6 +446,8 @@ impl Target {
             rules: rules.into(),
             protected: protected.into(),
             profiles: Arc::new(profiles),
+            write_paths: spec.write_paths.clone().into(),
+            written: Arc::from([]),
             source,
             created_at,
             revision: 0,
@@ -374,7 +468,7 @@ impl Target {
     /// under the same name (its `created_at` differs). Not a
     /// secret: a target holds none.
     pub fn version(&self) -> String {
-        let canonical = serde_json::json!({
+        let mut canonical = serde_json::json!({
             "purpose": "ferrowarden.ssh-target.v1",
             "name": self.name,
             "host": self.host,
@@ -390,6 +484,11 @@ impl Target {
             "created_at": self.created_at,
             "revision": self.revision,
         });
+        // Only when there are some, so that a target without `write_paths`
+        // keeps the version it had before they existed.
+        if !self.write_paths.is_empty() {
+            canonical["write_paths"] = serde_json::json!(self.write_paths);
+        }
         crate::digest::Tagged::new(canonical.to_string().as_bytes()).to_string()
     }
 
@@ -413,6 +512,48 @@ impl Target {
             .iter()
             .map(|p| p.as_str().to_string())
             .collect()
+    }
+
+    /// This target with `paths` (the paths write-file has put secrets in on
+    /// its host) as protected paths besides the operator's, as literal
+    /// patterns: a path is read as exactly itself, and protects what is under
+    /// it. A path that is not one (it holds a `*`) is an error, and the caller
+    /// refuses the request: a path left unprotected would hand a secret back.
+    pub fn with_written(mut self, paths: &[String]) -> Result<Self, String> {
+        let patterns = paths
+            .iter()
+            .map(|p| PathPattern::parse(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.written = patterns.into();
+        Ok(self)
+    }
+
+    /// The protected paths a request to the host carries
+    /// (`ferrowarden-exec` checks that the run user cannot open any of them):
+    /// the operator's patterns, then the written paths, **except `except`**
+    /// when it is given. A write-file request leaves out the path it is
+    /// writing: an old file there that the run user can read would otherwise
+    /// stop the very write that replaces it.
+    pub fn frame_protected_lines(&self, except: Option<&str>) -> Vec<String> {
+        self.protected
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .chain(
+                self.written
+                    .iter()
+                    .map(|p| p.as_str().to_string())
+                    .filter(|p| Some(p.as_str()) != except),
+            )
+            .collect()
+    }
+
+    /// The `write_paths` entry that lets a request write `path`: the longest
+    /// one that is the path or a directory above it, by whole components.
+    pub fn write_entry_for(&self, path: &str) -> Option<&WritePath> {
+        self.write_paths
+            .iter()
+            .filter(|w| covers(&w.path, path))
+            .max_by_key(|w| w.path.len())
     }
 
     pub fn host_key_lines(&self) -> Vec<String> {
@@ -463,6 +604,9 @@ impl Target {
         if self.profiles != other.profiles {
             changed.push("profiles");
         }
+        if self.write_paths != other.write_paths {
+            changed.push("write_paths");
+        }
         changed
     }
 
@@ -479,11 +623,12 @@ impl Target {
             rules: self.rule_specs(),
             protected_paths: self.protected_path_lines(),
             profiles: self.profile_specs(),
+            write_paths: self.write_paths.to_vec(),
         }
     }
 }
 
-/// The length of `{"rules":[...],"protected_paths":[...],"profiles":{...}}`
+/// The length of `{"rules":[...],"protected_paths":[...],"profiles":{...},"write_paths":[...]}`
 /// as the API and the change events write them ([`Rule::to_spec`]: `kind`
 /// always, `stdin` when true, `profile` when there is one; a profile's members
 /// when not empty).
@@ -497,6 +642,7 @@ fn policy_json_len(
     rules: &[Rule],
     protected_paths: &[String],
     profiles: &BTreeMap<String, ExecProfile>,
+    write_paths: &[WritePath],
 ) -> usize {
     let specs: Vec<RuleSpec> = rules.iter().map(Rule::to_spec).collect();
     let mut policy = serde_json::json!({
@@ -507,6 +653,10 @@ fn policy_json_len(
         let profiles: BTreeMap<&String, ProfileSpec> =
             profiles.iter().map(|(n, p)| (n, p.to_spec())).collect();
         policy["profiles"] = serde_json::json!(profiles);
+    }
+    // Left out when there are none, for the same reason.
+    if !write_paths.is_empty() {
+        policy["write_paths"] = serde_json::json!(write_paths);
     }
     serde_json::to_vec(&policy).map_or(usize::MAX, |v| v.len())
 }
@@ -724,6 +874,9 @@ struct StoredTarget {
     /// Absent in a file written before profiles existed: none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     profiles: BTreeMap<String, ProfileSpec>,
+    /// Absent in a file written before write-file existed: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    write_paths: Vec<WritePath>,
     created_at: DateTime<Utc>,
     /// Absent in a file written before it existed: 0.
     #[serde(default)]
@@ -736,6 +889,7 @@ impl StoredTarget {
             rules: self.rules.clone(),
             protected_paths: self.protected_paths.clone(),
             profiles: self.profiles.clone(),
+            write_paths: self.write_paths.clone(),
             ..self.spec_without_policy()
         }
     }
@@ -754,6 +908,7 @@ impl StoredTarget {
             rules: Vec::new(),
             protected_paths: Vec::new(),
             profiles: BTreeMap::new(),
+            write_paths: Vec::new(),
         }
     }
 
@@ -769,6 +924,7 @@ impl StoredTarget {
             rules: target.rule_specs(),
             protected_paths: target.protected_path_lines(),
             profiles: target.profile_specs(),
+            write_paths: target.write_paths.to_vec(),
             created_at: target.created_at.unwrap_or(now),
             revision: target.revision,
         }
@@ -924,6 +1080,8 @@ pub struct TargetPatch {
     pub protected_paths: Option<Vec<String>>,
     /// Replaces the whole map of profiles.
     pub profiles: Option<BTreeMap<String, ProfileSpec>>,
+    /// Replaces the whole list of write paths.
+    pub write_paths: Option<Vec<WritePath>>,
 }
 
 impl TargetPatch {
@@ -958,6 +1116,9 @@ impl TargetPatch {
         }
         if let Some(profiles) = &self.profiles {
             spec.profiles = profiles.clone();
+        }
+        if let Some(write_paths) = &self.write_paths {
+            spec.write_paths = write_paths.clone();
         }
         spec
     }
@@ -1526,6 +1687,16 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // `install-key` prints the public key that signs write-file tickets: it
+    // reads the key file and touches no store.
+    if args.first().map(String::as_str) == Some("install-key") {
+        return super::install_key::run_cli(
+            &config,
+            &args[1..],
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        );
+    }
     if let Err(e) = config.check_store_paths(Some(crate::config::Store::SshTargets)) {
         eprintln!("ferrowarden ssh-targets: {e}");
         return 1;
@@ -1588,7 +1759,7 @@ pub fn server_stopped(keys_file: Option<&Path>) -> Result<crate::keys::KeyFileLo
 
 /// [`run_cli`] with the store and the output stream given.
 pub fn run_cli_with(args: &[String], store: &TargetStore, err: &mut dyn io::Write) -> i32 {
-    let usage = "usage: ferrowarden ssh-targets check | remove NAME";
+    let usage = "usage: ferrowarden ssh-targets check | remove NAME | install-key";
     let rest: Vec<&str> = args.iter().map(String::as_str).collect();
     match rest.as_slice() {
         ["check"] => match store.check() {

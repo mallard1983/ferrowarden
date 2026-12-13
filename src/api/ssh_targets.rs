@@ -78,6 +78,10 @@ pub struct PatchTargetRequest {
     /// that names one must be changed in the same request).
     #[serde(default, deserialize_with = "crate::policy::some_not_null")]
     pub profiles: Option<BTreeMap<String, ProfileSpec>>,
+    /// Replaces the whole list of write paths; `[]` removes them all (and
+    /// with them what `POST /v1/ssh/write-file` may do on the target).
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub write_paths: Option<Vec<crate::ssh::targets::WritePath>>,
     /// Optional: the target's `version` as the caller read it. When present
     /// and the target is no longer that version, nothing is changed and the
     /// answer is `409 ssh_target_changed`. Absent: no check. `null` is
@@ -117,6 +121,7 @@ impl PatchTargetRequest {
             rules: self.rules,
             protected_paths: self.protected_paths,
             profiles: self.profiles,
+            write_paths: self.write_paths,
         };
         (patch, self.base)
     }
@@ -163,6 +168,7 @@ async fn view(state: &AppState, t: &Target) -> Value {
         "rules": t.rule_specs(),
         "protected_paths": t.protected_path_lines(),
         "profiles": t.profile_specs(),
+        "write_paths": t.write_paths,
         "effective_profile": t.effective_profile(state.ssh_targets.class_profile()).name(),
         "source": t.source.name(),
         "created_at": t.created_at,
@@ -198,6 +204,7 @@ fn event_shape(t: &Target) -> Value {
         "rules": t.rule_specs(),
         "protected_paths": t.protected_path_lines(),
         "profiles": t.profile_specs(),
+        "write_paths": t.write_paths,
         // What an `ssh_exec` event names as `target_version`: the policy
         // that decided a request is the one of this snapshot.
         "version": t.version(),
@@ -601,7 +608,7 @@ pub async fn patch_target(
     };
     if patch.is_empty() {
         let e = FerroError::InvalidRequest(
-            "nothing to change: send at least one of host, port, user, key, host_keys, profile, rules, protected_paths, profiles"
+            "nothing to change: send at least one of host, port, user, key, host_keys, profile, rules, protected_paths, profiles, write_paths"
                 .to_string(),
         );
         emit_rejected(&state.events, &ctx, None, ENDPOINT_ONE, &e);

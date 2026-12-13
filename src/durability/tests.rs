@@ -11,7 +11,8 @@ fn the_store_names_are_the_fixed_label_values() {
             "ui_accounts",
             "ssh_targets",
             "reminders",
-            "kv_keys"
+            "kv_keys",
+            "ssh_written"
         ]
     );
     // The index of each store is its place in the list.

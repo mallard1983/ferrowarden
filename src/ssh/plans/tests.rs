@@ -28,6 +28,7 @@ fn target_on(name: &str, host: &str, port: u16, allow: &str) -> Target {
             makes_bind_file: Some("/plans/x".into()),
         }],
         protected_paths: vec![],
+        write_paths: Vec::new(),
         profiles: Default::default(),
     };
     Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()

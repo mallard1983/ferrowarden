@@ -48,7 +48,9 @@ use serde_json::Value;
 use super::plans::PlanRecord;
 use super::rules::{Kind, RuleMatch};
 use super::targets::Target;
-use crate::approvals::{needs, required_items, ApprovalNeed, PlanShown, ShownArgv, SshDetail};
+use crate::approvals::{
+    needs, required_items, ApprovalNeed, PlanShown, ShownArgv, SshDetail, WriteFileShown,
+};
 use crate::error::FerroResult;
 use crate::events::schema::{MAX_CREDENTIAL_LABELS, MAX_FIELD_CHARS};
 use crate::events::truncate;
@@ -165,6 +167,7 @@ pub fn detail(
                 made_at: record.made_at,
                 output: record.output.clone(),
             }),
+        write_file: None,
     }
 }
 
@@ -247,6 +250,106 @@ pub fn fingerprint(of: &FingerprintOf<'_>) -> FerroResult<String> {
         credentials: &credentials,
         items: of.items,
         bind_file_sha384: of.bind_file_sha384,
+    })
+}
+
+/// What the human decides on for a write-file request (issue #18): the
+/// target, the path and who gets the file, and the whole template as sent, never
+/// cut: an approver reads all of what they approve. It is a one-shot always. `rule_index` is 0,
+/// `rule` empty and `program` `write-file`: no rule matched, and none is
+/// consulted. `credentials` are the names the template uses.
+pub fn file_detail(
+    target: &Target,
+    path: &str,
+    group: Option<&str>,
+    template: &str,
+    credentials: &[String],
+) -> SshDetail {
+    SshDetail {
+        target: target.name.clone(),
+        target_version: target.version(),
+        host: target.host.clone(),
+        port: target.port,
+        user: target.user.clone(),
+        rule_index: 0,
+        rule: String::new(),
+        write_rule: true,
+        program: "write-file".to_string(),
+        profile: None,
+        arg_count: 0,
+        stdin_bytes: 0,
+        argv: None,
+        plan: None,
+        write_file: Some(WriteFileShown {
+            path: path.to_string(),
+            mode: file_mode(group),
+            group: group.map(str::to_string),
+            template: template.to_string(),
+            template_bytes: template.len(),
+            credentials: credentials.to_vec(),
+        }),
+    }
+}
+
+/// The mode a written file has: `0600`, or `0640` when it has a group.
+pub fn file_mode(group: Option<&str>) -> &'static str {
+    if group.is_some() {
+        "0640"
+    } else {
+        "0600"
+    }
+}
+
+/// The request a one-shot write-file approval is for, as the agent sent it.
+pub struct FileFingerprintOf<'a> {
+    /// The agent key's id.
+    pub key: &'a str,
+    pub target: &'a str,
+    /// [`Target::version`].
+    pub target_version: &'a str,
+    pub path: &'a str,
+    pub group: Option<&'a str>,
+    /// SHA-384 of the template as sent, in lower-case hex.
+    pub template_sha384: &'a str,
+    /// Every credential name of the request; sorted here.
+    pub credentials: &'a [String],
+    /// Name -> vault item id, for every credential of the request.
+    pub items: &'a BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct CanonicalFile<'a> {
+    /// Keeps this fingerprint apart from every other kind's.
+    kind: &'static str,
+    key: &'a str,
+    target: &'a str,
+    target_version: &'a str,
+    path: &'a str,
+    group: Option<&'a str>,
+    template_sha384: &'a str,
+    credentials: &'a [String],
+    items: &'a BTreeMap<String, String>,
+}
+
+/// The fingerprint (SHA-384, hex) of a one-shot write-file approval: the key,
+/// the target and its version, the path, the group, the hash of the template
+/// and the credentials with the items behind them. Another path, group,
+/// template, target version or item is another fingerprint, so an approval
+/// covers only the file the person saw. It is a hash, never shown or logged.
+pub fn file_fingerprint(of: &FileFingerprintOf<'_>) -> FerroResult<String> {
+    let mut credentials = of.credentials.to_vec();
+    credentials.sort();
+    credentials.dedup();
+    crate::card_use::digest_of(&CanonicalFile {
+        kind: "ssh_write_file",
+        key: of.key,
+        target: of.target,
+        target_version: of.target_version,
+        path: of.path,
+        group: of.group,
+        template_sha384: of.template_sha384,
+        credentials: &credentials,
+        items: of.items,
     })
 }
 

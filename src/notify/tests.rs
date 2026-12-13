@@ -3024,6 +3024,7 @@ fn ssh_view(one_shot: bool) -> crate::approvals::PendingView {
             ])
         }),
         plan: None,
+        write_file: None,
     });
     v
 }

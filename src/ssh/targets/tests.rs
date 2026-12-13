@@ -55,6 +55,7 @@ fn spec(name: &str, host: &str, user: &str, pin: &PublicKey) -> TargetSpec {
         profile: None,
         rules: vec![],
         protected_paths: vec![],
+        write_paths: Vec::new(),
         profiles: Default::default(),
     }
 }
@@ -1739,7 +1740,10 @@ fn a_target_without_profiles_keeps_the_whole_budget() {
     let short = MAX_POLICY_BYTES - measure(&paths);
     paths.last_mut().unwrap().push_str(&"z".repeat(short));
     assert_eq!(measure(&paths), MAX_POLICY_BYTES);
-    assert_eq!(policy_json_len(&rules, &paths, &empty), MAX_POLICY_BYTES);
+    assert_eq!(
+        policy_json_len(&rules, &paths, &empty, &[]),
+        MAX_POLICY_BYTES
+    );
 
     let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
     let at_limit = with_rules(&[], &refs);
@@ -2126,7 +2130,7 @@ fn a_target_policy_with_profiles_is_bounded_by_its_json() {
             Ok(_) => fits = n,
             Err(e) => {
                 assert!(
-                    e.contains("rules, protected_paths and profiles take")
+                    e.contains("rules, protected_paths, profiles and write_paths take")
                         && e.contains("more than a target may"),
                     "{e}"
                 );

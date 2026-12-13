@@ -57,6 +57,7 @@ fn target_with(rules: &[RuleSpec], protected: &[&str]) -> Target {
         profile: None,
         rules: rules.to_vec(),
         protected_paths: protected.iter().map(|p| p.to_string()).collect(),
+        write_paths: Vec::new(),
         profiles: Default::default(),
     };
     Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()
@@ -1571,6 +1572,7 @@ fn a_rule_may_name_a_profile_and_the_match_carries_it() {
                 spec("cat **"),
             ],
             protected_paths: vec![],
+            write_paths: Vec::new(),
             profiles: std::collections::BTreeMap::from([("p".to_string(), Default::default())]),
         },
         Profile::Compatible,

@@ -34,6 +34,7 @@ fn target_for(server: &TestServer, pin: &PrivateKey) -> Target {
         profile: None,
         rules: vec![],
         protected_paths: vec![],
+        write_paths: Vec::new(),
         profiles: Default::default(),
     };
     Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()
@@ -72,6 +73,7 @@ fn command(args: &[&str], stdin: &[u8]) -> ExecRequest {
         bind_file: None,
         makes_bind_file: None,
         git_key: None,
+        install: None,
     }
 }
 
@@ -374,6 +376,7 @@ async fn a_secret_reaches_the_program_and_is_scrubbed_from_what_it_prints_back()
             bind_file: None,
             makes_bind_file: None,
             git_key: None,
+            install: None,
         },
         &secrets,
         &opts(1 << 16),
@@ -998,6 +1001,7 @@ async fn a_request_the_wire_cannot_carry_is_refused_before_any_connection() {
             bind_file: None,
             makes_bind_file: None,
             git_key: None,
+            install: None,
         },
     ] {
         let err = run_on(&server, request, &[], &opts(100)).await.unwrap_err();

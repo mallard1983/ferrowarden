@@ -55,6 +55,7 @@ fn target(allows: &[&str]) -> Target {
         profile: None,
         rules: allows.iter().map(|a| spec(a)).collect(),
         protected_paths: Vec::new(),
+        write_paths: Vec::new(),
         profiles: Default::default(),
     };
     Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()

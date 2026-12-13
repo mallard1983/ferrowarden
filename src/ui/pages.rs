@@ -386,6 +386,8 @@ pub struct ApprovalListRow {
     /// An SSH command: the target and the rule are in `ssh_summary`.
     pub is_ssh: bool,
     pub ssh_summary: String,
+    /// What the request is, for the list: "Run a command" or "Write a file".
+    pub ssh_what: String,
     pub key_name: String,
     pub credentials: Vec<ApprovalRow>,
     /// For a create or a rotation: the collection involved.
@@ -502,6 +504,14 @@ pub struct SshRow {
     /// The plan a `bind_file` rule's one-shot is bound to.
     pub has_plan: bool,
     pub plan: PlanRow,
+    /// A write-file approval: the file, its mode and group, and the template
+    /// (cut), instead of a rule and a command.
+    pub is_write_file: bool,
+    pub write_path: String,
+    pub write_mode: String,
+    pub write_has_group: bool,
+    pub write_group: String,
+    pub write_template: String,
 }
 
 /// The plan a one-shot approval of a `bind_file` rule is bound to, as the

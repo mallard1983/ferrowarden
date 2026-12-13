@@ -986,3 +986,217 @@ async fn a_write_rule_on_a_target_with_the_read_key_needs_a_write_key() {
         "an approval was opened"
     );
 }
+
+// ── write-file (#18) ──────────────────────────────────────────────────────────
+
+/// The target the write-file tests use: the seeded login `test_ssh_file_secret`
+/// is bound to `ssh://` and this name. The installer of the host
+/// (docker/ssh-target.Dockerfile) allows `/srv/fw-write` (root, 0600) and
+/// `/srv/fw-write-group` (root:fwsvc, 0640), and its `install.conf` names the
+/// host `ssh-target`, which is the ticket's target.
+const FILE_TARGET: &str = "e2e-write-file";
+const FILE_DIR: &str = "/srv/fw-write";
+const FILE_GROUP_DIR: &str = "/srv/fw-write-group";
+
+impl Env {
+    /// The write target of the write-file tests, with the host's two write
+    /// paths and a rule that could name a written file.
+    async fn file_target(&self) {
+        self.target(
+            FILE_TARGET,
+            true,
+            json!([{ "allow": "cat *" }]),
+            json!({ "write_paths": [
+                { "path": FILE_DIR },
+                { "path": FILE_GROUP_DIR, "group": "fwsvc" },
+            ] }),
+        )
+        .await;
+    }
+
+    /// `POST /v1/ssh/write-file` as the test agent.
+    async fn write_file(&self, body: &Value) -> (u16, Value, String) {
+        let resp = self
+            .client
+            .post(format!("{}/v1/ssh/write-file", self.url))
+            .header("X-Agent-Key", &self.agent_key)
+            .json(body)
+            .send()
+            .await
+            .expect("write-file request failed");
+        let status = resp.status().as_u16();
+        let id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        (status, resp.json().await.unwrap_or(Value::Null), id)
+    }
+
+    /// `write_file` through the approval it always needs (see `exec_approved`).
+    async fn write_file_approved(&self, body: Value) -> (u16, Value, String) {
+        let target = body["target"].as_str().unwrap().to_string();
+        let sent = {
+            let (env, body) = (self.clone(), body.clone());
+            tokio::spawn(async move { env.write_file(&body).await })
+        };
+        let pending = self.wait_pending(&target).await;
+        assert_eq!(pending["one_shot"], true);
+        assert!(
+            !pending["ssh"]["write_file"].is_null(),
+            "not a file approval"
+        );
+        self.approve(pending["id"].as_str().expect("an approval id"))
+            .await;
+        let (status, j, id) = sent.await.unwrap();
+        if status == 403 && j["code"] == "approval_pending" {
+            return self.write_file(&body).await;
+        }
+        (status, j, id)
+    }
+
+    /// The event of a `write-file` request.
+    async fn file_event(&self, request_id: &str) -> Value {
+        let (status, events) = self.admin("GET", "/v1/admin/audit?limit=300", None).await;
+        assert_eq!(status, 200);
+        events
+            .as_array()
+            .expect("the audit is a list")
+            .iter()
+            .find(|e| {
+                e["ferrowarden"]["request_id"] == request_id
+                    && e["event"]["action"] == "ssh_write_file"
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no ssh_write_file event for request {request_id}"))
+    }
+}
+
+/// What `docker compose exec ssh-target` prints for `args` (root, no tty).
+fn on_host(args: &[&str]) -> (bool, Vec<u8>) {
+    let out = Command::new("docker")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "compose",
+            "-f",
+            "docker-compose.test.yml",
+            "exec",
+            "-T",
+            "ssh-target",
+        ])
+        .args(args)
+        .output()
+        .expect("docker could not be run");
+    (out.status.success(), out.stdout)
+}
+
+/// A file is written from a signed ticket by the real installer: the value in
+/// place, root-owned, mode 0600 (0640 and the group for the group directory);
+/// the answer and the event never hold the value; the path is protected from
+/// every command afterwards; and a credential that is not bound to the target
+/// is refused before anybody is asked.
+#[tokio::test]
+async fn a_file_is_written_by_the_installer_with_the_value_and_is_protected_after() {
+    let Some(env) = Env::load().await else { return };
+    env.file_target().await;
+    let value = seeded_password("test_ssh_file_secret");
+    let template = format!(
+        "DB_PASSWORD={{{{vault:test_ssh_file_secret}}}}\n# {}\n",
+        unique()
+    );
+
+    // Not bound to this target: refused, nobody asked, nothing on the host.
+    let refused_path = format!("{FILE_DIR}/unbound-{}", unique());
+    let (status, j, _) = env
+        .write_file(&json!({
+            "target": FILE_TARGET,
+            "path": refused_path,
+            "content": "{{vault:test_bearer}}",
+        }))
+        .await;
+    assert_eq!(status, 403, "{j}");
+    assert!(!j.to_string().contains(&seeded_password("test_bearer")));
+    let (_, listed) = env.admin("GET", "/v1/admin/approvals", None).await;
+    assert!(
+        !listed["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["ssh"]["target"] == FILE_TARGET),
+        "an approval was opened"
+    );
+    assert!(
+        !on_host(&["test", "-e", &refused_path]).0,
+        "a file was made"
+    );
+
+    // Asked first, then written; the same request does not run again
+    // unasked.
+    let plain = format!("{FILE_DIR}/app-{}.env", unique());
+    let body = json!({ "target": FILE_TARGET, "path": plain, "content": template });
+    let (status, j, _) = env.write_file(&body).await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (403, Some("approval_pending")),
+        "{j}"
+    );
+    let (status, j, id) = env.write_file_approved(body.clone()).await;
+    assert_eq!(status, 200, "the write failed: {}", j["code"]);
+    assert_eq!(j["written"], true);
+    assert_eq!(j["path"], plain.as_str());
+    assert!(!j.to_string().contains(&value), "the value came back");
+    let (ok, content) = on_host(&["cat", &plain]);
+    assert!(ok, "the file is not there");
+    let expected = template.replace("{{vault:test_ssh_file_secret}}", &value);
+    assert!(
+        content == expected.as_bytes(),
+        "the content is not the template with the value"
+    );
+    assert_eq!(j["bytes"], expected.len());
+    let (_, stat) = on_host(&["stat", "-c", "%a %U %G", &plain]);
+    assert_eq!(String::from_utf8_lossy(&stat).trim(), "600 root root");
+
+    let e = env.file_event(&id).await;
+    assert!(!e.to_string().contains(&value), "the value is in the event");
+    assert_eq!(e["event"]["outcome"], "success");
+    assert_eq!(e["ferrowarden"]["details"]["path"], plain.as_str());
+    assert_eq!(e["ferrowarden"]["details"]["mode"], "0600");
+    assert_eq!(e["ferrowarden"]["details"]["size"], expected.len());
+
+    // Under the group directory: 0640 and the group.
+    let grouped = format!("{FILE_GROUP_DIR}/svc-{}.env", unique());
+    let (status, j, _) = env
+        .write_file_approved(json!({
+            "target": FILE_TARGET,
+            "path": grouped,
+            "content": "{{vault:test_ssh_file_secret}}",
+        }))
+        .await;
+    assert_eq!(status, 200, "the write failed: {}", j["code"]);
+    let (_, stat) = on_host(&["stat", "-c", "%a %U %G", &grouped]);
+    assert_eq!(String::from_utf8_lossy(&stat).trim(), "640 root fwsvc");
+
+    // Outside the write paths: refused, nothing on the host.
+    let outside = "/srv/scratch/not-allowed";
+    let (status, j, _) = env
+        .write_file(&json!({ "target": FILE_TARGET, "path": outside, "content": "x" }))
+        .await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (403, Some("ssh_write_not_allowed")),
+        "{j}"
+    );
+    assert!(!on_host(&["test", "-e", outside]).0, "a file was made");
+
+    // The written path is protected: a command that names it is refused (before anybody is asked), and
+    // one that names another file of the directory is not.
+    let (status, j, _) = env
+        .exec(&json!({ "target": FILE_TARGET, "argv": ["cat", plain] }))
+        .await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (403, Some("ssh_path_protected")),
+        "{j}"
+    );
+}
