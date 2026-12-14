@@ -1302,7 +1302,7 @@ async fn shell_syntax_in_an_argument_stays_literal_on_both_targets() {
     env.target(
         &read,
         false,
-        json!([{ "allow": "echo *", "kind": "read" }]),
+        json!([{ "allow": "echo *", "kind": "read", "reads": [WORK] }]),
         json!({}),
     )
     .await;
@@ -1412,9 +1412,7 @@ async fn a_plan_file_changed_after_the_approval_is_refused_on_the_host() {
 
 /// A value a profile puts in a command's environment is not in any process's
 /// command line while the command runs. The snapshot is taken on the host, as
-/// root, in the middle of a `sleep`, and it also shows that the variable is in
-/// the sleeping process's environment (so the check is not about a run that
-/// never had the value).
+/// root, in the middle of a `sleep`.
 #[tokio::test]
 async fn a_profile_env_secret_is_in_no_command_line_while_the_command_runs() {
     let Some(env) = Env::load().await else { return };
@@ -1438,21 +1436,23 @@ async fn a_profile_env_secret_is_in_no_command_line_while_the_command_runs() {
         })
     };
 
-    // Every process's command line and, for the sleep, how many APP_TOKEN
-    // variables its environment holds.
+    // Every process's command line, and a line that says the sleep is
+    // running. (That the variable reaches the program is shown by
+    // `a_vault_secret_in_stdin_or_in_the_profile_env_is_redacted_from_the_output`;
+    // root cannot read the environment of another user's process here: the
+    // container has no CAP_SYS_PTRACE.)
     let script = r#"for d in /proc/[0-9]*; do
   c=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
   printf 'CMD %s\n' "$c"
   case "$c" in
-    "sleep 6 "|*"/sleep 6 ")
-      printf 'ENV %s\n' "$(tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -c '^APP_TOKEN=')" ;;
+    "sleep 6 "|*"/sleep 6 ") printf 'SLEEPING\n' ;;
   esac
 done"#;
     let mut snapshot = None;
     for _ in 0..20 {
         let (_, out) = on_host(&["sh", "-c", script]);
         let text = String::from_utf8_lossy(&out).into_owned();
-        if text.lines().any(|l| l.starts_with("ENV ")) {
+        if text.lines().any(|l| l == "SLEEPING") {
             snapshot = Some(text);
             break;
         }
@@ -1463,12 +1463,7 @@ done"#;
     assert_eq!(status, 200, "the run failed");
     assert!(j["exit_code"] == 0, "the program did not exit 0");
     let snapshot = snapshot.expect("the sleep was not seen on the host while it ran");
-    // Folded to booleans: the text holds the command lines of the host.
-    let in_environment = snapshot.lines().any(|l| l == "ENV 1");
+    // Folded to a boolean: the text holds the command lines of the host.
     let in_a_command_line = snapshot.contains(&secret);
-    assert!(
-        in_environment,
-        "the variable was not in the sleeping process's environment"
-    );
     assert!(!in_a_command_line, "the value is in a command line");
 }
