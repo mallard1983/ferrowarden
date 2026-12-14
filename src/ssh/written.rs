@@ -48,7 +48,7 @@ pub const MAX_WRITTEN_PER_HOST: usize = 512;
 /// read costs, not a limit anyone is expected to reach.
 const MAX_RECORDS: usize = 64 * 1024;
 /// The most credential names kept for one path.
-const MAX_CREDENTIALS: usize = 64;
+pub const MAX_CREDENTIALS: usize = 64;
 /// The default file name, beside the key file.
 pub const DEFAULT_FILE_NAME: &str = "ssh_written.json";
 /// The most store calls at once and the wait for a place (see
@@ -105,6 +105,9 @@ pub enum WrittenError {
     /// The store as a whole holds [`MAX_RECORDS`] paths, and this one is not
     /// among them.
     StoreFull,
+    /// The path's record would name more than [`MAX_CREDENTIALS`]
+    /// credentials (they are all kept: each is scrubbed from later output).
+    TooManyCredentials,
     /// The store could not be read or written, or is too busy. The message is
     /// for the log, not for a client.
     Unavailable(String),
@@ -271,8 +274,15 @@ impl WrittenStore {
 
     /// Whether a write to `path` on `host` would be one more path than the host
     /// may have: `Err(Full)`. A path already recorded always has room.
-    pub fn check_room(&self, host: &str, path: &str) -> Result<(), WrittenError> {
-        self.read(|list| room(list, host, path))?
+    /// Also `Err(TooManyCredentials)` when the path's record, with `labels`
+    /// added, would name more than [`MAX_CREDENTIALS`] credentials.
+    pub fn check_room(
+        &self,
+        host: &str,
+        path: &str,
+        labels: &[String],
+    ) -> Result<(), WrittenError> {
+        self.read(|list| room(list, host, path, labels))?
     }
 
     /// Records that `record.path` on `host` has had, or may have had, a file
@@ -280,7 +290,7 @@ impl WrittenStore {
     /// newer target and time and the credential names of both.
     pub fn record(&self, host: &str, record: &WrittenRecord) -> Result<Recorded, WrittenError> {
         let (outcome, durability) = self.locked(|list| {
-            if let Err(e) = room(list, host, &record.path) {
+            if let Err(e) = room(list, host, &record.path, &record.credentials) {
                 return (Err(e), false);
             }
             if let Some(at) = list
@@ -292,7 +302,6 @@ impl WrittenStore {
                 names.extend(record.credentials.iter().cloned());
                 names.sort();
                 names.dedup();
-                names.truncate(MAX_CREDENTIALS);
                 kept.credentials = names;
                 kept.target.clone_from(&record.target);
                 kept.at = record.at;
@@ -304,7 +313,6 @@ impl WrittenStore {
             let mut names = record.credentials.clone();
             names.sort();
             names.dedup();
-            names.truncate(MAX_CREDENTIALS);
             list.push(Stored {
                 host: host.to_string(),
                 path: record.path.clone(),
@@ -379,13 +387,27 @@ impl WrittenStore {
 }
 
 /// Whether `host` has room for `path`.
-fn room(list: &[Stored], host: &str, path: &str) -> Result<(), WrittenError> {
+fn room(list: &[Stored], host: &str, path: &str, labels: &[String]) -> Result<(), WrittenError> {
+    // Every name is kept, never cut: a name dropped would be a written value
+    // the output of later runs is not scrubbed of.
+    let names = |kept: &[String]| {
+        let mut all: Vec<&String> = kept.iter().chain(labels).collect();
+        all.sort();
+        all.dedup();
+        all.len()
+    };
     let mut count = 0;
     for s in list.iter().filter(|s| s.host == host) {
         if s.path == path {
+            if names(&s.credentials) > MAX_CREDENTIALS {
+                return Err(WrittenError::TooManyCredentials);
+            }
             return Ok(());
         }
         count += 1;
+    }
+    if names(&[]) > MAX_CREDENTIALS {
+        return Err(WrittenError::TooManyCredentials);
     }
     if count >= MAX_WRITTEN_PER_HOST {
         return Err(WrittenError::Full);

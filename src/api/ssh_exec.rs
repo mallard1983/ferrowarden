@@ -784,7 +784,20 @@ pub(super) async fn written_scrub(state: &Arc<AppState>, host: &str) -> FerroRes
     }
     let values = match fetch_credentials(&plan, &*state.vault).await {
         Ok(v) => v,
-        Err(e @ (FerroError::VaultLocked | FerroError::CredentialChanged(_))) => return Err(e),
+        Err(e @ FerroError::VaultLocked) => return Err(e),
+        // The agent did not name these credentials, and may not be allowed
+        // them: the refusal names the host, never the item. The map is
+        // refreshed, as for any changed credential, so the next run reads
+        // the vault as it is.
+        Err(FerroError::CredentialChanged(_)) => {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _ = crate::vault::refresh::refresh_credentials(&state).await;
+            });
+            return Err(refuse(
+                "an item changed in the vault: send the request again",
+            ));
+        }
         Err(_) => return Err(refuse("an item could not be fetched")),
     };
     let mut scrub = Vec::new();
