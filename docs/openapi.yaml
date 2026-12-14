@@ -2637,7 +2637,7 @@ components:
       properties:
         path:
           type: string
-          description: "An absolute path, not `/`, with no `.` or `..` component and no control character: a directory (it covers what is under it, by whole components) or a file."
+          description: "An absolute path, not `/`, with no `.` or `..` component and no control character: a directory: it covers the paths strictly under it, by whole components, never itself, and no `*`."
         group:
           type: string
           maxLength: 32

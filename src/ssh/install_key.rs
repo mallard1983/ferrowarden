@@ -201,15 +201,27 @@ fn confirmed(path: &Path, key: InstallKey) -> Opened {
     }
 }
 
-/// Whether the file is owned by the user Ferrowarden runs as (so it may be
-/// one Ferrowarden made).
+/// Whether Ferrowarden may have made the file: it is owned by the user
+/// Ferrowarden runs as, in a directory that user can write (where `create`
+/// makes keys). A key mounted for it (a secret, in a directory it cannot
+/// write) is not, whoever owns the file.
 fn made_by_us(path: &Path) -> bool {
     #[cfg(unix)]
     {
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
-        std::fs::metadata(path).map_or(true, |m| m.uid() == me)
+        let owned = std::fs::metadata(path).map_or(true, |m| m.uid() == me);
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let writable = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_or(true, |c| {
+            // SAFETY: a valid NUL-terminated path; access reads nothing else.
+            unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+        });
+        owned && writable
     }
     #[cfg(not(unix))]
     {

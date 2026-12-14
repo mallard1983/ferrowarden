@@ -147,8 +147,9 @@ impl Source {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WritePath {
-    /// An absolute path: the directory, or a file, a request may write at or
-    /// under. The same rules as a ticket's path ([`super::ticket::valid_path`]).
+    /// An absolute path: the directory a request may write strictly under
+    /// (never at the path itself). The same rules as a ticket's path
+    /// ([`super::ticket::valid_path`]), and no `*`.
     pub path: String,
     /// Left out, the file is `root:root` 0600; with a group, `root:<group>`
     /// 0640. `null` is rejected.
@@ -214,8 +215,8 @@ pub fn check_literal_path(path: &str) -> Result<(), String> {
     PathPattern::parse(path).map(|_| ())
 }
 
-/// Does the directory (or file) `base` cover `path`: the same path, or `path`
-/// lies below it, by whole components (`/srv/a` does not cover `/srv/ab`)?
+/// Does the directory `base` cover `path`: `path` lies strictly below it, by
+/// whole components (`/srv/a` covers neither `/srv/a` nor `/srv/ab`)?
 fn covers(base: &str, path: &str) -> bool {
     // Strictly under: the installer writes files in an allowed directory,
     // never the directory itself, and picks the entry the same way.
@@ -554,7 +555,7 @@ impl Target {
     }
 
     /// The `write_paths` entry that lets a request write `path`: the longest
-    /// one that is the path or a directory above it, by whole components.
+    /// directory strictly above it, by whole components.
     pub fn write_entry_for(&self, path: &str) -> Option<&WritePath> {
         self.write_paths
             .iter()
