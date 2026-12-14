@@ -25,10 +25,16 @@
 //!   mounted (a Docker file secret keeps its host owner and mode, as every
 //!   other `_FILE` secret of Ferrowarden does), so it may be readable by
 //!   others, but never writable.
-//! * The file is not there: a key is generated and written (mode 0600, synced,
-//!   with no chance of replacing a file made meanwhile), and loaded. If it
-//!   cannot be written (a read-only data volume, say) the server starts without
-//!   a key, and says so: a deployment that never writes files must still start.
+//! * The file is not there: at the default place a key is generated and
+//!   written (mode 0600, synced, with no chance of replacing a file made
+//!   meanwhile), and loaded. If it cannot be written (a read-only data
+//!   volume, say) the server starts without a key, and says so: a deployment
+//!   that never writes files must still start. A file named by
+//!   `ssh.install_key_file` that is not there stops the start: Ferrowarden
+//!   makes keys only at its default place.
+//! * A key at the default place, found or made, is used only once its
+//!   directory is synced (an earlier start may have made it and failed to
+//!   sync). One the operator named is theirs to keep on disk.
 //!
 //! The private key is never logged, printed, put in an event or an error. The
 //! public half is what the admin endpoint and `ferrowarden ssh-targets
@@ -157,15 +163,17 @@ pub enum Opened {
 /// An error is a file that is there and must not be used (see the module
 /// comment): the start stops. A key that cannot be made is not an error.
 pub fn open(path: &Path, origin: Origin) -> Result<Opened, String> {
-    match load(path, origin) {
-        // A key Ferrowarden made may be one whose directory sync failed at an
-        // earlier start (the file was linked in, the sync was not): it is
-        // synced again before it is used, so a key hosts already hold is not
-        // lost to a power failure. One the operator mounted is theirs to keep.
-        Ok(key) => Ok(confirmed(path, key)),
-        // Nothing there, or a file where a directory should be: a key is made
-        // if it can be, and that failing is `Unavailable`, not a failed start.
-        Err(e)
+    match (load(path, origin), origin) {
+        // Ferrowarden's own file: it may have made it at an earlier start and
+        // failed to sync its directory then, so the directory is synced again
+        // before the key is used.
+        (Ok(key), Origin::Own) => Ok(confirmed(path, key)),
+        // The operator's file: theirs to keep on disk.
+        (Ok(key), Origin::Named) => Ok(Opened::Key(Box::new(key))),
+        // Nothing there, or a file where a directory should be: at the
+        // default place a key is made if it can be, and that failing is
+        // `Unavailable`, not a failed start.
+        (Err(e), Origin::Own)
             if matches!(
                 e.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -173,7 +181,14 @@ pub fn open(path: &Path, origin: Origin) -> Result<Opened, String> {
         {
             Ok(create(path))
         }
-        Err(e) => Err(format!(
+        // A file the operator named and that is not there is a mistake in the
+        // configuration: Ferrowarden makes keys only at its default place, so
+        // that every key it made is one it knows to sync.
+        (Err(e), Origin::Named) if e.kind() == io::ErrorKind::NotFound => Err(format!(
+            "SSH install key {}: ssh.install_key_file names no file (Ferrowarden makes a key only at its default place, beside keys_file)",
+            path.display()
+        )),
+        (Err(e), _) => Err(format!(
             "SSH install key {}: {}",
             path.display(),
             describe(&e)
@@ -181,52 +196,18 @@ pub fn open(path: &Path, origin: Origin) -> Result<Opened, String> {
     }
 }
 
-/// The key at `path`, once its place on disk is confirmed. Ferrowarden may
-/// have made the file at an earlier start (at the default place or at a
-/// configured one) and failed to sync its directory then, or another start
-/// may have made it a moment ago: the directories are synced again before
-/// the key is used, so a key hosts already hold is not lost to a power
-/// failure. When that sync fails, the key is used only if Ferrowarden cannot
-/// have made the file (another user owns it: a secret the operator mounted,
-/// which is theirs to keep).
+/// The key at `path`, a file Ferrowarden made (now or at an earlier start),
+/// once its directory is synced: a key whose directory entry a power failure
+/// could lose would leave hosts holding a public key nobody signs for. When
+/// the sync fails the key is not used.
 fn confirmed(path: &Path, key: InstallKey) -> Opened {
     match sync_parent(path) {
         Ok(()) => Opened::Key(Box::new(key)),
-        Err(_) if !made_by_us(path) => Opened::Key(Box::new(key)),
         Err(e) => Opened::Unavailable(format!(
             "SSH install key {}: its directory cannot be synced ({}): POST /v1/ssh/write-file is unavailable",
             path.display(),
             e.kind()
         )),
-    }
-}
-
-/// Whether Ferrowarden may have made the file: it is owned by the user
-/// Ferrowarden runs as, in a directory that user can write (where `create`
-/// makes keys). A key mounted for it (a secret, in a directory it cannot
-/// write) is not, whoever owns the file.
-fn made_by_us(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions.
-        let me = unsafe { libc::geteuid() };
-        let owned = std::fs::metadata(path).map_or(true, |m| m.uid() == me);
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let writable = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_or(true, |c| {
-            // SAFETY: a valid NUL-terminated path; access reads nothing else.
-            unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
-        });
-        owned && writable
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        true
     }
 }
 

@@ -210,23 +210,13 @@ fn the_test_stacks_node_made_key_is_read_and_matches_its_public_half() {
     assert_eq!(key.public_raw(), public.as_slice());
 }
 
-/// A key Ferrowarden may have made is one it owns in a directory it can
-/// write; the same owner's key in a directory it cannot write (a mounted
-/// secret) is not, so a failed sync does not make that one unavailable.
-#[cfg(unix)]
+/// Ferrowarden makes a key only at its default place: a named file that is
+/// not there stops the start, and none is made.
 #[test]
-fn a_key_in_a_directory_ferrowarden_cannot_write_is_not_one_it_made() {
-    use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        return; // root writes any directory
-    }
-    let d = dir("mounted");
-    let file = d.join("install_key.pk8");
-    fs::write(&file, b"x").unwrap();
-    assert!(made_by_us(&file));
-    fs::set_permissions(&d, fs::Permissions::from_mode(0o555)).unwrap();
-    let made = made_by_us(&file);
-    fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!made);
+fn a_named_key_that_is_not_there_is_an_error_and_none_is_made() {
+    let d = dir("named-missing");
+    let path = d.join("install_key.pk8");
+    assert!(open(&path, Origin::Named).is_err());
+    assert!(!path.exists());
+    fs::remove_dir_all(&d).unwrap();
 }
