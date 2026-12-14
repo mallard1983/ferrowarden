@@ -2287,6 +2287,14 @@ impl ApprovalStore {
         if uncovered.is_empty() {
             return Ok(Use::Ready(distinct(by)));
         }
+        // A live denial of an uncovered item comes first: it is missing, so
+        // the caller's fallback tells the denial, not "come back later".
+        if uncovered
+            .iter()
+            .any(|item| inner.is_denied(key_id, Some(scope), item, now))
+        {
+            return Ok(Use::Missing);
+        }
         // An item whose grant starts later: the request waits for it. Only
         // the items that are not covered now count: a later grant for an
         // item that is covered already is of no use to this request.

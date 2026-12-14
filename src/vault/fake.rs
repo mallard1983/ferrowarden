@@ -36,6 +36,9 @@ pub struct FakeVault {
     /// Values a test arranged, by item id and built-in.
     values: Mutex<HashMap<(String, &'static str), String>>,
     value_reads: AtomicUsize,
+    /// A test's callback, run once at the start of the next read of a value
+    /// or an SSH key (to change state while a fetch is under way).
+    on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// SSH keys read (counted apart from the values: a key is not one).
     ssh_key_reads: AtomicUsize,
     /// The vault reports itself locked (sync, listing and writes refuse).
@@ -344,6 +347,18 @@ impl FakeVault {
             .cloned()
     }
 
+    /// Run `f` once, at the start of the next value or SSH key read.
+    pub fn on_next_read(&self, f: impl FnOnce() + Send + 'static) {
+        *self.on_read.lock().unwrap() = Some(Box::new(f));
+    }
+
+    fn fire_on_read(&self) {
+        let f = self.on_read.lock().unwrap().take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
     /// How many times an SSH key was asked for, found or not.
     pub fn ssh_key_reads(&self) -> usize {
         self.ssh_key_reads.load(Ordering::SeqCst)
@@ -454,6 +469,7 @@ impl Vault for FakeVault {
     }
 
     async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<super::ssh_key::SshKeyText> {
+        self.fire_on_read();
         self.ssh_key_reads.fetch_add(1, Ordering::SeqCst);
         // What the fake lists is what it serves: the approval setting comes
         // from the item's entry as it is now, like a real backend's read.
@@ -477,6 +493,7 @@ impl Vault for FakeVault {
     }
 
     async fn read_value(&self, which: Builtin, id: &str, _: &str) -> FerroResult<super::ValueRead> {
+        self.fire_on_read();
         self.value_reads.fetch_add(1, Ordering::SeqCst);
         let access = self.access_of(id);
         let key = match which {

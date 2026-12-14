@@ -1648,3 +1648,22 @@ async fn a_template_credential_or_the_key_outside_a_window_refuses_the_write_bef
     assert_eq!(j["code"], "credential_windows_invalid");
     assert_nothing_happened(&w);
 }
+
+#[tokio::test]
+async fn a_window_closed_after_admission_stops_the_write_at_the_connection() {
+    let w = wf(WAIT_LONG, ok_reply).await;
+    let path = format!("{DIR}/app/.env");
+    // After the request has been checked and approved, while the vault is
+    // read, the template credential's window changes in the credential map.
+    let state = w.state.clone();
+    let closed = window_from_now(2, 3);
+    fake(&w.state).on_next_read(move || {
+        let mut creds = state.credentials.try_write().unwrap();
+        creds.get_mut("app_db").unwrap()[0].windows = crate::windows::ItemWindows::parse(&closed);
+    });
+    let (status, j) = write_approved(&w, body(&path)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "outside_window");
+    assert!(j["error"].as_str().unwrap().contains("credential app_db"));
+    assert!(w.requests().is_empty(), "the host was sent nothing");
+}

@@ -382,13 +382,21 @@ pub async fn run(
     secrets: &[Secret<'_>],
     opts: &Options,
 ) -> Result<ExecOutcome, ExecError> {
-    run_guarded(target, key, request, secrets, opts, &|| Ok(())).await
+    run_guarded(target, key, request, secrets, opts, &|| {
+        Box::pin(async { Ok(()) })
+    })
+    .await
 }
 
 /// What a caller checks once the connection is made and the wrapper has
 /// started, and before the first byte of the request (its credentials) is
 /// sent. An error ends the run: [`ExecError::Guard`].
-pub type Guard<'a> = &'a (dyn Fn() -> Result<(), FerroError> + Sync);
+pub type Guard<'a> = &'a (dyn Fn() -> GuardFuture<'a> + Sync);
+
+/// What a [`Guard`] gives: asynchronous, so that it can read live state (the
+/// credential map) at that moment.
+pub type GuardFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), FerroError>> + Send + 'a>>;
 
 /// [`run`], with `guard` called at the last moment before the request is
 /// sent: after the connection, the channel and the wrapper's acknowledgement,
@@ -579,7 +587,7 @@ async fn exchange(
         return Err(e);
     }
     // The last look before the request, which holds the credentials, goes out.
-    if let Err(e) = guard() {
+    if let Err(e) = guard().await {
         close_bounded(&writer, opts).await;
         return Err(ExecError::Guard(Box::new(e)));
     }

@@ -924,3 +924,36 @@ async fn a_window_that_closed_on_a_session_item_while_the_request_waited_stops_i
     assert_eq!(fake(&s.state).value_reads(), reads_before, "no value read");
     assert_eq!(s.up.hits(), hits_before, "nothing sent");
 }
+
+#[tokio::test]
+async fn a_window_added_to_a_session_item_while_values_are_fetched_stops_the_send() {
+    let s = setup(|_| {}).await;
+    // The session is captured with `plain`, and the next request uses both
+    // the session and `plain`'s value.
+    let (st, body) = s.send(s.login("plain")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let hits = s.up.hits();
+    let closed = {
+        let at = |h: i64| (chrono::Utc::now() + chrono::Duration::hours(h)).format("%H:%M");
+        format!("{}-{}", at(2), at(3))
+    };
+    // While the value is read, the item gets a window that is closed now (in
+    // the credential map only, as a sync would publish it).
+    let state = s.state.clone();
+    fake(&s.state).on_next_read(move || {
+        let mut creds = state.credentials.try_write().unwrap();
+        creds.get_mut("plain").unwrap()[0].windows = crate::windows::ItemWindows::parse(&closed);
+    });
+    let payload = json!({"request": {
+        "method": "GET",
+        "url": format!("{}/me", s.up.base()),
+        "headers": {
+            "Cookie": "PVEAuthCookie={{session:pve_ticket}}",
+            "X-Other": "{{vault:plain}}"
+        }
+    }});
+    let (st, body) = s.send(payload).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "outside_window");
+    assert_eq!(s.up.hits(), hits, "nothing was sent");
+}

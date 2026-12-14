@@ -1169,11 +1169,13 @@ async fn a_guard_that_refuses_after_the_connection_sends_nothing() {
     let target = target_for(&server, &server.host_key);
     let key = user_key().await;
     let called = std::sync::atomic::AtomicUsize::new(0);
-    let refuse = || {
+    let refuse = || -> GuardFuture<'_> {
         called.fetch_add(1, Ordering::SeqCst);
-        Err(FerroError::OutsideWindow {
-            by: "credential x".to_string(),
-            runs_after: None,
+        Box::pin(async {
+            Err(FerroError::OutsideWindow {
+                by: "credential x".to_string(),
+                runs_after: None,
+            })
         })
     };
     let err = run_guarded(
@@ -1202,7 +1204,7 @@ async fn a_guard_that_refuses_after_the_connection_sends_nothing() {
         command(&["/bin/true"], b""),
         &[],
         &opts(1 << 16),
-        &|| Ok(()),
+        &|| Box::pin(async { Ok(()) }),
     )
     .await
     .unwrap();

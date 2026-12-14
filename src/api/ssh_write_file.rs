@@ -533,7 +533,11 @@ async fn admit(
         request,
         &secrets_of(&scrub),
         &options,
-        &|| crate::api::ssh_exec::check_windows(state, &target, None, None, None, &fields),
+        &|| {
+            Box::pin(crate::api::ssh_exec::check_windows_live(
+                state, &target, None, None, None, &fields,
+            ))
+        },
     )
     .await;
     let outcome = answer(result, &target, audit)?;

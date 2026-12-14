@@ -746,14 +746,14 @@ async fn admit(
         &secrets_of(&scrub),
         &options,
         &|| {
-            check_windows(
+            Box::pin(check_windows_live(
                 state,
                 &target,
                 Some(matched.index),
                 profile_name.as_deref(),
                 git_key_item.as_deref(),
                 &fields,
-            )
+            ))
         },
     )
     .await?;
@@ -1141,8 +1141,49 @@ pub(super) fn check_windows(
     git_key: Option<&str>,
     fields: &Fields,
 ) -> FerroResult<()> {
+    check_windows_of(state, target, rule, profile, git_key, &fields.windows)
+}
+
+/// [`check_windows`] with the windows of the items as the credential map has
+/// them **now** (the items the request was checked with, by their ids), for
+/// the last look before the request is sent: a change made in the vault since
+/// the request was admitted counts. An item that is no longer in the map keeps
+/// the windows it was checked with (the fetch refuses it anyway). The rule's
+/// and profile's windows are those of the target as it was checked.
+pub(super) async fn check_windows_live(
+    state: &AppState,
+    target: &Target,
+    rule: Option<usize>,
+    profile: Option<&str>,
+    git_key: Option<&str>,
+    fields: &Fields,
+) -> FerroResult<()> {
+    let mut windows = fields.windows.clone();
+    {
+        let creds = state.credentials.read().await;
+        for (name, id) in &fields.ids {
+            let live = creds
+                .get(name)
+                .and_then(|entries| entries.iter().find(|e| &e.id == id))
+                .map(|e| e.windows);
+            if let Some(live) = live {
+                windows.insert(name.clone(), live);
+            }
+        }
+    }
+    check_windows_of(state, target, rule, profile, git_key, &windows)
+}
+
+fn check_windows_of(
+    state: &AppState,
+    target: &Target,
+    rule: Option<usize>,
+    profile: Option<&str>,
+    git_key: Option<&str>,
+    item_windows: &BTreeMap<String, ItemWindows>,
+) -> FerroResult<()> {
     let mut restrictions = Vec::new();
-    for (item, windows) in &fields.windows {
+    for (item, windows) in item_windows {
         // The keys are named by what they are the key of, never by item.
         let by = if *item == target.key {
             format!("the key of SSH target {}", target.name)

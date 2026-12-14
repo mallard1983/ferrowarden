@@ -3490,6 +3490,29 @@ fn a_live_denial_is_told_before_a_later_start_of_another_item() {
 }
 
 #[test]
+fn a_woken_request_with_a_denied_item_is_missing_not_waiting() {
+    let s = store();
+    let k = Ask::new("k1", "https://pve.example.com:8006");
+    let (id, _, _g) = pending_id(k.check(&s, &["a"], &cfg(), t0()));
+    let start = t0() + secs(3600);
+    s.approve_not_before(&id, "g-1".into(), 30, Some(start), &dec("alice"), t0())
+        .unwrap();
+    let (idb, _, _g) = pending_id(k.check(&s, &["b"], &cfg(), t0() + secs(1)));
+    s.deny(&idb, Duration::from_secs(600), t0() + secs(2))
+        .unwrap();
+    let scope = Scope::Http(k.origin.clone());
+    let at = t0() + secs(3);
+    let covering = |items: &[&str]| {
+        s.covering_grants("k1", s.generations("k1"), &scope, &req(items), at)
+            .unwrap()
+    };
+    // `b` is denied: the fallback must see it, so this is not "not yet".
+    assert!(matches!(covering(&["a", "b"]), Use::Missing));
+    // Without the denied item it waits for the start.
+    assert!(matches!(covering(&["a"]), Use::NotYet { .. }));
+}
+
+#[test]
 fn a_time_in_the_past_is_no_wait() {
     let s = store();
     let k = Ask::new("k1", "https://pve.example.com:8006");
