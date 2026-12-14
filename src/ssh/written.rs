@@ -234,8 +234,23 @@ impl WrittenStore {
         })
     }
 
-    /// The records of `host`, as they are kept (the tests read them; part c
-    /// will too).
+    /// The credential labels (`item` or `item:field`, as the request named
+    /// them) of every file written on `host`, each once: whose values the
+    /// output of every run on the host is scrubbed of (part c). Names only.
+    pub fn labels_of(&self, host: &str) -> Result<Vec<String>, WrittenError> {
+        self.read(|list| {
+            let mut labels: Vec<String> = list
+                .iter()
+                .filter(|s| s.host == host)
+                .flat_map(|s| s.credentials.iter().cloned())
+                .collect();
+            labels.sort();
+            labels.dedup();
+            labels
+        })
+    }
+
+    /// The records of `host`, as they are kept (the tests read them).
     #[cfg(test)]
     pub fn records_of(&self, host: &str) -> Result<Vec<WrittenRecord>, WrittenError> {
         self.read(|list| {
