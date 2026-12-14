@@ -229,7 +229,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 /// Loads the key at `path` and never makes one: for the command that prints
 /// the public key.
 pub fn open_existing(path: &Path, origin: Origin) -> Result<InstallKey, String> {
-    load(path, origin).map_err(|e| {
+    let key = load(path, origin).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             format!(
                 "SSH install key {}: there is no key yet: it is made when Ferrowarden starts",
@@ -238,7 +238,20 @@ pub fn open_existing(path: &Path, origin: Origin) -> Result<InstallKey, String> 
         } else {
             format!("SSH install key {}: {}", path.display(), describe(&e))
         }
-    })
+    })?;
+    // A key at the default place is given out only once its directory is
+    // synced, as the server uses it: a public half handed to hosts must not
+    // outlive a private half a power failure could lose.
+    if origin == Origin::Own {
+        sync_parent(path).map_err(|e| {
+            format!(
+                "SSH install key {}: its directory cannot be synced ({})",
+                path.display(),
+                e.kind()
+            )
+        })?;
+    }
+    Ok(key)
 }
 
 /// The reason of an error without any text of the file: a kind, or the
