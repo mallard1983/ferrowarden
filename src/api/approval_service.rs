@@ -672,45 +672,55 @@ pub async fn approve_approval(
     let when = not_before.map(rfc3339);
     // The body is right: now the code, which is used up by this.
     verify_approver_code(&state, caller, &id, approver, code).await?;
+    // `not_before` is in the answer only when the approver chose one.
+    let with_when = |mut body: serde_json::Value, when: Option<String>| {
+        if let (Some(when), Some(map)) = (when, body.as_object_mut()) {
+            map.insert("not_before".to_string(), json!(when));
+        }
+        body
+    };
     match plan {
         Plan::Once(kind) => {
             approve_create(&state, caller, &id, not_before, approver)?;
-            Ok(Json(match kind {
-                approvals::ApprovalKind::Forward => json!({
-                    "status": "approved",
-                    "kind": "forward",
-                    "one_shot": true,
-                    "max_minutes": 0,
-                    "not_before": when,
-                }),
-                approvals::ApprovalKind::SshExec => json!({
-                    "status": "approved",
-                    "kind": "ssh_exec",
-                    "one_shot": true,
-                    "max_minutes": 0,
-                    "not_before": when,
-                }),
-                approvals::ApprovalKind::CardUse => json!({
-                    "status": "approved",
-                    "kind": "card_use",
-                    "not_before": when,
-                }),
-                other => json!({ "status": "approved", "kind": other.as_str() }),
-            }))
+            Ok(Json(with_when(
+                match kind {
+                    approvals::ApprovalKind::Forward => json!({
+                        "status": "approved",
+                        "kind": "forward",
+                        "one_shot": true,
+                        "max_minutes": 0,
+                    }),
+                    approvals::ApprovalKind::SshExec => json!({
+                        "status": "approved",
+                        "kind": "ssh_exec",
+                        "one_shot": true,
+                        "max_minutes": 0,
+                    }),
+                    approvals::ApprovalKind::CardUse => json!({
+                        "status": "approved",
+                        "kind": "card_use",
+                    }),
+                    other => json!({ "status": "approved", "kind": other.as_str() }),
+                },
+                when,
+            )))
         }
         Plan::Grant { minutes } => {
             let (pending, grant) = approve(&state, caller, &id, minutes, not_before, approver)?;
-            Ok(Json(json!({
-                "status": "approved",
-                "kind": pending.kind.as_str(),
-                "minutes": minutes,
-                "not_before": grant.not_before.map(rfc3339),
-                // The cap the store applied, as the approval stood when it was
-                // decided (a request that came in while the code was verified
-                // can have lowered it), not the one read before.
-                "max_minutes": pending.max_minutes,
-                "grant": grant.to_json(),
-            })))
+            let when = grant.not_before.map(rfc3339);
+            Ok(Json(with_when(
+                json!({
+                    "status": "approved",
+                    "kind": pending.kind.as_str(),
+                    "minutes": minutes,
+                    // The cap the store applied, as the approval stood when it was
+                    // decided (a request that came in while the code was verified
+                    // can have lowered it), not the one read before.
+                    "max_minutes": pending.max_minutes,
+                    "grant": grant.to_json(),
+                }),
+                when,
+            )))
         }
     }
 }

@@ -307,10 +307,7 @@ async fn an_approved_request_reaches_the_target_with_the_values_and_is_used_up()
 
     let (st, body) = s.approve(&open[0].id).await;
     assert_eq!(st, StatusCode::OK, "{body}");
-    assert_eq!(
-        body,
-        json!({"status": "approved", "kind": "card_use", "not_before": null})
-    );
+    assert_eq!(body, json!({"status": "approved", "kind": "card_use"}));
     let (st, resp) = held.await.unwrap();
     assert_eq!(st, StatusCode::OK, "{resp}");
 

@@ -3622,9 +3622,9 @@ components:
           type: integer
           description: The length chosen, for a grant.
         not_before:
-          type: [string, "null"]
+          type: string
           format: date-time
-          description: The time the approval was given for (RFC 3339, UTC), or `null` when the approver chose none. Absent on a `create` or `rotate` approval.
+          description: The time the approval was given for (RFC 3339, UTC). Present only when the approver chose one; never on a `create` or `rotate` approval.
         max_minutes:
           type: integer
           description: The most the approval allowed, in minutes (0 means one request).
