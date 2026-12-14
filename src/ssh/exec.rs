@@ -914,24 +914,36 @@ fn render(
 ) -> (Stream, bool) {
     match std::str::from_utf8(raw) {
         Ok(text) => {
-            let mut scrubbed = scrub_json_body(text, secrets);
-            // The rules of the items and the profile come after the exact
-            // values and the general patterns, and before the cut.
+            // The rules of the items and the profile come before the cut. The
+            // members they name are found in the text as the host printed it
+            // (scrubbing a value can rename a member), the patterns after
+            // the exact values and the general patterns.
+            let withheld = || {
+                (
+                    Stream {
+                        body: UNREADABLE_OUTPUT_WITHHELD.to_string(),
+                        base64: false,
+                    },
+                    true,
+                )
+            };
+            let masked = if redact.is_empty() {
+                text.to_string()
+            } else {
+                // Holds the name of a `json_fields` rule and cannot be read
+                // as JSON: withheld, like binary output.
+                let Some(masked) = redact.redact_json(text) else {
+                    return withheld();
+                };
+                masked
+            };
+            let mut scrubbed = scrub_json_body(&masked, secrets);
             if !redact.is_empty() {
-                match redact.redact_body(&scrubbed) {
-                    Some(redacted) => scrubbed = redacted,
-                    // Holds the name of a `json_fields` rule and cannot be
-                    // read as JSON: withheld, like binary output.
-                    None => {
-                        return (
-                            Stream {
-                                body: UNREADABLE_OUTPUT_WITHHELD.to_string(),
-                                base64: false,
-                            },
-                            true,
-                        )
-                    }
-                }
+                // Or the patterns took too long to read it.
+                let Some(redacted) = redact.redact_patterns(&scrubbed) else {
+                    return withheld();
+                };
+                scrubbed = redacted;
             }
             if card {
                 scrubbed = crate::proxy::scrub::cards::scrub_card_run_text(
@@ -963,7 +975,11 @@ fn render(
             // withheld whatever they hold.
             // The redaction rules are tried on that text too, with the same
             // result: a stream one of them would change is withheld.
-            let redacted = !redact.is_empty() && redact.would_change(&text);
+            // The text of the bytes as they were printed is tried too:
+            // scrubbing can rename a member there.
+            let redacted = !redact.is_empty()
+                && (redact.would_change(&text)
+                    || redact.would_change(&String::from_utf8_lossy(raw)));
             if *generic != *text || card || redacted {
                 return (
                     Stream {

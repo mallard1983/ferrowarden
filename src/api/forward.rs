@@ -409,9 +409,15 @@ async fn check_item_windows(
                 .get(&b.item)
                 .and_then(|entries| entries.iter().find(|e| e.id == b.item_id))
                 .map(|e| e.windows);
-            if let Some(windows) = now {
-                all.insert(b.item.clone(), windows);
-            }
+            // An item that is gone (or is another item under the name now)
+            // is not skipped: what applies to it is no longer known.
+            let Some(windows) = now else {
+                return Err(FerroError::CredentialChanged(format!(
+                    "credential {}",
+                    b.item
+                )));
+            };
+            all.insert(b.item.clone(), windows);
         }
     }
     let mut restrictions = Vec::new();
@@ -451,9 +457,13 @@ async fn check_item_redact(
             .map(|(name, item)| (name.as_str(), item.id.as_str()))
             .chain(bound.iter().map(|b| (b.item.as_str(), b.item_id.as_str())));
         for (name, id) in named {
-            if let Some(redact) = live(name, id) {
-                all.push((name.to_string(), redact));
-            }
+            // An item that is gone (or is another item under the name now)
+            // is not skipped: its rules are no longer known, and the answer
+            // could leave what only they would remove.
+            let Some(redact) = live(name, id) else {
+                return Err(FerroError::CredentialChanged(format!("credential {name}")));
+            };
+            all.push((name.to_string(), redact));
         }
     }
     for (name, redact) in &all {

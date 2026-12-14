@@ -458,7 +458,10 @@ pub fn render_response(
         })
         .filter_map(|(name, value)| {
             value.to_str().ok().map(|v| {
-                let scrubbed = redact.redact_patterns(&scrub_response_with(v, secrets));
+                // A value the patterns take too long to read is not returned.
+                let scrubbed = redact
+                    .redact_patterns(&scrub_response_with(v, secrets))
+                    .unwrap_or_else(|| crate::proxy::scrub::REDACTED.to_string());
                 (
                     name.to_string(),
                     if card {
@@ -474,12 +477,21 @@ pub fn render_response(
     let (body, body_encoding) = match std::str::from_utf8(&up.body) {
         _ if encoded => (ENCODED_BODY_WITHHELD.to_string(), "utf8"),
         Ok(text) => {
-            let scrubbed = scrub_json_body(text, secrets);
-            let redacted = if redact.is_empty() {
-                Some(scrubbed)
+            // The members named by the rules are found in the body as the
+            // target sent it: scrubbing a value can rename a member.
+            let masked = if redact.is_empty() {
+                Some(text.to_string())
             } else {
-                redact.redact_body(&scrubbed)
+                redact.redact_json(text)
             };
+            let redacted = masked.and_then(|masked| {
+                let scrubbed = scrub_json_body(&masked, secrets);
+                if redact.is_empty() {
+                    Some(scrubbed)
+                } else {
+                    redact.redact_patterns(&scrubbed)
+                }
+            });
             match redacted {
                 None => (REDACT_UNREADABLE_WITHHELD.to_string(), "utf8"),
                 Some(scrubbed) => (
@@ -503,7 +515,11 @@ pub fn render_response(
             // an ASCII secret is not touched by that), and a body one of them
             // would change is withheld.
             let text = Zeroizing::new(String::from_utf8_lossy(&scrubbed).into_owned());
-            if !redact.is_empty() && redact.would_change(&text) {
+            // And on the text of the bytes as they arrived: scrubbing can
+            // rename a member there too.
+            let original = Zeroizing::new(String::from_utf8_lossy(&up.body).into_owned());
+            if !redact.is_empty() && (redact.would_change(&text) || redact.would_change(&original))
+            {
                 (REDACT_BINARY_WITHHELD.to_string(), "utf8")
             } else {
                 (STANDARD.encode(&*scrubbed), "base64")

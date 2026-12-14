@@ -188,8 +188,8 @@ fn every_match_of_a_pattern_is_replaced() {
     let r = rules(&[], &["ghp_[A-Za-z0-9]{36}", r"sk-[a-z]+"]);
     let text = format!("first {token}, again {token}\nsk-abc and sk-xyz");
     assert_eq!(
-        r.redact_patterns(&text),
-        "first [REDACTED], again [REDACTED]\n[REDACTED] and [REDACTED]"
+        r.redact_patterns(&text).as_deref(),
+        Some("first [REDACTED], again [REDACTED]\n[REDACTED] and [REDACTED]")
     );
     assert!(r.matches(&text));
     assert!(!r.matches("nothing here"));
@@ -198,7 +198,10 @@ fn every_match_of_a_pattern_is_replaced() {
 #[test]
 fn a_replacement_is_the_literal_text_whatever_the_pattern_captures() {
     let r = rules(&[], &["(secret)-(\\d+)"]);
-    assert_eq!(r.redact_patterns("secret-42"), "[REDACTED]");
+    assert_eq!(
+        r.redact_patterns("secret-42").as_deref(),
+        Some("[REDACTED]")
+    );
 }
 
 #[test]
@@ -296,9 +299,25 @@ fn a_huge_repetition_is_refused_by_the_size_limit() {
 
 #[test]
 fn a_pattern_that_can_match_the_empty_text_is_refused() {
-    for p in ["a*", "x?", "^$", "(?:)", r"\b|a"] {
+    for p in [
+        "a*",
+        "x?",
+        "^$",
+        "(?:)",
+        r"\b|a",
+        r"(?m:$)\b",
+        r"\B",
+        "(?m:^)|x",
+        "(?:a|)b?",
+        "a{0}",
+        r"(?:\bx)?",
+    ] {
         let err = spec(&[], &[p]).compile().unwrap_err();
         assert!(err.contains("empty text"), "{p}: {err}");
+    }
+    // A pattern that always takes a character is fine, assertions or not.
+    for p in [r"\bfoo\b", "tok_[0-9a-f]+", "(?m:^)x", "a+$"] {
+        assert!(spec(&[], &[p]).compile().is_ok(), "{p}");
     }
 }
 
@@ -393,7 +412,10 @@ fn the_rules_of_several_sources_all_apply_each_once() {
     let b = rules(&["y", "z"], &["p+", "q+"]);
     let all = RedactSet::union([&a, &b]);
     assert_eq!(all.rule_count(), 3 + 2);
-    assert_eq!(all.redact_patterns("ppp qq"), "[REDACTED] [REDACTED]");
+    assert_eq!(
+        all.redact_patterns("ppp qq").as_deref(),
+        Some("[REDACTED] [REDACTED]")
+    );
     assert_eq!(
         all.redact_text(r#"{"x":1,"y":2,"z":3}"#),
         format!(r#"{{"x":{MASK},"y":{MASK},"z":{MASK}}}"#)
@@ -406,6 +428,61 @@ fn the_field_name_is_matched_trimmed_and_in_any_letter_case() {
     assert!(is_redact_field_name("ferrowarden_redact"));
     assert!(is_redact_field_name("  FerroWarden_Redact "));
     assert!(!is_redact_field_name("ferrowarden_redacted"));
+}
+
+#[test]
+fn every_pattern_reads_the_text_as_it_was_given() {
+    // Applied one after the other, the first would take the context the
+    // second needs and leave the value behind.
+    let r = rules(&[], &["prefix", "prefix [a-z]+"]);
+    assert_eq!(
+        r.redact_patterns("x prefix sensitivevalue y").as_deref(),
+        Some("x [REDACTED] y")
+    );
+    // The order of the rules makes no difference.
+    let r = rules(&[], &["prefix [a-z]+", "prefix"]);
+    assert_eq!(
+        r.redact_patterns("x prefix sensitivevalue y").as_deref(),
+        Some("x [REDACTED] y")
+    );
+    // Overlaps from one rule and from two, and disjoint ones as before.
+    let r = rules(&[], &["abc", "bcd", "x"]);
+    assert_eq!(
+        r.redact_patterns("abcd x abc").as_deref(),
+        Some("[REDACTED] [REDACTED] [REDACTED]")
+    );
+}
+
+#[test]
+fn a_pattern_that_cannot_be_read_in_time_withholds_the_text() {
+    // A character at a time, each looking to the end of the text: time that
+    // grows with the square of the text.
+    let r = rules(&[], &[".*[^A-Z]|[A-Z]"]);
+    let text = "A".repeat(1 << 20);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        r.redact_patterns_within(&text, std::time::Duration::from_millis(200)),
+        None
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    // The same set reads a short text.
+    assert_eq!(
+        r.redact_patterns("AB").as_deref(),
+        Some("[REDACTED][REDACTED]")
+    );
+}
+
+#[test]
+fn sixteen_patterns_read_a_large_text_inside_the_budget() {
+    let patterns: Vec<String> = (0..16).map(|i| format!("tok{i:x}_[0-9a-f]+")).collect();
+    let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    let r = rules(&[], &refs);
+    let unit = "line of log text tok3_deadbeef and more\n";
+    let text = unit.repeat((4 << 20) / unit.len());
+    let started = std::time::Instant::now();
+    let out = r.redact_patterns(&text).expect("inside the budget");
+    println!("16 rules on 4 MiB: {:?}", started.elapsed());
+    assert!(out.contains("[REDACTED]") && !out.contains("tok3_"));
 }
 
 /// `redact_body` for the tests that read a text that is JSON: `redact_text`.

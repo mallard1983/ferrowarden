@@ -31,8 +31,9 @@
 //! keeps its exact bytes. Nesting is not limited.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use regex::{NoExpand, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::proxy::scrub::REDACTED;
@@ -54,7 +55,21 @@ pub const MAX_RULES: usize = 16;
 /// The longest rule, in characters.
 pub const MAX_RULE_CHARS: usize = 256;
 
-const EMPTY_PROBE: &str = "a b_1-\u{e9}.\n";
+/// Texts a pattern is also tried on for an empty match: a word, a space, a
+/// symbol, a non-ASCII letter, line ends, and their combinations.
+const PROBES: [&str; 6] = [
+    "a b_1-\u{e9}.\n",
+    "a",
+    "a\n",
+    " ",
+    "\nab\n\ncd \n",
+    "-a-\r\n",
+];
+
+/// The most time the patterns of a set may take on one text. A pattern that
+/// matches a character at a time and looks far ahead for each can take time
+/// that grows with the square of the text; the answer is then withheld.
+const PATTERN_BUDGET: Duration = Duration::from_secs(5);
 
 /// The compiled size a pattern may have, and the lazy DFA's cache.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -109,7 +124,20 @@ impl RedactSpec {
             // put between the characters of the output. Tried on the empty
             // text and on a short probe with a word, a space, a symbol and a
             // non-ASCII letter.
-            if re.is_match("") || re.find_iter(EMPTY_PROBE).any(|m| m.is_empty()) {
+            // The parsed pattern says it outright (its shortest match, over
+            // every position and every assertion); the probes are a second
+            // look at the compiled one.
+            let shortest = regex_syntax::Parser::new()
+                .parse(pattern)
+                .map_err(|_| format!("{place} is not a valid regular expression"))?
+                .properties()
+                .minimum_len();
+            if shortest == Some(0)
+                || re.is_match("")
+                || PROBES
+                    .iter()
+                    .any(|probe| re.find_iter(probe).any(|m| m.is_empty()))
+            {
                 return Err(format!("{place} matches the empty text"));
             }
             patterns.push(re);
@@ -190,15 +218,59 @@ impl RedactSet {
     }
 
     /// The patterns applied to `text` (a header value, a plain text): every
-    /// match is replaced with [`REDACTED`].
-    pub fn redact_patterns(&self, text: &str) -> String {
-        let mut out = text.to_string();
+    /// match is replaced with [`REDACTED`]. Every pattern is matched against
+    /// `text` as it was given, and matches that overlap become one
+    /// replacement, so no rule loses the context it needs because another
+    /// one was applied first. `None`: the work would take more than
+    /// [`PATTERN_BUDGET`], and the text is to be withheld.
+    pub fn redact_patterns(&self, text: &str) -> Option<String> {
+        self.redact_patterns_within(text, PATTERN_BUDGET)
+    }
+
+    fn redact_patterns_within(&self, text: &str, budget: Duration) -> Option<String> {
+        if self.patterns.is_empty() {
+            return Some(text.to_string());
+        }
+        let deadline = Instant::now() + budget;
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         for re in &self.patterns {
-            if re.is_match(&out) {
-                out = re.replace_all(&out, NoExpand(REDACTED)).into_owned();
+            for (n, m) in re.find_iter(text).enumerate() {
+                spans.push((m.start(), m.end()));
+                if n % 64 == 0 && Instant::now() > deadline {
+                    return None;
+                }
+            }
+            if Instant::now() > deadline {
+                return None;
             }
         }
-        out
+        if spans.is_empty() {
+            return Some(text.to_string());
+        }
+        spans.sort_unstable();
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        let mut open: Option<(usize, usize)> = None;
+        let flush = |out: &mut String, at: &mut usize, (start, end): (usize, usize)| {
+            out.push_str(&text[*at..start]);
+            out.push_str(REDACTED);
+            *at = end;
+        };
+        for (start, end) in spans {
+            match open {
+                Some((s, e)) if start < e => open = Some((s, e.max(end))),
+                Some(done) => {
+                    flush(&mut out, &mut at, done);
+                    open = Some((start, end));
+                }
+                None => open = Some((start, end)),
+            }
+        }
+        if let Some(done) = open {
+            flush(&mut out, &mut at, done);
+        }
+        out.push_str(&text[at..]);
+        Some(out)
     }
 
     /// Could the rules change `text`, the text that bytes which are not UTF-8
@@ -233,17 +305,28 @@ impl RedactSet {
     /// `None`: the text cannot be read as JSON but holds the name of a
     /// `json_fields` rule, so a member of that name could be in it in a form
     /// no scan sees; it is to be withheld, not passed on.
+    #[cfg(test)]
     pub fn redact_body(&self, text: &str) -> Option<String> {
+        self.redact_patterns(&self.redact_json(text)?)
+    }
+
+    /// The `json_fields` pass alone: `text` with the value of every named
+    /// member replaced (all of `text` when it has none, or `json_fields` is
+    /// empty), or `None` when `text` cannot be read as JSON but holds a name.
+    /// It is run on a response **as the target sent it**, before the exact
+    /// values are scrubbed: scrubbing can rename a member (a password that is
+    /// `initCode`), and a name that was changed would not be found.
+    pub fn redact_json(&self, text: &str) -> Option<String> {
         if self.fields.is_empty() {
-            return Some(self.redact_patterns(text));
+            return Some(text.to_string());
         }
         match member_spans(text, &self.fields) {
-            Some(_) => Some(match self.redact_members(text) {
-                Some(replaced) => self.redact_patterns(&replaced),
-                None => self.redact_patterns(text),
-            }),
+            Some(_) => Some(
+                self.redact_members(text)
+                    .unwrap_or_else(|| text.to_string()),
+            ),
             None if self.names_in(text) => None,
-            None => Some(self.redact_patterns(text)),
+            None => Some(text.to_string()),
         }
     }
 

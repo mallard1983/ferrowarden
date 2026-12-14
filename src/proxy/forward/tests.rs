@@ -987,3 +987,27 @@ async fn a_forward_reports_the_tls_its_handshake_negotiated() {
         );
     }
 }
+
+// A used secret that is also the name of a member the rules name: scrubbing
+// the secret would rename the member, so the rules read the body first.
+#[test]
+fn a_member_is_redacted_even_when_its_name_is_a_scrubbed_secret() {
+    let name = crate::test_values::random_secret();
+    let value = crate::test_values::random_secret();
+    let rules = crate::redact::RedactSpec {
+        json_fields: vec![name.clone()],
+        patterns: vec![],
+    }
+    .compile()
+    .unwrap();
+    let body = format!(r#"{{"{name}":"{value}"}}"#);
+    let up = answer(body.as_bytes(), &[]);
+    let out = render_response(&up, &[Secret::redacted(&name)], false, &rules);
+    assert!(!out.body.contains(&value), "the member's value is left");
+    // The same bytes as a body that is not text.
+    let mut raw = vec![0xff];
+    raw.extend_from_slice(body.as_bytes());
+    let up = answer(&raw, &[]);
+    let out = render_response(&up, &[Secret::redacted(&name)], false, &rules);
+    assert_eq!(out.body, REDACT_BINARY_WITHHELD);
+}

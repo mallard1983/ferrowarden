@@ -262,3 +262,21 @@ async fn rules_that_changed_in_the_vault_since_the_map_was_read_refuse_the_reque
     assert_eq!(st, StatusCode::CONFLICT, "{resp}");
     assert_eq!(s.up.hits(), 0, "nothing was sent");
 }
+
+#[tokio::test]
+async fn a_session_whose_captured_with_item_is_gone_is_not_sent() {
+    let s = setup().await;
+    let (st, body) = s.send(s.login("ruled")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let hits = s.up.hits();
+    // The item is removed from the credential map after the capture: what
+    // its rules would remove from the answer is no longer known.
+    {
+        let mut creds = s.state.credentials.write().await;
+        creds.remove("ruled");
+        fake(&s.state).show(&creds);
+    }
+    let (st, resp) = s.send(s.init_with_session()).await;
+    assert_ne!(st, StatusCode::OK, "{resp}");
+    assert_eq!(s.up.hits(), hits, "nothing was sent");
+}

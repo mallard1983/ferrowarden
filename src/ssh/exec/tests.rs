@@ -1347,6 +1347,21 @@ fn escaped_names_in_binary_output_and_unreadable_text_are_withheld() {
 }
 
 #[test]
+fn a_member_is_redacted_even_when_its_name_is_a_scrubbed_secret() {
+    let name = random_secret();
+    let value = random_secret();
+    let rules = rule_set(&[&name], &[]);
+    let secrets = [Secret::redacted(&name)];
+    let body = format!(r#"{{"{name}":"{value}"}}"#);
+    let (stream, _) = render(body.as_bytes(), &secrets, 1 << 16, false, &rules);
+    assert!(!stream.body.contains(&value), "the member's value is left");
+    let mut raw = vec![0xff];
+    raw.extend_from_slice(body.as_bytes());
+    let (stream, _) = render(&raw, &secrets, 1 << 16, false, &rules);
+    assert_eq!(stream.body, BINARY_OUTPUT_WITHHELD);
+}
+
+#[test]
 fn a_run_cut_short_by_its_time_limit_is_withheld_when_rules_apply() {
     let with_rules = Options {
         redact: rule_set(&[], &["tok_[0-9a-f]+"]),
