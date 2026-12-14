@@ -31,6 +31,8 @@ services:
     image: ferrowarden:kv
     # The build context is the root of the repository this directory is in.
     build: ../..
+    labels:
+      ferrowarden.protected: "true"
     restart: unless-stopped
     # Hardening, as in the main docker-compose.yml (docs/deployment-profiles.md,
     # "Standard"). The image is a static binary on `scratch`: no shell, no curl.

@@ -1232,3 +1232,238 @@ async fn a_file_is_written_by_the_installer_with_the_value_and_is_protected_afte
         "the event does not count the written credential"
     );
 }
+
+// ── Gaps found in the suite ───────────────────────────────────────────────────
+
+/// A file that `write-file` wrote cannot be read back by the agent through a
+/// read rule of another target on the same host: the request is refused
+/// `ssh_path_protected` before anything is sent, and nothing in the answer or
+/// the event has the value.
+#[tokio::test]
+async fn a_written_file_cannot_be_read_back_through_a_read_rule_of_another_target() {
+    let Some(env) = Env::load().await else { return };
+    env.file_target().await;
+    let value = seeded_password("test_ssh_file_secret");
+    let path = format!("{FILE_DIR}/readback-{}.env", unique());
+    let (status, j, _) = env
+        .write_file_approved(json!({
+            "target": FILE_TARGET,
+            "path": path,
+            "content": "{{vault:test_ssh_file_secret}}\n",
+        }))
+        .await;
+    assert_eq!(status, 200, "the write failed: {}", j["code"]);
+
+    let reader = format!("e2e-readback-{}", unique());
+    env.target(
+        &reader,
+        false,
+        json!([{ "allow": "cat **", "kind": "read", "reads": [FILE_DIR] }]),
+        json!({}),
+    )
+    .await;
+    let (status, j, id) = env
+        .exec(&json!({ "target": reader, "argv": ["cat", path] }))
+        .await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (403, Some("ssh_path_protected")),
+        "the read of the written file was not refused"
+    );
+    assert!(j.get("stdout").is_none(), "the run has an output");
+    assert!(!j.to_string().contains(&value), "the value came back");
+    let e = env.ssh_event(&id).await;
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert!(
+        e["ferrowarden"]["details"].get("exit_code").is_none(),
+        "a command ran"
+    );
+    assert!(!e.to_string().contains(&value), "the value is in the event");
+    // Nothing was asked either.
+    let (_, listed) = env.admin("GET", "/v1/admin/approvals", None).await;
+    assert!(
+        !listed["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["ssh"]["target"] == reader.as_str()),
+        "an approval was opened"
+    );
+}
+
+/// An argument is an argument: shell syntax in it is text. `echo` prints it
+/// back verbatim on a read target and on a write target, and the files its
+/// redirections name were never made.
+#[tokio::test]
+async fn shell_syntax_in_an_argument_stays_literal_on_both_targets() {
+    let Some(env) = Env::load().await else { return };
+    let read = format!("e2e-meta-ro-{}", unique());
+    let write = format!("e2e-meta-rw-{}", unique());
+    env.target(
+        &read,
+        false,
+        json!([{ "allow": "echo *", "kind": "read", "reads": [WORK] }]),
+        json!({}),
+    )
+    .await;
+    env.target(&write, true, json!([{ "allow": "echo *" }]), json!({}))
+        .await;
+    let mark = mark_name("meta");
+    let tmp = format!("/tmp/{mark}");
+    let scratch = format!("{SCRATCH}/{mark}");
+    let arg = format!("$(id); `id` | id > {tmp} && id > {scratch}");
+
+    let (status, j, _) = env
+        .exec(&json!({ "target": read, "argv": ["echo", arg] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["exit_code"], 0, "{j}");
+    assert!(
+        j["stdout"] == format!("{arg}\n").as_str(),
+        "the read run's output is not the argument"
+    );
+
+    let (status, j, _) = env
+        .exec_approved(json!({ "target": write, "argv": ["echo", arg] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["exit_code"], 0, "{j}");
+    assert!(
+        j["stdout"] == format!("{arg}\n").as_str(),
+        "the write run's output is not the argument"
+    );
+
+    for file in [&tmp, &scratch] {
+        assert!(
+            !on_host(&["test", "-e", file]).0,
+            "a redirection in an argument made a file"
+        );
+    }
+}
+
+/// A bind file that changed on the host after the approval covered it is
+/// refused by the wrapper (`bind_file_changed`, which Ferrowarden maps to `502`
+/// `ssh_refused`), and the apply never ran.
+#[tokio::test]
+async fn a_plan_file_changed_after_the_approval_is_refused_on_the_host() {
+    let Some(env) = Env::load().await else { return };
+    let read = format!("e2e-tamper-ro-{}", unique());
+    let write = format!("e2e-tamper-rw-{}", unique());
+    env.target(
+        &read,
+        false,
+        json!([{
+            "allow": format!("fw-plan -out={PLAN_PATH}"),
+            "kind": "read",
+            "reads": [WORK],
+            "makes_bind_file": PLAN_PATH,
+        }]),
+        json!({}),
+    )
+    .await;
+    env.target(
+        &write,
+        true,
+        json!([{ "allow": format!("fw-apply {PLAN_PATH}"), "bind_file": PLAN_PATH }]),
+        json!({}),
+    )
+    .await;
+    let (status, j, _) = env
+        .exec(&json!({ "target": read, "argv": ["fw-plan", format!("-out={PLAN_PATH}")] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["exit_code"], 0, "{j}");
+
+    // Held, then approved; the file is changed after the approval and before
+    // the run that uses it.
+    let apply = json!({ "target": write, "argv": ["fw-apply", PLAN_PATH] });
+    let (status, j, _) = env.exec(&apply).await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (403, Some("approval_pending")),
+        "{j}"
+    );
+    let pending = env.wait_pending(&write).await;
+    env.approve(pending["id"].as_str().unwrap()).await;
+
+    let runs = "/srv/scratch/fw-apply-runs";
+    let before = on_host(&["sh", "-c", &format!("cat {runs} 2>/dev/null; true")]).1;
+    assert!(
+        on_host(&["sh", "-c", &format!("echo changed >> {PLAN_PATH}")]).0,
+        "the plan file could not be changed"
+    );
+
+    let (status, j, id) = env.exec(&apply).await;
+    assert_eq!(
+        (status, j["code"].as_str(), j["reason"].as_str()),
+        (502, Some("ssh_refused"), Some("bind_file_changed")),
+        "{j}"
+    );
+    assert!(j.get("stdout").is_none(), "{j}");
+    let e = env.ssh_event(&id).await;
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert!(
+        e["ferrowarden"]["details"].get("exit_code").is_none(),
+        "a command ran"
+    );
+    let after = on_host(&["sh", "-c", &format!("cat {runs} 2>/dev/null; true")]).1;
+    assert!(before == after, "fw-apply ran");
+}
+
+/// A value a profile puts in a command's environment is not in any process's
+/// command line while the command runs. The snapshot is taken on the host, as
+/// root, in the middle of a `sleep`.
+#[tokio::test]
+async fn a_profile_env_secret_is_in_no_command_line_while_the_command_runs() {
+    let Some(env) = Env::load().await else { return };
+    let name = format!("e2e-ps-{}", unique());
+    env.target(
+        &name,
+        false,
+        json!([{ "allow": "sleep 6", "kind": "read", "profile": "p" }]),
+        json!({ "profiles": { "p": {
+            "cwd": WORK,
+            "env": { "APP_TOKEN": "{{vault:test_bearer}}" },
+        } } }),
+    )
+    .await;
+    let secret = seeded_password("test_bearer");
+    let sent = {
+        let (env, name) = (env.clone(), name.clone());
+        tokio::spawn(async move {
+            env.exec(&json!({ "target": name, "argv": ["sleep", "6"] }))
+                .await
+        })
+    };
+
+    // Every process's command line, and a line that says the sleep is
+    // running. (That the variable reaches the program is shown by
+    // `a_vault_secret_in_stdin_or_in_the_profile_env_is_redacted_from_the_output`;
+    // root cannot read the environment of another user's process here: the
+    // container has no CAP_SYS_PTRACE.)
+    let script = r#"for d in /proc/[0-9]*; do
+  c=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
+  printf 'CMD %s\n' "$c"
+  case "$c" in
+    "sleep 6 "|*"/sleep 6 ") printf 'SLEEPING\n' ;;
+  esac
+done"#;
+    let mut snapshot = None;
+    for _ in 0..20 {
+        let (_, out) = on_host(&["sh", "-c", script]);
+        let text = String::from_utf8_lossy(&out).into_owned();
+        if text.lines().any(|l| l == "SLEEPING") {
+            snapshot = Some(text);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let (status, j, _) = sent.await.unwrap();
+    assert_eq!(status, 200, "the run failed");
+    assert!(j["exit_code"] == 0, "the program did not exit 0");
+    let snapshot = snapshot.expect("the sleep was not seen on the host while it ran");
+    // Folded to a boolean: the text holds the command lines of the host.
+    let in_a_command_line = snapshot.contains(&secret);
+    assert!(!in_a_command_line, "the value is in a command line");
+}
