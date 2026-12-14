@@ -133,7 +133,7 @@ struct SshLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct StoreLabels {
     /// A store written to disk: `agent_keys`, `approvers`, `ui_accounts`,
-    /// `ssh_targets`, `reminders` or `kv_keys`, a fixed set
+    /// `ssh_targets`, `reminders`, `kv_keys` or `ssh_written`, a fixed set
     /// ([`crate::durability::Store`]).
     store: &'static str,
 }

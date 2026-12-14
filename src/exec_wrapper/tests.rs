@@ -5431,3 +5431,26 @@ echo ok"#,
         ended_ok(&t.join().unwrap());
     }
 }
+
+/// A root runtime is refused with protected paths, and on a host with the
+/// installer even without them; the run user's own rootless one never is by
+/// this rule.
+#[test]
+fn a_root_runtime_is_refused_with_protected_paths_or_on_a_host_that_takes_writes() {
+    use super::linux::root_runtime_refused;
+    let cases = [
+        (false, false, true, false),
+        (true, false, true, true),
+        (false, true, true, true),
+        (true, true, true, true),
+        (true, true, false, false),
+        (false, true, false, false),
+    ];
+    for (i, (protected, writes, root, want)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            root_runtime_refused(protected, writes, root),
+            want,
+            "case {i}"
+        );
+    }
+}

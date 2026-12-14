@@ -2935,6 +2935,7 @@ mod session_approvals;
 mod ssh_exec;
 mod ssh_keys;
 mod ssh_targets;
+mod ssh_write_file;
 
 #[tokio::test]
 async fn patch_with_a_base_is_refused_when_the_policy_changed_and_without_one_still_works() {

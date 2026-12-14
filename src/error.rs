@@ -296,6 +296,43 @@ pub enum FerroError {
     #[error("The SSH run failed: {0}")]
     SshFailed(String),
 
+    // `POST /v1/ssh/write-file` (#18, part b). Each has a stable code and
+    // names the target, never the path, the template or any value.
+    //
+    // Ferrowarden's own side: there is no key to sign install tickets with, or
+    // the paths a write leaves protected cannot be recorded. Nothing was sent.
+    // (An installer that is missing or ends without an answer is not this: it
+    // may have written the file, so it is `ssh_write_unknown`.) Code
+    // `ssh_write_unavailable`, 503.
+    #[error("Writing a file on an SSH target is not available: {0}. Nothing was written and nothing was sent to the target.")]
+    SshWriteUnavailable(String),
+
+    // The target has no `write_paths` entry that covers the path. Code
+    // `ssh_write_not_allowed`, 403.
+    #[error("SSH target {0} does not allow writing a file at that path: a target allows only the directories of its write_paths. Ask the operator to add one. Nothing was written and nothing was sent to the target.")]
+    SshWriteNotAllowed(String),
+
+    // The target's key is a read key. Code `ssh_write_needs_write_key`, 409.
+    #[error("The key of SSH target {0} is a read key, and a file can only be written through a write target: ask the operator to give the target a write key. Nothing was written and nothing was sent to the target.")]
+    SshWriteNeedsWriteKey(String),
+
+    // The host has as many written paths as it may. Code `ssh_write_limit`,
+    // 409.
+    #[error("{0}. Nothing was written and nothing was sent to the target.")]
+    SshWriteLimit(String),
+
+    // The host's installer refused the file; the text is its reason code (a
+    // fixed token). Code `ssh_write_refused`, 409. Nothing was written.
+    #[error("The host's installer refused the file ({0}). Nothing was written.")]
+    SshWriteRefused(String),
+
+    // Whether the file was written is not known: a timeout, a lost
+    // connection, no answer, an installer that is missing or that sudo refused,
+    // or the installer could not sync it. Code
+    // `ssh_write_unknown`, 502. The path is protected all the same.
+    #[error("Whether the file was written is not known ({0}): it may have been written. Ferrowarden treats the path as holding a secret either way.")]
+    SshWriteUnknown(String),
+
     // Config errors
     #[error("Configuration error: {0}")]
     Config(String),
@@ -391,6 +428,12 @@ impl FerroError {
             FerroError::SshNoPlan(_) => Some("ssh_no_plan"),
             FerroError::SshRuleNeedsWriteKey(_) => Some("ssh_rule_needs_write_key"),
             FerroError::SshPlaceholderInArgv => Some("ssh_placeholder_in_argv"),
+            FerroError::SshWriteUnavailable(_) => Some("ssh_write_unavailable"),
+            FerroError::SshWriteNotAllowed(_) => Some("ssh_write_not_allowed"),
+            FerroError::SshWriteNeedsWriteKey(_) => Some("ssh_write_needs_write_key"),
+            FerroError::SshWriteLimit(_) => Some("ssh_write_limit"),
+            FerroError::SshWriteRefused(_) => Some("ssh_write_refused"),
+            FerroError::SshWriteUnknown(_) => Some("ssh_write_unknown"),
             FerroError::SshRefused { .. } => Some("ssh_refused"),
             FerroError::SshFailed(_) => Some("ssh_failed"),
             _ => None,
@@ -404,6 +447,7 @@ impl FerroError {
             FerroError::CredentialNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
             FerroError::VaultUnavailable
             | FerroError::SshTargetsBusy
+            | FerroError::SshWriteUnavailable(_)
             | FerroError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::AmbiguousCredential(_) => (StatusCode::CONFLICT, self.to_string()),
             FerroError::CredentialHostNotAllowed { .. } => {
@@ -421,6 +465,7 @@ impl FerroError {
             | FerroError::SshCommandForbidden(_)
             | FerroError::SshPathProtected
             | FerroError::SshProtectedContainer
+            | FerroError::SshWriteNotAllowed(_)
             | FerroError::SshNoRule(_) => (StatusCode::FORBIDDEN, self.to_string()),
             FerroError::ForwardFailed(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             FerroError::InvalidTargetUrl(_) => (StatusCode::BAD_REQUEST, self.to_string()),
@@ -447,7 +492,9 @@ impl FerroError {
                 },
                 self.to_string(),
             ),
-            FerroError::SshFailed(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
+            FerroError::SshFailed(_) | FerroError::SshWriteUnknown(_) => {
+                (StatusCode::BAD_GATEWAY, self.to_string())
+            }
             FerroError::SessionHostNotAllowed { .. } => (StatusCode::FORBIDDEN, self.to_string()),
             FerroError::SessionsDisabled => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::ApprovalPending { .. } | FerroError::ApprovalDenied => {
@@ -497,6 +544,9 @@ impl FerroError {
             | FerroError::SshTargetDisabled
             | FerroError::SshNoPlan(_)
             | FerroError::SshRuleNeedsWriteKey(_)
+            | FerroError::SshWriteNeedsWriteKey(_)
+            | FerroError::SshWriteLimit(_)
+            | FerroError::SshWriteRefused(_)
             | FerroError::AgentKeyChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),

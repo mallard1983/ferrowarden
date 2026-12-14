@@ -2265,6 +2265,28 @@ fn no_written_file_may_be_inside_another() {
     assert!(c.check_store_paths(None).is_ok());
 }
 
+/// The written-paths store is registered as a store, as the SSH targets file
+/// is: its directory is synced at start and its clash with another store is
+/// found.
+#[test]
+fn the_written_paths_file_is_a_registered_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    let files = c.written_files();
+    let mine: Vec<_> = files
+        .iter()
+        .filter(|(_, name, _)| name.contains("written-paths") || name == "ssh.written_file")
+        .collect();
+    assert_eq!(mine.len(), 2, "the file and its lock");
+    assert!(mine.iter().all(|(s, _, _)| *s == Some(Store::SshWritten)));
+    // Another store at its place is a clash that names the store.
+    c.approvers_file = Some(at("ssh_written.json"));
+    assert!(c.check_store_paths(Some(Store::SshWritten)).is_err());
+    assert!(c.check_store_paths(Some(Store::Approvers)).is_err());
+}
+
 /// A hard link is one file under two names: its path does not show it.
 #[cfg(unix)]
 #[test]

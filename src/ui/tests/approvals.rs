@@ -3494,6 +3494,7 @@ fn open_ssh_with(
         stdin_bytes: 0,
         argv: one_shot.then(|| crate::approvals::ShownArgv::new(&sent)),
         plan,
+        write_file: None,
     };
     let cfg = crate::config::ApprovalConfig {
         max_pending_per_key: 50,

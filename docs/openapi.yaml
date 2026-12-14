@@ -969,6 +969,114 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /v1/ssh/write-file:
+    post:
+      operationId: sshWriteFile
+      tags: [agent]
+      summary: Write a file on an SSH target
+      description: |
+        Writes one file on a target the operator defined, with credentials put into its content, as `root:root` mode `0600` (or `root:<group>` mode `0640` when the target's `write_paths` entry has a group), in place of anything that was there. The run user, and so every command `POST /v1/ssh/exec` can run, cannot read the file. The path is then a **protected path** of the host: every later command that names it is refused (`ssh_path_protected`), on every target of the host, and the host's `ferrowarden-exec` refuses a run that could open it.
+
+        Checks, in this order: the key; the body (strict JSON, `null` rejected); the path (`400`: absolute, no `.` or `..` component, no `*`, no control character) and the content (`400`: not empty, at most 1 MiB, no `{{session:...}}`; a malformed placeholder is `422`); the target exists (`404`) and is not disabled (`409` `ssh_target_disabled`); Ferrowarden has an install key (`503` `ssh_write_unavailable`); the key's policy covers the target's SSH key item and every credential in `content` (`403`); the target's `write_paths` cover the path (`403` `ssh_write_not_allowed`: a directory covers a path by whole components, and the longest entry that covers it supplies the group); every credential in `content` is **bound to this target**, its item's URIs holding `ssh://<target name>` (`403` `credential_host_not_allowed`); every credential in the credential map as for a forward (a locked vault is `503`), and the target's key is a write key (`409` `ssh_write_needs_write_key`); the host has room for one more written path (`409` `ssh_write_limit`); then the approval gate, which is **always a one-shot**: a person sees the path, the group and the content as sent (placeholders unreplaced), and the approval is used up by the request (`403` `approval_pending`, `403` `approval_denied`, `429` `approval_limit_reached`, `409` `ssh_target_changed` or `409` `key_changed`). Then the target, the agent key and the credential map are looked at again, the path is recorded as written, the key and the values are read from the vault, the values are put into the content (at most 1 MiB after), and a ticket signed with the install key (naming the target's host, the path, the group, the SHA-384 and size of the content, a one-time id, a 5-minute window and the approval's id) is sent with the content to the host's installer.
+
+        The path is recorded **before** anything is sent and stays recorded whatever the answer: a refused, failed or unanswered write leaves it protected.
+
+        Every request that got past authentication and had a readable body is one `ssh_write_file` security event: the target, the path, the group, the size of the template, the credential names and the outcome; never the content, a value, or a hash of the template or the content.
+      security:
+        - agentKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SshWriteFilePayload"
+            examples:
+              dotenv:
+                summary: An environment file with a database password
+                value:
+                  target: docker1-write
+                  path: /srv/app/.env
+                  content: "DB_PASSWORD={{vault:app_db}}\n"
+      responses:
+        "200":
+          description: The host confirmed the file was written.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SshWriteFileResponse"
+              examples:
+                ok:
+                  value:
+                    written: true
+                    path: /srv/app/.env
+                    bytes: 31
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            The agent key's policy does not cover a credential of the request; `ssh_write_not_allowed` (no `write_paths` entry of the target covers the path: the message names the target and never the path); `credential_host_not_allowed` (a credential in `content` is not bound to `ssh://<target name>`); or the approval gate (`approval_pending`, `approval_denied`).
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          $ref: "#/components/responses/SshTargetNotFound"
+        "409":
+          description: |
+            `ssh_write_needs_write_key` (the target's key is a read key); `ssh_write_limit` (the host has as many written paths as it may: 512); `ssh_write_refused` (the host's installer refused the file: the `reason` in the message is one of its fixed codes, such as `path_not_allowed`, `group_refused`, `wrong_target`, `ticket_spent` or `host_not_prepared`; nothing was written, and the path stays recorded); `ssh_target_disabled`; `ssh_target_changed`; `key_changed`.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: A malformed placeholder in `content`.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Either the per-IP rate limit was exceeded (a plain-text body, with a `Retry-After` header), or this agent key has too many open or recent approval requests (`approval_limit_reached`).
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: |
+            `ssh_write_unknown`: whether the file was written is not known (the write timed out, the connection was lost, the host did not confirm, its installer could not sync the file, or the installer is missing, `sudo` refused it, or it ended without an answer after it may have replaced the file): it may have been written, and the path is protected all the same. Or `ssh_failed` / `ssh_refused` as for `POST /v1/ssh/exec` (no connection, a host key that is not pinned, a wrapper that ran nothing).
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            `ssh_write_unavailable`: Ferrowarden has no install key, its list of written paths is kept in memory only or cannot be written, or the target's host name is too long for a ticket (a list that cannot be read when the target is looked up is `500`). Nothing was written and nothing was sent. Or `ssh_targets_busy` / a locked vault, as for `POST /v1/ssh/exec`.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /v1/sessions:
     get:
       operationId: listSessions
@@ -1906,6 +2014,37 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /v1/admin/ssh/install-key:
+    get:
+      operationId: getSshInstallKey
+      tags: [admin]
+      summary: The public key of the install tickets
+      description: |
+        The public half of the key Ferrowarden signs the tickets of `POST /v1/ssh/write-file` with: the 2592 raw bytes of an ML-DSA-87 public key, in base64, and their SHA-256 in hex. Put the raw bytes in `/etc/ferrowarden-exec/install.pub` on each host (root-owned, writable by nobody else); a host cannot make a ticket for itself. The private half is never shown. `503` `ssh_write_unavailable` when Ferrowarden has no install key. Reading it is not an event.
+      security:
+        - adminKey: []
+        - adminBearer: []
+      responses:
+        "200":
+          description: The public key.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SshInstallKey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: "`ssh_write_unavailable`: no install key (set `keys_file` or `ssh.install_key_file`)."
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /v1/admin/ssh/targets:
     get:
       operationId: listSshTargets
@@ -2013,7 +2152,7 @@ paths:
       tags: [admin]
       summary: Change an SSH target
       description: |
-        Replaces the fields present in the body (`host`, `port`, `user`, `key`, `host_keys`, `rules` and `protected_paths` each as a whole list, `profiles` as a whole map, `profile`); a field that is left out is unchanged. `{}` is rejected, and so is `null`, except that `"profile": null` removes the target's own profile. The result is checked as a new target is. The name cannot change.
+        Replaces the fields present in the body (`host`, `port`, `user`, `key`, `host_keys`, `rules`, `protected_paths` and `write_paths` each as a whole list, `profiles` as a whole map, `profile`); a field that is left out is unchanged. `{}` is rejected, and so is `null`, except that `"profile": null` removes the target's own profile. The result is checked as a new target is. The name cannot change.
 
         A target defined in the configuration file (`[[ssh.targets]]`) cannot be changed here: `409` `ssh_target_read_only`.
 
@@ -2338,6 +2477,12 @@ components:
             - ssh_placeholder_in_argv
             - ssh_refused
             - ssh_failed
+            - ssh_write_unavailable
+            - ssh_write_not_allowed
+            - ssh_write_needs_write_key
+            - ssh_write_limit
+            - ssh_write_refused
+            - ssh_write_unknown
         approval_id:
           type: string
           description: With `approval_pending`, the id of the approval the human has to decide. Quote it when you ask them.
@@ -2442,6 +2587,62 @@ components:
         unavailable:
           type: string
           description: Present when the item cannot be used at all (for example, two vault items share the name, or master password re-prompt is enabled), with the reason.
+    SshWriteFilePayload:
+      type: object
+      description: The body of `sshWriteFile`.
+      additionalProperties: false
+      required: [target, path, content]
+      properties:
+        target:
+          type: string
+          description: The name of an SSH target that has `write_paths`.
+        path:
+          type: string
+          description: Where the file goes. Absolute, with no `.` or `..` component, no `*` and no control character, under one of the target's `write_paths`.
+        content:
+          type: string
+          minLength: 1
+          maxLength: 1048576
+          description: The file's content, at most 1 MiB before and after the credentials are put in. May hold `{{vault:NAME}}` placeholders, replaced just before it is sent; each item must be bound to `ssh://<target name>`.
+    SshWriteFileResponse:
+      type: object
+      required: [written, path, bytes]
+      properties:
+        written:
+          type: boolean
+          const: true
+        path:
+          type: string
+        bytes:
+          type: integer
+          description: The size of the file written (the content with the values in place).
+    SshInstallKey:
+      type: object
+      required: [algorithm, public_key, sha256]
+      properties:
+        algorithm:
+          type: string
+          const: ML-DSA-87
+        public_key:
+          type: string
+          description: The 2592 raw bytes of the public key, base64.
+        sha256:
+          type: string
+          description: The SHA-256 of those bytes, lower-case hex, to check what a host holds.
+    SshWritePath:
+      type: object
+      additionalProperties: false
+      required: [path]
+      description: A place `POST /v1/ssh/write-file` may write on a target. The host's `install.conf` must allow the same path.
+      properties:
+        path:
+          type: string
+          description: "An absolute path, not `/`, with no `.` or `..` component and no control character: a directory: it covers the paths strictly under it, by whole components, never itself, and no `*`."
+        group:
+          type: string
+          maxLength: 32
+          pattern: "^[a-z_][a-z0-9_-]*$"
+          description: The group of the files written there (mode `0640`). Left out, `root:root` mode `0600`. `null` is rejected.
     SshExecPayload:
       type: object
       description: The body of `sshExec`.
@@ -3064,7 +3265,7 @@ components:
         kind:
           type: string
           enum: [forward, create, rotate, card_use, ssh_exec]
-          description: "`ssh_exec`: run an SSH command (a one-shot for a write rule or a credential with a cap of 0, otherwise a grant for key, credentials, target at its version and profile). `forward`: use credentials that need approval (approving gives a grant for a chosen duration). `create`: create a credential. `rotate`: rotate a credential's password. `card_use`: one request that uses a payment card. Approving a `create`, a `rotate` or a `card_use` allows that one operation, once, and has no duration."
+          description: "`ssh_exec`: run an SSH command, or write a file (`POST /v1/ssh/write-file`: then `ssh.write_file` is present and `ssh.argv` is not, and it is always a one-shot) (a one-shot for a write rule or a credential with a cap of 0, otherwise a grant for key, credentials, target at its version and profile). `forward`: use credentials that need approval (approving gives a grant for a chosen duration). `create`: create a credential. `rotate`: rotate a credential's password. `card_use`: one request that uses a payment card. Approving a `create`, a `rotate` or a `card_use` allows that one operation, once, and has no duration."
         card_use:
           $ref: "#/components/schemas/CardUseApproval"
         path:
@@ -3271,9 +3472,37 @@ components:
                 cut:
                   type: boolean
                   description: Present for `text`. The output was cut at 64 KiB, or the run had cut it already.
+        write_file:
+          type: object
+          description: |
+            Present on the approval of a `POST /v1/ssh/write-file` request, which is an `ssh_exec` approval with `program` `write-file`, `rule_index` 0, an empty `rule`, `write_rule` true, and **no `argv`**: what the approver decides on is a file, not a command. Always a one-shot, and shown only to the approver (never in an event or a notification).
+          required: [path, mode, group, template, template_bytes, credentials]
+          properties:
+            path:
+              type: string
+              description: The absolute path the file is written to.
+            mode:
+              type: string
+              enum: ["0600", "0640"]
+              description: "`0640` when the target's `write_paths` entry for the path has a group, otherwise `0600`."
+            group:
+              type: [string, "null"]
+              description: The file's group; `null` means `root:root`.
+            template:
+              type: string
+              description: The whole template as the agent sent it, placeholders unreplaced and never a value. It is **never cut**, however long (at most 1 MiB), so an approval never covers text nobody could see. Show it escaped, never as markup.
+            template_bytes:
+              type: integer
+              minimum: 1
+              description: The length of the template in bytes.
+            credentials:
+              type: array
+              items:
+                type: string
+              description: The credentials the template uses (names only, not the target's key).
         argv:
           type: object
-          description: The command as sent, for a one-shot only, and only to the approver.
+          description: The command as sent, for a one-shot only, and only to the approver. Absent on a write-file approval.
           required: [args, truncated, omitted]
           properties:
             args:
@@ -3411,7 +3640,7 @@ components:
     SshTarget:
       type: object
       description: "An SSH target: where `POST /v1/ssh/exec` runs commands."
-      required: [name, host, port, user, key, host_keys, host_key_fingerprints, profile, effective_profile, rules, protected_paths, profiles, source, created_at, version, key_state, class]
+      required: [name, host, port, user, key, host_keys, host_key_fingerprints, profile, effective_profile, rules, protected_paths, profiles, write_paths, source, created_at, version, key_state, class]
       properties:
         name:
           type: string
@@ -3464,6 +3693,11 @@ components:
           description: What a rule runs with, by name. A rule names one with its `profile`. Policy, shown and recorded as written.
           additionalProperties:
             $ref: "#/components/schemas/SshProfile"
+        write_paths:
+          type: array
+          description: "Where `POST /v1/ssh/write-file` may write on the target. Empty: it may not."
+          items:
+            $ref: "#/components/schemas/SshWritePath"
         source:
           type: string
           enum: [config, api]
@@ -3632,6 +3866,12 @@ components:
           description: The target's profiles, by name (1 to 64 letters, digits, `-`, `_` or `.`). Left out, none. Every profile a rule names must be here.
           additionalProperties:
             $ref: "#/components/schemas/SshProfile"
+        write_paths:
+          type: array
+          maxItems: 16
+          description: Where `POST /v1/ssh/write-file` may write on the target, each with its group. Left out, none (write-file is refused for the target).
+          items:
+            $ref: "#/components/schemas/SshWritePath"
     PatchSshTargetRequest:
       type: object
       additionalProperties: false
@@ -3647,6 +3887,7 @@ components:
         - required: [rules]
         - required: [protected_paths]
         - required: [profiles]
+        - required: [write_paths]
       properties:
         host:
           type: string
@@ -3689,6 +3930,12 @@ components:
           description: The whole map of profiles, which replaces the old one; `{}` removes them all (change the rules that name them in the same request).
           additionalProperties:
             $ref: "#/components/schemas/SshProfile"
+        write_paths:
+          type: array
+          maxItems: 16
+          description: The whole list of write paths, which replaces the old one; `[]` removes them all.
+          items:
+            $ref: "#/components/schemas/SshWritePath"
         base:
           type: string
           description: The target's `version` as you read it; nothing is changed (`409` `ssh_target_changed`) if it is no longer that version. Not a change by itself, and `null` is rejected.
@@ -3801,7 +4048,7 @@ components:
           type: array
           items:
             type: string
-            enum: [agent_keys, approvers, ui_accounts, ssh_targets, reminders, kv_keys]
+            enum: [agent_keys, approvers, ui_accounts, ssh_targets, reminders, kv_keys, ssh_written]
           description: "The stores whose last save is not confirmed on disk: the file was renamed into place but the sync of its directory failed, so after a power failure the previous version may come back. Empty in the normal state. A later confirmed save of a store takes it off the list. A restart empties it: at start Ferrowarden syncs every store directory, so a change that survived the restart is confirmed on disk (check after the restart that it is still there). See `Durability`."
     ExcludedItem:
       type: object
@@ -3949,6 +4196,12 @@ components:
         - ssh_rule_needs_write_key
         - ssh_refused
         - ssh_failed
+        - ssh_write_unavailable
+        - ssh_write_not_allowed
+        - ssh_write_needs_write_key
+        - ssh_write_limit
+        - ssh_write_refused
+        - ssh_write_unknown
     SecurityEvent:
       type: object
       description: |
@@ -4028,6 +4281,7 @@ components:
                 - ssh_target_change
                 - ssh_target_delete
                 - ssh_exec
+                - ssh_write_file
                 - ssh_target_loaded
             category:
               type: array

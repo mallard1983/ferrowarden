@@ -381,7 +381,13 @@ async fn admit(
     let mut recorded: HashSet<String> = HashSet::from([target.key.clone()]);
     for p in &stdin_placeholders {
         let label = p.label();
-        list_credential(audit, &mut named, &mut recorded, &target.key, p);
+        list_credential(
+            &mut audit.credentials,
+            &mut named,
+            &mut recorded,
+            &target.key,
+            p,
+        );
         if !agent.policy.allows_credential(&p.item) {
             return Err(FerroError::CredentialOutOfScope(label));
         }
@@ -411,7 +417,13 @@ async fn admit(
         // `from_spec` checked that every profile a rule names exists.
         if let Some(profile) = target.profiles.get(name) {
             for p in profile.placeholders() {
-                list_credential(audit, &mut named, &mut recorded, &target.key, p);
+                list_credential(
+                    &mut audit.credentials,
+                    &mut named,
+                    &mut recorded,
+                    &target.key,
+                    p,
+                );
                 if !agent.policy.allows_credential(&p.item) {
                     return Err(FerroError::CredentialOutOfScope(format!(
                         "a credential of profile {name} of SSH target {}",
@@ -557,6 +569,14 @@ async fn admit(
     if current.version() != target.version() {
         return Err(FerroError::SshTargetChanged);
     }
+    // The same version of the policy, with the written paths of now: a file
+    // `write-file` put on the host while this request was held is protected
+    // from it too. The run is made with this target, and the command is
+    // checked against its paths once more.
+    if rules::names_protected_or_written(&current, &payload.argv) {
+        return Err(rules::Refusal::Protected.into_error(&current));
+    }
+    let target = current;
     // The agent key as it is now: a key revoked, or whose policy changed,
     // while the request was checked or held runs nothing (a forward that
     // waited is refused the same way).
@@ -685,8 +705,8 @@ async fn latest_plan(
 /// that name and the item `registry`'s field `username`) is another credential
 /// than the key, and both must be listed and checked: the key is then shown as
 /// `NAME (target key)` and the placeholder keeps the label it was written with.
-fn list_credential(
-    audit: &mut Audit,
+pub(super) fn list_credential(
+    credentials: &mut Vec<String>,
     named: &mut Vec<(String, String)>,
     recorded: &mut HashSet<String>,
     key: &str,
@@ -697,7 +717,7 @@ fn list_credential(
     let key_relabelled = named.first().is_some_and(|(shown, _)| shown != key);
     if label == key && !key_relabelled {
         let shown = format!("{key}{TARGET_KEY_SUFFIX}");
-        if let Some(first) = audit.credentials.first_mut() {
+        if let Some(first) = credentials.first_mut() {
             first.clone_from(&shown);
         }
         if let Some(first) = named.first_mut() {
@@ -707,7 +727,7 @@ fn list_credential(
     } else if !recorded.insert(label.clone()) {
         return;
     }
-    audit.credentials.push(label.clone());
+    credentials.push(label.clone());
     named.push((label, p.item.clone()));
 }
 
@@ -721,13 +741,30 @@ const TARGET_KEY_SUFFIX: &str = " (target key)";
 /// forward refuses it (unknown, ambiguous, re-prompt on, an SSH key used as a
 /// placeholder, or a value the item does not hold), and the refusal names what
 /// the agent knows: a placeholder it sent, else the target or the profile.
-async fn approval_fields(
+pub(super) async fn approval_fields(
     state: &Arc<AppState>,
     target: &Target,
     stdin: &BTreeSet<Placeholder>,
     profile: Option<&str>,
     profile_items: &[Placeholder],
     git_key: Option<&str>,
+) -> FerroResult<Fields> {
+    approval_fields_bound(state, target, stdin, profile, profile_items, git_key, false).await
+}
+
+/// [`approval_fields`], and when `bound` is set every entry of each item of
+/// `stdin` must also hold `ssh://<target name>` among its URIs (a
+/// `write-file`: a credential goes only to the target the operator bound it
+/// to). The binding is read under the same guard as the rest, so what is
+/// checked and what the plan fetches are one snapshot of the map.
+pub(super) async fn approval_fields_bound(
+    state: &Arc<AppState>,
+    target: &Target,
+    stdin: &BTreeSet<Placeholder>,
+    profile: Option<&str>,
+    profile_items: &[Placeholder],
+    git_key: Option<&str>,
+    bound: bool,
 ) -> FerroResult<Fields> {
     // The map is cleared when the vault locks: nothing can be said then.
     if state.is_locked().await {
@@ -747,6 +784,23 @@ async fn approval_fields(
     );
     fields.keep_key(&credentials, &target.key);
     for p in stdin {
+        if bound {
+            if let Some(entries) = credentials.get(&p.item) {
+                if entries
+                    .iter()
+                    .any(|e| !super::ssh_write_file::bound_to(&e.uris, &target.name))
+                {
+                    return Err(FerroError::CredentialHostNotAllowed {
+                        name: p.label(),
+                        host: target.host.clone(),
+                        reason: format!(
+                            "the item is not bound to SSH target {}: its URIs must hold ssh://{}",
+                            target.name, target.name
+                        ),
+                    });
+                }
+            }
+        }
         let item = item_field(&credentials, target, p, &p.label())?;
         fields.add_item(&p.item, item, global);
     }
@@ -796,34 +850,34 @@ async fn approval_fields(
 /// What the credential map says about the credentials of a matched request,
 /// and what to fetch for the placeholders: all from the map, no value.
 #[derive(Default)]
-struct Fields {
+pub(super) struct Fields {
     /// Item name -> the vault item carries `ferrowarden_approval`.
-    approval: BTreeMap<String, bool>,
+    pub(super) approval: BTreeMap<String, bool>,
     /// Item name -> the longest grant its item allows under the global
     /// maximum, in minutes (`0`: every use needs its own approval), as
     /// `CredentialPlan::approval_caps` says it for a forward.
-    caps: BTreeMap<String, u32>,
+    pub(super) caps: BTreeMap<String, u32>,
     /// Item name -> vault item id.
-    ids: BTreeMap<String, String>,
+    pub(super) ids: BTreeMap<String, String>,
     /// The card items of stdin and of the profile: each needs approval on
     /// every use, and has a cap of `0` here, so the request is a one-shot.
-    cards: BTreeSet<String>,
+    pub(super) cards: BTreeSet<String>,
     /// The class of the target's SSH key, from the map.
-    key_class: Option<KeyClass>,
+    pub(super) key_class: Option<KeyClass>,
     /// The map's entries of the SSH key items the run reads (the target's
     /// key and the profile's git key), copied so that no lock is held while
     /// the vault is asked: the key is read under exactly this.
-    keys: CredentialMap,
+    pub(super) keys: CredentialMap,
     /// What to fetch for the placeholders of stdin.
-    stdin_plan: Option<CredentialPlan>,
+    pub(super) stdin_plan: Option<CredentialPlan>,
     /// What to fetch for the placeholders of the profile's `env`.
-    profile_plan: Option<CredentialPlan>,
+    pub(super) profile_plan: Option<CredentialPlan>,
 }
 
 impl Fields {
     /// Whether `other` says the same of every credential: which ones need
     /// approval, how long a grant may be, and which vault item each name is.
-    fn same_credentials(&self, other: &Fields) -> bool {
+    pub(super) fn same_credentials(&self, other: &Fields) -> bool {
         self.approval == other.approval
             && self.caps == other.caps
             && self.ids == other.ids
@@ -881,7 +935,7 @@ fn key_error(e: &SshKeyError, shown: &str) -> FerroError {
 /// itself said (a locked vault, an unreachable one). An approval setting that
 /// changed since the request was checked is not a failure of the item: the
 /// request is sent again.
-fn fetch_key_error(e: SshKeyError, shown: &str) -> FerroError {
+pub(super) fn fetch_key_error(e: SshKeyError, shown: &str) -> FerroError {
     match e {
         SshKeyError::Vault(e) => e,
         // The backend's copy is newer than the credential map: the handler
@@ -961,11 +1015,26 @@ fn stdin_placeholders(stdin: Option<&str>) -> FerroResult<BTreeSet<Placeholder>>
     Ok(used.vault)
 }
 
-async fn find_target(state: &Arc<AppState>, name: &str) -> FerroResult<Target> {
+/// The target by name, with the paths write-file has put secrets in on its
+/// host ([`Target::written`]) as protected paths besides the operator's. The
+/// written paths are read for every lookup, so that a path recorded by a
+/// request that has since ended is protected for the very next one. A store
+/// that cannot be read refuses the request (500): a list of protected paths
+/// that came up empty would hand secrets back.
+pub(super) async fn find_target(state: &Arc<AppState>, name: &str) -> FerroResult<Target> {
     let name = name.to_string();
-    targets::blocking(&state.ssh_targets, move |s| s.get(&name))
+    let target = targets::blocking(&state.ssh_targets, move |s| s.get(&name))
         .await
-        .map_err(crate::api::ssh_targets::api_error)
+        .map_err(crate::api::ssh_targets::api_error)?;
+    let host = target.host.to_ascii_lowercase();
+    let paths = state
+        .ssh_written
+        .blocking(move |s| s.paths_of(&host))
+        .await
+        .map_err(|e| FerroError::Internal(format!("the written paths could not be read: {e:?}")))?;
+    target
+        .with_written(&paths)
+        .map_err(|e| FerroError::Internal(format!("a written path is not a protected path: {e}")))
 }
 
 /// The event of a request, before its outcome. Never stdin, never

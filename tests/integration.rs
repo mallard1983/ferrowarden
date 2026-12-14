@@ -4162,7 +4162,8 @@ async fn test_openapi_endpoint_serves_the_right_view_to_each_key() {
             "/v1/openapi.json",
             "/v1/sessions",
             "/v1/sessions/{name}",
-            "/v1/ssh/exec"
+            "/v1/ssh/exec",
+            "/v1/ssh/write-file"
         ]
     );
     let text = serde_json::to_string(&agent).unwrap().to_lowercase();

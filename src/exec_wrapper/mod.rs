@@ -112,7 +112,7 @@ const MSG_RUNTIME_UNLISTABLE: &str = "the run user can reach a container runtime
 #[cfg(target_os = "linux")]
 const MSG_RUNTIME_PROTECTED: &str = "the run user can reach a container runtime that runs or holds a protected container or volume (Ferrowarden, its vault, or their data)";
 #[cfg(target_os = "linux")]
-const MSG_RUNTIME_PROTECTED_HOST: &str = "the run user can reach a container runtime other than its own rootless one, on a target that has protected paths";
+const MSG_RUNTIME_PROTECTED_HOST: &str = "the run user can reach a container runtime other than its own rootless one, on a target that has protected paths or a host that has the installer";
 #[cfg(target_os = "linux")]
 const MSG_PROTECTED_OPEN: &str = "the run user can open a protected path: make it owned by another user, mode 0600 (or 0640 with a group the run user is not in)";
 #[cfg(target_os = "linux")]
@@ -289,6 +289,18 @@ mod linux {
                 install_wait: install::END_WAIT,
             }
         }
+    }
+
+    /// Whether a runtime other than the run user's own rootless one refuses
+    /// the run: it reaches every file as root, so it is refused on a target
+    /// with protected paths, and on a host with the installer, where a file
+    /// written after the run's list was made would not be in it.
+    pub(super) fn root_runtime_refused(
+        has_protected: bool,
+        takes_writes: bool,
+        root_runtime: bool,
+    ) -> bool {
+        root_runtime && (has_protected || takes_writes)
     }
 
     /// Whether nothing is at `path`, a dangling link included (`sshd` would
@@ -489,14 +501,19 @@ mod linux {
             daemons_local()?;
         }
 
+        // A host with the installer takes write-file: a file written there
+        // after this run's protected list was made is not in the list, and a
+        // root runtime would reach it whatever its mode. So on such a host a
+        // root runtime is refused even with no protected path.
+        let takes_writes = !system_rc_absent(&cfg.installer);
+        let root_runtime = runtimes
+            .iter()
+            .any(|rt| matches!(rt.owner, runtime::Owner::Other));
+        if root_runtime_refused(!patterns.is_empty(), takes_writes, root_runtime) {
+            return Err(refuse(MSG_RUNTIME_PROTECTED_HOST));
+        }
         if patterns.is_empty() {
             return Ok(());
-        }
-        if runtimes
-            .iter()
-            .any(|rt| matches!(rt.owner, runtime::Owner::Other))
-        {
-            return Err(refuse(MSG_RUNTIME_PROTECTED_HOST));
         }
         let found = protected::expansion(patterns, Path::new("/")).map_err(|_| incomplete())?;
         let paths = found.paths;

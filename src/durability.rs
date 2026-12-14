@@ -81,17 +81,20 @@ pub enum Store {
     Reminders,
     /// The key that keeps KV secret ids the same across restarts.
     KvKeys,
+    /// The paths `write-file` has put secrets in (`ssh_written.json`).
+    SshWritten,
 }
 
 impl Store {
     /// Every store, in the order of the label values in the documentation.
-    pub const ALL: [Store; 6] = [
+    pub const ALL: [Store; 7] = [
         Store::AgentKeys,
         Store::Approvers,
         Store::UiAccounts,
         Store::SshTargets,
         Store::Reminders,
         Store::KvKeys,
+        Store::SshWritten,
     ];
 
     /// The label value, also the name in `stores_unconfirmed`.
@@ -103,6 +106,7 @@ impl Store {
             Store::SshTargets => "ssh_targets",
             Store::Reminders => "reminders",
             Store::KvKeys => "kv_keys",
+            Store::SshWritten => "ssh_written",
         }
     }
 

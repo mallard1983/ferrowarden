@@ -562,6 +562,21 @@ impl Refusal {
     }
 }
 
+/// Whether an argument of `argv` names a path that write-file has put a
+/// secret in on the target's host ([`Target::written`], looked up for the
+/// request). The same check as for the operator's protected paths, the first
+/// of the two layers; the second is the host's.
+pub fn names_written_path(target: &Target, argv: &[String]) -> bool {
+    names_protected_path(&target.written, argv)
+}
+
+/// Whether `argv` names a path the operator protects on `target` or one a
+/// `write-file` has written on its host: what [`match_rule`] refuses first,
+/// for a caller that checks it again against a newer lookup of the target.
+pub fn names_protected_or_written(target: &Target, argv: &[String]) -> bool {
+    names_protected_path(&target.protected, argv) || names_written_path(target, argv)
+}
+
 /// Which rule, if any, lets `argv` run on `target`.
 ///
 /// `argv` is the command exactly as the agent sent it, and `has_stdin` says
@@ -583,7 +598,7 @@ pub fn match_rule(
     }
     containers::check_request(argv, names).map_err(|_| Refusal::ProtectedContainer)?;
     check_request(argv, has_stdin).map_err(Refusal::Forbidden)?;
-    if names_protected_path(&target.protected, argv) {
+    if names_protected_or_written(target, argv) {
         return Err(Refusal::Protected);
     }
     target

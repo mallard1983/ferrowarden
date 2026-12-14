@@ -51,6 +51,7 @@ fn target_with(rule: RuleSpec, profile: ProfileSpec) -> Target {
         profile: None,
         rules: vec![rule],
         protected_paths: vec![],
+        write_paths: Vec::new(),
         profiles: BTreeMap::from([("p".to_string(), profile)]),
     };
     Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()

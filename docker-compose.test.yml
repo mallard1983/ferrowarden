@@ -229,6 +229,8 @@ services:
       - bw_client_secret
       - notify_webhook_token
       - metrics_token
+      # The key that signs install tickets (write-file, #18).
+      - ssh_install_key
     volumes:
       - ferrowarden-keys:/data
       # Public CA certificate only; the CA private key stays in internal-pki,
@@ -247,6 +249,9 @@ services:
       FERROWARDEN_BIND_ADDR: "0.0.0.0:3000"
       FERROWARDEN_ADMIN_KEY_FILE: "/run/secrets/ferrowarden_admin_key"
       FERROWARDEN_KEYS_FILE: "/data/agent_keys.json"
+      # The key that signs the tickets of `POST /v1/ssh/write-file`; its public
+      # half is in ssh-target (ssh_target_install_pub).
+      FERROWARDEN_SSH__INSTALL_KEY_FILE: "/run/secrets/ssh_install_key"
       # TLS is disabled in the test stack. All services share a Docker-internal
       # network on the same host - there is no network hop to protect.
       # Production deployments must use tls_enabled = true.
@@ -666,6 +671,7 @@ services:
       - metrics_token
       - kv_role_id
       - kv_secret_id
+      - ssh_install_key
     volumes:
       - ferrowarden-kv-keys:/data
       - internal-ca-public:/ca-public:ro
@@ -675,6 +681,7 @@ services:
       FERROWARDEN_VAULT__KV__ROLE_ID_FILE: "/run/secrets/kv_role_id"
       FERROWARDEN_VAULT__KV__SECRET_ID_FILE: "/run/secrets/kv_secret_id"
       FERROWARDEN_KEYS_FILE: "/data/agent_keys.json"
+      FERROWARDEN_SSH__INSTALL_KEY_FILE: "/run/secrets/ssh_install_key"
       FERROWARDEN_EVENTS__FILE: "/data/events/events.jsonl"
       # The KV tests poll the admin API for what a sync did (a sync runs every
       # 30 s), on top of the calls the shared tests make: the admin bucket
@@ -1070,6 +1077,12 @@ secrets:
   # in secrets-test/.
   ssh_target_install_pub:
     file: ./secrets-test/test_install_key.pub
+  # The private half, which the two Ferrowarden instances that run the SSH
+  # suite sign tickets with (`ssh.install_key_file`). A test value, disposable
+  # like the rest of secrets-test/. Mode 0644, as every other file here, so that
+  # the container's user can read what Docker mounts with the host's mode.
+  ssh_install_key:
+    file: ./secrets-test/test_install_key
   # The KV stack's credentials, written by kv-setup (docs/kv-backend.md). Test
   # values; the secret gate checks for all of them.
   kv_role_id:

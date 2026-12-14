@@ -75,7 +75,8 @@
 <dd>{{ d.expires }}</dd>
 </dl>
 {% else if d.is_ssh %}
-{% if d.ssh.one_shot %}<p class="alert warn" role="note">An agent asks to <strong>run one command</strong> on the SSH target <code>{{ d.ssh.target }}</code>. The command is shown below exactly as the agent sent it. If you approve, <strong>this one command</strong> is allowed, and the approval is used up by it: the next command, even an identical one, asks again.</p>
+{% if d.ssh.is_write_file %}<p class="alert warn" role="note">An agent asks to <strong>write one file</strong> on the SSH target <code>{{ d.ssh.target }}</code>, as root. The path and the template are shown below exactly as the agent sent them: the vault placeholders in it are replaced with the credentials' values only when the file is written, and the values are not shown. If you approve, <strong>this one write</strong> is allowed, and the approval is used up by it: the next write, even an identical one, asks again.</p>
+{% else if d.ssh.one_shot %}<p class="alert warn" role="note">An agent asks to <strong>run one command</strong> on the SSH target <code>{{ d.ssh.target }}</code>. The command is shown below exactly as the agent sent it. If you approve, <strong>this one command</strong> is allowed, and the approval is used up by it: the next command, even an identical one, asks again.</p>
 {% else %}<p class="alert warn" role="note">An agent is waiting to use the credentials below on the SSH target <code>{{ d.ssh.target }}</code>. Approving lets <strong>this key</strong> run <strong>any read rule of <code>{{ d.ssh.target }}</code> that runs{% if d.ssh.has_profile %} with the profile <code>{{ d.ssh.profile }}</code>{% else %} with no profile{% endif %} and needs only these credentials</strong>, for the minutes you choose. That is not only the command shown here, and not only the rule it matched (rule {{ d.ssh.rule_index }}, <code>{{ d.ssh.rule }}</code>): another read rule of the target with the same profile and credentials is covered too. A write rule always asks again.</p>
 {% endif %}<dl class="facts">
 <dt>Kind</dt>
@@ -83,22 +84,26 @@
 <dt>Agent key</dt>
 <dd>{{ d.key_name }} <span class="muted">(<code>{{ d.key_id }}</code>)</span></dd>
 <dt>Covers</dt>
-<dd>{% if d.ssh.one_shot %}this one command, used up by it{% else %}any read rule of this target with this profile and these credentials, for the minutes you choose{% endif %}</dd>
+<dd>{% if d.ssh.is_write_file %}this one file write, used up by it{% else if d.ssh.one_shot %}this one command, used up by it{% else %}any read rule of this target with this profile and these credentials, for the minutes you choose{% endif %}</dd>
 <dt>SSH target</dt>
 <dd><code>{{ d.ssh.target }}</code> <span class="muted">(<code>{{ d.ssh.user }}@{{ d.ssh.host }}:{{ d.ssh.port }}</code>)</span></dd>
-<dt>Rule</dt>
+{% if !d.ssh.is_write_file %}<dt>Rule</dt>
 <dd>#{{ d.ssh.rule_index }} <code>{{ d.ssh.rule }}</code> <span class="muted">({% if d.ssh.write_rule %}a write rule{% else %}a read rule{% endif %}; program <code>{{ d.ssh.program }}</code>)</span></dd>
 <dt>Profile</dt>
 <dd>{% if d.ssh.has_profile %}<code>{{ d.ssh.profile }}</code>{% else %}<span class="muted">none</span>{% endif %}</dd>
-<dt>Credentials</dt>
+{% endif %}<dt>Credentials</dt>
 <dd>{% for c in d.credentials %}<code>{{ c.name }}</code>{% if !c.why.is_empty() %} <span class="muted">(needs approval: {{ c.why }})</span>{% endif %}<br>{% endfor %}{% if !d.ssh.one_shot %}<span class="muted">The credentials that needed approval and were not covered by a grant <strong>when the request was opened</strong> (this list is not refreshed when another grant is approved meanwhile). The command may also use credentials that need no approval; the key's policy decides those.</span>{% endif %}</dd>
 {% if !d.max_item.is_empty() %}<dt>{% if d.ssh.one_shot %}Every use needs approval because of{% else %}Longest grant set by{% endif %}</dt>
 <dd><code>{{ d.max_item }}</code> <span class="muted">({% if d.ssh.one_shot %}its effective cap is 0: its <code>ferrowarden_approval_max_minutes</code> is 0, or is unusable (not a whole number of minutes, given twice, or above <code>approval.max_grant_minutes</code>), which counts as 0{% else %}its <code>ferrowarden_approval_max_minutes</code>{% endif %})</span></dd>
 {% endif %}{% if !d.ssh.one_shot %}<dt>Longest grant</dt>
 <dd>{{ d.max_minutes }} minutes{% if !d.max_item.is_empty() %} <span class="muted">(the cap of <code>{{ d.max_item }}</code>, the smallest among these credentials)</span>{% else %} <span class="muted">(<code>approval.max_grant_minutes</code>)</span>{% endif %}</dd>
-{% endif %}<dt>Arguments</dt>
+{% endif %}{% if d.ssh.is_write_file %}<dt>File</dt>
+<dd><code>{{ d.ssh.write_path }}</code> <span class="muted">(mode <code>{{ d.ssh.write_mode }}</code>, owner <code>root</code>, {% if d.ssh.write_has_group %}group <code>{{ d.ssh.write_group }}</code>{% else %}group <code>root</code>{% endif %}; an existing file there is replaced)</span></dd>
+<dt>Template as sent</dt>
+<dd><pre class="plan">{{ d.ssh.write_template }}</pre></dd>
+{% else %}<dt>Arguments</dt>
 <dd>{{ d.ssh.arg_count }} after the program{% if d.ssh.stdin_bytes > 0 %}, and {{ d.ssh.stdin_bytes }} bytes of stdin{% endif %}</dd>
-{% if d.ssh.has_argv %}<dt>Command as sent</dt>
+{% endif %}{% if d.ssh.has_argv %}<dt>Command as sent</dt>
 <dd><ol class="argv">{% for a in d.ssh.argv %}<li><code>{{ a.text }}</code>{% if a.cut %} <span class="muted">(cut: this argument is longer than what is shown)</span>{% endif %}</li>{% endfor %}</ol>{% if d.ssh.argv_omitted > 0 %}<span class="muted">and {{ d.ssh.argv_omitted }} more arguments, not shown</span>{% endif %}</dd>
 {% endif %}{% if d.ssh.has_plan %}<dt>Plan</dt>
 <dd>The file <code>{{ d.ssh.plan.path }}</code>, made by <code>{{ d.ssh.plan.made_by }}</code> at {{ d.ssh.plan.made_at }}. Approving applies exactly this file: its SHA-384 is <code>{{ d.ssh.plan.sha384 }}</code>, and the target refuses the command if the file has changed since.</dd>

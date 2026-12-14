@@ -10,7 +10,7 @@
 // uses (a public file that is not the private key's, or an unreadable pair, is made
 // again):
 //   test_install_key       the private key, PKCS#8 DER (the seed form that
-//                          aws-lc-rs's PqdsaKeyPair::from_pkcs8 reads). Mode 0600.
+//                          aws-lc-rs's PqdsaKeyPair::from_pkcs8 reads). Mode 0644 (a test key).
 //   test_install_key.pub   the public key, 2592 raw bytes, as the installer reads
 //                          /etc/ferrowarden-exec/install.pub. Mode 0644: the
 //                          ssh-target container reads it as a docker secret.
@@ -51,6 +51,10 @@ function pairMatches() {
 }
 
 if (nonEmpty(priv) && nonEmpty(pub) && pairMatches()) {
+  // A pair an older run made has a private key at 0600, which the container's
+  // user cannot read: it gets the mode a new one has (a disposable test key).
+  fs.chmodSync(priv, 0o644);
+  fs.chmodSync(pub, 0o644);
   console.log('  Skipping: test_install_key already exists');
   process.exit(0);
 }
@@ -69,6 +73,8 @@ function put(file, data, mode) {
   fs.chmodSync(tmp, mode);
   fs.renameSync(tmp, file);
 }
-put(priv, privateKey.export({ type: 'pkcs8', format: 'der' }), 0o600);
+// 0644 like every secret of the test stack: Docker mounts a file secret with the
+// host's mode, and Ferrowarden's own user must read it. A disposable test key.
+put(priv, privateKey.export({ type: 'pkcs8', format: 'der' }), 0o644);
 put(pub, raw, 0o644);
 console.log('  Generated: test_install_key, test_install_key.pub');

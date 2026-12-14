@@ -338,7 +338,20 @@ One `ssh_exec` event is written for each request that got past authentication an
 - the approval attribution (`approval_id`, `grant_id`, `approver`, `via`);
 - the hash of the bound file.
 
-It never holds stdin, environment values or output. `ssh_write_file` records the path, mode and size, and the SHA-384 of the template (not of the content). Recordings go to #35, which stays its own milestone item.
+It never holds stdin, environment values or output. `ssh_write_file` records the path, mode and the size of the template and of the file written, and no digest of either (as built, part b: the design's "SHA-384 of the template" was dropped, because a template with no placeholder is the file itself and its digest would let a reader confirm a guess at a short pasted secret; the template's digest stays inside the approval's fingerprint only). Recordings go to #35, which stays its own milestone item.
+
+## As built (#18, part b: `POST /v1/ssh/write-file`)
+
+- **The ticket's `target` is the host's name** (the target's `host`), because that is what the host's `install.conf` names; two targets of the same host and different users share it.
+- **Written paths are kept per host, in Ferrowarden** (`ssh.written_file`, a durable store with a lock file), recorded **before** anything is sent and never removed, whatever the host answers: a file that may exist must be protected. At most 512 per host. They are merged into the target when it is looked up and are not part of its `version`. The wrapper is sent them in the protected list, except the path being written, so an old file there cannot refuse the write that replaces it.
+- **`write_paths` on the target** (at most 16, each a literal path and an optional group) is Ferrowarden's copy of the host's `allow` lines and is checked first; the host stays the authority. There is no `mode` and no overwrite flag: the mode follows the group (`0600` or `0640`) and an existing file is replaced.
+- **Approval**: always one-shot, kind `ssh_exec` in the API with a `write_file` marker (the approver sees the path, mode, group and the template; never a value), fingerprint kind `ssh_write_file`. A binding is `ssh://<target name>`.
+- **Install key**: an ML-DSA-87 key made at the first start (`ssh.install_key_file`); its public half is given by `GET /v1/admin/ssh/install-key` and `ferrowarden ssh-targets install-key`.
+- **No digest of the template** in the answer or the event (the design asked for one): see Audit above.
+- **The whole template is shown to the approver**, in the approval page, the approve link and the admin API (at most 1 MiB, as the request already is); the notification carries no template and points to the page. An approval never covers text nobody could see.
+- **The installer's `install_unavailable`** (missing, `sudo` refused, or ended without an answer) is `ssh_write_unknown`, not unavailable: it may have replaced the file before it ended.
+- **Held commands and new written paths**: a command that waited for its approval runs with the target as looked up after the gate (same version, newest written paths) and its argv is checked against those paths again. A run whose protected list was taken just before a concurrent write records a new path is protected by the file system, not by the list: the installed file is `root` `0600`, or `0640` with a group no run user holds, so that run cannot open it; the list is the second layer.
+- **Not in this part**: removing the written file's content from later command output (part c).
 
 ## Out of scope for v0.5.0
 

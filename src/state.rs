@@ -117,6 +117,15 @@ pub struct AppState {
     /// the configuration file and those made through the admin API.
     /// Commands run on them through `POST /v1/ssh/exec`.
     pub ssh_targets: Arc<crate::ssh::targets::TargetStore>,
+    /// The paths `POST /v1/ssh/write-file` has put (or may have put) secrets
+    /// in, kept per host: they are protected paths of every target of the
+    /// host ([`crate::ssh::written`]).
+    pub ssh_written: Arc<crate::ssh::written::WrittenStore>,
+    /// The key that signs install tickets, if there is one
+    /// ([`crate::ssh::install_key`]). Set by [`AppState::with_install_key`]
+    /// at start; none makes `write-file` answer `ssh_write_unavailable`. Read
+    /// with [`AppState::install_key`].
+    install_key: Arc<std::sync::RwLock<Option<Arc<crate::ssh::install_key::InstallKey>>>>,
     pub approver_lockouts: Arc<std::sync::Mutex<crate::ui::lockout::Lockouts>>,
 
     /// Serializes creating credentials past the approval: the name check, the
@@ -179,6 +188,7 @@ impl AppState {
         let target_policy = Arc::new(TargetPolicy::from_config(&config));
         let notify = Arc::new(NotifyHandle::disabled(config.notify.categories()));
         let config_keys_file = config.keys_file.clone();
+        let config_written_file = config.ssh.written_file.clone();
         let approvers = crate::approvers::ApproverStore::new(crate::approvers::store_path(
             config.approvers_file.as_deref(),
             config.keys_file.as_deref(),
@@ -216,10 +226,37 @@ impl AppState {
             plans: Arc::new(crate::ssh::plans::PlanStore::default()),
             approvers: Arc::new(approvers),
             ssh_targets: Arc::new(ssh_targets),
+            ssh_written: Arc::new(crate::ssh::written::WrittenStore::new(
+                crate::ssh::written::store_path(
+                    config_written_file.as_deref(),
+                    config_keys_file.as_deref(),
+                ),
+            )),
+            install_key: Arc::new(std::sync::RwLock::new(None)),
             approver_lockouts: Arc::new(std::sync::Mutex::new(crate::ui::lockout::Lockouts::new())),
             create_lock: Arc::new(tokio::sync::Mutex::new(())),
             reminders: Arc::new(crate::reminders::Runner::new(config_keys_file.as_deref())),
         }
+    }
+
+    /// Sign install tickets with `key` (`None`: write-file is unavailable).
+    pub fn with_install_key(self, key: Option<Arc<crate::ssh::install_key::InstallKey>>) -> Self {
+        self.set_install_key(key);
+        self
+    }
+
+    /// The key that signs install tickets, if there is one.
+    pub fn install_key(&self) -> Option<Arc<crate::ssh::install_key::InstallKey>> {
+        self.install_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Sets the key that signs install tickets (the start sets it once; the
+    /// tests of write-file set it on a state they built).
+    pub fn set_install_key(&self, key: Option<Arc<crate::ssh::install_key::InstallKey>>) {
+        *self.install_key.write().unwrap_or_else(|e| e.into_inner()) = key;
     }
 
     /// Use `notify` as the notifier (the one `main` started).

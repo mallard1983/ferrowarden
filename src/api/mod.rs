@@ -10,6 +10,7 @@ pub mod openapi;
 pub mod rotate_credential;
 pub mod ssh_exec;
 pub mod ssh_targets;
+pub mod ssh_write_file;
 pub mod strict_json;
 pub mod unlock;
 
@@ -51,6 +52,7 @@ enum Op {
     RotateAbort,
     Forward,
     SshExec,
+    SshWriteFile,
     ListSessions,
     DeleteSession,
     Unlock,
@@ -72,6 +74,7 @@ enum Op {
     ListSshTargets,
     CreateSshTarget,
     UpdateSshTarget,
+    SshInstallKey,
     DeleteSshTarget,
 }
 
@@ -91,7 +94,7 @@ pub struct Route {
 /// router from this table, and a unit test compares it with `docs/openapi.yaml`,
 /// so a route cannot be added without being described there.
 #[rustfmt::skip]
-pub const ROUTES: [Route; 31] = [
+pub const ROUTES: [Route; 33] = [
     Route { method: "GET", path: "/health", group: Group::Public, op: Op::Health },
     Route { method: "GET", path: "/v1/openapi.json", group: Group::Agent, op: Op::OpenApi },
     Route { method: "GET", path: "/v1/credentials", group: Group::Agent, op: Op::ListCredentials },
@@ -101,6 +104,7 @@ pub const ROUTES: [Route; 31] = [
     Route { method: "POST", path: "/v1/credentials/{name}/rotate/abort", group: Group::Agent, op: Op::RotateAbort },
     Route { method: "POST", path: "/v1/forward", group: Group::Agent, op: Op::Forward },
     Route { method: "POST", path: "/v1/ssh/exec", group: Group::Agent, op: Op::SshExec },
+    Route { method: "POST", path: "/v1/ssh/write-file", group: Group::Agent, op: Op::SshWriteFile },
     Route { method: "GET", path: "/v1/sessions", group: Group::Agent, op: Op::ListSessions },
     Route { method: "DELETE", path: "/v1/sessions/{name}", group: Group::Agent, op: Op::DeleteSession },
     Route { method: "POST", path: "/v1/unlock", group: Group::Admin, op: Op::Unlock },
@@ -123,6 +127,7 @@ pub const ROUTES: [Route; 31] = [
     Route { method: "POST", path: "/v1/admin/ssh/targets", group: Group::Admin, op: Op::CreateSshTarget },
     Route { method: "PATCH", path: "/v1/admin/ssh/targets/{name}", group: Group::Admin, op: Op::UpdateSshTarget },
     Route { method: "DELETE", path: "/v1/admin/ssh/targets/{name}", group: Group::Admin, op: Op::DeleteSshTarget },
+    Route { method: "GET", path: "/v1/admin/ssh/install-key", group: Group::Admin, op: Op::SshInstallKey },
 ];
 
 /// The axum method filter for a table entry's method.
@@ -149,6 +154,8 @@ fn handler(route: &Route) -> MethodRouter<Arc<AppState>> {
         Op::RotateAbort => on(f, rotate_credential::rotate_abort),
         Op::Forward => on(f, forward::forward),
         Op::SshExec => on(f, ssh_exec::exec),
+        Op::SshWriteFile => on(f, ssh_write_file::write_file),
+        Op::SshInstallKey => on(f, ssh_write_file::install_key),
         Op::ListSessions => on(f, captured_sessions::list_sessions),
         Op::DeleteSession => on(f, captured_sessions::delete_session),
         Op::Unlock => on(f, unlock::unlock),

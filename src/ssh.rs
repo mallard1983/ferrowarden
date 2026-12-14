@@ -33,12 +33,14 @@ mod algorithms;
 pub mod approval;
 pub mod exec;
 pub mod frame;
+pub mod install_key;
 pub mod plans;
 pub mod profiles;
 pub mod rules;
 pub mod run_request;
 pub mod targets;
 pub mod ticket;
+pub mod written;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

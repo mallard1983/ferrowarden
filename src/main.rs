@@ -299,6 +299,13 @@ Commands:
                                             ssh-targets remove NAME); it
                                             refuses while a server holds the
                                             key file
+                   ssh-targets install-key  Print, as one line of base64, the
+                                            public key that signs the install
+                                            tickets of POST /v1/ssh/write-file:
+                                            a host stores it with
+                                            base64 -d > /etc/ferrowarden-exec/install.pub
+                                            (the key is made at the first
+                                            start)
                  See docs/operations.md.
 
 Options:
@@ -410,7 +417,22 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("{warning}");
     }
 
-    let state = Arc::new(AppState::try_new(config.clone(), events.clone())?.with_notify(notify));
+    // The key that signs the install tickets of POST /v1/ssh/write-file: one
+    // that is there and must not be used (not a key, or open to change by
+    // others) stops the start; one that cannot be made (a read-only data
+    // volume) leaves write-file unavailable and does not.
+    let install_key = match ssh::install_key::start(&config) {
+        Ok(key) => key,
+        Err(e) => {
+            events.flush().await;
+            return Err(anyhow::anyhow!("{e}"));
+        }
+    };
+    let state = Arc::new(
+        AppState::try_new(config.clone(), events.clone())?
+            .with_notify(notify)
+            .with_install_key(install_key),
+    );
 
     // The approver store must be readable (or not there yet): an approval is
     // only ever as good as the codes it is checked against.
@@ -431,6 +453,16 @@ async fn main() -> anyhow::Result<()> {
         events.flush().await;
         return Err(anyhow::anyhow!(
             "ssh targets: {e} (fix the configuration file's targets there; remove a target of the targets file with `ferrowarden ssh-targets remove NAME`, with Ferrowarden stopped: docs/operations.md)"
+        ));
+    }
+
+    // The paths write-file has put secrets in become protected paths of every
+    // target of their host: a list that silently came up empty would hand
+    // those files back, so one that cannot be read stops the start.
+    if let Err(e) = state.ssh_written.check() {
+        events.flush().await;
+        return Err(anyhow::anyhow!(
+            "ssh written paths: {e} (docs/operations.md)"
         ));
     }
 

@@ -150,6 +150,25 @@ fn ssh_row(v: &PendingView) -> SshRow {
             argv_omitted: s.argv.as_ref().map_or(0, |a| a.omitted),
             has_plan: s.plan.is_some(),
             plan: s.plan.as_ref().map(plan_row).unwrap_or_default(),
+            is_write_file: s.write_file.is_some(),
+            write_path: s
+                .write_file
+                .as_ref()
+                .map_or_else(String::new, |w| w.path.clone()),
+            write_mode: s
+                .write_file
+                .as_ref()
+                .map_or_else(String::new, |w| w.mode.to_string()),
+            write_has_group: s.write_file.as_ref().is_some_and(|w| w.group.is_some()),
+            write_group: s
+                .write_file
+                .as_ref()
+                .and_then(|w| w.group.clone())
+                .unwrap_or_default(),
+            write_template: s
+                .write_file
+                .as_ref()
+                .map_or_else(String::new, |w| w.template.clone()),
         },
     }
 }
@@ -232,8 +251,19 @@ fn pending_row(v: &PendingView) -> ApprovalListRow {
         ssh_summary: v
             .ssh
             .as_ref()
-            .map(|s| format!("{} (rule {})", s.target, s.rule_index))
+            .map(|s| {
+                if s.write_file.is_some() {
+                    s.target.clone()
+                } else {
+                    format!("{} (rule {})", s.target, s.rule_index)
+                }
+            })
             .unwrap_or_default(),
+        ssh_what: if v.ssh.as_ref().is_some_and(|s| s.write_file.is_some()) {
+            "Write a file".to_string()
+        } else {
+            "Run a command".to_string()
+        },
         key_name: v.key_name.clone(),
         collection: v
             .create

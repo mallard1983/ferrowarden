@@ -266,6 +266,9 @@ pub struct SshFields {
     /// grant for the minutes in `max_minutes`, covering any read rule of the
     /// target with this profile that needs only these credentials.
     pub one_shot: bool,
+    /// The approval is for writing a file (`POST /v1/ssh/write-file`), not
+    /// for running a command.
+    pub write_file: bool,
 }
 
 impl SshFields {
@@ -278,6 +281,10 @@ impl SshFields {
             profile: text("profile").map(|p| clean_name(p, MAX_NAME)),
             write_rule: d.get("write_rule")?.as_bool()?,
             one_shot: d.get("one_shot")?.as_bool()?,
+            write_file: d
+                .get("write_file")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 }
@@ -1216,15 +1223,32 @@ fn ssh_message(who: &str, what: &str, a: &ApprovalFields, s: &SshFields) -> Stri
     let expires = DateTime::parse_from_rfc3339(&a.expires_at)
         .map(|t| t.with_timezone(&Utc).format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| a.expires_at.clone());
+    // A write-file approval shows a path and a template, not a command.
+    let seen = if s.write_file {
+        "the file's path and content"
+    } else {
+        "the command"
+    };
     let decide = match &a.link {
-        Some(link) => format!("See the command and approve or deny: {link} (approving needs an approver code)"),
-        None => "Open the Approvals page of the Ferrowarden admin UI to see the command and approve or deny."
-            .to_string(),
+        Some(link) => {
+            format!("See {seen} and approve or deny: {link} (approving needs an approver code)")
+        }
+        None => format!(
+            "Open the Approvals page of the Ferrowarden admin UI to see {seen} and approve or deny."
+        ),
     };
     let profile = match &s.profile {
         Some(p) => format!(", profile {p}"),
         None => String::new(),
     };
+    if s.write_file {
+        // Never the path or the template: the approver reads them on the
+        // approval page.
+        return format!(
+            "{who} wants to write a file on the SSH target {} using {}. Approving covers this one write only: the next one asks again. {decide} Approval {}, open until {expires}.",
+            s.target, what, a.id
+        );
+    }
     let kind = if s.write_rule { "write" } else { "read" };
     let covers = match (s.one_shot, a.max_minutes) {
         (true, _) => " Approving covers this one command only: the next one asks again.".to_string(),

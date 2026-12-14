@@ -2,7 +2,7 @@
 {% block title %}Approval{% endblock %}
 {% block main_class %}wide{% endblock %}
 {% block content %}
-<h1>{% if d.is_create %}Create this credential?{% else if d.is_rotate %}Rotate this password?{% else if d.is_card %}Use this card for this request?{% else if d.is_once %}Approve this one request?{% else if d.is_ssh %}{% if d.ssh.one_shot %}Run this one command?{% else %}Let this key run commands on this target?{% endif %}{% else %}Approve this request?{% endif %}</h1>
+<h1>{% if d.is_create %}Create this credential?{% else if d.is_rotate %}Rotate this password?{% else if d.is_card %}Use this card for this request?{% else if d.is_once %}Approve this one request?{% else if d.is_ssh %}{% if d.ssh.is_write_file %}Write this one file?{% else if d.ssh.one_shot %}Run this one command?{% else %}Let this key run commands on this target?{% endif %}{% else %}Approve this request?{% endif %}</h1>
 {% if let Some(message) = error %}<p class="alert error" role="alert">{{ message }}</p>{% endif %}
 {% include "ui/_sudo.html" %}
 {% include "ui/_approval_facts.html" %}
@@ -88,7 +88,7 @@
 <h2 id="approve-h">Approve</h2>
 <form method="post" action="/ui/approvals/{{ d.id }}/approve">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<p class="actions"><button type="submit">Approve this one command</button></p>
+<p class="actions"><button type="submit">Approve this {% if d.ssh.is_write_file %}one write{% else %}one command{% endif %}</button></p>
 </form>
 </section>
 

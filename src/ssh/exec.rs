@@ -116,6 +116,19 @@ pub struct ExecRequest {
     /// The private key of the profile's git key item, for the main command's
     /// own `ssh-agent`. A secret: wiped when dropped.
     pub git_key: Option<Zeroizing<Vec<u8>>>,
+    /// A file to install instead of a program to run (`POST
+    /// /v1/ssh/write-file`): with this set the request has no `argv`, `cwd`,
+    /// `env`, `stdin`, `prepare`, `reads`, bind file or git key.
+    pub install: Option<InstallRun>,
+}
+
+/// A file to install, and where it goes.
+pub struct InstallRun {
+    /// The path the ticket names. It is the one path left out of the protected
+    /// list the request carries ([`Target::frame_protected_lines`]).
+    pub path: String,
+    /// The signed ticket and the content.
+    pub install: super::frame::Install,
 }
 
 /// How a run is bounded.
@@ -375,6 +388,7 @@ pub async fn run(
     let mut all: Vec<Secret<'_>> = secrets.to_vec();
     all.extend(key_texts.iter().map(|t| Secret::redacted(t)));
     let secrets: &[Secret<'_>] = &all;
+    let except = request.install.as_ref().map(|i| i.path.clone());
     let encoded = Request {
         argv: request.argv,
         cwd: request.cwd,
@@ -385,8 +399,10 @@ pub async fn run(
             KeyClass::Read => TargetKind::Read,
             KeyClass::Write => TargetKind::Write,
         },
+        // The operator's patterns and the paths write-file has put secrets in
+        // (a write-file request leaves out the one it writes).
         protected: target
-            .protected_path_lines()
+            .frame_protected_lines(except.as_deref())
             .into_iter()
             .map(String::into_bytes)
             .collect(),
@@ -395,7 +411,7 @@ pub async fn run(
         bind_file: request.bind_file,
         makes_bind_file: request.makes_bind_file,
         git_key: request.git_key,
-        install: None,
+        install: request.install.map(|i| i.install),
     }
     .encode()
     .map_err(ExecError::Request)?;
