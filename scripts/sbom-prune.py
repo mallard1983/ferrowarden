@@ -15,7 +15,8 @@ workflow runs, on the runner that builds that target,
         --prefix none -f '{p}'
 
 (the build's own features, and its build scripts and proc-macros as that
-host compiles them), and the SBOM job passes the four lists here. This
+host compiles them), and the SBOM job passes the six lists (four server
+builds, two host-binary builds) here. This
 script keeps the components in one list or more, removes every other one
 and every reference to one in `dependencies`, and rewrites the SBOM in
 place. It stops, writing nothing, if a crate in a list is missing from the
