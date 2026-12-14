@@ -483,7 +483,8 @@ pub fn render_response(
                 Some(text.to_string())
             } else {
                 redact.redact_json(text)
-            };
+            }
+            .map(Zeroizing::new);
             let redacted = masked.and_then(|masked| {
                 let scrubbed = scrub_json_body(&masked, secrets);
                 if redact.is_empty() {

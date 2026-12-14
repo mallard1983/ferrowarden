@@ -280,3 +280,28 @@ async fn a_session_whose_captured_with_item_is_gone_is_not_sent() {
     assert_ne!(st, StatusCode::OK, "{resp}");
     assert_eq!(s.up.hits(), hits, "nothing was sent");
 }
+
+#[tokio::test]
+async fn rules_added_to_a_direct_item_while_its_value_is_fetched_apply() {
+    let s = setup().await;
+    // The map gets rules for `plain` after the request was planned, while
+    // its value is read: the answer is redacted with them.
+    let state = s.state.clone();
+    fake(&s.state).on_next_read(move || {
+        let mut creds = state.credentials.try_write().unwrap();
+        creds.get_mut("plain").unwrap()[0].redact = ItemRedact::parse(RULES);
+    });
+    let (st, resp) = s.send(s.init("plain")).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_redacted(&s, &resp);
+    // An item that is gone from the map at the last look is not sent.
+    let state = s.state.clone();
+    fake(&s.state).on_next_read(move || {
+        state.credentials.try_write().unwrap().remove("plain");
+    });
+    let hits = s.up.hits();
+    let (st, resp) = s.send(s.init("plain")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["code"], "credential_changed", "{resp}");
+    assert_eq!(s.up.hits(), hits, "nothing was sent");
+}

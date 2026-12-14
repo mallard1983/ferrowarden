@@ -927,7 +927,8 @@ fn render(
                     true,
                 )
             };
-            let masked = if redact.is_empty() {
+            // Holds the output as the host printed it: wiped like the rest.
+            let masked = Zeroizing::new(if redact.is_empty() {
                 text.to_string()
             } else {
                 // Holds the name of a `json_fields` rule and cannot be read
@@ -936,7 +937,7 @@ fn render(
                     return withheld();
                 };
                 masked
-            };
+            });
             let mut scrubbed = scrub_json_body(&masked, secrets);
             if !redact.is_empty() {
                 // Or the patterns took too long to read it.
@@ -979,7 +980,8 @@ fn render(
             // scrubbing can rename a member there.
             let redacted = !redact.is_empty()
                 && (redact.would_change(&text)
-                    || redact.would_change(&String::from_utf8_lossy(raw)));
+                    || redact
+                        .would_change(&Zeroizing::new(String::from_utf8_lossy(raw).into_owned())));
             if *generic != *text || card || redacted {
                 return (
                     Stream {

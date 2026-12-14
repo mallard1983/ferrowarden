@@ -451,6 +451,16 @@ async fn check_item_redact(
                 .and_then(|entries| entries.iter().find(|e| e.id == id))
                 .map(|e| e.redact.clone())
         };
+        // The items the request names: by the identity the plan saw, as the
+        // credential map has them now. A rule added while the values were
+        // fetched applies next to the ones the plan saw; an item that is
+        // gone or replaced is not skipped.
+        for (name, id) in plan.item_ids() {
+            let Some(redact) = live(&name, &id) else {
+                return Err(FerroError::CredentialChanged(format!("credential {name}")));
+            };
+            all.push((name, redact));
+        }
         let named = inherited
             .items
             .iter()
