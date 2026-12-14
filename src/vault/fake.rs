@@ -374,10 +374,12 @@ impl FakeVault {
                 super::ItemAccess {
                     approval_required: false,
                     approval_cap: super::model::ApprovalCap::Absent,
+                    windows: crate::windows::ItemWindows::Absent,
                 },
                 |e| super::ItemAccess {
                     approval_required: e.approval_required,
                     approval_cap: e.approval_cap,
+                    windows: e.windows,
                 },
             )
     }
@@ -458,6 +460,7 @@ impl Vault for FakeVault {
         let super::ItemAccess {
             approval_required,
             approval_cap,
+            windows,
         } = self.access_of(id);
         let values = self.values.lock().unwrap();
         let get = |key: &'static str| values.get(&(id.to_string(), key));
@@ -467,6 +470,7 @@ impl Vault for FakeVault {
                 public: get("ssh_public").cloned(),
                 approval_required,
                 approval_cap,
+                windows,
             }),
             None => Err(FerroError::CredentialNotFound(label.to_string())),
         }

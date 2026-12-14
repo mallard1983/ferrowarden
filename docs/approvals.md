@@ -17,6 +17,7 @@ This page describes what it does, how to turn it on and where it stops. For the 
 - [What the agent sees](#what-the-agent-sees)
 - [Deciding](#deciding)
 - [Grants](#grants)
+- [Time conditions](#time-conditions)
 - [Limits](#limits)
 - [The prompt](#the-prompt)
 - [Configuration](#configuration)
@@ -224,7 +225,7 @@ These codes are stable, and are also the event reason codes ([events.md](events.
 
 ## Deciding
 
-**Admin web UI.** The **Approvals** page lists the approvals waiting for a decision and the live grants. The navigation shows how many are waiting. The page of one approval shows the agent key, the credentials and why each needs approval, the method, the target's scheme, host and port, the path, the full URL **as the agent sent it** (with placeholders, never values), the request id and when the approval was opened and closes. Approve takes a duration: presets of 5, 15, 60 and 240 minutes (only those up to the approval's maximum), or a number of minutes from 1 to the approval's maximum (`approval.max_grant_minutes`, or less when an item's `ferrowarden_approval_max_minutes` is lower: the page says which). With a maximum of 0 there is no duration: the button approves this one request. Deny needs nothing more.
+**Admin web UI.** The **Approvals** page lists the approvals waiting for a decision and the live grants (with the time each starts when the approver chose a [not before](#time-conditions)). The navigation shows how many are waiting. The page of one approval shows the agent key, the credentials and why each needs approval, the method, the target's scheme, host and port, the path, the full URL **as the agent sent it** (with placeholders, never values), the request id and when the approval was opened and closes. Approve takes a duration: presets of 5, 15, 60 and 240 minutes (only those up to the approval's maximum), or a number of minutes from 1 to the approval's maximum (`approval.max_grant_minutes`, or less when an item's `ferrowarden_approval_max_minutes` is lower: the page says which). With a maximum of 0 there is no duration: the button approves this one request. Deny needs nothing more.
 
 Approve, Deny and Revoke here are **sensitive actions**, like creating a key: they need a sign-in within the last 10 minutes (with the vault master password, with an account of the store on the KV backend, or with a [local account](admin-ui.md#local-accounts)), the session's CSRF token and a same-origin request. The approver recorded in events is the account you signed in as (the Vaultwarden email, or the username), and no code is asked for: the sign-in is the proof.
 
@@ -251,6 +252,8 @@ The approver recorded is the approver's name, and the events say `via` `link`.
 | `POST /v1/admin/approvals/{id}/deny` | no body |
 | `DELETE /v1/admin/grants/{id}` | end a grant early |
 
+A `forward`, `card_use` or `ssh_exec` approval also takes an optional `"not_before"` (RFC 3339 with an offset), see [Time conditions](#time-conditions); the answer and the grant in it then carry `not_before`.
+
 Without `approver` and `code` the answer is `400` with `code` `approver_code_required`. A code that is wrong, used, for an approver that does not exist, or sent when none is enrolled is `403` `approver_code_invalid`, the same answer for each, and it counts towards the lockout; while the lockout holds even a right code is `429` `approver_locked`. A code for an approver that is locked (ten wrong codes in 30 days) is `403` `approver_code_invalid` too, whether it is right or wrong, and is not checked. The code is checked after the rest of the body, so a mistyped length uses none up. The approver recorded is the approver's name; for a denial and an ended grant (which need no code) it is `admin_api`. An approval that is no longer pending (decided, expired or cleared) is a `409` and nothing changes. The agent API has no route that decides, and an agent key is refused on every admin route.
 
 ## Grants
@@ -261,6 +264,34 @@ Approvers pick the duration to match the task: 5 minutes for one call, an hour f
 
 A denial works the other way: for `approval.pending_ttl_secs` after it, the same key's requests for that credential at that origin get `approval_denied` at once. A later approval of an approval that was already open replaces a denial.
 
+## Time conditions
+
+Two conditions on **when** a request may run, for forwards and SSH commands (`POST /v1/ssh/exec`, and `POST /v1/ssh/write-file`, which goes through the same gate). Ferrowarden has no scheduler: it never runs a request later by itself. The agent retries.
+
+**Run windows** say when a credential, an SSH rule or an SSH profile may be used. A window is `HH:MM-HH:MM` on a 24-hour clock in `approval.time_zone`, optionally after weekdays:
+
+| Entry | Meaning |
+|---|---|
+| `02:00-05:00` | every day, from 02:00 up to (not including) 05:00 |
+| `Mon-Fri 02:00-05:00` | on Monday to Friday |
+| `Sat,Sun 00:00-06:00` | on Saturday and Sunday |
+| `Mon 01:00-02:00` | on Monday |
+| `Fri 22:00-06:00` | an end at or before the start crosses midnight: Friday 22:00 to Saturday 06:00; **the weekday is the day it starts on** |
+| `00:00-00:00` | the whole day (any equal start and end is a full 24 hours from the start) |
+
+The start is inclusive, the end exclusive. Weekdays are exactly `Mon Tue Wed Thu Fri Sat Sun`; a range may wrap (`Fri-Mon`), and a list is separated by commas with no space. Parsing is strict: anything else is refused, naming the entry. At most 16 entries in a set. On an SSH rule or profile the set is `windows = ["Mon-Fri 02:00-05:00", ...]` (a `windows` array of the rule or profile in the target's JSON or `[[ssh.targets]]`, part of the target's `version` only when it is not empty). On a vault item it is the reserved field **`ferrowarden_windows`** (a custom field on a Vaultwarden item, a `custom_metadata` key on a [KV secret](kv-backend.md)), whose text holds the entries **separated by a semicolon or a new line** (a comma already separates weekdays inside an entry). An item whose `ferrowarden_windows` cannot be read (an invalid entry, more than 16, empty, or the field given twice) **cannot be used** (fail closed): requests that use it are refused `403` `credential_windows_invalid` and the sync reports `warnings.windows_invalid`. The message names the item, never a value.
+
+A request runs only if **every** set that applies allows the time now: those of the credentials it uses (a session's source credentials included, and for an SSH command the target's key and the profile's git key), of the matching rule and of the rule's profile. Outside them the request is refused **before the approval decision**, so nobody is asked and nothing is fetched: `409` `outside_window`, with a message that names what restricts it, and the next time every set allows (as RFC 3339 in the configured zone, with its offset) also as `runs_after` in the body (absent when no window opens within the next 8 days). The check is made **again after the approval gate**, before anything is fetched, and **a last time after the fetch, immediately before anything is sent** (a window that closes while a value is being read still refuses the request). A request that uses a captured session is checked against the current windows of **every** credential the session was captured with, whether or not they needed approval. Only the refusal before the approval decision spares the approver: one after the gate can follow an approval that was given.
+
+Daylight-saving time: a local time that does not exist (the hour skipped in spring) is moved to the first valid instant after it, and a time that happens twice (autumn) is taken at its first occurrence. Ferrowarden looks at most 8 days ahead for the next time a set opens.
+
+**Not before** lets the approver say "approve, but not before 02:30". The approve call takes an optional **`not_before`** (RFC 3339 with an offset), and the admin UI's approval page and the page behind a notification link have an optional time input, read in `approval.time_zone` (the page says which zone). It is at most 24 hours ahead (later is `400`), and a time up to a minute in the past counts as now (an older one is `400`); it is not offered for creating or rotating a credential (`400`).
+
+- Until then, the request that is held is released with `403` `approval_pending` carrying `runs_after`, and so is every retry (the same one-shot request, or any request a grant covers): they are **not run**, and **no new approval is opened**, so nobody is asked again. Once the time has come the retry passes.
+- An approved one-shot is kept unused until its `not_before` plus the usual unused lifetime (`approval.pending_ttl_secs`).
+- **A grant's minutes count from `not_before`**: a 60 minute grant with a `not_before` of 02:30 covers 02:30 to 03:30.
+- `not_before` is in the `approval_granted` event, the grant's view and the approval page, and the event of the request that was let through by such an approval names it among the approval details.
+
 ## Limits
 
 An agent cannot flood you with prompts. These are in addition to the agent rate limiter:
@@ -270,6 +301,8 @@ An agent cannot flood you with prompts. These are in addition to the agent rate 
 | `approval.max_pending_per_key` | 3 | A fourth distinct open approval is `429 approval_limit_reached`. |
 | `approval.max_requests_per_key_per_hour` | 20 | New prompts per key in a **sliding** hour (each prompt counts for 60 minutes): the next is `429 approval_limit_reached`. |
 | `approval.max_waiters_per_key` | 8 | Requests of one key that are held at once; beyond it a request is answered `approval_pending` at once instead of being held. |
+
+`approval.time_zone` (default `UTC`) is not a limit: it is the zone of [time conditions](#time-conditions).
 
 Requests that wait on an approval that is already open do not count against the first two.
 
@@ -291,6 +324,7 @@ max_grant_minutes = 480           # 1 to 10080
 max_pending_per_key = 3           # 1 to 50
 max_requests_per_key_per_hour = 20  # 1 to 1000
 max_waiters_per_key = 8           # 1 to 100
+time_zone = "UTC"                 # IANA name; run windows and "not before" are read in it
 
 [ui]
 public_url = "https://ferrowarden-admin.example.com"

@@ -265,6 +265,16 @@ impl CredentialPlan {
         out
     }
 
+    /// For every item name the plan uses, its vault item's
+    /// `ferrowarden_windows` (an unreadable field is [`ItemWindows::Invalid`],
+    /// which refuses the request).
+    pub fn item_windows(&self) -> BTreeMap<String, crate::windows::ItemWindows> {
+        self.items
+            .iter()
+            .map(|i| (i.placeholder.item.clone(), i.windows))
+            .collect()
+    }
+
     /// The vault item id behind each name the request uses. A card approval
     /// is bound to these, so an item replaced under the same name is not the
     /// one a human approved.
@@ -310,6 +320,8 @@ struct PlannedItem {
     approval_field: bool,
     /// The item's `ferrowarden_approval_max_minutes`.
     approval_cap: ApprovalCap,
+    /// The item's `ferrowarden_windows`.
+    windows: crate::windows::ItemWindows,
 }
 
 /// The vault item of placeholder `p` and what to fetch for it: the item is
@@ -368,6 +380,7 @@ pub fn check_credentials_for_ssh(
             card: entry.kind == ItemKind::Card,
             approval_field: entry.approval_required,
             approval_cap: entry.approval_cap,
+            windows: entry.windows,
         });
     }
     Ok(CredentialPlan { items })
@@ -430,6 +443,7 @@ pub fn check_credentials(
             card,
             approval_field: entry.approval_required,
             approval_cap: entry.approval_cap,
+            windows: entry.windows,
         });
     }
     Ok(CredentialPlan { items })
@@ -456,6 +470,7 @@ pub async fn fetch_credentials<V: Vault + ?Sized>(
         let checked = ItemAccess {
             approval_required: item.approval_field,
             approval_cap: item.approval_cap,
+            windows: item.windows,
         };
         if read.access != checked {
             tracing::warn!(

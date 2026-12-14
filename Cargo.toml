@@ -88,6 +88,10 @@ regex = "1"
 # Time
 chrono = { version = "0.4", features = ["serde"] }
 
+# IANA time zones for the approval time conditions (approval.time_zone):
+# windows and "not before" are read in one configured zone.
+chrono-tz = "0.10"
+
 # Secure random number generation (for key generation)
 rand = "0.10"
 

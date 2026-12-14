@@ -994,6 +994,51 @@ fn the_entry_carries_the_items_last_edit() {
     );
 }
 
+// ── The reserved run-windows field ────────────────────────────────────────
+
+#[test]
+fn the_windows_field_is_read_strictly_and_is_not_a_field() {
+    use crate::windows::{ItemWindows, WINDOWS_FIELD};
+    let v = vault();
+    let (_, plain) = build_metadata(&v.ring.view(), &login(&v.user)).unwrap();
+    assert_eq!(plain.windows, ItemWindows::Absent);
+    for (name, value, valid) in [
+        (WINDOWS_FIELD, Some("Mon-Fri 02:00-05:00"), true),
+        (WINDOWS_FIELD, Some("02:00-05:00; Sat 00:00-06:00"), true),
+        (" Ferrowarden_Windows ", Some("22:00-02:00"), true),
+        (WINDOWS_FIELD, Some("soon"), false),
+        (WINDOWS_FIELD, Some("24:00-05:00"), false),
+        (WINDOWS_FIELD, Some(""), false),
+        (WINDOWS_FIELD, None, false),
+    ] {
+        let c = with_named_approval_field(&v, name, value);
+        let (_, entry) = build_metadata(&v.ring.view(), &c).unwrap();
+        assert_eq!(
+            matches!(entry.windows, ItemWindows::Set(_)),
+            valid,
+            "{name:?} {value:?}"
+        );
+        assert_eq!(
+            entry.windows == ItemWindows::Invalid,
+            !valid,
+            "{name:?} {value:?}"
+        );
+        // Not a field, and no approval by itself.
+        assert_eq!(entry.fields.len(), plain.fields.len(), "{name:?}");
+        assert!(!entry.approval_required, "{name:?}");
+    }
+    // Given twice, it is unreadable.
+    let mut c = with_named_approval_field(&v, WINDOWS_FIELD, Some("02:00-05:00"));
+    c.fields.as_mut().unwrap().push(RawField {
+        name: e(&v.user, "FERROWARDEN_WINDOWS"),
+        value: e(&v.user, "02:00-05:00"),
+        field_type: 0,
+        linked_id: None,
+    });
+    let (_, entry) = build_metadata(&v.ring.view(), &c).unwrap();
+    assert_eq!(entry.windows, ItemWindows::Invalid);
+}
+
 // ── The reserved grant-cap field ──────────────────────────────────────────
 
 #[test]

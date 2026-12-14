@@ -3889,3 +3889,54 @@ async fn a_grant_page_has_no_plan_and_a_command_without_one_shows_none() {
     let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
     assert!(r.body.contains("Command as sent") && !r.body.contains("Plan output"));
 }
+
+// ── Approve: "not before" ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_form_takes_a_not_before_in_the_configured_zone_and_bounds_it() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let csrf = detail_csrf(&mut b, &h, &id).await;
+    let path = format!("/ui/approvals/{id}/approve");
+    // The page offers the field and names the zone.
+    let page = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert!(page.body.contains("name=\"not_before\""), "{}", page.body);
+    assert!(page.body.contains("UTC"), "{}", page.body);
+
+    let at = |d: chrono::Duration| {
+        (chrono::Utc::now() + d)
+            .format("%Y-%m-%dT%H:%M")
+            .to_string()
+    };
+    // More than a day ahead, in the past, or not a time: refused, decided not.
+    for bad in [
+        at(chrono::Duration::hours(25)),
+        at(-chrono::Duration::hours(1)),
+        "soon".to_string(),
+    ] {
+        let r = b
+            .post(
+                &h,
+                &path,
+                &[("csrf", &csrf), ("preset", "15"), ("not_before", &bad)],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}\n{}", r.body);
+        assert_eq!(counts(&h), (1, 0), "{bad}");
+    }
+    // Three hours ahead: a grant that starts then and counts from it.
+    let when = at(chrono::Duration::hours(3));
+    let r = b
+        .post(
+            &h,
+            &path,
+            &[("csrf", &csrf), ("preset", "15"), ("not_before", &when)],
+        )
+        .await;
+    assert_eq!(r.location(), "/ui/approvals?m=approved", "{}", r.body);
+    let grant = &h.app.approvals.list(chrono::Utc::now()).1[0];
+    let start = grant.not_before.expect("a start");
+    assert_eq!(start.format("%Y-%m-%dT%H:%M").to_string(), when);
+    assert_eq!(grant.expires - start, chrono::Duration::minutes(15));
+}

@@ -190,6 +190,7 @@ pub fn build_metadata(
     let mut approval_required = false;
     let mut approval_field_invalid = false;
     let mut approval_cap = ApprovalCap::Absent;
+    let mut windows = crate::windows::ItemWindows::Absent;
     let mut has_next = false;
     let mut rotate_days = FieldValue::Absent;
     let mut rotate_date = FieldValue::Absent;
@@ -238,6 +239,16 @@ pub fn build_metadata(
             // `{{vault:NAME:next}}`, never offered as a field.
             has_next = true;
             pending_ciphertexts.push(f.value.as_deref().unwrap_or_default());
+            continue;
+        }
+        if crate::windows::is_windows_field_name(&field_name) {
+            // When the item may be used. Metadata, never offered as a field;
+            // one that cannot be read fails closed (the item is unusable).
+            let value = match f.value.as_deref().filter(|v| !v.is_empty()) {
+                Some(v) => dec(&key, v)?,
+                None => Zeroizing::new(String::new()),
+            };
+            windows = windows.again(&value);
             continue;
         }
         if is_approval_max_field_name(&field_name) {
@@ -363,6 +374,7 @@ pub fn build_metadata(
         approval_required,
         approval_field_invalid,
         approval_cap,
+        windows,
         has_next,
         rotation_id: rotation.as_ref().map(|(id, _)| id.clone()),
         next_replaced: rotation.as_ref().is_some_and(|(_, replaced)| *replaced),
@@ -517,6 +529,7 @@ pub fn access_of(keys: &Keys<'_>, c: &RawCipher) -> FerroResult<crate::vault::It
     Ok(crate::vault::ItemAccess {
         approval_required: entry.approval_required,
         approval_cap: entry.approval_cap,
+        windows: entry.windows,
     })
 }
 
@@ -551,6 +564,7 @@ pub fn ssh_key_text(keys: &Keys<'_>, c: &RawCipher, label: &str) -> FerroResult<
         public,
         approval_required: entry.approval_required,
         approval_cap: entry.approval_cap,
+        windows: entry.windows,
     })
 }
 

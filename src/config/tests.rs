@@ -1479,6 +1479,8 @@ fn approval_defaults_match_the_documentation() {
     assert_eq!(a.max_pending_per_key, 3);
     assert_eq!(a.max_requests_per_key_per_hour, 20);
     assert_eq!(a.max_waiters_per_key, 8);
+    assert_eq!(a.time_zone, "UTC");
+    assert_eq!(a.zone(), chrono_tz::UTC);
     assert!(base_config(UnlockMode::Manual).validate().is_ok());
     assert_eq!(UiConfig::default().public_url, "");
 }
@@ -1491,6 +1493,7 @@ fn the_approval_section_comes_from_the_file_and_the_environment() {
         [approval]
         wait_secs = 90
         max_waiters_per_key = 2
+        time_zone = "America/Chicago"
         [ui]
         public_url = "https://fw.example.com/"
         "#,
@@ -1498,6 +1501,8 @@ fn the_approval_section_comes_from_the_file_and_the_environment() {
     .unwrap();
     assert_eq!(from_file.approval.wait_secs, 90);
     assert_eq!(from_file.approval.max_waiters_per_key, 2);
+    assert_eq!(from_file.approval.time_zone, "America/Chicago");
+    assert_eq!(from_file.approval.zone(), chrono_tz::America::Chicago);
     assert_eq!(
         from_file.approval.pending_ttl_secs, 600,
         "the rest keeps its default"
@@ -1510,6 +1515,7 @@ fn the_approval_section_comes_from_the_file_and_the_environment() {
         ("FERROWARDEN_APPROVAL__MAX_GRANT_MINUTES", "30"),
         ("FERROWARDEN_APPROVAL__MAX_PENDING_PER_KEY", "4"),
         ("FERROWARDEN_APPROVAL__MAX_REQUESTS_PER_KEY_PER_HOUR", "7"),
+        ("FERROWARDEN_APPROVAL__TIME_ZONE", "Europe/London"),
         ("FERROWARDEN_UI__PUBLIC_URL", "https://fw.example.com"),
     ])
     .unwrap();
@@ -1518,6 +1524,7 @@ fn the_approval_section_comes_from_the_file_and_the_environment() {
     assert_eq!(from_env.approval.max_grant_minutes, 30);
     assert_eq!(from_env.approval.max_pending_per_key, 4);
     assert_eq!(from_env.approval.max_requests_per_key_per_hour, 7);
+    assert_eq!(from_env.approval.time_zone, "Europe/London");
     assert_eq!(from_env.ui.public_url, "https://fw.example.com");
     // An unknown key is not silently accepted as a value.
     let bad = from_toml(
@@ -1570,6 +1577,18 @@ fn invalid_approval_settings_fail_validation() {
     );
     assert!(msg(&|a| a.max_waiters_per_key = 0).contains("approval.max_waiters_per_key"));
     assert!(msg(&|a| a.max_waiters_per_key = 101).contains("approval.max_waiters_per_key"));
+    // The time zone is an IANA name: known names are accepted, anything else
+    // stops the start with a message that names the key.
+    for ok in ["UTC", "America/Chicago", "Europe/London", "Asia/Kolkata"] {
+        assert!(check(&|a| a.time_zone = ok.to_string()).is_ok(), "{ok}");
+    }
+    for bad in ["", "Chicago", "CST", "America/Nowhere", " UTC", "utc/utc"] {
+        let m = msg(&|a| a.time_zone = bad.to_string());
+        assert!(
+            m.contains("approval.time_zone") && m.contains("IANA"),
+            "{bad:?}: {m}"
+        );
+    }
     // The wait must fit under the open time: raising it past the default open
     // time alone is fine (300 < 600), past it is an error.
     assert!(check(&|a| a.wait_secs = 300).is_ok());

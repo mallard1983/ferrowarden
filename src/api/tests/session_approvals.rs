@@ -841,3 +841,37 @@ async fn a_session_replaced_while_the_request_waited_for_approval_is_not_sent() 
     // The login of `plain` was the only request that reached the upstream.
     assert_eq!(s.up.hits(), hits_before + 1);
 }
+
+#[tokio::test]
+async fn a_session_is_used_only_within_the_windows_of_every_credential_it_was_captured_with() {
+    let s = setup(|_| {}).await;
+    // `plain` needs no approval, so it is no approval source of the session.
+    let (st, body) = s.send(s.login("plain")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["captures"][0]["status"], "captured", "{body}");
+    let closed = {
+        let at = |h: i64| (chrono::Utc::now() + chrono::Duration::hours(h)).format("%H:%M");
+        format!("{}-{}", at(2), at(3))
+    };
+    s.edit_item("plain", |e| {
+        e.windows = crate::windows::ItemWindows::parse(&closed)
+    })
+    .await;
+    let (st, body) = s.send(s.use_session()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "outside_window");
+    assert!(body["error"].as_str().unwrap().contains("credential plain"));
+    // An unreadable field fails closed as well.
+    s.edit_item("plain", |e| {
+        e.windows = crate::windows::ItemWindows::Invalid
+    })
+    .await;
+    let (st, body) = s.send(s.use_session()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "credential_windows_invalid");
+    // Open again: the session works.
+    s.edit_item("plain", |e| e.windows = crate::windows::ItemWindows::Absent)
+        .await;
+    let (st, body) = s.send(s.use_session()).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}

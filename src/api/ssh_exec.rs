@@ -164,6 +164,7 @@ use crate::state::{AgentKey, AppState};
 use crate::vault::model::ItemKind;
 use crate::vault::ssh_key::{git_key, ssh_key, ssh_key_access, KeyClass, SshKeyError};
 use crate::vault::CredentialMap;
+use crate::windows::ItemWindows;
 
 const ENDPOINT: &str = "/v1/ssh/exec";
 
@@ -504,6 +505,18 @@ async fn admit(
     if kind == rules::Kind::Write && fields.key_class == Some(KeyClass::Read) {
         return Err(FerroError::SshRuleNeedsWriteKey(target.name.clone()));
     }
+    // Time windows of the items, the rule and the profile: outside one the
+    // request is refused here, before anybody is asked.
+    if let Some(rule) = &audit.rule {
+        check_windows(
+            state,
+            &target,
+            Some(rule.index),
+            profile_name.as_deref(),
+            git_key_item.as_deref(),
+            &fields,
+        )?;
+    }
     let decision = approval::decide(kind, &agent.policy, &fields.approval, &fields.cards);
     audit.decision = Some(decision.clone());
 
@@ -619,6 +632,18 @@ async fn admit(
         ));
     }
     let fields = now;
+    // The windows again, now that the wait is over: a request whose approval
+    // waited past the end of a window is refused before anything is fetched.
+    if let Some(rule) = &audit.rule {
+        check_windows(
+            state,
+            &target,
+            Some(rule.index),
+            profile_name.as_deref(),
+            git_key_item.as_deref(),
+            &fields,
+        )?;
+    }
 
     // Everything the run needs, fetched in one place and in a fixed order:
     // the key of the target, the values of stdin and of the profile, the git
@@ -701,6 +726,16 @@ async fn admit(
             state.config.max_response_bytes,
         )
     };
+    // The last look at the time, after every wait and fetch (the target's key,
+    // the values, the git key) and immediately before the command is sent.
+    check_windows(
+        state,
+        &target,
+        Some(matched.index),
+        profile_name.as_deref(),
+        git_key_item.as_deref(),
+        &fields,
+    )?;
     let outcome = run(&target, &key, request, &secrets_of(&scrub), &options).await?;
     // A run that made the plan file leaves the plan for the next request that
     // applies it. Nothing is recorded for a run that returned no hash.
@@ -916,6 +951,7 @@ pub(super) async fn approval_fields_bound(
         key.approval_required,
         key.max_grant_minutes(global),
         key.id,
+        key.windows,
     );
     fields.keep_key(&credentials, &target.key);
     for p in stdin {
@@ -976,6 +1012,7 @@ pub(super) async fn approval_fields_bound(
             key.approval_required,
             key.max_grant_minutes(global),
             key.id,
+            key.windows,
         );
         fields.keep_key(&credentials, item);
     }
@@ -994,6 +1031,9 @@ pub(super) struct Fields {
     pub(super) caps: BTreeMap<String, u32>,
     /// Item name -> vault item id.
     pub(super) ids: BTreeMap<String, String>,
+    /// Item name -> its `ferrowarden_windows` (the stricter reading of a name
+    /// used twice: an unreadable one wins).
+    pub(super) windows: BTreeMap<String, ItemWindows>,
     /// The card items of stdin and of the profile: each needs approval on
     /// every use, and has a cap of `0` here, so the request is a one-shot.
     pub(super) cards: BTreeSet<String>,
@@ -1016,6 +1056,7 @@ impl Fields {
         self.approval == other.approval
             && self.caps == other.caps
             && self.ids == other.ids
+            && self.windows == other.windows
             && self.cards == other.cards
     }
 
@@ -1038,11 +1079,25 @@ impl Fields {
         } else {
             entry.approval_cap.effective(global)
         };
-        self.add(item, entry.approval_required, cap, entry.id.clone());
+        self.add(
+            item,
+            entry.approval_required,
+            cap,
+            entry.id.clone(),
+            entry.windows,
+        );
     }
 
     /// One use of `item`; a name used twice keeps the stricter of each.
-    fn add(&mut self, item: &str, approval_required: bool, cap: u32, id: String) {
+    fn add(
+        &mut self,
+        item: &str,
+        approval_required: bool,
+        cap: u32,
+        id: String,
+        windows: ItemWindows,
+    ) {
+        self.windows.entry(item.to_string()).or_insert(windows);
         *self.approval.entry(item.to_string()).or_insert(false) |= approval_required;
         self.caps
             .entry(item.to_string())
@@ -1050,6 +1105,52 @@ impl Fields {
             .or_insert(cap);
         self.ids.entry(item.to_string()).or_insert(id);
     }
+}
+
+/// The windows of everything a matched request is under: the items it uses
+/// (the target's key, the profile's git key and the placeholders), the rule
+/// and the profile. The request may run only when all of them allow the time;
+/// otherwise it is refused (`outside_window`, with the next time it may run),
+/// and an item whose windows cannot be read is refused. `rule` is the matched
+/// rule's index (`None` for a `write-file`, which has none). Names only.
+pub(super) fn check_windows(
+    state: &AppState,
+    target: &Target,
+    rule: Option<usize>,
+    profile: Option<&str>,
+    git_key: Option<&str>,
+    fields: &Fields,
+) -> FerroResult<()> {
+    let mut restrictions = Vec::new();
+    for (item, windows) in &fields.windows {
+        // The keys are named by what they are the key of, never by item.
+        let by = if *item == target.key {
+            format!("the key of SSH target {}", target.name)
+        } else if Some(item.as_str()) == git_key {
+            format!(
+                "the git key of profile {} of SSH target {}",
+                profile.unwrap_or_default(),
+                target.name
+            )
+        } else {
+            format!("credential {item}")
+        };
+        restrictions.extend(crate::windows::item_restriction(&by, *windows)?);
+    }
+    if let Some(rule) = rule.and_then(|i| target.rules.get(i).map(|r| (i, r))) {
+        restrictions.push(crate::windows::Restriction {
+            by: format!("rule {} of SSH target {}", rule.0, target.name),
+            windows: rule.1.window_set,
+        });
+    }
+    if let Some((name, profile)) = profile.and_then(|n| target.profiles.get(n).map(|p| (n, p))) {
+        restrictions.push(crate::windows::Restriction {
+            by: format!("profile {name} of SSH target {}", target.name),
+            windows: profile.windows(),
+        });
+    }
+    restrictions.retain(|r| !r.windows.is_empty());
+    crate::windows::check(&restrictions, state.config.approval.zone(), Utc::now())
 }
 
 /// The error for a key item the vault cannot give, naming the target and

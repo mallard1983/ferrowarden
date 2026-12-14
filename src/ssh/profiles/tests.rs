@@ -58,6 +58,7 @@ fn a_profile_is_kept_as_written_and_its_placeholders_are_listed_once() {
             set: BTreeMap::from([("TF_LOG".to_string(), "".to_string())]),
             unset: vec!["ANSIBLE_DEBUG".to_string()],
         },
+        windows: Vec::new(),
     };
     let p = compiled(spec.clone()).unwrap();
     assert_eq!(p.to_spec(), spec);

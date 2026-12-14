@@ -33,6 +33,7 @@ mod test_values;
 mod tls;
 mod ui;
 mod vault;
+mod windows;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};

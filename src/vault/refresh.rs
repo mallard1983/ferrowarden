@@ -92,6 +92,16 @@ pub async fn refresh_synced(state: &AppState) -> FerroResult<bool> {
                 .count();
             let warn_cap_orphan =
                 state.sync_stats.swap_cap_orphan(cap_orphan) != cap_orphan as u64 && cap_orphan > 0;
+            // Items whose `ferrowarden_windows` cannot be read: they cannot be
+            // used at all (fail closed). Reported when the number changes.
+            let windows_invalid = map
+                .values()
+                .flatten()
+                .filter(|e| e.windows.is_invalid())
+                .count();
+            let warn_windows = state.sync_stats.swap_windows_invalid(windows_invalid)
+                != windows_invalid as u64
+                && windows_invalid > 0;
             // Items with a rotation reminder field that cannot be used (a
             // value that does not parse, a repeated field): reported when the
             // number changes, so the operator can fix it. The item is simply
@@ -125,6 +135,7 @@ pub async fn refresh_synced(state: &AppState) -> FerroResult<bool> {
                 || warn_rotation
                 || warn_cap_invalid
                 || warn_cap_orphan
+                || warn_windows
             {
                 let mut event = SecurityEvent::new(Action::VaultSync)
                     .detail("credential_count", count)
@@ -171,6 +182,13 @@ pub async fn refresh_synced(state: &AppState) -> FerroResult<bool> {
                         "approval_max_minutes_without_approval".to_string(),
                         cap_orphan.into(),
                     );
+                }
+                if warn_windows {
+                    tracing::warn!(
+                        items = windows_invalid,
+                        "Vault items have a ferrowarden_windows field that cannot be read (entries like \"Mon-Fri 02:00-05:00\", separated by semicolons or new lines, at most 16); they cannot be used until it is fixed"
+                    );
+                    warnings.insert("windows_invalid".to_string(), windows_invalid.into());
                 }
                 if warn_rotation {
                     tracing::warn!(

@@ -648,6 +648,49 @@ fn the_grant_cap_is_a_whole_number_and_anything_else_is_invalid() {
     assert_eq!(e.approval_cap, ApprovalCap::Minutes(15));
 }
 
+// ── The run windows ───────────────────────────────────────────────────────────
+
+#[test]
+fn the_windows_field_is_read_strictly_and_is_not_a_field() {
+    use crate::windows::ItemWindows;
+    assert_eq!(reserved(&[]).windows, ItemWindows::Absent);
+    let r = reserved(&[(
+        "ferrowarden_windows",
+        "Mon-Fri 02:00-05:00; Sat,Sun 00:00-06:00",
+    )]);
+    assert!(matches!(r.windows, ItemWindows::Set(_)));
+    // The name in any letter case, with stray spaces.
+    let r = reserved(&[(" Ferrowarden_Windows ", "02:00-05:00")]);
+    assert!(matches!(r.windows, ItemWindows::Set(_)));
+    // Anything unreadable makes the item unusable.
+    for bad in [
+        "",
+        " ",
+        "soon",
+        "25:00-05:00",
+        "Mon-Fri",
+        "02:00-05:00;;03:00-04:00",
+    ] {
+        let r = reserved(&[("ferrowarden_windows", bad)]);
+        assert_eq!(r.windows, ItemWindows::Invalid, "{bad:?}");
+    }
+    let r = reserved(&[
+        ("ferrowarden_windows", "02:00-05:00"),
+        ("Ferrowarden_Windows", "02:00-05:00"),
+    ]);
+    assert_eq!(r.windows, ItemWindows::Invalid, "given twice");
+    // A window does not make a secret need approval, and the field is
+    // Ferrowarden's own: never one to offer, and the entry carries it.
+    let r = reserved(&[("ferrowarden_windows", "02:00-05:00")]);
+    assert!(!r.approval_required && !r.approval_invalid);
+    assert!(is_reserved_key("ferrowarden_windows"));
+    assert!(is_reserved_key(" Ferrowarden_Windows "));
+    let m = mapping_of(json!({"password": "p", "ferrowarden_windows": "02:00-05:00", "a": "1"}));
+    assert_eq!(m.fields, ["a"]);
+    let e = build_entry("kv_1", &r, &m, Utc::now());
+    assert!(matches!(e.windows, ItemWindows::Set(_)));
+}
+
 // ── Rotation: the pending value, the record and what is written back ──────────
 
 use crate::test_values::random_secret;

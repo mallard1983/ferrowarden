@@ -34,6 +34,7 @@ fn spec(allow: &str) -> RuleSpec {
         prepare: Vec::new(),
         bind_file: None,
         makes_bind_file: None,
+        windows: Vec::new(),
     }
 }
 
@@ -342,6 +343,7 @@ fn a_request_with_stdin_matches_only_a_rule_that_takes_stdin() {
         prepare: Vec::new(),
         bind_file: None,
         makes_bind_file: None,
+        windows: Vec::new(),
     })
     .unwrap();
     let a = argv(&["tee", "/var/log/x"]);
@@ -366,6 +368,7 @@ fn a_rule_is_a_write_unless_marked_read() {
         prepare: Vec::new(),
         bind_file: None,
         makes_bind_file: None,
+        windows: Vec::new(),
     })
     .unwrap();
     assert_eq!(read.kind, Kind::Read);
@@ -829,6 +832,7 @@ fn an_interpreter_rule_never_takes_stdin() {
             prepare: Vec::new(),
             bind_file: None,
             makes_bind_file: None,
+            windows: Vec::new(),
         })
         .unwrap_err();
         assert!(e.contains("never allows"), "{name}: {e}");
@@ -1360,6 +1364,7 @@ fn the_first_matching_rule_decides_and_carries_what_the_event_records() {
                 prepare: Vec::new(),
                 bind_file: None,
                 makes_bind_file: None,
+                windows: Vec::new(),
             },
             spec("ls /srv"),
         ],
@@ -1452,6 +1457,7 @@ fn a_request_with_stdin_needs_a_rule_that_takes_it() {
                 prepare: Vec::new(),
                 bind_file: None,
                 makes_bind_file: None,
+                windows: Vec::new(),
             },
         ],
         &[],
@@ -2033,6 +2039,7 @@ fn bind_spec(allow: &str, bind: Option<&str>, makes: Option<&str>) -> RuleSpec {
     RuleSpec {
         bind_file: bind.map(String::from),
         makes_bind_file: makes.map(String::from),
+        windows: Vec::new(),
         ..spec(allow)
     }
 }

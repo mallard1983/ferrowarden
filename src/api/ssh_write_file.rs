@@ -348,6 +348,10 @@ async fn admit(
         return Err(FerroError::SshWriteNeedsWriteKey(target.name.clone()));
     }
 
+    // Time windows of the target's key and of every credential of the
+    // template: outside one the request is refused before anybody is asked.
+    crate::api::ssh_exec::check_windows(state, &target, None, None, None, &fields)?;
+
     // Room for one more path on the host, before anybody is asked.
     let (host, path) = (target.host.to_ascii_lowercase(), payload.path.clone());
     let labels: Vec<String> = placeholders.iter().map(Placeholder::label).collect();
@@ -428,6 +432,8 @@ async fn admit(
         ));
     }
     let fields = now;
+    // The windows again after the wait, before anything is fetched or sent.
+    crate::api::ssh_exec::check_windows(state, &target, None, None, None, &fields)?;
 
     // Written down before anything is fetched or sent: from here on the path
     // is protected, whatever the write then does. A request that cannot be
@@ -516,6 +522,9 @@ async fn admit(
         RUN_TIMEOUT,
         state.config.max_response_bytes,
     );
+    // The last look at the time, after every wait and fetch and immediately
+    // before the ticket is sent.
+    crate::api::ssh_exec::check_windows(state, &target, None, None, None, &fields)?;
     let result = run(&target, &key, request, &secrets_of(&scrub), &options).await;
     let outcome = answer(result, &target, audit)?;
     Ok(Done {

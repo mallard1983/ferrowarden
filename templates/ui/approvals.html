@@ -72,7 +72,7 @@
 <div class="scroll">
 <table class="stack">
 <thead>
-<tr><th scope="col">Agent key</th><th scope="col">Credentials</th><th scope="col">Target</th><th scope="col">Approved by</th><th scope="col">Ends</th><th scope="col">Actions</th></tr>
+<tr><th scope="col">Agent key</th><th scope="col">Credentials</th><th scope="col">Target</th><th scope="col">Approved by</th><th scope="col">Starts</th><th scope="col">Ends</th><th scope="col">Actions</th></tr>
 </thead>
 <tbody>
 {% for g in grants %}
@@ -81,6 +81,7 @@
 <td data-label="Credentials">{% for c in g.credentials %}<code>{{ c }}</code> {% endfor %}</td>
 <td data-label="Target">{{ g.target }}</td>
 <td data-label="Approved by">{{ g.approver }}</td>
+<td data-label="Starts">{% if g.not_before.is_empty() %}<span class="muted">at once</span>{% else %}{{ g.not_before }}{% endif %}</td>
 <td data-label="Ends">{{ g.expires }}</td>
 <td data-label="Actions">
 <form method="post" action="/ui/grants/{{ g.id }}/revoke" class="inline">
