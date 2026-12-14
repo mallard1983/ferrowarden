@@ -1585,3 +1585,85 @@ async fn a_card_written_to_the_host_puts_the_card_filter_on_every_run_there() {
     let out = j["stdout"].as_str().unwrap();
     assert!(!out.contains("987"), "{out}");
 }
+
+// ── Run windows (#100) ────────────────────────────────────────────────────────
+
+fn window_from_now(from: i64, to: i64) -> String {
+    let at = |h: i64| (chrono::Utc::now() + chrono::Duration::hours(h)).format("%H:%M");
+    format!("{}-{}", at(from), at(to))
+}
+
+async fn set_windows(w: &Wf, name: &str, windows: crate::windows::ItemWindows) {
+    let mut creds = w.state.credentials.write().await;
+    creds.get_mut(name).unwrap()[0].windows = windows;
+    fake(&w.state).show(&creds);
+}
+
+#[tokio::test]
+async fn a_template_credential_or_the_key_outside_a_window_refuses_the_write_before_anyone_is_asked(
+) {
+    let w = wf(WAIT_SHORT, ok_reply).await;
+    let path = format!("{DIR}/app/.env");
+    // The target's key is open now, the template's credential is not: refused,
+    // naming the credential and no one is asked.
+    set_windows(
+        &w,
+        "wf_write_key",
+        crate::windows::ItemWindows::parse("00:00-00:00"),
+    )
+    .await;
+    set_windows(
+        &w,
+        "app_db",
+        crate::windows::ItemWindows::parse(&window_from_now(2, 3)),
+    )
+    .await;
+    let (status, j) = write(&w, body(&path)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "outside_window");
+    assert!(j["error"].as_str().unwrap().contains("credential app_db"));
+    assert!(j["runs_after"].is_string());
+    assert_eq!(w.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    assert_nothing_happened(&w);
+    // The key's own window, closed, is named as the key of the target.
+    set_windows(&w, "app_db", crate::windows::ItemWindows::Absent).await;
+    set_windows(
+        &w,
+        "wf_write_key",
+        crate::windows::ItemWindows::parse(&window_from_now(2, 3)),
+    )
+    .await;
+    let (status, j) = write(&w, body(&path)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert!(j["error"]
+        .as_str()
+        .unwrap()
+        .contains("the key of SSH target wf-write"));
+    assert!(!j.to_string().contains("wf_write_key"), "{j}");
+    // An unreadable field on the credential: it cannot be used.
+    set_windows(&w, "wf_write_key", crate::windows::ItemWindows::Absent).await;
+    set_windows(&w, "app_db", crate::windows::ItemWindows::Invalid).await;
+    let (status, j) = write(&w, body(&path)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "credential_windows_invalid");
+    assert_nothing_happened(&w);
+}
+
+#[tokio::test]
+async fn a_window_closed_after_admission_stops_the_write_at_the_connection() {
+    let w = wf(WAIT_LONG, ok_reply).await;
+    let path = format!("{DIR}/app/.env");
+    // After the request has been checked and approved, while the vault is
+    // read, the template credential's window changes in the credential map.
+    let state = w.state.clone();
+    let closed = window_from_now(2, 3);
+    fake(&w.state).on_next_read(move || {
+        let mut creds = state.credentials.try_write().unwrap();
+        creds.get_mut("app_db").unwrap()[0].windows = crate::windows::ItemWindows::parse(&closed);
+    });
+    let (status, j) = write_approved(&w, body(&path)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "outside_window");
+    assert!(j["error"].as_str().unwrap().contains("credential app_db"));
+    assert!(w.requests().is_empty(), "the host was sent nothing");
+}

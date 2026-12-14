@@ -26,6 +26,7 @@ fn target_on(name: &str, host: &str, port: u16, allow: &str) -> Target {
             prepare: Vec::new(),
             bind_file: None,
             makes_bind_file: Some("/plans/x".into()),
+            windows: Vec::new(),
         }],
         protected_paths: vec![],
         write_paths: Vec::new(),

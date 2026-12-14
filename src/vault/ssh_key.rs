@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 use super::model::{ApprovalCap, CredentialMap, ItemKind};
 use super::Vault;
 use crate::error::FerroError;
+use crate::windows::ItemWindows;
 
 /// The bytes of an item's SSH key as a backend read them: the private key in
 /// OpenSSH format, wiped on drop, and the public key the item stores with it
@@ -41,6 +42,8 @@ pub struct SshKeyText {
     pub approval_required: bool,
     /// The item's `ferrowarden_approval_max_minutes`, from the same read.
     pub approval_cap: ApprovalCap,
+    /// The item's `ferrowarden_windows`, from the same read.
+    pub windows: ItemWindows,
 }
 
 impl std::fmt::Debug for SshKeyText {
@@ -69,6 +72,8 @@ pub struct SshKeyAccess {
     pub approval_required: bool,
     /// The item's `ferrowarden_approval_max_minutes`.
     pub approval_cap: ApprovalCap,
+    /// The item's `ferrowarden_windows`.
+    pub windows: ItemWindows,
 }
 
 impl SshKeyAccess {
@@ -156,6 +161,7 @@ pub fn ssh_key_access(
         id: entry.id.clone(),
         approval_required: entry.approval_required,
         approval_cap: entry.approval_cap,
+        windows: entry.windows,
     })
 }
 
@@ -232,6 +238,7 @@ async fn read_text<V: Vault + ?Sized>(
         id: planned.id.clone(),
         approval_required: text.approval_required,
         approval_cap: text.approval_cap,
+        windows: text.windows,
     };
     if access != planned {
         return Err(SshKeyError::AccessChanged(name.to_string()));

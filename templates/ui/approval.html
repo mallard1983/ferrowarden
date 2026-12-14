@@ -50,6 +50,7 @@
 <h2 id="approve-h">Approve</h2>
 <form method="post" action="/ui/approvals/{{ d.id }}/approve">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+{% include "ui/_not_before.html" %}
 <p class="actions"><button type="submit">Approve this one request</button></p>
 </form>
 </section>
@@ -69,6 +70,7 @@
 <h2 id="approve-h">Approve</h2>
 <form method="post" action="/ui/approvals/{{ d.id }}/approve">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+{% include "ui/_not_before.html" %}
 <p class="actions"><button type="submit">Approve this one request</button></p>
 </form>
 </section>
@@ -88,6 +90,7 @@
 <h2 id="approve-h">Approve</h2>
 <form method="post" action="/ui/approvals/{{ d.id }}/approve">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+{% include "ui/_not_before.html" %}
 <p class="actions"><button type="submit">Approve this {% if d.ssh.is_write_file %}one write{% else %}one command{% endif %}</button></p>
 </form>
 </section>
@@ -118,6 +121,7 @@
 <input id="minutes" name="minutes" type="number" min="1" max="{{ max_minutes }}" step="1" inputmode="numeric" autocomplete="off">
 <p class="muted hint">If you enter a number it is used instead of the selection above.</p>
 </div>
+{% include "ui/_not_before.html" %}
 <p class="actions"><button type="submit">Approve</button></p>
 </form>
 </section>

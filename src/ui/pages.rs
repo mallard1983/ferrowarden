@@ -416,6 +416,9 @@ pub struct GrantRow {
     pub target: String,
     pub approver: String,
     pub expires: String,
+    /// When the grant starts, if it was approved "not before" a later time
+    /// (empty otherwise).
+    pub not_before: String,
 }
 
 #[derive(Template)]
@@ -596,6 +599,12 @@ pub struct ApprovalPage<'a> {
     pub d: ApprovalDetail,
     pub presets: Vec<Preset>,
     pub max_minutes: u32,
+    /// The configured zone (`approval.time_zone`) the "not before" field is
+    /// read in.
+    pub time_zone: String,
+    /// What was typed in the "not before" field, kept when the page is shown
+    /// again after an error (empty on a first visit).
+    pub not_before: &'a str,
 }
 
 /// The page behind a notification link (`/ui/approve/{id}`): no session, so no
@@ -609,6 +618,9 @@ pub struct ApproveLinkPage<'a> {
     pub d: ApprovalDetail,
     pub presets: Vec<Preset>,
     pub max_minutes: u32,
+    pub time_zone: String,
+    /// What was typed in the "not before" field, kept after an error.
+    pub not_before: &'a str,
     pub token: &'a str,
     /// The approval's link token, sent back with each form (in the body, so
     /// that no URL but the one in the prompt carries it).

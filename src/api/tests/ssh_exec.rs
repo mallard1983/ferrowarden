@@ -2972,6 +2972,7 @@ async fn a_target_of_the_configuration_file_can_open_an_approval_right_after_sta
             prepare: Vec::new(),
             bind_file: None,
             makes_bind_file: None,
+            windows: Vec::new(),
         }],
         protected_paths: vec![],
         write_paths: Vec::new(),
@@ -3807,4 +3808,360 @@ async fn a_request_without_a_card_keeps_its_old_decision() {
     assert_eq!(details(&e)["approval_required"], false);
     assert_eq!(details(&e)["approval"], json!([]));
     assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+}
+
+// ── Time conditions: windows and "not before" (#100) ─────────────────────────
+
+/// A one-hour window (UTC, the default zone) from `from` hours from now to
+/// `to`: no weekday, so it may cross midnight.
+fn window_from_now(from: i64, to: i64) -> String {
+    let at = |h: i64| (chrono::Utc::now() + chrono::Duration::hours(h)).format("%H:%M");
+    format!("{}-{}", at(from), at(to))
+}
+
+fn open_window() -> String {
+    window_from_now(-1, 1)
+}
+
+fn closed_window() -> String {
+    window_from_now(2, 3)
+}
+
+/// Make the target `name` on the key item `key`, with the rule and the
+/// profile given.
+async fn make_window_target(
+    s: &Setup,
+    name: &str,
+    key: &str,
+    rules: serde_json::Value,
+    profiles: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let body = json!({
+        "name": name,
+        "host": format!("{name}.lab"),
+        "user": "agent-win",
+        "key": key,
+        "host_keys": [pin.public_key().to_openssh().unwrap()],
+        "rules": rules,
+        "profiles": profiles,
+    });
+    admin(
+        &s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+fn assert_outside_window(status: StatusCode, j: &serde_json::Value, names: &str) {
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "outside_window", "{j}");
+    let msg = j["error"].as_str().unwrap();
+    assert!(msg.contains(names), "{msg}");
+    let runs_after = j["runs_after"].as_str().unwrap();
+    assert!(msg.contains(runs_after), "{msg}");
+    assert!(chrono::DateTime::parse_from_rfc3339(runs_after).unwrap() > chrono::Utc::now());
+}
+
+#[tokio::test]
+async fn a_command_outside_its_rules_window_is_refused_before_anyone_is_asked() {
+    let s = setup_short().await;
+    let rules = json!([
+        { "allow": "uptime", "kind": "read", "reads": ["/srv"], "windows": [closed_window()] },
+        { "allow": "date", "kind": "read", "reads": ["/srv"], "windows": [closed_window(), open_window()] },
+        { "allow": "who", "kind": "read", "reads": ["/srv"] },
+    ]);
+    let (st, made) = make_window_target(&s, "win-read", READ_KEY_ITEM, rules, json!({})).await;
+    assert_eq!(st, StatusCode::CREATED, "{made}");
+
+    let (st, j) = exec(&s, json!({"target": "win-read", "argv": ["uptime"]})).await;
+    assert_outside_window(st, &j, "rule 0 of SSH target win-read");
+    let e = events_of(&s.state, "ssh_exec").pop().unwrap();
+    assert_eq!(e["event"]["reason"], "outside_window");
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    assert!(events_of(&s.state, "approval_requested").is_empty());
+    assert_vault_untouched(&s);
+
+    // Any window of the set that is open allows it; a rule with none, too.
+    for argv in ["date", "who"] {
+        let (st, j) = exec(&s, json!({"target": "win-read", "argv": [argv]})).await;
+        assert_eq!(st, PASSED, "{argv}: {j}");
+        assert_eq!(j["code"], PASSED_CODE);
+    }
+}
+
+#[tokio::test]
+async fn a_write_command_outside_a_window_is_refused_and_not_held() {
+    let s = setup_short().await;
+    let rules = json!([
+        { "allow": "uptime", "windows": [closed_window()] },
+        { "allow": "date", "windows": [open_window()] },
+    ]);
+    let (st, made) = make_window_target(&s, "win-rw", WRITE_KEY_ITEM, rules, json!({})).await;
+    assert_eq!(st, StatusCode::CREATED, "{made}");
+    // Not held: no approval is opened or asked (below), whatever the time it took.
+    let (st, j) = exec(&s, json!({"target": "win-rw", "argv": ["uptime"]})).await;
+    assert_outside_window(st, &j, "rule 0 of SSH target win-rw");
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+    assert!(events_of(&s.state, "approval_requested").is_empty());
+    assert_vault_untouched(&s);
+    // Inside its window it is held for a person, as a write rule is.
+    let (j, view) = held(&s, &s.token, json!({"target": "win-rw", "argv": ["date"]})).await;
+    assert_eq!(j["code"], "approval_pending");
+    assert!(view.is_one_shot());
+}
+
+#[tokio::test]
+async fn a_command_whose_profile_or_key_is_outside_a_window_is_refused() {
+    let s = setup_short().await;
+    let rules = json!([
+        { "allow": "uptime", "kind": "read", "reads": ["/srv"], "profile": "night" },
+        { "allow": "date", "kind": "read", "reads": ["/srv"], "profile": "day" },
+        { "allow": "who", "kind": "read", "reads": ["/srv"] },
+    ]);
+    let profiles = json!({
+        "night": { "windows": [closed_window()] },
+        "day": { "windows": [open_window()] },
+    });
+    let (st, made) = make_window_target(&s, "win-prof", READ_KEY_ITEM, rules, profiles).await;
+    assert_eq!(st, StatusCode::CREATED, "{made}");
+    let (st, j) = exec(&s, json!({"target": "win-prof", "argv": ["uptime"]})).await;
+    assert_outside_window(st, &j, "profile night of SSH target win-prof");
+    assert_vault_untouched(&s);
+    let (st, j) = exec(&s, json!({"target": "win-prof", "argv": ["date"]})).await;
+    assert_eq!(st, PASSED, "{j}");
+
+    // The target's key item has a window: named as the key of the target,
+    // never by the item's name.
+    {
+        let mut creds = s.state.credentials.write().await;
+        creds.get_mut(READ_KEY_ITEM).unwrap()[0].windows =
+            crate::windows::ItemWindows::parse(&closed_window());
+        fake(&s.state).show(&creds);
+    }
+    let (st, j) = exec(&s, json!({"target": "win-prof", "argv": ["who"]})).await;
+    assert_outside_window(st, &j, "the key of SSH target win-prof");
+    assert!(!j.to_string().contains(READ_KEY_ITEM), "{j}");
+    // An unreadable field on it: the key cannot be used, and the answer
+    // does not name the item either.
+    {
+        let mut creds = s.state.credentials.write().await;
+        creds.get_mut(READ_KEY_ITEM).unwrap()[0].windows = crate::windows::ItemWindows::Invalid;
+        fake(&s.state).show(&creds);
+    }
+    let (st, j) = exec(&s, json!({"target": "win-prof", "argv": ["who"]})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{j}");
+    assert_eq!(j["code"], "credential_windows_invalid");
+    assert!(j["error"]
+        .as_str()
+        .unwrap()
+        .contains("the key of SSH target win-prof"));
+    assert!(!j.to_string().contains(READ_KEY_ITEM), "{j}");
+    assert_key_read_only_by(&s, 1);
+    assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_placeholder_of_stdin_with_a_closed_window_refuses_the_command() {
+    let s = setup_short().await;
+    {
+        let mut creds = s.state.credentials.write().await;
+        creds.get_mut("registry_token").unwrap()[0].windows =
+            crate::windows::ItemWindows::parse(&closed_window());
+        fake(&s.state).show(&creds);
+    }
+    let (st, made) = make_window_target(
+        &s,
+        "win-stdin",
+        READ_KEY_ITEM,
+        json!([{ "allow": "cat **", "kind": "read", "reads": ["/srv"], "stdin": true }]),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{made}");
+    let (st, j) = exec(
+        &s,
+        json!({"target": "win-stdin", "argv": ["cat"], "stdin": "{{vault:registry_token}}"}),
+    )
+    .await;
+    assert_outside_window(st, &j, "credential registry_token");
+    assert_vault_untouched(&s);
+}
+
+#[tokio::test]
+async fn windows_on_a_rule_or_profile_are_validated_when_the_target_is_saved() {
+    let s = setup_short().await;
+    let rule = |w: serde_json::Value| json!([{ "allow": "uptime", "windows": w }]);
+    for bad in [
+        json!(["soon"]),
+        json!(["24:00-05:00"]),
+        json!(["Mon-Fri"]),
+        json!([""]),
+        json!(vec!["01:00-02:00"; 17]),
+        json!("02:00-05:00"),
+        json!(null),
+    ] {
+        let (st, j) =
+            make_window_target(&s, "win-bad", WRITE_KEY_ITEM, rule(bad.clone()), json!({})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {j}");
+    }
+    let (st, j) = make_window_target(
+        &s,
+        "win-bad",
+        WRITE_KEY_ITEM,
+        rule(json!(["soon"])),
+        json!({}),
+    )
+    .await;
+    assert!(
+        j["error"].as_str().unwrap().contains("rules[0]: windows"),
+        "{j}"
+    );
+    let (st2, j) = make_window_target(
+        &s,
+        "win-bad",
+        WRITE_KEY_ITEM,
+        json!([{ "allow": "uptime", "profile": "p" }]),
+        json!({ "p": { "windows": ["soon"] } }),
+    )
+    .await;
+    assert_eq!(
+        (st, st2),
+        (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
+    );
+    let msg = j["error"].as_str().unwrap();
+    assert!(msg.contains("windows") && msg.contains('p'), "{msg}");
+    // Nothing was saved, and a good set is, with its `version` differing from
+    // the same target without it.
+    let (st, plain) = make_window_target(
+        &s,
+        "win-ok",
+        WRITE_KEY_ITEM,
+        json!([{ "allow": "uptime" }]),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{plain}");
+    let (st, with) = make_window_target(
+        &s,
+        "win-ok-2",
+        WRITE_KEY_ITEM,
+        rule(json!(["Mon-Fri 02:00-05:00"])),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{with}");
+    assert_eq!(with["rules"][0]["windows"], json!(["Mon-Fri 02:00-05:00"]));
+    assert!(plain["rules"][0].get("windows").is_none(), "{plain}");
+}
+
+#[tokio::test]
+async fn a_command_approved_for_later_waits_and_runs_once_the_time_has_come() {
+    let s = setup_short().await;
+    let (j, view) = held(&s, &s.token, valid()).await;
+    let id = j["approval_id"].as_str().unwrap().to_string();
+    assert!(view.is_one_shot());
+    // An hour ahead: no pause of a slow runner reaches it, and the test moves
+    // the clock past it with the hook, below, once the early retries are done.
+    let nb = (chrono::Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let (st, body) = s
+        .decide_with(&id, &format!(r#"{{"not_before":"{nb}"}}"#))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body["not_before"].is_string(), "{body}");
+
+    // The identical retry: told when, not run, and nobody is asked again.
+    for _ in 0..2 {
+        let (st, again) = exec(&s, valid()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{again}");
+        assert_eq!(again["code"], "approval_pending");
+        assert_eq!(again["approval_id"], id.as_str());
+        let runs_after = again["runs_after"].as_str().unwrap();
+        assert!(again["error"].as_str().unwrap().contains(runs_after));
+    }
+    assert_eq!(
+        s.state.approvals.counts(chrono::Utc::now()).0,
+        0,
+        "none open"
+    );
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
+    assert_vault_untouched(&s);
+
+    // After the time it runs, once, and the approval is used up.
+    // The time has come (moved by the test hook, not waited for).
+    s.state
+        .approvals
+        .rewind_not_before(chrono::Duration::seconds(3601));
+    let (st, j) = exec(&s, valid()).await;
+    assert_eq!(st, PASSED, "{j}");
+    let e = events_of(&s.state, "ssh_exec").remove(0);
+    assert_eq!(details(&e)["approval_id"], id.as_str());
+    let (_, view) = held(&s, &s.token, valid()).await;
+    assert_ne!(view.id, id, "the approval was used up: a new one is asked");
+}
+
+#[tokio::test]
+async fn a_grant_for_a_read_rule_approved_for_later_counts_from_then() {
+    let s = setup_short().await;
+    let read = json!({"target": "docker1-read", "argv": ["tf", "show"]});
+    let (j, view) = held(&s, &s.token, read.clone()).await;
+    assert!(!view.is_one_shot());
+    let id = j["approval_id"].as_str().unwrap().to_string();
+    let start = chrono::Utc::now() + chrono::Duration::hours(2);
+    let nb = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (st, body) = s
+        .decide_with(&id, &format!(r#"{{"minutes":30,"not_before":"{nb}"}}"#))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let grant = &s.state.approvals.list(chrono::Utc::now()).1[0];
+    let start = chrono::DateTime::parse_from_rfc3339(&nb)
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert_eq!(grant.expires, start + chrono::Duration::minutes(30));
+    // Not run before it, and no new approval.
+    let (st, again) = exec(&s, read).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{again}");
+    assert_eq!(again["code"], "approval_pending");
+    assert_eq!(again["approval_id"], id.as_str());
+    assert!(again["runs_after"].is_string());
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
+}
+
+#[tokio::test]
+async fn a_git_key_outside_a_window_or_unreadable_refuses_the_command() {
+    let s = setup_short().await;
+    let argv = json!({"target": "docker1-read", "argv": ["tf", "git"]});
+    for (windows, status, code) in [
+        (
+            crate::windows::ItemWindows::parse(&closed_window()),
+            StatusCode::CONFLICT,
+            "outside_window",
+        ),
+        (
+            crate::windows::ItemWindows::Invalid,
+            StatusCode::FORBIDDEN,
+            "credential_windows_invalid",
+        ),
+    ] {
+        {
+            let mut creds = s.state.credentials.write().await;
+            creds.get_mut(GIT_KEY_ITEM).unwrap()[0].windows = windows;
+            fake(&s.state).show(&creds);
+        }
+        let (st, j) = exec(&s, argv.clone()).await;
+        assert_eq!(st, status, "{j}");
+        assert_eq!(j["code"], code, "{j}");
+        assert!(
+            j["error"]
+                .as_str()
+                .unwrap()
+                .contains("the git key of profile git"),
+            "{j}"
+        );
+        assert!(!j.to_string().contains(GIT_KEY_ITEM), "{j}");
+        assert_vault_untouched(&s);
+    }
 }

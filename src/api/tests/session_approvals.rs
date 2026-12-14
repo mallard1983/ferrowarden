@@ -841,3 +841,119 @@ async fn a_session_replaced_while_the_request_waited_for_approval_is_not_sent() 
     // The login of `plain` was the only request that reached the upstream.
     assert_eq!(s.up.hits(), hits_before + 1);
 }
+
+#[tokio::test]
+async fn a_session_is_used_only_within_the_windows_of_every_credential_it_was_captured_with() {
+    let s = setup(|_| {}).await;
+    // `plain` needs no approval, so it is no approval source of the session.
+    let (st, body) = s.send(s.login("plain")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["captures"][0]["status"], "captured", "{body}");
+    let closed = {
+        let at = |h: i64| (chrono::Utc::now() + chrono::Duration::hours(h)).format("%H:%M");
+        format!("{}-{}", at(2), at(3))
+    };
+    s.edit_item("plain", |e| {
+        e.windows = crate::windows::ItemWindows::parse(&closed)
+    })
+    .await;
+    let (st, body) = s.send(s.use_session()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "outside_window");
+    assert!(body["error"].as_str().unwrap().contains("credential plain"));
+    // An unreadable field fails closed as well.
+    s.edit_item("plain", |e| {
+        e.windows = crate::windows::ItemWindows::Invalid
+    })
+    .await;
+    let (st, body) = s.send(s.use_session()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "credential_windows_invalid");
+    // Open again: the session works.
+    s.edit_item("plain", |e| e.windows = crate::windows::ItemWindows::Absent)
+        .await;
+    let (st, body) = s.send(s.use_session()).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_window_that_closed_on_a_session_item_while_the_request_waited_stops_it_before_any_fetch()
+{
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    // The session was captured with `plain`, which needs no approval: it is
+    // no approval source, but its windows bind the session.
+    let (st, body) = s.send(s.login("plain")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    // The request also uses `write_login`, which needs approval: it is held.
+    let payload = json!({"request": {
+        "method": "GET",
+        "url": format!("{}/me", s.up.base()),
+        "headers": {
+            "Cookie": "PVEAuthCookie={{session:pve_ticket}}",
+            "X-Other": "{{vault:write_login}}"
+        }
+    }});
+    let hits_before = s.up.hits();
+    let (app, token, held_payload) = (s.app.clone(), s.token.clone(), payload);
+    let held = tokio::spawn(async move { fwd(&app, &token, held_payload).await });
+    for _ in 0..200 {
+        if !s.pending().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let view = s.pending().remove(0);
+    let reads_before = fake(&s.state).value_reads();
+    // While it waits, the window of `plain` closes.
+    let closed = {
+        let at = |h: i64| (chrono::Utc::now() + chrono::Duration::hours(h)).format("%H:%M");
+        format!("{}-{}", at(2), at(3))
+    };
+    s.edit_item("plain", |e| {
+        e.windows = crate::windows::ItemWindows::parse(&closed)
+    })
+    .await;
+    assert_eq!(
+        s.approve(&view.id, Some(r#"{"minutes":10}"#)).await.0,
+        StatusCode::OK
+    );
+    let (st, body) = held.await.unwrap();
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "outside_window");
+    assert!(body["error"].as_str().unwrap().contains("credential plain"));
+    assert_eq!(fake(&s.state).value_reads(), reads_before, "no value read");
+    assert_eq!(s.up.hits(), hits_before, "nothing sent");
+}
+
+#[tokio::test]
+async fn a_window_added_to_a_session_item_while_values_are_fetched_stops_the_send() {
+    let s = setup(|_| {}).await;
+    // The session is captured with `plain`, and the next request uses both
+    // the session and `plain`'s value.
+    let (st, body) = s.send(s.login("plain")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let hits = s.up.hits();
+    let closed = {
+        let at = |h: i64| (chrono::Utc::now() + chrono::Duration::hours(h)).format("%H:%M");
+        format!("{}-{}", at(2), at(3))
+    };
+    // While the value is read, the item gets a window that is closed now (in
+    // the credential map only, as a sync would publish it).
+    let state = s.state.clone();
+    fake(&s.state).on_next_read(move || {
+        let mut creds = state.credentials.try_write().unwrap();
+        creds.get_mut("plain").unwrap()[0].windows = crate::windows::ItemWindows::parse(&closed);
+    });
+    let payload = json!({"request": {
+        "method": "GET",
+        "url": format!("{}/me", s.up.base()),
+        "headers": {
+            "Cookie": "PVEAuthCookie={{session:pve_ticket}}",
+            "X-Other": "{{vault:plain}}"
+        }
+    }});
+    let (st, body) = s.send(payload).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "outside_window");
+    assert_eq!(s.up.hits(), hits, "nothing was sent");
+}

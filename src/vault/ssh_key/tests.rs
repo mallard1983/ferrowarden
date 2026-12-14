@@ -16,6 +16,7 @@ fn text(key: &PrivateKey, public: Option<String>) -> SshKeyText {
         public,
         approval_required: false,
         approval_cap: ApprovalCap::Absent,
+        windows: Default::default(),
     }
 }
 
@@ -60,6 +61,7 @@ fn line_endings_and_padding_do_not_matter() {
         public: Some(format!("  {}\n", public_line(&key))),
         approval_required: false,
         approval_cap: ApprovalCap::Absent,
+        windows: Default::default(),
     };
     assert!(parse("k", &t).is_ok());
 }
@@ -106,6 +108,7 @@ fn text_of(private: String) -> SshKeyText {
         public: None,
         approval_required: false,
         approval_cap: ApprovalCap::Absent,
+        windows: Default::default(),
     }
 }
 

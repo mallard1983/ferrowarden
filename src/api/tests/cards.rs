@@ -253,6 +253,52 @@ async fn a_request_that_uses_a_card_is_held_whatever_the_policy_and_no_value_is_
 }
 
 #[tokio::test]
+async fn a_card_use_approved_for_later_is_not_used_before_then_and_is_kept_until_it_is() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let held = spawn_forward(&s, &token, s.pay());
+    let open = s.wait_for_pending(1).await;
+    let nb = (chrono::Utc::now() + chrono::Duration::seconds(3600))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let (st, body) = s
+        .decide(
+            &open[0].id,
+            "approve",
+            Some(&format!(r#"{{"not_before":"{nb}"}}"#)),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body["not_before"].is_string(), "{body}");
+    // The held request is not run by the approval: it is told when.
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approval_pending");
+    assert!(resp["runs_after"].is_string(), "{resp}");
+    assert_eq!(s.up.hits(), 0);
+    // So is the identical retry: not run, not used up, nobody asked again.
+    let (st, again) = fwd(&s.app, &token, s.pay()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{again}");
+    assert_eq!(again["approval_id"], open[0].id.as_str());
+    assert_eq!(s.up.hits(), 0);
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
+    assert_eq!(fake(&s.state).value_reads(), 0);
+    // Once the time has come it runs, once.
+    s.state
+        .approvals
+        .rewind_not_before(chrono::Duration::seconds(3601));
+    let (st, resp) = fwd(&s.app, &token, s.pay()).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(s.up.hits(), 1);
+    // Used up: the next identical request asks again.
+    let held = spawn_forward(&s, &token, s.pay());
+    let open2 = s.wait_for_pending(1).await;
+    assert_ne!(open2[0].id, open[0].id);
+    let (st, _) = s.decide(&open2[0].id, "deny", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = held.await.unwrap();
+}
+
+#[tokio::test]
 async fn an_approved_request_reaches_the_target_with_the_values_and_is_used_up() {
     let s = setup(|c| c.approval.wait_secs = 20).await;
     let (_, token) = s.key("agent-a", "[]").await;

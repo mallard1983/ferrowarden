@@ -350,6 +350,8 @@ tls_key_file = "/run/certs/server.key"
 # max_pending_per_key = 3         # distinct open approvals per agent key, 1 to 50
 # max_requests_per_key_per_hour = 20   # new prompts one agent key may cause per rolling hour, 1 to 1000
 # max_waiters_per_key = 8         # held requests per agent key; beyond that answers approval_pending at once, 1 to 100
+# time_zone = "UTC"               # IANA zone name ("America/Chicago") the run windows (ferrowarden_windows, a rule's or profile's
+#                                 # `windows`) and the approver's "not before" are read in; an unknown name stops the start
 
 
 # ── Rotation reminders ──────────────────────────────────────────────────────

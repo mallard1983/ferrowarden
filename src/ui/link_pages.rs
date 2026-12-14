@@ -58,7 +58,9 @@ use crate::api::key_service::{Caller, Via};
 use crate::approvals::{self, PendingView};
 use crate::error::FerroError;
 use crate::middleware::request_context::RequestContext;
-use crate::ui::approval_pages::{detail, minutes_of, notice_text, presets, too_long_text, Refusal};
+use crate::ui::approval_pages::{
+    detail, minutes_of, not_before_of, notice_text, presets, too_long_text, Refusal,
+};
 use crate::ui::handlers::{page, Reply};
 use crate::ui::pages::ApproveLinkPage;
 use crate::ui::web::MAX_FORM_BYTES;
@@ -160,6 +162,7 @@ fn form_page(
     no_approvers: bool,
     status: StatusCode,
     error: Option<&str>,
+    not_before: &str,
 ) -> Reply {
     let Some(token) = fresh_token(ui, &v.id) else {
         return ui.internal_error();
@@ -173,6 +176,8 @@ fn form_page(
             d: detail(v),
             presets: presets(None, v.max_minutes),
             max_minutes: v.max_minutes,
+            time_zone: ui.app.config.approval.time_zone.clone(),
+            not_before,
             token: &token,
             link,
             no_approvers,
@@ -228,7 +233,7 @@ pub async fn link_get(
     match ui.app.approvals.get_with_link(&id, &link, Utc::now()) {
         Some(v) => {
             let none = no_approvers(&ui).await;
-            form_page(&ui, &v, &link, none, StatusCode::OK, None)
+            form_page(&ui, &v, &link, none, StatusCode::OK, None, "")
         }
         None => gone(&ui, StatusCode::NOT_FOUND),
     }
@@ -297,7 +302,15 @@ pub async fn link_approve_post(
         request,
         "/ui/approve/{id}/approve",
         &id,
-        &["token", "link", "approver", "code", "preset", "minutes"],
+        &[
+            "token",
+            "link",
+            "approver",
+            "code",
+            "preset",
+            "minutes",
+            "not_before",
+        ],
     )
     .await
     {
@@ -312,8 +325,17 @@ pub async fn link_approve_post(
         return gone(&ui, StatusCode::CONFLICT);
     };
     let none = no_approvers(&ui).await;
-    let again =
-        |status: StatusCode, text: &str| form_page(&ui, &open, &link, none, status, Some(text));
+    // "Not before", read in the configured zone; not for a create or a
+    // rotation. What was typed is kept in every page shown again after an
+    // error (an empty field would approve for now).
+    let not_before_text = form.take("not_before");
+    let typed = not_before_text
+        .as_ref()
+        .map_or("", |t| t.as_str())
+        .to_string();
+    let again = |status: StatusCode, text: &str| {
+        form_page(&ui, &open, &link, none, status, Some(text), &typed)
+    };
 
     let name = form.take("approver").map(|n| n.trim().to_string());
     let code = form.take("code").map(|c| c.trim().to_string());
@@ -327,6 +349,25 @@ pub async fn link_approve_post(
     // What is being approved: one operation once, or a grant of some length.
     // The length is checked before the code, so a mistyped one costs no code.
     let one_shot = open.is_one_shot();
+    let not_before = match not_before_of(
+        not_before_text.as_ref().map(|t| t.as_str()),
+        ui.app.config.approval.zone(),
+        Utc::now(),
+    ) {
+        Ok(Some(_))
+            if matches!(
+                open.kind,
+                approvals::ApprovalKind::Create | approvals::ApprovalKind::Rotate
+            ) =>
+        {
+            return again(
+                StatusCode::BAD_REQUEST,
+                "An approval to create or rotate a credential cannot wait for a later time.",
+            );
+        }
+        Ok(nb) => nb,
+        Err(text) => return again(StatusCode::BAD_REQUEST, &text),
+    };
     let preset = form.take("preset");
     let custom = form.take("minutes");
     let minutes = if one_shot {
@@ -380,8 +421,11 @@ pub async fn link_approve_post(
     }
 
     let result = match minutes {
-        None => approval_service::approve_create(&ui.app, caller(&ctx), &id, &name).map(|_| ()),
-        Some(m) => approval_service::approve(&ui.app, caller(&ctx), &id, m, &name).map(|_| ()),
+        None => approval_service::approve_create(&ui.app, caller(&ctx), &id, not_before, &name)
+            .map(|_| ()),
+        Some(m) => {
+            approval_service::approve(&ui.app, caller(&ctx), &id, m, not_before, &name).map(|_| ())
+        }
     };
     match result {
         Ok(()) => {

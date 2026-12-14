@@ -22,6 +22,7 @@ For `proxmox_write`, add these custom fields to the item (on a [KV secret](kv-ba
 | `ferrowarden_uris` | `https://pve.lan:8006` | Binds the item to the Proxmox host ([host binding](security.md#13-credential-host-binding)). Both items need it |
 | `ferrowarden_approval` | `required` | A request that uses the item is held until a person approves |
 | `ferrowarden_approval_max_minutes` | `15` | The longest approval may last 15 minutes. `0` would mean every single use asks again |
+| `ferrowarden_windows` | `Mon-Fri 02:00-05:00` | Optional: the item may be used only in these windows ([time conditions](approvals.md#time-conditions)) |
 
 `ferrowarden_approval_max_minutes` does not make the item need approval; it only caps an approval that is already needed. Both fields are needed ([approvals.md](approvals.md#write-credentials-sessions-and-the-cap-on-a-grant)).
 

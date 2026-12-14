@@ -40,6 +40,7 @@ fn spec(allow: &str) -> RuleSpec {
         prepare: Vec::new(),
         bind_file: None,
         makes_bind_file: None,
+        windows: Vec::new(),
     }
 }
 

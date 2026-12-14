@@ -41,6 +41,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::windows::WindowSet;
+
 use super::rules::PathPattern;
 use crate::proxy::placeholder::{self, Collected, Placeholder};
 
@@ -168,12 +170,20 @@ pub struct ProfileSpec {
     pub git_key: Option<String>,
     #[serde(default, skip_serializing_if = "PinEnv::is_empty")]
     pub pin_env: PinEnv,
+    /// The windows a run with this profile may happen in
+    /// (`"Mon-Fri 02:00-05:00"`, at most 16: see [`crate::windows`]), in the
+    /// time zone `approval.time_zone`. Left out, no limit. Only part of the
+    /// target's `version` when there are some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<String>,
 }
 
 /// A profile that passed every check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecProfile {
     spec: ProfileSpec,
+    /// The profile's windows, read.
+    windows: WindowSet,
     /// The distinct vault placeholders of `env`, in a fixed order.
     items: Vec<Placeholder>,
 }
@@ -204,6 +214,11 @@ impl ExecProfile {
     /// The variables that are always set to a literal.
     pub fn pin_env_set(&self) -> &BTreeMap<String, String> {
         &self.spec.pin_env.set
+    }
+
+    /// The windows a run with this profile may happen in (empty: no limit).
+    pub fn windows(&self) -> WindowSet {
+        self.windows
     }
 
     /// The name of the vault item holding the profile's git key, if any.
@@ -359,8 +374,10 @@ fn compile(
     if let Some(git_key) = &spec.git_key {
         super::targets::check_item_name("git_key", git_key)?;
     }
+    let windows = WindowSet::parse_entries(&spec.windows).map_err(|e| format!("windows: {e}"))?;
     Ok(ExecProfile {
         spec: spec.clone(),
+        windows,
         items: collected.vault.into_iter().collect(),
     })
 }

@@ -788,3 +788,30 @@ async fn a_stdin_item_that_came_to_need_approval_after_the_check_runs_nothing() 
     }
     assert!(refreshed, "the credential map was refreshed");
 }
+
+#[tokio::test]
+async fn a_window_closed_after_admission_stops_the_command_at_the_connection() {
+    let lab = lab(WAIT_LONG, ok_reply).await;
+    // After the request was checked, while the key is read, the target key's
+    // window changes in the credential map: the last look, once connected,
+    // reads it live and refuses before the request is sent.
+    let state = lab.s.state.clone();
+    let closed = window_from_now(2, 3);
+    fake(&lab.s.state).on_next_read(move || {
+        let mut creds = state.credentials.try_write().unwrap();
+        creds.get_mut("lab_ro_key").unwrap()[0].windows =
+            crate::windows::ItemWindows::parse(&closed);
+    });
+    let (status, j) = exec(
+        &lab.s,
+        json!({ "target": "lab-ro", "argv": ["ls", "/srv"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "outside_window");
+    assert!(j["error"]
+        .as_str()
+        .unwrap()
+        .contains("the key of SSH target lab-ro"));
+    assert!(lab.requests().is_empty(), "no request reached the wrapper");
+}

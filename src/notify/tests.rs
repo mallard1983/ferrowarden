@@ -2055,6 +2055,7 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
         max_minutes: 480,
         max_item: None,
         max_item_label: None,
+        not_before: None,
         via: Vec::new(),
     }
 }
@@ -2311,6 +2312,7 @@ fn create_view() -> crate::approvals::PendingView {
         max_minutes: 480,
         max_item: None,
         max_item_label: None,
+        not_before: None,
         via: Vec::new(),
     }
 }

@@ -64,6 +64,7 @@ use paths::names_protected_path;
 
 use super::targets::Target;
 use crate::error::FerroError;
+use crate::windows::WindowSet;
 
 /// The most rules a target has.
 pub const MAX_RULES: usize = 256;
@@ -336,6 +337,13 @@ pub struct RuleSpec {
         deserialize_with = "crate::policy::some_not_null"
     )]
     pub makes_bind_file: Option<String>,
+    /// The windows the rule may run in (`"Mon-Fri 02:00-05:00"`, at most 16:
+    /// see [`crate::windows`]), in the time zone `approval.time_zone`. Left
+    /// out, no limit. Outside them a request that matches the rule is refused
+    /// before anybody is asked. Only part of the target's `version` when there
+    /// are some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<String>,
 }
 
 /// A command that runs before the command of a rule, in the same run.
@@ -369,6 +377,10 @@ pub struct Rule {
     pub bind_file: Option<String>,
     /// The file the command writes as a plan, if the rule has one.
     pub makes_bind_file: Option<String>,
+    /// The windows as written.
+    pub windows: Vec<String>,
+    /// The windows, read (empty: no limit).
+    pub window_set: WindowSet,
     pattern: Vec<Tok>,
 }
 
@@ -417,6 +429,8 @@ impl Rule {
             check_reads(reads)?;
         }
         check_bind_files(spec, &pattern, kind)?;
+        let window_set =
+            WindowSet::parse_entries(&spec.windows).map_err(|e| format!("windows: {e}"))?;
         let (prepare, prepare_refused) = compile_prepare(&spec.prepare)?;
         let fixed = containers::check_rule(&pattern)
             .err()
@@ -446,6 +460,8 @@ impl Rule {
                 prepare,
                 bind_file: spec.bind_file.clone(),
                 makes_bind_file: spec.makes_bind_file.clone(),
+                windows: spec.windows.clone(),
+                window_set,
                 pattern,
             },
             fixed,
@@ -479,6 +495,7 @@ impl Rule {
             prepare: self.prepare.iter().map(|p| p.line.clone()).collect(),
             bind_file: self.bind_file.clone(),
             makes_bind_file: self.makes_bind_file.clone(),
+            windows: self.windows.clone(),
         }
     }
 }

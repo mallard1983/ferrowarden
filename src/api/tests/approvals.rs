@@ -1870,7 +1870,7 @@ async fn an_id_that_cannot_be_one_is_not_pending_to_approve_deny_or_revoke() {
     let ctx = crate::middleware::request_context::RequestContext::new([127, 0, 0, 1].into());
     for bad in ["", "has space", "../x", &"a".repeat(65)] {
         assert!(matches!(
-            svc::approve_create(&s.state, api_caller(&ctx), bad, "tester"),
+            svc::approve_create(&s.state, api_caller(&ctx), bad, None, "tester"),
             Err(crate::error::FerroError::ApprovalNotPending)
         ));
         assert!(matches!(
@@ -1897,7 +1897,7 @@ async fn a_well_formed_id_that_is_not_pending_is_a_recorded_refusal_to_approve()
     // failure is recorded as an approval_granted event naming the approver.
     let by = "tester";
     let id = "a".repeat(22);
-    let r = svc::approve(&s.state, api_caller(&ctx), &id, 5, by);
+    let r = svc::approve(&s.state, api_caller(&ctx), &id, 5, None, by);
     assert!(matches!(
         r,
         Err(crate::error::FerroError::ApprovalNotPending)
@@ -2042,4 +2042,296 @@ async fn a_grant_revoked_before_the_woken_request_uses_it_asks_again_with_the_ne
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].id, new);
     assert_eq!(s.up.hits(), 0, "nothing was sent");
+}
+
+// ── Time conditions: windows and "not before" (#100) ─────────────────────────
+
+/// A window (in UTC, the default zone) of one hour from `from_hours` hours
+/// from now to `to_hours`: no weekday, so it may cross midnight.
+fn window_from_now(from_hours: i64, to_hours: i64) -> String {
+    let at = |h: i64| (chrono::Utc::now() + chrono::Duration::hours(h)).format("%H:%M");
+    format!("{}-{}", at(from_hours), at(to_hours))
+}
+
+/// A window that is open now, and one that is not (and will not be for hours).
+fn open_window() -> String {
+    window_from_now(-1, 1)
+}
+
+fn closed_window() -> String {
+    window_from_now(2, 3)
+}
+
+/// Give the vault item `name` these windows, as the vault now says.
+async fn set_windows(s: &Setup, name: &str, windows: crate::windows::ItemWindows) {
+    let mut creds = s.state.credentials.write().await;
+    creds.get_mut(name).unwrap()[0].windows = windows;
+    fake(&s.state).show(&creds);
+}
+
+fn item_windows(text: &str) -> crate::windows::ItemWindows {
+    let w = crate::windows::ItemWindows::parse(text);
+    assert!(!w.is_invalid(), "{text}");
+    w
+}
+
+fn approve_body(minutes: u32, not_before: &str) -> String {
+    format!(r#"{{"minutes":{minutes},"not_before":"{not_before}"}}"#)
+}
+
+fn at_offset(secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[tokio::test]
+async fn a_forward_outside_an_items_window_is_refused_before_anyone_is_asked_or_a_value_fetched() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    // An item that needs approval, and one that does not.
+    for item in ["sensitive", "ordinary"] {
+        set_windows(&s, item, item_windows(&closed_window())).await;
+        let started = std::time::Instant::now();
+        let (st, resp) = fwd(&s.app, &token, s.payload(item)).await;
+        assert!(started.elapsed() < HELD_FOR_20, "not held: {item}");
+        assert_eq!(st, StatusCode::CONFLICT, "{item}: {resp}");
+        assert_eq!(resp["code"], "outside_window", "{resp}");
+        let msg = resp["error"].as_str().unwrap();
+        assert!(msg.contains(&format!("credential {item}")), "{msg}");
+        // When it may run: an RFC 3339 time in the zone, the same in the
+        // message and in `runs_after`, and later than now.
+        let runs_after = resp["runs_after"].as_str().unwrap();
+        assert!(msg.contains(runs_after), "{msg}");
+        let at = chrono::DateTime::parse_from_rfc3339(runs_after).unwrap();
+        assert!(at > chrono::Utc::now());
+        assert!(at < chrono::Utc::now() + chrono::Duration::hours(3));
+        assert!(!resp.to_string().contains(sensitive_value()));
+    }
+    // Nobody was asked, nothing was opened, fetched or sent.
+    assert!(s.pending().is_empty());
+    assert!(events_of(&s.state, "approval_requested").is_empty());
+    assert_eq!(fake(&s.state).value_reads(), 0);
+    assert_eq!(s.up.hits(), 0);
+    let ev = forward_events(&s);
+    assert_eq!(ev[0]["event"]["reason"], "outside_window");
+    // Open now: an item with no approval passes; one that needs it is asked.
+    set_windows(&s, "ordinary", item_windows(&open_window())).await;
+    let (st, resp) = fwd(&s.app, &token, s.payload("ordinary")).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(s.up.hits(), 1);
+}
+
+#[tokio::test]
+async fn every_set_that_applies_must_allow_and_an_unreadable_field_makes_the_item_unusable() {
+    let s = setup(|_| {}).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    // Two items in one request: one open, one closed: refused, naming the
+    // closed one only.
+    set_windows(&s, "ordinary", item_windows(&open_window())).await;
+    set_windows(&s, "policy_item", item_windows(&closed_window())).await;
+    let both = json!({"request": {"method": "GET", "url": format!("{}/x", s.up.base()),
+        "headers": {"A": "Bearer {{vault:ordinary}}", "B": "{{vault:policy_item}}"}}});
+    let (st, resp) = fwd(&s.app, &token, both).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    let msg = resp["error"].as_str().unwrap();
+    assert!(msg.contains("credential policy_item") && !msg.contains("credential ordinary"));
+
+    // A field that cannot be read: the item cannot be used, at any time.
+    set_windows(&s, "ordinary", crate::windows::ItemWindows::Invalid).await;
+    let (st, resp) = fwd(&s.app, &token, s.payload("ordinary")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "credential_windows_invalid");
+    let msg = resp["error"].as_str().unwrap();
+    assert!(msg.contains("ordinary"), "{msg}");
+    assert!(!resp.to_string().contains(ordinary_value()));
+    assert_eq!(
+        forward_events(&s)[0]["event"]["reason"],
+        "credential_windows_invalid"
+    );
+    assert!(s.pending().is_empty());
+    assert_eq!(fake(&s.state).value_reads(), 0);
+    assert_eq!(s.up.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_held_request_whose_window_closed_while_it_waited_is_refused_after_the_gate() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    set_windows(&s, "sensitive", item_windows(&open_window())).await;
+    let held = spawn_forward(&s, &token, s.payload("sensitive"));
+    let open = s.wait_for_pending(1).await;
+    // The vault now says the item's window is not open (what the clock does
+    // to a request that waits past a window's end, without a wait of
+    // minutes): the check after the gate, before any fetch, sees it.
+    set_windows(&s, "sensitive", item_windows(&closed_window())).await;
+    let (st, body) = s.approve(&open[0].id, 15).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["code"], "outside_window");
+    assert_eq!(fake(&s.state).value_reads(), 0, "nothing was fetched");
+    assert_eq!(s.up.hits(), 0, "nothing was sent");
+}
+
+#[tokio::test]
+async fn approved_for_later_the_held_request_and_its_retries_wait_and_then_run() {
+    let s = setup(|c| {
+        c.approval.wait_secs = 20;
+        c.approval.time_zone = "America/Chicago".to_string();
+    })
+    .await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let held = spawn_forward(&s, &token, s.payload("sensitive"));
+    let open = s.wait_for_pending(1).await;
+    // An hour ahead: nothing before the rewind can race it.
+    let nb = at_offset(3600);
+    let (st, body) = s
+        .decide(&open[0].id, "approve", Some(&approve_body(15, &nb)))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body["not_before"].is_string(), "{body}");
+    assert!(body["grant"]["not_before"].is_string(), "{body}");
+
+    // The held request is released at once with the time, and is not run.
+    let started = std::time::Instant::now();
+    let (st, resp) = held.await.unwrap();
+    assert!(started.elapsed() < HELD_FOR_20);
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["code"], "approval_pending");
+    assert_eq!(resp["approval_id"], open[0].id.as_str());
+    // In the configured zone, with its offset: not "Z".
+    let runs_after = resp["runs_after"].as_str().unwrap();
+    assert!(
+        runs_after.ends_with("-06:00") || runs_after.ends_with("-05:00"),
+        "{runs_after}"
+    );
+    let wanted = chrono::DateTime::parse_from_rfc3339(&nb).unwrap();
+    let got = chrono::DateTime::parse_from_rfc3339(runs_after).unwrap();
+    assert!(
+        (got - wanted).num_milliseconds().abs() < 1000,
+        "{runs_after} {nb}"
+    );
+    assert!(resp["error"].as_str().unwrap().contains(runs_after));
+    assert_eq!(s.up.hits(), 0);
+    assert_eq!(fake(&s.state).value_reads(), 0);
+
+    // A retry before the time: the same, no new approval, nobody asked.
+    let (st, again) = fwd(&s.app, &token, s.payload("sensitive")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{again}");
+    assert_eq!(again["code"], "approval_pending");
+    assert_eq!(again["approval_id"], open[0].id.as_str());
+    assert_eq!(again["runs_after"], resp["runs_after"]);
+    assert!(s.pending().is_empty(), "no new approval is open");
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
+    assert_eq!(s.up.hits(), 0);
+
+    // The event of the decision names the time.
+    let granted = &events_of(&s.state, "approval_granted")[0];
+    assert!(granted["ferrowarden"]["details"]["not_before"].is_string());
+
+    // After it (the time moved by the test hook, not waited for) the retry
+    // runs, on the grant and with no new prompt.
+    s.state
+        .approvals
+        .rewind_not_before(chrono::Duration::seconds(3601));
+    let (st, ok) = fwd(&s.app, &token, s.payload("sensitive")).await;
+    assert_eq!(st, StatusCode::OK, "{ok}");
+    assert_eq!(s.up.hits(), 1);
+    assert_eq!(events_of(&s.state, "approval_requested").len(), 1);
+    let ev = &forward_events(&s)[0];
+    assert!(ev["ferrowarden"]["details"]["approval_id"].is_string());
+}
+
+#[tokio::test]
+async fn a_grants_minutes_count_from_its_not_before_and_the_views_show_it() {
+    let s = setup(|_| {}).await;
+    let id = held_forward(&s, "agent-b").await;
+    let start = chrono::Utc::now() + chrono::Duration::hours(3);
+    let nb = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (st, body) = s.decide(&id, "approve", Some(&approve_body(30, &nb))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let grant = &s.state.approvals.list(chrono::Utc::now()).1[0];
+    let start = chrono::DateTime::parse_from_rfc3339(&nb)
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert_eq!(grant.not_before, Some(start));
+    assert_eq!(grant.expires, start + chrono::Duration::minutes(30));
+    // The admin list shows both the start and the end.
+    let (st, _, list) = call(
+        &s.app,
+        "GET",
+        "/v1/admin/approvals",
+        &[("x-admin-key", ADMIN_KEY)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["grants"][0]["not_before"], nb.as_str());
+    assert_eq!(
+        list["grants"][0]["expires_at"],
+        grant
+            .expires
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            .as_str()
+    );
+    // A pending approval shows the field, empty: it is chosen with the decision.
+    let (_, other) = s.key("agent-c", "[]").await;
+    let _ = fwd(&s.app, &other, s.payload("sensitive")).await;
+    let (_, _, list) = call(
+        &s.app,
+        "GET",
+        "/v1/admin/approvals",
+        &[("x-admin-key", ADMIN_KEY)],
+        None,
+    )
+    .await;
+    assert!(list["pending"][0]["not_before"].is_null(), "{list}");
+}
+
+#[tokio::test]
+async fn a_not_before_more_than_a_day_ahead_or_in_the_past_or_malformed_is_refused() {
+    let s = setup(|_| {}).await;
+    let id = held_forward(&s, "agent-a").await;
+    let day = chrono::Duration::hours(24);
+    let at = |d: chrono::Duration| {
+        (chrono::Utc::now() + d).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    for bad in [
+        at(day + chrono::Duration::minutes(2)),
+        at(-chrono::Duration::minutes(5)),
+        "tomorrow".to_string(),
+        "2026-12-14 02:30".to_string(),
+        "2026-12-14T02:30:00".to_string(),
+        String::new(),
+    ] {
+        let (st, resp) = s.decide(&id, "approve", Some(&approve_body(5, &bad))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad:?}: {resp}");
+        assert!(
+            resp["error"].as_str().unwrap().contains("not_before"),
+            "{resp}"
+        );
+    }
+    assert_eq!(s.pending().len(), 1, "a refused time decides nothing");
+    assert!(s.state.approvals.list(chrono::Utc::now()).1.is_empty());
+    // A time a few seconds ago is now (no wait); one within the day is fine.
+    let (st, body) = s
+        .decide(
+            &id,
+            "approve",
+            Some(&approve_body(5, &at(-chrono::Duration::seconds(20)))),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body["not_before"].is_null(), "{body}");
+    let grant = &s.state.approvals.list(chrono::Utc::now()).1[0];
+    assert_eq!(grant.not_before, None);
+    let id2 = held_forward(&s, "agent-b").await;
+    let (st, body) = s
+        .decide(
+            &id2,
+            "approve",
+            Some(&approve_body(5, &at(day - chrono::Duration::minutes(1)))),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
 }

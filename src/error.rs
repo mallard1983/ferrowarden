@@ -3,6 +3,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use chrono::{DateTime, FixedOffset, SecondsFormat};
 use serde_json::json;
 use thiserror::Error;
 
@@ -99,8 +100,32 @@ pub enum FerroError {
 
     // Human approval (docs/approvals.md). Each has a stable `code` in the
     // response body, and `ApprovalPending` carries the approval id.
-    #[error("Approval required: a human has to approve this request. Ask your human to approve approval {id} in the Ferrowarden admin UI, then retry the same request.")]
-    ApprovalPending { id: String },
+    //
+    // `runs_after` is set when the approval was given **for a later time**
+    // ("not before"): the request is not run until then, whatever is asked, so
+    // the agent retries after it. RFC 3339, in the configured time zone.
+    #[error("{}", approval_pending_text(.id, .runs_after))]
+    ApprovalPending {
+        id: String,
+        runs_after: Option<DateTime<FixedOffset>>,
+    },
+
+    // A vault item whose `ferrowarden_windows` cannot be read is unusable
+    // (fail closed). The text names the item (or what it is the key of), never
+    // a value.
+    #[error("{0} has a ferrowarden_windows field that cannot be read, so it cannot be used until the field is fixed in the vault. Nothing was sent")]
+    CredentialWindowsInvalid(String),
+
+    // Time windows (docs/approvals.md, "Time conditions"): the request is
+    // outside a window of something it uses. Nothing ran (before the approval decision nobody was asked; after it, an approver may have been).
+    // `by` names what restricts it (an item, a rule or a profile: never a
+    // value); `runs_after` is the next time it may run, when one opens within
+    // eight days.
+    #[error("{}", outside_window_text(.by, .runs_after))]
+    OutsideWindow {
+        by: String,
+        runs_after: Option<DateTime<FixedOffset>>,
+    },
 
     #[error("Approval denied: a human denied this request. Do not retry it; tell your human what was refused.")]
     ApprovalDenied,
@@ -352,6 +377,31 @@ pub enum FerroError {
     Internal(String),
 }
 
+/// The text of `approval_pending`.
+fn approval_pending_text(id: &str, runs_after: &Option<DateTime<FixedOffset>>) -> String {
+    match runs_after {
+        None => format!("Approval required: a human has to approve this request. Ask your human to approve approval {id} in the Ferrowarden admin UI, then retry the same request."),
+        Some(t) => format!(
+            "Approval {id} was given for a later time: this request may not run before {}. Nothing was run. Retry the same request after that time; nobody needs to be asked again.",
+            t.to_rfc3339_opts(SecondsFormat::Secs, false)
+        ),
+    }
+}
+
+/// The text of `outside_window`: what restricts the request and when it may
+/// run. Never a value.
+fn outside_window_text(by: &str, runs_after: &Option<DateTime<FixedOffset>>) -> String {
+    match runs_after {
+        Some(t) => format!(
+            "Outside the time window of {by}: this request may not run now. It may run after {}. Nothing was run.",
+            t.to_rfc3339_opts(SecondsFormat::Secs, false)
+        ),
+        None => format!(
+            "Outside the time window of {by}: this request may not run now, and no window opens within the next 8 days. Nothing was run."
+        ),
+    }
+}
+
 /// The text of `grant_too_long`: it names the longest grant this approval may
 /// give (the smallest `ferrowarden_approval_max_minutes` among its credentials,
 /// at most `approval.max_grant_minutes`). Nothing is cut to fit.
@@ -379,6 +429,8 @@ impl FerroError {
             FerroError::ApprovalPending { .. } => Some("approval_pending"),
             FerroError::ApprovalDenied => Some("approval_denied"),
             FerroError::ApprovalLimitReached => Some("approval_limit_reached"),
+            FerroError::OutsideWindow { .. } => Some("outside_window"),
+            FerroError::CredentialWindowsInvalid(_) => Some("credential_windows_invalid"),
             FerroError::GrantTooLong { .. } => Some("grant_too_long"),
             FerroError::ApproverCodeRequired => Some("approver_code_required"),
             FerroError::ApproverCodeInvalid => Some("approver_code_invalid"),
@@ -510,7 +562,9 @@ impl FerroError {
             FerroError::AmbiguousField { .. } | FerroError::CredentialChanged(_) => {
                 (StatusCode::CONFLICT, self.to_string())
             }
-            FerroError::RepromptRequired(_) => (StatusCode::FORBIDDEN, self.to_string()),
+            FerroError::RepromptRequired(_) | FerroError::CredentialWindowsInvalid(_) => {
+                (StatusCode::FORBIDDEN, self.to_string())
+            }
             FerroError::CredentialCreateDisabled | FerroError::CredentialCreateOutOfScope(_) => {
                 (StatusCode::FORBIDDEN, self.to_string())
             }
@@ -547,6 +601,7 @@ impl FerroError {
             | FerroError::SshWriteNeedsWriteKey(_)
             | FerroError::SshWriteLimit(_)
             | FerroError::SshWriteRefused(_)
+            | FerroError::OutsideWindow { .. }
             | FerroError::AgentKeyChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             FerroError::UnlockEndpointDisabled => (StatusCode::NOT_FOUND, self.to_string()),
@@ -575,8 +630,18 @@ impl IntoResponse for FerroError {
         if let FerroError::SshRefused { reason, .. } = &self {
             body["reason"] = json!(reason);
         }
-        if let FerroError::ApprovalPending { id } = &self {
+        if let FerroError::ApprovalPending { id, runs_after } = &self {
             body["approval_id"] = json!(id);
+            if let Some(t) = runs_after {
+                body["runs_after"] = json!(t.to_rfc3339_opts(SecondsFormat::Secs, false));
+            }
+        }
+        if let FerroError::OutsideWindow {
+            runs_after: Some(t),
+            ..
+        } = &self
+        {
+            body["runs_after"] = json!(t.to_rfc3339_opts(SecondsFormat::Secs, false));
         }
         (status, Json(body)).into_response()
     }

@@ -2473,6 +2473,8 @@ components:
             - protected_container
             - ssh_no_rule
             - ssh_no_plan
+            - outside_window
+            - credential_windows_invalid
             - ssh_rule_needs_write_key
             - ssh_placeholder_in_argv
             - ssh_refused
@@ -2486,6 +2488,10 @@ components:
         approval_id:
           type: string
           description: With `approval_pending`, the id of the approval the human has to decide. Quote it when you ask them.
+        runs_after:
+          type: string
+          format: date-time
+          description: "With `outside_window`: the next time the request may run, an RFC 3339 time with the offset of the operator's `approval.time_zone`; left out when no window opens within 8 days. With `approval_pending`: the approval was given for a later time (\"not before\"); the request does not run before it and nobody is asked again, so retry after it."
         reason:
           type: string
           description: With `managed_collection_unavailable`, why the managed collection cannot be written to (`not_found`, `read_only`, `hides_passwords`, `ambiguous_name` or `no_organization_key`). With `ssh_refused`, the code the wrapper on the target gave for running nothing (`unsettled`, `target_busy`, `protected_container`, `uid0`, `bad_request`, or text of its own).
@@ -3327,6 +3333,10 @@ components:
         request_id:
           type: string
           description: The request id of the forward request that opened the approval.
+        not_before:
+          type: [string, "null"]
+          format: date-time
+          description: "The time an approver chose to approve for (see `approveApproval`). Always `null` while the approval is pending: it is chosen with the decision."
         created_at:
           type: string
           format: date-time
@@ -3557,6 +3567,11 @@ components:
         expires_at:
           type: string
           format: date-time
+          description: When the grant ends. With a `not_before`, that time plus the minutes.
+        not_before:
+          type: [string, "null"]
+          format: date-time
+          description: "The grant does not cover requests before this time (RFC 3339, UTC); `null` when it is live from `created_at`. Its minutes count from it."
     ApprovalList:
       type: object
       required: [pending, grants]
@@ -3587,7 +3602,11 @@ components:
         minutes:
           type: integer
           minimum: 0
-          description: How long the grant lasts, from 1 to the approval's `max_minutes` (at most the operator's `approval.max_grant_minutes`, 480 by default). Longer is `400` `grant_too_long`. `0` is allowed only on an approval whose `max_minutes` is 0.
+          description: How long the grant lasts, from 1 to the approval's `max_minutes` (at most the operator's `approval.max_grant_minutes`, 480 by default). Longer is `400` `grant_too_long`. `0` is allowed only on an approval whose `max_minutes` is 0. With `not_before`, the minutes count from it.
+        not_before:
+          type: string
+          format: date-time
+          description: "Optional, for a `forward`, `card_use` or `ssh_exec` approval: approve for a later time. An RFC 3339 time with its offset, at most 24 hours ahead (later is `400`); a time up to a minute in the past counts as now, an older one is `400`. Until then the held request and every retry that passes the earlier checks get `403` `approval_pending` with `runs_after` and are not run (nobody is asked again; a window of something the request uses that is closed answers `409` `outside_window` first); a grant's minutes count from it, and a one-shot is kept unused until it plus `approval.pending_ttl_secs`. Not for a `create` or `rotate` approval (`400`). Ferrowarden has no scheduler: the agent retries."
     ApproveResponse:
       type: object
       required: [status, kind]
@@ -3602,6 +3621,10 @@ components:
         minutes:
           type: integer
           description: The length chosen, for a grant.
+        not_before:
+          type: string
+          format: date-time
+          description: The effective start the approval was stored with (RFC 3339, UTC). Present only when the approver chose a time that was still ahead; a time that has already passed counts as now and is left out, not echoed. Never on a `create` or `rotate` approval.
         max_minutes:
           type: integer
           description: The most the approval allowed, in minutes (0 means one request).
@@ -3772,11 +3795,21 @@ components:
           maxLength: 4096
           description: |
             The file of an approved plan the rule applies (`terraform apply PATH`). An absolute path valid as a `reads` path (no `{{`) that `allow` names after the program as a word written out in full, or after the first `=` of one (`-out=PATH`); a wildcard does not count and the program may not be the path. Not together with `makes_bind_file`. Always a write rule: with `kind` `read` it is refused (a rule with bind_file applies an approved plan: it is a write rule, held for a one-shot approval). A path that is, or is under, a protected path of the target is refused. The approval binds to the SHA-384 of the latest plan recorded for the same host, port and path. `null` is rejected.
+        windows:
+          $ref: "#/components/schemas/SshWindows"
         makes_bind_file:
           type: string
           maxLength: 4096
           description: |
             The file the rule's command writes as a plan (`terraform plan -out=PATH`): the same path rules as `bind_file`. When the run ends well, Ferrowarden records the file's SHA-384 and the run's scrubbed output (up to 64 KiB, in memory only) for the same host, port and path. Not together with `bind_file`. `null` is rejected.
+    SshWindows:
+      type: array
+      maxItems: 16
+      items:
+        type: string
+        examples: ["02:00-05:00", "Mon-Fri 02:00-05:00", "Sat,Sun 00:00-06:00", "Fri 22:00-06:00"]
+      description: |
+        When something may be used: up to 16 entries, each `HH:MM-HH:MM` (24-hour clock, in the operator's `approval.time_zone`; start inclusive, end exclusive; an end at or before the start crosses midnight and the weekday is the day it starts; `00:00-00:00` is the whole day), optionally after weekdays (`Mon-Fri `, `Sat,Sun `, `Mon `: exactly `Mon Tue Wed Thu Fri Sat Sun`, a range may wrap). Anything else is refused. Left out or empty: no limit; only part of the target's `version` when not empty. Every set that applies to a request (the credential's, the rule's, the profile's) must allow the time, and any one entry opens a set: when one set is closed the request is refused `409` `outside_window` before anybody is asked, and again after the approval gate. `null` is rejected.
     SshProfile:
       type: object
       additionalProperties: false
@@ -3799,6 +3832,8 @@ components:
           minLength: 1
           maxLength: 128
           description: The name of a vault item that holds an SSH key, which the wrapper loads into a private `ssh-agent` for the main command only. A name, not a secret and not a placeholder. It is a credential of the request like the target's key (the agent key's policy must allow it, and its `ferrowarden_approval` counts for the approval decision). No control characters, and no space at either end. `null` is rejected.
+        windows:
+          $ref: "#/components/schemas/SshWindows"
         pin_env:
           type: object
           additionalProperties: false
@@ -4202,6 +4237,8 @@ components:
         - ssh_write_limit
         - ssh_write_refused
         - ssh_write_unknown
+        - outside_window
+        - credential_windows_invalid
     SecurityEvent:
       type: object
       description: |

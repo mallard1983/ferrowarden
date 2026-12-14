@@ -32,7 +32,7 @@
 <input id="minutes" name="minutes" type="number" min="1" max="{{ max_minutes }}" step="1" inputmode="numeric" autocomplete="off">
 <p class="muted hint">If you enter a number it is used instead of the selection above.</p>
 </div>
-{% endif %}<p class="actions"><button type="submit">Approve</button></p>
+{% endif %}{% if !d.is_create && !d.is_rotate %}{% include "ui/_not_before.html" %}{% endif %}<p class="actions"><button type="submit">Approve</button></p>
 </form>
 </section>
 

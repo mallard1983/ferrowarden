@@ -378,6 +378,44 @@ pub(crate) async fn check_only(
     })
 }
 
+/// The time windows of every item the request uses, the items of its sessions'
+/// sources included ([`crate::windows`]): outside any of them the request is
+/// refused with `outside_window`, and an item whose windows cannot be read is
+/// refused. Names only; no value is read.
+async fn check_item_windows(
+    state: &AppState,
+    plan: &CredentialPlan,
+    inherited: &Inherited,
+    bound: &[sessions::BoundItem],
+) -> FerroResult<()> {
+    let mut all = plan.item_windows();
+    for (name, item) in &inherited.items {
+        all.entry(name.clone()).or_insert(item.windows);
+    }
+    // Every item a session the request uses was captured with, approval or
+    // not: its windows as the credential map has them now, in place of any
+    // read earlier (a window added while the values were fetched counts).
+    if !bound.is_empty() {
+        let creds = state.credentials.read().await;
+        for b in bound {
+            let now = creds
+                .get(&b.item)
+                .and_then(|entries| entries.iter().find(|e| e.id == b.item_id))
+                .map(|e| e.windows);
+            if let Some(windows) = now {
+                all.insert(b.item.clone(), windows);
+            }
+        }
+    }
+    let mut restrictions = Vec::new();
+    for (name, windows) in all {
+        if let Some(r) = crate::windows::item_restriction(&format!("credential {name}"), windows)? {
+            restrictions.push(r);
+        }
+    }
+    crate::windows::check(&restrictions, state.config.approval.zone(), Utc::now())
+}
+
 /// What the approval gate let through: the card-use fingerprint a human
 /// approved, or the items an ordinary approval (or grant) covered.
 #[derive(Default)]
@@ -473,8 +511,8 @@ async fn recheck_after_approval(
     used: &Collected,
     capture_specs: Option<&[CaptureSpec]>,
     approved: &Approved,
-    session_sources: &[SessionSource],
-) -> FerroResult<(CredentialPlan, BTreeMap<String, String>)> {
+    (session_sources, session_bound): (&[SessionSource], &[sessions::BoundItem]),
+) -> FerroResult<(CredentialPlan, BTreeMap<String, String>, Inherited)> {
     let live = state
         .live_key(&agent.id)
         .await
@@ -485,6 +523,9 @@ async fn recheck_after_approval(
     // The sessions' sources as they are now, under the policy as it is now:
     // a source that is gone or not allowed any more drops the session.
     let inherited = inherit_sessions(state, &live, &target, session_sources).await?;
+    // The windows again, at the time the wait ended: a request whose approval
+    // waited past the end of a window is refused.
+    check_item_windows(state, &plan, &inherited, session_bound).await?;
     let (detail, ids, pairs) = approval_parts(&plan, &inherited);
     let now = if plan.card_uses().is_empty() {
         None
@@ -539,7 +580,9 @@ async fn recheck_after_approval(
             ));
         }
     }
-    Ok((plan, ids))
+    // The sources as they are now: the final look at the windows uses these,
+    // not what was read before the wait.
+    Ok((plan, ids, inherited))
 }
 
 async fn run_forward(
@@ -576,6 +619,10 @@ async fn run_forward(
     let inherited = inherit_sessions(state, agent, &target, &session_sources).await?;
     let global = state.config.approval.max_grant_minutes;
     gate.session_items = inherited.items.keys().cloned().collect();
+
+    // Time windows of the items it uses: outside one the request is refused
+    // here, before anybody is asked and before anything is fetched.
+    check_item_windows(state, &plan, &inherited, &session_bound).await?;
 
     // Approval: the last check, after every other one (so nobody is asked
     // about a request that would be refused anyway) and before any value is
@@ -678,7 +725,7 @@ async fn run_forward(
     // the host bindings may have changed meanwhile: run every check again on
     // them as they are now, and fetch from that plan. A request that the
     // checks now refuse is refused before any value is read.
-    let (plan, session_values, parts_ids) = if gate.passed.is_some() {
+    let (plan, session_values, parts_ids, inherited_now) = if gate.passed.is_some() {
         // The sessions first: one that expired, was deleted or was replaced
         // (a new value, or a new source) while the request waited is not what
         // was approved to be sent.
@@ -695,22 +742,26 @@ async fn run_forward(
         // The item ids come back with the plan: the sources a new capture
         // records are those of the plan the request is sent with, not of the
         // one that was approved.
-        let (plan, ids) = recheck_after_approval(
+        let (plan, ids, inherited_now) = recheck_after_approval(
             state,
             agent,
             req,
             used,
             capture_specs,
             &approved,
-            &sources_now,
+            (&sources_now, &session_bound),
         )
         .await?;
-        (plan, now, ids)
+        (plan, now, ids, inherited_now)
     } else {
-        (plan, session_values, parts_ids)
+        (plan, session_values, parts_ids, inherited.clone())
     };
 
     let values = fetch_credentials(&plan, &*state.vault).await?;
+    // The last look at the time, after every wait and the fetch, with the
+    // windows of every item the request and its sessions use, and before
+    // anything is built or sent.
+    check_item_windows(state, &plan, &inherited_now, &session_bound).await?;
 
     // Every substitution of the request (URL, headers, body) draws on one
     // budget, checked before anything is allocated.

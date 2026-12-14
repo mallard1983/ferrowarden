@@ -41,6 +41,8 @@ pub struct ItemAccess {
     pub approval_required: bool,
     /// The item's `ferrowarden_approval_max_minutes`.
     pub approval_cap: model::ApprovalCap,
+    /// The item's `ferrowarden_windows`.
+    pub windows: crate::windows::ItemWindows,
 }
 
 /// A value read from an item, with the item's [`ItemAccess`] **from the same

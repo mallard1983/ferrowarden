@@ -84,6 +84,7 @@
 //! No agent route reaches them.
 
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use chrono_tz::Tz;
 use serde_json::{json, Value};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -853,6 +854,10 @@ pub struct PendingView {
     pub max_item_label: Option<String>,
     /// The sessions the request uses whose source items need approval.
     pub via: Vec<SessionVia>,
+    /// "Not before": the time the approver chose for the approved request to
+    /// run from. Always `None` while the approval is pending (it is chosen
+    /// with the decision); set on the view that a decision returns.
+    pub not_before: Option<DateTime<Utc>>,
 }
 
 impl PendingView {
@@ -880,6 +885,7 @@ impl PendingView {
             "request_id": self.request_id,
             "created_at": rfc3339(self.created),
             "expires_at": rfc3339(self.expires),
+            "not_before": self.not_before.map(rfc3339),
         });
         // An SSH command has no HTTP origin, method or URL: it shows `ssh`.
         if let Some(ssh) = &self.ssh {
@@ -957,6 +963,10 @@ pub struct GrantView {
     pub approver: String,
     pub created: DateTime<Utc>,
     pub expires: DateTime<Utc>,
+    /// The grant does not cover requests before this time, and its minutes
+    /// count from it (`expires` is `not_before` plus the minutes). `None`: it
+    /// is live from `created`.
+    pub not_before: Option<DateTime<Utc>>,
 }
 
 impl GrantView {
@@ -970,6 +980,7 @@ impl GrantView {
             "approver": self.approver,
             "created_at": rfc3339(self.created),
             "expires_at": rfc3339(self.expires),
+            "not_before": self.not_before.map(rfc3339),
         });
         match &self.ssh {
             Some(ssh) => body["ssh"] = ssh.to_json(),
@@ -1009,6 +1020,8 @@ pub struct ApprovedBy {
     pub approver: String,
     /// `api`, `ui` or `link`.
     pub via: String,
+    /// The "not before" the approver set, when they did.
+    pub not_before: Option<DateTime<Utc>>,
 }
 
 impl ApprovedBy {
@@ -1020,6 +1033,9 @@ impl ApprovedBy {
         });
         if let Some(grant) = &self.grant_id {
             body["grant_id"] = json!(grant);
+        }
+        if let Some(nb) = self.not_before {
+            body["not_before"] = json!(rfc3339(nb));
         }
         body
     }
@@ -1037,6 +1053,10 @@ pub fn name_approvals(event: SecurityEvent, by: &[ApprovedBy]) -> SecurityEvent 
             let event = event.detail("approval_id", one.approval_id.as_str());
             let event = match &one.grant_id {
                 Some(grant) => event.detail("grant_id", grant.as_str()),
+                None => event,
+            };
+            let event = match one.not_before {
+                Some(nb) => event.detail("not_before", rfc3339(nb)),
                 None => event,
             };
             event
@@ -1119,6 +1139,7 @@ impl Grant {
             grant_id: Some(self.view.id.clone()),
             approver: self.view.approver.clone(),
             via: self.via.clone(),
+            not_before: self.view.not_before,
         }
     }
 }
@@ -1145,6 +1166,9 @@ struct ApprovedCreate {
     until: DateTime<Utc>,
     /// The decision, for the event of the operation that uses it up.
     by: ApprovedBy,
+    /// The approval is not usable before this time ("not before"); `until`
+    /// counts from it.
+    not_before: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -1490,6 +1514,13 @@ pub enum Check<G = Vec<ApprovedBy>> {
     /// the target's (it changed or was deleted): nothing was opened, counted
     /// or asked, and the request must be sent again.
     Superseded,
+    /// The request was approved **for a later time** ("not before"): nothing
+    /// is run, opened, counted or asked until `runs_after`, and the agent
+    /// retries then. `approval_id` is the approval that was given.
+    NotYet {
+        approval_id: String,
+        runs_after: DateTime<Utc>,
+    },
     /// The agent key was revoked or its policy changed after the request
     /// authenticated ([`Gens`]): nothing was opened, counted or asked, and the
     /// request must be sent again (a revoked key then fails to authenticate).
@@ -1534,6 +1565,22 @@ impl Stale {
             Stale::Vault => FerroError::VaultLocked,
         }
     }
+}
+
+/// What an approval that was given gives a request that comes for it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Use<T> {
+    /// Usable now: the decisions it rests on.
+    Ready(T),
+    /// Given, but "not before" a later time: the request is not run, and the
+    /// approval is kept for it.
+    NotYet {
+        approval_id: String,
+        runs_after: DateTime<Utc>,
+    },
+    /// There is none (or it is not usable): the request asks as one that
+    /// arrives now.
+    Missing,
 }
 
 /// The approval is not pending (decided, expired or cleared): 409.
@@ -1691,12 +1738,27 @@ impl ApprovalStore {
             return Ok(Check::Granted(distinct(covered)));
         }
 
-        // 2. A recent denial of any of them stands.
+        // 1b. A recent denial of any of them stands (before a grant that starts
+        // later is looked at: the person said no).
         if needed
             .iter()
             .any(|item| inner.is_denied(ask.key_id, Some(ask.scope), item, now))
         {
             return Ok(Check::Denied);
+        }
+
+        // 2. A grant that was given "not before" a later time covers an item
+        // from then on: until then the request is not run and nobody is asked
+        // again (the approval was given). Several: the latest of their starts.
+        if let Some((approval_id, runs_after)) = needed
+            .iter()
+            .filter_map(|item| inner.waiting_grant(ask.key_id, ask.scope, item, now))
+            .max_by_key(|(_, start)| *start)
+        {
+            return Ok(Check::NotYet {
+                approval_id,
+                runs_after,
+            });
         }
 
         // The longest grant covering these items, and what set it.
@@ -1794,6 +1856,7 @@ impl ApprovalStore {
                     max_item,
                     max_item_label: None,
                     via: ask.limits.via.clone(),
+                    not_before: None,
                 };
                 let (tx, rx) = watch::channel(Decision::Pending);
                 inner.pending.insert(
@@ -2026,9 +2089,20 @@ impl ApprovalStore {
             }
         }
 
-        // 1. Approved already, and not used yet: used now.
-        if let Some(by) = inner.consume_create(ask.key_id, ask.fingerprint, now) {
-            return Ok(Check::Granted(by));
+        // 1. Approved already, and not used yet: used now, unless it was
+        // approved for a later time: then the request waits for it.
+        match inner.consume_create(ask.key_id, ask.fingerprint, now) {
+            Use::Ready(by) => return Ok(Check::Granted(by)),
+            Use::NotYet {
+                approval_id,
+                runs_after,
+            } => {
+                return Ok(Check::NotYet {
+                    approval_id,
+                    runs_after,
+                })
+            }
+            Use::Missing => {}
         }
         // 2. A recent denial of this operation stands.
         let denial_item = create_denial_item(ask.fingerprint);
@@ -2098,6 +2172,7 @@ impl ApprovalStore {
                     max_item: ask.max_item.clone(),
                     max_item_label: ask.max_item_label.clone(),
                     via: ask.via.clone(),
+                    not_before: None,
                 };
                 // An SSH command has no origin: `host` is the target.
                 let mut view = view;
@@ -2167,7 +2242,10 @@ impl ApprovalStore {
         fingerprint: &str,
         now: DateTime<Utc>,
     ) -> Option<ApprovedBy> {
-        self.lock().consume_create(key_id, fingerprint, now)
+        match self.lock().consume_create(key_id, fingerprint, now) {
+            Use::Ready(by) => Some(by),
+            _ => None,
+        }
     }
 
     /// The kind of an open approval, if `id` is one.
@@ -2195,18 +2273,39 @@ impl ApprovalStore {
         scope: &Scope,
         required: &Required,
         now: DateTime<Utc>,
-    ) -> Result<Option<Vec<ApprovedBy>>, Stale> {
+    ) -> Result<Use<Vec<ApprovedBy>>, Stale> {
         let inner = self.lock();
         inner.stale_on_wake(key_id, gens, scope.ssh_target())?;
-        let by = required
-            .keys()
-            .map(|item| {
-                inner
-                    .grant_for(key_id, scope, item, now)
-                    .map(Grant::approved_by)
-            })
-            .collect::<Option<Vec<_>>>();
-        Ok(by.map(distinct))
+        let mut by = Vec::new();
+        let mut uncovered = Vec::new();
+        for item in required.keys() {
+            match inner.grant_for(key_id, scope, item, now) {
+                Some(grant) => by.push(grant.approved_by()),
+                None => uncovered.push(item),
+            }
+        }
+        if uncovered.is_empty() {
+            return Ok(Use::Ready(distinct(by)));
+        }
+        // A live denial of an uncovered item comes first: it is missing, so
+        // the caller's fallback tells the denial, not "come back later".
+        if uncovered
+            .iter()
+            .any(|item| inner.is_denied(key_id, Some(scope), item, now))
+        {
+            return Ok(Use::Missing);
+        }
+        // An item whose grant starts later: the request waits for it. Only
+        // the items that are not covered now count: a later grant for an
+        // item that is covered already is of no use to this request.
+        Ok(uncovered
+            .into_iter()
+            .filter_map(|item| inner.waiting_grant(key_id, scope, item, now))
+            .max_by_key(|(_, start)| *start)
+            .map_or(Use::Missing, |(approval_id, runs_after)| Use::NotYet {
+                approval_id,
+                runs_after,
+            }))
     }
 
     /// [`covering_grants`](Self::covering_grants) without the stale-target
@@ -2220,8 +2319,10 @@ impl ApprovalStore {
         now: DateTime<Utc>,
     ) -> Option<Vec<ApprovedBy>> {
         let gens = self.generations(key_id);
-        self.covering_grants(key_id, gens, scope, required, now)
-            .unwrap_or(None)
+        match self.covering_grants(key_id, gens, scope, required, now) {
+            Ok(Use::Ready(by)) => Some(by),
+            _ => None,
+        }
     }
 
     /// [`consume_create`](Self::consume_create) for a request woken by the
@@ -2238,20 +2339,37 @@ impl ApprovalStore {
         fingerprint: &str,
         ssh: Option<(&str, &str)>,
         now: DateTime<Utc>,
-    ) -> Result<Option<ApprovedBy>, Stale> {
+    ) -> Result<Use<ApprovedBy>, Stale> {
         let mut inner = self.lock();
         inner.stale_on_wake(key_id, gens, ssh)?;
         Ok(inner.consume_create(key_id, fingerprint, now))
     }
 
-    /// Approve `id`: a grant of `minutes` for every item of the approval,
-    /// which replaces any denial of them, and the held requests are woken.
-    /// `grant_id` is a fresh id for the grant.
+    /// [`approve_not_before`](Self::approve_not_before) with no "not before":
+    /// the grant is live at once (the tests' way to approve).
+    #[cfg(test)]
     pub fn approve(
         &self,
         id: &str,
         grant_id: String,
         minutes: u32,
+        by: &Decider<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(PendingView, GrantView), ApproveError> {
+        self.approve_not_before(id, grant_id, minutes, None, by, now)
+    }
+
+    /// Approve `id`: a grant of `minutes` for every item of the approval,
+    /// which replaces any denial of them, and the held requests are woken.
+    /// `grant_id` is a fresh id for the grant. With `not_before` (a time after
+    /// `now`, already checked against the limits) the grant starts then: its
+    /// minutes count from it, and until then a request it covers is not run.
+    pub fn approve_not_before(
+        &self,
+        id: &str,
+        grant_id: String,
+        minutes: u32,
+        not_before: Option<DateTime<Utc>>,
         by: &Decider<'_>,
         now: DateTime<Utc>,
     ) -> Result<(PendingView, GrantView), ApproveError> {
@@ -2282,7 +2400,11 @@ impl ApprovalStore {
         if minutes > max {
             return Err(ApproveError::TooLong { max });
         }
-        let pending = slot.remove();
+        let mut pending = slot.remove();
+        // Its minutes count from the time it starts: "not before", else now.
+        let not_before = not_before.filter(|nb| *nb > now);
+        let start = not_before.unwrap_or(now);
+        pending.view.not_before = not_before;
         let view = &pending.view;
         let grant = GrantView {
             id: grant_id,
@@ -2296,7 +2418,8 @@ impl ApprovalStore {
             ssh: view.ssh.as_ref().map(SshDetail::without_argv),
             approver: truncate(by.approver, 128),
             created: now,
-            expires: now + ChronoDuration::minutes(i64::from(minutes)),
+            expires: start + ChronoDuration::minutes(i64::from(minutes)),
+            not_before,
         };
         inner.denials.retain(|d| {
             !(d.key_id == view.key_id && d.scope == pending.scope && grant.items.contains(&d.item))
@@ -2314,15 +2437,31 @@ impl ApprovalStore {
         Ok((pending.view, grant))
     }
 
-    /// Approve the create, rotate, card-use, every-use forward or `ssh_exec`
-    /// one-shot approval `id`: **one** operation, the one it was
-    /// opened for, may now proceed. It replaces any denial of it, wakes the
-    /// held requests, and is kept for `ttl` for a retry to use; the first
-    /// request that matches uses it up. It never becomes a grant.
+    /// [`approve_create_not_before`](Self::approve_create_not_before) with no
+    /// "not before" (the tests' way to approve one operation).
+    #[cfg(test)]
     pub fn approve_create(
         &self,
         id: &str,
         ttl: Duration,
+        by: &Decider<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<PendingView, NotPending> {
+        self.approve_create_not_before(id, ttl, None, by, now)
+    }
+
+    /// Approve the create, rotate, card-use, every-use forward or `ssh_exec`
+    /// one-shot approval `id`: **one** operation, the one it was
+    /// opened for, may now proceed. It replaces any denial of it, wakes the
+    /// held requests, and is kept for `ttl` for a retry to use; the first
+    /// request that matches uses it up. It never becomes a grant. With
+    /// `not_before` (a time after `now`, already checked) it is not used
+    /// before then, and `ttl` counts from it.
+    pub fn approve_create_not_before(
+        &self,
+        id: &str,
+        ttl: Duration,
+        not_before: Option<DateTime<Utc>>,
         by: &Decider<'_>,
         now: DateTime<Utc>,
     ) -> Result<PendingView, NotPending> {
@@ -2347,7 +2486,12 @@ impl ApprovalStore {
             }
             _ => return Err(NotPending),
         };
-        let pending = slot.remove();
+        let mut pending = slot.remove();
+        // Kept unused until "not before" and then as long as an approval
+        // usually is.
+        let not_before = not_before.filter(|nb| *nb > now);
+        let start = not_before.unwrap_or(now);
+        pending.view.not_before = not_before;
         let denial_item = create_denial_item(&fingerprint);
         inner
             .denials
@@ -2364,13 +2508,15 @@ impl ApprovalStore {
                 ssh: pending.view.ssh.as_ref().map(SshDetail::without_argv),
                 ..pending.view.clone()
             },
-            until: now + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::zero()),
+            until: start + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::zero()),
             by: ApprovedBy {
                 approval_id: pending.view.id.clone(),
                 grant_id: None,
                 approver: truncate(by.approver, 128),
                 via: by.via.to_string(),
+                not_before,
             },
+            not_before,
         });
         let _ = pending.tx.send(Decision::Approved);
         Ok(pending.view)
@@ -2471,6 +2617,26 @@ impl ApprovalStore {
         let stored = found.map_or([0u8; crate::digest::LEN], |p| p.link_digest);
         let same = bool::from(given.as_slice().ct_eq(stored.as_slice()));
         found.filter(|_| same).map(|p| p.view.clone())
+    }
+
+    /// Test hook: move every "not before" (and the end that counts from it)
+    /// of the grants and approved one-shots `by` earlier, as if that much time
+    /// had passed since they were approved. The tests that check what happens
+    /// once the time has come use it instead of waiting for it.
+    #[cfg(test)]
+    pub fn rewind_not_before(&self, by: chrono::Duration) {
+        let mut inner = self.lock();
+        let back = |t: &mut Option<DateTime<Utc>>| *t = t.map(|t| t - by);
+        for g in inner.grants.values_mut() {
+            back(&mut g.view.not_before);
+            g.view.expires -= by;
+        }
+        for a in &mut inner.approved_creates {
+            back(&mut a.not_before);
+            back(&mut a.by.not_before);
+            back(&mut a.view.not_before);
+            a.until -= by;
+        }
     }
 
     /// How many approvals are open and how many grants are live (the metrics
@@ -2769,12 +2935,40 @@ impl Inner {
                 g.view.key_id == key_id
                     && g.scope == *scope
                     && g.view.expires > now
+                    && g.view.not_before.is_none_or(|nb| nb <= now)
                     && g.covers.contains(item)
             })
             .max_by(|a, b| {
                 (a.view.expires, std::cmp::Reverse(&a.view.id))
                     .cmp(&(b.view.expires, std::cmp::Reverse(&b.view.id)))
             })
+    }
+
+    /// The grant that covers `item` for the key in `scope` but does not start
+    /// until later ("not before"): its approval and its start. When several,
+    /// the one that starts first.
+    fn waiting_grant(
+        &self,
+        key_id: &str,
+        scope: &Scope,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Option<(String, DateTime<Utc>)> {
+        self.grants
+            .values()
+            .filter(|g| {
+                g.view.key_id == key_id
+                    && g.scope == *scope
+                    && g.view.expires > now
+                    && g.covers.contains(item)
+            })
+            .filter_map(|g| {
+                g.view
+                    .not_before
+                    .filter(|nb| *nb > now)
+                    .map(|nb| (g.view.approval_id.clone(), nb))
+            })
+            .min_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)))
     }
 
     fn gens(&self, key_id: &str) -> Gens {
@@ -2861,14 +3055,24 @@ impl Inner {
         key_id: &str,
         fingerprint: &str,
         now: DateTime<Utc>,
-    ) -> Option<ApprovedBy> {
+    ) -> Use<ApprovedBy> {
         // Expired entries are dropped on the way, so none can be used late.
         self.approved_creates.retain(|a| a.until > now);
-        let i = self
+        let Some(i) = self
             .approved_creates
             .iter()
-            .position(|a| a.key_id == key_id && a.fingerprint == fingerprint)?;
-        Some(self.approved_creates.remove(i).by)
+            .position(|a| a.key_id == key_id && a.fingerprint == fingerprint)
+        else {
+            return Use::Missing;
+        };
+        // Approved for a later time: kept, and not used until then.
+        if let Some(nb) = self.approved_creates[i].not_before.filter(|nb| *nb > now) {
+            return Use::NotYet {
+                approval_id: self.approved_creates[i].by.approval_id.clone(),
+                runs_after: nb,
+            };
+        }
+        Use::Ready(self.approved_creates.remove(i).by)
     }
 }
 
@@ -3030,7 +3234,7 @@ fn checked<T>(state: &AppState, call: impl FnOnce() -> T) -> T {
 /// What a check that does not hold the request answers: the decision that
 /// lets it through, or the refusal. An approval opened (or found) that the
 /// request is not held on is answered `approval_pending` with its id.
-fn settle<G>(check: Check<G>) -> FerroResult<G> {
+fn settle<G>(check: Check<G>, tz: Tz) -> FerroResult<G> {
     match check {
         Check::Granted(by) => Ok(by),
         Check::Denied => Err(FerroError::ApprovalDenied),
@@ -3038,9 +3242,25 @@ fn settle<G>(check: Check<G>) -> FerroResult<G> {
         Check::Superseded => Err(FerroError::SshTargetSuperseded),
         Check::KeyChanged => Err(FerroError::AgentKeyChanged),
         Check::VaultLocked => Err(FerroError::VaultLocked),
+        Check::NotYet {
+            approval_id,
+            runs_after,
+        } => Err(not_yet(approval_id, runs_after, tz)),
         Check::Pending { view, .. } | Check::Wait { view, .. } => {
-            Err(FerroError::ApprovalPending { id: view.id })
+            Err(FerroError::ApprovalPending {
+                id: view.id,
+                runs_after: None,
+            })
         }
+    }
+}
+
+/// The answer for a request whose approval was given "not before" a later
+/// time: `approval_pending` with `runs_after`, in the configured zone.
+fn not_yet(approval_id: String, runs_after: DateTime<Utc>, tz: Tz) -> FerroError {
+    FerroError::ApprovalPending {
+        id: approval_id,
+        runs_after: Some(crate::windows::in_zone(tz, runs_after)),
     }
 }
 
@@ -3064,6 +3284,7 @@ async fn gate_grant(
 ) -> FerroResult<Passed> {
     let cfg = &state.config.approval;
     let store = &state.approvals;
+    let tz = cfg.zone();
     let granted = |by| Passed {
         result: GateResult::GrantedByGrant,
         by,
@@ -3074,7 +3295,7 @@ async fn gate_grant(
         Check::Wait {
             view, rx, guard, ..
         } => (view, rx, guard),
-        other => return settle(other).map(granted),
+        other => return settle(other, tz).map(granted),
     };
     let waited = wait_for_decision(
         rx,
@@ -3091,13 +3312,19 @@ async fn gate_grant(
             // grant, and then the answer is that the target changed, not that
             // the approval is pending.
             match store.covering_grants(&agent.id, agent.gens, scope, required, Utc::now()) {
-                Ok(Some(by)) => Ok(Passed {
+                Ok(Use::Ready(by)) => Ok(Passed {
                     result: GateResult::ApprovedWhileWaiting,
                     by,
                 }),
+                // Approved for a later time: the request is released now and
+                // told when to come back.
+                Ok(Use::NotYet {
+                    approval_id,
+                    runs_after,
+                }) => Err(not_yet(approval_id, runs_after, tz)),
                 // The grant is gone again (revoked, or it ran out): the
                 // approval it came from is used up, so the request asks anew.
-                Ok(None) => settle(run()?).map(granted),
+                Ok(Use::Missing) => settle(run()?, tz).map(granted),
                 Err(stale) => Err(stale.error()),
             }
         }
@@ -3108,15 +3335,18 @@ async fn gate_grant(
         Waited::Decision(Decision::KeyChanged) => Err(FerroError::AgentKeyChanged),
         Waited::Decision(Decision::VaultLocked) => Err(FerroError::VaultLocked),
         // Ran out and removed: asked again, as a request that arrives now.
-        Waited::Decision(Decision::Expired) => settle(run()?).map(granted),
+        Waited::Decision(Decision::Expired) => settle(run()?, tz).map(granted),
         // The wait ended with the approval undecided: the agent retries the
         // same request, on the same approval, if it is still open; if it was
         // removed meanwhile the request is asked again.
         Waited::Decision(Decision::Pending) | Waited::Timeout => {
             if store.get(&view.id, Utc::now()).is_some() {
-                Err(FerroError::ApprovalPending { id: view.id })
+                Err(FerroError::ApprovalPending {
+                    id: view.id,
+                    runs_after: None,
+                })
             } else {
-                settle(run()?).map(granted)
+                settle(run()?, tz).map(granted)
             }
         }
         // The process is stopping: nothing is asked again (no prompt, no
@@ -3131,7 +3361,10 @@ async fn gate_grant(
 /// retryable [`FerroError::ShuttingDown`] without an approval id.
 fn still_open_or_shutting_down<T>(store: &ApprovalStore, id: String) -> FerroResult<T> {
     if store.get(&id, Utc::now()).is_some() {
-        Err(FerroError::ApprovalPending { id })
+        Err(FerroError::ApprovalPending {
+            id,
+            runs_after: None,
+        })
     } else {
         Err(FerroError::ShuttingDown)
     }
@@ -3518,6 +3751,7 @@ where
 {
     let cfg = &state.config.approval;
     let store = &state.approvals;
+    let tz = cfg.zone();
     // The request asks again (it holds no lock yet). The caller's lock is
     // taken before the check, so an approved operation is used up only by
     // a request that holds it: a request that loses the race finds the
@@ -3528,7 +3762,7 @@ where
         // the approval: then that is the answer, not a new approval that
         // could never be used.
         prerequisites().await?;
-        let by = settle(run()?)?;
+        let by = settle(run()?, tz)?;
         FerroResult::Ok((by, held))
     };
     // The prompt of a new approval went out inside the check, under the
@@ -3547,7 +3781,7 @@ where
             (view, rx, guard)
         }
         other => {
-            let by = settle(other)?;
+            let by = settle(other, tz)?;
             return Ok((by, held));
         }
     };
@@ -3568,14 +3802,20 @@ where
             // consumption.
             let held = hold().await;
             match store.consume_woken(&agent.id, agent.gens, fingerprint, ssh, Utc::now()) {
-                Ok(Some(by)) => Ok((by, held)),
+                Ok(Use::Ready(by)) => Ok((by, held)),
+                // Approved for a later time: the request is released now and
+                // told when to come back; the approval is kept for it.
+                Ok(Use::NotYet {
+                    approval_id,
+                    runs_after,
+                }) => Err(not_yet(approval_id, runs_after, tz)),
                 // Another request (an identical one) used it up first, and
                 // nothing is stale: if the operation cannot be done any more
                 // that is the answer, otherwise this one is asked again, as
                 // a request that arrives now.
-                Ok(None) => {
+                Ok(Use::Missing) => {
                     prerequisites().await?;
-                    settle(run()?).map(|by| (by, held))
+                    settle(run()?, tz).map(|by| (by, held))
                 }
                 Err(stale) => Err(stale.error()),
             }
@@ -3587,7 +3827,10 @@ where
         Waited::Decision(Decision::Expired) => again().await,
         Waited::Decision(Decision::Pending) | Waited::Timeout => {
             if store.get(&view.id, Utc::now()).is_some() {
-                Err(FerroError::ApprovalPending { id: view.id })
+                Err(FerroError::ApprovalPending {
+                    id: view.id,
+                    runs_after: None,
+                })
             } else {
                 again().await
             }

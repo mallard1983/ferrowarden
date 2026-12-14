@@ -1399,6 +1399,7 @@ fn rule_spec(allow: &str) -> RuleSpec {
         prepare: Vec::new(),
         bind_file: None,
         makes_bind_file: None,
+        windows: Vec::new(),
     }
 }
 
@@ -2592,4 +2593,96 @@ fn a_plan_file_under_a_protected_path_refuses_the_rule_or_disables_a_loaded_targ
         Profile::Compatible,
     )
     .unwrap();
+}
+
+// ── Run windows (#100) ────────────────────────────────────────────────────────
+
+#[test]
+fn windows_of_a_rule_and_a_profile_are_checked_when_the_target_is_saved() {
+    // A good set is kept as written and compiled.
+    let mut s = with_profiles();
+    s.rules[2].windows = vec!["Mon-Fri 02:00-05:00".into(), "Sat,Sun 00:00-06:00".into()];
+    s.profiles.get_mut("read").unwrap().windows = vec!["22:00-02:00".into()];
+    let t = make(&s, Profile::Compatible).unwrap();
+    assert_eq!(t.rule_specs()[2].windows, s.rules[2].windows);
+    assert!(!t.rules[2].window_set.is_empty());
+    assert!(t.rules[0].window_set.is_empty());
+    assert!(!t.profiles["read"].windows().is_empty());
+    assert!(t.profiles["write"].windows().is_empty());
+
+    // A rule's bad entry is refused, naming the rule and the entry.
+    for bad in [
+        "",
+        "soon",
+        "24:00-05:00",
+        "Mon-Fri",
+        "02:00-05:00 Mon",
+        "Funday 01:00-02:00",
+    ] {
+        let mut s = with_profiles();
+        s.rules[1].windows = vec![bad.to_string()];
+        let e = refused(&s, Profile::Compatible);
+        assert!(e.starts_with("rules[1]: windows"), "{bad:?}: {e}");
+    }
+    // A profile's: naming the profile.
+    let mut s = with_profiles();
+    s.profiles.get_mut("write").unwrap().windows = vec!["nonsense".into()];
+    let e = refused(&s, Profile::Compatible);
+    assert!(e.contains("write") && e.contains("windows"), "{e}");
+    // At most 16 entries, in a rule and in a profile.
+    let mut s = with_profiles();
+    s.rules[0].windows = vec!["01:00-02:00".to_string(); 17];
+    assert!(refused(&s, Profile::Compatible).contains("16"));
+    let mut s = with_profiles();
+    s.profiles.get_mut("read").unwrap().windows = vec!["01:00-02:00".to_string(); 17];
+    assert!(refused(&s, Profile::Compatible).contains("16"));
+    let mut s = with_profiles();
+    s.rules[0].windows = vec!["01:00-02:00".to_string(); 16];
+    make(&s, Profile::Compatible).unwrap();
+    // A loaded target is checked as a saved one: windows are not one of the
+    // fixed lists of a build, so a bad set is an error, not a disabled target.
+    let mut s = with_profiles();
+    s.rules[0].windows = vec!["soon".into()];
+    let e = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).unwrap_err();
+    assert!(e.starts_with("rules[0]: windows"), "{e}");
+}
+
+#[test]
+fn windows_are_part_of_the_version_only_when_there_are_some() {
+    let base = with_profiles();
+    let plain = make(&base, Profile::Compatible).unwrap();
+    // An empty set changes nothing, in the version and in what is written.
+    let mut same = base.clone();
+    same.rules[0].windows = Vec::new();
+    same.profiles.get_mut("read").unwrap().windows = Vec::new();
+    assert_eq!(
+        make(&same, Profile::Compatible).unwrap().version(),
+        plain.version()
+    );
+    let json = serde_json::to_string(&plain.rule_specs()).unwrap();
+    assert!(!json.contains("windows"), "{json}");
+    let json = serde_json::to_string(&plain.profile_specs()).unwrap();
+    assert!(!json.contains("windows"), "{json}");
+    // A set on a rule changes the version and the rules; so does one on a
+    // profile, and another set is another version.
+    let mut on_rule = base.clone();
+    on_rule.rules[0].windows = vec!["Mon-Fri 02:00-05:00".into()];
+    let r = make(&on_rule, Profile::Compatible).unwrap();
+    assert_ne!(r.version(), plain.version());
+    assert_eq!(plain.changed_fields(&r), ["rules"]);
+    let mut other = on_rule.clone();
+    other.rules[0].windows = vec!["Mon-Fri 02:00-06:00".into()];
+    assert_ne!(
+        make(&other, Profile::Compatible).unwrap().version(),
+        r.version()
+    );
+    let mut on_profile = base.clone();
+    on_profile.profiles.get_mut("read").unwrap().windows = vec!["02:00-05:00".into()];
+    let p = make(&on_profile, Profile::Compatible).unwrap();
+    assert_ne!(p.version(), plain.version());
+    assert_eq!(plain.changed_fields(&p), ["profiles"]);
+    // It survives the round trip through JSON, as the store keeps it.
+    let back: Vec<RuleSpec> =
+        serde_json::from_str(&serde_json::to_string(&r.rule_specs()).unwrap()).unwrap();
+    assert_eq!(back[0].windows, on_rule.rules[0].windows);
 }

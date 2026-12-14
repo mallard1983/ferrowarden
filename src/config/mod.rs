@@ -419,6 +419,10 @@ pub struct ApprovalConfig {
     /// Held requests one agent key may have at a time; beyond that a request
     /// is answered `approval_pending` at once. 1 to 100. Default 8.
     pub max_waiters_per_key: usize,
+    /// The time zone of the time conditions on approvals (windows, and the
+    /// "not before" an approver sets), an IANA name such as
+    /// `America/Chicago`. Default `UTC`. An unknown name stops the start.
+    pub time_zone: String,
 }
 
 /// The longest `approval.pending_ttl_secs` that is accepted: one hour.
@@ -437,13 +441,27 @@ impl Default for ApprovalConfig {
             max_pending_per_key: 3,
             max_requests_per_key_per_hour: 20,
             max_waiters_per_key: 8,
+            time_zone: "UTC".to_string(),
         }
     }
 }
 
 impl ApprovalConfig {
+    /// The zone of the time conditions. Validated at start
+    /// ([`validate`](Self::validate)), so the fallback to UTC is never reached
+    /// for a configuration that was accepted.
+    pub fn zone(&self) -> chrono_tz::Tz {
+        self.time_zone.parse().unwrap_or(chrono_tz::UTC)
+    }
+
     fn validate(&self) -> FerroResult<()> {
         let err = |m: String| Err(FerroError::Config(m));
+        if self.time_zone.parse::<chrono_tz::Tz>().is_err() {
+            return err(
+                "approval.time_zone must be an IANA time zone name, such as UTC or America/Chicago"
+                    .to_string(),
+            );
+        }
         if self.wait_secs == 0 || self.wait_secs > MAX_APPROVAL_WAIT_SECS {
             return err(format!(
                 "approval.wait_secs must be between 1 and {MAX_APPROVAL_WAIT_SECS}"

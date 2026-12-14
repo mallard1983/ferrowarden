@@ -24,7 +24,8 @@ use axum::{
     extract::{Extension, Path, RawQuery, Request, State},
     http::{HeaderMap, StatusCode, Uri},
 };
-use chrono::Utc;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 
 use crate::api::{approval_service, rotate_credential};
 use crate::approvals::{self, ApprovalNeed, GrantView, PendingView};
@@ -295,6 +296,7 @@ fn grant_row(g: &GrantView) -> GrantRow {
         },
         approver: g.approver.clone(),
         expires: fmt_time(g.expires),
+        not_before: g.not_before.map(fmt_time).unwrap_or_default(),
     }
 }
 
@@ -543,6 +545,7 @@ fn detail_page(
     v: &PendingView,
     status: StatusCode,
     error: Option<&str>,
+    not_before: &str,
 ) -> Reply {
     page(
         status,
@@ -555,6 +558,8 @@ fn detail_page(
             d: detail(v),
             presets: presets(None, v.max_minutes),
             max_minutes: v.max_minutes,
+            time_zone: ui.app.config.approval.time_zone.clone(),
+            not_before,
         }
         .render(),
     )
@@ -583,7 +588,7 @@ pub async fn approval_get(
         return no_longer_pending_get(&ui, &view).await;
     };
     let email = ui.session_account(&view).await;
-    detail_page(&ui, &view, &email, &pending, StatusCode::OK, None)
+    detail_page(&ui, &view, &email, &pending, StatusCode::OK, None, "")
 }
 
 /// A GET of an approval that is gone: a plain 404 page (a POST says 409).
@@ -614,6 +619,24 @@ pub(super) fn minutes_of(preset: Option<&str>, custom: Option<&str>) -> Result<u
         return Err(BAD);
     }
     text.parse().map_err(|_| BAD)
+}
+
+/// The "not before" of an approve form: a local date and time as a
+/// `datetime-local` input sends it (`2026-12-14T02:30`), read in the configured
+/// zone `tz`. Empty: none. The limits are those of the API
+/// ([`crate::windows::check_not_before`]); the error is the sentence to show.
+pub(super) fn not_before_of(
+    text: Option<&str>,
+    tz: Tz,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, String> {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let local = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S"))
+        .map_err(|_| "Enter \"not before\" as a date and a time, or leave it empty.".to_string())?;
+    crate::windows::check_not_before(crate::windows::local_to_utc(tz, local), now)
 }
 
 /// Why a length was not accepted.
@@ -652,7 +675,7 @@ pub async fn approve_post(
         &transport,
         request,
         "/ui/approvals/{id}/approve",
-        &["csrf", "preset", "minutes"],
+        &["csrf", "preset", "minutes", "not_before"],
     )
     .await
     {
@@ -669,6 +692,45 @@ pub async fn approve_post(
     // use a credential that needs approval for every use has no duration: it
     // allows exactly one operation, once. Approve or deny, nothing else.
     let open = ui.app.approvals.get(&id, Utc::now());
+    // "Not before", read in the configured zone. A create or a rotation
+    // cannot wait for a later time.
+    let not_before_text = form.take("not_before");
+    // Kept in the page shown again after an error, so a correction elsewhere
+    // does not lose it (an empty field would approve for now).
+    let typed = not_before_text
+        .as_ref()
+        .map_or("", |t| t.as_str())
+        .to_string();
+    let not_before = not_before_of(
+        not_before_text.as_ref().map(|t| t.as_str()),
+        ui.app.config.approval.zone(),
+        Utc::now(),
+    )
+    .and_then(|nb| match (nb, open.as_ref().map(|v| v.kind)) {
+        (Some(_), Some(approvals::ApprovalKind::Create | approvals::ApprovalKind::Rotate)) => Err(
+            "An approval to create or rotate a credential cannot wait for a later time."
+                .to_string(),
+        ),
+        (nb, _) => Ok(nb),
+    });
+    let not_before = match not_before {
+        Ok(nb) => nb,
+        Err(text) => {
+            let email = ui.session_account(&view).await;
+            return match open {
+                Some(v) => detail_page(
+                    &ui,
+                    &view,
+                    &email,
+                    &v,
+                    StatusCode::BAD_REQUEST,
+                    Some(&text),
+                    &typed,
+                ),
+                None => no_longer_pending(&ui, &view).await,
+            };
+        }
+    };
     if let Some(one_shot) = open.as_ref().filter(|v| v.is_one_shot()) {
         let kind = one_shot.kind;
         if form.take("preset").is_some() || form.take("minutes").is_some() {
@@ -693,12 +755,14 @@ pub async fn approve_post(
                             "An approval to create a credential has no duration: it covers that one credential."
                         }
                     }),
+                    &typed,
                 );
         }
         return match approval_service::approve_create(
             &ui.app,
             caller(&ctx),
             &id,
+            not_before,
             &approver(&ui, &view).await,
         ) {
             Ok(_) if kind == approvals::ApprovalKind::Rotate => {
@@ -745,9 +809,15 @@ pub async fn approve_post(
                 Refusal::Range => format!("The grant must last from 1 to {max} minutes."),
             };
             return match ui.app.approvals.get(&id, Utc::now()) {
-                Some(v) => {
-                    detail_page(&ui, &view, &email, &v, StatusCode::BAD_REQUEST, Some(&text))
-                }
+                Some(v) => detail_page(
+                    &ui,
+                    &view,
+                    &email,
+                    &v,
+                    StatusCode::BAD_REQUEST,
+                    Some(&text),
+                    &typed,
+                ),
                 None => no_longer_pending(&ui, &view).await,
             };
         }
@@ -757,6 +827,7 @@ pub async fn approve_post(
         caller(&ctx),
         &id,
         minutes,
+        not_before,
         &approver(&ui, &view).await,
     ) {
         Ok((pending, _)) if pending.kind == approvals::ApprovalKind::SshExec => {

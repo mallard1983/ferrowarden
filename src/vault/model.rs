@@ -377,6 +377,9 @@ pub struct CredentialEntry {
     /// The item's `ferrowarden_approval_max_minutes`: the longest grant for
     /// it ([`ApprovalCap`]).
     pub approval_cap: ApprovalCap,
+    /// The item's `ferrowarden_windows`: when it may be used
+    /// ([`crate::windows`]). Unreadable fails closed.
+    pub windows: crate::windows::ItemWindows,
     /// A rotation has started and is waiting to be committed or aborted: the
     /// item has a `ferrowarden_next` field.
     pub has_next: bool,
@@ -424,6 +427,7 @@ impl CredentialEntry {
             approval_required: false,
             approval_field_invalid: false,
             approval_cap: ApprovalCap::Absent,
+            windows: crate::windows::ItemWindows::Absent,
             has_next: false,
             rotation_id: None,
             next_replaced: false,
@@ -580,6 +584,9 @@ pub struct SyncStats {
     /// Items with a `ferrowarden_approval_max_minutes` but no
     /// `ferrowarden_approval`, as of the last listing.
     cap_orphan: std::sync::atomic::AtomicU64,
+    /// Items whose `ferrowarden_windows` cannot be read, as of the last
+    /// listing (to report a change once, not on every refresh).
+    windows_invalid: std::sync::atomic::AtomicU64,
     /// Items with an unusable rotation reminder field, as of the last
     /// listing (to report a change once, not on every refresh).
     rotation_invalid: std::sync::atomic::AtomicU64,
@@ -624,6 +631,15 @@ impl SyncStats {
     /// the number before.
     pub fn swap_cap_orphan(&self, n: usize) -> u64 {
         self.cap_orphan.swap(
+            u64::try_from(n).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        )
+    }
+
+    /// Record how many items have an unreadable `ferrowarden_windows`;
+    /// returns the number before.
+    pub fn swap_windows_invalid(&self, n: usize) -> u64 {
+        self.windows_invalid.swap(
             u64::try_from(n).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         )

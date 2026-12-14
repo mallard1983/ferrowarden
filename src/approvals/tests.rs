@@ -93,6 +93,7 @@ fn pending_id<G>(c: Check<G>) -> (String, bool, Option<WaiterGuard>) {
         } => (view.id, created, Some(guard)),
         Check::Pending { view, created, .. } => (view.id, created, None),
         Check::Granted(_) => panic!("granted"),
+        Check::NotYet { .. } => panic!("not yet"),
         Check::Denied => panic!("denied"),
         Check::LimitReached => panic!("limit reached"),
         Check::Superseded => panic!("superseded"),
@@ -626,7 +627,10 @@ fn the_listing_is_ordered_and_never_shows_expired_entries() {
 
 #[test]
 fn approval_errors_have_stable_codes_and_statuses() {
-    let pending = FerroError::ApprovalPending { id: "abc".into() };
+    let pending = FerroError::ApprovalPending {
+        id: "abc".into(),
+        runs_after: None,
+    };
     assert_eq!(pending.status_code(), 403);
     assert_eq!(pending.approval_code(), Some("approval_pending"));
     assert!(pending.to_string().contains("retry the same request"));
@@ -1622,6 +1626,7 @@ fn a_grant_names_its_approval_its_approver_and_the_door_while_it_lives() {
         grant_id: Some("g-1".into()),
         approver: "alice".into(),
         via: "link".into(),
+        not_before: None,
     };
     assert_eq!(grant.approver, "alice");
     // The request that comes next, and the one that was waiting, name it.
@@ -1708,6 +1713,7 @@ fn an_approved_operation_names_its_approval_once_and_never_a_grant() {
         grant_id: None,
         approver: "carol".into(),
         via: "ui".into(),
+        not_before: None,
     };
     assert_eq!(s.consume_create("k1", "fp-a", t0() + secs(2)), Some(want));
     assert_eq!(s.consume_create("k1", "fp-a", t0() + secs(2)), None);
@@ -1720,6 +1726,7 @@ fn the_event_names_none_one_or_several_decisions() {
         grant_id: grant.map(str::to_string),
         approver: n.to_string(),
         via: "api".into(),
+        not_before: None,
     };
     let details = |by: &[ApprovedBy]| {
         let event = name_approvals(SecurityEvent::new(Action::Forward), by);
@@ -1827,6 +1834,7 @@ fn a_source_item_that_is_also_used_directly_keeps_the_smaller_cap_and_both_reaso
         id: id.into(),
         reasons,
         cap,
+        windows: Default::default(),
     };
     let inherited = Inherited {
         items: [
@@ -2691,6 +2699,7 @@ fn the_attribution_of_many_decisions_is_listed_while_it_fits_and_the_rest_is_cou
             grant_id: Some(format!("g{i:023}")),
             approver: "a".repeat(128),
             via: "api".to_string(),
+            not_before: None,
         })
         .collect();
     let ctx_event = || SecurityEvent::new(Action::SshExec);
@@ -2791,6 +2800,7 @@ fn stale_answers(s: &Arc<ApprovalStore>) -> Vec<(&'static str, Check<()>)> {
         Check::Superseded => Check::Superseded,
         Check::KeyChanged => Check::KeyChanged,
         Check::VaultLocked => Check::VaultLocked,
+        Check::NotYet { .. } => panic!("not yet"),
         Check::Pending { .. } | Check::Wait { .. } => panic!("opened"),
     };
     let grant = |c: Check| match c {
@@ -2918,7 +2928,7 @@ fn a_woken_request_is_told_the_target_changed_when_the_change_removed_its_approv
     approve(&s, &id, 30, t0());
     assert!(matches!(
         s.covering_grants("k1", s.generations("k1"), &scope, &required, t0() + secs(1)),
-        Ok(Some(_))
+        Ok(Use::Ready(_))
     ));
     s.ssh_target_changed("docker1", Some("v1"), Some("v2"));
     assert_eq!(
@@ -2938,11 +2948,10 @@ fn a_woken_one_shot_is_told_the_target_changed_and_otherwise_keeps_its_fallback(
     // target has not changed: the fallback (ask again).
     assert!(s
         .consume_woken("k1", s.generations("k1"), "fp-x", target, t0() + secs(1))
-        .unwrap()
-        .is_some());
+        .is_ok_and(|u| matches!(u, Use::Ready(_))));
     assert_eq!(
         s.consume_woken("k1", s.generations("k1"), "fp-x", target, t0() + secs(1)),
-        Ok(None)
+        Ok(Use::Missing)
     );
     // Approved again, and then the target changes: the approval is removed,
     // and the waiter is told why.
@@ -2956,7 +2965,7 @@ fn a_woken_one_shot_is_told_the_target_changed_and_otherwise_keeps_its_fallback(
     // A kind with no target is never stale.
     assert_eq!(
         s.consume_woken("k1", s.generations("k1"), "fp-z", None, t0()),
-        Ok(None)
+        Ok(Use::Missing)
     );
 }
 
@@ -2980,7 +2989,7 @@ fn a_woken_request_never_uses_a_grant_given_after_a_clear_it_did_not_see() {
     let at = t0() + secs(2);
     assert!(matches!(
         s.covering_grants("k1", s.generations("k1"), &scope, &required, at),
-        Ok(Some(_))
+        Ok(Use::Ready(_))
     ));
     assert_eq!(
         s.covering_grants("k1", stale, &scope, &required, at),
@@ -3013,8 +3022,7 @@ fn a_woken_one_shot_is_not_used_by_a_request_checked_before_a_clear() {
     // Not used up by the refusal: the request checked after the clear gets it.
     assert!(s
         .consume_woken("k1", s.generations("k1"), "fp-k", target, t0() + secs(1))
-        .unwrap()
-        .is_some());
+        .is_ok_and(|u| matches!(u, Use::Ready(_))));
     // A kind with no target and a vault locked since: refused too.
     let before_lock = s.generations("k1");
     s.clear_all();
@@ -3404,4 +3412,190 @@ fn a_wait_that_ends_in_shutdown_without_an_open_approval_says_so() {
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(err.create_code(), Some("shutting_down"));
+}
+
+// ── "Not before" ──────────────────────────────────────────────────────────────
+
+#[test]
+fn a_grant_approved_for_later_counts_its_minutes_from_then_and_waits_until_it() {
+    let s = store();
+    let k = Ask::new("k1", "https://pve.example.com:8006");
+    let (id, _, _g) = pending_id(k.check(&s, &["a"], &cfg(), t0()));
+    let start = t0() + secs(3600);
+    let (view, grant) = s
+        .approve_not_before(&id, "g-1".into(), 30, Some(start), &dec("alice"), t0())
+        .unwrap();
+    assert_eq!(view.not_before, Some(start));
+    assert_eq!(grant.not_before, Some(start));
+    assert_eq!(
+        grant.expires,
+        start + secs(30 * 60),
+        "the minutes count from not-before"
+    );
+    assert_eq!(grant.to_json()["not_before"], json!(rfc3339(start)));
+
+    // Before it: not run, no new approval, and the answer names the time.
+    match k.check(&s, &["a"], &cfg(), t0() + secs(10)) {
+        Check::NotYet {
+            approval_id,
+            runs_after,
+        } => {
+            assert_eq!(approval_id, id);
+            assert_eq!(runs_after, start);
+        }
+        _ => panic!("not yet"),
+    }
+    assert!(
+        s.list(t0() + secs(10)).0.is_empty(),
+        "no approval was opened"
+    );
+    // At it, and for its minutes: granted, and the attribution names the time.
+    match k.check(&s, &["a"], &cfg(), start) {
+        Check::Granted(by) => assert_eq!(by[0].not_before, Some(start)),
+        _ => panic!("granted"),
+    }
+    assert!(matches!(
+        k.check(&s, &["a"], &cfg(), start + secs(30 * 60 - 1)),
+        Check::Granted(_)
+    ));
+    // Afterwards it has ended, as any grant does: the next request asks again.
+    assert!(matches!(
+        k.check(&s, &["a"], &cfg(), start + secs(30 * 60)),
+        Check::Wait { .. } | Check::Pending { .. }
+    ));
+}
+
+#[test]
+fn a_live_denial_is_told_before_a_later_start_of_another_item() {
+    let s = store();
+    let k = Ask::new("k1", "https://pve.example.com:8006");
+    let (id, _, _g) = pending_id(k.check(&s, &["a"], &cfg(), t0()));
+    let start = t0() + secs(3600);
+    s.approve_not_before(&id, "g-1".into(), 30, Some(start), &dec("alice"), t0())
+        .unwrap();
+    // A human denies `b`.
+    let (idb, _, _g) = pending_id(k.check(&s, &["b"], &cfg(), t0() + secs(1)));
+    s.deny(&idb, Duration::from_secs(600), t0() + secs(2))
+        .unwrap();
+    // A request for both is refused as denied, not told to come back later.
+    assert!(matches!(
+        k.check(&s, &["a", "b"], &cfg(), t0() + secs(3)),
+        Check::Denied
+    ));
+    // `a` alone still waits for its start.
+    assert!(matches!(
+        k.check(&s, &["a"], &cfg(), t0() + secs(3)),
+        Check::NotYet { .. }
+    ));
+}
+
+#[test]
+fn a_woken_request_with_a_denied_item_is_missing_not_waiting() {
+    let s = store();
+    let k = Ask::new("k1", "https://pve.example.com:8006");
+    let (id, _, _g) = pending_id(k.check(&s, &["a"], &cfg(), t0()));
+    let start = t0() + secs(3600);
+    s.approve_not_before(&id, "g-1".into(), 30, Some(start), &dec("alice"), t0())
+        .unwrap();
+    let (idb, _, _g) = pending_id(k.check(&s, &["b"], &cfg(), t0() + secs(1)));
+    s.deny(&idb, Duration::from_secs(600), t0() + secs(2))
+        .unwrap();
+    let scope = Scope::Http(k.origin.clone());
+    let at = t0() + secs(3);
+    let covering = |items: &[&str]| {
+        s.covering_grants("k1", s.generations("k1"), &scope, &req(items), at)
+            .unwrap()
+    };
+    // `b` is denied: the fallback must see it, so this is not "not yet".
+    assert!(matches!(covering(&["a", "b"]), Use::Missing));
+    // Without the denied item it waits for the start.
+    assert!(matches!(covering(&["a"]), Use::NotYet { .. }));
+}
+
+#[test]
+fn a_time_in_the_past_is_no_wait() {
+    let s = store();
+    let k = Ask::new("k1", "https://pve.example.com:8006");
+    let (id, _, _g) = pending_id(k.check(&s, &["a"], &cfg(), t0()));
+    let (_, grant) = s
+        .approve_not_before(&id, "g-1".into(), 5, Some(t0() - secs(30)), &dec("a"), t0())
+        .unwrap();
+    assert_eq!(grant.not_before, None);
+    assert_eq!(grant.expires, t0() + secs(300));
+}
+
+#[test]
+fn a_one_shot_approved_for_later_is_kept_until_then_and_its_usual_lifetime_after() {
+    let s = store();
+    let (id, _, _g) = pending_id(check_create(&s, "k1", "fp-a", &cfg(), t0()));
+    let start = t0() + secs(3600);
+    let view = s
+        .approve_create_not_before(
+            &id,
+            Duration::from_secs(600),
+            Some(start),
+            &dec("bob"),
+            t0(),
+        )
+        .unwrap();
+    assert_eq!(view.not_before, Some(start));
+
+    // Before the time: kept, not used, the answer names the time.
+    match s.lock().consume_create("k1", "fp-a", t0() + secs(10)) {
+        Use::NotYet {
+            approval_id,
+            runs_after,
+        } => {
+            assert_eq!(approval_id, id);
+            assert_eq!(runs_after, start);
+        }
+        _ => panic!("not yet"),
+    }
+    // A request that asks again is told the same and opens nothing.
+    assert!(matches!(
+        check_create(&s, "k1", "fp-a", &cfg(), t0() + secs(20)),
+        Check::NotYet { .. }
+    ));
+    // The approval of another operation is not affected.
+    assert!(!matches!(
+        check_create(&s, "k1", "fp-other", &cfg(), t0() + secs(20)),
+        Check::NotYet { .. }
+    ));
+    // At the time it is used, once, and names it.
+    match s.lock().consume_create("k1", "fp-a", start) {
+        Use::Ready(by) => assert_eq!(by.not_before, Some(start)),
+        _ => panic!("ready"),
+    }
+    assert!(matches!(
+        s.lock().consume_create("k1", "fp-a", start),
+        Use::Missing
+    ));
+
+    // Unused, it ends the usual lifetime (here 600 s) after the time.
+    let (id, _, _g) = pending_id(check_create(&s, "k1", "fp-b", &cfg(), t0()));
+    s.approve_create_not_before(
+        &id,
+        Duration::from_secs(600),
+        Some(start),
+        &dec("bob"),
+        t0(),
+    )
+    .unwrap();
+    assert!(matches!(
+        s.lock().consume_create("k1", "fp-b", start + secs(599)),
+        Use::Ready(_)
+    ));
+    let (id, _, _g) = pending_id(check_create(&s, "k1", "fp-c", &cfg(), t0()));
+    s.approve_create_not_before(
+        &id,
+        Duration::from_secs(600),
+        Some(start),
+        &dec("bob"),
+        t0(),
+    )
+    .unwrap();
+    assert!(matches!(
+        s.lock().consume_create("k1", "fp-c", start + secs(601)),
+        Use::Missing
+    ));
 }

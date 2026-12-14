@@ -23,6 +23,7 @@ fn rule_spec(allow: &str, kind: Kind) -> RuleSpec {
         prepare: Vec::new(),
         bind_file: None,
         makes_bind_file: None,
+        windows: Vec::new(),
     }
 }
 
@@ -35,6 +36,7 @@ fn profile_spec(env: &[(&str, &str)], cwd: Option<&str>) -> ProfileSpec {
         cwd: cwd.map(String::from),
         git_key: None,
         pin_env: PinEnv::default(),
+        windows: Vec::new(),
     }
 }
 

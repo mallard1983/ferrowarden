@@ -15,7 +15,7 @@ use axum::{
     http::HeaderMap,
     Json,
 };
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -55,6 +55,32 @@ pub fn check_minutes(max: u32, minutes: u64) -> FerroResult<u32> {
     }
 }
 
+/// The "not before" of a decision made now: `None` when none was chosen (or
+/// it is no later than now), else the time. Refused, with a message that says
+/// why, when it is more than 24 hours ahead or more than a minute in the past
+/// (`crate::windows::check_not_before`).
+pub fn check_not_before(
+    not_before: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> FerroResult<Option<DateTime<Utc>>> {
+    match not_before {
+        None => Ok(None),
+        Some(nb) => crate::windows::check_not_before(nb, now).map_err(FerroError::InvalidRequest),
+    }
+}
+
+/// Read the `not_before` of a request body: an RFC 3339 time with its offset.
+pub fn parse_not_before(text: &str) -> FerroResult<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|_| {
+            FerroError::InvalidRequest(
+                "`not_before` must be an RFC 3339 time with its offset, such as 2026-12-14T02:30:00-06:00"
+                    .to_string(),
+            )
+        })
+}
+
 /// The store's refusal to approve, as the error the caller sees.
 fn approve_error(e: approvals::ApproveError) -> FerroError {
     match e {
@@ -66,20 +92,23 @@ fn approve_error(e: approvals::ApproveError) -> FerroError {
 // ── The decisions ─────────────────────────────────────────────────────────────
 
 /// Approve the pending approval `id` for `minutes` (already checked with
-/// [`check_minutes`]). Creates the grant, wakes the held requests and emits
-/// `approval_granted`. A second decision on the same approval is
-/// [`FerroError::ApprovalNotPending`] and changes nothing.
+/// [`check_minutes`]), from `not_before` when one was chosen (already checked
+/// with [`check_not_before`]: the grant's minutes count from it). Creates the
+/// grant, wakes the held requests and emits `approval_granted`. A second
+/// decision on the same approval is [`FerroError::ApprovalNotPending`] and
+/// changes nothing.
 pub fn approve(
     state: &AppState,
     caller: Caller<'_>,
     id: &str,
     minutes: u32,
+    not_before: Option<DateTime<Utc>>,
     approver: &str,
 ) -> FerroResult<(PendingView, GrantView)> {
-    let result = approve_inner(state, id, minutes, &decider(caller, approver));
+    let result = approve_inner(state, id, minutes, not_before, &decider(caller, approver));
     match &result {
-        Ok((pending, grant)) => state.events.emit(
-            caller
+        Ok((pending, grant)) => {
+            let mut event = caller
                 .event(Action::ApprovalGranted)
                 .status(200)
                 .key_named(&pending.key_id, &pending.key_name)
@@ -97,8 +126,13 @@ pub fn approve(
                     "max_minutes_credential",
                     pending.max_item.clone().map_or(Value::Null, Value::from),
                 )
-                .detail("grant_expires_at", rfc3339(grant.expires)),
-        ),
+                .detail("grant_expires_at", rfc3339(grant.expires));
+            // The time it was approved for, only when the approver chose one.
+            if let Some(nb) = grant.not_before {
+                event = event.detail("not_before", rfc3339(nb));
+            }
+            state.events.emit(event);
+        }
         Err(e) => state.events.emit(
             caller
                 .event(Action::ApprovalGranted)
@@ -123,6 +157,7 @@ fn approve_inner(
     state: &AppState,
     id: &str,
     minutes: u32,
+    not_before: Option<DateTime<Utc>>,
     by: &approvals::Decider<'_>,
 ) -> FerroResult<(PendingView, GrantView)> {
     if !approvals::valid_id(id) {
@@ -132,7 +167,7 @@ fn approve_inner(
         .ok_or_else(|| FerroError::Internal("no random id for a grant".to_string()))?;
     state
         .approvals
-        .approve(id, grant_id, minutes, by, Utc::now())
+        .approve_not_before(id, grant_id, minutes, not_before, by, Utc::now())
         .map_err(approve_error)
 }
 
@@ -148,13 +183,14 @@ pub fn approve_create(
     state: &AppState,
     caller: Caller<'_>,
     id: &str,
+    not_before: Option<DateTime<Utc>>,
     approver: &str,
 ) -> FerroResult<PendingView> {
     let ttl = Duration::from_secs(state.config.approval.pending_ttl_secs);
     let result = if approvals::valid_id(id) {
         state
             .approvals
-            .approve_create(id, ttl, &decider(caller, approver), Utc::now())
+            .approve_create_not_before(id, ttl, not_before, &decider(caller, approver), Utc::now())
             .map_err(|_| FerroError::ApprovalNotPending)
     } else {
         Err(FerroError::ApprovalNotPending)
@@ -175,6 +211,10 @@ pub fn approve_create(
                     pending.max_item.clone().map_or(Value::Null, Value::from),
                 )
                 .detail_str("approver", approver);
+            // The time it was approved for, only when the approver chose one.
+            if let Some(nb) = pending.not_before {
+                event = event.detail("not_before", rfc3339(nb));
+            }
             // An SSH one-shot names its target, as an SSH grant's approval
             // does (`host` is the target's name).
             if pending.ssh.is_some() {
@@ -290,6 +330,10 @@ pub fn revoke_grant(
 pub struct ApproveBody {
     #[serde(default, deserialize_with = "crate::policy::some_not_null")]
     pub minutes: Option<u64>,
+    /// "Not before": an RFC 3339 time, at most 24 hours ahead. Forwards and
+    /// SSH commands only.
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
+    pub not_before: Option<String>,
     #[serde(default, deserialize_with = "crate::policy::some_not_null")]
     pub approver: Option<String>,
     #[serde(default, deserialize_with = "crate::policy::some_not_null")]
@@ -300,6 +344,7 @@ impl std::fmt::Debug for ApproveBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApproveBody")
             .field("minutes", &self.minutes)
+            .field("not_before", &self.not_before)
             .finish_non_exhaustive()
     }
 }
@@ -554,6 +599,28 @@ pub async fn approve_approval(
     let (Some(approver), Some(code)) = (body.approver.as_deref(), body.code.as_deref()) else {
         return Err(reject(FerroError::ApproverCodeRequired));
     };
+    // "Not before": a forward, a card use or an SSH command may be approved
+    // for a later time; creating or rotating a credential may not. Checked
+    // with the rest of the body, before the code is used.
+    let not_before = match body.not_before.as_deref() {
+        None => None,
+        Some(_)
+            if matches!(
+                kind,
+                Some(approvals::ApprovalKind::Create | approvals::ApprovalKind::Rotate)
+            ) =>
+        {
+            return Err(reject(FerroError::InvalidRequest(
+                "an approval to create or rotate a credential cannot wait for a later time: \
+                 send no `not_before`"
+                    .to_string(),
+            )));
+        }
+        // An approval that is not open fails as not pending, whatever was sent.
+        Some(_) if kind.is_none() => None,
+        Some(text) => check_not_before(Some(parse_not_before(text).map_err(reject)?), Utc::now())
+            .map_err(reject)?,
+    };
     let plan = match kind {
         Some(
             one_shot @ (approvals::ApprovalKind::Create
@@ -611,37 +678,58 @@ pub async fn approve_approval(
     };
     // The body is right: now the code, which is used up by this.
     verify_approver_code(&state, caller, &id, approver, code).await?;
+    // `not_before` is in the answer only when the approver chose one.
+    let with_when = |mut body: serde_json::Value, when: Option<String>| {
+        if let (Some(when), Some(map)) = (when, body.as_object_mut()) {
+            map.insert("not_before".to_string(), json!(when));
+        }
+        body
+    };
     match plan {
         Plan::Once(kind) => {
-            approve_create(&state, caller, &id, approver)?;
-            Ok(Json(match kind {
-                approvals::ApprovalKind::Forward => json!({
-                    "status": "approved",
-                    "kind": "forward",
-                    "one_shot": true,
-                    "max_minutes": 0,
-                }),
-                approvals::ApprovalKind::SshExec => json!({
-                    "status": "approved",
-                    "kind": "ssh_exec",
-                    "one_shot": true,
-                    "max_minutes": 0,
-                }),
-                other => json!({ "status": "approved", "kind": other.as_str() }),
-            }))
+            let pending = approve_create(&state, caller, &id, not_before, approver)?;
+            // From the stored decision: a start that passed while the code
+            // was verified is no wait, and is not reported as one.
+            let when = pending.not_before.map(rfc3339);
+            Ok(Json(with_when(
+                match kind {
+                    approvals::ApprovalKind::Forward => json!({
+                        "status": "approved",
+                        "kind": "forward",
+                        "one_shot": true,
+                        "max_minutes": 0,
+                    }),
+                    approvals::ApprovalKind::SshExec => json!({
+                        "status": "approved",
+                        "kind": "ssh_exec",
+                        "one_shot": true,
+                        "max_minutes": 0,
+                    }),
+                    approvals::ApprovalKind::CardUse => json!({
+                        "status": "approved",
+                        "kind": "card_use",
+                    }),
+                    other => json!({ "status": "approved", "kind": other.as_str() }),
+                },
+                when,
+            )))
         }
         Plan::Grant { minutes } => {
-            let (pending, grant) = approve(&state, caller, &id, minutes, approver)?;
-            Ok(Json(json!({
-                "status": "approved",
-                "kind": pending.kind.as_str(),
-                "minutes": minutes,
-                // The cap the store applied, as the approval stood when it was
-                // decided (a request that came in while the code was verified
-                // can have lowered it), not the one read before.
-                "max_minutes": pending.max_minutes,
-                "grant": grant.to_json(),
-            })))
+            let (pending, grant) = approve(&state, caller, &id, minutes, not_before, approver)?;
+            let when = grant.not_before.map(rfc3339);
+            Ok(Json(with_when(
+                json!({
+                    "status": "approved",
+                    "kind": pending.kind.as_str(),
+                    "minutes": minutes,
+                    // The cap the store applied, as the approval stood when it was
+                    // decided (a request that came in while the code was verified
+                    // can have lowered it), not the one read before.
+                    "max_minutes": pending.max_minutes,
+                    "grant": grant.to_json(),
+                }),
+                when,
+            )))
         }
     }
 }

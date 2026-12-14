@@ -3889,3 +3889,110 @@ async fn a_grant_page_has_no_plan_and_a_command_without_one_shows_none() {
     let r = b.get(&h, &format!("/ui/approvals/{id}")).await;
     assert!(r.body.contains("Command as sent") && !r.body.contains("Plan output"));
 }
+
+// ── Approve: "not before" ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_form_takes_a_not_before_in_the_configured_zone_and_bounds_it() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let csrf = detail_csrf(&mut b, &h, &id).await;
+    let path = format!("/ui/approvals/{id}/approve");
+    // The page offers the field and names the zone.
+    let page = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert!(page.body.contains("name=\"not_before\""), "{}", page.body);
+    assert!(page.body.contains("UTC"), "{}", page.body);
+
+    let at = |d: chrono::Duration| {
+        (chrono::Utc::now() + d)
+            .format("%Y-%m-%dT%H:%M")
+            .to_string()
+    };
+    // More than a day ahead, in the past, or not a time: refused, decided not.
+    for bad in [
+        at(chrono::Duration::hours(25)),
+        at(-chrono::Duration::hours(1)),
+        "soon".to_string(),
+    ] {
+        let r = b
+            .post(
+                &h,
+                &path,
+                &[("csrf", &csrf), ("preset", "15"), ("not_before", &bad)],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}\n{}", r.body);
+        assert_eq!(counts(&h), (1, 0), "{bad}");
+    }
+    // Three hours ahead: a grant that starts then and counts from it.
+    let when = at(chrono::Duration::hours(3));
+    let r = b
+        .post(
+            &h,
+            &path,
+            &[("csrf", &csrf), ("preset", "15"), ("not_before", &when)],
+        )
+        .await;
+    assert_eq!(r.location(), "/ui/approvals?m=approved", "{}", r.body);
+    let grant = &h.app.approvals.list(chrono::Utc::now()).1[0];
+    let start = grant.not_before.expect("a start");
+    assert_eq!(start.format("%Y-%m-%dT%H:%M").to_string(), when);
+    assert_eq!(grant.expires - start, chrono::Duration::minutes(15));
+}
+
+#[tokio::test]
+async fn a_not_before_typed_is_kept_when_the_form_is_shown_again_after_an_error() {
+    let h = harness(full_opts()).await;
+    let mut b = signed_in(&h).await;
+    let id = open_approval(&h, "agent-a", &["pve_root"], URL);
+    let csrf = detail_csrf(&mut b, &h, &id).await;
+    let when = (chrono::Utc::now() + chrono::Duration::hours(3))
+        .format("%Y-%m-%dT%H:%M")
+        .to_string();
+    // A good time with a length that is refused: the page comes back with the
+    // time still in the field, so correcting the length does not drop it.
+    let r = b
+        .post(
+            &h,
+            &format!("/ui/approvals/{id}/approve"),
+            &[("csrf", &csrf), ("minutes", "0"), ("not_before", &when)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        r.body.contains(&format!("value=\"{when}\"")),
+        "the time is kept: {}",
+        r.body
+    );
+    assert_eq!(counts(&h), (1, 0));
+    // A first visit has none.
+    let page = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    assert!(page.body.contains("value=\"\""), "{}", page.body);
+
+    // The link page keeps it after a wrong code, too.
+    let secret = enrol_approver(&h, "alice");
+    let mut anon = Browser::new();
+    let link = link_page(&h, &mut anon, &id).await;
+    let token = link_token(&link);
+    let wrong = wrong_code(&secret);
+    let r = anon
+        .post(
+            &h,
+            &format!("/ui/approve/{id}/approve"),
+            &[
+                ("token", &token),
+                ("approver", "alice"),
+                ("code", &wrong),
+                ("preset", "15"),
+                ("not_before", &when),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(
+        r.body.contains(&format!("value=\"{when}\"")),
+        "the time is kept: {}",
+        r.body
+    );
+}

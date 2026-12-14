@@ -112,6 +112,9 @@ pub struct InheritedItem {
     pub reasons: Reasons,
     /// The smaller of the stored cap and the current one.
     pub cap: u32,
+    /// The item's `ferrowarden_windows` now: a session is used within them,
+    /// as the item would be.
+    pub windows: crate::windows::ItemWindows,
 }
 
 /// The sources as the vault and the key's policy say now. `Err` holds the
@@ -155,6 +158,7 @@ pub fn inherit(
             id: entry.id.clone(),
             reasons: Reasons::default(),
             cap,
+            windows: entry.windows,
         });
         slot.reasons = union(slot.reasons, union(s.source.reasons, now));
         slot.cap = slot.cap.min(cap);
