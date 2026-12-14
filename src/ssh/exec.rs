@@ -298,10 +298,7 @@ pub fn run_budget() -> Budget {
 /// Add to `out` what the output is scrubbed of for one resolved value: the
 /// value itself when it is exact-scrubbed, and a card number in each of its
 /// written forms.
-pub(super) fn scrub_forms(
-    r: &crate::proxy::substitute::Resolved,
-    out: &mut Vec<Zeroizing<String>>,
-) {
+pub fn scrub_forms(r: &crate::proxy::substitute::Resolved, out: &mut Vec<Zeroizing<String>>) {
     if r.scrub {
         out.push(r.value.clone());
     }

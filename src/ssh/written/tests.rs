@@ -71,19 +71,22 @@ fn a_host_holds_so_many_paths_and_a_known_path_is_always_welcome() {
             .record("h", &record(&format!("/srv/f{i}"), "t", &[]))
             .unwrap();
     }
-    assert_eq!(store.check_room("h", "/srv/new"), Err(WrittenError::Full));
+    assert_eq!(
+        store.check_room("h", "/srv/new", &[]),
+        Err(WrittenError::Full)
+    );
     assert_eq!(
         store.record("h", &record("/srv/new", "t", &[])),
         Err(WrittenError::Full)
     );
     assert_eq!(store.paths_of("h").unwrap().len(), MAX_WRITTEN_PER_HOST);
-    assert_eq!(store.check_room("h", "/srv/f3"), Ok(()));
+    assert_eq!(store.check_room("h", "/srv/f3", &[]), Ok(()));
     assert_eq!(
         store.record("h", &record("/srv/f3", "t", &["z"])).unwrap(),
         Recorded::Again
     );
     // Another host has its own room.
-    assert_eq!(store.check_room("other", "/srv/new"), Ok(()));
+    assert_eq!(store.check_room("other", "/srv/new", &[]), Ok(()));
 }
 
 #[test]
@@ -229,8 +232,35 @@ fn a_full_store_is_found_before_anybody_is_asked_and_a_known_path_still_has_room
         })
         .collect();
     assert_eq!(
-        room(&list, "new-host", "/srv/x"),
+        room(&list, "new-host", "/srv/x", &[]),
         Err(WrittenError::StoreFull)
     );
-    assert_eq!(room(&list, "h7", "/srv/f7"), Ok(()));
+    assert_eq!(room(&list, "h7", "/srv/f7", &[]), Ok(()));
+}
+
+#[test]
+fn a_record_never_drops_a_credential_name_and_one_too_many_is_refused() {
+    let store = WrittenStore::new(None);
+    let names: Vec<String> = (0..MAX_CREDENTIALS).map(|i| format!("c{i:03}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    store.record("h", &record("/srv/a", "t", &refs)).unwrap();
+    // The same names again fit; one more does not, before or at the record.
+    assert_eq!(store.check_room("h", "/srv/a", &names), Ok(()));
+    let more = vec!["extra".to_string()];
+    assert_eq!(
+        store.check_room("h", "/srv/a", &more),
+        Err(WrittenError::TooManyCredentials)
+    );
+    assert_eq!(
+        store.record("h", &record("/srv/a", "t", &["extra"])),
+        Err(WrittenError::TooManyCredentials)
+    );
+    assert_eq!(store.labels_of("h").unwrap().len(), MAX_CREDENTIALS);
+    // A new path with too many names is refused too.
+    let mut many = names.clone();
+    many.push("extra".to_string());
+    assert_eq!(
+        store.check_room("h", "/srv/b", &many),
+        Err(WrittenError::TooManyCredentials)
+    );
 }

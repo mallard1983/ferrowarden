@@ -1383,3 +1383,205 @@ async fn a_real_write_file_approval_and_its_approval_answer_fit_the_spec() {
     let (status, j) = sent.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{j}");
 }
+
+// ── Written values are scrubbed from every run on the host (#18, part c) ─────
+
+/// A fake wrapper that prints a marker then what the test chose to leak: the
+/// value of `app_db` in two forms (raw, and base64), as a program that read
+/// the written file would.
+fn leaking(secret: String) -> impl Fn(&Request) -> Reply + Send + Sync + 'static {
+    move |_| {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
+        let text = format!("plain={secret} b64={encoded}\n");
+        Reply::frames(&[
+            ResponseFrame::stdout(text.as_bytes()),
+            end(ExitStatus::Code(0)),
+        ])
+    }
+}
+
+/// A read run on `wf-read`, a target that never names the credential.
+async fn read_run(w: &Wf) -> (StatusCode, serde_json::Value) {
+    let (status, _, j) = call(
+        &w.app,
+        "POST",
+        "/v1/ssh/exec",
+        &[("x-agent-key", &w.token)],
+        Some(&json!({ "target": "wf-read", "argv": ["ls", "/srv/work"] }).to_string()),
+    )
+    .await;
+    (status, j)
+}
+
+fn record_for(w: &Wf, host: &str, labels: &[&str]) {
+    w.state
+        .ssh_written
+        .record(
+            host,
+            &crate::ssh::written::WrittenRecord {
+                path: format!("{DIR}/{}", labels.join("-").replace(':', "_")),
+                target: "wf-write".to_string(),
+                credentials: labels.iter().map(|l| (*l).to_string()).collect(),
+                at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_value_written_to_the_host_is_scrubbed_from_a_run_that_never_used_it() {
+    // The secret of `app_db` is what the wrapper prints; `wf` made its own, so
+    // the script is set up with a placeholder and the fixture's value is read
+    // back from the vault.
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen = shared.clone();
+    let w = wf(WAIT_SHORT, move |r| {
+        leaking(seen.lock().unwrap().clone())(r)
+    })
+    .await;
+    *shared.lock().unwrap() = w.secret.clone();
+    record_for(&w, HOST, &["app_db"]);
+    let (status, j) = read_run(&w).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let out = j["stdout"].as_str().unwrap();
+    assert!(!out.contains(&w.secret), "the value came back");
+    {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(w.secret.as_bytes());
+        assert!(!out.contains(&encoded), "an encoded form came back");
+    }
+    assert!(out.starts_with("plain=[REDACTED] b64="), "{out}");
+    let e = events_of(&w.state, "ssh_exec").remove(0);
+    assert_eq!(e["ferrowarden"]["details"]["written_scrubbed"], 1);
+    assert!(e["ferrowarden"]["details"].get("written_skipped").is_none());
+    assert!(!e.to_string().contains(&w.secret));
+}
+
+#[tokio::test]
+async fn a_value_written_to_another_host_is_not_scrubbed_and_not_fetched() {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen = shared.clone();
+    let w = wf(WAIT_SHORT, move |r| {
+        leaking(seen.lock().unwrap().clone())(r)
+    })
+    .await;
+    *shared.lock().unwrap() = w.secret.clone();
+    record_for(&w, "other.lab", &["app_db"]);
+    let reads = fake(&w.state).value_reads();
+    let (status, j) = read_run(&w).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert!(
+        j["stdout"].as_str().unwrap().starts_with("plain="),
+        "the run was scrubbed of a value of another host"
+    );
+    assert!(!j["stdout"]
+        .as_str()
+        .unwrap()
+        .starts_with("plain=[REDACTED]"));
+    assert_eq!(fake(&w.state).value_reads(), reads, "nothing was fetched");
+    let e = events_of(&w.state, "ssh_exec").remove(0);
+    assert_eq!(e["ferrowarden"]["details"]["written_scrubbed"], 0);
+}
+
+#[tokio::test]
+async fn an_item_that_is_gone_is_skipped_and_the_run_goes_ahead() {
+    let w = wf(WAIT_SHORT, ok_reply).await;
+    record_for(&w, HOST, &["deleted_item"]);
+    let (status, j) = read_run(&w).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let e = events_of(&w.state, "ssh_exec").remove(0);
+    assert_eq!(e["ferrowarden"]["details"]["written_scrubbed"], 0);
+    assert_eq!(e["ferrowarden"]["details"]["written_skipped"], 1);
+    assert_eq!(w.requests().len(), 1, "the run went ahead");
+}
+
+#[tokio::test]
+async fn an_item_that_cannot_be_resolved_refuses_the_run_and_names_the_host() {
+    for (case, labels, ambiguous) in [(0, vec!["app_db:totp"], false), (1, vec!["app_db"], true)] {
+        let w = wf(WAIT_SHORT, ok_reply).await;
+        record_for(&w, HOST, &labels);
+        if ambiguous {
+            let mut creds = w.state.credentials.write().await;
+            let mut twice = creds.get("app_db").unwrap().clone();
+            twice.push(CredentialEntry::login("d9", &["ssh://wf-write"]));
+            creds.insert("app_db".into(), twice);
+        }
+        let (status, j) = read_run(&w).await;
+        assert_eq!(
+            (status, j["code"].as_str()),
+            (StatusCode::BAD_GATEWAY, Some("ssh_failed")),
+            "case {case}: {j}"
+        );
+        assert!(j["error"].as_str().unwrap().contains(HOST), "case {case}");
+        assert!(!j.to_string().contains(&w.secret), "case {case}");
+        assert!(w.requests().is_empty(), "case {case}: the run went ahead");
+    }
+}
+
+#[tokio::test]
+async fn a_locked_vault_refuses_what_scrubbing_needs() {
+    let w = wf(WAIT_SHORT, ok_reply).await;
+    record_for(&w, HOST, &["app_db"]);
+    w.state.set_locked("test").await;
+    let refused = crate::api::ssh_exec::written_scrub(&w.state, HOST).await;
+    assert!(matches!(
+        refused,
+        Err(crate::error::FerroError::VaultLocked)
+    ));
+    // Nothing recorded for a host: nothing needs the vault.
+    let none = crate::api::ssh_exec::written_scrub(&w.state, "unrecorded.lab")
+        .await
+        .unwrap();
+    assert_eq!((none.scrubbed, none.skipped, none.values.len()), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_request_refused_before_the_gate_fetches_nothing_for_scrubbing() {
+    let w = wf(WAIT_SHORT, ok_reply).await;
+    record_for(&w, HOST, &["app_db"]);
+    let (status, _, j) = call(
+        &w.app,
+        "POST",
+        "/v1/ssh/exec",
+        &[("x-agent-key", &w.token)],
+        Some(&json!({ "target": "wf-read", "argv": ["rm", "/srv/x"] }).to_string()),
+    )
+    .await;
+    assert!(status.is_client_error(), "{j}");
+    assert_eq!(fake(&w.state).value_reads(), 0);
+    assert!(w.requests().is_empty());
+}
+
+/// A card written to the host turns the card filter on for every run there:
+/// a security code or an expiry the run prints is withheld by its shape,
+/// whatever its value, as for a run that uses a card itself.
+#[tokio::test]
+async fn a_card_written_to_the_host_puts_the_card_filter_on_every_run_there() {
+    let w = wf(WAIT_SHORT, |_| {
+        Reply::frames(&[
+            ResponseFrame::stdout(b"cvv=987 exp_month=07\n"),
+            end(ExitStatus::Code(0)),
+        ])
+    })
+    .await;
+    // Before any card is written, the same output is left as it is.
+    let (status, j) = read_run(&w).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert!(j["stdout"].as_str().unwrap().contains("cvv=987"), "{j}");
+    {
+        let mut creds = w.state.credentials.write().await;
+        creds.insert(
+            "pay".into(),
+            vec![CredentialEntry::card("pc1", &["ssh://wf-write"])],
+        );
+        fake(&w.state).show(&creds);
+    }
+    fake(&w.state).set_value("pc1", "number", &crate::test_values::random_card_number());
+    fake(&w.state).set_value("pc1", "code", &crate::test_values::random_card_code());
+    record_for(&w, HOST, &["pay:number", "pay:code"]);
+    let (status, j) = read_run(&w).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let out = j["stdout"].as_str().unwrap();
+    assert!(!out.contains("987"), "{out}");
+}

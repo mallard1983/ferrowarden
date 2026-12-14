@@ -350,9 +350,10 @@ async fn admit(
 
     // Room for one more path on the host, before anybody is asked.
     let (host, path) = (target.host.to_ascii_lowercase(), payload.path.clone());
+    let labels: Vec<String> = placeholders.iter().map(Placeholder::label).collect();
     state
         .ssh_written
-        .blocking(move |s| s.check_room(&host, &path))
+        .blocking(move |s| s.check_room(&host, &path, &labels))
         .await
         .map_err(|e| written_error(&e, &target))?;
 
@@ -628,6 +629,11 @@ fn written_error(e: &WrittenError, target: &Target) -> FerroError {
             "The host of SSH target {} has as many written paths as it may ({})",
             target.name,
             crate::ssh::written::MAX_WRITTEN_PER_HOST
+        )),
+        WrittenError::TooManyCredentials => FerroError::SshWriteLimit(format!(
+            "The path would be recorded with more than {} credentials on the host of SSH target {}: every one is kept, to be scrubbed from later output",
+            crate::ssh::written::MAX_CREDENTIALS,
+            target.name
         )),
         WrittenError::StoreFull => FerroError::SshWriteLimit(
             "Ferrowarden has as many written paths, over all hosts, as it may".to_string(),

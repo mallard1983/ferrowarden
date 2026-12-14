@@ -351,7 +351,15 @@ It never holds stdin, environment values or output. `ssh_write_file` records the
 - **The whole template is shown to the approver**, in the approval page, the approve link and the admin API (at most 1 MiB, as the request already is); the notification carries no template and points to the page. An approval never covers text nobody could see.
 - **The installer's `install_unavailable`** (missing, `sudo` refused, or ended without an answer) is `ssh_write_unknown`, not unavailable: it may have replaced the file before it ended.
 - **Held commands and new written paths**: a command that waited for its approval runs with the target as looked up after the gate (same version, newest written paths) and its argv is checked against those paths again. A run whose protected list was taken just before a concurrent write records a new path is protected by the file system, not by the list: the installed file is `root` `0600`, or `0640` with a group no run user holds, so that run cannot open it; the list is the second layer.
-- **Not in this part**: removing the written file's content from later command output (part c).
+
+## As built (#18, part c: scrubbing the written values)
+
+Every run's output is scrubbed of the values behind the credential names recorded for the files written on its host (`WrittenStore::labels_of`), whether or not the run used them. Decided with the owner:
+
+- **Current values, nothing stored.** The values are read from the vault at each run (after the approval gate, with the other fetches); no old value and no hash is kept. The gap: an item changed in the vault after the write is no longer scrubbed by its old value until the file is written again.
+- **Fail closed, with one exception.** A locked vault, an unreadable store, or an item that cannot be read or resolved (ambiguous, re-prompt, a field it no longer has, a failed fetch) refuses the run (`ssh_failed`, naming the host, nothing run). An item that is gone from the credential map is skipped with a warning (its name only), so a deleted item cannot block the host for ever.
+- The values are never sent to the host: they only scrub output, so the agent key's policy and the approval gate do not apply to them. A request refused before the gate fetches nothing, as before.
+- The event has `written_scrubbed` and, when some were skipped, `written_skipped`: numbers only. `write-file` returns no host output, so it scrubs nothing.
 
 ## Out of scope for v0.5.0
 

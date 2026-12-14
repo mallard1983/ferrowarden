@@ -83,6 +83,20 @@
 //!     next request that applies it. A one-shot approval is used up by the
 //!     request that passed the gate with it, whatever the run then does.
 //!
+//! Written values (#18, part c). Every value Ferrowarden wrote into a file on
+//! the target's host through `write-file` is scrubbed from the output of every
+//! run on that host, whether or not the run used it: after the gate, with the
+//! values of stdin and the environment, the credentials recorded for the host's
+//! written paths ([`crate::ssh::written::WrittenStore::labels_of`]) are read
+//! from the vault (their **current** values: nothing old is kept, so an item
+//! changed after the write is not scrubbed by its old value until the file is
+//! written again) and added to what the output is scrubbed of. They are never
+//! sent to the host, so the agent key's policy and the approval gate do not
+//! apply to them. A vault that is locked, or an item that cannot be read or
+//! resolved, refuses the run (`ssh_failed`, naming the host); an item that is
+//! gone from the credential map is skipped with a warning. The event has
+//! `written_scrubbed` (how many) and `written_skipped`, never a value.
+//!
 //! Until the gate no value is fetched and the vault is not asked for the
 //! target's SSH key at any step, which is why a request refused before it
 //! never touches either: step 10 reads the credential map, the metadata
@@ -250,6 +264,11 @@ struct Audit {
     /// Which shape the approval is (`one_shot` or `grant`), once the gate
     /// ran.
     shape: Option<&'static str>,
+    /// How many credentials of files written on the host had their values
+    /// scrubbed from the output, and how many recorded ones were skipped
+    /// because the item is gone from the credential map: numbers only.
+    written_scrubbed: Option<usize>,
+    written_skipped: Option<usize>,
 }
 
 /// POST /v1/ssh/exec
@@ -632,6 +651,12 @@ async fn admit(
         _ => None,
     };
 
+    // Every value Ferrowarden wrote into a protected file of this host is
+    // scrubbed from the output, whether or not this run used it.
+    let written = written_scrub(state, &target.host).await?;
+    audit.written_scrubbed = Some(written.scrubbed);
+    audit.written_skipped = Some(written.skipped);
+
     let matched = audit
         .rule
         .as_ref()
@@ -665,9 +690,11 @@ async fn admit(
     })?;
     // The values are in the request now (and in `scrub`, for the output).
     drop(values);
+    let mut scrub = scrub;
+    scrub.extend(written.values);
 
     let options = Options {
-        card: !fields.cards.is_empty(),
+        card: !fields.cards.is_empty() || written.card,
         ..Options::new(
             state.config.crypto.ssh(),
             Duration::from_secs(timeout),
@@ -679,6 +706,114 @@ async fn admit(
     // applies it. Nothing is recorded for a run that returned no hash.
     state.plans.record(&target, matched, &outcome, Utc::now());
     Ok(outcome)
+}
+
+/// What a run's output is also scrubbed of: the current values of the
+/// credentials of every file `write-file` has written on the host.
+pub(super) struct WrittenScrub {
+    pub(super) values: Vec<Zeroizing<String>>,
+    /// Credentials whose values are in `values`.
+    pub(super) scrubbed: usize,
+    /// Recorded credentials whose item is no longer in the credential map.
+    pub(super) skipped: usize,
+    /// One of them is a payment card: the run's output gets the card filter.
+    pub(super) card: bool,
+}
+
+/// The values behind the credential labels recorded for files written on
+/// `host`, in every form an exec value is scrubbed in. They are never sent
+/// anywhere: they only scrub output, so neither the agent key's policy nor
+/// the approval gate applies to them. Fail closed: a vault that is locked, a
+/// store that cannot be read, or an item that cannot be resolved or read
+/// refuses the run (naming the host, never a value). An item that is gone from
+/// the credential map is skipped, with a warning naming it, so that a deleted
+/// item cannot block the host for ever. The values are the vault's current
+/// ones: an item changed after the write is not scrubbed by its old value.
+pub(super) async fn written_scrub(state: &Arc<AppState>, host: &str) -> FerroResult<WrittenScrub> {
+    let host = host.to_ascii_lowercase();
+    let refuse = |why: &str| {
+        FerroError::SshFailed(format!(
+            "the values written to files on host {host} could not be read ({why}), so the output could not be scrubbed of them. Nothing ran"
+        ))
+    };
+    let labels = {
+        let host = host.clone();
+        state
+            .ssh_written
+            .blocking(move |s| s.labels_of(&host))
+            .await
+            .map_err(|_| refuse("the list of written paths cannot be used"))?
+    };
+    if labels.is_empty() {
+        return Ok(WrittenScrub {
+            values: Vec::new(),
+            scrubbed: 0,
+            skipped: 0,
+            card: false,
+        });
+    }
+    if state.is_locked().await {
+        return Err(FerroError::VaultLocked);
+    }
+    let mut wanted: BTreeSet<Placeholder> = BTreeSet::new();
+    for label in &labels {
+        let mut used = Collected::default();
+        placeholder::collect(&format!("{{{{vault:{label}}}}}"), &mut used)
+            .map_err(|_| refuse("a recorded credential name is not valid"))?;
+        wanted.extend(used.vault);
+    }
+    let mut skipped_items: BTreeSet<String> = BTreeSet::new();
+    let plan = {
+        let credentials = state.credentials.read().await;
+        let mut present = BTreeSet::new();
+        for p in wanted {
+            if credentials.get(&p.item).is_none_or(Vec::is_empty) {
+                skipped_items.insert(p.item.clone());
+            } else {
+                present.insert(p);
+            }
+        }
+        check_credentials_for_ssh(&present, &credentials, &host)
+            .map_err(|_| refuse("an item cannot be resolved"))?
+    };
+    for item in &skipped_items {
+        tracing::warn!(
+            item = %item,
+            "a credential written to a file on host {host} is no longer in the vault: its value is not scrubbed"
+        );
+    }
+    let values = match fetch_credentials(&plan, &*state.vault).await {
+        Ok(v) => v,
+        Err(e @ FerroError::VaultLocked) => return Err(e),
+        // The agent did not name these credentials, and may not be allowed
+        // them: the refusal names the host, never the item. The map is
+        // refreshed, as for any changed credential, so the next run reads
+        // the vault as it is.
+        Err(FerroError::CredentialChanged(_)) => {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _ = crate::vault::refresh::refresh_credentials(&state).await;
+            });
+            return Err(refuse(
+                "an item changed in the vault: send the request again",
+            ));
+        }
+        Err(_) => return Err(refuse("an item could not be fetched")),
+    };
+    let mut scrub = Vec::new();
+    for r in values.values() {
+        crate::ssh::exec::scrub_forms(r, &mut scrub);
+    }
+    // A card's security code and expiry are kept out of output by their
+    // shape, not only by value: a card written to the host turns that filter
+    // on for every run there, as a card the run uses does.
+    let card = !plan.card_uses().is_empty();
+    Ok(WrittenScrub {
+        values: scrub,
+        scrubbed: values.len(),
+        skipped: skipped_items.len(),
+        card,
+    })
 }
 
 /// The latest plan recorded for `path` on the target's host and port, if the
@@ -1086,6 +1221,13 @@ fn event(
     // The plan the request was bound to: its hash, never its output or path.
     if let Some(hash) = &audit.bind_file_sha384 {
         event = event.detail_str("bind_file_sha384", hash);
+    }
+    // How many written credentials the output was scrubbed of (numbers only).
+    if let Some(n) = audit.written_scrubbed {
+        event = event.detail("written_scrubbed", n);
+    }
+    if let Some(n) = audit.written_skipped.filter(|n| *n > 0) {
+        event = event.detail("written_skipped", n);
     }
     // The decisions it got through on, within half of what is left.
     if !by.is_empty() {

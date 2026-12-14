@@ -1199,4 +1199,36 @@ async fn a_file_is_written_by_the_installer_with_the_value_and_is_protected_afte
         (403, Some("ssh_path_protected")),
         "{j}"
     );
+
+    // Scrubbed after: a read run on the read target of the same host, which
+    // never names the credential, prints a value it was handed as a literal
+    // (so the program can leak it however it learned it), and the answer has
+    // it redacted: every value written to a file of the host is scrubbed from
+    // every run there.
+    let reader = format!("e2e-scrub-{}", unique());
+    env.target(
+        &reader,
+        false,
+        json!([{ "allow": "cat", "kind": "read", "stdin": true, "profile": "p" }]),
+        json!({ "profiles": { "p": { "cwd": WORK } } }),
+    )
+    .await;
+    let (status, j, id) = env
+        .exec(&json!({ "target": reader, "argv": ["cat"], "stdin": format!("{value}\n") }))
+        .await;
+    // No response in a message here: if the scrub failed, it holds the value.
+    assert_eq!(status, 200, "the run failed");
+    assert!(
+        j["stdout"] == "[REDACTED]\n",
+        "stdout is not the redacted value"
+    );
+    assert!(!j.to_string().contains(&value), "the value came back");
+    let e = env.ssh_event(&id).await;
+    assert!(!e.to_string().contains(&value), "the value is in the event");
+    assert!(
+        e["ferrowarden"]["details"]["written_scrubbed"]
+            .as_u64()
+            .is_some_and(|n| n >= 1),
+        "the event does not count the written credential"
+    );
 }
