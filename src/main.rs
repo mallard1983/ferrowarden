@@ -20,6 +20,7 @@ mod notify;
 mod pki;
 mod policy;
 mod proxy;
+mod redact;
 mod reminders;
 mod rotate;
 mod secret_buf;

@@ -97,6 +97,15 @@
 //! gone from the credential map is skipped with a warning. The event has
 //! `written_scrubbed` (how many) and `written_skipped`, never a value.
 //!
+//! **Redaction rules** (#101, [`crate::redact`]): the `ferrowarden_redact` of
+//! every item the run uses (the target's key, the profile's git key, the
+//! placeholders of stdin and of the profile's `env`) and the profile's own
+//! `redact` all apply to the output, after the exact-value scrubbing and the
+//! general patterns and before the cut to the response limit. An item whose
+//! field cannot be used is refused (`403` `credential_redact_invalid`) with the
+//! windows, before the approval decision; the event has `redact_rules` (how
+//! many), never a rule.
+//!
 //! Until the gate no value is fetched and the vault is not asked for the
 //! target's SSH key at any step, which is why a request refused before it
 //! never touches either: step 10 reads the credential map, the metadata
@@ -150,6 +159,7 @@ use crate::proxy::substitute::{
     check_credentials_for_ssh, fetch_credentials, ResolvedValues, SSH_KEY_NOT_A_PLACEHOLDER,
 };
 use crate::proxy::CredentialPlan;
+use crate::redact::{ItemRedact, RedactSet};
 use crate::ssh::approval::{self, Decision};
 use crate::ssh::exec::{
     run_budget, run_guarded, secrets_of, substitute_stdin, ExecOutcome, Options,
@@ -270,6 +280,9 @@ struct Audit {
     /// because the item is gone from the credential map: numbers only.
     written_scrubbed: Option<usize>,
     written_skipped: Option<usize>,
+    /// How many redaction rules (items and profile) applied to the output: a
+    /// number, never a rule.
+    redact_rules: Option<usize>,
 }
 
 /// POST /v1/ssh/exec
@@ -718,8 +731,17 @@ async fn admit(
     let mut scrub = scrub;
     scrub.extend(written.values);
 
+    // The rules of every item the run used (the key, the git key, stdin and
+    // the profile's values) and of the profile.
+    let redact = fields.redact_set(
+        profile_name
+            .as_deref()
+            .and_then(|name| target.profiles.get(name)),
+    );
+    audit.redact_rules = Some(redact.rule_count());
     let options = Options {
         card: !fields.cards.is_empty() || written.card,
+        redact,
         ..Options::new(
             state.config.crypto.ssh(),
             Duration::from_secs(timeout),
@@ -971,7 +993,7 @@ pub(super) async fn approval_fields_bound(
         key.approval_required,
         key.max_grant_minutes(global),
         key.id,
-        key.windows,
+        (key.windows, key.redact.clone()),
     );
     fields.keep_key(&credentials, &target.key);
     for p in stdin {
@@ -1032,7 +1054,7 @@ pub(super) async fn approval_fields_bound(
             key.approval_required,
             key.max_grant_minutes(global),
             key.id,
-            key.windows,
+            (key.windows, key.redact.clone()),
         );
         fields.keep_key(&credentials, item);
     }
@@ -1054,6 +1076,9 @@ pub(super) struct Fields {
     /// Item name -> its `ferrowarden_windows` (the stricter reading of a name
     /// used twice: an unreadable one wins).
     pub(super) windows: BTreeMap<String, ItemWindows>,
+    /// Item name -> its `ferrowarden_redact` (a name used twice keeps the
+    /// first reading; the ids are the same item).
+    pub(super) redact: BTreeMap<String, ItemRedact>,
     /// The card items of stdin and of the profile: each needs approval on
     /// every use, and has a cap of `0` here, so the request is a one-shot.
     pub(super) cards: BTreeSet<String>,
@@ -1077,6 +1102,7 @@ impl Fields {
             && self.caps == other.caps
             && self.ids == other.ids
             && self.windows == other.windows
+            && self.redact == other.redact
             && self.cards == other.cards
     }
 
@@ -1104,7 +1130,7 @@ impl Fields {
             entry.approval_required,
             cap,
             entry.id.clone(),
-            entry.windows,
+            (entry.windows, entry.redact.clone()),
         );
     }
 
@@ -1115,9 +1141,10 @@ impl Fields {
         approval_required: bool,
         cap: u32,
         id: String,
-        windows: ItemWindows,
+        (windows, redact): (ItemWindows, ItemRedact),
     ) {
         self.windows.entry(item.to_string()).or_insert(windows);
+        self.redact.entry(item.to_string()).or_insert(redact);
         *self.approval.entry(item.to_string()).or_insert(false) |= approval_required;
         self.caps
             .entry(item.to_string())
@@ -1141,7 +1168,30 @@ pub(super) fn check_windows(
     git_key: Option<&str>,
     fields: &Fields,
 ) -> FerroResult<()> {
-    check_windows_of(state, target, rule, profile, git_key, &fields.windows)
+    check_windows_of(
+        state,
+        target,
+        rule,
+        profile,
+        git_key,
+        (&fields.windows, &fields.redact),
+    )
+}
+
+impl Fields {
+    /// The redaction rules of everything a matched request is under: every
+    /// item it uses and the profile. All of them apply to the output.
+    pub(super) fn redact_set(
+        &self,
+        profile: Option<&crate::ssh::profiles::ExecProfile>,
+    ) -> RedactSet {
+        RedactSet::union(
+            self.redact
+                .values()
+                .filter_map(ItemRedact::rules)
+                .chain(profile.map(|p| p.redact())),
+        )
+    }
 }
 
 /// [`check_windows`] with the windows of the items as the credential map has
@@ -1159,19 +1209,32 @@ pub(super) async fn check_windows_live(
     fields: &Fields,
 ) -> FerroResult<()> {
     let mut windows = fields.windows.clone();
+    let mut redact = fields.redact.clone();
     {
         let creds = state.credentials.read().await;
         for (name, id) in &fields.ids {
             let live = creds
                 .get(name)
-                .and_then(|entries| entries.iter().find(|e| &e.id == id))
-                .map(|e| e.windows);
+                .and_then(|entries| entries.iter().find(|e| &e.id == id));
             if let Some(live) = live {
-                windows.insert(name.clone(), live);
+                // Rules changed since the run was set up are not the rules
+                // its output is being redacted with: nothing is sent, and
+                // the request sent again picks the new ones up.
+                if fields.redact.get(name).is_some_and(|r| *r != live.redact) {
+                    return Err(FerroError::CredentialChanged(match name {
+                        n if *n == target.key => format!("the key of SSH target {}", target.name),
+                        n if Some(n.as_str()) == git_key => {
+                            format!("the git key of SSH target {}", target.name)
+                        }
+                        n => n.clone(),
+                    }));
+                }
+                windows.insert(name.clone(), live.windows);
+                redact.insert(name.clone(), live.redact.clone());
             }
         }
     }
-    check_windows_of(state, target, rule, profile, git_key, &windows)
+    check_windows_of(state, target, rule, profile, git_key, (&windows, &redact))
 }
 
 fn check_windows_of(
@@ -1180,12 +1243,14 @@ fn check_windows_of(
     rule: Option<usize>,
     profile: Option<&str>,
     git_key: Option<&str>,
-    item_windows: &BTreeMap<String, ItemWindows>,
+    (item_windows, item_redact): (
+        &BTreeMap<String, ItemWindows>,
+        &BTreeMap<String, ItemRedact>,
+    ),
 ) -> FerroResult<()> {
-    let mut restrictions = Vec::new();
-    for (item, windows) in item_windows {
-        // The keys are named by what they are the key of, never by item.
-        let by = if *item == target.key {
+    // The keys are named by what they are the key of, never by item.
+    let named = |item: &String| {
+        if *item == target.key {
             format!("the key of SSH target {}", target.name)
         } else if Some(item.as_str()) == git_key {
             format!(
@@ -1195,8 +1260,16 @@ fn check_windows_of(
             )
         } else {
             format!("credential {item}")
-        };
-        restrictions.extend(crate::windows::item_restriction(&by, *windows)?);
+        }
+    };
+    // An item whose redaction rules cannot be used is refused: the output
+    // could not be redacted as the operator asked.
+    for (item, redact) in item_redact {
+        crate::redact::check_item(&named(item), redact)?;
+    }
+    let mut restrictions = Vec::new();
+    for (item, windows) in item_windows {
+        restrictions.extend(crate::windows::item_restriction(&named(item), *windows)?);
     }
     if let Some(rule) = rule.and_then(|i| target.rules.get(i).map(|r| (i, r))) {
         restrictions.push(crate::windows::Restriction {
@@ -1221,6 +1294,7 @@ fn key_error(e: &SshKeyError, shown: &str) -> FerroError {
         SshKeyError::NotFound(_) => FerroError::CredentialNotFound(shown.to_string()),
         SshKeyError::Ambiguous(_) => FerroError::AmbiguousCredential(shown.to_string()),
         SshKeyError::Reprompt(_) => FerroError::RepromptRequired(shown.to_string()),
+        SshKeyError::RedactInvalid(_) => FerroError::CredentialRedactInvalid(shown.to_string()),
         _ => FerroError::SshFailed(format!(
             "{shown} is not an SSH key Ferrowarden can use: ask the operator to check the item"
         )),
@@ -1390,6 +1464,11 @@ fn event(
     }
     if let Some(n) = audit.written_skipped.filter(|n| *n > 0) {
         event = event.detail("written_skipped", n);
+    }
+    // How many redaction rules applied to the output (items and profile): a
+    // number, never a rule or what one matched.
+    if let Some(n) = audit.redact_rules.filter(|n| *n > 0) {
+        event = event.detail("redact_rules", n);
     }
     // The decisions it got through on, within half of what is left.
     if !by.is_empty() {

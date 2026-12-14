@@ -2686,3 +2686,101 @@ fn windows_are_part_of_the_version_only_when_there_are_some() {
         serde_json::from_str(&serde_json::to_string(&r.rule_specs()).unwrap()).unwrap();
     assert_eq!(back[0].windows, on_rule.rules[0].windows);
 }
+
+// ── Redaction rules of a profile (#101) ───────────────────────────────────────
+
+fn redact(json_fields: &[&str], patterns: &[&str]) -> crate::redact::RedactSpec {
+    crate::redact::RedactSpec {
+        json_fields: json_fields.iter().map(ToString::to_string).collect(),
+        patterns: patterns.iter().map(ToString::to_string).collect(),
+    }
+}
+
+#[test]
+fn redact_rules_of_a_profile_are_checked_when_the_target_is_saved() {
+    let mut s = with_profiles();
+    s.profiles.get_mut("read").unwrap().redact = redact(&["apiKey"], &["ghp_[A-Za-z0-9]{36}"]);
+    let t = make(&s, Profile::Compatible).unwrap();
+    assert_eq!(t.profiles["read"].redact().rule_count(), 2);
+    assert!(t.profiles["write"].redact().is_empty());
+    assert_eq!(t.profile_specs()["read"].redact, s.profiles["read"].redact);
+
+    let long = "a".repeat(257);
+    let many: Vec<&str> = vec!["x"; 17];
+    for (bad, why) in [
+        (redact(&[""], &[]), "empty"),
+        (redact(&[], &[""]), "empty"),
+        (redact(&[], &["("]), "regular expression"),
+        (redact(&[], &[long.as_str()]), "256"),
+        (redact(&many, &[]), "17"),
+        (redact(&[], &["(?:[a-z]{1000}){1000}"]), "size"),
+        (redact(&[], &["a*"]), "empty text"),
+    ] {
+        let mut s = with_profiles();
+        s.profiles.get_mut("write").unwrap().redact = bad;
+        let e = refused(&s, Profile::Compatible);
+        assert!(
+            e.contains("write") && e.contains("redact") && e.contains(why),
+            "{why}: {e}"
+        );
+    }
+    // Sixteen are fine.
+    let sixteen: Vec<&str> = vec!["x"; 16];
+    let mut s = with_profiles();
+    s.profiles.get_mut("read").unwrap().redact = redact(&sixteen, &[]);
+    make(&s, Profile::Compatible).unwrap();
+    // A loaded target is checked as a saved one, not disabled.
+    let mut s = with_profiles();
+    s.profiles.get_mut("read").unwrap().redact = redact(&[], &["("]);
+    let e = Target::from_spec_for_load(&s, Profile::Compatible, Source::Api, None).unwrap_err();
+    assert!(e.contains("redact"), "{e}");
+}
+
+#[test]
+fn redact_is_part_of_the_version_only_when_there_are_some() {
+    let base = with_profiles();
+    let plain = make(&base, Profile::Compatible).unwrap();
+    // An empty set changes nothing, in the version and in what is written.
+    let mut same = base.clone();
+    same.profiles.get_mut("read").unwrap().redact = redact(&[], &[]);
+    assert_eq!(
+        make(&same, Profile::Compatible).unwrap().version(),
+        plain.version()
+    );
+    let json = serde_json::to_string(&plain.profile_specs()).unwrap();
+    assert!(!json.contains("redact"), "{json}");
+    // Some: another version, and the profiles are what changed.
+    let mut on = base.clone();
+    on.profiles.get_mut("read").unwrap().redact = redact(&["apiKey"], &[]);
+    let r = make(&on, Profile::Compatible).unwrap();
+    assert_ne!(r.version(), plain.version());
+    assert_eq!(plain.changed_fields(&r), ["profiles"]);
+    // Another rule is another version, and so is the same rule in the other
+    // list.
+    for other in [redact(&["token"], &[]), redact(&[], &["apiKey"])] {
+        let mut o = base.clone();
+        o.profiles.get_mut("read").unwrap().redact = other;
+        assert_ne!(
+            make(&o, Profile::Compatible).unwrap().version(),
+            r.version()
+        );
+    }
+    // It survives the round trip through JSON, as the store keeps it.
+    let json = serde_json::to_string(&r.profile_specs()).unwrap();
+    assert!(
+        json.contains(r#""redact":{"json_fields":["apiKey"]}"#),
+        "{json}"
+    );
+    let back: BTreeMap<String, ProfileSpec> = serde_json::from_str(&json).unwrap();
+    assert_eq!(back["read"].redact, on.profiles["read"].redact);
+}
+
+#[test]
+fn redact_in_a_targets_json_is_read_with_its_two_lists_and_no_other_member() {
+    let ok: ProfileSpec =
+        serde_json::from_str(r#"{"redact":{"json_fields":["apiKey"],"patterns":["tok_[a-z]+"]}}"#)
+            .unwrap();
+    assert_eq!(ok.redact, redact(&["apiKey"], &["tok_[a-z]+"]));
+    assert!(serde_json::from_str::<ProfileSpec>(r#"{"redact":{"fields":["a"]}}"#).is_err());
+    assert!(serde_json::from_str::<ProfileSpec>(r#"{"redact":["a"]}"#).is_err());
+}

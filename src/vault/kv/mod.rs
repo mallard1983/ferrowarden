@@ -136,6 +136,8 @@ struct Served {
     cap: crate::vault::model::ApprovalCap,
     /// `ferrowarden_windows`: when the secret may be used.
     windows: crate::windows::ItemWindows,
+    /// `ferrowarden_redact`: extra output redaction rules.
+    redact: crate::redact::ItemRedact,
     /// The secret is an SSH key (`ferrowarden_kind`): only the SSH client
     /// reads it, and no other read may.
     ssh_key: bool,
@@ -1159,9 +1161,12 @@ impl Inner {
         }
         .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
         let now = map::read_custom_metadata(Some(&live)).ok();
-        let access = now
-            .as_ref()
-            .map(|n| (n.approval_required, n.approval_cap, n.windows));
+        let access = now.as_ref().map(|n| ItemAccess {
+            approval_required: n.approval_required,
+            approval_cap: n.approval_cap,
+            windows: n.windows,
+            redact: n.redact.clone(),
+        });
         let unchanged = now.is_some_and(|now| {
             let mut uris = now.uris;
             uris.sort();
@@ -1169,6 +1174,7 @@ impl Inner {
                 && now.approval_required == served.approval
                 && now.approval_cap == served.cap
                 && now.windows == served.windows
+                && now.redact == served.redact
                 && now.ssh_key == ssh_key
                 && served.ssh_key == ssh_key
         });
@@ -1186,21 +1192,13 @@ impl Inner {
 
 /// The approval setting [`Inner::read_values_live`] found, as a value read
 /// carries it.
-fn item_access((approval_required, approval_cap, windows): Settings) -> ItemAccess {
-    ItemAccess {
-        approval_required,
-        approval_cap,
-        windows,
-    }
+fn item_access(access: Settings) -> ItemAccess {
+    access
 }
 
 /// What a read of a secret's metadata says about using it: whether a person
 /// has to approve it, the longest grant, and the windows it may be used in.
-type Settings = (
-    bool,
-    crate::vault::model::ApprovalCap,
-    crate::windows::ItemWindows,
-);
+type Settings = ItemAccess;
 
 /// Why one secret could not be turned into a credential.
 enum Skip {
@@ -1465,6 +1463,7 @@ impl Vault for KvVault {
                         approval: e.approval_required,
                         cap: e.approval_cap,
                         windows: e.windows,
+                        redact: e.redact.clone(),
                         ssh_key: e.kind == crate::vault::model::ItemKind::SshKey,
                     },
                 )
@@ -1553,8 +1552,7 @@ impl Vault for KvVault {
 
     async fn get_ssh_key(&self, id: &str, label: &str) -> FerroResult<SshKeyText> {
         let not_found = || FerroError::CredentialNotFound(label.to_string());
-        let (mut values, (approval_required, approval_cap, windows)) =
-            self.inner.read_values_live(id, label, true).await?;
+        let (mut values, access) = self.inner.read_values_live(id, label, true).await?;
         let private = match values.remove(map::KEY_SSH_PRIVATE) {
             Some(Value::Text(text)) if !text.trim().is_empty() => text,
             _ => return Err(not_found()),
@@ -1568,9 +1566,10 @@ impl Vault for KvVault {
         Ok(SshKeyText {
             private,
             public,
-            approval_required,
-            approval_cap,
-            windows,
+            approval_required: access.approval_required,
+            approval_cap: access.approval_cap,
+            windows: access.windows,
+            redact: access.redact,
         })
     }
 

@@ -116,6 +116,13 @@ pub enum FerroError {
     #[error("{0} has a ferrowarden_windows field that cannot be read, so it cannot be used until the field is fixed in the vault. Nothing was sent")]
     CredentialWindowsInvalid(String),
 
+    // A vault item whose `ferrowarden_redact` cannot be used (it does not
+    // read, or a rule is empty, too long, over the count or not a pattern the
+    // engine accepts) is unusable: fail closed, as for the windows. The text
+    // names the item (or what it is the key of), never a value.
+    #[error("{0} has a ferrowarden_redact field that cannot be used, so it cannot be used until the field is fixed in the vault. Nothing was sent")]
+    CredentialRedactInvalid(String),
+
     // Time windows (docs/approvals.md, "Time conditions"): the request is
     // outside a window of something it uses. Nothing ran (before the approval decision nobody was asked; after it, an approver may have been).
     // `by` names what restricts it (an item, a rule or a profile: never a
@@ -431,6 +438,7 @@ impl FerroError {
             FerroError::ApprovalLimitReached => Some("approval_limit_reached"),
             FerroError::OutsideWindow { .. } => Some("outside_window"),
             FerroError::CredentialWindowsInvalid(_) => Some("credential_windows_invalid"),
+            FerroError::CredentialRedactInvalid(_) => Some("credential_redact_invalid"),
             FerroError::GrantTooLong { .. } => Some("grant_too_long"),
             FerroError::ApproverCodeRequired => Some("approver_code_required"),
             FerroError::ApproverCodeInvalid => Some("approver_code_invalid"),
@@ -562,9 +570,9 @@ impl FerroError {
             FerroError::AmbiguousField { .. } | FerroError::CredentialChanged(_) => {
                 (StatusCode::CONFLICT, self.to_string())
             }
-            FerroError::RepromptRequired(_) | FerroError::CredentialWindowsInvalid(_) => {
-                (StatusCode::FORBIDDEN, self.to_string())
-            }
+            FerroError::RepromptRequired(_)
+            | FerroError::CredentialWindowsInvalid(_)
+            | FerroError::CredentialRedactInvalid(_) => (StatusCode::FORBIDDEN, self.to_string()),
             FerroError::CredentialCreateDisabled | FerroError::CredentialCreateOutOfScope(_) => {
                 (StatusCode::FORBIDDEN, self.to_string())
             }

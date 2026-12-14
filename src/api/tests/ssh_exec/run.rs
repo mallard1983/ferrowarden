@@ -815,3 +815,333 @@ async fn a_window_closed_after_admission_stops_the_command_at_the_connection() {
         .contains("the key of SSH target lab-ro"));
     assert!(lab.requests().is_empty(), "no request reached the wrapper");
 }
+
+#[tokio::test]
+async fn rules_added_after_admission_stop_the_command_at_the_connection() {
+    let lab = lab(WAIT_LONG, ok_reply).await;
+    // The target key gains a redaction rule while the key is read: the run
+    // was set up without it, so the last look refuses instead of sending a
+    // command whose output would not be redacted with it.
+    let state = lab.s.state.clone();
+    fake(&lab.s.state).on_next_read(move || {
+        let mut creds = state.credentials.try_write().unwrap();
+        creds.get_mut("lab_ro_key").unwrap()[0].redact =
+            crate::redact::ItemRedact::parse(r#"{"json_fields":["initCode"]}"#);
+    });
+    let (status, j) = exec(
+        &lab.s,
+        json!({ "target": "lab-ro", "argv": ["ls", "/srv"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "credential_changed");
+    assert!(lab.requests().is_empty(), "no request reached the wrapper");
+}
+
+// ── Redaction rules (#101) ────────────────────────────────────────────────────
+
+/// What the host prints that Ferrowarden never saw.
+struct Printed {
+    member: String,
+    token: String,
+}
+
+fn printed() -> Printed {
+    Printed {
+        member: random_secret(),
+        token: format!("tok_{}", random_secret()),
+    }
+}
+
+/// A script that prints a JSON document with the member `initCode` twice on
+/// stdout and the token in text on stderr.
+fn prints(p: &Printed) -> impl Fn(&Request) -> Reply + Send + Sync + 'static {
+    let out = format!(
+        r#"{{"initCode":"{m}","list":[{{"initCode":"{m}"}}],"initCode":3}}"#,
+        m = p.member
+    );
+    let err = format!("log: {}\n", p.token);
+    move |_| {
+        Reply::frames(&[
+            ResponseFrame::stdout(out.as_bytes()),
+            ResponseFrame::stderr(err.as_bytes()),
+            end(ExitStatus::Code(0)),
+        ])
+    }
+}
+
+const REDACTED_STDOUT: &str =
+    r#"{"initCode":"[REDACTED]","list":[{"initCode":"[REDACTED]"}],"initCode":"[REDACTED]"}"#;
+
+fn assert_not_left(p: &Printed, j: &serde_json::Value) {
+    let text = j.to_string();
+    assert!(!text.contains(&p.member), "a member value is left");
+    assert!(!text.contains(&p.token), "a token is left");
+}
+
+/// A target `lab-redact` on the lab's wrapper: its profile `scrubbed` has
+/// `redact`, and its rules run with that profile, with a stdin item, and
+/// with no profile.
+async fn redact_target(lab: &Lab, redact: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let pin = lab.server.host_key.public_key().to_openssh().unwrap();
+    let body = json!({
+        "name": "lab-redact", "key": "lab_ro_key", "user": "agent-redact",
+        "host": "127.0.0.1", "port": lab.server.port, "host_keys": [pin],
+        "rules": [
+            { "allow": "tf run", "kind": "read", "profile": "scrubbed", "reads": ["/srv/iac"] },
+            { "allow": "cat **", "kind": "read", "stdin": true, "reads": ["/srv"] },
+            { "allow": "ls **", "kind": "read", "reads": ["/srv"] },
+        ],
+        "profiles": { "scrubbed": {
+            "env": { "APP_TOKEN": "{{vault:app_token}}" },
+            "cwd": "/srv/iac",
+            "redact": redact,
+        } },
+    });
+    admin(
+        &lab.s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+fn exec_event_details(s: &Setup) -> serde_json::Value {
+    events_of(&s.state, "ssh_exec").first().unwrap()["ferrowarden"]["details"].clone()
+}
+
+#[tokio::test]
+async fn a_profile_with_redact_rules_redacts_the_stdout_and_stderr_of_its_runs() {
+    let p = printed();
+    let lab = lab(WAIT_LONG, prints(&p)).await;
+    let rules = json!({ "json_fields": ["initCode"], "patterns": ["tok_[0-9a-f]{32}"] });
+    let (st, made) = redact_target(&lab, rules.clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{made}");
+    // The rules are shown with the profile, and are part of its policy.
+    assert_eq!(made["profiles"]["scrubbed"]["redact"], rules);
+
+    let (st, j) = exec(
+        &lab.s,
+        json!({ "target": "lab-redact", "argv": ["tf", "run"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    assert_eq!(j["stdout"], REDACTED_STDOUT);
+    assert_eq!(j["stderr"], "log: [REDACTED]\n");
+    assert_not_left(&p, &j);
+    // A count, never a rule or what one matched.
+    let details = exec_event_details(&lab.s);
+    assert_eq!(details["redact_rules"], 2);
+    assert!(!details.to_string().contains("initCode"), "{details}");
+
+    // A rule of the same target that uses no profile is not redacted: the
+    // rules belong to the profile.
+    let (st, j) = exec(
+        &lab.s,
+        json!({ "target": "lab-redact", "argv": ["ls", "/srv"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    assert!(j["stdout"].as_str().unwrap().contains(&p.member), "{j}");
+    assert!(exec_event_details(&lab.s).get("redact_rules").is_none());
+}
+
+#[tokio::test]
+async fn the_rules_of_the_items_a_run_uses_all_apply_with_the_profiles() {
+    let p = printed();
+    let lab = lab(WAIT_LONG, prints(&p)).await;
+    let (st, made) = redact_target(&lab, json!({ "json_fields": ["list"] })).await;
+    assert_eq!(st, StatusCode::CREATED, "{made}");
+    let set = |name: &'static str, rules: &'static str| {
+        let state = lab.s.state.clone();
+        async move {
+            let mut creds = state.credentials.write().await;
+            creds.get_mut(name).unwrap()[0].redact = crate::redact::ItemRedact::parse(rules);
+            fake(&state).show(&creds);
+        }
+    };
+    // The item of the profile's `env`: a member and the token.
+    set(
+        "app_token",
+        r#"{"json_fields":["initCode"],"patterns":["tok_[0-9a-f]{32}"]}"#,
+    )
+    .await;
+    let (st, j) = exec(
+        &lab.s,
+        json!({ "target": "lab-redact", "argv": ["tf", "run"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    // The profile's `list` too: the whole of it is replaced, and the member
+    // inside it with it.
+    assert_eq!(
+        j["stdout"],
+        r#"{"initCode":"[REDACTED]","list":"[REDACTED]","initCode":"[REDACTED]"}"#
+    );
+    assert_not_left(&p, &j);
+    assert_eq!(exec_event_details(&lab.s)["redact_rules"], 3);
+
+    // The item of stdin applies to a run that uses it, and to no other.
+    set("app_token", r#"{"json_fields":["nothing"]}"#).await;
+    set(
+        "svc_password",
+        r#"{"json_fields":["initCode"],"patterns":["tok_[0-9a-f]{32}"]}"#,
+    )
+    .await;
+    let (st, j) = exec(
+        &lab.s,
+        json!({ "target": "lab-redact", "argv": ["cat", "x"], "stdin": "{{vault:svc_password}}" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    assert_eq!(j["stdout"], REDACTED_STDOUT);
+    assert_not_left(&p, &j);
+    assert_eq!(exec_event_details(&lab.s)["redact_rules"], 2);
+    let (st, j) = exec(
+        &lab.s,
+        json!({ "target": "lab-redact", "argv": ["ls", "/srv"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    assert!(j["stdout"].as_str().unwrap().contains(&p.member));
+
+    // The target's own key item applies to every run on the target.
+    set(
+        "lab_ro_key",
+        r#"{"json_fields":["initCode"],"patterns":["tok_[0-9a-f]{32}"]}"#,
+    )
+    .await;
+    let (st, j) = exec(
+        &lab.s,
+        json!({ "target": "lab-redact", "argv": ["ls", "/srv"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    assert_eq!(j["stdout"], REDACTED_STDOUT);
+    assert_not_left(&p, &j);
+
+    // And the git key's.
+    set("lab_ro_key", r#"{"json_fields":["nothing"]}"#).await;
+    set(
+        "lab_git_key",
+        r#"{"json_fields":["initCode"],"patterns":["tok_[0-9a-f]{32}"]}"#,
+    )
+    .await;
+    let (st, j) = exec(&lab.s, json!({ "target": "lab-ro", "argv": ["tf", "git"] })).await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    assert_eq!(j["stdout"], REDACTED_STDOUT);
+    assert_not_left(&p, &j);
+}
+
+#[tokio::test]
+async fn an_item_whose_rules_cannot_be_used_refuses_the_run_before_anything_is_fetched_or_sent() {
+    let p = printed();
+    let lab = lab(WAIT_LONG, prints(&p)).await;
+    let (st, made) = redact_target(&lab, json!({})).await;
+    assert_eq!(st, StatusCode::CREATED, "{made}");
+    for (item, by, argv, stdin) in [
+        (
+            "app_token",
+            "credential app_token",
+            json!(["tf", "run"]),
+            None,
+        ),
+        (
+            "svc_password",
+            "credential svc_password",
+            json!(["cat", "x"]),
+            Some("{{vault:svc_password}}"),
+        ),
+        (
+            "lab_ro_key",
+            "the key of SSH target lab-redact",
+            json!(["ls", "/srv"]),
+            None,
+        ),
+    ] {
+        {
+            let mut creds = lab.s.state.credentials.write().await;
+            creds.get_mut(item).unwrap()[0].redact = crate::redact::ItemRedact::Invalid;
+            fake(&lab.s.state).show(&creds);
+        }
+        let mut body = json!({ "target": "lab-redact", "argv": argv });
+        if let Some(stdin) = stdin {
+            body["stdin"] = json!(stdin);
+        }
+        let (st, j) = exec(&lab.s, body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{item}: {j}");
+        assert_eq!(j["code"], "credential_redact_invalid", "{item}: {j}");
+        let msg = j["error"].as_str().unwrap();
+        assert!(msg.contains(by), "{msg}");
+        // The key is never named by its item.
+        if item == "lab_ro_key" {
+            assert!(!j.to_string().contains(item), "{j}");
+        }
+        assert_eq!(
+            exec_event_details(&lab.s)
+                .get("redact_rules")
+                .and_then(|v| v.as_u64()),
+            None
+        );
+        let ev = events_of(&lab.s.state, "ssh_exec");
+        assert_eq!(
+            ev.first().unwrap()["event"]["reason"],
+            "credential_redact_invalid"
+        );
+        // Fixed again: the next one is tested alone.
+        {
+            let mut creds = lab.s.state.credentials.write().await;
+            creds.get_mut(item).unwrap()[0].redact = crate::redact::ItemRedact::Absent;
+            fake(&lab.s.state).show(&creds);
+        }
+    }
+    assert!(lab.requests().is_empty(), "nothing was sent");
+    assert_eq!(fake(&lab.s.state).value_reads(), 0, "nothing was fetched");
+    assert_eq!(fake(&lab.s.state).ssh_key_reads(), 0, "no key was read");
+}
+
+#[tokio::test]
+async fn redact_rules_of_a_profile_are_validated_and_kept_with_the_target() {
+    let lab = lab(WAIT_LONG, ok_reply).await;
+    let long = "a".repeat(257);
+    let many: Vec<String> = (0..17).map(|i| format!("n{i}")).collect();
+    for bad in [
+        json!({ "json_fields": [""] }),
+        json!({ "patterns": [""] }),
+        json!({ "patterns": ["("] }),
+        json!({ "patterns": [long] }),
+        json!({ "json_fields": many }),
+        json!({ "patterns": ["(?:[a-z]{1000}){1000}"] }),
+        json!({ "json_fields": "initCode" }),
+        json!({ "fields": ["initCode"] }),
+        json!(["initCode"]),
+        json!(null),
+    ] {
+        let (st, j) = redact_target(&lab, bad.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {j}");
+    }
+    let (st, j) = redact_target(&lab, json!({ "patterns": ["("] })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{j}");
+    let msg = j["error"].as_str().unwrap();
+    assert!(msg.contains("redact") && msg.contains("scrubbed"), "{msg}");
+    // No target was saved by a refusal; a good one is, and its version is
+    // not the version of the same target without rules.
+    let (st, with) = redact_target(&lab, json!({ "json_fields": ["initCode"] })).await;
+    assert_eq!(st, StatusCode::CREATED, "{with}");
+    let (st, none) = admin(
+        &lab.s.app,
+        "DELETE",
+        "/v1/admin/ssh/targets/lab-redact",
+        None,
+    )
+    .await;
+    assert!(st.is_success(), "{none}");
+    let (st, without) = redact_target(&lab, json!({})).await;
+    assert_eq!(st, StatusCode::CREATED, "{without}");
+    assert!(
+        without["profiles"]["scrubbed"].get("redact").is_none(),
+        "{without}"
+    );
+    assert_ne!(with["version"], without["version"]);
+}

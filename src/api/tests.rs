@@ -2929,6 +2929,7 @@ mod create;
 mod durability;
 mod excluded;
 mod forward_gaps;
+mod redact;
 mod reminders;
 mod rotate;
 mod session_approvals;

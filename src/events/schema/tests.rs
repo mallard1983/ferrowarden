@@ -218,6 +218,7 @@ fn ecs_category_and_type_follow_the_action_table() {
         Reason::SshNoRule,
         Reason::OutsideWindow,
         Reason::CredentialWindowsInvalid,
+        Reason::CredentialRedactInvalid,
     ] {
         let e = SecurityEvent::new(Action::SshExec)
             .outcome(Outcome::Failure)
@@ -470,6 +471,7 @@ fn reason_codes_are_the_documented_snake_case_list() {
             Reason::CredentialWindowsInvalid,
             "credential_windows_invalid",
         ),
+        (Reason::CredentialRedactInvalid, "credential_redact_invalid"),
         (Reason::SshCommandForbidden, "ssh_command_forbidden"),
         (Reason::SshPathProtected, "ssh_path_protected"),
         (Reason::ProtectedContainer, "protected_container"),

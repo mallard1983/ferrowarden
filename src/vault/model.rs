@@ -380,6 +380,10 @@ pub struct CredentialEntry {
     /// The item's `ferrowarden_windows`: when it may be used
     /// ([`crate::windows`]). Unreadable fails closed.
     pub windows: crate::windows::ItemWindows,
+    /// The item's `ferrowarden_redact`: extra rules for what is removed from
+    /// the output of a request that uses it ([`crate::redact`]). Unreadable
+    /// fails closed.
+    pub redact: crate::redact::ItemRedact,
     /// A rotation has started and is waiting to be committed or aborted: the
     /// item has a `ferrowarden_next` field.
     pub has_next: bool,
@@ -428,6 +432,7 @@ impl CredentialEntry {
             approval_field_invalid: false,
             approval_cap: ApprovalCap::Absent,
             windows: crate::windows::ItemWindows::Absent,
+            redact: crate::redact::ItemRedact::Absent,
             has_next: false,
             rotation_id: None,
             next_replaced: false,

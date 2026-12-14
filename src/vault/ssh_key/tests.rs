@@ -17,6 +17,7 @@ fn text(key: &PrivateKey, public: Option<String>) -> SshKeyText {
         approval_required: false,
         approval_cap: ApprovalCap::Absent,
         windows: Default::default(),
+        redact: Default::default(),
     }
 }
 
@@ -62,6 +63,7 @@ fn line_endings_and_padding_do_not_matter() {
         approval_required: false,
         approval_cap: ApprovalCap::Absent,
         windows: Default::default(),
+        redact: Default::default(),
     };
     assert!(parse("k", &t).is_ok());
 }
@@ -109,6 +111,7 @@ fn text_of(private: String) -> SshKeyText {
         approval_required: false,
         approval_cap: ApprovalCap::Absent,
         windows: Default::default(),
+        redact: Default::default(),
     }
 }
 
@@ -269,6 +272,37 @@ async fn access_that_changed_since_the_map_was_planned_refuses_the_read() {
     assert!(matches!(
         ssh_key(&vault, &fresh, "k").await,
         Err(SshKeyError::AccessChanged(_))
+    ));
+}
+
+// A key whose redaction rules cannot be used is not read, even when the plan
+// and the read agree on it: its runs could not be redacted as asked.
+#[tokio::test]
+async fn a_key_with_unusable_redaction_rules_is_refused_in_the_plan_and_the_read() {
+    let vault = FakeVault::default();
+    let key = generate(Algorithm::Ed25519);
+    let id = vault.add_item_with("k", |e| {
+        e.kind = ItemKind::SshKey;
+        e.uris.clear();
+        e.redact = crate::redact::ItemRedact::Invalid;
+    });
+    vault.set_ssh_key(&id, &openssh(&key), None);
+    let map = vault.list_credentials().await.unwrap().map;
+    assert!(matches!(
+        ssh_key_access(&map, "k"),
+        Err(SshKeyError::RedactInvalid(_))
+    ));
+    assert!(matches!(
+        ssh_key(&vault, &map, "k").await,
+        Err(SshKeyError::RedactInvalid(_))
+    ));
+    // A plan made before the field broke does not read the key either.
+    vault.edit_item(&id, |e| e.redact = Default::default());
+    let planned = vault.list_credentials().await.unwrap().map;
+    vault.edit_item(&id, |e| e.redact = crate::redact::ItemRedact::Invalid);
+    assert!(matches!(
+        ssh_key(&vault, &planned, "k").await,
+        Err(SshKeyError::RedactInvalid(_))
     ));
 }
 

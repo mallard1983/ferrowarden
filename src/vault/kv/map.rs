@@ -231,6 +231,7 @@ pub fn is_reserved_key(key: &str) -> bool {
         || is_approval_field_name(key)
         || is_approval_max_field_name(key)
         || crate::windows::is_windows_field_name(key)
+        || crate::redact::is_redact_field_name(key)
         || is_rotation_reminder_field_name(key)
         || key == BINDINGS_FIELD
         || key == CREATED_BY_FIELD
@@ -253,6 +254,10 @@ pub struct Reserved {
     /// not parse, or a second spelling of the key, is
     /// [`crate::windows::ItemWindows::Invalid`] (fail closed).
     pub windows: crate::windows::ItemWindows,
+    /// `ferrowarden_redact`: extra output redaction rules (a JSON object). A
+    /// value that cannot be used, or a second spelling of the key, is
+    /// [`crate::redact::ItemRedact::Invalid`] (fail closed).
+    pub redact: crate::redact::ItemRedact,
     /// `ferrowarden_kind = ssh_key`: an SSH key, kept for the SSH client and
     /// never a placeholder. It needs no host binding.
     pub ssh_key: bool,
@@ -299,6 +304,8 @@ pub fn read_custom_metadata(
             out.approval_cap = out.approval_cap.again(value);
         } else if crate::windows::is_windows_field_name(key) {
             out.windows = out.windows.again(value);
+        } else if crate::redact::is_redact_field_name(key) {
+            out.redact = std::mem::take(&mut out.redact).again(value);
         } else if key.trim().eq_ignore_ascii_case(KIND_FIELD) {
             // The one kind there is. Any other value is not understood, and a
             // secret that says what it is must not be offered as something
@@ -963,6 +970,7 @@ pub fn build_entry(
         approval_field_invalid: reserved.approval_invalid,
         approval_cap: reserved.approval_cap,
         windows: reserved.windows,
+        redact: reserved.redact.clone(),
         has_next: mapping.has_next,
         rotation_id: mapping.rotation_id.clone(),
         // A person replacing the pending value is found by a commit (it

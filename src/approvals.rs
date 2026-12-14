@@ -3146,6 +3146,9 @@ pub struct GateTrace {
     pub session_items: Vec<String>,
     /// The items the request's new sessions inherit approval from (names).
     pub capture_items: Vec<String>,
+    /// How many redaction rules (`ferrowarden_redact`) applied to the answer:
+    /// a number, never a rule.
+    pub redact_rules: usize,
 }
 
 /// The `approval` detail of a `forward` event that was stopped by the gate, or

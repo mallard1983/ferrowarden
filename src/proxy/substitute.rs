@@ -275,6 +275,16 @@ impl CredentialPlan {
             .collect()
     }
 
+    /// For every item name the plan uses, its vault item's
+    /// `ferrowarden_redact` (an unreadable field is
+    /// [`crate::redact::ItemRedact::Invalid`], which refuses the request).
+    pub fn item_redact(&self) -> BTreeMap<String, crate::redact::ItemRedact> {
+        self.items
+            .iter()
+            .map(|i| (i.placeholder.item.clone(), i.redact.clone()))
+            .collect()
+    }
+
     /// The vault item id behind each name the request uses. A card approval
     /// is bound to these, so an item replaced under the same name is not the
     /// one a human approved.
@@ -322,6 +332,8 @@ struct PlannedItem {
     approval_cap: ApprovalCap,
     /// The item's `ferrowarden_windows`.
     windows: crate::windows::ItemWindows,
+    /// The item's `ferrowarden_redact`.
+    redact: crate::redact::ItemRedact,
 }
 
 /// The vault item of placeholder `p` and what to fetch for it: the item is
@@ -381,6 +393,7 @@ pub fn check_credentials_for_ssh(
             approval_field: entry.approval_required,
             approval_cap: entry.approval_cap,
             windows: entry.windows,
+            redact: entry.redact.clone(),
         });
     }
     Ok(CredentialPlan { items })
@@ -444,6 +457,7 @@ pub fn check_credentials(
             approval_field: entry.approval_required,
             approval_cap: entry.approval_cap,
             windows: entry.windows,
+            redact: entry.redact.clone(),
         });
     }
     Ok(CredentialPlan { items })
@@ -471,6 +485,7 @@ pub async fn fetch_credentials<V: Vault + ?Sized>(
             approval_required: item.approval_field,
             approval_cap: item.approval_cap,
             windows: item.windows,
+            redact: item.redact.clone(),
         };
         if read.access != checked {
             tracing::warn!(

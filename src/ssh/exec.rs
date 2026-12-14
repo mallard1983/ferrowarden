@@ -58,6 +58,7 @@ use crate::proxy::scrub::{
     cards, scrub_bytes_with, scrub_json_body, scrub_response_with, variants, Secret,
 };
 use crate::proxy::substitute::{substitute_str, Budget, ResolvedValues, SessionValues};
+use crate::redact::RedactSet;
 use crate::tls::Profile;
 use crate::vault::ssh_key::{KeyClass, SshKeyMaterial};
 
@@ -83,6 +84,11 @@ pub const OUTPUT_WITHHELD: &str =
 /// scrubbed in place without being changed, and it is withheld instead.
 pub const BINARY_OUTPUT_WITHHELD: &str =
     "[WITHHELD: the command produced binary output that held something shaped like a credential]";
+
+/// Returned in place of a text stream that holds the name of a `json_fields`
+/// redaction rule and cannot be read as JSON, so that the rule cannot be applied.
+pub const UNREADABLE_OUTPUT_WITHHELD: &str =
+    "[WITHHELD: the command produced output that holds the name of a field a redaction rule names, and cannot be read as JSON to redact it]";
 
 /// Returned in place of a stream of a run that its time limit cut off, when
 /// the part that is safe to give out could not be settled: the cut would
@@ -132,7 +138,7 @@ pub struct InstallRun {
 }
 
 /// How a run is bounded.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// The configured crypto profile of the `ssh` class (`[crypto] ssh`).
     /// Not the profile of the connection: `run` makes that from this and the
@@ -155,6 +161,12 @@ pub struct Options {
     /// ([`crate::proxy::scrub::cards`]); a stream cut short by the time limit
     /// is withheld whole, since a cut can leave a shape unrecognisable.
     pub card: bool,
+    /// Extra redaction rules ([`crate::redact`]) of the items the run used
+    /// and of its profile: they run after the exact-value scrubbing and the
+    /// general patterns, and before the output is cut to `cap`. A stream that
+    /// is not text is withheld when one would change it, and so is one cut
+    /// short by the time limit (a cut can split what a rule matches).
+    pub redact: RedactSet,
 }
 
 impl Options {
@@ -169,6 +181,7 @@ impl Options {
             ceiling: super::frame::DEFAULT_OUTPUT_CEILING,
             cap,
             card: false,
+            redact: RedactSet::default(),
         }
     }
 }
@@ -495,10 +508,8 @@ pub async fn run_guarded(
         // When the time limit cut the run off, the last bytes read may be the
         // beginning of a secret whose rest never came; it would not match, so
         // those bytes are held back. Everything before them is returned.
-        let (stdout, cut_out) =
-            render_cut_short(&raw.stdout, timed_out, secrets, opts.cap, opts.card);
-        let (stderr, cut_err) =
-            render_cut_short(&raw.stderr, timed_out, secrets, opts.cap, opts.card);
+        let (stdout, cut_out) = render_cut_short(&raw.stdout, timed_out, secrets, opts);
+        let (stderr, cut_err) = render_cut_short(&raw.stderr, timed_out, secrets, opts);
         (stdout, stderr, cut_out || cut_err, false)
     };
     let (exit, ended_cleanly, bind_file_sha384) = match &raw.end {
@@ -722,11 +733,11 @@ fn render_cut_short(
     bytes: &[u8],
     timed_out: bool,
     secrets: &[Secret<'_>],
-    cap: usize,
-    card: bool,
+    opts: &Options,
 ) -> (Stream, bool) {
+    let (cap, card) = (opts.cap, opts.card);
     if !timed_out {
-        return render(bytes, secrets, cap, card);
+        return render(bytes, secrets, cap, card, &opts.redact);
     }
     let withheld = || {
         (
@@ -743,16 +754,22 @@ fn render_cut_short(
     if card && !bytes.is_empty() {
         return withheld();
     }
+    // The same for redaction rules: a pattern can match across the cut, and a
+    // body cut in the middle is not JSON, so what a rule would have removed
+    // cannot be told from what is left.
+    if !opts.redact.is_empty() && !bytes.is_empty() {
+        return withheld();
+    }
     let Some(len) = releasable_len(bytes, secrets) else {
         return withheld();
     };
     if len == bytes.len() {
-        return render(bytes, secrets, cap, card);
+        return render(bytes, secrets, cap, card, &opts.redact);
     }
     if scrub_path(bytes) != scrub_path(&bytes[..len]) {
         return withheld();
     }
-    let (stream, _) = render(&bytes[..len], secrets, cap, card);
+    let (stream, _) = render(&bytes[..len], secrets, cap, card, &opts.redact);
     (stream, true)
 }
 
@@ -888,10 +905,34 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
 
 /// One stream as the agent gets it: scrubbed whole, then cut to `cap` bytes.
 /// The flag says whether it was cut.
-fn render(raw: &[u8], secrets: &[Secret<'_>], cap: usize, card: bool) -> (Stream, bool) {
+fn render(
+    raw: &[u8],
+    secrets: &[Secret<'_>],
+    cap: usize,
+    card: bool,
+    redact: &RedactSet,
+) -> (Stream, bool) {
     match std::str::from_utf8(raw) {
         Ok(text) => {
             let mut scrubbed = scrub_json_body(text, secrets);
+            // The rules of the items and the profile come after the exact
+            // values and the general patterns, and before the cut.
+            if !redact.is_empty() {
+                match redact.redact_body(&scrubbed) {
+                    Some(redacted) => scrubbed = redacted,
+                    // Holds the name of a `json_fields` rule and cannot be
+                    // read as JSON: withheld, like binary output.
+                    None => {
+                        return (
+                            Stream {
+                                body: UNREADABLE_OUTPUT_WITHHELD.to_string(),
+                                base64: false,
+                            },
+                            true,
+                        )
+                    }
+                }
+            }
             if card {
                 scrubbed = crate::proxy::scrub::cards::scrub_card_run_text(
                     &crate::proxy::scrub::cards::scrub_body(&scrubbed),
@@ -920,7 +961,10 @@ fn render(raw: &[u8], secrets: &[Secret<'_>], cap: usize, card: bool) -> (Stream
             // sees in text (a JSON member named `code` is not one it knows).
             // Bytes that are not text cannot be checked for them, so they are
             // withheld whatever they hold.
-            if *generic != *text || card {
+            // The redaction rules are tried on that text too, with the same
+            // result: a stream one of them would change is withheld.
+            let redacted = !redact.is_empty() && redact.would_change(&text);
+            if *generic != *text || card || redacted {
                 return (
                     Stream {
                         body: BINARY_OUTPUT_WITHHELD.to_string(),

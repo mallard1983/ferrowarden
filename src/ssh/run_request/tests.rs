@@ -37,6 +37,7 @@ fn profile_spec(env: &[(&str, &str)], cwd: Option<&str>) -> ProfileSpec {
         git_key: None,
         pin_env: PinEnv::default(),
         windows: Vec::new(),
+        redact: Default::default(),
     }
 }
 
