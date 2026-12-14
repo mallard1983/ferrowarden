@@ -266,9 +266,9 @@ jobs:
   # ── The host binaries of an SSH target, one job per Linux target ─────────────
   # ferrowarden-exec (the forced command) and ferrowarden-install (the root
   # helper of write-file) run on the operator's hosts, not beside the server,
-  # so they are linked statically against musl: one file that runs on any
-  # Linux distribution, with no shared library to match. Linux only (they use
-  # Landlock, prctl and /proc). Packaged in their own archive,
+  # so they are linked statically against musl: no shared library to match on
+  # the host. Linux only, and the wrapper runs nothing on a kernel without
+  # Landlock ABI 6 (Linux 6.12; docs/ferrowarden-exec.md). Packaged in their own archive,
   # ferrowarden-host-VERSION-TARGET.tar.gz, and checksummed, attested and
   # uploaded with the others.
   build-host:
@@ -393,7 +393,7 @@ jobs:
           for bin in ferrowarden-exec ferrowarden-install; do
             cp "target/${TARGET}/release/${bin}" "dist/${name}/"
           done
-          cp LICENSE README.md docs/ferrowarden-exec.md "dist/${name}/"
+          cp LICENSE README.md "dist/${name}/"
           cd dist
           tar -czf "${name}.tar.gz" "${name}"
           rm -r "${name}"

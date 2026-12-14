@@ -18,7 +18,7 @@ A release `vX.Y.Z` is:
 
 - **A signed, annotated git tag** `vX.Y.Z` on the commit it was built from. The release workflow refuses to build from a tag that is not signed by one of the maintainer's signing keys on GitHub (`verify-tag` in `.github/workflows/release.yml`).
 - **Archives** `ferrowarden-X.Y.Z-<target>.tar.gz` (`.zip` on Windows) for Linux x86_64 and aarch64, macOS on Apple silicon and Windows x86_64. Each holds `ferrowarden`, `ferrowarden-mcp`, `LICENSE` and `README.md`.
-- **Host archives** `ferrowarden-host-X.Y.Z-<target>.tar.gz` for Linux x86_64 and aarch64 (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`): the two programs an SSH target runs, `ferrowarden-exec` and `ferrowarden-install`, statically linked, with `LICENSE`, `README.md` and `ferrowarden-exec.md`. They are checked exactly as the other archives are.
+- **Host archives** `ferrowarden-host-X.Y.Z-<target>.tar.gz` for Linux x86_64 and aarch64 (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`): the two programs an SSH target runs, `ferrowarden-exec` and `ferrowarden-install`, statically linked, with `LICENSE` and `README.md` (the host requirements, Linux 6.12 or later with Landlock, are in [ferrowarden-exec.md](ferrowarden-exec.md)). They are checked exactly as the other archives are.
 - **`SHA256SUMS`**: the SHA-256 of each archive.
 - **`ferrowarden-X.Y.Z.cdx.json`**: the SBOM, a [CycloneDX](https://cyclonedx.org/) list of every crate the release is built from, with its version, licence and checksum.
 - **Attestations** on each archive, signed by GitHub Actions through [Sigstore](https://www.sigstore.dev/): a [SLSA](https://slsa.dev/) build provenance (which workflow, from which commit and tag, built it) and the SBOM.
