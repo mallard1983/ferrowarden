@@ -162,15 +162,7 @@ pub fn open(path: &Path, origin: Origin) -> Result<Opened, String> {
         // earlier start (the file was linked in, the sync was not): it is
         // synced again before it is used, so a key hosts already hold is not
         // lost to a power failure. One the operator mounted is theirs to keep.
-        Ok(key) if origin == Origin::Own => match sync_parent(path) {
-            Ok(()) => Ok(Opened::Key(Box::new(key))),
-            Err(e) => Ok(Opened::Unavailable(format!(
-                "SSH install key {}: its directory cannot be synced ({}): POST /v1/ssh/write-file is unavailable",
-                path.display(),
-                e.kind()
-            ))),
-        },
-        Ok(key) => Ok(Opened::Key(Box::new(key))),
+        Ok(key) => Ok(confirmed(path, key)),
         // Nothing there, or a file where a directory should be: a key is made
         // if it can be, and that failing is `Unavailable`, not a failed start.
         Err(e)
@@ -186,6 +178,43 @@ pub fn open(path: &Path, origin: Origin) -> Result<Opened, String> {
             path.display(),
             describe(&e)
         )),
+    }
+}
+
+/// The key at `path`, once its place on disk is confirmed. Ferrowarden may
+/// have made the file at an earlier start (at the default place or at a
+/// configured one) and failed to sync its directory then, or another start
+/// may have made it a moment ago: the directories are synced again before
+/// the key is used, so a key hosts already hold is not lost to a power
+/// failure. When that sync fails, the key is used only if Ferrowarden cannot
+/// have made the file (another user owns it: a secret the operator mounted,
+/// which is theirs to keep).
+fn confirmed(path: &Path, key: InstallKey) -> Opened {
+    match sync_parent(path) {
+        Ok(()) => Opened::Key(Box::new(key)),
+        Err(_) if !made_by_us(path) => Opened::Key(Box::new(key)),
+        Err(e) => Opened::Unavailable(format!(
+            "SSH install key {}: its directory cannot be synced ({}): POST /v1/ssh/write-file is unavailable",
+            path.display(),
+            e.kind()
+        )),
+    }
+}
+
+/// Whether the file is owned by the user Ferrowarden runs as (so it may be
+/// one Ferrowarden made).
+fn made_by_us(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        std::fs::metadata(path).map_or(true, |m| m.uid() == me)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
     }
 }
 
@@ -283,7 +312,7 @@ fn create(path: &Path) -> Opened {
         Ok(()) => Opened::Key(Box::new(key)),
         // Another start made it first: that one is the key.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match load(path, Origin::Own) {
-            Ok(key) => Opened::Key(Box::new(key)),
+            Ok(key) => confirmed(path, key),
             Err(e) => unavailable(describe(&e)),
         },
         Err(e) => unavailable(e.kind().to_string()),
