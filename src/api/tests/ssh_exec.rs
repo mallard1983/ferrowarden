@@ -3901,9 +3901,8 @@ async fn a_write_command_outside_a_window_is_refused_and_not_held() {
     ]);
     let (st, made) = make_window_target(&s, "win-rw", WRITE_KEY_ITEM, rules, json!({})).await;
     assert_eq!(st, StatusCode::CREATED, "{made}");
-    let started = std::time::Instant::now();
+    // Not held: no approval is opened or asked (below), whatever the time it took.
     let (st, j) = exec(&s, json!({"target": "win-rw", "argv": ["uptime"]})).await;
-    assert!(started.elapsed() < Duration::from_millis(900), "not held");
     assert_outside_window(st, &j, "rule 0 of SSH target win-rw");
     assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
     assert!(events_of(&s.state, "approval_requested").is_empty());
@@ -4064,7 +4063,9 @@ async fn a_command_approved_for_later_waits_and_runs_once_the_time_has_come() {
     let (j, view) = held(&s, &s.token, valid()).await;
     let id = j["approval_id"].as_str().unwrap().to_string();
     assert!(view.is_one_shot());
-    let nb = (chrono::Utc::now() + chrono::Duration::seconds(10))
+    // An hour ahead: no pause of a slow runner reaches it, and the test moves
+    // the clock past it with the hook, below, once the early retries are done.
+    let nb = (chrono::Utc::now() + chrono::Duration::hours(1))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let (st, body) = s
         .decide_with(&id, &format!(r#"{{"not_before":"{nb}"}}"#))
@@ -4093,7 +4094,7 @@ async fn a_command_approved_for_later_waits_and_runs_once_the_time_has_come() {
     // The time has come (moved by the test hook, not waited for).
     s.state
         .approvals
-        .rewind_not_before(chrono::Duration::seconds(11));
+        .rewind_not_before(chrono::Duration::seconds(3601));
     let (st, j) = exec(&s, valid()).await;
     assert_eq!(st, PASSED, "{j}");
     let e = events_of(&s.state, "ssh_exec").remove(0);

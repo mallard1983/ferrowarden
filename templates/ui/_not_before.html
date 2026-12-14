@@ -1,5 +1,5 @@
 <div class="field">
 <label for="not_before">Not before (optional, time zone {{ time_zone }})</label>
-<input id="not_before" name="not_before" type="datetime-local" autocomplete="off">
+<input id="not_before" name="not_before" type="datetime-local" value="{{ not_before }}" autocomplete="off">
 <p class="muted hint">Leave it empty to allow the request now. Otherwise the request waits for this time, read in the time zone {{ time_zone }} (<code>approval.time_zone</code>), at most 24 hours ahead: until then the agent's retries are answered <code>approval_pending</code> with the time to come back, and nothing runs by itself. A grant's minutes count from this time.</p>
 </div>

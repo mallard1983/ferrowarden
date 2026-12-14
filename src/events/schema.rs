@@ -726,6 +726,8 @@ impl Reason {
                 | Reason::SessionsDisabled
                 | Reason::ApprovalDenied
                 | Reason::ApprovalLimitReached
+                | Reason::OutsideWindow
+                | Reason::CredentialWindowsInvalid
                 | Reason::CredentialCreateDisabled
                 | Reason::CredentialCreateOutOfScope
                 | Reason::CredentialRotateOutOfScope

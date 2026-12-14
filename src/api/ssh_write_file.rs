@@ -78,8 +78,8 @@ use crate::proxy::placeholder::{self, Collected, Placeholder};
 use crate::proxy::substitute::{fetch_credentials, ResolvedValues};
 use crate::ssh::approval::{self, Decision, FileFingerprintOf};
 use crate::ssh::exec::{
-    run, run_budget, secrets_of, substitute_stdin, ExecError, ExecOutcome, ExecRequest, InstallRun,
-    Options,
+    run_budget, run_guarded, secrets_of, substitute_stdin, ExecError, ExecOutcome, ExecRequest,
+    InstallRun, Options,
 };
 use crate::ssh::frame::{ExitStatus, Install};
 use crate::ssh::rules::Kind;
@@ -525,7 +525,17 @@ async fn admit(
     // The last look at the time, after every wait and fetch and immediately
     // before the ticket is sent.
     crate::api::ssh_exec::check_windows(state, &target, None, None, None, &fields)?;
-    let result = run(&target, &key, request, &secrets_of(&scrub), &options).await;
+    // And again after the connection and the wrapper's acknowledgement, just
+    // before the ticket goes out; a refusal there sends nothing.
+    let result = run_guarded(
+        &target,
+        &key,
+        request,
+        &secrets_of(&scrub),
+        &options,
+        &|| crate::api::ssh_exec::check_windows(state, &target, None, None, None, &fields),
+    )
+    .await;
     let outcome = answer(result, &target, audit)?;
     Ok(Done {
         bytes: size,

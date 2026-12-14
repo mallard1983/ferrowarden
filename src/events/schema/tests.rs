@@ -216,6 +216,8 @@ fn ecs_category_and_type_follow_the_action_table() {
         Reason::SshPathProtected,
         Reason::ProtectedContainer,
         Reason::SshNoRule,
+        Reason::OutsideWindow,
+        Reason::CredentialWindowsInvalid,
     ] {
         let e = SecurityEvent::new(Action::SshExec)
             .outcome(Outcome::Failure)

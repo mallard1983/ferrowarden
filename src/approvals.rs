@@ -1738,7 +1738,16 @@ impl ApprovalStore {
             return Ok(Check::Granted(distinct(covered)));
         }
 
-        // 1b. A grant that was given "not before" a later time covers an item
+        // 1b. A recent denial of any of them stands (before a grant that starts
+        // later is looked at: the person said no).
+        if needed
+            .iter()
+            .any(|item| inner.is_denied(ask.key_id, Some(ask.scope), item, now))
+        {
+            return Ok(Check::Denied);
+        }
+
+        // 2. A grant that was given "not before" a later time covers an item
         // from then on: until then the request is not run and nobody is asked
         // again (the approval was given). Several: the latest of their starts.
         if let Some((approval_id, runs_after)) = needed
@@ -1750,14 +1759,6 @@ impl ApprovalStore {
                 approval_id,
                 runs_after,
             });
-        }
-
-        // 2. A recent denial of any of them stands.
-        if needed
-            .iter()
-            .any(|item| inner.is_denied(ask.key_id, Some(ask.scope), item, now))
-        {
-            return Ok(Check::Denied);
         }
 
         // The longest grant covering these items, and what set it.

@@ -162,6 +162,7 @@ fn form_page(
     no_approvers: bool,
     status: StatusCode,
     error: Option<&str>,
+    not_before: &str,
 ) -> Reply {
     let Some(token) = fresh_token(ui, &v.id) else {
         return ui.internal_error();
@@ -176,6 +177,7 @@ fn form_page(
             presets: presets(None, v.max_minutes),
             max_minutes: v.max_minutes,
             time_zone: ui.app.config.approval.time_zone.clone(),
+            not_before,
             token: &token,
             link,
             no_approvers,
@@ -231,7 +233,7 @@ pub async fn link_get(
     match ui.app.approvals.get_with_link(&id, &link, Utc::now()) {
         Some(v) => {
             let none = no_approvers(&ui).await;
-            form_page(&ui, &v, &link, none, StatusCode::OK, None)
+            form_page(&ui, &v, &link, none, StatusCode::OK, None, "")
         }
         None => gone(&ui, StatusCode::NOT_FOUND),
     }
@@ -323,8 +325,17 @@ pub async fn link_approve_post(
         return gone(&ui, StatusCode::CONFLICT);
     };
     let none = no_approvers(&ui).await;
-    let again =
-        |status: StatusCode, text: &str| form_page(&ui, &open, &link, none, status, Some(text));
+    // "Not before", read in the configured zone; not for a create or a
+    // rotation. What was typed is kept in every page shown again after an
+    // error (an empty field would approve for now).
+    let not_before_text = form.take("not_before");
+    let typed = not_before_text
+        .as_ref()
+        .map_or("", |t| t.as_str())
+        .to_string();
+    let again = |status: StatusCode, text: &str| {
+        form_page(&ui, &open, &link, none, status, Some(text), &typed)
+    };
 
     let name = form.take("approver").map(|n| n.trim().to_string());
     let code = form.take("code").map(|c| c.trim().to_string());
@@ -338,8 +349,6 @@ pub async fn link_approve_post(
     // What is being approved: one operation once, or a grant of some length.
     // The length is checked before the code, so a mistyped one costs no code.
     let one_shot = open.is_one_shot();
-    // "Not before", read in the configured zone; not for a create or a rotation.
-    let not_before_text = form.take("not_before");
     let not_before = match not_before_of(
         not_before_text.as_ref().map(|t| t.as_str()),
         ui.app.config.approval.zone(),

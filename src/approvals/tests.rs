@@ -3466,6 +3466,30 @@ fn a_grant_approved_for_later_counts_its_minutes_from_then_and_waits_until_it() 
 }
 
 #[test]
+fn a_live_denial_is_told_before_a_later_start_of_another_item() {
+    let s = store();
+    let k = Ask::new("k1", "https://pve.example.com:8006");
+    let (id, _, _g) = pending_id(k.check(&s, &["a"], &cfg(), t0()));
+    let start = t0() + secs(3600);
+    s.approve_not_before(&id, "g-1".into(), 30, Some(start), &dec("alice"), t0())
+        .unwrap();
+    // A human denies `b`.
+    let (idb, _, _g) = pending_id(k.check(&s, &["b"], &cfg(), t0() + secs(1)));
+    s.deny(&idb, Duration::from_secs(600), t0() + secs(2))
+        .unwrap();
+    // A request for both is refused as denied, not told to come back later.
+    assert!(matches!(
+        k.check(&s, &["a", "b"], &cfg(), t0() + secs(3)),
+        Check::Denied
+    ));
+    // `a` alone still waits for its start.
+    assert!(matches!(
+        k.check(&s, &["a"], &cfg(), t0() + secs(3)),
+        Check::NotYet { .. }
+    ));
+}
+
+#[test]
 fn a_time_in_the_past_is_no_wait() {
     let s = store();
     let k = Ask::new("k1", "https://pve.example.com:8006");

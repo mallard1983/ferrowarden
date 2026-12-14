@@ -244,11 +244,16 @@ pub fn build_metadata(
         if crate::windows::is_windows_field_name(&field_name) {
             // When the item may be used. Metadata, never offered as a field;
             // one that cannot be read fails closed (the item is unusable).
-            let value = match f.value.as_deref().filter(|v| !v.is_empty()) {
-                Some(v) => dec(&key, v)?,
-                None => Zeroizing::new(String::new()),
+            // A value that does not decrypt is unreadable like one that does
+            // not parse: the item stays, flagged, and is refused when used
+            // (dropping it would let a duplicate name resolve to another).
+            windows = match f.value.as_deref().filter(|v| !v.is_empty()) {
+                Some(v) => match dec(&key, v) {
+                    Ok(value) => windows.again(&value),
+                    Err(_) => crate::windows::ItemWindows::Invalid,
+                },
+                None => windows.again(""),
             };
-            windows = windows.again(&value);
             continue;
         }
         if is_approval_max_field_name(&field_name) {

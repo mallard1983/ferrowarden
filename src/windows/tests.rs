@@ -1,6 +1,10 @@
 use super::*;
 use chrono::Weekday;
-use chrono_tz::{America::Chicago, Europe::London, UTC};
+use chrono_tz::{
+    America::{Chicago, Havana},
+    Europe::London,
+    UTC,
+};
 
 fn utc(y: i32, m: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap()
@@ -637,4 +641,44 @@ fn a_not_before_is_kept_in_whole_seconds() {
         check_not_before(now + Duration::milliseconds(900), now),
         Ok(None)
     );
+}
+
+#[test]
+fn next_open_scans_to_the_local_date_of_the_horizon() {
+    // Havana, Saturday 2026-03-07 04:50Z (Friday night there). The clocks go
+    // forward at midnight on Sunday the 8th, so that Sunday has no 00:10; the
+    // next one, Sunday the 15th 00:10 (04:10Z), is inside the 8 days but on
+    // the ninth local date from today.
+    let s = set(&["Sun 00:10-00:30"]);
+    let now = Utc.with_ymd_and_hms(2026, 3, 7, 4, 50, 0).unwrap();
+    assert_eq!(s.next_open(Havana, now), Some(utc(2026, 3, 15, 4, 10)));
+}
+
+#[test]
+fn a_time_in_a_gap_is_the_first_valid_instant_whatever_its_seconds() {
+    let local = chrono::NaiveDate::from_ymd_opt(2026, 3, 8)
+        .unwrap()
+        .and_hms_opt(2, 30, 30)
+        .unwrap();
+    assert_eq!(local_to_utc(Chicago, local), utc(2026, 3, 8, 8, 0));
+    // A time that exists keeps its seconds.
+    let ok = chrono::NaiveDate::from_ymd_opt(2026, 12, 14)
+        .unwrap()
+        .and_hms_opt(2, 30, 30)
+        .unwrap();
+    assert_eq!(
+        local_to_utc(Chicago, ok),
+        utc(2026, 12, 14, 8, 30) + Duration::seconds(30)
+    );
+}
+
+#[test]
+fn not_before_bounds_are_checked_before_it_is_cut() {
+    let now = utc(2026, 12, 14, 12, 0) + Duration::milliseconds(500);
+    // 59.75 s ago: inside the minute, and no wait.
+    let recent = utc(2026, 12, 14, 11, 59) + Duration::milliseconds(750);
+    assert_eq!(check_not_before(recent, now), Ok(None));
+    // 24 h and 250 ms ahead: too far, though cut it would be 23 h 59 m 59 s.
+    let far = utc(2026, 12, 15, 12, 0) + Duration::milliseconds(750);
+    assert!(check_not_before(far, now).is_err());
 }

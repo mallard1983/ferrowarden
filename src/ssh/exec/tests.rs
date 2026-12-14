@@ -1160,3 +1160,51 @@ async fn card_fields_in_a_stream_of_json_records_are_scrubbed() {
     assert!(out.ends_with("\n{}\n"), "{out}");
     assert!(err.contains("status=ok"), "{err}");
 }
+
+// ── The last check before the request goes out ───────────────────────────────
+
+#[tokio::test]
+async fn a_guard_that_refuses_after_the_connection_sends_nothing() {
+    let server = serve(true, |_req| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    let target = target_for(&server, &server.host_key);
+    let key = user_key().await;
+    let called = std::sync::atomic::AtomicUsize::new(0);
+    let refuse = || {
+        called.fetch_add(1, Ordering::SeqCst);
+        Err(FerroError::OutsideWindow {
+            by: "credential x".to_string(),
+            runs_after: None,
+        })
+    };
+    let err = run_guarded(
+        &target,
+        &key,
+        command(&["/bin/true"], b""),
+        &[],
+        &opts(1 << 16),
+        &refuse,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        FerroError::from(err),
+        FerroError::OutsideWindow { .. }
+    ));
+    assert_eq!(called.load(Ordering::SeqCst), 1, "asked once, after setup");
+    assert!(
+        server.seen.requests.lock().unwrap().is_empty(),
+        "the request never reached the wrapper"
+    );
+    // A guard that allows lets the run go on as `run` does.
+    let ok = run_guarded(
+        &target,
+        &key,
+        command(&["/bin/true"], b""),
+        &[],
+        &opts(1 << 16),
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.exit, Some(ExitStatus::Code(0)));
+}

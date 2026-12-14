@@ -117,7 +117,7 @@ pub enum FerroError {
     CredentialWindowsInvalid(String),
 
     // Time windows (docs/approvals.md, "Time conditions"): the request is
-    // outside a window of something it uses. Nobody was asked and nothing ran.
+    // outside a window of something it uses. Nothing ran (before the approval decision nobody was asked; after it, an approver may have been).
     // `by` names what restricts it (an item, a rule or a profile: never a
     // value); `runs_after` is the next time it may run, when one opens within
     // eight days.
@@ -393,11 +393,11 @@ fn approval_pending_text(id: &str, runs_after: &Option<DateTime<FixedOffset>>) -
 fn outside_window_text(by: &str, runs_after: &Option<DateTime<FixedOffset>>) -> String {
     match runs_after {
         Some(t) => format!(
-            "Outside the time window of {by}: this request may not run now. It may run after {}. Nobody was asked and nothing was run.",
+            "Outside the time window of {by}: this request may not run now. It may run after {}. Nothing was run.",
             t.to_rfc3339_opts(SecondsFormat::Secs, false)
         ),
         None => format!(
-            "Outside the time window of {by}: this request may not run now, and no window opens within the next 8 days. Nobody was asked and nothing was run."
+            "Outside the time window of {by}: this request may not run now, and no window opens within the next 8 days. Nothing was run."
         ),
     }
 }

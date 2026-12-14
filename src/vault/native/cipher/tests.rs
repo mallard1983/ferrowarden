@@ -1039,6 +1039,26 @@ fn the_windows_field_is_read_strictly_and_is_not_a_field() {
     assert_eq!(entry.windows, ItemWindows::Invalid);
 }
 
+#[test]
+fn windows_that_do_not_decrypt_keep_the_item_flagged_unreadable() {
+    use crate::windows::{ItemWindows, WINDOWS_FIELD};
+    let v = vault();
+    // A well-formed ciphertext type with garbage in it, and plain nonsense.
+    for bad in ["2.AAAA|AAAA|AAAA", "not a ciphertext"] {
+        let mut c = login(&v.user);
+        c.fields.as_mut().unwrap().push(RawField {
+            name: e(&v.user, WINDOWS_FIELD),
+            value: Some(bad.to_string()),
+            field_type: 0,
+            linked_id: None,
+        });
+        // The item is still built (a duplicate name still sees it), and its
+        // windows are unreadable: never absent.
+        let (_, entry) = build_metadata(&v.ring.view(), &c).unwrap();
+        assert_eq!(entry.windows, ItemWindows::Invalid, "{bad:?}");
+    }
+}
+
 // ── The reserved grant-cap field ──────────────────────────────────────────
 
 #[test]

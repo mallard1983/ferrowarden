@@ -238,6 +238,10 @@ pub enum ExecError {
     Refused { reason: String, message: String },
     #[error("{what} timed out")]
     Timeout { what: &'static str },
+    /// The caller's last check before anything is sent refused the run (a
+    /// time window closed during the connection). Nothing was sent.
+    #[error("{0}")]
+    Guard(Box<FerroError>),
 }
 
 impl From<ExecError> for FerroError {
@@ -246,6 +250,7 @@ impl From<ExecError> for FerroError {
             // A request that is too big or malformed is the agent's.
             ExecError::Request(e) => FerroError::InvalidRequest(e.to_string()),
             ExecError::Refused { reason, message } => FerroError::SshRefused { reason, message },
+            ExecError::Guard(e) => *e,
             other => FerroError::SshFailed(other.to_string()),
         }
     }
@@ -377,6 +382,25 @@ pub async fn run(
     secrets: &[Secret<'_>],
     opts: &Options,
 ) -> Result<ExecOutcome, ExecError> {
+    run_guarded(target, key, request, secrets, opts, &|| Ok(())).await
+}
+
+/// What a caller checks once the connection is made and the wrapper has
+/// started, and before the first byte of the request (its credentials) is
+/// sent. An error ends the run: [`ExecError::Guard`].
+pub type Guard<'a> = &'a (dyn Fn() -> Result<(), FerroError> + Sync);
+
+/// [`run`], with `guard` called at the last moment before the request is
+/// sent: after the connection, the channel and the wrapper's acknowledgement,
+/// which are the steps that can take time.
+pub async fn run_guarded(
+    target: &Target,
+    key: &SshKeyMaterial,
+    request: ExecRequest,
+    secrets: &[Secret<'_>],
+    opts: &Options,
+    guard: Guard<'_>,
+) -> Result<ExecOutcome, ExecError> {
     let started = Instant::now();
     // The git key is a value the run was given, so the output is scrubbed of
     // it as of every other: whole, and each line of its body, since a program
@@ -425,7 +449,7 @@ pub async fn run(
     })
     .await?;
 
-    let raw = exchange(&connected.handle, &encoded, opts, secrets).await;
+    let raw = exchange(&connected.handle, &encoded, opts, secrets, guard).await;
     // Bounded on its own: the library's disconnect waits for room in its
     // send queue, and a peer that stopped reading must not keep the caller
     // past the run's time limit. When the bound passes, the handle is dropped
@@ -517,6 +541,7 @@ async fn exchange(
     encoded: &[u8],
     opts: &Options,
     secrets: &[Secret<'_>],
+    guard: Guard<'_>,
 ) -> Result<Raw, ExecError> {
     let channel = tokio::time::timeout(opts.connect_timeout, handle.channel_open_session())
         .await
@@ -552,6 +577,11 @@ async fn exchange(
     if let Err(e) = accepted {
         close_bounded(&writer, opts).await;
         return Err(e);
+    }
+    // The last look before the request, which holds the credentials, goes out.
+    if let Err(e) = guard() {
+        close_bounded(&writer, opts).await;
+        return Err(ExecError::Guard(Box::new(e)));
     }
 
     let mut decoder = ResponseDecoder::new(opts.ceiling);

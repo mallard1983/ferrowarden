@@ -545,6 +545,7 @@ fn detail_page(
     v: &PendingView,
     status: StatusCode,
     error: Option<&str>,
+    not_before: &str,
 ) -> Reply {
     page(
         status,
@@ -558,6 +559,7 @@ fn detail_page(
             presets: presets(None, v.max_minutes),
             max_minutes: v.max_minutes,
             time_zone: ui.app.config.approval.time_zone.clone(),
+            not_before,
         }
         .render(),
     )
@@ -586,7 +588,7 @@ pub async fn approval_get(
         return no_longer_pending_get(&ui, &view).await;
     };
     let email = ui.session_account(&view).await;
-    detail_page(&ui, &view, &email, &pending, StatusCode::OK, None)
+    detail_page(&ui, &view, &email, &pending, StatusCode::OK, None, "")
 }
 
 /// A GET of an approval that is gone: a plain 404 page (a POST says 409).
@@ -693,6 +695,12 @@ pub async fn approve_post(
     // "Not before", read in the configured zone. A create or a rotation
     // cannot wait for a later time.
     let not_before_text = form.take("not_before");
+    // Kept in the page shown again after an error, so a correction elsewhere
+    // does not lose it (an empty field would approve for now).
+    let typed = not_before_text
+        .as_ref()
+        .map_or("", |t| t.as_str())
+        .to_string();
     let not_before = not_before_of(
         not_before_text.as_ref().map(|t| t.as_str()),
         ui.app.config.approval.zone(),
@@ -710,9 +718,15 @@ pub async fn approve_post(
         Err(text) => {
             let email = ui.session_account(&view).await;
             return match open {
-                Some(v) => {
-                    detail_page(&ui, &view, &email, &v, StatusCode::BAD_REQUEST, Some(&text))
-                }
+                Some(v) => detail_page(
+                    &ui,
+                    &view,
+                    &email,
+                    &v,
+                    StatusCode::BAD_REQUEST,
+                    Some(&text),
+                    &typed,
+                ),
                 None => no_longer_pending(&ui, &view).await,
             };
         }
@@ -741,6 +755,7 @@ pub async fn approve_post(
                             "An approval to create a credential has no duration: it covers that one credential."
                         }
                     }),
+                    &typed,
                 );
         }
         return match approval_service::approve_create(
@@ -794,9 +809,15 @@ pub async fn approve_post(
                 Refusal::Range => format!("The grant must last from 1 to {max} minutes."),
             };
             return match ui.app.approvals.get(&id, Utc::now()) {
-                Some(v) => {
-                    detail_page(&ui, &view, &email, &v, StatusCode::BAD_REQUEST, Some(&text))
-                }
+                Some(v) => detail_page(
+                    &ui,
+                    &view,
+                    &email,
+                    &v,
+                    StatusCode::BAD_REQUEST,
+                    Some(&text),
+                    &typed,
+                ),
                 None => no_longer_pending(&ui, &view).await,
             };
         }

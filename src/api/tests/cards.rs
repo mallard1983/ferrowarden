@@ -258,7 +258,7 @@ async fn a_card_use_approved_for_later_is_not_used_before_then_and_is_kept_until
     let (_, token) = s.key("agent-a", "[]").await;
     let held = spawn_forward(&s, &token, s.pay());
     let open = s.wait_for_pending(1).await;
-    let nb = (chrono::Utc::now() + chrono::Duration::seconds(10))
+    let nb = (chrono::Utc::now() + chrono::Duration::seconds(3600))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let (st, body) = s
         .decide(
@@ -285,7 +285,7 @@ async fn a_card_use_approved_for_later_is_not_used_before_then_and_is_kept_until
     // Once the time has come it runs, once.
     s.state
         .approvals
-        .rewind_not_before(chrono::Duration::seconds(11));
+        .rewind_not_before(chrono::Duration::seconds(3601));
     let (st, resp) = fwd(&s.app, &token, s.pay()).await;
     assert_eq!(st, StatusCode::OK, "{resp}");
     assert_eq!(s.up.hits(), 1);

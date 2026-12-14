@@ -45,7 +45,9 @@
 //! `America/Chicago` runs from 03:00 (CDT) to 05:00, and `01:00-01:30` on the
 //! night they go back covers only the first 01:00 to 01:30.
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc,
+};
 use chrono_tz::Tz;
 
 /// The most windows one set may hold.
@@ -268,8 +270,11 @@ impl WindowSet {
         let today = now.with_timezone(&tz).date_naive();
         let horizon = now + LOOKAHEAD;
         let mut best: Option<DateTime<Utc>> = None;
+        // Up to the local date of the horizon: an occurrence on a later date
+        // (the zone's clocks moved, so a day is short) can still be before it.
+        let last_day = horizon.with_timezone(&tz).date_naive();
         let mut day = today;
-        for _ in 0..=LOOKAHEAD.num_days() {
+        while day <= last_day {
             for w in self.windows().iter().filter(|w| w.runs_on(day)) {
                 if let Some((start, _)) = w.occurrence(tz, day) {
                     if start > now && start <= horizon && best.is_none_or(|b| start < b) {
@@ -403,7 +408,15 @@ pub fn local_to_utc(tz: Tz, local: NaiveDateTime) -> DateTime<Utc> {
         match tz.from_local_datetime(&probe) {
             LocalResult::Single(t) => return t.with_timezone(&Utc),
             LocalResult::Ambiguous(first, _second) => return first.with_timezone(&Utc),
-            LocalResult::None => probe += Duration::minutes(1),
+            LocalResult::None => {
+                // Walk on from the start of the minute, so that the end of
+                // the gap is found exactly (its boundary is on a whole minute).
+                let whole = probe
+                    .with_second(0)
+                    .and_then(|t| t.with_nanosecond(0))
+                    .unwrap_or(probe);
+                probe = whole + Duration::minutes(1);
+            }
         }
     }
     // Unreachable for any real zone; the local time as UTC is a safe guess.
@@ -425,7 +438,7 @@ pub fn check_not_before(
     not_before: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, String> {
-    let not_before = DateTime::from_timestamp(not_before.timestamp(), 0).unwrap_or(not_before);
+    // The bounds are checked on the time as given, then it is cut.
     if not_before > now + MAX_NOT_BEFORE_AHEAD {
         return Err(
             "not_before is more than 24 hours ahead: choose a time within the next 24 hours"
@@ -435,6 +448,7 @@ pub fn check_not_before(
     if not_before < now - MAX_NOT_BEFORE_PAST {
         return Err("not_before is in the past: choose a time that has not passed".to_string());
     }
+    let not_before = DateTime::from_timestamp(not_before.timestamp(), 0).unwrap_or(not_before);
     Ok((not_before > now).then_some(not_before))
 }
 

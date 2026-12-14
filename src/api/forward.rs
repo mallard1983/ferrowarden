@@ -510,8 +510,8 @@ async fn recheck_after_approval(
     used: &Collected,
     capture_specs: Option<&[CaptureSpec]>,
     approved: &Approved,
-    session_sources: &[SessionSource],
-) -> FerroResult<(CredentialPlan, BTreeMap<String, String>)> {
+    (session_sources, session_bound): (&[SessionSource], &[sessions::BoundItem]),
+) -> FerroResult<(CredentialPlan, BTreeMap<String, String>, Inherited)> {
     let live = state
         .live_key(&agent.id)
         .await
@@ -524,7 +524,7 @@ async fn recheck_after_approval(
     let inherited = inherit_sessions(state, &live, &target, session_sources).await?;
     // The windows again, at the time the wait ended: a request whose approval
     // waited past the end of a window is refused.
-    check_item_windows(state, &plan, &inherited, &[]).await?;
+    check_item_windows(state, &plan, &inherited, session_bound).await?;
     let (detail, ids, pairs) = approval_parts(&plan, &inherited);
     let now = if plan.card_uses().is_empty() {
         None
@@ -579,7 +579,9 @@ async fn recheck_after_approval(
             ));
         }
     }
-    Ok((plan, ids))
+    // The sources as they are now: the final look at the windows uses these,
+    // not what was read before the wait.
+    Ok((plan, ids, inherited))
 }
 
 async fn run_forward(
@@ -722,7 +724,7 @@ async fn run_forward(
     // the host bindings may have changed meanwhile: run every check again on
     // them as they are now, and fetch from that plan. A request that the
     // checks now refuse is refused before any value is read.
-    let (plan, session_values, parts_ids) = if gate.passed.is_some() {
+    let (plan, session_values, parts_ids, inherited_now) = if gate.passed.is_some() {
         // The sessions first: one that expired, was deleted or was replaced
         // (a new value, or a new source) while the request waited is not what
         // was approved to be sent.
@@ -739,26 +741,26 @@ async fn run_forward(
         // The item ids come back with the plan: the sources a new capture
         // records are those of the plan the request is sent with, not of the
         // one that was approved.
-        let (plan, ids) = recheck_after_approval(
+        let (plan, ids, inherited_now) = recheck_after_approval(
             state,
             agent,
             req,
             used,
             capture_specs,
             &approved,
-            &sources_now,
+            (&sources_now, &session_bound),
         )
         .await?;
-        (plan, now, ids)
+        (plan, now, ids, inherited_now)
     } else {
-        (plan, session_values, parts_ids)
+        (plan, session_values, parts_ids, inherited.clone())
     };
 
     let values = fetch_credentials(&plan, &*state.vault).await?;
     // The last look at the time, after every wait and the fetch, with the
     // windows of every item the request and its sessions use, and before
     // anything is built or sent.
-    check_item_windows(state, &plan, &inherited, &session_bound).await?;
+    check_item_windows(state, &plan, &inherited_now, &session_bound).await?;
 
     // Every substitution of the request (URL, headers, body) draws on one
     // budget, checked before anything is allocated.

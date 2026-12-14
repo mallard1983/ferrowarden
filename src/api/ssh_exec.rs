@@ -152,8 +152,8 @@ use crate::proxy::substitute::{
 use crate::proxy::CredentialPlan;
 use crate::ssh::approval::{self, Decision};
 use crate::ssh::exec::{
-    run, run_budget, secrets_of, substitute_stdin, ExecOutcome, Options, DEFAULT_TIMEOUT_SECS,
-    MAX_ARGV, MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
+    run_budget, run_guarded, secrets_of, substitute_stdin, ExecOutcome, Options,
+    DEFAULT_TIMEOUT_SECS, MAX_ARGV, MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
 };
 use crate::ssh::frame::ExitStatus;
 use crate::ssh::plans::PlanRecord;
@@ -736,7 +736,27 @@ async fn admit(
         git_key_item.as_deref(),
         &fields,
     )?;
-    let outcome = run(&target, &key, request, &secrets_of(&scrub), &options).await?;
+    // And once more after the connection, the channel and the wrapper's
+    // acknowledgement, which take time, just before the request is sent. The
+    // gap that is left is the few instants between that look and the write.
+    let outcome = run_guarded(
+        &target,
+        &key,
+        request,
+        &secrets_of(&scrub),
+        &options,
+        &|| {
+            check_windows(
+                state,
+                &target,
+                Some(matched.index),
+                profile_name.as_deref(),
+                git_key_item.as_deref(),
+                &fields,
+            )
+        },
+    )
+    .await?;
     // A run that made the plan file leaves the plan for the next request that
     // applies it. Nothing is recorded for a run that returned no hash.
     state.plans.record(&target, matched, &outcome, Utc::now());

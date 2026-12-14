@@ -3606,7 +3606,7 @@ components:
         not_before:
           type: string
           format: date-time
-          description: "Optional, for a `forward`, `card_use` or `ssh_exec` approval: approve for a later time. An RFC 3339 time with its offset, at most 24 hours ahead (later is `400`); a time up to a minute in the past counts as now, an older one is `400`. Until then the held request and every retry get `403` `approval_pending` with `runs_after` and are not run (nobody is asked again); a grant's minutes count from it, and a one-shot is kept unused until it plus `approval.pending_ttl_secs`. Not for a `create` or `rotate` approval (`400`). Ferrowarden has no scheduler: the agent retries."
+          description: "Optional, for a `forward`, `card_use` or `ssh_exec` approval: approve for a later time. An RFC 3339 time with its offset, at most 24 hours ahead (later is `400`); a time up to a minute in the past counts as now, an older one is `400`. Until then the held request and every retry that passes the earlier checks get `403` `approval_pending` with `runs_after` and are not run (nobody is asked again; a window of something the request uses that is closed answers `409` `outside_window` first); a grant's minutes count from it, and a one-shot is kept unused until it plus `approval.pending_ttl_secs`. Not for a `create` or `rotate` approval (`400`). Ferrowarden has no scheduler: the agent retries."
     ApproveResponse:
       type: object
       required: [status, kind]
@@ -3624,7 +3624,7 @@ components:
         not_before:
           type: string
           format: date-time
-          description: The time the approval was given for (RFC 3339, UTC). Present only when the approver chose one; never on a `create` or `rotate` approval.
+          description: The effective start the approval was stored with (RFC 3339, UTC). Present only when the approver chose a time that was still ahead; a time that has already passed counts as now and is left out, not echoed. Never on a `create` or `rotate` approval.
         max_minutes:
           type: integer
           description: The most the approval allowed, in minutes (0 means one request).
@@ -3809,7 +3809,7 @@ components:
         type: string
         examples: ["02:00-05:00", "Mon-Fri 02:00-05:00", "Sat,Sun 00:00-06:00", "Fri 22:00-06:00"]
       description: |
-        When something may be used: up to 16 entries, each `HH:MM-HH:MM` (24-hour clock, in the operator's `approval.time_zone`; start inclusive, end exclusive; an end at or before the start crosses midnight and the weekday is the day it starts; `00:00-00:00` is the whole day), optionally after weekdays (`Mon-Fri `, `Sat,Sun `, `Mon `: exactly `Mon Tue Wed Thu Fri Sat Sun`, a range may wrap). Anything else is refused. Left out or empty: no limit; only part of the target's `version` when not empty. Outside every window of every set that applies to a request, it is refused `409` `outside_window` before anybody is asked, and again after the approval gate. `null` is rejected.
+        When something may be used: up to 16 entries, each `HH:MM-HH:MM` (24-hour clock, in the operator's `approval.time_zone`; start inclusive, end exclusive; an end at or before the start crosses midnight and the weekday is the day it starts; `00:00-00:00` is the whole day), optionally after weekdays (`Mon-Fri `, `Sat,Sun `, `Mon `: exactly `Mon Tue Wed Thu Fri Sat Sun`, a range may wrap). Anything else is refused. Left out or empty: no limit; only part of the target's `version` when not empty. Every set that applies to a request (the credential's, the rule's, the profile's) must allow the time, and any one entry opens a set: when one set is closed the request is refused `409` `outside_window` before anybody is asked, and again after the approval gate. `null` is rejected.
     SshProfile:
       type: object
       additionalProperties: false
@@ -4237,6 +4237,8 @@ components:
         - ssh_write_limit
         - ssh_write_refused
         - ssh_write_unknown
+        - outside_window
+        - credential_windows_invalid
     SecurityEvent:
       type: object
       description: |

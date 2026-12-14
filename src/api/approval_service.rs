@@ -107,8 +107,8 @@ pub fn approve(
 ) -> FerroResult<(PendingView, GrantView)> {
     let result = approve_inner(state, id, minutes, not_before, &decider(caller, approver));
     match &result {
-        Ok((pending, grant)) => state.events.emit(
-            caller
+        Ok((pending, grant)) => {
+            let mut event = caller
                 .event(Action::ApprovalGranted)
                 .status(200)
                 .key_named(&pending.key_id, &pending.key_name)
@@ -126,9 +126,13 @@ pub fn approve(
                     "max_minutes_credential",
                     pending.max_item.clone().map_or(Value::Null, Value::from),
                 )
-                .detail("not_before", grant.not_before.map(rfc3339))
-                .detail("grant_expires_at", rfc3339(grant.expires)),
-        ),
+                .detail("grant_expires_at", rfc3339(grant.expires));
+            // The time it was approved for, only when the approver chose one.
+            if let Some(nb) = grant.not_before {
+                event = event.detail("not_before", rfc3339(nb));
+            }
+            state.events.emit(event);
+        }
         Err(e) => state.events.emit(
             caller
                 .event(Action::ApprovalGranted)
@@ -201,13 +205,16 @@ pub fn approve_create(
                 .detail("kind", pending.kind.as_str())
                 .detail("approval_id", pending.id.as_str())
                 .detail("one_shot", true)
-                .detail("not_before", pending.not_before.map(rfc3339))
                 .detail("max_minutes", 0)
                 .detail(
                     "max_minutes_credential",
                     pending.max_item.clone().map_or(Value::Null, Value::from),
                 )
                 .detail_str("approver", approver);
+            // The time it was approved for, only when the approver chose one.
+            if let Some(nb) = pending.not_before {
+                event = event.detail("not_before", rfc3339(nb));
+            }
             // An SSH one-shot names its target, as an SSH grant's approval
             // does (`host` is the target's name).
             if pending.ssh.is_some() {
@@ -669,7 +676,6 @@ pub async fn approve_approval(
             Plan::Grant { minutes }
         }
     };
-    let when = not_before.map(rfc3339);
     // The body is right: now the code, which is used up by this.
     verify_approver_code(&state, caller, &id, approver, code).await?;
     // `not_before` is in the answer only when the approver chose one.
@@ -681,7 +687,10 @@ pub async fn approve_approval(
     };
     match plan {
         Plan::Once(kind) => {
-            approve_create(&state, caller, &id, not_before, approver)?;
+            let pending = approve_create(&state, caller, &id, not_before, approver)?;
+            // From the stored decision: a start that passed while the code
+            // was verified is no wait, and is not reported as one.
+            let when = pending.not_before.map(rfc3339);
             Ok(Json(with_when(
                 match kind {
                     approvals::ApprovalKind::Forward => json!({

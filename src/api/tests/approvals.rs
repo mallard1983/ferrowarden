@@ -2183,8 +2183,8 @@ async fn approved_for_later_the_held_request_and_its_retries_wait_and_then_run()
     let (_, token) = s.key("agent-a", "[]").await;
     let held = spawn_forward(&s, &token, s.payload("sensitive"));
     let open = s.wait_for_pending(1).await;
-    // Far enough ahead that nothing before the rewind can race it.
-    let nb = at_offset(10);
+    // An hour ahead: nothing before the rewind can race it.
+    let nb = at_offset(3600);
     let (st, body) = s
         .decide(&open[0].id, "approve", Some(&approve_body(15, &nb)))
         .await;
@@ -2233,7 +2233,7 @@ async fn approved_for_later_the_held_request_and_its_retries_wait_and_then_run()
     // runs, on the grant and with no new prompt.
     s.state
         .approvals
-        .rewind_not_before(chrono::Duration::seconds(11));
+        .rewind_not_before(chrono::Duration::seconds(3601));
     let (st, ok) = fwd(&s.app, &token, s.payload("sensitive")).await;
     assert_eq!(st, StatusCode::OK, "{ok}");
     assert_eq!(s.up.hits(), 1);
