@@ -495,3 +495,19 @@ impl Text for RedactSet {
         self.redact_body(text).expect("the text is readable")
     }
 }
+
+#[test]
+fn text_with_more_matches_than_may_be_held_is_withheld() {
+    let set = spec(&[], &["x"]).compile().unwrap();
+    let dense = "x".repeat(MAX_SPANS + 1);
+    assert_eq!(set.redact_patterns(&dense), None);
+    // Exactly the limit is still redacted, match by match.
+    let at_limit = "x ".repeat(MAX_SPANS);
+    let out = set.redact_patterns(&at_limit).unwrap();
+    assert!(!out.contains('x'));
+    // Below it, with a tiny limit, the bound is what refuses.
+    assert_eq!(
+        set.redact_patterns_bounded("x x x", std::time::Duration::from_secs(5), 2),
+        None
+    );
+}

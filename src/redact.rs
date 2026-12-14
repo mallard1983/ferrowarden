@@ -38,6 +38,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::proxy::scrub::REDACTED;
 
+/// The most pattern matches one text may have: past it the text is
+/// withheld, so the matches held and sorted stay bounded (16 MiB of spans,
+/// as much as the largest output; a log with a token on every line of a few
+/// MiB has some 100,000).
+pub const MAX_SPANS: usize = 1 << 20;
+
 /// The name of the reserved custom field (a `custom_metadata` key on KV) that
 /// holds an item's redaction rules.
 pub const REDACT_FIELD: &str = "ferrowarden_redact";
@@ -223,11 +229,22 @@ impl RedactSet {
     /// replacement, so no rule loses the context it needs because another
     /// one was applied first. `None`: the work would take more than
     /// [`PATTERN_BUDGET`], and the text is to be withheld.
+    /// Also `None` when the patterns match more than [`MAX_SPANS`] times:
+    /// the memory and the sort of that many matches are bounded by it.
     pub fn redact_patterns(&self, text: &str) -> Option<String> {
         self.redact_patterns_within(text, PATTERN_BUDGET)
     }
 
     fn redact_patterns_within(&self, text: &str, budget: Duration) -> Option<String> {
+        self.redact_patterns_bounded(text, budget, MAX_SPANS)
+    }
+
+    fn redact_patterns_bounded(
+        &self,
+        text: &str,
+        budget: Duration,
+        max_spans: usize,
+    ) -> Option<String> {
         if self.patterns.is_empty() {
             return Some(text.to_string());
         }
@@ -235,6 +252,12 @@ impl RedactSet {
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for re in &self.patterns {
             for (n, m) in re.find_iter(text).enumerate() {
+                // So many matches that holding and sorting them is the cost:
+                // the text is withheld (a pattern like `.` on a large
+                // output), never redacted in part.
+                if spans.len() >= max_spans {
+                    return None;
+                }
                 spans.push((m.start(), m.end()));
                 if n % 64 == 0 && Instant::now() > deadline {
                     return None;
