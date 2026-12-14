@@ -16,6 +16,7 @@ use crate::net::{BlockedTarget, TargetPolicy};
 use crate::proxy::scrub::{
     cards, name_holds_secret, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret,
 };
+use crate::redact::RedactSet;
 
 /// A header map whose values are zeroed on drop.
 /// Zeroizing<HashMap<_,_>> is not possible because HashMap doesn't implement
@@ -402,7 +403,29 @@ pub const CARD_BINARY_WITHHELD: &str =
 pub const ENCODED_BODY_WITHHELD: &str =
     "[WITHHELD: the target compressed this response, and a compressed body cannot be checked for secrets]";
 
-pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool) -> ProxyResponse {
+/// The body returned in place of a text response that holds the name of a
+/// `json_fields` rule but cannot be read as JSON: a false positive is
+/// preferred to a leak.
+pub const REDACT_UNREADABLE_WITHHELD: &str =
+    "[WITHHELD: the response holds the name of a field a redaction rule of a credential the request used names, and cannot be read as JSON to redact it]";
+
+/// The body returned in place of a response that is not text, when a
+/// redaction rule of a credential the request used would change it: it cannot
+/// be edited in place.
+pub const REDACT_BINARY_WITHHELD: &str =
+    "[WITHHELD: the response is not text, and a redaction rule of a credential the request used matches it]";
+
+/// [`render_response`] takes `redact`, the rules ([`crate::redact`]) of every
+/// credential the request used (a session's sources included) that remove
+/// what exact-value scrubbing cannot know: they run after it and the general
+/// patterns, on the body and on header values. A header whose name a pattern
+/// matches is left out, as one whose name holds a secret is.
+pub fn render_response(
+    up: &UpstreamResponse,
+    secrets: &[Secret<'_>],
+    card: bool,
+    redact: &RedactSet,
+) -> ProxyResponse {
     let encoded = up.is_content_encoded();
     // Collect response headers — filter out transfer-encoding and similar
     // hop-by-hop headers that shouldn't be proxied (the fixed ones and any
@@ -429,11 +452,16 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool
         })
         .filter(|(name, _)| {
             let name = name.as_str();
-            !name_holds_secret(name, secrets) && !(card && cards::scrub_text(name) != name)
+            !name_holds_secret(name, secrets)
+                && !(card && cards::scrub_text(name) != name)
+                && !redact.matches(name)
         })
         .filter_map(|(name, value)| {
             value.to_str().ok().map(|v| {
-                let scrubbed = scrub_response_with(v, secrets);
+                // A value the patterns take too long to read is not returned.
+                let scrubbed = redact
+                    .redact_patterns(&scrub_response_with(v, secrets))
+                    .unwrap_or_else(|| crate::proxy::scrub::REDACTED.to_string());
                 (
                     name.to_string(),
                     if card {
@@ -449,24 +477,55 @@ pub fn render_response(up: &UpstreamResponse, secrets: &[Secret<'_>], card: bool
     let (body, body_encoding) = match std::str::from_utf8(&up.body) {
         _ if encoded => (ENCODED_BODY_WITHHELD.to_string(), "utf8"),
         Ok(text) => {
-            let scrubbed = scrub_json_body(text, secrets);
-            (
-                if card {
-                    cards::scrub_body(&scrubbed)
+            // The members named by the rules are found in the body as the
+            // target sent it: scrubbing a value can rename a member.
+            let masked = if redact.is_empty() {
+                Some(text.to_string())
+            } else {
+                redact.redact_json(text)
+            }
+            .map(Zeroizing::new);
+            let redacted = masked.and_then(|masked| {
+                let scrubbed = scrub_json_body(&masked, secrets);
+                if redact.is_empty() {
+                    Some(scrubbed)
                 } else {
-                    scrubbed
-                },
-                "utf8",
-            )
+                    redact.redact_patterns(&scrubbed)
+                }
+            });
+            match redacted {
+                None => (REDACT_UNREADABLE_WITHHELD.to_string(), "utf8"),
+                Some(scrubbed) => (
+                    if card {
+                        cards::scrub_body(&scrubbed)
+                    } else {
+                        scrubbed
+                    },
+                    "utf8",
+                ),
+            }
         }
         // A body that is not text can't be checked for a security code or a
         // card number in every encoding it might use: in answer to a request
         // that used a card, it is withheld.
         Err(_) if card => (CARD_BINARY_WITHHELD.to_string(), "utf8"),
-        Err(_) => (
-            STANDARD.encode(scrub_bytes_with(&up.body, secrets)),
-            "base64",
-        ),
+        Err(_) => {
+            let scrubbed = Zeroizing::new(scrub_bytes_with(&up.body, secrets));
+            // The rules read text: they are tried on the text the bytes make
+            // (a byte that is not UTF-8 becomes a replacement character, and
+            // an ASCII secret is not touched by that), and a body one of them
+            // would change is withheld.
+            let text = Zeroizing::new(String::from_utf8_lossy(&scrubbed).into_owned());
+            // And on the text of the bytes as they arrived: scrubbing can
+            // rename a member there too.
+            let original = Zeroizing::new(String::from_utf8_lossy(&up.body).into_owned());
+            if !redact.is_empty() && (redact.would_change(&text) || redact.would_change(&original))
+            {
+                (REDACT_BINARY_WITHHELD.to_string(), "utf8")
+            } else {
+                (STANDARD.encode(&*scrubbed), "base64")
+            }
+        }
     };
 
     ProxyResponse {

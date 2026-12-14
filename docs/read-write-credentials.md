@@ -23,6 +23,7 @@ For `proxmox_write`, add these custom fields to the item (on a [KV secret](kv-ba
 | `ferrowarden_approval` | `required` | A request that uses the item is held until a person approves |
 | `ferrowarden_approval_max_minutes` | `15` | The longest approval may last 15 minutes. `0` would mean every single use asks again |
 | `ferrowarden_windows` | `Mon-Fri 02:00-05:00` | Optional: the item may be used only in these windows ([time conditions](approvals.md#time-conditions)) |
+| `ferrowarden_redact` | `{"json_fields":["apiKey"],"patterns":["ghp_[A-Za-z0-9]{36}"]}` | Optional: extra things to remove from the response of any request that uses the item, for secrets Ferrowarden never knew ([api-reference.md](api-reference.md#post-v1forward)) |
 
 `ferrowarden_approval_max_minutes` does not make the item need approval; it only caps an approval that is already needed. Both fields are needed ([approvals.md](approvals.md#write-credentials-sessions-and-the-cap-on-a-grant)).
 

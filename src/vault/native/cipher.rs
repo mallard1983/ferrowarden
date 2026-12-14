@@ -191,6 +191,7 @@ pub fn build_metadata(
     let mut approval_field_invalid = false;
     let mut approval_cap = ApprovalCap::Absent;
     let mut windows = crate::windows::ItemWindows::Absent;
+    let mut redact = crate::redact::ItemRedact::Absent;
     let mut has_next = false;
     let mut rotate_days = FieldValue::Absent;
     let mut rotate_date = FieldValue::Absent;
@@ -253,6 +254,19 @@ pub fn build_metadata(
                     Err(_) => crate::windows::ItemWindows::Invalid,
                 },
                 None => windows.again(""),
+            };
+            continue;
+        }
+        if crate::redact::is_redact_field_name(&field_name) {
+            // Extra output redaction rules. Metadata, never offered as a
+            // field; unreadable (or not decryptable) fails closed like the
+            // windows: the item stays, flagged, and is refused when used.
+            redact = match f.value.as_deref().filter(|v| !v.is_empty()) {
+                Some(v) => match dec(&key, v) {
+                    Ok(value) => redact.again(&value),
+                    Err(_) => crate::redact::ItemRedact::Invalid,
+                },
+                None => redact.again(""),
             };
             continue;
         }
@@ -380,6 +394,7 @@ pub fn build_metadata(
         approval_field_invalid,
         approval_cap,
         windows,
+        redact,
         has_next,
         rotation_id: rotation.as_ref().map(|(id, _)| id.clone()),
         next_replaced: rotation.as_ref().is_some_and(|(_, replaced)| *replaced),
@@ -535,6 +550,7 @@ pub fn access_of(keys: &Keys<'_>, c: &RawCipher) -> FerroResult<crate::vault::It
         approval_required: entry.approval_required,
         approval_cap: entry.approval_cap,
         windows: entry.windows,
+        redact: entry.redact,
     })
 }
 
@@ -570,6 +586,7 @@ pub fn ssh_key_text(keys: &Keys<'_>, c: &RawCipher, label: &str) -> FerroResult<
         approval_required: entry.approval_required,
         approval_cap: entry.approval_cap,
         windows: entry.windows,
+        redact: entry.redact,
     })
 }
 

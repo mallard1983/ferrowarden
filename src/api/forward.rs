@@ -24,6 +24,7 @@ use crate::proxy::{
     substitute_str, zeroize_json, Budget, CredentialPlan, ForwardLimits, HostRules,
     FORWARD_SUBSTITUTED_MAX,
 };
+use crate::redact::RedactSet;
 use crate::sessions::{self, Capture, CaptureSpec, Inherited, Origin, Owner, SessionSource};
 use crate::state::{AgentKey, AppState};
 use crate::vault::refresh::reunlock_if_possible;
@@ -245,6 +246,12 @@ pub async fn forward(
     } else {
         event
     };
+    // How many redaction rules applied to the answer: a number only.
+    let event = if gate.redact_rules > 0 {
+        event.detail("redact_rules", gate.redact_rules)
+    } else {
+        event
+    };
     state.events.emit(match &result {
         Ok(resp) => event
             .response_bytes(resp.upstream_bytes)
@@ -402,9 +409,15 @@ async fn check_item_windows(
                 .get(&b.item)
                 .and_then(|entries| entries.iter().find(|e| e.id == b.item_id))
                 .map(|e| e.windows);
-            if let Some(windows) = now {
-                all.insert(b.item.clone(), windows);
-            }
+            // An item that is gone (or is another item under the name now)
+            // is not skipped: what applies to it is no longer known.
+            let Some(windows) = now else {
+                return Err(FerroError::CredentialChanged(format!(
+                    "credential {}",
+                    b.item
+                )));
+            };
+            all.insert(b.item.clone(), windows);
         }
     }
     let mut restrictions = Vec::new();
@@ -414,6 +427,61 @@ async fn check_item_windows(
         }
     }
     crate::windows::check(&restrictions, state.config.approval.zone(), Utc::now())
+}
+
+/// The redaction rules ([`crate::redact`]) of every item the request uses,
+/// the items of its sessions' sources and of the credentials its sessions
+/// were captured with included (as the credential map has them now): all of
+/// them apply to the answer. An item whose rules cannot be used is refused
+/// (`credential_redact_invalid`), before anything is fetched or sent. Names
+/// only; no value is read.
+async fn check_item_redact(
+    state: &AppState,
+    plan: &CredentialPlan,
+    inherited: &Inherited,
+    bound: &[sessions::BoundItem],
+) -> FerroResult<RedactSet> {
+    let mut all: Vec<(String, crate::redact::ItemRedact)> =
+        plan.item_redact().into_iter().collect();
+    {
+        let creds = state.credentials.read().await;
+        let live = |name: &str, id: &str| {
+            creds
+                .get(name)
+                .and_then(|entries| entries.iter().find(|e| e.id == id))
+                .map(|e| e.redact.clone())
+        };
+        // The items the request names: by the identity the plan saw, as the
+        // credential map has them now. A rule added while the values were
+        // fetched applies next to the ones the plan saw; an item that is
+        // gone or replaced is not skipped.
+        for (name, id) in plan.item_ids() {
+            let Some(redact) = live(&name, &id) else {
+                return Err(FerroError::CredentialChanged(format!("credential {name}")));
+            };
+            all.push((name, redact));
+        }
+        let named = inherited
+            .items
+            .iter()
+            .map(|(name, item)| (name.as_str(), item.id.as_str()))
+            .chain(bound.iter().map(|b| (b.item.as_str(), b.item_id.as_str())));
+        for (name, id) in named {
+            // An item that is gone (or is another item under the name now)
+            // is not skipped: its rules are no longer known, and the answer
+            // could leave what only they would remove.
+            let Some(redact) = live(name, id) else {
+                return Err(FerroError::CredentialChanged(format!("credential {name}")));
+            };
+            all.push((name.to_string(), redact));
+        }
+    }
+    for (name, redact) in &all {
+        crate::redact::check_item(&format!("credential {name}"), redact)?;
+    }
+    Ok(RedactSet::union(
+        all.iter().filter_map(|(_, redact)| redact.rules()),
+    ))
 }
 
 /// What the approval gate let through: the card-use fingerprint a human
@@ -526,6 +594,7 @@ async fn recheck_after_approval(
     // The windows again, at the time the wait ended: a request whose approval
     // waited past the end of a window is refused.
     check_item_windows(state, &plan, &inherited, session_bound).await?;
+    check_item_redact(state, &plan, &inherited, session_bound).await?;
     let (detail, ids, pairs) = approval_parts(&plan, &inherited);
     let now = if plan.card_uses().is_empty() {
         None
@@ -623,6 +692,10 @@ async fn run_forward(
     // Time windows of the items it uses: outside one the request is refused
     // here, before anybody is asked and before anything is fetched.
     check_item_windows(state, &plan, &inherited, &session_bound).await?;
+
+    // The same for the redaction rules: an item whose `ferrowarden_redact`
+    // cannot be used is refused here.
+    check_item_redact(state, &plan, &inherited, &session_bound).await?;
 
     // Approval: the last check, after every other one (so nobody is asked
     // about a request that would be refused anyway) and before any value is
@@ -762,6 +835,10 @@ async fn run_forward(
     // windows of every item the request and its sessions use, and before
     // anything is built or sent.
     check_item_windows(state, &plan, &inherited_now, &session_bound).await?;
+    // The rules the answer is redacted with: those of the items as they are
+    // now (the plan's are the ones the values were read under).
+    let redact = check_item_redact(state, &plan, &inherited_now, &session_bound).await?;
+    gate.redact_rules = redact.rule_count();
 
     // Every substitution of the request (URL, headers, body) draws on one
     // budget, checked before anything is allocated.
@@ -963,7 +1040,7 @@ async fn run_forward(
         .collect();
     secrets.extend(card_forms.iter().map(|v| Secret::redacted(v.as_str())));
 
-    let mut response = render_response(&up, &secrets, card_forward);
+    let mut response = render_response(&up, &secrets, card_forward, &redact);
     if !captures.is_empty() {
         response.captures = Some(results);
     }

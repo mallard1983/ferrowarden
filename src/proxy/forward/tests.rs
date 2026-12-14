@@ -70,7 +70,12 @@ async fn fwd(method: &str, url: &str, allowed: &str) -> FerroResult<ProxyRespons
         &limits(),
     )
     .await?;
-    Ok(render_response(&up, &[], false))
+    Ok(render_response(
+        &up,
+        &[],
+        false,
+        &crate::redact::RedactSet::default(),
+    ))
 }
 
 #[tokio::test]
@@ -202,11 +207,11 @@ fn a_card_forward_scrubs_card_shapes_from_headers_and_text_and_withholds_binary(
     let json = serde_json::json!({"cvv": "123", "n": pan, "ok": true}).to_string();
     let up = answer(json.as_bytes(), &[("x-card", &pan)]);
 
-    let plain = render_response(&up, &[], false);
+    let plain = render_response(&up, &[], false, &crate::redact::RedactSet::default());
     assert!(plain.body.contains(&pan), "not a card forward: untouched");
     assert!(plain.headers["x-card"].contains(&pan));
 
-    let scrubbed = render_response(&up, &[], true);
+    let scrubbed = render_response(&up, &[], true, &crate::redact::RedactSet::default());
     assert!(!scrubbed.body.contains(&pan));
     assert!(!scrubbed.headers["x-card"].contains(&pan));
     let body: serde_json::Value = serde_json::from_str(&scrubbed.body).unwrap();
@@ -220,11 +225,11 @@ fn a_card_forward_scrubs_card_shapes_from_headers_and_text_and_withholds_binary(
     binary.extend_from_slice(pan.as_bytes());
     binary.extend_from_slice(b"\"cvv\":\"123\"");
     let up = answer(&binary, &[]);
-    let withheld = render_response(&up, &[], true);
+    let withheld = render_response(&up, &[], true, &crate::redact::RedactSet::default());
     assert_eq!(withheld.body_encoding, "utf8");
     assert_eq!(withheld.body, CARD_BINARY_WITHHELD);
     assert_eq!(withheld.upstream_bytes, binary.len());
-    let untouched = render_response(&up, &[], false);
+    let untouched = render_response(&up, &[], false, &crate::redact::RedactSet::default());
     assert_eq!(STANDARD.decode(&untouched.body).unwrap(), binary);
 
     // The exact-value scrub runs first and replaces a stored card number
@@ -233,7 +238,12 @@ fn a_card_forward_scrubs_card_shapes_from_headers_and_text_and_withholds_binary(
     let code = crate::test_values::random_digits(3);
     let echoed = serde_json::json!({"card": {"number": pan, "code": code}}).to_string();
     let up = answer(echoed.as_bytes(), &[]);
-    let scrubbed = render_response(&up, &[Secret::redacted(&pan)], true);
+    let scrubbed = render_response(
+        &up,
+        &[Secret::redacted(&pan)],
+        true,
+        &crate::redact::RedactSet::default(),
+    );
     let body: serde_json::Value = serde_json::from_str(&scrubbed.body).unwrap();
     assert_eq!(body["card"]["number"], "[REDACTED]");
     assert_eq!(body["card"]["code"], "[REDACTED]");
@@ -242,7 +252,10 @@ fn a_card_forward_scrubs_card_shapes_from_headers_and_text_and_withholds_binary(
     // A body with nothing in it keeps its exact bytes.
     let calm = "{ \"a\" : 1,  \"id\": 1700000000000 }";
     let up = answer(calm.as_bytes(), &[]);
-    assert_eq!(render_response(&up, &[], true).body, calm);
+    assert_eq!(
+        render_response(&up, &[], true, &crate::redact::RedactSet::default()).body,
+        calm
+    );
 }
 
 #[test]
@@ -259,7 +272,12 @@ fn a_response_header_whose_name_holds_a_secret_or_is_hop_by_hop_is_left_out() {
             ("x-kept", "end-to-end"),
         ],
     );
-    let out = render_response(&up, &[Secret::redacted(&secret)], false);
+    let out = render_response(
+        &up,
+        &[Secret::redacted(&secret)],
+        false,
+        &crate::redact::RedactSet::default(),
+    );
     let names: Vec<&str> = out.headers.keys().map(String::as_str).collect();
     assert!(!names.iter().any(|n| n.contains(&secret)), "{names:?}");
     assert!(
@@ -269,7 +287,12 @@ fn a_response_header_whose_name_holds_a_secret_or_is_hop_by_hop_is_left_out() {
     assert!(names.contains(&"x-kept"), "{names:?}");
     // Not a card forward: a card-shaped name is not looked for.
     assert!(names.iter().any(|n| n.contains(&pan)), "{names:?}");
-    let card = render_response(&up, &[Secret::redacted(&secret)], true);
+    let card = render_response(
+        &up,
+        &[Secret::redacted(&secret)],
+        true,
+        &crate::redact::RedactSet::default(),
+    );
     assert!(!card.headers.keys().any(|n| n.contains(&pan)));
 }
 
@@ -651,7 +674,7 @@ async fn an_encoded_response_is_withheld_whatever_the_request_asked() {
         .unwrap();
         assert!(up.is_content_encoded(), "{coding}");
         for card in [false, true] {
-            let out = render_response(&up, &[], card);
+            let out = render_response(&up, &[], card, &crate::redact::RedactSet::default());
             assert_eq!(out.body, ENCODED_BODY_WITHHELD, "{coding}");
             assert_eq!(out.body_encoding, "utf8");
             assert!(
@@ -683,7 +706,7 @@ async fn an_identity_response_is_returned_as_before() {
         .await
         .unwrap();
         assert!(!up.is_content_encoded());
-        let out = render_response(&up, &[], false);
+        let out = render_response(&up, &[], false, &crate::redact::RedactSet::default());
         assert_eq!(out.body, r#"{"a":"secret"}"#);
         assert!(out.headers.contains_key("content-encoding"));
     }
@@ -953,7 +976,9 @@ async fn a_forward_reports_the_tls_its_handshake_negotiated() {
         .await
         .unwrap();
         assert_eq!(up.status, 200);
-        let tls = render_response(&up, &[], false).tls.expect("a TLS forward");
+        let tls = render_response(&up, &[], false, &crate::redact::RedactSet::default())
+            .tls
+            .expect("a TLS forward");
         assert_eq!((tls.version, tls.group), ("1.3", group), "{profile:?}");
         assert_eq!(tls.cipher, Some("TLS_AES_256_GCM_SHA384"), "{profile:?}");
         assert_eq!(
@@ -961,4 +986,28 @@ async fn a_forward_reports_the_tls_its_handshake_negotiated() {
             profile == crate::tls::Profile::Compatible
         );
     }
+}
+
+// A used secret that is also the name of a member the rules name: scrubbing
+// the secret would rename the member, so the rules read the body first.
+#[test]
+fn a_member_is_redacted_even_when_its_name_is_a_scrubbed_secret() {
+    let name = crate::test_values::random_secret();
+    let value = crate::test_values::random_secret();
+    let rules = crate::redact::RedactSpec {
+        json_fields: vec![name.clone()],
+        patterns: vec![],
+    }
+    .compile()
+    .unwrap();
+    let body = format!(r#"{{"{name}":"{value}"}}"#);
+    let up = answer(body.as_bytes(), &[]);
+    let out = render_response(&up, &[Secret::redacted(&name)], false, &rules);
+    assert!(!out.body.contains(&value), "the member's value is left");
+    // The same bytes as a body that is not text.
+    let mut raw = vec![0xff];
+    raw.extend_from_slice(body.as_bytes());
+    let up = answer(&raw, &[]);
+    let out = render_response(&up, &[Secret::redacted(&name)], false, &rules);
+    assert_eq!(out.body, REDACT_BINARY_WITHHELD);
 }

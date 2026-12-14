@@ -511,6 +511,7 @@ pub enum Reason {
     KeyChanged,
     OutsideWindow,
     CredentialWindowsInvalid,
+    CredentialRedactInvalid,
     SshCommandForbidden,
     SshPathProtected,
     ProtectedContainer,
@@ -530,7 +531,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 79] = [
+    pub const ALL: [Reason; 80] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -596,6 +597,7 @@ impl Reason {
         Reason::KeyChanged,
         Reason::OutsideWindow,
         Reason::CredentialWindowsInvalid,
+        Reason::CredentialRedactInvalid,
         Reason::SshCommandForbidden,
         Reason::SshPathProtected,
         Reason::ProtectedContainer,
@@ -680,6 +682,7 @@ impl Reason {
             Reason::KeyChanged => "key_changed",
             Reason::OutsideWindow => "outside_window",
             Reason::CredentialWindowsInvalid => "credential_windows_invalid",
+            Reason::CredentialRedactInvalid => "credential_redact_invalid",
             Reason::SshCommandForbidden => "ssh_command_forbidden",
             Reason::SshPathProtected => "ssh_path_protected",
             Reason::ProtectedContainer => "protected_container",
@@ -728,6 +731,7 @@ impl Reason {
                 | Reason::ApprovalLimitReached
                 | Reason::OutsideWindow
                 | Reason::CredentialWindowsInvalid
+                | Reason::CredentialRedactInvalid
                 | Reason::CredentialCreateDisabled
                 | Reason::CredentialCreateOutOfScope
                 | Reason::CredentialRotateOutOfScope
@@ -827,6 +831,9 @@ impl Reason {
             Reason::CredentialWindowsInvalid => {
                 "a credential the request uses has a ferrowarden_windows field that cannot be read"
             }
+            Reason::CredentialRedactInvalid => {
+                "a credential the request uses has a ferrowarden_redact field that cannot be used"
+            }
             Reason::SshCommandForbidden => {
                 "the command is one of the forms Ferrowarden never allows, whatever the rules say"
             }
@@ -925,6 +932,7 @@ impl From<&FerroError> for Reason {
             FerroError::AgentKeyChanged => Reason::KeyChanged,
             FerroError::OutsideWindow { .. } => Reason::OutsideWindow,
             FerroError::CredentialWindowsInvalid(_) => Reason::CredentialWindowsInvalid,
+            FerroError::CredentialRedactInvalid(_) => Reason::CredentialRedactInvalid,
             FerroError::SshTargetsBusy | FerroError::ShuttingDown => Reason::InternalError,
             FerroError::SshCommandForbidden(_) => Reason::SshCommandForbidden,
             FerroError::SshPathProtected => Reason::SshPathProtected,

@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::redact::{RedactSet, RedactSpec};
 use crate::windows::WindowSet;
 
 use super::rules::PathPattern;
@@ -176,6 +177,12 @@ pub struct ProfileSpec {
     /// target's `version` when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<String>,
+    /// Extra rules for what is removed from the output of a run with this
+    /// profile (`json_fields` and `patterns`, at most 16 together: see
+    /// [`crate::redact`]). Left out, none. Only part of the target's `version`
+    /// when there are some.
+    #[serde(default, skip_serializing_if = "RedactSpec::is_empty")]
+    pub redact: RedactSpec,
 }
 
 /// A profile that passed every check.
@@ -184,6 +191,8 @@ pub struct ExecProfile {
     spec: ProfileSpec,
     /// The profile's windows, read.
     windows: WindowSet,
+    /// The profile's redaction rules, compiled.
+    redact: RedactSet,
     /// The distinct vault placeholders of `env`, in a fixed order.
     items: Vec<Placeholder>,
 }
@@ -219,6 +228,11 @@ impl ExecProfile {
     /// The windows a run with this profile may happen in (empty: no limit).
     pub fn windows(&self) -> WindowSet {
         self.windows
+    }
+
+    /// The rules for the output of a run with this profile (empty: none).
+    pub fn redact(&self) -> &RedactSet {
+        &self.redact
     }
 
     /// The name of the vault item holding the profile's git key, if any.
@@ -375,9 +389,11 @@ fn compile(
         super::targets::check_item_name("git_key", git_key)?;
     }
     let windows = WindowSet::parse_entries(&spec.windows).map_err(|e| format!("windows: {e}"))?;
+    let redact = spec.redact.compile().map_err(|e| format!("redact: {e}"))?;
     Ok(ExecProfile {
         spec: spec.clone(),
         windows,
+        redact,
         items: collected.vault.into_iter().collect(),
     })
 }

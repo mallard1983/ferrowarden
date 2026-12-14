@@ -35,7 +35,7 @@ pub use unlock::read_password_file;
 
 /// Whether an item needs approval and its longest grant, as one read of the
 /// item found them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemAccess {
     /// The item carries `ferrowarden_approval`.
     pub approval_required: bool,
@@ -43,6 +43,8 @@ pub struct ItemAccess {
     pub approval_cap: model::ApprovalCap,
     /// The item's `ferrowarden_windows`.
     pub windows: crate::windows::ItemWindows,
+    /// The item's `ferrowarden_redact`.
+    pub redact: crate::redact::ItemRedact,
 }
 
 /// A value read from an item, with the item's [`ItemAccess`] **from the same

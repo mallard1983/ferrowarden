@@ -84,6 +84,7 @@ uuid = { version = "1", features = ["v4", "v5", "v7"] }
 
 # Regex for response credential pattern scanning
 regex = "1"
+regex-syntax = "0.8"
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }

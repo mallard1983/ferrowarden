@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 use super::model::{ApprovalCap, CredentialMap, ItemKind};
 use super::Vault;
 use crate::error::FerroError;
+use crate::redact::ItemRedact;
 use crate::windows::ItemWindows;
 
 /// The bytes of an item's SSH key as a backend read them: the private key in
@@ -44,6 +45,8 @@ pub struct SshKeyText {
     pub approval_cap: ApprovalCap,
     /// The item's `ferrowarden_windows`, from the same read.
     pub windows: ItemWindows,
+    /// The item's `ferrowarden_redact`, from the same read.
+    pub redact: ItemRedact,
 }
 
 impl std::fmt::Debug for SshKeyText {
@@ -74,6 +77,8 @@ pub struct SshKeyAccess {
     pub approval_cap: ApprovalCap,
     /// The item's `ferrowarden_windows`.
     pub windows: ItemWindows,
+    /// The item's `ferrowarden_redact`.
+    pub redact: ItemRedact,
 }
 
 impl SshKeyAccess {
@@ -124,6 +129,8 @@ pub enum SshKeyError {
         "SSH key item {0} has master password re-prompt on, so it is not available to Ferrowarden"
     )]
     Reprompt(String),
+    #[error("SSH key item {0} has a ferrowarden_redact field that cannot be used")]
+    RedactInvalid(String),
     #[error("SSH key item {0} holds no private key")]
     NoPrivateKey(String),
     #[error("the private key of {0} is passphrase-protected; Ferrowarden does not hold passphrases, so store the key without one")]
@@ -157,11 +164,16 @@ pub fn ssh_key_access(
     if entry.reprompt {
         return Err(SshKeyError::Reprompt(name.to_string()));
     }
+    // Output that cannot be redacted as the operator asked is not produced.
+    if entry.redact.is_invalid() {
+        return Err(SshKeyError::RedactInvalid(name.to_string()));
+    }
     Ok(SshKeyAccess {
         id: entry.id.clone(),
         approval_required: entry.approval_required,
         approval_cap: entry.approval_cap,
         windows: entry.windows,
+        redact: entry.redact.clone(),
     })
 }
 
@@ -234,11 +246,17 @@ async fn read_text<V: Vault + ?Sized>(
         }
         Err(e) => return Err(SshKeyError::Vault(e)),
     };
+    // The read itself is checked too: a field that cannot be used in this
+    // read is never equal to a plan that could not be used either.
+    if text.redact.is_invalid() {
+        return Err(SshKeyError::RedactInvalid(name.to_string()));
+    }
     let access = SshKeyAccess {
         id: planned.id.clone(),
         approval_required: text.approval_required,
         approval_cap: text.approval_cap,
         windows: text.windows,
+        redact: text.redact.clone(),
     };
     if access != planned {
         return Err(SshKeyError::AccessChanged(name.to_string()));

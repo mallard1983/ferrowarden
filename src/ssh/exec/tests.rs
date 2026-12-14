@@ -58,6 +58,15 @@ fn opts(cap: usize) -> Options {
         ceiling: 1 << 20,
         cap,
         card: false,
+        redact: RedactSet::default(),
+    }
+}
+
+/// The options [`render_cut_short`] reads: the cap of the tests and `card`.
+fn cut_opts(card: bool) -> Options {
+    Options {
+        card,
+        ..opts(1 << 16)
     }
 }
 
@@ -617,16 +626,16 @@ fn a_cut_that_breaks_a_json_body_withholds_the_stream() {
     let secret = "}abcde";
     let secrets = [Secret::redacted(secret)];
     let body = br#"{"v":"\u007dabcde"}"#;
-    let (stream, cut) = render_cut_short(body, true, &secrets, 1 << 16, false);
+    let (stream, cut) = render_cut_short(body, true, &secrets, &cut_opts(false));
     assert!(cut);
     assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
     // The same body, not cut short, is scrubbed as JSON and keeps no secret.
-    let (stream, cut) = render_cut_short(body, false, &secrets, 1 << 16, false);
+    let (stream, cut) = render_cut_short(body, false, &secrets, &cut_opts(false));
     assert!(!cut && !stream.body.contains("abcde"), "{}", stream.body);
     // A run that timed out with nothing to hold back takes the usual path.
     let plain = b"{\"v\":1}
 ";
-    let (stream, cut) = render_cut_short(plain, true, &secrets, 1 << 16, false);
+    let (stream, cut) = render_cut_short(plain, true, &secrets, &cut_opts(false));
     assert!(!cut);
     assert_eq!(
         stream.body,
@@ -643,7 +652,7 @@ fn a_secret_that_repeats_through_the_whole_output_is_withheld_quickly() {
     let bytes = vec![b'a'; 16 << 20];
     let began = Instant::now();
     assert_eq!(releasable_len(&bytes, &secrets), None);
-    let (stream, cut) = render_cut_short(&bytes, true, &secrets, 1 << 16, false);
+    let (stream, cut) = render_cut_short(&bytes, true, &secrets, &cut_opts(false));
     assert!(cut);
     assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
     assert!(
@@ -1101,11 +1110,11 @@ async fn a_run_that_used_a_card_has_card_shapes_scrubbed_from_its_output() {
 
 #[test]
 fn a_card_run_cut_short_by_its_time_limit_is_withheld() {
-    let (stream, cut) = render_cut_short(b"exp_month=07 cvv=12", true, &[], 1 << 16, true);
+    let (stream, cut) = render_cut_short(b"exp_month=07 cvv=12", true, &[], &cut_opts(true));
     assert!(cut);
     assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
     // Without a card the same text, with nothing to hold back, is returned.
-    let (stream, _) = render_cut_short(b"exp_month=07 cvv=12", true, &[], 1 << 16, false);
+    let (stream, _) = render_cut_short(b"exp_month=07 cvv=12", true, &[], &cut_opts(false));
     assert!(stream.body.contains("cvv=12"));
 }
 
@@ -1115,13 +1124,13 @@ fn a_card_run_cut_short_by_its_time_limit_is_withheld() {
 #[test]
 fn binary_output_of_a_card_run_is_withheld() {
     let raw = b"\xff{\"number\":\"[REDACTED]\",\"code\":\"123\",\"exp_month\":\"07\"}";
-    let (stream, cut) = render(raw, &[], 1 << 16, true);
+    let (stream, cut) = render(raw, &[], 1 << 16, true, &RedactSet::default());
     assert!(cut);
     assert!(!stream.base64);
     assert_eq!(stream.body, BINARY_OUTPUT_WITHHELD);
     // Without a card the same bytes, with no credential pattern in them, are
     // returned as base64.
-    let (stream, cut) = render(raw, &[], 1 << 16, false);
+    let (stream, cut) = render(raw, &[], 1 << 16, false, &RedactSet::default());
     assert!(!cut);
     assert!(stream.base64);
     assert_eq!(STANDARD.decode(&stream.body).unwrap(), raw.to_vec());
@@ -1209,4 +1218,165 @@ async fn a_guard_that_refuses_after_the_connection_sends_nothing() {
     .await
     .unwrap();
     assert_eq!(ok.exit, Some(ExitStatus::Code(0)));
+}
+
+// ── Redaction rules (#101) ────────────────────────────────────────────────────
+
+fn rule_set(json_fields: &[&str], patterns: &[&str]) -> RedactSet {
+    crate::redact::RedactSpec {
+        json_fields: json_fields.iter().map(ToString::to_string).collect(),
+        patterns: patterns.iter().map(ToString::to_string).collect(),
+    }
+    .compile()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn redaction_rules_apply_to_stdout_and_stderr_and_to_what_the_value_scrub_leaves() {
+    let (exact, member, token) = (random_secret(), random_secret(), random_secret());
+    let (out, err) = (
+        format!(r#"{{"initCode":"{member}","n":1,"initCode":"{member}"}}"#),
+        format!("deploy tok_{token} {exact} done\n"),
+    );
+    let server = serve(true, move |_req| {
+        Reply::frames(&[
+            ResponseFrame::stdout(out.as_bytes()),
+            ResponseFrame::stderr(err.as_bytes()),
+            end(ExitStatus::Code(0)),
+        ])
+    })
+    .await;
+    let rules = Options {
+        redact: rule_set(&["initCode"], &["tok_[0-9a-f]+"]),
+        ..opts(1 << 16)
+    };
+    let outcome = run_on(
+        &server,
+        command(&["x"], b""),
+        &[Secret::redacted(&exact)],
+        &rules,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.stdout.body,
+        r#"{"initCode":"[REDACTED]","n":1,"initCode":"[REDACTED]"}"#
+    );
+    assert_eq!(outcome.stderr.body, "deploy [REDACTED] [REDACTED] done\n");
+    // Without the rules the member and the token come back: they are not a
+    // value the run was given.
+    let outcome = run_on(
+        &server,
+        command(&["x"], b""),
+        &[Secret::redacted(&exact)],
+        &opts(1 << 16),
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stdout.body.contains(&member));
+    assert!(outcome.stderr.body.contains(&token));
+}
+
+#[test]
+fn exact_values_go_first_then_the_rules_and_the_cut_is_made_last() {
+    // A value whose replacement text is not `[REDACTED]`: a rule that matches
+    // that text only matches when the exact-value pass ran before it.
+    let value = random_secret();
+    let session = Secret {
+        value: &value,
+        replacement: "[CAPTURED:s]",
+    };
+    let rules = rule_set(&[], &["CAPTURED:s"]);
+    let (stream, _) = render(value.as_bytes(), &[session], 1 << 16, false, &rules);
+    assert_eq!(stream.body, "[[REDACTED]]");
+
+    // The cut comes after: a token that straddles the cap is gone whole,
+    // and nothing of it is left at the cut.
+    let token = format!("tok_{}", random_secret());
+    let text = format!("0123456789{token}");
+    let rules = rule_set(&[], &["tok_[0-9a-f]+"]);
+    let (stream, cut) = render(text.as_bytes(), &[], 14, false, &rules);
+    assert!(cut);
+    assert_eq!(stream.body, "0123456789[RED");
+    assert!(!stream.body.contains("tok"));
+}
+
+#[test]
+fn output_that_is_not_text_is_withheld_when_a_rule_would_change_it() {
+    let token = random_secret();
+    let raw = [b"\xff tok_".as_slice(), token.as_bytes()].concat();
+    let rules = rule_set(&[], &["tok_[0-9a-f]+"]);
+    let (stream, cut) = render(&raw, &[], 1 << 16, false, &rules);
+    assert!(cut && !stream.base64);
+    assert_eq!(stream.body, BINARY_OUTPUT_WITHHELD);
+    assert!(!stream.body.contains(&token));
+    // Bytes no rule would change are returned as base64, as without rules.
+    let (stream, cut) = render(b"\xff plain", &[], 1 << 16, false, &rules);
+    assert!(!cut && stream.base64);
+    // A member rule counts: the bytes are read as text for it too.
+    let json = b"\xff{\"initCode\":\"v\"}";
+    let (stream, _) = render(json, &[], 1 << 16, false, &rule_set(&["initCode"], &[]));
+    assert_eq!(stream.body, BINARY_OUTPUT_WITHHELD);
+}
+
+#[test]
+fn escaped_names_in_binary_output_and_unreadable_text_are_withheld() {
+    let rules = rule_set(&["initCode"], &[]);
+    // The name written as a JSON escape, in bytes that are not text.
+    let escaped = b"\xff{\"init\\u0043ode\":\"v\"}";
+    let (stream, cut) = render(escaped, &[], 1 << 16, false, &rules);
+    assert!(cut && !stream.base64);
+    assert_eq!(stream.body, BINARY_OUTPUT_WITHHELD);
+    // Text that holds the name and is not JSON a scan can read.
+    let (stream, cut) = render(b"{\"initCode\": oops", &[], 1 << 16, false, &rules);
+    assert!(cut);
+    assert_eq!(stream.body, UNREADABLE_OUTPUT_WITHHELD);
+    // A byte order mark, and several values one after another, are scanned.
+    let (stream, cut) = render(
+        "\u{feff}{\"initCode\":\"a\"}\n{\"initCode\":\"b\"}\n".as_bytes(),
+        &[],
+        1 << 16,
+        false,
+        &rules,
+    );
+    assert!(!cut);
+    assert_eq!(
+        stream.body,
+        "\u{feff}{\"initCode\":\"[REDACTED]\"}\n{\"initCode\":\"[REDACTED]\"}\n"
+    );
+}
+
+#[test]
+fn a_member_is_redacted_even_when_its_name_is_a_scrubbed_secret() {
+    let name = random_secret();
+    let value = random_secret();
+    let rules = rule_set(&[&name], &[]);
+    let secrets = [Secret::redacted(&name)];
+    let body = format!(r#"{{"{name}":"{value}"}}"#);
+    let (stream, _) = render(body.as_bytes(), &secrets, 1 << 16, false, &rules);
+    assert!(!stream.body.contains(&value), "the member's value is left");
+    let mut raw = vec![0xff];
+    raw.extend_from_slice(body.as_bytes());
+    let (stream, _) = render(&raw, &secrets, 1 << 16, false, &rules);
+    assert_eq!(stream.body, BINARY_OUTPUT_WITHHELD);
+}
+
+#[test]
+fn a_run_cut_short_by_its_time_limit_is_withheld_when_rules_apply() {
+    let with_rules = Options {
+        redact: rule_set(&[], &["tok_[0-9a-f]+"]),
+        ..cut_opts(false)
+    };
+    let (stream, cut) = render_cut_short(b"tok_abc", true, &[], &with_rules);
+    assert!(cut);
+    assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
+    // Nothing to withhold when nothing was printed, and without rules the
+    // output is returned.
+    let (stream, _) = render_cut_short(b"", true, &[], &with_rules);
+    assert_ne!(stream.body, CUT_OUTPUT_WITHHELD);
+    let (stream, _) = render_cut_short(b"tok_abc", true, &[], &cut_opts(false));
+    assert_eq!(stream.body, "tok_abc");
+    // A run that finished is not cut short: the rules apply as usual.
+    let (stream, _) = render_cut_short(b"tok_abc", false, &[], &with_rules);
+    assert_eq!(stream.body, "[REDACTED]");
 }
