@@ -393,7 +393,8 @@ async fn check_item_windows(
         all.entry(name.clone()).or_insert(item.windows);
     }
     // Every item a session the request uses was captured with, approval or
-    // not: its windows as the credential map has them now.
+    // not: its windows as the credential map has them now, in place of any
+    // read earlier (a window added while the values were fetched counts).
     if !bound.is_empty() {
         let creds = state.credentials.read().await;
         for b in bound {
@@ -402,7 +403,7 @@ async fn check_item_windows(
                 .and_then(|entries| entries.iter().find(|e| e.id == b.item_id))
                 .map(|e| e.windows);
             if let Some(windows) = now {
-                all.entry(b.item.clone()).or_insert(windows);
+                all.insert(b.item.clone(), windows);
             }
         }
     }
