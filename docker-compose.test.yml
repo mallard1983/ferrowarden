@@ -358,6 +358,8 @@ services:
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
+    # As the main service: time to let requests finish and flush events.
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL
@@ -445,6 +447,8 @@ services:
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
+    # As the main service: time to let requests finish and flush events.
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL
@@ -663,6 +667,8 @@ services:
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
+    # As the main service: time to let requests finish and flush events.
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL
