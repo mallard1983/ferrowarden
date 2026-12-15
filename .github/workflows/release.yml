@@ -1,8 +1,10 @@
 # .github/workflows/release.yml
 #
 # Builds the release binaries (ferrowarden and ferrowarden-mcp) for four
-# targets and, for a version tag, attaches them to a DRAFT GitHub release.
-# See docs/cicd.md and docs/mcp.md.
+# targets, and the host binaries of SSH targets (ferrowarden-exec and
+# ferrowarden-install, statically linked) for Linux x86_64 and aarch64, and,
+# for a version tag, attaches them to a DRAFT GitHub release.
+# See docs/cicd.md, docs/mcp.md and docs/ferrowarden-exec.md.
 #
 #   push of a tag v*     the tag's signature is checked against the signing
 #                        keys on the repository owner's GitHub profile (an
@@ -261,14 +263,158 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # ── The host binaries of an SSH target, one job per Linux target ─────────────
+  # ferrowarden-exec (the forced command) and ferrowarden-install (the root
+  # helper of write-file) run on the operator's hosts, not beside the server,
+  # so they are linked statically against musl: no shared library to match on
+  # the host. Linux only, and the wrapper runs nothing on a kernel without
+  # Landlock ABI 6 (Linux 6.12; docs/ferrowarden-exec.md). Packaged in their own archive,
+  # ferrowarden-host-VERSION-TARGET.tar.gz, and checksummed, attested and
+  # uploaded with the others.
+  build-host:
+    name: Build host binaries ${{ matrix.target }}
+    needs: [verify-tag, audit]
+    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') && needs.audit.result == 'success' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      # aws-lc-sys (ferrowarden-install verifies the ticket's ML-DSA-87
+      # signature) compiles C: a compiler for musl. Its bindings for both
+      # musl targets are prebuilt, so neither CMake nor bindgen is needed.
+      - name: Install the musl toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Work out the version
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if [ -z "$version" ]; then
+            echo "::error::could not read the version from Cargo.toml"
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" != "v${version}" ]; then
+            echo "::error::tag ${REF_NAME} does not match the Cargo.toml version v${version}"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build (release, locked, static)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          # The C compiler for the musl target, by the cc crate's variable.
+          export "CC_${TARGET//-/_}=musl-gcc"
+          cargo build --release --locked --target "$TARGET" --bin ferrowarden-exec --bin ferrowarden-install
+
+      - name: List the crates this build uses
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p crates
+          cargo tree --locked --target "$TARGET" -e normal,build --prefix none -f '{p}' > "crates/built-crates-${TARGET}.txt"
+          wc -l "crates/built-crates-${TARGET}.txt"
+
+      - name: Keep the crate list
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-crates-${{ matrix.target }}
+          path: crates/built-crates-*.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      # Both binaries take no options (nothing a caller passes may change what
+      # they do), so there is no --version to call. Instead: each is a static
+      # executable, and each starts and ends by itself, with an exit code and
+      # not a signal, when no request comes on stdin.
+      - name: Smoke test
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          for bin in ferrowarden-exec ferrowarden-install; do
+            path="target/${TARGET}/release/${bin}"
+            info="$(file -b "$path")"
+            echo "${bin}: ${info}"
+            case "$info" in
+              *"statically linked"*|*"static-pie linked"*) ;;
+              *) echo "::error::${bin} is not statically linked"; exit 1 ;;
+            esac
+            set +e
+            timeout 60 "$path" < /dev/null > /dev/null 2>&1
+            code=$?
+            set -e
+            if [ "$code" -ge 124 ]; then
+              echo "::error::${bin} did not end by itself with no request (status ${code})"
+              exit 1
+            fi
+            echo "${bin} ended with status ${code} with no request"
+          done
+
+      - name: Stage files
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="ferrowarden-host-${VERSION}-${TARGET}"
+          mkdir -p "dist/${name}"
+          for bin in ferrowarden-exec ferrowarden-install; do
+            cp "target/${TARGET}/release/${bin}" "dist/${name}/"
+          done
+          cp LICENSE README.md "dist/${name}/"
+          cd dist
+          tar -czf "${name}.tar.gz" "${name}"
+          rm -r "${name}"
+          ls -l
+
+      - name: Keep the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ferrowarden-host-${{ matrix.target }}
+          path: dist/ferrowarden-host-*
+          if-no-files-found: error
+          retention-days: 14
+
   # ── SHA256SUMS over every archive ────────────────────────────────────────────
   # Runs on a dry run too, so the whole packaging path is exercised.
   checksums:
     name: Checksums
-    needs: build
+    needs: [build, build-host]
     # Explicit: without it the job would be skipped whenever `verify-tag` was
     # (a dry run), since a skipped job skips the jobs after it.
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build-host.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -296,15 +442,15 @@ jobs:
 
   # ── SBOM: the crates the release archives are built from ─────────────────────
   # A CycloneDX document listing each crate (name, version, licence, checksum)
-  # that one or more of the four builds uses. One SBOM is attested on every
+  # that one or more of the six builds (four server, two host) uses. One SBOM is attested on every
   # archive, so it holds the Windows- and macOS-only crates too: the union of
   # the lists the build jobs write. Runs on a dry run too. cargo-cyclonedx is a
   # tool of this job only, never a dependency of Ferrowarden; it is installed at
   # a pinned version with its own lock file.
   sbom:
     name: SBOM
-    needs: [verify-tag, build]
-    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') && needs.build.result == 'success' }}
+    needs: [verify-tag, build, build-host]
+    if: ${{ !cancelled() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped') && needs.build.result == 'success' && needs.build-host.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -335,9 +481,10 @@ jobs:
           # cargo-cyclonedx also lists optional dependencies no feature turns
           # on, dev-dependencies, and crates for targets no archive is built
           # for, all as required (it reads `cargo metadata`); keep only the
-          # crates one of the four builds uses. scripts/sbom-prune.py says why.
+          # crates one of the six builds (four of the server, two of the host
+          # binaries) uses. scripts/sbom-prune.py says why.
           lists=("${RUNNER_TEMP}"/built-crates/built-crates-*.txt)
-          [ "${#lists[@]}" -eq 4 ] || { echo "::error::expected the crate lists of 4 builds, found ${#lists[@]}"; exit 1; }
+          [ "${#lists[@]}" -eq 6 ] || { echo "::error::expected the crate lists of 6 builds, found ${#lists[@]}"; exit 1; }
           python3 scripts/sbom-prune.py "ferrowarden-${version}.cdx.json" "${lists[@]}"
           mkdir -p dist
           mv "ferrowarden-${version}.cdx.json" dist/
@@ -358,7 +505,7 @@ jobs:
   attest:
     name: Attest provenance and SBOM
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, checksums, sbom]
+    needs: [build, build-host, checksums, sbom]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -413,7 +560,7 @@ jobs:
   release:
     name: Upload to draft release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, checksums, sbom, attest]
+    needs: [build, build-host, checksums, sbom, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
